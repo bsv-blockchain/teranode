@@ -466,7 +466,7 @@ func (p *orphanPool) release(ctx context.Context, root chainhash.Hash) []Release
 
 			txMeta, err := p.validate(ctx, entry.tx)
 			if err != nil {
-				if errors.Is(err, errors.ErrTxMissingParent) || errors.Is(err, errors.ErrTxLocked) {
+				if errors.Is(err, errors.ErrTxMissingParent) || errors.Is(err, errors.ErrTxLocked) || errors.Is(err, errors.ErrTxCreating) {
 					// Still waiting on another parent, or still locked;
 					// leave it in the pool (netsync/manager.go:1333-1337).
 					continue
