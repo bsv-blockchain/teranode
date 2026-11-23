@@ -214,6 +214,13 @@ type PeerManager struct {
 	// returns.
 	associations map[string]*transport.Association
 
+	// admitMu guards the inbound admission counts. Every accepted connection
+	// holds one reservation from accept until its handler returns, so a silent
+	// socket costs a slot exactly as an established peer does.
+	admitMu      sync.Mutex
+	inboundTotal int
+	inboundByIP  map[string]int
+
 	// firstMessageTimeout bounds how long a fresh inbound connection may stay
 	// silent before it names itself. A field rather than the constant so a
 	// test can shorten it.
@@ -332,6 +339,7 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		peers:           make(map[*Peer]*SyncPeer),
 		associations:    make(map[string]*transport.Association),
 		outboundDials:   make(map[string]struct{}),
+		inboundByIP:     make(map[string]int),
 		quit:            make(chan struct{}),
 		syncTick:        defaultSyncTick,
 		outboundTick:    defaultOpenConnectionsTick,
@@ -801,19 +809,114 @@ func (m *PeerManager) dialWithContext(ctx context.Context, addr string) (net.Con
 	}
 }
 
+// defaultMaxPeers is the ceiling used when legacy_maxPeers is unset or not
+// positive, so a bad value can never remove the bound.
+const defaultMaxPeers = 125
+
+// acceptBackoffMax caps the pause after a failed Accept.
+const acceptBackoffMax = time.Second
+
+// inboundCap is the number of inbound connections the node holds at once: the
+// peer ceiling less the outbound target, never below one.
+func (m *PeerManager) inboundCap() int {
+	maxPeers := m.tSettings.Legacy.MaxPeers
+	if maxPeers <= 0 {
+		maxPeers = defaultMaxPeers
+	}
+
+	limit := maxPeers - m.tSettings.Legacy.TargetOutboundPeers
+	if limit < 1 {
+		limit = 1
+	}
+
+	return limit
+}
+
+// admitInbound reserves one inbound slot for ip, or reports false when the
+// total or the per-IP ceiling is reached. Both checks and the increment run
+// under one lock, so concurrent accepts cannot overshoot either ceiling.
+func (m *PeerManager) admitInbound(ip string) bool {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+
+	if m.inboundTotal >= m.inboundCap() {
+		return false
+	}
+
+	if perIP := m.tSettings.Legacy.MaxPeersPerIP; perIP > 0 && m.inboundByIP[ip] >= perIP {
+		return false
+	}
+
+	m.inboundTotal++
+	m.inboundByIP[ip]++
+
+	return true
+}
+
+// releaseInbound returns the slot admitInbound took.
+func (m *PeerManager) releaseInbound(ip string) {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+
+	m.inboundTotal--
+
+	if m.inboundByIP[ip] <= 1 {
+		delete(m.inboundByIP, ip)
+	} else {
+		m.inboundByIP[ip]--
+	}
+}
+
+// remoteIP is the host part of nc's remote address.
+func remoteIP(nc net.Conn) string {
+	addr := nc.RemoteAddr().String()
+
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+
+	return addr
+}
+
 func (m *PeerManager) acceptLoop(ctx context.Context, ln net.Listener) {
+	var backoff time.Duration
+
 	for {
 		nc, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-m.quit:
+				return
 			case <-ctx.Done():
+				return
 			default:
-				m.logger.Errorf("[svp2p] accept failed on %s: %v", ln.Addr(), err)
 			}
 
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+
+			// A failed accept, such as running out of file descriptors, is
+			// not the end of the listener: pause and try again.
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff *= 2; backoff > acceptBackoffMax {
+				backoff = acceptBackoffMax
+			}
+
+			m.logger.Errorf("[svp2p] accept failed on %s, retrying in %s: %v", ln.Addr(), backoff, err)
+
+			select {
+			case <-time.After(backoff):
+				continue
+			case <-m.quit:
+				return
+			case <-ctx.Done():
+				return
+			}
 		}
+
+		backoff = 0
 
 		// net.cpp CConnman::AcceptConnection: drop banned peers before any
 		// protocol traffic.
@@ -825,10 +928,23 @@ func (m *PeerManager) acceptLoop(ctx context.Context, ln net.Listener) {
 			continue
 		}
 
+		// The reservation is taken before any goroutine, buffer or timer
+		// exists for the connection, and released when its handler returns.
+		ip := remoteIP(nc)
+
+		if !m.admitInbound(ip) {
+			m.logger.Debugf("[svp2p] rejected inbound %s: connection limit reached", nc.RemoteAddr())
+
+			_ = nc.Close()
+
+			continue
+		}
+
 		m.wg.Add(1)
 
 		go func() {
 			defer m.wg.Done()
+			defer m.releaseInbound(ip)
 
 			// net_processing.cpp:4708-4715: the first message decides whether
 			// this is a peer or a further stream of one we already have.

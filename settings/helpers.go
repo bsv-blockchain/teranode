@@ -264,6 +264,21 @@ func getBoolWithFallback(newKey, oldKey string, defaultValue bool, alternativeCo
 	return defaultValue
 }
 
+// getIntWithFallback is getBoolWithFallback for an int key.
+func getIntWithFallback(newKey, oldKey string, defaultValue int, alternativeContext ...string) int {
+	if v, ok := gocore.Config(alternativeContext...).Get(newKey); ok && v != "" {
+		return getInt(newKey, defaultValue, alternativeContext...)
+	}
+
+	if v, ok := gocore.Config(alternativeContext...).Get(oldKey); ok && v != "" {
+		warnDeprecatedKey(oldKey, newKey)
+
+		return getInt(oldKey, defaultValue, alternativeContext...)
+	}
+
+	return defaultValue
+}
+
 // getUint64WithFallback is getBoolWithFallback for a uint64 key.
 func getUint64WithFallback(newKey, oldKey string, defaultValue uint64, alternativeContext ...string) uint64 {
 	if v, ok := gocore.Config(alternativeContext...).Get(newKey); ok && v != "" {
