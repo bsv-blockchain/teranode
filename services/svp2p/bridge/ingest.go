@@ -504,6 +504,16 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 		sm.rejectedTxns.Clear()
 	}
 
+	// Orphans whose parent just arrived inside this block are valid now and
+	// would otherwise wait for TTL or cap eviction.
+	if sm.orphanPool != nil {
+		for _, released := range sm.orphanPool.releaseAfterBlock(ctx) {
+			if sm.announceOrphan != nil {
+				sm.announceOrphan(released.TxHash, released.Fee, released.Size)
+			}
+		}
+	}
+
 	return nil
 }
 

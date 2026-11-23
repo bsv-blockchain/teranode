@@ -438,6 +438,22 @@ func (p *orphanPool) add(tx *bt.Tx) {
 // entry, since by the time an entry is popped it has already been removed
 // here.
 func (p *orphanPool) release(ctx context.Context, root chainhash.Hash) []ReleasedOrphan {
+	return p.walk(ctx, root, false)
+}
+
+// releaseAfterBlock retries every resident orphan once a block has been
+// accepted, then cascades through the descendants of any it promotes. A parent
+// that arrived inside the block is never announced as a standalone
+// transaction, so nothing else would call release for it: its children would
+// wait for TTL or cap eviction. The pool is bounded by legacy_maxOrphanTxs, so
+// the scan costs at most that many validations per block.
+func (p *orphanPool) releaseAfterBlock(ctx context.Context) []ReleasedOrphan {
+	return p.walk(ctx, chainhash.Hash{}, true)
+}
+
+// walk is the release worklist. With scanAll, the first level considers every
+// resident orphan instead of only the children of root.
+func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool) []ReleasedOrphan {
 	start := time.Now()
 	defer func() {
 		prometheusSvp2pBridgeProcessOrphanTransactions.Observe(float64(time.Since(start).Microseconds()) / 1_000_000)
@@ -459,8 +475,11 @@ func (p *orphanPool) release(ctx context.Context, root chainhash.Hash) []Release
 		// already removed it here.
 		p.m.Delete(parent)
 
+		firstLevel := scanAll
+		scanAll = false
+
 		for hash, entry := range p.m.Items() {
-			if _, ok := entry.parents[parent]; !ok {
+			if _, ok := entry.parents[parent]; !ok && !firstLevel {
 				continue
 			}
 

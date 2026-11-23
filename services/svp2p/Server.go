@@ -693,6 +693,12 @@ func (s *Server) startSync(ctx context.Context) error {
 		ingestor = ing
 		fetcher = ing.bridge
 		txIngestorI = &txIngestor{bridge: ing.bridge, announce: s.txAnnouncer.put}
+
+		if setter, ok := ing.bridge.(interface {
+			SetOrphanAnnouncer(func(chainhash.Hash, uint64, uint64))
+		}); ok {
+			setter.SetOrphanAnnouncer(s.txAnnouncer.put)
+		}
 	}
 
 	// Compact-block reconstruction reads the bridge's recent-transaction

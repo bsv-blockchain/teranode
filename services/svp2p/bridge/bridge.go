@@ -185,6 +185,11 @@ type svp2pBridge struct {
 	// cannot judge this yet" (see IngestTxResult's own doc comment).
 	orphanPool *orphanPool
 
+	// announceOrphan receives each orphan an accepted block promotes. Nil until
+	// SetOrphanAnnouncer is called, which is the harmless state for a harness
+	// that has no relay.
+	announceOrphan func(hash chainhash.Hash, fee, size uint64)
+
 	// recentTx is the bounded ring of recently seen transaction hashes
 	// compact-block reconstruction matches short IDs against (recenttx.go),
 	// this node's stand-in for the mempool SVNode walks. It is always
@@ -305,4 +310,12 @@ func (b *svp2pBridge) Stop() {
 	if b.orphanPool != nil {
 		b.orphanPool.stop()
 	}
+}
+
+// SetOrphanAnnouncer sets where orphans promoted by an accepted block are
+// announced. It is the block-side counterpart of the ReleasedOrphans an
+// IngestTx result carries to the same announce seam, and must be set before the
+// bridge ingests its first block.
+func (sm *svp2pBridge) SetOrphanAnnouncer(announce func(hash chainhash.Hash, fee, size uint64)) {
+	sm.announceOrphan = announce
 }

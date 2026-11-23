@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,6 +364,66 @@ func TestIngestTx_AcceptedTxReleasesRecursiveChainOfThreeOrphans(t *testing.T) {
 	}
 
 	require.Equal(t, 0, sm.orphanPool.m.Len(), "every released orphan must be removed from the pool")
+}
+
+// TestOrphanPool_ReleaseAfterBlockPromotesChildrenOfABlockTransaction: orphan C
+// waits for parent P, and P then arrives only inside an accepted block, so no
+// standalone acceptance of P ever calls release. After the block, C and its own
+// child must be promoted instead of waiting for TTL or cap eviction.
+func TestOrphanPool_ReleaseAfterBlockPromotesChildrenOfABlockTransaction(t *testing.T) {
+	tSettings := newOrphanTestSettings(time.Hour, 100)
+
+	parent := makeIngestTestTx(t, "block-parent")
+	parentHash := *parent.TxIDChainHash()
+
+	child := makeChildOrphanTx(t, parentHash, "block-child")
+	childHash := *child.TxIDChainHash()
+
+	grandchild := makeChildOrphanTx(t, childHash, "block-grandchild")
+	grandchildHash := *grandchild.TxIDChainHash()
+
+	var parentInChain atomic.Bool
+
+	rv := newRecordingValidator(func(chainhash.Hash) (*meta.Data, error) { return nil, nil })
+	rv.MockValidator.ValidateFunc = func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+		if *tx.TxIDChainHash() == childHash && !parentInChain.Load() {
+			return nil, errors.ErrTxMissingParent
+		}
+
+		if *tx.TxIDChainHash() == grandchildHash && !parentInChain.Load() {
+			return nil, errors.ErrTxMissingParent
+		}
+
+		return &meta.Data{Fee: 100, SizeInBytes: 200}, nil
+	}
+
+	sm := newOrphanTestBridge(t, rv.MockValidator, tSettings)
+
+	for _, tx := range []*bt.Tx{child, grandchild} {
+		result, err := sm.IngestTx(t.Context(), tx.Bytes(), "peer1:8333")
+		require.NoError(t, err)
+		require.True(t, result.Orphan)
+	}
+
+	require.Equal(t, 2, sm.orphanPool.m.Len())
+
+	require.Empty(t, sm.orphanPool.releaseAfterBlock(t.Context()), "nothing is promotable while the parent is still missing")
+	require.Equal(t, 2, sm.orphanPool.m.Len())
+
+	parentInChain.Store(true)
+
+	released := sm.orphanPool.releaseAfterBlock(t.Context())
+	require.Len(t, released, 2, "the child and the grandchild it unblocks must both be promoted")
+
+	hashes := map[chainhash.Hash]bool{}
+	for _, ro := range released {
+		hashes[ro.TxHash] = true
+		require.Equal(t, uint64(100), ro.Fee)
+	}
+
+	require.True(t, hashes[childHash])
+	require.True(t, hashes[grandchildHash])
+	require.Equal(t, 0, sm.orphanPool.m.Len(), "promoted orphans leave the pool")
 }
 
 // TestOrphanPool_ReleaseValidatesMultiParentOrphanExactlyOnce is fix round
