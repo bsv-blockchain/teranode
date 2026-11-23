@@ -105,7 +105,7 @@ func TestConnSendRefusesAFullChannelWithoutBlocking(t *testing.T) {
 	result := make(chan error, 1)
 
 	go func() {
-		for i := 0; i < 1000; i++ {
+		for i := 0; i < 3*sendQueueDepth; i++ {
 			if err := ca.Send(wire.NewMsgPing(uint64(i))); err != nil {
 				result <- err
 

@@ -168,7 +168,7 @@ func New(nc net.Conn, cfg Config) *Conn {
 		// time and waits for it. See InboundBlocks.
 		inboundBlocks: make(chan *BlockStream),
 		inboundTxns:   make(chan *TxnStream),
-		sendCh:        make(chan queuedMsg, 64),
+		sendCh:        make(chan queuedMsg, sendQueueDepth),
 		priCh:         make(chan queuedMsg, 16),
 		quit:          make(chan struct{}),
 		done:          make(chan struct{}),
@@ -546,6 +546,13 @@ func exactPayloadSize(msg wire.Message) (int, bool) {
 func invListSize(n int) int {
 	return wire.VarIntSerializeSize(uint64(n)) + n*invVectPayloadBytes //nolint:gosec // a list length is never negative
 }
+
+// sendQueueDepth is how many droppable messages may wait for the writer. Send
+// refuses past it instead of blocking, so it has to hold the largest burst an
+// honest peer provokes: one inv of unknown hashes is answered with a getheaders
+// each, and the parity suite drives 500 of them. The byte budget still bounds
+// memory; this bounds only the entry count.
+const sendQueueDepth = 1024
 
 // Send enqueues on the droppable lane, charged against the byte budget by
 // sendCost. Two bounds apply and both refuse the same way: an exhausted byte
