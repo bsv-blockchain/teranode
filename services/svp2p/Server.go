@@ -753,6 +753,25 @@ func (s *Server) startSync(ctx context.Context) error {
 	return s.syncHeaderIndex(ctx)
 }
 
+// refuseNettedStore stops the service when the UTXO store nets the blocks below
+// the checkpoint. Block validation takes those blocks only through quick
+// validation, and only for a caller that proves the block's header ancestry
+// (ProcessBlock headerProven). svp2p computes no such proof yet, so on this
+// store every block below the checkpoint would be refused, after the bridge had
+// already done its inline create and spend, and on every retry. Failing at
+// startup says so once instead.
+func refuseNettedStore(tSettings *settings.Settings, store utxo.Store) error {
+	if tSettings == nil || tSettings.ChainCfgParams == nil {
+		return nil
+	}
+
+	if !model.NettedRouteAt(tSettings, store, model.HighestCheckpointHeight(tSettings.ChainCfgParams.Checkpoints)) {
+		return nil
+	}
+
+	return errors.NewConfigurationError("[svp2p] the UTXO store nets the blocks below the checkpoint, which block validation only accepts with a header proof svp2p does not produce yet; run the legacy service, or a UTXO store that does not net below the checkpoint")
+}
+
 // newBlockIngestor constructs the real bridge and its admission gate from the
 // injected dependencies, or returns nil when they are not injected. A nil
 // ingestor leaves the manager with the header index and no block sync: the
@@ -763,6 +782,10 @@ func (s *Server) newBlockIngestor() (*blockIngestor, error) {
 	if !s.deps.complete() {
 		s.logger.Warnf("[svp2p] block sync disabled: the block ingestion dependencies are not injected")
 		return nil, nil
+	}
+
+	if err := refuseNettedStore(s.settings, s.deps.UtxoStore); err != nil {
+		return nil, err
 	}
 
 	s.admission = bridge.NewAdmission(s.logger, s.settings)

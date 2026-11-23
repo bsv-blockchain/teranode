@@ -599,7 +599,9 @@ func (sm *svp2pBridge) legacyOutpointOnly(height uint32) bool {
 // route. It is always false: blockvalidation quick-validates a legacy block only
 // when the caller passes a header proof (ProcessBlock headerProven), and svp2p
 // does not compute one yet. Without the proof blockvalidation fully validates the
-// block, so svp2p must do the UTXO work inline.
+// block, so svp2p must do the UTXO work inline. That holds only while the UTXO
+// store does not net below the checkpoint: such a store refuses an unproven block
+// outright, so the service does not start on one (Server.refuseNettedStore).
 func (sm *svp2pBridge) legacyUnified(uint32) bool {
 	return false
 }
