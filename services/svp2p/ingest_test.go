@@ -39,6 +39,9 @@ type stubBridge struct {
 
 	// preAdmitFor overrides preAdmit for the named block hashes.
 	preAdmitFor map[chainhash.Hash]bridge.PreAdmitResult
+	// preAdmitSeq answers the named hash's successive lookups in order, and
+	// repeats the last answer once the list is used up. It wins over preAdmitFor.
+	preAdmitSeq map[chainhash.Hash][]bridge.PreAdmitResult
 	// errFor overrides err for the named block hashes, so one run can fail a
 	// child's ingest while its parent succeeds.
 	errFor map[chainhash.Hash]error
@@ -61,6 +64,14 @@ func (s *stubBridge) PreAdmit(ctx context.Context, header *wire.BlockHeader) (br
 
 	if override, ok := s.preAdmitFor[header.BlockHash()]; ok {
 		result = override
+	}
+
+	if seq := s.preAdmitSeq[header.BlockHash()]; len(seq) > 0 {
+		result = seq[0]
+
+		if len(seq) > 1 {
+			s.preAdmitSeq[header.BlockHash()] = seq[1:]
+		}
 	}
 	s.mu.Unlock()
 
