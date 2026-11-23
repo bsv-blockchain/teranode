@@ -1525,6 +1525,51 @@ func TestPeerGone_DoesNotElectAPeerThatHasNotFinishedItsHandshake(t *testing.T) 
 	})
 }
 
+// TestSyncPass_DoesNotGrantTheSlotToAPeerThatDisconnectedAfterTheSnapshot: a tick
+// samples its handles, the peer then disconnects and peerGone releases its slot,
+// and only then does the tick's locked pass run. The pass must not hand the slot
+// to the departed peer: nothing is left to time it out, and checkpoint sync
+// refuses every new peer while the slot count is nonzero.
+func TestSyncPass_DoesNotGrantTheSlotToAPeerThatDisconnectedAfterTheSnapshot(t *testing.T) {
+	f := newRegtestRotationFixture(t, 3)
+
+	departing := f.handles[0]
+	registerPeer(f.m, departing.peer, departing.sync)
+
+	f.setup(func() {
+		require.Len(t, f.m.headerSync.PeerEstablished(departing.sync), 1)
+	})
+
+	handles := []peerHandle{departing}
+
+	f.m.peerGone(departing.sync)
+
+	out, disconnect := f.m.syncPass(handles, make([]IngestSnapshot, len(handles)), testNow)
+
+	require.Empty(t, disconnect)
+	require.Empty(t, getHeadersTo(out, departing.peer), "a departed peer must not be sent a getheaders")
+
+	f.setup(func() {
+		require.False(t, departing.sync.State.fSyncStarted, "a departed peer must not hold the sync slot")
+		require.Zero(t, f.m.headerSync.nSyncStarted, "the slot count must stay released")
+	})
+}
+
+// The same ordering on the event path: an election that still holds the departed
+// peer's handle must not fall back to it either.
+func TestElectLocked_SkipsAPeerPeerGoneAlreadyFinalized(t *testing.T) {
+	f := newRegtestRotationFixture(t, 3)
+
+	departing := f.handles[0]
+
+	f.m.peerGone(departing.sync)
+
+	f.setup(func() {
+		require.Empty(t, f.m.electLocked([]peerHandle{departing}, departing.sync))
+		require.Zero(t, f.m.headerSync.nSyncStarted)
+	})
+}
+
 // TestSyncPass_SchedulesBlocksFromEveryPromotedPeerInOneTick is the
 // manager-level end of all-peer block scheduling, driven through the seam Task 4
 // built: two peers park an announcement they can do nothing with, the index

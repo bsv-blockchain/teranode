@@ -1228,6 +1228,10 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 func (m *PeerManager) peerGone(syncPeer *SyncPeer) {
 	m.syncMu.Lock()
 
+	if syncPeer != nil {
+		syncPeer.gone = true
+	}
+
 	if syncPeer != nil && syncPeer.State != nil && syncPeer.State.requestedTxns != nil {
 		syncPeer.State.requestedTxns.Stop()
 	}
@@ -2388,7 +2392,7 @@ func (m *PeerManager) electLocked(handles []peerHandle, exclude *SyncPeer) []out
 			// give it the sync slot and a getheaders before its verack, wherever
 			// isSyncCandidate does not refuse it on the services flag (see the
 			// regtest branch of headersync.go isSyncCandidate).
-			if !h.established {
+			if !h.established || h.sync.gone {
 				continue
 			}
 
@@ -2503,7 +2507,7 @@ func (m *PeerManager) syncPass(handles []peerHandle, ingests []IngestSnapshot, n
 		// getheaders — before its verack. It is also what peer.go dispatchSync
 		// states for the inbound direction: nothing pre-handshake may reach the
 		// sync machines. electLocked carries the same guard for the event paths.
-		if !h.established {
+		if !h.established || h.sync.gone {
 			continue
 		}
 
