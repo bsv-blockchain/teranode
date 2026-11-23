@@ -339,21 +339,23 @@ const (
 	getDataUnsupported
 )
 
+// invTypeCmpctBlock is MSG_CMPCT_BLOCK (protocol.h), which go-wire has no named
+// InvType constant for.
+const invTypeCmpctBlock wire.InvType = 4
+
 // blockType is protocol.h:577-578 IsBlockType: MSG_BLOCK, MSG_FILTERED_BLOCK
 // or MSG_CMPCT_BLOCK. It is what ends a serving pass — see the note on
 // Serving.OnGetData.
 //
-// MSG_CMPCT_BLOCK cannot be recognised here, because go-wire has no InvType
-// constant for it. Such an entry classifies as getDataUnsupported, so it is
-// warn-logged, left unanswered, and does not end the pass.
+// MSG_CMPCT_BLOCK is classified as getDataBlock, so it ends the pass like
+// MSG_BLOCK does.
 //
-// A peer CAN now ask for one. This port sends a version-1 sendcmpct after the
+// A peer CAN ask for one. This port sends a version-1 sendcmpct after the
 // handshake (net_processing.cpp ProcessVerAckMessage :1942-1953), which sets
 // fSupportsDesiredCmpctVersion on SVNode's side. SVNode then rewrites a
 // single-block headers direct fetch into MSG_CMPCT_BLOCK (:3553-3560). This
-// port serves no compact block in either case — compact blocks are
-// receive-only — so the only divergence is the missed break, and it is booked
-// as a residual.
+// port serves no compact block — compact blocks are receive-only — so it
+// answers with the full block, which BIP152 allows.
 func (k getDataKind) blockType() bool {
 	return k == getDataBlock || k == getDataFilteredBlock
 }
@@ -506,7 +508,13 @@ func (s *Serving) OnGetData(msg *wire.MsgGetData) []getDataItem {
 		switch inv.Type {
 		case wire.InvTypeTx:
 			item.kind = getDataTx
-		case wire.InvTypeBlock:
+		case wire.InvTypeBlock, invTypeCmpctBlock:
+			// A compact block request is answered with the full block. We
+			// advertise sendcmpct, so SVNode records version support and
+			// rewrites a single-block headers fetch into MSG_CMPCT_BLOCK;
+			// dropping it would leave that peer waiting out its download
+			// timeout for a block we hold. BIP152 permits the full block as
+			// the answer, and it takes the same one-block-per-pass pacing.
 			item.kind = getDataBlock
 		case wire.InvTypeFilteredBlock:
 			item.kind = getDataFilteredBlock
