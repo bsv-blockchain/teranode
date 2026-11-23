@@ -86,3 +86,44 @@ func TestConnSendQueueFull(t *testing.T) {
 
 	require.True(t, sawFull, "send queue never reported full")
 }
+
+// TestConnSendRefusesAFullChannelWithoutBlocking: small messages can fill every
+// channel entry while staying far below the byte budget. A Send that waited for
+// the writer would park its caller for as long as the peer stops reading, so it
+// must refuse instead, and give back the byte charge it took.
+func TestConnSendRefusesAFullChannelWithoutBlocking(t *testing.T) {
+	a, _ := net.Pipe() // no reader on the far side: the writer blocks
+	ca := New(a, Config{
+		Net: wire.MainNet, ProtocolVersion: wire.ProtocolVersion,
+		SendBudgetBytes: 10 << 20, RecvQueueLen: 1, WriteTimeout: time.Minute,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ca.Start(ctx)
+
+	result := make(chan error, 1)
+
+	go func() {
+		for i := 0; i < 1000; i++ {
+			if err := ca.Send(wire.NewMsgPing(uint64(i))); err != nil {
+				result <- err
+
+				return
+			}
+		}
+
+		result <- nil
+	}()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrSendQueueFull)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send blocked on a full channel instead of refusing")
+	}
+
+	before := ca.pending.Load()
+	require.Error(t, ca.Send(wire.NewMsgPing(7)))
+	require.Equal(t, before, ca.pending.Load(), "a refused Send must undo its byte charge")
+}

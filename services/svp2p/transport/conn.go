@@ -548,10 +548,10 @@ func invListSize(n int) int {
 }
 
 // Send enqueues on the droppable lane, charged against the byte budget by
-// sendCost. The budget is only ONE of two bounds here: sendCh's depth is the
-// other, and they fail differently — an exhausted byte budget refuses with
-// ErrSendQueueFull, while a full channel BLOCKS this call until the writer
-// drains one.
+// sendCost. Two bounds apply and both refuse the same way: an exhausted byte
+// budget, or a full channel, returns ErrSendQueueFull with the charge undone.
+// Send never waits for the writer. A peer that stops reading must not be able to
+// park the caller, which for the shared send passes is every other peer's work.
 func (c *Conn) Send(msg wire.Message) error {
 	size := sendCost(msg, c.pver.Load(), c.cfg.SendBudgetBytes)
 
@@ -566,6 +566,9 @@ func (c *Conn) Send(msg wire.Message) error {
 	case <-c.quit:
 		c.pending.Add(int64(-size))
 		return c.Err()
+	default:
+		c.pending.Add(int64(-size))
+		return ErrSendQueueFull
 	}
 }
 
