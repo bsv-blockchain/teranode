@@ -1133,3 +1133,33 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 
 	return h
 }
+
+// A quick validation that finished every create and spend while another route stored the block under
+// a new id leaves complete records carrying the reserved id, which no block holds. setMined runs the
+// heal on that id; it changes nothing, and the block is marked mined, not invalid.
+func TestSetMined_CompleteRecordsUnderAnUnstoredID_HealedAndMarked(t *testing.T) {
+	want := cleanSpenders(t)
+
+	h := newPreBindHarness(t, nil)
+	h.useCheckpointAbove()
+	h.bv.settings.DataFolder = t.TempDir()
+	store := h.openFileChain()
+
+	f := h.interruptedBlock()
+	h.bv.settings.BlockValidation.SubtreeBatchPrefetchDepth = 0
+	_, err := h.bv.processBlockSubtrees(h.ctx, f.block, false, nil)
+	require.NoError(t, err, "the run must finish every create and spend")
+
+	_, err = store.GetDB().ExecContext(h.ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, f.block.Hash()[:])
+	require.NoError(t, err)
+	h.openFileChain()
+
+	require.NoError(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), "another route stores it under a new id")
+	require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
+
+	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+	require.False(t, blockMeta.Invalid, "the extra id must not invalidate the block")
+
+	h.requireBlockComplete(f, want)
+}
