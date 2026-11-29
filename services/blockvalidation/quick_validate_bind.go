@@ -619,8 +619,9 @@ func (v *subtreeReadVerdicts) err() error {
 // The batch collector aggregates within one batch only. When a batch fails every
 // driver stops, so a forged body in a later batch is never read; the binding pass reads
 // structures only, so nothing else would name it. The first quarantine would then
-// succeed, the attempt would be retried as an ordinary local fault (by normal validation,
-// or by quick validation once the block holds its reserved id), and the surviving blob would stay on disk for the asset service to serve
+// succeed, the attempt would be retried as an ordinary local fault (by quick validation once
+// the block holds its reserved id or on a netting store, by normal validation otherwise), and
+// the surviving blob would stay on disk for the asset service to serve
 // (bitcoin-sv/teranode#4838).
 //
 // It runs only when err already names a FileTypeSubtreeData blob, so the success path
@@ -631,8 +632,9 @@ func (v *subtreeReadVerdicts) err() error {
 // It bounds residency, not work: at worst it parses every other body in the block
 // once. That is deliberately not capped. A cap would have to fail the run closed on
 // the bodies it left unread, turning one damaged body into an aborted catch-up; as it
-// is, a clean quarantine lets the attempt be retried, by normal validation when the block
-// holds no reserved id and by quick validation when it does, and either reads every body
+// is, a clean quarantine lets the attempt be retried, by quick validation when the block holds
+// its reserved id or sits on a netting store and by normal validation otherwise, and either
+// reads every body
 // anyway, so the sweep at most doubles one pass on a failure path.
 //
 // Each failure is classified:

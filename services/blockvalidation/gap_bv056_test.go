@@ -218,7 +218,7 @@ func TestGapBV056_PostCommitUnlockFailureKeepsCommittedBlocksSubtreeFiles(t *tes
 // assertion records it so a future recovery path has to change this test on purpose.
 //
 // Mutation proof: removing the isBlockCommitted branch in tryQuickValidation sends the error to the
-// local-fault branch, which deletes the .subtree file and returns tryNormal=true. Wrapping the
+// local-fault branch, which deletes the .subtree file and returns a local error. Wrapping the
 // exhausted unlock in a ProcessingError instead of a ServiceError fails the transient assertion.
 func TestGapBV056_PostCommitUnlockExhaustedAbortsWithoutRemovingFiles(t *testing.T) {
 	h, _, subtreeRoot, childHash, failing, tryNormal, quickErr := gap056QuickValidate(t, 1_000)
@@ -364,7 +364,7 @@ func (c *gap056AmbiguousAddBlockChain) GetBlockExists(ctx context.Context, hash 
 //
 // Mutation proof: returning the AddBlock error as a plain ProcessingError, without the existence
 // probe, sends it to the local-fault branch, which deletes the .subtree file of the stored block
-// and returns tryNormal=true.
+// and returns a local error.
 func TestGapBV056_AddBlockErrorAfterCommitFinishesTheCommit(t *testing.T) {
 	h, block, subtreeRoot, childHash, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{
 		wrapChain: func(c blockchain.ClientI, _ context.CancelFunc) blockchain.ClientI {
@@ -486,7 +486,7 @@ func TestGapBV056_AddBlockErrorWithTransientProbeFailureFinishesTheCommit(t *tes
 // must find the block stored and finish the commit, not sweep the files of a stored block.
 //
 // Mutation proof: returning the first probe's answer without the recheck sends the error to the
-// local-fault route, which deletes the .subtree file and returns tryNormal=true.
+// local-fault route, which deletes the .subtree file and returns a local error.
 func TestGapBV056_AddBlockErrorWithStaleNotStoredProbeFinishesTheCommit(t *testing.T) {
 	var chain *gap056AmbiguousAddBlockChain
 
@@ -516,7 +516,7 @@ func TestGapBV056_AddBlockErrorWithStaleNotStoredProbeFinishesTheCommit(t *testi
 // .subtree file rather than take the local-fault route.
 //
 // Mutation proof: dropping the ctx.Err() check from the switch in commitBlock sends the error to the
-// local-fault route, which returns tryNormal=true without the block-committed marker.
+// local-fault route, which returns a local error without the block-committed marker.
 func TestGapBV056_AddBlockErrorAfterCtxEndedAbortsWithoutRemovingFiles(t *testing.T) {
 	h, block, subtreeRoot, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{
 		wrapChain: func(c blockchain.ClientI, cancel context.CancelFunc) blockchain.ClientI {

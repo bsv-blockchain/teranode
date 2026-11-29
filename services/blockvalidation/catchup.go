@@ -2962,8 +2962,8 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 		// e.g. a UTXO-store hiccup or block-ID assignment failure), the peer-supplied body
 		// itself is not implicated: only quick validation's own build output is stale.
 		// Deliberately do NOT merge in fetchFreshlyWritten here (bitcoin-sv/teranode#4692): the
-		// retry, normal validation for a block with no reserved id and quick validation for one
-		// that holds it, is meant to REUSE the already-fetched
+		// retry, by quick validation for a block that holds its reserved id or sits on a netting
+		// store below the checkpoint and by normal validation otherwise, is meant to REUSE the already-fetched
 		// FileTypeSubtreeToCheck/FileTypeSubtreeData rather than re-fetch them from a peer —
 		// that reuse is the whole point of catch-up's prefetch phase. Deleting them on a purely
 		// local failure would force a needless re-fetch for a body nothing has accused of being
@@ -3079,8 +3079,9 @@ func mergeFreshlyWritten(sets ...map[chainhash.Hash]map[fileformat.FileType]stru
 
 // removeCatchupSubtreeFiles deletes exactly the peer-supplied subtree blobs THIS attempt itself
 // wrote, type by type, for the block (bitcoin-sv/teranode#4692). Used on BOTH the plain
-// quick-validation failure (before the retry, by normal validation or by quick validation once the
-// block holds its reserved id, which re-creates the files) and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
+// quick-validation failure (before the retry, by quick validation once the block holds its reserved
+// id or on a netting store below the checkpoint and by normal validation otherwise, which
+// re-creates the files) and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
 // full-validation and quick-validation branches, not just a failed quick validation.
 //
 // freshlyWritten restricts deletion to the (hash, fileType) pairs this attempt is known to have
