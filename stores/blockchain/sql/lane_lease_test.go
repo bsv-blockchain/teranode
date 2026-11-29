@@ -753,6 +753,13 @@ func TestOpenLaneLeaseSkipsAnExhaustedLane(t *testing.T) {
 		require.Equal(t, lane.MaxPosition-9, last.First)
 		require.Equal(t, lane.MaxPosition, last.Last, "a grant is capped at the last position")
 
+		// With no position left, the next grant request is refused and records nothing.
+		rows := countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = 0`)
+		r.CurrentLast = last.Last
+		_, _, _, err = s.RenewLaneLease(t.Context(), r)
+		require.ErrorIs(t, err, errors.ErrServiceError)
+		require.Equal(t, rows, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = 0`))
+
 		_, err = s.ReleaseLaneLease(t.Context(), options.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First})
 		require.NoError(t, err)
 

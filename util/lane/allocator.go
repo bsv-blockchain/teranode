@@ -212,7 +212,7 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 
 	for {
 		a.mu.Lock()
-		released, ready, changed := a.released, a.leased && a.next != 0 && a.withinStopLocked(), a.changed
+		released, ready, changed := a.released, a.canTakeLocked() && a.withinStopLocked(), a.changed
 		a.mu.Unlock()
 
 		switch {
@@ -230,6 +230,13 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant before the caller gave up", a.holder, ctx.Err())
 		}
 	}
+}
+
+// canTakeLocked reports whether a take has a position to give: a new one in the current grant, a
+// returned one, or the spare after a used-up grant. A grant is installed only with a lease, and a
+// lease the service closes drops it (next 0).
+func (a *Allocator) canTakeLocked() bool {
+	return a.next != 0 && (a.next <= a.cur.Last || len(a.returned) > 0 || a.hasSpare)
 }
 
 // Close stops the allocator, tries to release its lease with the highest position it gave out, and
@@ -629,7 +636,8 @@ func (a *Allocator) renew(want bool) error {
 	if res.Closed {
 		a.logger.Warnf("[lane] the blockchain service closed the lease of %s on lane %d; opening a new one", a.holder, a.lane)
 
-		a.leased, a.next, a.hasSpare = false, 0, false
+		// The spare goes with the next open, which starts the new lease with none.
+		a.leased, a.next = false, 0
 		a.broadcastLocked()
 
 		return nil

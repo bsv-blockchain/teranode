@@ -467,7 +467,8 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 // on grant 1 to 500 whose request committed 501 to 1,000 and lost the reply: the retry gets 501 to
 // 1,000 again, not 1,001 to 1,500.
 func (s *SQL) repeatedGrant(st laneState, id lane.LeaseID, currentLast uint64) bool {
-	return currentLast != 0 && st.used && st.first == currentLast+1 && s.heldBy(st, id)
+	// A lane with no hand-out has first 0, which no currentLast + 1 is, and no lease.
+	return currentLast != 0 && st.first == currentLast+1 && s.heldBy(st, id)
 }
 
 // heldBy reports whether the hand-out went to lease id.
