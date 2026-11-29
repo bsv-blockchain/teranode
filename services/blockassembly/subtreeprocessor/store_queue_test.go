@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -1215,6 +1216,112 @@ func TestReorgScenario_StoreQueue_ACancelledRequestIsAnsweredCleanedUpAndLeavesN
 	require.True(t, ok)
 	require.Same(t, d.Subtree, third.Subtree)
 	require.Equal(t, uint64(2), seq2, "the cancelled request left no gap in the sequence")
+}
+
+// indexedChainRequest is a chain request whose subtree is distinct for any i, unlike chainRequest's byte seed.
+func indexedChainRequest(t testing.TB, i int) NewSubtreeRequest {
+	t.Helper()
+
+	st, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+
+	var seed [8]byte
+	binary.BigEndian.PutUint64(seed[:], uint64(i)) //nolint:gosec // not negative
+	require.NoError(t, st.AddNode(chainhash.HashH(seed[:]), 1, 100))
+
+	return NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)}
+}
+
+// One Take over a backlog of stale requests cancels them in a constant number of passes over the lists,
+// not one pass per request, and each is cancelled as a single drop would: bytes released, Result and
+// finished settled, cleanup queued, announcement noted, no sequence number used.
+func TestStoreQueue_ATakeOverAStaleBacklogCancelsItInOnePass(t *testing.T) {
+	const total = 300
+
+	probe := indexedChainRequest(t, 0)
+	q := NewStoreQueue(1 << 40) // not at the limit, so marking them stale drops nothing
+
+	items := make([]*storeItem, total)
+	subtrees := make([]*subtreepkg.Subtree, total)
+	cleaned := 0
+
+	for i := range total {
+		req := indexedChainRequest(t, i)
+		req.OnStorageComplete = func() { cleaned++ }
+		items[i] = q.Push(req)
+		subtrees[i] = req.Subtree
+	}
+
+	require.Equal(t, total*StoreRequestBytes(probe), q.Held())
+
+	q.Stale(subtrees...)
+	q.dropPasses = 0
+
+	_, _, ok := q.Take(takeCtx(t, 200*time.Millisecond))
+	require.False(t, ok, "every request is stale, so there is nothing to hand out")
+	require.LessOrEqual(t, q.dropPasses, 2, "the backlog is dropped in a constant number of passes")
+	require.Zero(t, q.Held())
+	require.Zero(t, q.Len())
+
+	for i, it := range items {
+		select {
+		case <-it.finished:
+		default:
+			t.Fatalf("request %d is not finished", i)
+		}
+
+		require.True(t, it.final.Cancelled, "request %d", i)
+		require.True(t, q.wasDropped(it))
+		require.True(t, q.announceWasLost(subtrees[i]), "request %d would have announced", i)
+	}
+
+	for _, cleanup := range q.takeCleanups() {
+		cleanup()
+	}
+
+	require.Equal(t, total, cleaned, "every dropped request's cleanup is handed to the processor")
+
+	q.Push(indexedChainRequest(t, total))
+
+	_, seq, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Zero(t, seq, "the cancelled requests used no sequence number")
+}
+
+// BenchmarkStoreQueueTakeStaleBacklog times one Take that finds only stale requests and cancels them all.
+func BenchmarkStoreQueueTakeStaleBacklog(b *testing.B) {
+	for _, n := range []int{1000, 5000, 20000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			reqs := make([]NewSubtreeRequest, n)
+			subtrees := make([]*subtreepkg.Subtree, n)
+
+			for i := range n {
+				reqs[i] = indexedChainRequest(b, i)
+				subtrees[i] = reqs[i].Subtree
+			}
+
+			// Take cancels the stale requests before it looks at ctx, so a cancelled ctx ends it right after
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+
+				q := NewStoreQueue(1 << 40)
+				for _, req := range reqs {
+					q.Push(req)
+				}
+
+				q.Stale(subtrees...)
+				b.StartTimer()
+
+				q.Take(ctx)
+				require.Zero(b, q.Len())
+			}
+		})
+	}
 }
 
 func TestStoreQueue_ASnapshotIsNeverCancelled(t *testing.T) {
