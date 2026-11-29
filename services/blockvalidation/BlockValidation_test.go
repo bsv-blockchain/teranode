@@ -5527,10 +5527,10 @@ func TestQuickValidateOutpointOnly_GateBounds(t *testing.T) {
 	require.False(t, u.quickValidateOutpointOnly(&model.Block{Height: 150}), "unsupported store keeps it off")
 }
 
-// BenchmarkSetTxMinedStatus times setMined over a stored block of 511 transactions in one subtree,
+// BenchmarkSetTxMinedStatusOneSubtree times setMined over a stored block of 511 transactions in one subtree,
 // each spending its own stored parent: the worker's run for one block, record writes and the block's
 // mined_set write included.
-func BenchmarkSetTxMinedStatus(b *testing.B) {
+func BenchmarkSetTxMinedStatusOneSubtree(b *testing.B) {
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
 	tSettings := test.CreateBaseTestSettings(b)
