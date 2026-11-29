@@ -1,7 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/store_queue.go b/services/blockassembly/subtreeprocessor/store_queue.go
+index 321b0b7a8..34abbd3dc 100644
 --- a/services/blockassembly/subtreeprocessor/store_queue.go
 +++ b/services/blockassembly/subtreeprocessor/store_queue.go
-@@ -380,13 +380,13 @@ func (q *StoreQueue) pickLocked() (it *storeItem, cancelled []*storeItem) {
+@@ -338,13 +338,13 @@ func (q *StoreQueue) pickLocked() (it *storeItem, cancelled []*storeItem) {
  		return nil, nil
  	}
  
@@ -10,9 +11,9 @@ diff --git a/services/blockassembly/subtreeprocessor/store_queue.go b/services/b
  
 -	if it.stale {
 +	if it.stale && false { // mutant: a stale chain request is stored, not cancelled
- 		cancelled = q.dropLocked(func(other *storeItem) bool { return other == it })
+ 		// No request of ready is wanted: drop them all in this pass, not one pass for each. Only the
+ 		// admitted (charged) ones: a stale request that waits is dropped when room is needed.
+ 		cancelled = q.dropLocked(func(other *storeItem) bool { return other.stale && other.charged })
  
  		return nil, append(cancelled, q.admitLocked()...)
  	}
- 
- 	q.ready = removeAt(q.ready, i)

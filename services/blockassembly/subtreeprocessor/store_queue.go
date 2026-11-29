@@ -98,6 +98,8 @@ type StoreQueue struct {
 	// for good, until the stored-prefix watch sends the subtree again (announceWasLost) or it leaves
 	// the chain (retainAnnounceFailed). A movement's end does not clear it.
 	announceFailed map[chainhash.Hash]struct{}
+
+	dropPasses int // dropLocked calls, for tests that pin how often the lists are scanned
 }
 
 // announceState is shared by the outstanding requests of one subtree that a reorg asked to announce:
@@ -384,7 +386,9 @@ func (q *StoreQueue) pickLocked() (it *storeItem, cancelled []*storeItem) {
 	it = q.ready[i]
 
 	if it.stale {
-		cancelled = q.dropLocked(func(other *storeItem) bool { return other == it })
+		// No request of ready is wanted: drop them all in this pass, not one pass for each. Only the
+		// admitted (charged) ones: a stale request that waits is dropped when room is needed.
+		cancelled = q.dropLocked(func(other *storeItem) bool { return other.stale && other.charged })
 
 		return nil, append(cancelled, q.admitLocked()...)
 	}
@@ -454,10 +458,11 @@ func (q *StoreQueue) dropStaleLocked() []*storeItem {
 // dropLocked removes the requests that match and have not been taken, and queues their
 // OnStorageComplete callbacks for the processor (see takeCleanups).
 func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeItem) {
+	q.dropPasses++
+
 	for _, it := range q.ready {
 		if match(it) {
 			q.held -= it.bytes
-			it.charged = false
 		}
 	}
 
@@ -474,6 +479,7 @@ func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeIt
 	for _, it := range dropped {
 		it.done = true
 		it.dropped = true
+		it.charged = false // after the match calls: a pass may match on it
 		it.final = StoreResult{Cancelled: true, Err: errors.NewStorageError("store request dropped: its subtree left the chain")}
 		q.unregisterLocked(it)
 
