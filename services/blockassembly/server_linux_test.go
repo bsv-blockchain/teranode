@@ -589,15 +589,20 @@ func TestRetainedSubtreesSeeAJobHeldAndDeletedBetweenItsTwoReads(t *testing.T) {
 
 	// holdJob and the Delete run on their own goroutine: with the reads under one lock with
 	// holdJob, it cannot start before the reads end, so the wait below runs out.
+	done := make(chan struct{})
+
 	m.ba.afterPinnedRead = func() {
-		done := make(chan struct{})
+		started := make(chan struct{})
 
 		go func() {
 			defer close(done)
 
+			close(started)
 			m.ba.holdJob(hold, id)
 			m.ba.jobStore.Delete(id)
 		}()
+
+		<-started
 
 		select {
 		case <-done:
@@ -608,6 +613,9 @@ func TestRetainedSubtreesSeeAJobHeldAndDeletedBetweenItsTwoReads(t *testing.T) {
 	}
 
 	retained := m.ba.retainedSubtrees()
+
+	// The goroutine can outlive the hook, so wait for it before the hold is released.
+	<-done
 
 	require.Contains(t, retained, job.subtrees[0], "the close would unmap a subtree the request holds")
 }
@@ -622,7 +630,9 @@ func TestHandlersKeepAJobsSubtreesMappedAfterItLeavesTheStore(t *testing.T) {
 		},
 		"SubmitMiningSolution": func(t *testing.T, m *mmapJobServer, id chainhash.Hash) error {
 			solution, err := mining.Mine(t.Context(), m.ba.settings, m.ba.jobStore.Get(id).Value().MiningCandidate, nil)
-			require.NoError(t, err)
+			if err != nil {
+				return err
+			}
 
 			_, err = m.ba.SubmitMiningSolution(t.Context(), &blockassembly_api.SubmitMiningSolutionRequest{
 				Id: id[:], Nonce: solution.Nonce, Time: solution.Time, Version: solution.Version, CoinbaseTx: solution.Coinbase,
