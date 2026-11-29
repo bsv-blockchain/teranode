@@ -260,8 +260,9 @@ func blockIDToUint32(id uint64, blockHash string) (uint32, error) {
 // That id must be the one AssignBlockID returns, and a mismatch is refused here,
 // before any transaction is stamped. StoreBlock refuses most wrong ids too, but only
 // after the transactions are locked and tagged with them. An id the sequence issued
-// whose reservation was swept is refused here as well: AssignBlockID reserves a new id
-// for the hash, and the caller recovers by sending 0 or that new id.
+// whose reservation is gone (a rewind or an id-order drop) is refused here as well:
+// AssignBlockID reserves a new id for the hash, and the caller recovers by sending 0 or
+// that new id.
 // No internal route reaches quick validation holding an id: catch-up builds a fresh
 // block for each fetch, and ProcessBlock builds one per request. So the refusal can
 // only fire on a caller-supplied id, and adopting the reserved id instead would store

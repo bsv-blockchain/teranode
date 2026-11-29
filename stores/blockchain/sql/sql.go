@@ -81,14 +81,16 @@ const errCouldNotCreateBlocksTable = "could not create blocks table"
 // survives in the in-memory L1 cache without a commit. Reservations are normally
 // cleared on commit; the TTL only reclaims L1 entries for blocks that are fetched
 // but never committed. The durable L2 table (block_id_reservations) outlives this
-// TTL and is reclaimed by the age-based sweep below.
+// TTL; the sweep below reclaims a row only once its block is stored.
 const blockIDReservationTTL = 10 * time.Minute
 
 // staleReservationSweepAge is how old a durable block-id reservation (block_id_reservations)
 // must be before reservationSweepLoop may reclaim it, and it reclaims one only when its block is
 // stored. A reservation of a block that is not stored is kept however old it is: quick validation
 // takes it before it writes any of the block's records, so it marks a run that may have stopped
-// part way, and StoreBlock refuses every route but quick validation's commit while it exists.
+// part way. While it exists StoreBlock refuses a valid, non-genesis block stored without an id; a
+// store that passes the reserved id, a store of an invalid block, and a block already stored still
+// go through.
 const staleReservationSweepAge = 1 * time.Hour
 
 // rebuildOffChainSetTimeout bounds the duration of rebuildOffChainSet calls made with
@@ -858,7 +860,7 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 	// block_id_reservations durably backs the in-memory AssignBlockID cache so a
 	// reservation survives the cache TTL, a restart, and a second instance. No FK
 	// to blocks: a reservation exists BEFORE the block row does. Cleared on commit
-	// (StoreBlock) and swept by age (reservationSweepLoop).
+	// (StoreBlock); reservationSweepLoop reclaims an old row only once its block is stored.
 	if _, err := db.Exec(`
       CREATE TABLE IF NOT EXISTS block_id_reservations (
         hash         BYTEA   NOT NULL PRIMARY KEY
@@ -2727,8 +2729,8 @@ func (s *SQL) logShadowCompareTotals() {
 		checks, s.chainCheckShadowAcceptChecks.Load(), shadowRejectSampleRate, s.chainCheckShadowRejectChecks.Load(), s.chainCheckShadowMismatches.Load(), failures)
 }
 
-// reservationSweepInterval is how often reservationSweepLoop reclaims abandoned
-// durable block-id reservations. Frequent relative to staleReservationSweepAge
+// reservationSweepInterval is how often reservationSweepLoop reclaims durable block-id
+// reservations left beside a stored block. Frequent relative to staleReservationSweepAge
 // (1h) is fine — the table is tiny and each sweep is a single indexed DELETE. A
 // var (not const) only so tests can shorten it; production never reassigns it.
 var reservationSweepInterval = 10 * time.Minute

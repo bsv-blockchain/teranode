@@ -304,8 +304,9 @@ func hashString(b []byte) string {
 //
 // Transactions already stamped with the old id keep it, and that id ends with no
 // blocks row. Another process's in-memory copy cannot be reached from here and
-// lapses after blockIDReservationTTL. Best-effort: a failure is logged, and the
-// durable row stays until the block is stored.
+// lapses after blockIDReservationTTL. Best-effort: a failure is logged. The sweep does
+// not remove the row; a later drop or a rewind can, and a valid store of the hash
+// without an id stays refused while it remains.
 func (s *SQL) dropBlockIDReservation(ctx context.Context, blockHash *chainhash.Hash, id uint64) {
 	s.blockIDReservationMu.Lock()
 	defer s.blockIDReservationMu.Unlock()
@@ -315,7 +316,7 @@ func (s *SQL) dropBlockIDReservation(ctx context.Context, blockHash *chainhash.H
 	}
 
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1 AND block_id = $2`, blockHash[:], id); err != nil {
-		s.logger.Warnf("[StoreBlock][%s] failed to drop stale block-id reservation %d, it stays until the block is stored: %v", blockHash.String(), id, err)
+		s.logger.Warnf("[StoreBlock][%s] failed to drop stale block-id reservation %d; a later drop or a rewind can remove it: %v", blockHash.String(), id, err)
 	}
 }
 

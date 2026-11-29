@@ -216,7 +216,8 @@ type Store interface {
 	// If the block's hash is already stored, an id passed with options.WithID is
 	// not checked and StoreBlock returns ErrBlockExists. Otherwise the id must not
 	// be one another stored block has, and must be the one AssignBlockID reserved
-	// for the block's hash. If the reservation is gone (swept by age), the id must
+	// for the block's hash. If the reservation is gone (a rewind, an id-order drop, or an
+	// older build's age sweep), the id must
 	// not be reserved for another hash and must already have been issued by the id
 	// sequence. Otherwise StoreBlock returns a StorageError and writes no row.
 	// Returns: Block ID, height, and any error encountered
