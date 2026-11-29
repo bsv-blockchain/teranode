@@ -365,12 +365,22 @@ func SetMined(t *testing.T, db utxostore.Store) {
 	require.Equal(t, []uint32{124}, resp.BlockIDs)
 	require.Equal(t, []uint32{102}, resp.BlockHeights)
 	require.Equal(t, []int{1}, resp.SubtreeIdxs)
+}
 
-	// A missing record fails the call with ErrTxNotFound, alone and among records that exist. Block
-	// validation tells a record quick validation skipped on purpose by that error (skip_unspendable.go).
+// SetMinedMissingRecord pins that a missing record fails SetMinedMulti with ErrTxNotFound, alone and
+// among records that exist. Block validation tells a record quick validation skipped on purpose by
+// that error (skip_unspendable.go). Pebble skips a missing record instead and is not run here.
+func SetMinedMissingRecord(t *testing.T, db utxostore.Store) {
+	ctx := context.Background()
+
+	// Run after SetMined on the same store, Tx is already there.
+	if _, _, err := db.SpendAndCreate(ctx, Tx, 0, utxostore.WithCreateOnly()); err != nil {
+		require.ErrorIs(t, err, errors.ErrTxExists)
+	}
+
 	missing := chainhash.HashH([]byte("set mined: a transaction with no record"))
 
-	_, err = db.SetMinedMulti(ctx, []*chainhash.Hash{&missing}, utxostore.MinedBlockInfo{BlockID: 125, BlockHeight: 103})
+	_, err := db.SetMinedMulti(ctx, []*chainhash.Hash{&missing}, utxostore.MinedBlockInfo{BlockID: 125, BlockHeight: 103})
 	require.ErrorIs(t, err, errors.ErrTxNotFound)
 
 	_, err = db.SetMinedMulti(ctx, []*chainhash.Hash{TXHash, &missing}, utxostore.MinedBlockInfo{BlockID: 125, BlockHeight: 103})
