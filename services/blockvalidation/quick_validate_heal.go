@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -59,7 +60,7 @@ func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash 
 // per block while this process runs. It does not run once the chain has gone half the UTXO
 // retention past the block, because by then a missing record may be one the pruner deleted after
 // it was spent, and writing it again would bring back spent outputs.
-func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash) (bool, error) {
+func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash, evenWithEveryRecord ...bool) (bool, error) {
 	if _, done := u.quickValidationHealed.Load(*blockHash); done {
 		return false, nil
 	}
@@ -98,11 +99,11 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 	}()
 
 	missing, total, err := u.countMissingRecords(ctx, block)
-	if err != nil || missing == 0 {
+	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
 		return false, err
 	}
 
-	u.logger.Warnf("[setTxMined][%s] %d of the %d records of block %d were never written, as when quick validation stops part way; running its create and spend pass again", blockHash.String(), missing, total, block.Height)
+	u.logger.Warnf("[setTxMined][%s] block %d holds records of a quick validation that stopped part way (%d of %d never written); running its create and spend pass again", blockHash.String(), block.Height, missing, total)
 
 	if err = block.ReleaseSubtreeNodes(nil); err != nil {
 		return false, err
@@ -192,4 +193,63 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 	}
 
 	return missing, len(unresolved), nil
+}
+
+// ancestorQueryRecorder passes CheckBlockIsAncestorOfBlock through and keeps every block id it was
+// asked about. model.UpdateTxMinedStatus asks it about the ids its records carry that are neither
+// the block's own nor a recent ancestor's, so in normal running it is never called.
+type ancestorQueryRecorder struct {
+	client interface {
+		CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
+	}
+
+	mu      sync.Mutex
+	queried map[uint32]struct{}
+}
+
+func (r *ancestorQueryRecorder) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	r.mu.Lock()
+	if r.queried == nil {
+		r.queried = make(map[uint32]struct{}, len(blockIDs))
+	}
+
+	for _, id := range blockIDs {
+		r.queried[id] = struct{}{}
+	}
+	r.mu.Unlock()
+
+	return r.client.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
+}
+
+func (r *ancestorQueryRecorder) ids() []uint32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	ids := make([]uint32, 0, len(r.queried))
+	for id := range r.queried {
+		ids = append(ids, id)
+	}
+
+	return ids
+}
+
+// healIfRecordsNameAnUnstoredBlock runs the heal when a record of the block carries an id no stored
+// block holds. Quick validation tags its records with the id it reserved and stores the block under
+// that id, so such an id means a run that stopped part way, before another route stored the block or
+// during an earlier heal. Its records can all exist with their inputs unspent, which no missing
+// record would show. ids are the ones setMined's slow path asked about, empty in normal running.
+func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) error {
+	for _, id := range ids {
+		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
+			continue
+		} else if !errors.Is(err, errors.ErrBlockNotFound) {
+			return err
+		}
+
+		_, err := u.healIncompleteQuickValidation(ctx, blockHash, true)
+
+		return err
+	}
+
+	return nil
 }

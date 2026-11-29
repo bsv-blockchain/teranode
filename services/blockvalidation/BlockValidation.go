@@ -1890,6 +1890,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		return errors.NewServiceError("[setTxMined][%s] failed to get block header ids", blockHash.String())
 	}
 
+	// Records quick validation wrote carry the id it reserved; queried keeps the ids the slow path
+	// asks about, so a stored block whose records name an id no block holds is found below.
+	queried := &ancestorQueryRecorder{client: u.blockchainClient}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		ctx,
@@ -1900,7 +1904,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		ids[0],
 		ids[0:], // recent ancestor block IDs - older blocks checked via blockchain client
 		onLongestChain,
-		u.blockchainClient, // blockchain client for slow-path checks of older block IDs
+		queried, // blockchain client for slow-path checks of older block IDs
 		unsetMined...,
 	)); err != nil {
 		// check whether we got already mined errors and mark the block as invalid
@@ -1927,6 +1931,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// a possible improvement, not a requirement, and is left out of this change.
 	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
 		u.logger.Warnf("[setTxMined][%s] failed closing subtrees after setting mined: %v", block.Hash().String(), releaseErr)
+	}
+
+	if len(unsetMined) == 0 || !unsetMined[0] {
+		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
+			return err
+		}
 	}
 
 	// update block mined_set to true, but only if the block's mined_set generation is still

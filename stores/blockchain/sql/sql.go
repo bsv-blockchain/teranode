@@ -509,8 +509,8 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		go s.backgroundRefreshLoop()
 	}
 
-	// Always reclaim abandoned durable block-id reservations: the table is written
-	// regardless of useInMemoryChainCheck, so its sweep must run regardless too.
+	// Always run the reservation sweep, which reclaims an old reservation beside a stored block: the
+	// table is written regardless of useInMemoryChainCheck, so its sweep must run regardless too.
 	go s.reservationSweepLoop(reservationSweepInterval)
 
 	// Every node reads on_main_chain, so the repair of a failed write to it runs on

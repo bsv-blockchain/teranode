@@ -83,12 +83,20 @@ func (c *countingBlockchainClient) assignCount() int {
 	return c.assigns
 }
 
+// preBindUtxoStore is the UTXO store a preBindHarness works on: the store interface plus the
+// one-transaction Create and Spend that the SQL and Aerospike stores both have.
+type preBindUtxoStore interface {
+	utxo.Store
+	Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error)
+	Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error)
+}
+
 // preBindHarness is a BlockValidation over real stores.
 type preBindHarness struct {
 	t            *testing.T
 	ctx          context.Context
 	bv           *BlockValidation
-	utxoStore    *sql.Store
+	utxoStore    preBindUtxoStore
 	subtreeStore blob.Store
 	chain        *countingBlockchainClient
 	genesisHash  *chainhash.Hash
