@@ -322,6 +322,9 @@ type BlockValidation struct {
 	// blocksCurrentlyValidating tracks blocks being validated to prevent concurrent validation
 	blocksCurrentlyValidating *txmap.SyncedMap[chainhash.Hash, *validationResult]
 
+	// writeGate lets one validation at a time, quick or full, write a block's UTXO records.
+	writeGate blockWriteGate
+
 	// validationDoneHooks, when set, run once a block's validation result is published. They
 	// classify the children held behind a block validated outside the queue and wake the priority
 	// queue, which otherwise releases those children only on an unrelated queue event.
@@ -2187,6 +2190,15 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 		// Use context-aware logger for trace correlation
 		ctxLogger := u.logger.WithTraceContext(ctx)
+
+		// Wait for a quick validation of this block to finish before checking whether it is
+		// stored, so this validation never writes records beside one (blockWriteGate).
+		release, gateErr := u.writeGate.acquire(ctx, *blockHash)
+		if gateErr != nil {
+			return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
+		}
+
+		defer release()
 
 		// Check if block already exists to prevent duplicate validation (unless revalidating)
 		if !opts.IsRevalidation {
