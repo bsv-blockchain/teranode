@@ -4,16 +4,17 @@ import "time"
 
 // CapGrant is where one lane's positions older than a height end, while the chain tip does not fall:
 // block assembly's restart window starts at it (the lanes design, "Job two: block assembly's
-// restart"). It is the grant two before the lane's first grant handed out at or above the height,
-// because every position of a grant is taken before the grant two after it is asked for (Allocator).
+// restart"). It is the grant two before the lane's first grant handed out at or above the height, or
+// the lane's second-newest grant when every grant is below the height, because every position of a
+// grant is taken before the grant two after it is asked for (Allocator).
 // After the tip falls (an invalidated block, or a reorg to a lower tip), a position below First can
 // have been taken at or above the height: in an older grant whose recorded height is at or above a
 // newer one's, or while the tip stood above the height and then fell back, which no grant records.
 type CapGrant struct {
 	Lane uint8
 	// First is that grant's first position in the lane, unpacked: while the chain tip does not fall,
-	// positions below it are older than the height. 0 when the lane has no such grant, so none is
-	// taken to be.
+	// positions below it are older than the height. 0 when that grant does not exist, as in a lane of
+	// one or two grants, so nothing is taken to be below the cap.
 	First uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
 	// newer ones, or on all of the lane's grants when First is 0.

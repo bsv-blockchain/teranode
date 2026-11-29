@@ -307,7 +307,7 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneCapGrantsRequest names the height the grants must be handed out at or above.
+// GetLaneCapGrantsRequest names the cap height. Each lane's grant returned is two before its first hand-out at or above it, or its second-newest when every hand-out is below it, so a grant's own height can be below the request's.
 message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }

@@ -557,7 +557,8 @@ func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGr
 	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
 
 	for _, g := range resp.GetGrants() {
-		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition {
+		// First 0 is a lane that caps nothing (lane.CapGrant).
+		if g.GetLane() > lane.MaxLane || g.GetFirst() > lane.MaxPosition {
 			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
 		}
 
