@@ -148,6 +148,11 @@ func (s *Server) waitForBlockMinedStatus(ctx context.Context, blockHash *chainha
 		// dashboard instead of only the rarer one.
 		s.logger.Warnf("Skipping pruning for block %s: mined_set wait timeout or error: %v", blockHash, err)
 		prunerSkipped.WithLabelValues("mined_set_timeout").Inc()
+
+		// The block stays unmarked past the wait, so blob deletion must not take its subtree
+		// files by height, nor those of any other block still unmarked.
+		s.unminedHold.raise()
+
 		return false
 	}
 

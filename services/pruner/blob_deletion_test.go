@@ -13,6 +13,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
@@ -547,6 +548,24 @@ func TestBlobDeletionIdempotency(t *testing.T) {
 type blobDeletionServiceClient struct {
 	*blockchain.Mock
 	service *blockchain.Blockchain
+	store   *blockchainsql.SQL
+}
+
+// GetBlocksMinedNotSet and ScheduleBlobDeletion go to the store behind the service, which is
+// what the service itself does for them.
+func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
+	return c.store.GetBlocksMinedNotSet(ctx)
+}
+
+func (c *blobDeletionServiceClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	id, err := c.store.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+		BlobKey:        blobKey,
+		FileType:       fileType,
+		StoreType:      int32(storeType),
+		DeleteAtHeight: deleteAtHeight,
+	})
+
+	return id, err == nil, err
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
@@ -616,7 +635,7 @@ func newBlobDeletionServiceHarness(t testing.TB, blobStores map[storetypes.BlobS
 		logger:               logger,
 		settings:             tSettings,
 		blobStores:           blobStores,
-		blockchainClient:     &blobDeletionServiceClient{Mock: &blockchain.Mock{}, service: bcServer},
+		blockchainClient:     &blobDeletionServiceClient{Mock: &blockchain.Mock{}, service: bcServer, store: sqlStore},
 		blobDeletionObserver: observer,
 	}
 
@@ -977,5 +996,138 @@ func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
 		b.StartTimer()
 
 		server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+	}
+}
+
+// TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks pins what a mined_set wait timeout leads to.
+// Blob deletion keeps the subtree files of every block still unmarked, not only the one waited for,
+// by moving their deletion forward, and deletes the rest as before. Once marked, a block's files go
+// at the moved height, and the hold is lowered.
+func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
+	tests := []struct {
+		name   string
+		raised bool
+	}{
+		{name: "after a timeout the unmarked blocks' files are kept", raised: true},
+		{name: "with no timeout files go by height as before", raised: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := memory.New()
+			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
+
+			genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
+			require.NoError(t, err)
+			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, genesis.Hash(), nil))
+
+			// The block waited for, a later block nobody waited for, both unmarked, and a marked one.
+			waited, waitedSubtree := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
+			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false)
+			_, markedSubtree := storeBlockWithSubtree(t, sqlStore, store, notWaited.Hash(), 3, true)
+
+			if tt.raised {
+				server.unminedHold.raise()
+			}
+
+			const passHeight = uint32(20)
+
+			server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
+			_, err = observer.waitFor(5 * time.Second)
+			require.NoError(t, err)
+
+			requireSubtreeFiles(t, store, markedSubtree, false, "a marked block's files go by height")
+			requireSubtreeFiles(t, store, waitedSubtree, tt.raised, "the files of the block waited for")
+			requireSubtreeFiles(t, store, notWaitedSubtree, tt.raised, "the files of an unmarked block nobody waited for")
+
+			if !tt.raised {
+				return
+			}
+
+			retention := max(server.settings.GetSubtreeValidationBlockHeightRetention(), 1)
+
+			due, err := sqlStore.GetPendingBlobDeletions(ctx, passHeight+retention, 100)
+			require.NoError(t, err)
+			require.Len(t, due, 2*len(subtreeFileTypes), "each kept file is due again one retention later")
+
+			for _, d := range due {
+				require.Equal(t, passHeight+retention, d.DeleteAtHeight)
+			}
+
+			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, waited.Hash(), nil))
+			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, notWaited.Hash(), nil))
+
+			server.processBlobDeletionsAtHeight(passHeight+retention, chainhash.Hash{})
+			_, err = observer.waitFor(5 * time.Second)
+			require.NoError(t, err)
+
+			requireSubtreeFiles(t, store, waitedSubtree, false, "a block marked since goes at its moved height")
+			requireSubtreeFiles(t, store, notWaitedSubtree, false, "a block marked since goes at its moved height")
+
+			_, holding := server.unminedHold.pending()
+			require.False(t, holding, "no unmarked block is left, so the hold is lowered")
+		})
+	}
+}
+
+// subtreeFileTypes are the files storeBlockWithSubtree writes for a block's subtree.
+var subtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
+
+// storeBlockWithSubtree stores a block at height on prev with one subtree, subtrees_set true and
+// mined_set as given, and writes the subtree's files due for deletion at height 3.
+func storeBlockWithSubtree(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, prev *chainhash.Hash, height uint32, mined bool) (*model.Block, chainhash.Hash) {
+	t.Helper()
+
+	ctx := context.Background()
+	subtreeHash := chainhash.HashH([]byte(fmt.Sprintf("subtree of block %d", height)))
+	merkle := chainhash.HashH([]byte(fmt.Sprintf("block %d", height)))
+
+	genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	block := &model.Block{
+		Header: &model.BlockHeader{
+			Version:        1,
+			Timestamp:      1296688602 + height*600,
+			HashPrevBlock:  prev,
+			HashMerkleRoot: &merkle,
+			Bits:           genesis.Bits,
+		},
+		Height:           height,
+		TransactionCount: 1,
+		Subtrees:         []*chainhash.Hash{&subtreeHash},
+	}
+
+	_, _, err = sqlStore.StoreBlock(ctx, block, "test_peer")
+	require.NoError(t, err)
+	require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, block.Hash()))
+
+	if mined {
+		require.NoError(t, sqlStore.SetBlockMinedSet(ctx, block.Hash(), nil))
+	}
+
+	for _, fileType := range subtreeFileTypes {
+		require.NoError(t, store.Set(ctx, subtreeHash[:], fileType, []byte("subtree file")))
+
+		_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+			BlobKey:        subtreeHash[:],
+			FileType:       string(fileType),
+			StoreType:      int32(storetypes.SUBTREESTORE),
+			DeleteAtHeight: 3,
+		})
+		require.NoError(t, err)
+	}
+
+	return block, subtreeHash
+}
+
+func requireSubtreeFiles(t *testing.T, store blob.Store, subtreeHash chainhash.Hash, want bool, msg string) {
+	t.Helper()
+
+	for _, fileType := range subtreeFileTypes {
+		exists, err := store.Exists(context.Background(), subtreeHash[:], fileType)
+		require.NoError(t, err)
+		require.Equal(t, want, exists, "%s: %s", msg, fileType)
 	}
 }
