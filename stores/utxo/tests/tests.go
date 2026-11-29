@@ -365,6 +365,16 @@ func SetMined(t *testing.T, db utxostore.Store) {
 	require.Equal(t, []uint32{124}, resp.BlockIDs)
 	require.Equal(t, []uint32{102}, resp.BlockHeights)
 	require.Equal(t, []int{1}, resp.SubtreeIdxs)
+
+	// A missing record fails the call with ErrTxNotFound, alone and among records that exist. Block
+	// validation tells a record quick validation skipped on purpose by that error (skip_unspendable.go).
+	missing := chainhash.HashH([]byte("set mined: a transaction with no record"))
+
+	_, err = db.SetMinedMulti(ctx, []*chainhash.Hash{&missing}, utxostore.MinedBlockInfo{BlockID: 125, BlockHeight: 103})
+	require.ErrorIs(t, err, errors.ErrTxNotFound)
+
+	_, err = db.SetMinedMulti(ctx, []*chainhash.Hash{TXHash, &missing}, utxostore.MinedBlockInfo{BlockID: 125, BlockHeight: 103})
+	require.ErrorIs(t, err, errors.ErrTxNotFound)
 }
 
 func Conflicting(t *testing.T, db utxostore.Store) {

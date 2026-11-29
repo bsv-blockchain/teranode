@@ -1,0 +1,132 @@
+package blockvalidation
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/jarcoal/httpmock"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+// TestSetTxMinedStatus_FetchesMissingSubtree marks a block whose subtree and subtree data files the
+// pruner deleted: setMined fetches them from a teranode peer, checks them and uses them. A body with
+// the wrong hash is refused, no peer is struck, and a legacy peer, which has no URL, is passed over.
+func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
+	const (
+		goodURL = "http://good-peer:8090/api/v1"
+		badURL  = "http://bad-peer:8090/api/v1"
+	)
+
+	good := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-subtree"), DataHubURL: goodURL}
+	bad := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-wrong-subtree"), DataHubURL: badURL}
+	legacy := &p2p.PeerInfo{ID: peer.ID("legacy-peer-without-a-data-hub")}
+
+	tests := []struct {
+		name    string
+		peers   []*p2p.PeerInfo
+		wantErr bool
+	}{
+		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
+		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
+		{name: "a legacy peer is passed over", peers: []*p2p.PeerInfo{legacy, good}},
+		{name: "only a body with the wrong hash leaves the block unmarked", peers: []*p2p.PeerInfo{bad}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newSetMinedFixture(t, 10, 2)
+			subtreeHash := f.subtree.RootHash()
+
+			subtreeData, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
+			require.NoError(t, err)
+
+			// The pruner took both files by height.
+			require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
+			require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData))
+
+			nodes := make([]byte, 0, len(f.subtree.Nodes)*chainhash.HashSize)
+			for _, node := range f.subtree.Nodes {
+				nodes = append(nodes, node.Hash[:]...)
+			}
+
+			// The wrong body is a well-formed node list in another order, so it hashes to another root.
+			wrong := make([]byte, 0, len(nodes))
+			for i := len(f.subtree.Nodes) - 1; i >= 0; i-- {
+				wrong = append(wrong, f.subtree.Nodes[i].Hash[:]...)
+			}
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			t.Cleanup(httpmock.DeactivateAndReset)
+
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", badURL, subtreeHash), httpmock.NewBytesResponder(200, wrong))
+
+			p2pClient := &subtreeAttributionP2PClient{peers: tt.peers}
+			f.bv.subtreeRecovery = &peerSubtreeRecovery{server: &Server{
+				logger:           f.bv.logger,
+				settings:         f.bv.settings,
+				subtreeStore:     f.subtreeStore,
+				blockchainClient: f.blockchainClient,
+				p2pClient:        p2pClient,
+			}}
+
+			err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+
+			require.Empty(t, p2pClient.struck(), "a peer is never struck for a subtree it could not serve")
+
+			mined, minedErr := f.blockchainClient.GetBlockIsMined(ctx, f.block.Hash())
+			require.NoError(t, minedErr)
+
+			stored, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck)
+			require.NoError(t, existsErr)
+
+			if tt.wantErr {
+				require.Error(t, err)
+				require.False(t, mined)
+				require.False(t, stored, "a body that does not hash to the subtree is never stored")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, mined)
+			require.True(t, stored, "the fetched subtree is stored as FileTypeSubtreeToCheck")
+
+			dataStored, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
+			require.NoError(t, existsErr)
+			require.True(t, dataStored, "the subtree data, needed to judge the skipped records, is fetched too")
+		})
+	}
+}
+
+// TestPeerSubtreeRecovery_DeleteAtHeight pins the height a recovered file is kept until: the
+// retention counted from the best height, since the block's own height may already be passed.
+func TestPeerSubtreeRecovery_DeleteAtHeight(t *testing.T) {
+	f := newSetMinedFixture(t, 1, 0)
+
+	blockchainClient := &blockchain.Mock{}
+	blockchainClient.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
+	t.Cleanup(func() { blockchainClient.AssertExpectations(t) })
+
+	recovery := &peerSubtreeRecovery{server: &Server{settings: f.bv.settings, blockchainClient: blockchainClient}}
+	retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+
+	dah, err := recovery.deleteAtHeight(context.Background(), &model.Block{Height: 100})
+	require.NoError(t, err)
+	require.Equal(t, 500+retention, dah)
+
+	dah, err = recovery.deleteAtHeight(context.Background(), &model.Block{Height: 900})
+	require.NoError(t, err)
+	require.Equal(t, 900+retention, dah)
+}

@@ -547,13 +547,16 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 
 // fetchAndStoreSubtree fetches and stores only the subtree (for subtreeToCheck)
 func (u *Server) fetchAndStoreSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) (*subtreepkg.Subtree, error) {
+	return u.fetchAndStoreSubtreeUntil(ctx, block, subtreeHash, peerID, baseURL, bypassCache, freshness, block.Height+u.settings.GetSubtreeValidationBlockHeightRetention())
+}
+
+// fetchAndStoreSubtreeUntil is fetchAndStoreSubtree writing the file with delete-at height dah.
+func (u *Server) fetchAndStoreSubtreeUntil(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness, dah uint32) (*subtreepkg.Subtree, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "fetchAndStoreSubtree",
 		tracing.WithParentStat(u.stats),
 		// tracing.WithDebugLogMessage(u.logger, "[catchup:fetchAndStoreSubtree] fetching subtree for %s", subtreeHash.String()),
 	)
 	defer deferFn()
-
-	dah := block.Height + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	// Check if we already have the subtree, under either FileTypeSubtreeToCheck
 	// (peer-fetched, pending validation) or FileTypeSubtree (already validated).
@@ -936,14 +939,18 @@ func subtreeDataFetchTimeout(tSettings *settings.Settings) time.Duration {
 
 // fetchAndStoreSubtreeData fetches and stores only the subtreeData
 func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
-	subtree *subtreepkg.Subtree, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) (err error) {
+	subtree *subtreepkg.Subtree, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) error {
+	return u.fetchAndStoreSubtreeDataUntil(ctx, block, subtreeHash, subtree, peerID, baseURL, bypassCache, freshness, block.Height+u.settings.GetSubtreeValidationBlockHeightRetention())
+}
+
+// fetchAndStoreSubtreeDataUntil is fetchAndStoreSubtreeData writing the file with delete-at height dah.
+func (u *Server) fetchAndStoreSubtreeDataUntil(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
+	subtree *subtreepkg.Subtree, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness, dah uint32) (err error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "fetchAndStoreSubtreeData",
 		tracing.WithParentStat(u.stats),
 		tracing.WithDebugLogMessage(u.logger, "[catchup:fetchAndStoreSubtreeData][%s] Fetching subtree data from peer %s (%s) for subtree %s", block.Hash().String(), peerID, baseURL, subtreeHash.String()),
 	)
 	defer deferFn()
-
-	dah := block.Height + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	// Check if we already have the subtreeData
 	subtreeDataExists, err := u.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)

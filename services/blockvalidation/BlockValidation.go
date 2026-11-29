@@ -296,6 +296,11 @@ type BlockValidation struct {
 	// variadic opts like p2pClient.
 	blockAssemblyClient blockassembly.ClientI
 
+	// subtreeRecovery fetches a stored block's subtree files from teranode peers when setMined
+	// finds them gone from the subtree store. Optional and may be nil; wired through
+	// NewBlockValidation's variadic opts like p2pClient.
+	subtreeRecovery subtreeRecovery
+
 	// setMinedDisabled leaves the mined status of blocks to another BlockValidation
 	// on the same stores (see NoSetMined): nothing is queued for this instance's
 	// setMined worker. Set from NewBlockValidation's variadic opts.
@@ -608,6 +613,10 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 
 		if _, ok := o.(NoSetMined); ok {
 			bv.setMinedDisabled = true
+		}
+
+		if c, ok := o.(subtreeRecovery); ok {
+			bv.subtreeRecovery = c
 		}
 	}
 
@@ -1861,8 +1870,17 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			}
 		}()
 	} else {
-		// All subtrees should already be available for fully processed blocks
+		// All subtrees should already be available for fully processed blocks. When one is gone,
+		// it is fetched from a peer and the load is tried once more.
 		_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+		if err != nil && errors.Is(err, errors.ErrNotFound) && u.subtreeRecovery != nil {
+			if recoverErr := u.recoverMissingSubtrees(ctx, block); recoverErr != nil {
+				return errors.NewProcessingError("[setTxMined][%s] subtrees of the block are missing and could not be fetched from a peer", block.Hash().String(), recoverErr)
+			}
+
+			_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+		}
+
 		if err != nil {
 			return errors.NewProcessingError("[setTxMined][%s] failed to get subtrees from block", block.Hash().String(), err)
 		}
@@ -1886,7 +1904,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		ctx,
 		u.logger,
 		u.settings,
-		u.utxoStore,
+		u.minedStatusStore(block, len(unsetMined) > 0 && unsetMined[0]),
 		block,
 		ids[0],
 		ids[0:], // recent ancestor block IDs - older blocks checked via blockchain client

@@ -2,7 +2,9 @@ package blockvalidation
 
 import (
 	"context"
+	"fmt"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +49,8 @@ type setMinedFixture struct {
 // block at height 1 is below the checkpoint and quick validation would skip the UTXO lock.
 const setMinedFixtureCheckpoint = 1000
 
+var setMinedFixtureCount atomic.Uint64
+
 func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixture {
 	tb.Helper()
 
@@ -63,13 +67,17 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixt
 	params.Checkpoints = []chaincfg.Checkpoint{{Height: setMinedFixtureCheckpoint, Hash: &chainhash.Hash{0x01}}}
 	tSettings.ChainCfgParams = &params
 
-	blockChainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	// Each fixture gets its own databases: the transactions are built from fixed parents, so a
+	// shared in-memory database would already hold them.
+	fixtureID := setMinedFixtureCount.Add(1)
+
+	blockChainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory", Path: fmt.Sprintf("/setmined_chain_%d", fixtureID)}, tSettings)
 	require.NoError(tb, err)
 
 	blockchainClient, err := blockchain.NewLocalClient(logger, tSettings, blockChainStore, nil, nil)
 	require.NoError(tb, err)
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///setmined_fixture")
+	utxoStoreURL, err := url.Parse(fmt.Sprintf("sqlitememory:///setmined_utxo_%d", fixtureID))
 	require.NoError(tb, err)
 
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
