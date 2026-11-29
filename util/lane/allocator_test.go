@@ -374,6 +374,20 @@ func TestAllocatorGetsTheSameGrantAfterALostReply(t *testing.T) {
 	}
 }
 
+// noReopenLeases refuses every open once noOpen is set, so a closed lease stays closed.
+type noReopenLeases struct {
+	*fakeLeases
+	noOpen atomic.Bool
+}
+
+func (n *noReopenLeases) OpenLaneLease(ctx context.Context, holder string) (LeaseID, Grant, error) {
+	if n.noOpen.Load() {
+		return LeaseID{}, Grant{}, errors.NewServiceUnavailableError("no lane free")
+	}
+
+	return n.fakeLeases.OpenLaneLease(ctx, holder)
+}
+
 // AwaitGrant returns once a lease and a grant are held, and fails within its bound when none comes,
 // when the caller gives up, and after Close.
 func TestAllocatorAwaitGrant(t *testing.T) {
@@ -427,6 +441,25 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 
 		next(t, a) // used up
 		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+
+		_, err := a.Next(ctx) // leaves the used-up grant, so no grant is current
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
+	})
+
+	t.Run("lease closed", func(t *testing.T) {
+		src := &noReopenLeases{fakeLeases: newFakeLeases(10)}
+		a := newTestAllocator(t, src, quiet, nil)
+
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+		src.noOpen.Store(true)
+		src.closeAll()
+		require.NoError(t, a.renew(false), "the service answers that the lease is closed")
+
+		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable, "the closed lease's grant is no use")
 	})
 
 	t.Run("grant used up, spare held", func(t *testing.T) {
