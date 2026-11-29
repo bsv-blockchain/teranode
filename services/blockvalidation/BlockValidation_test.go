@@ -4270,9 +4270,8 @@ func TestDeriveBlockHeight(t *testing.T) {
 
 // buildBlockWithReservedID builds a valid block at height 1 holding a coinbase and one
 // child transaction, stores both transactions unmined in txMetaStore and the subtree in
-// subtreeStore, and reserves the block's id the way quick validation does before it can
-// fall through to full validation. The returned block carries that reserved id (1 on a
-// fresh store).
+// subtreeStore, and reserves the block's id the way quick validation does. The returned
+// block carries that reserved id (1 on a fresh store), as a ProcessBlock caller can send it.
 func buildBlockWithReservedID(ctx context.Context, t *testing.T, tSettings *settings.Settings, blockchainClient blockchain.ClientI, txMetaStore utxostore.Store, subtreeStore blob.Store) (block *model.Block, coinbaseTx, childTx *bt.Tx) {
 	t.Helper()
 
@@ -4416,9 +4415,8 @@ func TestBlockValidation_SetMined_UpdatesTxMeta(t *testing.T) {
 }
 
 // TestBlockValidation_ReservedBlockIDStillTagsTransactions covers a block that reaches full
-// validation already holding a block id: catch-up's quick validation reserves one and then
-// falls through to full validation on a local failure, and a ProcessBlock caller can send
-// one. Full validation must store the block under that id but leave mined_set false, so the
+// validation already holding a block id, which a ProcessBlock caller can send. Full
+// validation must store the block under that id but leave mined_set false, so the
 // setMinedChan worker tags its transactions and runs the post-storage double-spend check.
 // Storing it with mined_set true made the worker skip the block, and the child transaction
 // was never tagged. The test makes no direct setTxMinedStatus call: the worker has to do it.

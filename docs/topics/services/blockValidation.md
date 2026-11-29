@@ -575,7 +575,7 @@ During catch-up, `tryQuickValidation()` in `services/blockvalidation/catchup.go`
 - **Incomplete Block** (`ERR_BLOCK_INCOMPLETE`, e.g. no coinbase): Catch-up from this peer aborts. Fetched subtree files are kept for reuse
 - **Corrupt Body** (`ERR_BLOCK_CORRUPT`): The catch-up peer is penalised, every subtree file this attempt wrote (fetched and built) is removed, and catch-up aborts so the block is re-downloaded. Normal validation is not run on the same body
 - **Local Blob That Does Not Match Its Key and Could Not Be Deleted**: Catch-up aborts without falling back to normal validation and without a ban score. This attempt's own `.subtree` files are removed
-- **Any Other Failure**, including a mismatching local blob that was deleted: This attempt's own `.subtree` files are removed, and the block falls back to normal validation, which reuses the fetched `.subtreeToCheck` and `.subtreeData`
+- **Any Other Failure**, including a mismatching local blob that was deleted: This attempt's own `.subtree` files are removed. A block that does not yet hold a reserved id falls back to normal validation, which reuses the fetched `.subtreeToCheck` and `.subtreeData`. A block that holds one returns a local error, and quick validation retries it, because the failed run may have written part of its records
 
 The removal is attempted only once this block's queued subtree writes have settled, and it is skipped if the catch-up context is cancelled first. In the corrupt and could-not-be-deleted cases a failed removal is logged and the verdict stands. In the last case a failed removal is returned instead, so catch-up aborts rather than falling back to normal validation.
 

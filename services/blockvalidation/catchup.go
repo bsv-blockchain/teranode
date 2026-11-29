@@ -2961,13 +2961,14 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 		// Since the quick validation failed for a LOCAL reason (not corrupt, not incomplete —
 		// e.g. a UTXO-store hiccup or block-ID assignment failure), the peer-supplied body
 		// itself is not implicated: only quick validation's own build output is stale.
-		// Deliberately do NOT merge in fetchFreshlyWritten here (bitcoin-sv/teranode#4692):
-		// normal validation, which this falls through to, is meant to REUSE the already-fetched
+		// Deliberately do NOT merge in fetchFreshlyWritten here (bitcoin-sv/teranode#4692): the
+		// retry, normal validation for a block with no reserved id and quick validation for one
+		// that holds it, is meant to REUSE the already-fetched
 		// FileTypeSubtreeToCheck/FileTypeSubtreeData rather than re-fetch them from a peer —
 		// that reuse is the whole point of catch-up's prefetch phase. Deleting them on a purely
 		// local failure would force a needless re-fetch for a body nothing has accused of being
-		// bad. Clearing quick validation's own FileTypeSubtree is still correct: normal
-		// validation rebuilds it fresh via its own path regardless.
+		// bad. Clearing quick validation's own FileTypeSubtree is still correct: either retry
+		// rebuilds it.
 		select {
 		case <-waitDone:
 			if delErr := u.removeCatchupSubtreeFiles(ctx, catchupCtx, freshlyWritten); delErr != nil {
@@ -3078,8 +3079,8 @@ func mergeFreshlyWritten(sets ...map[chainhash.Hash]map[fileformat.FileType]stru
 
 // removeCatchupSubtreeFiles deletes exactly the peer-supplied subtree blobs THIS attempt itself
 // wrote, type by type, for the block (bitcoin-sv/teranode#4692). Used on BOTH the plain
-// quick-validation failure (before falling back to normal validation, which re-creates the files)
-// and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
+// quick-validation failure (before the retry, by normal validation or by quick validation once the
+// block holds its reserved id, which re-creates the files) and the corrupt-body path (which aborts for a fresh re-download from another peer) — on both the
 // full-validation and quick-validation branches, not just a failed quick validation.
 //
 // freshlyWritten restricts deletion to the (hash, fileType) pairs this attempt is known to have

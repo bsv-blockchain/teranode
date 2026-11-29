@@ -2118,9 +2118,9 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 // buildAddBlockOpts returns AddBlock options for a peer block, stored by full validation or by
 // optimistic mining.
 //
-// A block can reach full validation already holding an id: catch-up's quick validation
-// reserves one through AssignBlockID before it can fail locally and fall through here, and a
-// ProcessBlock caller can send one. The block is stored under that id, because its
+// A block can reach full validation already holding an id when a ProcessBlock caller sends one.
+// Catch-up's quick validation reserves one too, but a local failure after that is retried by quick
+// validation and does not fall through here. The block is stored under that id, because its
 // transactions may already carry it and the store refuses any other id for a reserved hash.
 //
 // mined_set is never set here. Full validation does not tag the block's transactions as

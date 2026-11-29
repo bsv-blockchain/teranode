@@ -422,9 +422,9 @@ func TestGapBV056_AddBlockErrorWithFailedProbeAbortsWithoutRemovingFiles(t *test
 	require.True(t, created.Locked, "no recovery path unlocks a stored block's outputs once the probe retries are exhausted")
 }
 
-// TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute pins the unchanged route: AddBlock fails,
-// the probe and its recheck both say the block is not stored and ctx is live, so the error stays a
-// local fault. The attempt's .subtree file is swept and catch-up falls through to normal validation.
+// TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute: AddBlock fails and the probe and its
+// recheck say the block is not stored, so the error stays a local fault and the .subtree file is
+// swept. The block holds its reserved id, so quick validation retries it.
 func TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute(t *testing.T) {
 	var chain *gap056AmbiguousAddBlockChain
 
