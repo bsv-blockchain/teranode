@@ -40,7 +40,9 @@ type ListFilters struct {
 }
 
 func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (int64, error) {
-	insertQuery := `
+	// RETURNING gives the row's own id whether it was inserted or updated. LastInsertId did not:
+	// SQLite leaves it at the connection's last insert when the upsert updates.
+	query := `
         INSERT INTO scheduled_blob_deletions
             (blob_key, file_type, store_type, delete_at_height)
         VALUES ($1, $2, $3, $4)
@@ -49,24 +51,13 @@ func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (i
             delete_at_height = EXCLUDED.delete_at_height,
             retry_count = 0,
             last_retry_at = NULL
+        RETURNING id
     `
 
-	result, err := s.db.ExecContext(ctx, insertQuery,
-		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
-	if err != nil {
-		return 0, errors.NewStorageError("failed to schedule blob deletion", err)
-	}
+	var id int64
 
-	id, err := result.LastInsertId()
-	if err != nil || id == 0 {
-		selectQuery := `
-            SELECT id FROM scheduled_blob_deletions
-            WHERE blob_key = $1 AND file_type = $2 AND store_type = $3
-        `
-		err = s.db.QueryRowContext(ctx, selectQuery, req.BlobKey, req.FileType, req.StoreType).Scan(&id)
-		if err != nil {
-			return 0, errors.NewStorageError("failed to retrieve blob deletion id", err)
-		}
+	if err := s.db.QueryRowContext(ctx, query, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight).Scan(&id); err != nil {
+		return 0, errors.NewStorageError("failed to schedule blob deletion", err)
 	}
 
 	return id, nil

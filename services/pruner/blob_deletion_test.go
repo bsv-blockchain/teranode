@@ -25,6 +25,7 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -549,6 +550,15 @@ type blobDeletionServiceClient struct {
 	*blockchain.Mock
 	service *blockchain.Blockchain
 	store   *blockchainsql.SQL
+
+	// beforeSchedule, when set, runs before each ScheduleBlobDeletion, to land a concurrent write.
+	beforeSchedule func(blobKey []byte, fileType string)
+}
+
+func (c *blobDeletionServiceClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	err := c.store.CancelBlobDeletion(ctx, blobKey, fileType, int32(storeType))
+
+	return err == nil, err
 }
 
 // GetBlocksMinedNotSet and ScheduleBlobDeletion go to the store behind the service, which is
@@ -558,6 +568,10 @@ func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([
 }
 
 func (c *blobDeletionServiceClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	if c.beforeSchedule != nil {
+		c.beforeSchedule(blobKey, fileType)
+	}
+
 	id, err := c.store.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
 		BlobKey:        blobKey,
 		FileType:       fileType,
@@ -999,10 +1013,9 @@ func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
 	}
 }
 
-// TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks pins what a mined_set wait timeout leads to.
-// Blob deletion keeps the subtree files of every block still unmarked, not only the one waited for,
-// by moving their deletion forward, and deletes the rest as before. Once marked, a block's files go
-// at the moved height, and the hold is lowered.
+// TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks: after a mined_set wait timeout, blob deletion
+// moves the deletion of every unmarked block's subtree files forward and deletes the rest as before.
+// Once marked, a block's files go at the moved height and the hold is lowered.
 func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1094,6 +1107,64 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			_, holding := server.unminedHold.pending()
 			require.False(t, holding, "no unmarked block is left, so the hold is lowered")
 		})
+	}
+}
+
+// TestBlobDeletion_HeldFileMadePermanentStaysPermanent lands the block persister's cancel between
+// the pass acquiring a held row and moving it. Moving would put the row back; it is cancelled again,
+// so the file stays permanent.
+func TestBlobDeletion_HeldFileMadePermanentStaysPermanent(t *testing.T) {
+	ctx := context.Background()
+	store := memory.New()
+	server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
+
+	genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+	require.NoError(t, sqlStore.SetBlockMinedSet(ctx, genesis.Hash(), nil))
+
+	_, subtreeHash := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
+
+	client := server.blockchainClient.(*blobDeletionServiceClient)
+	client.beforeSchedule = func(blobKey []byte, fileType string) {
+		require.NoError(t, sqlStore.CancelBlobDeletion(ctx, blobKey, fileType, int32(storetypes.SUBTREESTORE)))
+	}
+
+	server.unminedHold.raise()
+	server.processBlobDeletionsAtHeight(20, chainhash.Hash{})
+	_, err = observer.waitFor(5 * time.Second)
+	require.NoError(t, err)
+
+	requireSubtreeFiles(t, store, subtreeHash, true, "a held file made permanent meanwhile")
+
+	_, total, err := sqlStore.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+	require.NoError(t, err)
+	require.Zero(t, total, "no deletion is left for a file the persister made permanent")
+}
+
+// TestUnminedSubtreeHolds_BlockAtPassHeight pins the boundary of the hold: an unmarked block at the
+// pass height keeps it raised, and one above the pass height lowers it while still being held.
+func TestUnminedSubtreeHolds_BlockAtPassHeight(t *testing.T) {
+	const passHeight = uint32(20)
+
+	for _, tt := range []struct {
+		height  uint32
+		holding bool
+	}{{height: passHeight, holding: true}, {height: passHeight + 1, holding: false}} {
+		subtreeHash := chainhash.HashH([]byte("subtree"))
+
+		blockchainClient := &blockchain.Mock{}
+		blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{{Height: tt.height, Subtrees: []*chainhash.Hash{&subtreeHash}}}, nil)
+		t.Cleanup(func() { blockchainClient.AssertExpectations(t) })
+
+		server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), blockchainClient: blockchainClient}
+		server.unminedHold.raise()
+
+		holds, err := server.unminedSubtreeHolds(context.Background(), passHeight)
+		require.NoError(t, err)
+		require.Contains(t, holds, subtreeHash)
+
+		_, holding := server.unminedHold.pending()
+		require.Equal(t, tt.holding, holding, "unmarked block at height %d", tt.height)
 	}
 }
 
