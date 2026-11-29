@@ -1072,9 +1072,9 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	return f
 }
 
-// dropReservation drops the block's id reservation, as the age sweep does. Legacy's full validation
-// can store the block first only then: StoreBlock refuses a block with no id while quick validation
-// holds its reservation.
+// dropReservation clears the block's id reservation, the durable row and this process's copy.
+// bsv-blockchain/teranode#2372 makes StoreBlock refuse a block with no id while its reservation is
+// held, so full validation stores the block first only once the reservation is gone.
 func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
 	t.Helper()
 
