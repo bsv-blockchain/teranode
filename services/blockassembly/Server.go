@@ -1318,6 +1318,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
 			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
 			// keeps it from being queued
+			outcome.toRetry()
 			select {
 			case subtreeRetryChan <- &subtreeRetrySend{
 				subtreeHash:    *subtree.RootHash(),
