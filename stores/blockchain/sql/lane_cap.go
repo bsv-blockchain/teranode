@@ -20,7 +20,7 @@ const capGrantPage = 256
 const laneCapGrantSQL = `SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 ORDER BY first DESC LIMIT $3`
 
 // LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
-// lane's positions are older than height, by lane (laneCapGrant).
+// lane's positions are older than height while its grant heights do not fall, by lane (laneCapGrant).
 func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	var out []lane.CapGrant
 

@@ -493,7 +493,7 @@ type Store interface {
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
 
 	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
-	// lane's positions are older than height (lane.CapGrant), by lane: where block assembly's restart
+	// lane's positions are older than height while its grant heights do not fall (lane.CapGrant), by lane: where block assembly's restart
 	// window starts.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 

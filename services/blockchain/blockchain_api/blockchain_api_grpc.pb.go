@@ -188,7 +188,7 @@ type BlockchainAPIClient interface {
 	ReleaseLaneLease(ctx context.Context, in *ReleaseLaneLeaseRequest, opts ...grpc.CallOption) (*ReleaseLaneLeaseResponse, error)
 	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
 	GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error)
-	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while its grant heights do not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
@@ -1115,7 +1115,7 @@ type BlockchainAPIServer interface {
 	ReleaseLaneLease(context.Context, *ReleaseLaneLeaseRequest) (*ReleaseLaneLeaseResponse, error)
 	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
 	GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error)
-	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while its grant heights do not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error)

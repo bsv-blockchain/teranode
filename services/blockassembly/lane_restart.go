@@ -77,7 +77,8 @@ const (
 	// row the index holds or below the lane's floor.
 	laneRecMinedRow   = "mined_row"
 	laneRecMinedFloor = "mined_floor"
-	// laneRecCapped: unmined, below its lane's cap grant, so created before the cap.
+	// laneRecCapped: unmined, below its lane's cap grant, so created before the cap while the lane's
+	// grant heights did not fall.
 	laneRecCapped = "capped"
 	// laneRecConflicting: a double-spend's loser.
 	laneRecConflicting = "conflicting"

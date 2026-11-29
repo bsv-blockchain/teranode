@@ -422,9 +422,10 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		t.Cleanup(func() { close(src.gate) })
 
 		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
-		next(t, a)
-		next(t, a) // used up, and the spare request waits on the gate
+		next(t, a) // half used, and the spare request waits on the gate
+		require.NoError(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), "the grant's last position is still there")
 
+		next(t, a) // used up
 		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
 	})
 

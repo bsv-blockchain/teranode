@@ -2,7 +2,7 @@ package lane
 
 import "time"
 
-// CapGrant is where one lane's positions older than a height end: block assembly's restart window
+// CapGrant is where one lane's positions older than a height end, while its grant heights do not fall: block assembly's restart window
 // starts at it (the lanes design, "Job two: block assembly's restart"). It is the grant two before
 // the lane's first grant handed out at or above the height, because every position of a grant is
 // taken before the grant two after it is asked for (Allocator), which makes positions below it older

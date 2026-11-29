@@ -117,7 +117,7 @@ type ClientI interface {
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
 	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
-	// lane's positions are older than height (lane.CapGrant), by lane. Block assembly's restart dry run
+	// lane's positions are older than height while its grant heights do not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 

@@ -611,7 +611,7 @@ func (x *GetLaneCapGrantsRequest) GetHeight() uint32 {
 	return 0
 }
 
-// LaneCapGrant is where one lane's positions older than the requested height end (lane.CapGrant).
+// LaneCapGrant is where one lane's positions older than the requested height end, while its grant heights do not fall (lane.CapGrant).
 type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`

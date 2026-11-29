@@ -127,7 +127,7 @@ service BlockchainAPI {
   // GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
   rpc GetLaneMapRows(GetLaneMapRowsRequest) returns (GetLaneMapRowsResponse) {}
 
-  // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height (block assembly's restart window, utxostore_laneMigration shadow).
+  // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while its grant heights do not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
   // GetBestBlockHeader retrieves the header of the current best block.
@@ -312,7 +312,7 @@ message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }
 
-// LaneCapGrant is where one lane's positions older than the requested height end (lane.CapGrant).
+// LaneCapGrant is where one lane's positions older than the requested height end, while its grant heights do not fall (lane.CapGrant).
 message LaneCapGrant {
   uint32 lane = 1;
   uint64 first = 2;          // positions below it, unpacked, are older than the height while grant heights rise; 0 for none
