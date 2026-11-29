@@ -566,7 +566,7 @@ func (x *GetLaneMapRowsResponse) GetRows() []*LaneMapRow {
 	return nil
 }
 
-// GetLaneCapGrantsRequest names the cap height. Each lane's grant returned is two before its first hand-out at or above it, or its second-newest when every hand-out is below it, so a grant's own height can be below the request's.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. Where it does not, the lane is returned with first 0.
 type GetLaneCapGrantsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"`
@@ -616,8 +616,8 @@ type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
 	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, are older than the height while the chain tip does not fall; 0 for none
-	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on that grant and the lane's newer ones
-	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same grants, Unix nanoseconds on the database's clock
+	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when first is 0
+	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

@@ -441,7 +441,7 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	grants, err := deps.grants(ctx, capHeight)
 	if err != nil {
 		res.outcome = runOutcome(ctx, laneRunError)
-		deps.logger.Warnf("[laneRestart] reading the lane grants at or above height %d: %v", capHeight, err)
+		deps.logger.Warnf("[laneRestart] reading the lane cap grants for height %d: %v", capHeight, err)
 
 		return res
 	}

@@ -307,7 +307,7 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneCapGrantsRequest names the cap height. Each lane's grant returned is two before its first hand-out at or above it, or its second-newest when every hand-out is below it, so a grant's own height can be below the request's.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. Where it does not, the lane is returned with first 0.
 message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }
@@ -316,8 +316,8 @@ message GetLaneCapGrantsRequest {
 message LaneCapGrant {
   uint32 lane = 1;
   uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 0 for none
-  uint32 height = 3;         // the lowest chain tip recorded on that grant and the lane's newer ones
-  int64 handed_at_nanos = 4; // the earliest time recorded on the same grants, Unix nanoseconds on the database's clock
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when first is 0
+  int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 
 // GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.

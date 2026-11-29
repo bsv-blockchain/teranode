@@ -13,8 +13,8 @@ import "time"
 type CapGrant struct {
 	Lane uint8
 	// First is that grant's first position in the lane, unpacked: while the chain tip does not fall,
-	// positions below it are older than the height. 0 when that grant does not exist, as in a lane of
-	// one or two grants, so nothing is taken to be below the cap.
+	// positions below it are older than the height. 0 when that grant does not exist, so nothing is
+	// taken to be below the cap.
 	First uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
 	// newer ones, or on all of the lane's grants when First is 0.
