@@ -193,9 +193,8 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	require.NoError(t, err)
 
 	alloc := lane.NewAllocator(td.BlockchainClient, "second-process@test", lane.Timings{
-		Renew:         td.Settings.BlockChain.LaneLeaseRenewInterval,
-		Stop:          td.Settings.BlockChain.LaneLeaseStopAfter,
-		GrantDuration: td.Settings.BlockChain.LaneGrantDuration,
+		Renew: td.Settings.BlockChain.LaneLeaseRenewInterval,
+		Stop:  td.Settings.BlockChain.LaneLeaseStopAfter,
 	}, td.Logger)
 	defer func() { require.NoError(t, alloc.Close()) }()
 

@@ -25,10 +25,10 @@ const laneHandoutLockID int64 = 7_265_726_102
 // laneHandoutMu serialises hand-outs on SQLite, where one process owns the file.
 var laneHandoutMu sync.Mutex
 
-// openLeaseAttemptHook, when set, runs at the end of each OpenLaneLease attempt, inside its
-// transaction. It is nil in production. Tests set it to make an attempt commit and then report a
-// retriable error, as a lost COMMIT reply would.
-var openLeaseAttemptHook func(tx *sql.Tx) error
+// openLeaseAttemptHook and renewLeaseAttemptHook, when set, run at the end of each OpenLaneLease
+// or granting RenewLaneLease attempt, inside its transaction. They are nil in production. Tests set
+// them to make an attempt commit and then report a retriable error, as a lost COMMIT reply would.
+var openLeaseAttemptHook, renewLeaseAttemptHook func(tx *sql.Tx) error
 
 // laneState is the latest hand-out in one lane.
 type laneState struct {
@@ -56,37 +56,17 @@ const (
 //
 // A lease is one process's claim on one lane. lane_lease holds one row per lane, updated in place:
 // the lane's current lease or its last one, with its times and no positions. lane_handout gets one
-// row per grant, never updated, and deleted only when its holder gives it back unused (below);
-// lane_close gets one insert-only row per ended lease. Each grant in a
+// insert-only row per grant, and lane_close one insert-only row per ended lease. Each grant in a
 // lane starts one above the lane's newest hand-out, whoever held it, so two leases on one lane can
-// never hand out the same position, even when one outlives its close. The service holds nothing
-// between calls: a holder reports a grant's final number (its settles pair) on the request after it
-// leaves the grant, and that request's row records it.
+// never hand out the same position, even when one outlives its close, and a lane's rows rise in
+// order of first by time, which LaneCapGrants relies on.
 //
-// One grant starts lower: when the request's settles pair settles the lane's newest hand-out, which
-// is the requesting lease's own, the grant starts one above the pair's last taken position
-// (continues). The newest hand-out's untaken tail then holds no row's gap. Its row keeps its
-// original last, so a lane's hand-out rows can overlap: a position belongs to the row with the
-// highest first at or below it, and every position a row hands out lies above every position an
-// earlier row gave out that may carry a record.
-//
-// A spare can stand between the newest hand-out and the grant it should continue: the holder asks
-// for its spare at half a grant, so the spare starts above that grant's last position. If the grant
-// then ages out with an unused tail, the holder gives the spare back on its next grant request. When
-// the spare is still the lane's newest hand-out, the requesting lease's own, and the request's pair
-// continues the hand-out below it, the spare's row is deleted in the same transaction and the grant
-// continues that hand-out (givesBack). The holder never took a position from the spare, so no record
-// carries one, and rows stay in order of first by time, which LaneCapGrants relies on.
-// Any settles pair the spare carried is first copied to lane_settlement, with its original lease
-// and acknowledgement time, so deleting the spare cannot erase another grant's final number.
-//
-// Not every hand-out is settled. A grant nobody used gets no settles pair: the spare held at a
-// release, a grant the holder refused, and a grant whose reply was lost. A lost reply happens when
-// the service commits the grant but the holder's call times out or the connection drops: the holder
-// retries with the same settles pair and gets the next grant, so two hand-out rows carry that pair
-// and the first is never installed and never settled. Positions stay unique, because the retry
-// starts above it: the retry's pair no longer settles the newest hand-out, so it cannot continue.
-// A reader of settles pairs must take a hand-out no pair names as possibly unused.
+// A grant request names the last position of the holder's current grant. When the lane's newest
+// hand-out is the requesting lease's own and starts right after that position, the request is a
+// repeat of one whose reply was lost, and it gets that hand-out back instead of a new one
+// (repeatedGrant). So a lost reply leaves no hand-out nobody uses, and a holder's rows follow one
+// another with no gap. The settles columns of lane_handout and lane_close, and lane_settlement, are
+// no longer written.
 //
 // Times are on the database clock, so a sweep run from any blockchain pod judges every lease by
 // the same clock. Closing is one conditional UPDATE from open to closed, and only the caller whose
@@ -141,7 +121,7 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 			return err
 		}
 
-		grant, err = s.recordGrant(ctx, tx, id, chosen, min(req.GrantMin, settings.MaxLaneGrant), req.Holder, req.Height, lane.Settles{}, 0)
+		grant, err = s.recordGrant(ctx, tx, id, chosen, min(req.GrantMin, settings.MaxLaneGrant), req.Holder, req.Height, 0)
 		if err != nil {
 			return err
 		}
@@ -167,10 +147,9 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 
 // RenewLaneLease records a renewal at the database's now. With WantGrant it also records the next
 // grant, targeting Rate × GrantDuration and at least GrantMin, capped by settings.MaxLaneGrant and
-// the positions remaining in the lane, with the request's settles pair on its hand-out row. When
-// that pair settles the lane's newest hand-out, the grant starts right after its last taken
-// position (continues). A lease
-// that is closed, or is not the lane's current one, gets closed = true and nothing is written.
+// the positions remaining in the lane, or returns the one a lost reply never delivered
+// (repeatedGrant). A lease that is closed, or is not the lane's current one, gets closed = true and
+// nothing is written.
 func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, closed bool, err error) {
 	if req.WantGrant && req.GrantMin == 0 {
 		return lane.Grant{}, false, false, errors.NewInvalidArgumentError("lane grant size must be at least 1")
@@ -195,12 +174,16 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 			return nil
 		}
 
-		grant, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.Settles, req.GiveBack)
+		grant, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast)
 		if err != nil {
 			return err
 		}
 
 		granted = true
+
+		if renewLeaseAttemptHook != nil {
+			return renewLeaseAttemptHook(tx)
+		}
 
 		return nil
 	})
@@ -211,9 +194,8 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 	return grant, granted, closed, nil
 }
 
-// ReleaseLaneLease closes a lease cleanly and records the highest position its holder gave out that
-// may carry a record, which is below the last position it took when positions at the top came back
-// unwritten. It reports alreadyClosed when the lease was closed before, and then writes nothing.
+// ReleaseLaneLease closes a lease cleanly and records the highest position its holder gave out. It
+// reports alreadyClosed when the lease was closed before, and then writes nothing.
 func (s *SQL) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease) (alreadyClosed bool, err error) {
 	err = s.leaseTx(ctx, false, func(tx *sql.Tx) error {
 		res, err := s.laneExec(ctx, tx, releaseLeaseSQL,
@@ -230,7 +212,7 @@ func (s *SQL) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease
 		}
 
 		if _, err = s.laneExec(ctx, tx, cleanCloseSQL,
-			s.leaseParam(req.Lease), int(req.Lane), closeClean, lane.ToSigned(req.LastTaken), settlesFirst(req.Settles), settlesLastTaken(req.Settles),
+			s.leaseParam(req.Lease), int(req.Lane), closeClean, lane.ToSigned(req.LastTaken),
 		); err != nil {
 			return errors.NewStorageError("could not record the lane lease close", err)
 		}
@@ -285,8 +267,7 @@ func (s *SQL) leaseTx(ctx context.Context, grants bool, fn func(tx *sql.Tx) erro
 
 // closeStale is the sweep's statement. The staleness test sits in the UPDATE itself, so a renewal
 // that commits while the sweep waits for the row is seen, and that lease stays open. A lapsed close
-// records the lease's newest hand-out as its last position, and no settles pair: the holder never
-// reported one.
+// records the lease's newest hand-out as its last position.
 func (s *SQL) closeStale(ctx context.Context, tx *sql.Tx, closeAfter time.Duration) (int, error) {
 	var (
 		rows *sql.Rows
@@ -437,42 +418,21 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx) (uint8, error) {
 }
 
 // recordGrant records the lane's next grant: size positions starting one above the lane's newest
-// hand-out, or, when the settles pair settles that newest hand-out (continues reports when), one
-// above the pair's last taken position. When the holder gives back the newest hand-out, an unused
-// spare, and the pair settles the hand-out below it (givesBack reports when), the spare's row is
-// deleted and the grant starts one above the pair's last taken position. An open passes no pair, so
-// it never continues. It runs under the hand-out lock.
-func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, settles lane.Settles, giveBack uint64) (lane.Grant, error) {
+// hand-out. A request repeated after a lost reply gets the hand-out that reply carried instead
+// (repeatedGrant); an open passes currentLast 0, which never repeats. It runs under the hand-out lock.
+func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast uint64) (lane.Grant, error) {
 	st, err := readLaneState(ctx, tx, l)
 	if err != nil {
 		return lane.Grant{}, err
 	}
 
-	back, err := s.givesBack(ctx, tx, l, st, id, settles, giveBack)
-	if err != nil {
-		return lane.Grant{}, err
+	if s.repeatedGrant(st, id, currentLast) {
+		return lane.Grant{Lane: l, First: st.first, Last: st.last}, nil
 	}
 
 	first := lane.FirstPosition
 
-	switch {
-	case back:
-		if _, err = tx.ExecContext(ctx, `
-			INSERT INTO lane_settlement (lane, settles_first, settles_last_taken, lease_id, settled_at)
-			SELECT lane, settles_first, settles_last_taken, lease_id, handed_at FROM lane_handout
-			WHERE lane = $1 AND first = $2 AND settles_first IS NOT NULL
-			ON CONFLICT (lane, settles_first, settles_last_taken) DO NOTHING`, int(l), lane.ToSigned(st.first)); err != nil {
-			return lane.Grant{}, errors.NewStorageError("could not preserve the lane hand-out's settles pair", err)
-		}
-
-		if _, err = tx.ExecContext(ctx, `DELETE FROM lane_handout WHERE lane = $1 AND first = $2`, int(l), lane.ToSigned(st.first)); err != nil {
-			return lane.Grant{}, errors.NewStorageError("could not drop the lane hand-out given back", err)
-		}
-
-		first = settles.LastTaken + 1
-	case s.continues(st, id, settles):
-		first = settles.LastTaken + 1
-	case st.used:
+	if st.used {
 		if st.exhausted {
 			return lane.Grant{}, errors.NewServiceError("lane %d has no positions left", l)
 		}
@@ -492,7 +452,7 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 	}
 
 	if _, err = s.laneExec(ctx, tx, recordGrantSQL,
-		int(l), lane.ToSigned(first), lane.ToSigned(last), holder, int64(height), s.leaseParam(id), settlesFirst(settles), settlesLastTaken(settles),
+		int(l), lane.ToSigned(first), lane.ToSigned(last), holder, int64(height), s.leaseParam(id),
 	); err != nil {
 		return lane.Grant{}, errors.NewStorageError("could not record the lane grant", err)
 	}
@@ -500,44 +460,15 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 	return lane.Grant{Lane: l, First: first, Last: last}, nil
 }
 
-// continues reports whether a grant request's settles pair lets its grant start right after the
-// pair's last taken position, inside the lane's newest hand-out rather than above it. That holds
-// when the pair settles the newest hand-out, the hand-out is the requesting lease's own, and the
-// pair stops short of its last position. A holder gives positions out of a grant in order and
-// settles below any it got back unused, so no position above the last taken one carries a record,
-// and no other lease holds the lane: no position goes to two records. Take a lane whose newest
-// hand-out is 1 to 10,000, aged out after 288 were taken: the next grant starts at 289, not 10,001.
-// A pair for an older grant, as when the holder has moved to a spare, or from a reply the holder
-// never got, starts above the newest hand-out as before.
-// A lane with no hand-out reads first 0, which no pair names.
-func (s *SQL) continues(st laneState, id lane.LeaseID, settles lane.Settles) bool {
-	if settles.First != st.first || settles.LastTaken < st.first || settles.LastTaken >= st.last {
-		return false
-	}
-
-	return s.heldBy(st, id)
-}
-
-// givesBack reports whether a grant request gives back the lane's newest hand-out so its grant can
-// continue the hand-out below it. That holds when giveBack names the newest hand-out, it is the
-// requesting lease's own, and the settles pair continues the hand-out right below it. The holder
-// sends giveBack only for a spare it never took from, so no record carries a position of it. Take
-// grant 5161 to 15160 aged out at 10258 with spare 15161 to 29920 unused: the spare's row goes and
-// the next grant starts at 10259. A retry whose first attempt committed finds that grant newest, not
-// the spare, and gets a grant above it as before.
-func (s *SQL) givesBack(ctx context.Context, tx *sql.Tx, l uint8, st laneState, id lane.LeaseID, settles lane.Settles, giveBack uint64) (bool, error) {
-	// A lane with no hand-out, or no giveBack, fails here too: its first never matches, or heldBy
-	// finds no lease.
-	if st.first != giveBack || !s.heldBy(st, id) {
-		return false, nil
-	}
-
-	below, err := readHandoutBelow(ctx, tx, l, st.first)
-	if err != nil {
-		return false, err
-	}
-
-	return s.continues(below, id, settles), nil
+// repeatedGrant reports whether a grant request repeats one that already recorded its grant: the
+// lane's newest hand-out is the requesting lease's own and starts right after currentLast, the last
+// position of the holder's current grant. A holder has one grant request in flight and asks only
+// while it holds no spare, so such a hand-out is one whose reply it never got: a retry after a lost
+// reply, or RetryTx running the transaction again after a commit whose reply was lost. Take a holder
+// on grant 1 to 500 whose request committed 501 to 1,000 and lost the reply: the retry gets 501 to
+// 1,000 again, not 1,001 to 1,500.
+func (s *SQL) repeatedGrant(st laneState, id lane.LeaseID, currentLast uint64) bool {
+	return currentLast != 0 && st.used && st.first == currentLast+1 && s.heldBy(st, id)
 }
 
 // heldBy reports whether the hand-out went to lease id.
@@ -612,11 +543,11 @@ var (
 	}
 	cleanCloseSQL = engineSQL{
 		postgres: `
-			INSERT INTO lane_close (lease_id, lane, kind, last, settles_first, settles_last_taken, closed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`,
+			INSERT INTO lane_close (lease_id, lane, kind, last, closed_at)
+			VALUES ($1, $2, $3, $4, clock_timestamp())`,
 		sqlite: `
-			INSERT INTO lane_close (lease_id, lane, kind, last, settles_first, settles_last_taken, closed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, strftime('%Y-%m-%d %H:%M:%f', 'now'))`,
+			INSERT INTO lane_close (lease_id, lane, kind, last, closed_at)
+			VALUES ($1, $2, $3, $4, strftime('%Y-%m-%d %H:%M:%f', 'now'))`,
 	}
 	// closeStaleSQL takes the close time as $1: microseconds on Postgres, an SQLite date modifier
 	// on SQLite.
@@ -644,11 +575,11 @@ var (
 	}
 	recordGrantSQL = engineSQL{
 		postgres: `
-			INSERT INTO lane_handout (lane, first, last, holder, height, handed_at, lease_id, settles_first, settles_last_taken)
-			VALUES ($1, $2, $3, $4, $5, clock_timestamp(), $6, $7, $8)`,
+			INSERT INTO lane_handout (lane, first, last, holder, height, handed_at, lease_id)
+			VALUES ($1, $2, $3, $4, $5, clock_timestamp(), $6)`,
 		sqlite: `
-			INSERT INTO lane_handout (lane, first, last, holder, height, handed_at, lease_id, settles_first, settles_last_taken)
-			VALUES ($1, $2, $3, $4, $5, strftime('%Y-%m-%d %H:%M:%f', 'now'), $6, $7, $8)`,
+			INSERT INTO lane_handout (lane, first, last, holder, height, handed_at, lease_id)
+			VALUES ($1, $2, $3, $4, $5, strftime('%Y-%m-%d %H:%M:%f', 'now'), $6)`,
 	}
 )
 
@@ -664,18 +595,6 @@ func (s *SQL) leaseParam(id lane.LeaseID) any {
 // sqliteOffset is an SQLite date modifier that moves a time by d, to the millisecond.
 func sqliteOffset(d time.Duration) string {
 	return fmt.Sprintf("%+.3f seconds", d.Seconds())
-}
-
-func nullPosition(p uint64) sql.NullInt64 {
-	return sql.NullInt64{Int64: lane.ToSigned(p), Valid: p != 0}
-}
-
-func settlesFirst(st lane.Settles) sql.NullInt64 {
-	return nullPosition(st.First)
-}
-
-func settlesLastTaken(st lane.Settles) sql.NullInt64 {
-	return sql.NullInt64{Int64: lane.ToSigned(st.LastTaken), Valid: st.First != 0}
 }
 
 func leaseError(msg string, err error) error {

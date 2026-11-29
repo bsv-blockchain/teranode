@@ -2,7 +2,6 @@ package sql
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
@@ -19,64 +18,96 @@ func recordTestGrant(t *testing.T, s *SQL, l uint8, first, last uint64, height u
 	tx, err := s.db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 
-	_, err = s.laneExec(ctx, tx, recordGrantSQL, int(l), lane.ToSigned(first), lane.ToSigned(last), "test", int64(height), nil,
-		sql.NullInt64{}, sql.NullInt64{})
+	_, err = s.laneExec(ctx, tx, recordGrantSQL, int(l), lane.ToSigned(first), lane.ToSigned(last), "test", int64(height), nil)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 }
 
-// Each lane's first grant at or above the height is found by walking the lane's grants down its
-// primary key, across pages; a lane whose grants are all older has none.
+// A lane's cap grant is the grant two before its first grant at or above the height, found by
+// walking the lane's grants down its primary key, across pages. Its height and time are the lowest
+// of every grant read, and a lane with no hand-out has none.
 func TestLaneCapGrants(t *testing.T) {
-	runLaneHandoutTests(t, "first grant at or above the height", func(t *testing.T, s *SQL) {
-		// lane 1: grants at heights 90 to 105; the first at or above 100 starts at 2,001
-		for i, h := range []uint32{90, 95, 100, 105} {
-			recordTestGrant(t, s, 1, uint64(i)*1_000+1, uint64(i+1)*1_000, h)
+	runLaneHandoutTests(t, "two grants before the first at or above the height", func(t *testing.T, s *SQL) {
+		const capHeight = 100
+
+		// heights of each lane's grants, oldest first, and the index of the grant that is the cap
+		// grant, -1 when the lane has no grant two before the first at or above the height
+		lanes := map[uint8]struct {
+			heights    []uint32
+			capIdx     int
+			wantHeight uint32
+			why        string
+		}{
+			1:   {[]uint32{80, 90, 95, 100, 105}, 1, 90, "rising heights: 95 is the first below, 90 the grant before it"},
+			2:   {[]uint32{80, 85, 90}, 1, 85, "the newest is below the height: the second newest caps"},
+			3:   {[]uint32{200}, -1, 200, "one grant above the height"},
+			4:   {[]uint32{50}, -1, 50, "one grant below the height"},
+			5:   {[]uint32{90, 105}, -1, 90, "two grants, the first below: nothing before it"},
+			6:   {[]uint32{105, 110}, -1, 105, "two grants above the height"},
+			7:   {[]uint32{130, 60, 140, 150}, 0, 60, "the tip fell: the lowest height read is the grant below, not the cap grant's"},
+			8:   {[]uint32{100, 105, 110}, -1, 100, "every grant at or above the height"},
+			255: {[]uint32{150}, -1, 150, "the last lane"},
 		}
 
-		// lane 2: only an idle grant older than the cap
-		recordTestGrant(t, s, 2, 1, 10_000, 50)
+		// lane 9: more grants than one page of the walk. Heights are 55 to 354, so the 255 newest
+		// are at or above the height, the first below is the last of the first page, and the cap
+		// grant, height 98, is the first of the second.
+		const longLane = 9
 
-		// lane 3: more grants than one page of the walk, heights 1 to 600
-		for i := range 600 {
-			recordTestGrant(t, s, 3, uint64(i)*10+1, uint64(i+1)*10, uint32(i+1))
+		long := make([]uint32, 300)
+		for i := range long {
+			long[i] = uint32(i + 55)
 		}
 
-		// lane 4: every grant above the height, so its oldest
-		recordTestGrant(t, s, 4, 1, 100, 200)
-		recordTestGrant(t, s, 4, 101, 200, 201)
+		lanes[longLane] = struct {
+			heights    []uint32
+			capIdx     int
+			wantHeight uint32
+			why        string
+		}{long, 43, 98, "the cap grant is on the second page"}
 
-		// lane 255, the last lane
-		recordTestGrant(t, s, 255, 1, 50, 150)
+		firstOf := func(i int) uint64 { return uint64(i)*1_000 + 1 }
 
-		got, err := s.LaneCapGrants(context.Background(), 100)
+		for l, c := range lanes {
+			for i, h := range c.heights {
+				recordTestGrant(t, s, l, firstOf(i), uint64(i+1)*1_000, h)
+			}
+		}
+
+		// lane 10 has no hand-out at all
+
+		got, err := s.LaneCapGrants(context.Background(), capHeight)
 		require.NoError(t, err)
-		require.Len(t, got, 4)
-		require.Equal(t, uint8(255), got[3].Lane)
+		require.Len(t, got, len(lanes), "a lane with no hand-out is absent")
 
-		require.Equal(t, uint8(1), got[0].Lane)
-		require.Equal(t, uint64(2_001), got[0].First)
-		require.Equal(t, uint32(100), got[0].Height)
-		require.WithinDuration(t, time.Now(), got[0].HandedAt, time.Hour)
+		for _, g := range got {
+			c, ok := lanes[g.Lane]
+			require.True(t, ok, "lane %d", g.Lane)
 
-		require.Equal(t, uint8(3), got[1].Lane)
-		require.Equal(t, uint64(991), got[1].First, "lane 3's grant at height 100")
-		require.Equal(t, uint32(100), got[1].Height)
+			wantFirst, handedIdx := uint64(0), 0
+			if c.capIdx >= 0 {
+				wantFirst, handedIdx = firstOf(c.capIdx), c.capIdx
+			}
 
-		require.Equal(t, uint8(4), got[2].Lane)
-		require.Equal(t, uint64(1), got[2].First)
+			var handedAt time.Time
 
-		require.True(t, got[0].Below(lane.Pack(1, 2_000)))
-		require.False(t, got[0].Below(lane.Pack(1, 2_001)))
+			require.NoError(t, s.db.QueryRowContext(context.Background(),
+				`SELECT handed_at FROM lane_handout WHERE lane = $1 AND first = $2`, int(g.Lane), lane.ToSigned(firstOf(handedIdx))).Scan(&handedAt))
 
-		none, err := s.LaneCapGrants(context.Background(), 1_000)
-		require.NoError(t, err)
-		require.Empty(t, none)
+			require.Equal(t, wantFirst, g.First, c.why)
+			require.Equal(t, c.wantHeight, g.Height, c.why)
+			require.True(t, handedAt.Equal(g.HandedAt), "%s: the time is the oldest grant read", c.why)
+		}
+
+		require.True(t, got[0].Below(lane.Pack(1, 1_000)))
+		require.False(t, got[0].Below(lane.Pack(1, 1_001)))
+		require.False(t, got[2].Below(lane.Pack(3, 1)), "First 0 caps nothing")
+		require.Equal(t, uint8(255), got[len(got)-1].Lane)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		_, err = s.LaneCapGrants(ctx, 100)
+		_, err = s.LaneCapGrants(ctx, capHeight)
 		require.Error(t, err, "a read that cannot run")
 	})
 
@@ -95,7 +126,7 @@ func TestLaneCapGrants(t *testing.T) {
 			tx, err := s.db.BeginTx(ctx, nil)
 			require.NoError(t, err)
 
-			_, err = s.laneExec(ctx, tx, recordGrantSQL, 6, row.first, row.first+10, "test", row.height, nil, sql.NullInt64{}, sql.NullInt64{})
+			_, err = s.laneExec(ctx, tx, recordGrantSQL, 6, row.first, row.first+10, "test", row.height, nil)
 			require.NoError(t, err)
 			require.NoError(t, tx.Commit())
 

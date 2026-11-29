@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,54 +118,100 @@ func sqliteTime(t *testing.T, v any) time.Time {
 	}
 }
 
-// A burst past half a grant fetches the spare, then traffic stops and the grant ages out. The next
-// position is the aged grant's unused tail, not the spare's first, and no position is given out twice.
-func TestAllocatorUsesTheTailOfAGrantThatAgesOutWithASpareHeld(t *testing.T) {
-	const grantDuration = time.Second
+// lossy drops the reply to a grant request once lose is set, after the service has recorded the
+// grant, as a connection that fails after the commit would.
+type lossy struct {
+	lane.LeaseSource
+	lose atomic.Bool
+}
 
-	client, _ := localLeaseService(t, 100, time.Minute)
-	src := &recording{LeaseSource: client}
-
-	a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: time.Hour, Stop: time.Minute, GrantDuration: grantDuration}, nil)
-	t.Cleanup(func() { _ = a.Close() })
-
-	seen := map[uint64]bool{}
-	take := func() uint64 {
-		v, err := a.Next(t.Context())
-		require.NoError(t, err)
-		require.False(t, seen[v], "position %d given out twice", v)
-		seen[v] = true
-
-		return v
+func (l *lossy) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	res, err := l.LeaseSource.RenewLaneLease(ctx, r)
+	if err == nil && r.WantGrant && l.lose.CompareAndSwap(true, false) {
+		return lane.RenewResult{}, errors.NewServiceUnavailableError("reply lost")
 	}
 
-	l, p := lane.Unpack(take())
-	require.Equal(t, uint64(1), p)
+	return res, err
+}
 
-	start := time.Now()
+// laneWaits is teranode_lane_waits_total.
+func laneWaits(t *testing.T) float64 {
+	t.Helper()
 
-	for range 59 {
-		take()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() == "teranode_lane_waits_total" {
+			return f.GetMetric()[0].GetCounter().GetValue()
+		}
 	}
 
-	require.Eventually(t, func() bool { s, _ := src.grants(); return len(s) == 1 }, 5*time.Second, time.Millisecond, "the spare is fetched at half")
+	return 0
+}
 
-	_, got := src.grants()
-	spare := got[0].Grant
-	require.Equal(t, uint64(101), spare.First, "the spare starts above the grant")
+// A grant never ages: after a quiet spell longer than blockchain_laneGrantDuration, the take after
+// the grant's last position gets the spare's first, right after it, with no take waiting. A grant
+// request whose reply was lost gets the same grant on its retry, so the lane's rows stay contiguous.
+func TestAllocatorMovesToTheSpareRightAfterAQuietGrant(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		t.Run(map[bool]string{false: "quiet", true: "reply lost"}[lose], func(t *testing.T) {
+			client, store := localLeaseService(t, 100, time.Minute) // grants sized to 1 s of the rate
+			src := &lossy{LeaseSource: client}
+			src.lose.Store(lose)
 
-	time.Sleep(grantDuration - time.Since(start) + 50*time.Millisecond)
+			a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: time.Hour, Stop: time.Minute}, nil)
+			t.Cleanup(func() { _ = a.Close() })
 
-	require.Equal(t, lane.Pack(l, 61), take(), "the aged grant's tail comes next, not the spare")
+			waits := laneWaits(t)
+			require.NoError(t, a.AwaitGrant(t.Context(), 5*time.Second))
 
-	sent, got := src.grants()
-	require.Len(t, sent, 2)
-	require.Equal(t, lane.Settles{First: 1, LastTaken: 60}, sent[1].Settles)
-	require.Equal(t, spare.First, sent[1].GiveBack, "the spare goes back unused")
-	require.Equal(t, uint64(61), got[1].Grant.First)
+			var l uint8
 
-	for range 200 {
-		take()
+			for want := uint64(1); want <= 60; want++ {
+				v, err := a.Next(t.Context())
+				require.NoError(t, err)
+
+				var p uint64
+				l, p = lane.Unpack(v)
+				require.Equal(t, want, p)
+			}
+
+			rows := func() [][2]int64 {
+				r, err := store.GetDB().Query(`SELECT first, last FROM lane_handout WHERE lane = $1 ORDER BY first`, int(l))
+				require.NoError(t, err)
+
+				defer func() { _ = r.Close() }()
+
+				var out [][2]int64
+
+				for r.Next() {
+					var fl [2]int64
+					require.NoError(t, r.Scan(&fl[0], &fl[1]))
+					out = append(out, fl)
+				}
+
+				require.NoError(t, r.Err())
+
+				return out
+			}
+
+			require.Eventually(t, func() bool { return len(rows()) == 2 }, 5*time.Second, time.Millisecond, "the spare is recorded at half")
+			time.Sleep(1200 * time.Millisecond) // longer than the grant duration, and the retry's backoff
+
+			for want := uint64(61); want <= 101; want++ {
+				v, err := a.Next(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, lane.Pack(l, want), v, "position %d after the quiet spell", want)
+			}
+
+			require.Equal(t, waits, laneWaits(t), "no take waited, the first one included")
+
+			got := rows()
+			require.Len(t, got, 2, "a lost reply leaves no row nobody uses")
+			require.Equal(t, [2]int64{1, 100}, got[0])
+			require.Equal(t, got[0][1]+1, got[1][0], "the spare starts right after the grant")
+		})
 	}
 }
 
@@ -177,7 +224,7 @@ func TestAllocatorStopsBeforeTheServiceCloses(t *testing.T) {
 	client, store := localLeaseService(t, 1_000_000, closeAfter)
 	src := &cuttable{LeaseSource: client}
 
-	a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: 50 * time.Millisecond, Stop: 300 * time.Millisecond, GrantDuration: time.Hour}, nil)
+	a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: 50 * time.Millisecond, Stop: 300 * time.Millisecond}, nil)
 	t.Cleanup(func() { _ = a.Close() })
 
 	_, err := a.Next(context.Background())
@@ -237,7 +284,7 @@ func TestTwoAllocatorsOnOneLaneNeverSharePosition(t *testing.T) {
 	const closeAfter = 180 * time.Millisecond
 
 	client, store := localLeaseService(t, 200, closeAfter)
-	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 120 * time.Millisecond, GrantDuration: time.Second}
+	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 120 * time.Millisecond}
 
 	newAllocator := func() (*lane.Allocator, *cuttable) {
 		src := &cuttable{LeaseSource: client}

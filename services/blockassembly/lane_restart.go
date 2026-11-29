@@ -22,11 +22,14 @@ import (
 // would keep and why it would drop the rest, and compares what it would keep with what today's
 // reload kept, by count, and by hash for a sample.
 //
-// The window starts at the hand-out time (Aerospike) or height (utxoset) of the first grant handed
-// out at or above the cap height, the target's height less utxostore_unminedTxRetention, less a
-// margin. A record whose position is below its lane's first such grant came from a grant older
-// than the cap, and is dropped as capped; so is every positioned record of a lane with no such
-// grant.
+// The cap height is the target's height less utxostore_unminedTxRetention. In each lane, the cap
+// grant is the grant two before the lane's first grant handed out at or above the cap height, or the
+// lane's second-newest grant when it has none (lane.CapGrant). A grant is used until it is used up,
+// however old, but every position of a grant is taken before the grant two after it is asked for, so
+// a record whose position is below its lane's cap grant was created below the cap height, and is
+// dropped as capped. A lane with fewer grants caps nothing, and every positioned record of a lane
+// with no grant at all is capped. The window starts at the lowest hand-out time (Aerospike) or
+// height (utxoset) on the cap grants and every grant above them, less a margin.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
@@ -57,7 +60,8 @@ var laneRestartViewWait = 10 * time.Minute
 const (
 	laneRunDone        = "done"
 	laneRunUnsupported = "unsupported"
-	laneRunNoGrant     = "no_qualifying_grant"
+	// laneRunNoGrant: no lane has a grant, so there is no window to read.
+	laneRunNoGrant = "no_qualifying_grant"
 	// laneRunNotReady: the lane index did not reach the target in time, so nothing was read.
 	laneRunNotReady  = "not_ready"
 	laneRunError     = "error"
@@ -72,7 +76,7 @@ const (
 	// row the index holds or below the lane's floor.
 	laneRecMinedRow   = "mined_row"
 	laneRecMinedFloor = "mined_floor"
-	// laneRecCapped: unmined, from a grant handed out before the cap.
+	// laneRecCapped: unmined, below its lane's cap grant, so created before the cap.
 	laneRecCapped = "capped"
 	// laneRecConflicting: a double-spend's loser.
 	laneRecConflicting = "conflicting"
@@ -457,11 +461,10 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	j := &laneJudge{t: t, caps: caps, laneSample: map[chainhash.Hash]laneTodayEntry{}}
 
 	if len(caps) == 0 {
-		// No position handed out inside the cap: every positioned record is capped, and there is
-		// no window to read.
+		// No lane has a grant: every positioned record is capped, and there is no window to read.
 		res.outcome = laneRunNoGrant
 		j.finish(&res)
-		deps.logger.Infof("[laneRestart] no lane grant handed out at or above height %d (target %s at %d): the window is empty; today's reload read %d and kept %d",
+		deps.logger.Infof("[laneRestart] no lane grant (cap height %d, target %s at %d): the window is empty; today's reload read %d and kept %d",
 			capHeight, t.target.String(), t.targetHeight, t.read, t.kept)
 
 		return res
@@ -548,7 +551,7 @@ type laneJudge struct {
 	overflow   uint64
 }
 
-// capped reports whether pos came from a grant handed out before the cap.
+// capped reports whether pos is below its lane's cap grant, or in a lane with no grant.
 func (j *laneJudge) capped(pos uint64) bool {
 	g, ok := j.caps[lane.Lane(pos)]
 

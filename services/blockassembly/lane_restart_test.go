@@ -365,7 +365,7 @@ func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, _ utxo.LaneWindow, 
 	return utxo.LaneWindowStats{Records: uint64(len(f.records))}, fn(f.records)
 }
 
-// The run's outcomes that need no store: no grant inside the cap, no view of the target's chain, a
+// The run's outcomes that need no store: no lane with a grant, no view of the target's chain, a
 // store that cannot read the window, a run cancelled during its read, and a sample rate above one.
 func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	grants := func(context.Context, uint32) ([]lane.CapGrant, error) {
@@ -396,9 +396,8 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 		sample    map[string]uint64
 	}{
 		{
-			// No position is inside the cap: the window is not read, and today's positioned pool
-			// is capped.
-			name:    "no grant inside the cap",
+			// No lane has a hand-out: the window is not read, and today's positioned pool is capped.
+			name:    "no lane has a grant",
 			window:  &fakeLaneWindow{},
 			grants:  func(context.Context, uint32) ([]lane.CapGrant, error) { return nil, nil },
 			view:    func(context.Context, uint32, map[uint32]bool) *lane.ChainView { panic("no view is needed") },
@@ -406,6 +405,23 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			outcome: laneRunNoGrant,
 			records: map[string]uint64{},
 			sample:  map[string]uint64{laneSampleTodayCapped: 1, laneSampleTodayNoPosition: 1},
+		},
+		{
+			// A lane whose cap grant has First 0 caps nothing, as it has too few grants; a lane with no
+			// grant while others have one caps every record. The window is read either way.
+			name: "a lane with no cap grant caps nothing and an absent lane caps all",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
+				{Hash: laneTestHash(3), LanePosition: lane.Pack(1, 30), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+			}},
+			grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
+				return []lane.CapGrant{{Lane: 1, Height: 900, HandedAt: time.Now()}}, nil
+			},
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecKeep: 2, laneRecCapped: 1},
+			sample:  map[string]uint64{laneSampleLanesOnly: 2},
 		},
 		{
 			// Without a view of the target's chain nothing could be judged, so nothing is read.
@@ -559,6 +575,38 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
+// The window starts at the earliest time and the lowest height over every lane's cap grant, which
+// need not be one grant, and a lane whose First is 0 counts as much as any.
+func TestLaneRestartWindowStartsAtTheLowestOverTheLanes(t *testing.T) {
+	idx := laneTestIndex(t)
+	now := time.Now()
+
+	deps := laneRestartDeps{
+		logger:    ulogger.TestLogger{},
+		retention: 144,
+		window:    &fakeLaneWindow{},
+		grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
+			return []lane.CapGrant{
+				{Lane: 1, First: 0, Height: 950, HandedAt: now.Add(time.Hour)},
+				{Lane: 2, First: 30, Height: 990, HandedAt: now},
+				{Lane: 3, First: 40, Height: 970, HandedAt: now.Add(2 * time.Hour)},
+			}, nil
+		},
+		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+			return idx.Snapshot().ViewOfIDs(ids)
+		},
+	}
+
+	today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: time.Now()}
+	today.expect(0)
+
+	res := runLaneRestartDryRun(context.Background(), deps, today)
+
+	require.Equal(t, laneRunDone, res.outcome)
+	require.Equal(t, now, res.window.From)
+	require.Equal(t, uint32(950), res.window.FromHeight)
+}
+
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
 type laneRestartViewSource struct{ header *model.BlockHeader }
 
@@ -666,11 +714,14 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, grant.Lane, got[0].Lane)
-	require.Equal(t, grant.First, got[0].First)
+	require.Zero(t, got[0].First, "a lane with one grant has none two before it, so it caps nothing")
+	require.Zero(t, got[0].Height)
 
 	got, err = deps.grants(context.Background(), 1)
 	require.NoError(t, err)
-	require.Empty(t, got, "the grant was handed out at height 0")
+	require.Len(t, got, 1, "a lane with a grant is present at any height, though that grant was handed out at height 0")
+	require.Equal(t, grant.Lane, got[0].Lane)
+	require.Zero(t, got[0].First)
 
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")

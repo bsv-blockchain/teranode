@@ -119,8 +119,7 @@ func NewLeaseID() (LeaseID, error) {
 
 // Grant is a stretch of positions in a leased lane that the holder may use: First to Last
 // inclusive. The blockchain service records it before the holder uses it. Each grant in a lane
-// starts one above that lane's newest grant, whoever held it, or, when its request settles that
-// newest grant as the same lease's own, right after the settled last taken position.
+// starts one above that lane's newest grant, whoever held it.
 type Grant struct {
 	Lane  uint8
 	First uint64
@@ -136,21 +135,6 @@ func (g Grant) Len() uint64 {
 	return g.Last - g.First + 1
 }
 
-// Settles finishes a grant the holder has left: the grant's first position and its final number,
-// which is the grant's last position if it was used up, or the highest position taken if it aged
-// out, lowered past any positions at the top of that range that came back unwritten (Allocator.Return)
-// and were not given out again. No position of that grant above the final number carries a record. The holder
-// sends it on its next grant request and on its release, and the service writes it on that hand-out
-// row or close row. A grant is settled only once it has been used; LastTaken is zero in a pair the
-// holder sends only when every position the grant gave out came back, so none carries a record. A
-// grant never used gets no settles pair: positions above the release's LastTaken were never given
-// out, or came back, and a lapsed close is taken to have used every grant of its lease. The zero
-// value settles nothing.
-type Settles struct {
-	First     uint64
-	LastTaken uint64
-}
-
 // Renewal renews a lease and reports what the holder has taken. It is the plain-Go form of the
 // blockchain service's renewal request.
 type Renewal struct {
@@ -160,15 +144,10 @@ type Renewal struct {
 	Rate uint64
 	// WantGrant asks for the next grant.
 	WantGrant bool
-	// Settles finishes the most recent grant the holder has left and not yet reported (an older one
-	// may follow on a later request or the release). It is sent with a grant request, and the
-	// service records it on the new grant's hand-out row.
-	Settles Settles
-	// GiveBack is the first position of a spare the holder hands back unused, 0 for none. It goes
-	// with a grant request whose Settles settles the grant the spare was granted above, aged out with
-	// an unused tail. When the spare is still the lane's newest hand-out, the service drops it and the
-	// new grant continues the aged one, so the tail is used. Otherwise it changes nothing.
-	GiveBack uint64
+	// CurrentLast is the last position of the holder's current grant, sent with WantGrant. When the
+	// lane's newest hand-out is this lease's own and starts right after it, the service returns that
+	// hand-out, whose reply was lost, instead of recording another. 0 never matches.
+	CurrentLast uint64
 }
 
 // RenewResult answers a renewal. Closed means the lease is closed, nothing was recorded, and the
@@ -183,13 +162,9 @@ type RenewResult struct {
 type Release struct {
 	Lease LeaseID
 	Lane  uint8
-	// LastTaken is the highest position the lease gave out in the lane that may carry a record:
-	// positions at the top that came back unwritten (Allocator.Return) are left out, so it can fall
-	// below the current grant, and is zero when none was given out or every one came back.
+	// LastTaken is the highest position the lease gave out in the lane, zero when it gave out none.
+	// No record carries a position of this lease above it.
 	LastTaken uint64
-	// Settles finishes the oldest grant left and not yet reported; a newer one left after it is
-	// settled by LastTaken.
-	Settles Settles
 }
 
 // LeaseSource opens, renews and releases lane leases. The blockchain client implements it.

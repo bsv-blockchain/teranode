@@ -611,13 +611,13 @@ func (x *GetLaneCapGrantsRequest) GetHeight() uint32 {
 	return 0
 }
 
-// LaneCapGrant is one lane's first grant handed out at or above the requested height.
+// LaneCapGrant is where one lane's positions older than the requested height end (lane.CapGrant).
 type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
-	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // the grant's first position in the lane, unpacked
-	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the chain tip recorded with the grant
-	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // when the grant was recorded, Unix nanoseconds on the database's clock
+	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, are older than the height; 0 for none
+	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on that grant and the lane's newer ones
+	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same grants, Unix nanoseconds on the database's clock
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -680,7 +680,7 @@ func (x *LaneCapGrant) GetHandedAtNanos() int64 {
 	return 0
 }
 
-// GetLaneCapGrantsResponse holds one grant per lane that has one, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.
 type GetLaneCapGrantsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Grants        []*LaneCapGrant        `protobuf:"bytes,1,rep,name=grants,proto3" json:"grants,omitempty"`
@@ -7888,16 +7888,14 @@ func (x *LaneLeaseGrant) GetLast() uint64 {
 
 // RenewLaneLeaseRequest renews a lease, reports the holder's rate and may ask for the next grant.
 type RenewLaneLeaseRequest struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId          []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
-	Lane             uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
-	Rate             uint64                 `protobuf:"varint,3,opt,name=rate,proto3" json:"rate,omitempty"`                                                   // Positions taken per second, as the holder measured it
-	WantGrant        bool                   `protobuf:"varint,4,opt,name=want_grant,json=wantGrant,proto3" json:"want_grant,omitempty"`                        // Asks for the next grant
-	SettlesFirst     uint64                 `protobuf:"varint,5,opt,name=settles_first,json=settlesFirst,proto3" json:"settles_first,omitempty"`               // With want_grant: first position of the most recent grant the holder has left and not yet reported (an older one may follow on a later request or the release); 0 for none
-	SettlesLastTaken uint64                 `protobuf:"varint,6,opt,name=settles_last_taken,json=settlesLastTaken,proto3" json:"settles_last_taken,omitempty"` // Its final number: its last position if used up, else the highest taken, lowered past positions at the top that came back unwritten. 0 with settles_first set when every position the grant gave out came back
-	GiveBackFirst    uint64                 `protobuf:"varint,7,opt,name=give_back_first,json=giveBackFirst,proto3" json:"give_back_first,omitempty"`          // With want_grant: first position of a spare the holder hands back unused, because the grant it was granted above aged out with an unused tail; 0 for none
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId       []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	Lane          uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
+	Rate          uint64                 `protobuf:"varint,3,opt,name=rate,proto3" json:"rate,omitempty"`                                  // Positions taken per second, as the holder measured it
+	WantGrant     bool                   `protobuf:"varint,4,opt,name=want_grant,json=wantGrant,proto3" json:"want_grant,omitempty"`       // Asks for the next grant
+	CurrentLast   uint64                 `protobuf:"varint,7,opt,name=current_last,json=currentLast,proto3" json:"current_last,omitempty"` // With want_grant: last position of the holder's current grant. A newest hand-out of this lease starting right after it is returned, not a new one
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RenewLaneLeaseRequest) Reset() {
@@ -7958,23 +7956,9 @@ func (x *RenewLaneLeaseRequest) GetWantGrant() bool {
 	return false
 }
 
-func (x *RenewLaneLeaseRequest) GetSettlesFirst() uint64 {
+func (x *RenewLaneLeaseRequest) GetCurrentLast() uint64 {
 	if x != nil {
-		return x.SettlesFirst
-	}
-	return 0
-}
-
-func (x *RenewLaneLeaseRequest) GetSettlesLastTaken() uint64 {
-	if x != nil {
-		return x.SettlesLastTaken
-	}
-	return 0
-}
-
-func (x *RenewLaneLeaseRequest) GetGiveBackFirst() uint64 {
-	if x != nil {
-		return x.GiveBackFirst
+		return x.CurrentLast
 	}
 	return 0
 }
@@ -8050,14 +8034,12 @@ func (x *RenewLaneLeaseResponse) GetLast() uint64 {
 
 // ReleaseLaneLeaseRequest ends a lease cleanly.
 type ReleaseLaneLeaseRequest struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId          []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
-	Lane             uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
-	LastTaken        uint64                 `protobuf:"varint,3,opt,name=last_taken,json=lastTaken,proto3" json:"last_taken,omitempty"` // Highest position this lease gave out that may carry a record: positions at the top that came back unwritten are left out; 0 when this lease gave none out or every one of them came back
-	SettlesFirst     uint64                 `protobuf:"varint,4,opt,name=settles_first,json=settlesFirst,proto3" json:"settles_first,omitempty"`
-	SettlesLastTaken uint64                 `protobuf:"varint,5,opt,name=settles_last_taken,json=settlesLastTaken,proto3" json:"settles_last_taken,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId       []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	Lane          uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
+	LastTaken     uint64                 `protobuf:"varint,3,opt,name=last_taken,json=lastTaken,proto3" json:"last_taken,omitempty"` // Highest position this lease gave out; 0 when it gave none out
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReleaseLaneLeaseRequest) Reset() {
@@ -8107,20 +8089,6 @@ func (x *ReleaseLaneLeaseRequest) GetLane() uint32 {
 func (x *ReleaseLaneLeaseRequest) GetLastTaken() uint64 {
 	if x != nil {
 		return x.LastTaken
-	}
-	return 0
-}
-
-func (x *ReleaseLaneLeaseRequest) GetSettlesFirst() uint64 {
-	if x != nil {
-		return x.SettlesFirst
-	}
-	return 0
-}
-
-func (x *ReleaseLaneLeaseRequest) GetSettlesLastTaken() uint64 {
-	if x != nil {
-		return x.SettlesLastTaken
 	}
 	return 0
 }
@@ -8708,28 +8676,24 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x14\n" +
 	"\x05first\x18\x03 \x01(\x04R\x05first\x12\x12\n" +
-	"\x04last\x18\x04 \x01(\x04R\x04last\"\xf4\x01\n" +
+	"\x04last\x18\x04 \x01(\x04R\x04last\"\xcb\x01\n" +
 	"\x15RenewLaneLeaseRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x12\n" +
 	"\x04rate\x18\x03 \x01(\x04R\x04rate\x12\x1d\n" +
 	"\n" +
-	"want_grant\x18\x04 \x01(\bR\twantGrant\x12#\n" +
-	"\rsettles_first\x18\x05 \x01(\x04R\fsettlesFirst\x12,\n" +
-	"\x12settles_last_taken\x18\x06 \x01(\x04R\x10settlesLastTaken\x12&\n" +
-	"\x0fgive_back_first\x18\a \x01(\x04R\rgiveBackFirst\"t\n" +
+	"want_grant\x18\x04 \x01(\bR\twantGrant\x12!\n" +
+	"\fcurrent_last\x18\a \x01(\x04R\vcurrentLastJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\rsettles_firstR\x12settles_last_taken\"t\n" +
 	"\x16RenewLaneLeaseResponse\x12\x16\n" +
 	"\x06closed\x18\x01 \x01(\bR\x06closed\x12\x18\n" +
 	"\agranted\x18\x02 \x01(\bR\agranted\x12\x14\n" +
 	"\x05first\x18\x03 \x01(\x04R\x05first\x12\x12\n" +
-	"\x04last\x18\x04 \x01(\x04R\x04last\"\xba\x01\n" +
+	"\x04last\x18\x04 \x01(\x04R\x04last\"\x96\x01\n" +
 	"\x17ReleaseLaneLeaseRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x1d\n" +
 	"\n" +
-	"last_taken\x18\x03 \x01(\x04R\tlastTaken\x12#\n" +
-	"\rsettles_first\x18\x04 \x01(\x04R\fsettlesFirst\x12,\n" +
-	"\x12settles_last_taken\x18\x05 \x01(\x04R\x10settlesLastTaken\"A\n" +
+	"last_taken\x18\x03 \x01(\x04R\tlastTakenJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\rsettles_firstR\x12settles_last_taken\"A\n" +
 	"\x18ReleaseLaneLeaseResponse\x12%\n" +
 	"\x0ealready_closed\x18\x01 \x01(\bR\ralreadyClosed*F\n" +
 	"\fFSMEventType\x12\b\n" +
