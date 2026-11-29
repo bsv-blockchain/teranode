@@ -1,0 +1,188 @@
+package blockvalidation
+
+import (
+	"context"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+)
+
+// retrySetMinedAfterHeal runs when setTxMinedStatus failed for blockHash. If the block is one a
+// quick validation stopped part way and another route then stored, as a shutdown during quick
+// validation left mainnet's block 398,436, it finishes the block's records and marks the block
+// again. Otherwise it returns setMinedErr unchanged. It costs nothing until setMined has failed.
+func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash *chainhash.Hash, setMinedErr error) error {
+	var requeue *setMinedRequeueError
+	if errors.As(setMinedErr, &requeue) || errors.Is(setMinedErr, errors.ErrBlockNotFound) || ctx.Err() != nil {
+		return setMinedErr
+	}
+
+	healed, err := u.healIncompleteQuickValidation(ctx, blockHash)
+	if err != nil {
+		u.logger.Warnf("[setTxMined][%s] could not finish the records of a quick validation that stopped part way: %v", blockHash.String(), err)
+
+		return setMinedErr
+	}
+
+	if !healed {
+		return setMinedErr
+	}
+
+	return u.setTxMinedStatus(ctx, blockHash, false)
+}
+
+// healIncompleteQuickValidation finishes a stored block whose quick validation stopped part way.
+// Quick validation writes a block's records before it stores the block. When it stops part way
+// and another route stores the block, the records it never wrote are never written, and setMined
+// fails on them for good. This runs quick validation's own create and spend pass over the stored
+// block again: it creates the records that are missing, spends again, which the same spender is
+// allowed to do, and tags every record with the block. An input another transaction has spent is
+// refused there as it always is, and the block stays unmarked.
+//
+// It reports true when it ran that pass. It runs only for a valid block on the main chain, at or
+// below the checkpoint quick validation runs under, whose records are missing, and at most once
+// per block while this process runs. It does not run once the chain has gone half the UTXO
+// retention past the block, because by then a missing record may be one the pruner deleted after
+// it was spent, and writing it again would bring back spent outputs.
+func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash) (bool, error) {
+	if _, done := u.quickValidationHealed.Load(*blockHash); done {
+		return false, nil
+	}
+
+	block, err := u.blockchainClient.GetBlock(ctx, blockHash)
+	if err != nil {
+		return false, err
+	}
+
+	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, blockHash)
+	if err != nil {
+		return false, err
+	}
+
+	if meta.Invalid || !u.quickValidationMayHaveRun(block) {
+		return false, nil
+	}
+
+	onMainChain, err := u.blockchainClient.CheckBlockIsInCurrentChain(ctx, []uint32{meta.ID})
+	if err != nil {
+		return false, err
+	}
+
+	if !onMainChain {
+		return false, nil
+	}
+
+	if pruned, err := u.recordsMayBePruned(ctx, block); err != nil || pruned {
+		return false, err
+	}
+
+	defer func() {
+		if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+			u.logger.Warnf("[setTxMined][%s] failed closing subtrees after finishing quick validation's records: %v", blockHash.String(), releaseErr)
+		}
+	}()
+
+	missing, total, err := u.countMissingRecords(ctx, block)
+	if err != nil || missing == 0 {
+		return false, err
+	}
+
+	u.logger.Warnf("[setTxMined][%s] %d of the %d records of block %d were never written, as when quick validation stops part way; running its create and spend pass again", blockHash.String(), missing, total, block.Height)
+
+	if err = block.ReleaseSubtreeNodes(nil); err != nil {
+		return false, err
+	}
+
+	if _, err = u.processBlockSubtrees(ctx, block, u.quickValidateOutpointOnly(block), nil); err != nil {
+		return false, err
+	}
+
+	if err = u.unlockSubtreeTransactionsIfNeeded(ctx, block, "healIncompleteQuickValidation"); err != nil {
+		return false, err
+	}
+
+	u.quickValidationHealed.Store(*blockHash, struct{}{})
+	u.logger.Infof("[setTxMined][%s] wrote the missing records of block %d", blockHash.String(), block.Height)
+
+	return true, nil
+}
+
+// quickValidationMayHaveRun reports whether quick validation can have written block's records: it
+// runs at or below the highest hardcoded checkpoint, and up to the catch-up checkpoint override.
+func (u *BlockValidation) quickValidationMayHaveRun(block *model.Block) bool {
+	if block.Height <= blockchain.HighestCheckpointHeight(u.settings.ChainCfgParams.Checkpoints) {
+		return true
+	}
+
+	override := u.settings.BlockValidation.CatchupCheckpointHeight
+
+	return override > 0 && block.Height <= uint32(override)
+}
+
+// recordsMayBePruned reports whether a record of block may have been deleted by the pruner. A
+// record is deleted once the chain reaches its delete-at height, which is set when its last
+// output is spent: the spending block's height plus the UTXO retention. Its outputs are spent at
+// the block's height or later, and the store's height trails the chain by a few blocks at most,
+// so while the chain is under half the retention past the block none can have been deleted.
+// Retention 0 sets no delete-at height, so nothing is pruned.
+func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.Block) (bool, error) {
+	retention := u.settings.GetUtxoStoreBlockHeightRetention()
+	if retention == 0 {
+		return false, nil
+	}
+
+	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if bestHeight < block.Height+retention/2 {
+		return false, nil
+	}
+
+	u.logger.Warnf("[setTxMined][%s] not writing the missing records of block %d: the chain is at %d, half the UTXO retention of %d or more past it, so a missing record may have been pruned", block.Hash().String(), block.Height, bestHeight, retention)
+
+	return true, nil
+}
+
+// countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
+// have no record in the UTXO store.
+func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (missing, total int, err error) {
+	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var unresolved []*utxo.UnresolvedMetaData
+
+	for _, subtree := range subtrees {
+		for _, node := range subtree.Nodes {
+			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+				continue
+			}
+
+			unresolved = append(unresolved, &utxo.UnresolvedMetaData{Hash: node.Hash, Idx: len(unresolved)})
+		}
+	}
+
+	if err = u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
+		return 0, 0, err
+	}
+
+	for _, item := range unresolved {
+		switch {
+		case item.Err == nil:
+		case errors.Is(item.Err, errors.ErrTxNotFound):
+			missing++
+		default:
+			return 0, 0, item.Err
+		}
+	}
+
+	return missing, len(unresolved), nil
+}

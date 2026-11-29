@@ -471,6 +471,12 @@ func parkCommitFailure(err error) parkDisposition {
 		// and land on the arm above.
 		return parkDispositionRetryLater
 
+	case errors.Is(err, errors.ErrBlockQuickValidationUnfinished):
+		// The blockchain store refused the block because quick validation holds
+		// its id reservation and has not finished it. Quick validation finishes
+		// it, and a later commit of this record then finds it stored.
+		return parkDispositionRetryLater
+
 	case errors.IsBlockCorrupt(err):
 		return parkDispositionRecordCorrupt
 

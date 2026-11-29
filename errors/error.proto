@@ -125,4 +125,9 @@ enum ERR {
   // taken only after its parent is stored, so a child always sits above its parent; the ancestry
   // queries bound their walk by that. StoreBlock refuses a block that would break it.
   BLOCK_ID_ORDER=123;
+  // A block stored without an id while quick validation holds an id reservation for its hash.
+  // Quick validation writes the block's records before it stores the block, so a reservation means
+  // that run started and has not committed, and its records may be partial. Only quick validation
+  // may finish the block; StoreBlock refuses every other route until it has.
+  BLOCK_QUICK_VALIDATION_UNFINISHED=124;
 }

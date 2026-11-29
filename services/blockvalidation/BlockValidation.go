@@ -251,6 +251,10 @@ type BlockValidation struct {
 	// logger provides structured logging capabilities
 	logger ulogger.Logger
 
+	// quickValidationHealed holds the blocks whose missing records healIncompleteQuickValidation
+	// has written in this process, so it writes them at most once.
+	quickValidationHealed sync.Map
+
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
@@ -898,7 +902,12 @@ func (u *BlockValidation) start(ctx context.Context) error {
 					}
 				}()
 
-				if err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid); err != nil {
+				err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid)
+				if err != nil && !blockHeaderMeta.Invalid {
+					err = u.retrySetMinedAfterHeal(ctx, blockHash, err)
+				}
+
+				if err != nil {
 					// Check if context is done before logging
 					select {
 					case <-ctx.Done():

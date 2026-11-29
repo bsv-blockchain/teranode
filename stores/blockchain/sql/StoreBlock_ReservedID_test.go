@@ -4,9 +4,11 @@ import (
 	"context"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
@@ -187,4 +189,99 @@ func TestStoreBlock_CallerSuppliedIDMustMatchReservation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, reserved, storedID)
 	})
+}
+
+// A quick validation that stopped part way leaves records full validation would trust, so a block
+// stored without an id while quick validation holds its reservation is refused and left for quick
+// validation to finish. Every other no-id store is unchanged.
+func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, ctx context.Context, s *SQL)
+	}{
+		{"a block with no reservation stores without an id", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+		}},
+		{"a reserved block is refused without an id and keeps its reservation for quick validation", func(t *testing.T, ctx context.Context, s *SQL) {
+			reserved, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store")
+
+			id, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "the refusal must keep the reservation, which is the only mark that the run is unfinished")
+			require.Equal(t, reserved, id)
+
+			storedID, _, err := s.StoreBlock(ctx, block1, "", options.WithID(reserved))
+			require.NoError(t, err, "quick validation's own commit must still store the block")
+			require.Equal(t, reserved, storedID)
+
+			_, ok, err = s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "quick validation's commit drops the reservation")
+		}},
+		{"the durable reservation alone refuses the store, as after a restart", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			s.blockIDReservations.DeleteAll()
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store after restart")
+		}},
+		{"a stored block still answers that it exists, whatever reservation is left beside it", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+
+			_, err = s.db.ExecContext(ctx, `INSERT INTO block_id_reservations (hash, block_id) VALUES ($1, $2)`, block1.Hash()[:], 999)
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockExists)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
+		{"an invalid block stores without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "", options.WithInvalid(true))
+			require.NoError(t, err, "an invalid record trusts no UTXO state, so the reservation does not hold it back")
+		}},
+	}
+
+	for _, backend := range []string{"sqlite", "postgres"} {
+		for _, tc := range cases {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				storeURL := "sqlitememory:///"
+
+				if backend == "postgres" {
+					connStr, teardown, err := postgres.SetupTestPostgresContainer()
+					if err != nil {
+						t.Skipf("PostgreSQL container not available: %v", err)
+					}
+
+					t.Cleanup(func() { _ = teardown() })
+
+					storeURL = connStr
+				}
+
+				parsed, err := url.Parse(storeURL)
+				require.NoError(t, err)
+
+				s, err := New(ulogger.TestLogger{}, parsed, test.CreateBaseTestSettings(t))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+
+				tc.run(t, ctx, s)
+			})
+		}
+	}
 }
