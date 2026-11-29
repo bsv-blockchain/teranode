@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -155,7 +156,7 @@ func (m *mockBlockchainClient) CompleteBlobDeletions(ctx context.Context, comple
 
 // testBlobDeletionObserver implements BlobDeletionObserver for unit tests
 type testBlobDeletionObserver struct {
-	t        *testing.T
+	t        testing.TB
 	complete chan blobDeletionEvent
 }
 
@@ -581,7 +582,7 @@ func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Contex
 // newBlobDeletionServiceHarness builds a pruner Server whose batch calls go to a real
 // blockchain service over sqlitememory, and returns it with the SQL store the deletions are
 // scheduled in and read back from.
-func newBlobDeletionServiceHarness(t *testing.T, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *blockchainsql.SQL, *testBlobDeletionObserver) {
+func newBlobDeletionServiceHarness(t testing.TB, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *blockchainsql.SQL, *testBlobDeletionObserver) {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -791,7 +792,7 @@ func newHeldAndHealthyStores(t *testing.T) (authed, unauthed, healthy blob.Store
 
 // seedBlobDeletions writes count blobs to store and schedules their deletion for storeType at
 // deleteAtHeight, returning the keys in scheduling order.
-func seedBlobDeletions(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, storeType storetypes.BlobStoreType, deleteAtHeight uint32, count int) [][]byte {
+func seedBlobDeletions(t testing.TB, sqlStore *blockchainsql.SQL, store blob.Store, storeType storetypes.BlobStoreType, deleteAtHeight uint32, count int) [][]byte {
 	t.Helper()
 
 	ctx := context.Background()
@@ -958,4 +959,23 @@ func TestBlobDeletion_ServiceIgnoringExclusionStillTerminates(t *testing.T) {
 	require.False(t, exists, "the healthy store's blob must be deleted")
 
 	requireHeldTxDeletions(t, sqlStore, authed, txKeys)
+}
+
+// BenchmarkProcessBlobDeletionsAtHeight runs one blob deletion pass over 100 due subtree blobs
+// against a real blockchain service: the normal path, with no block left unmarked.
+func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
+	store := memory.New()
+	server, sqlStore, _ := newBlobDeletionServiceHarness(b, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
+	server.blobDeletionObserver = nil
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		seedBlobDeletions(b, sqlStore, store, storetypes.SUBTREESTORE, 5, 100)
+		b.StartTimer()
+
+		server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+	}
 }
