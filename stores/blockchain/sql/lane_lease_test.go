@@ -1195,8 +1195,8 @@ type modelLease struct {
 	// handover is set by a clean release with Handover, which reported lastTaken.
 	handover  bool
 	lastTaken uint64
-	age    time.Duration // how far ageLeases has moved its last renewal back
-	grants []lane.Grant
+	age       time.Duration // how far ageLeases has moved its last renewal back
+	grants    []lane.Grant
 }
 
 type modelHandout struct {
@@ -1674,7 +1674,6 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) int {
 				} else if req.Rate > 0 {
 					size = max(size, req.Rate*120)
 				}
-
 
 				if m.repeats(ls, req.CurrentLast) {
 					require.Equal(t, lane.Grant{Lane: ls.lane, First: m.newest[ls.lane].first, Last: m.high[ls.lane]}, g, "a repeated request gets the newest hand-out")
