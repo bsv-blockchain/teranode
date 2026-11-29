@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
@@ -172,40 +173,43 @@ func exists(t *testing.T, store interface {
 	return ok
 }
 
-func TestSubtreeStoreResult_SetFailsOnceThenSucceeds_StoredAndAnnouncedOnceThroughTheSender(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 1)
+// One failed Set then a retry stores the subtree and its meta once; the late announcement follows SkipNotification.
+func TestSubtreeStoreResult_SetFailsOnceThenSucceeds_StoredOnceAndAnnouncementFollowsSkipNotification(t *testing.T) {
+	tests := []struct {
+		name             string
+		skipNotification bool
+		wantAnnounced    bool
+	}{
+		{name: "announced_through_the_sender", skipNotification: false, wantAnnounced: true},
+		{name: "skip_notification_suppresses_the_announcement", skipNotification: true, wantAnnounced: false},
+	}
 
-	fault := blobfault.New(store)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
-	server.subtreeStore = fault
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 1)
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, false))
+			fault := blobfault.New(store)
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
+			server.subtreeStore = fault
 
-	require.NoError(t, result.Err)
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, result.SubtreeStored)
-	require.True(t, result.MetaStored)
-	require.False(t, result.ExistedAlready)
-	require.Equal(t, 2, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "one failed Set and the retry")
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, tc.skipNotification))
 
-	p.requireAnnounced(t, subtree.RootHash())
-}
+			require.NoError(t, result.Err)
+			require.True(t, result.OK(), "%+v", result)
+			require.True(t, result.SubtreeStored)
+			require.True(t, result.MetaStored)
+			require.False(t, result.ExistedAlready)
+			require.Equal(t, 2, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "one failed Set and the retry")
 
-func TestSubtreeStoreResult_SkipNotificationSuppressesTheLateAnnouncement(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 2)
-
-	fault := blobfault.New(store)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
-	server.subtreeStore = fault
-
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, true))
-
-	require.True(t, result.OK(), "%+v", result)
-	p.requireNoAnnouncement(t)
+			if tc.wantAnnounced {
+				p.requireAnnounced(t, subtree.RootHash())
+			} else {
+				p.requireNoAnnouncement(t)
+			}
+		})
+	}
 }
 
 func TestSubtreeStoreResult_BothWritesFailOnce_OneResultAndOneAnnouncement(t *testing.T) {
@@ -252,6 +256,50 @@ func TestSubtreeStoreResult_SetAlwaysFails_FailedAfterExhaustionAndCounted(t *te
 	require.Equal(t, subtreeRetryLimit+3, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "the first try and every retry")
 	require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
 	p.requireNoAnnouncement(t)
+}
+
+// A refused lane bitmaps write holds the subtree file back, as a failed subtree write does: the
+// retry settles the result stored and announces it, or failed once the retries are exhausted.
+func TestSubtreeStoreResult_LaneBitmapsWriteFails_SettlesLikeAFailedSubtreeWrite(t *testing.T) {
+	tests := []struct {
+		name       string
+		failTimes  int
+		wantStored bool
+	}{
+		{name: "once, then stored", failTimes: 1, wantStored: true},
+		{name: "always, then failed", failTimes: blobfault.Always, wantStored: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var fault *blobfault.Store
+
+			server, _, st, txMap := laneStorageFailureServer(t, "outcome-"+tt.name, func(m *memory.Memory) blob.Store {
+				fault = blobfault.New(m)
+
+				return fault
+			})
+			fault.OnSet(st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps, blobfault.Rule{FailTimes: tt.failTimes})
+			setForTest(t, &subtreeRetryLimit, 2)
+
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(st, txMap, false))
+
+			require.Equal(t, tt.wantStored, result.OK(), "%+v", result)
+			require.Equal(t, tt.wantStored, result.SubtreeStored)
+			require.False(t, result.Cancelled)
+
+			if tt.wantStored {
+				require.NoError(t, result.Err)
+				p.requireAnnounced(t, st.RootHash())
+
+				return
+			}
+
+			require.Error(t, result.Err)
+			p.requireNoAnnouncement(t)
+		})
+	}
 }
 
 func TestSubtreeStoreResult_SubtreeExistsMetaDoesNot_ExistedAlreadyMetaNotStoredAndNotRebuilt(t *testing.T) {
