@@ -556,9 +556,23 @@ type blobDeletionServiceClient struct {
 }
 
 func (c *blobDeletionServiceClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	if err := requireKeepDeadline(ctx); err != nil {
+		return false, err
+	}
+
 	err := c.store.CancelBlobDeletion(ctx, blobKey, fileType, int32(storeType))
 
 	return err == nil, err
+}
+
+// requireKeepDeadline refuses a call the pruner makes to keep a held deletion without its own bound.
+func requireKeepDeadline(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > keepHeldDeletionTimeout {
+		return errors.NewProcessingError("keeping a held deletion must be bounded by keepHeldDeletionTimeout")
+	}
+
+	return nil
 }
 
 // GetBlocksMinedNotSet and ScheduleBlobDeletion go to the store behind the service, which is
@@ -568,6 +582,10 @@ func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([
 }
 
 func (c *blobDeletionServiceClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	if err := requireKeepDeadline(ctx); err != nil {
+		return 0, false, err
+	}
+
 	if c.beforeSchedule != nil {
 		c.beforeSchedule(blobKey, fileType)
 	}
