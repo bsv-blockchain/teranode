@@ -522,13 +522,13 @@ func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.
 
 	if id != deletion.Id {
 		if _, err = s.blockchainClient.CancelBlobDeletion(ctx, deletion.BlobKey, deletion.FileType, storeType); err != nil {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: subtree file %x (%s) was made permanent while held, and the deletion this pass put back could not be cancelled: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, err)
+			s.logger.Warnf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, and cancelling the row this pass wrote failed: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, err)
 			blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
 
 			return false
 		}
 
-		s.logger.Debugf("[pruner][%s:%d] blob deletion: subtree file %x (%s) was made permanent while held, left permanent", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType)
+		s.logger.Debugf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, cancelled the row this pass wrote", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType)
 
 		return true
 	}
