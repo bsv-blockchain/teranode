@@ -5526,3 +5526,98 @@ func TestQuickValidateOutpointOnly_GateBounds(t *testing.T) {
 	u.utxoStore = &utxostore.MockUtxostore{SupportsOutpointOnlySpendResult: false}
 	require.False(t, u.quickValidateOutpointOnly(&model.Block{Height: 150}), "unsupported store keeps it off")
 }
+
+// BenchmarkSetTxMinedStatus times setMined over a stored block of 511 transactions in one subtree,
+// each spending its own stored parent: the worker's run for one block, record writes and the block's
+// mined_set write included.
+func BenchmarkSetTxMinedStatus(b *testing.B) {
+	ctx := context.Background()
+	logger := ulogger.TestLogger{}
+	tSettings := test.CreateBaseTestSettings(b)
+
+	utxoURL, err := url.Parse("sqlitememory:///bench_set_tx_mined")
+	require.NoError(b, err)
+
+	utxoStore, err := sql.New(ctx, logger, tSettings, utxoURL)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = utxoStore.Close(ctx) })
+
+	chainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = chainStore.Close(ctx) })
+
+	chain, err := blockchain.NewLocalClient(logger, tSettings, chainStore, nil, nil)
+	require.NoError(b, err)
+
+	subtreeStore := blobmemory.New()
+
+	payTo, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
+	require.NoError(b, err)
+
+	const txCount = 511
+
+	st, err := subtreepkg.NewIncompleteTreeByLeafCount(txCount + 1)
+	require.NoError(b, err)
+	require.NoError(b, st.AddCoinbaseNode())
+
+	for i := 0; i < txCount; i++ {
+		parent := bt.NewTx()
+		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
+		require.NoError(b, in.PreviousTxIDAdd(&chainhash.Hash{byte(i), byte(i >> 8), 0xbe}))
+		parent.Inputs = append(parent.Inputs, in)
+		parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 10_000, LockingScript: payTo})
+
+		_, err = utxoStore.Create(ctx, parent, 1)
+		require.NoError(b, err)
+
+		child := bt.NewTx()
+		childIn := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 10_000, PreviousTxScript: payTo}
+		require.NoError(b, childIn.PreviousTxIDAdd(parent.TxIDChainHash()))
+		child.Inputs = append(child.Inputs, childIn)
+		child.Outputs = append(child.Outputs, &bt.Output{Satoshis: 9_000, LockingScript: payTo})
+
+		_, err = utxoStore.Create(ctx, child, 1)
+		require.NoError(b, err)
+		require.NoError(b, st.AddNode(*child.TxIDChainHash(), 1_000, uint64(child.Size())))
+	}
+
+	stBytes, err := st.Serialize()
+	require.NoError(b, err)
+	require.NoError(b, subtreeStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	coinbase := bt.NewTx()
+	require.NoError(b, coinbase.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+	coinbase.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x01, 0x00, 0x00, 0xbe})
+	require.NoError(b, coinbase.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 50*100_000_000))
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(b, err)
+
+	header := &model.BlockHeader{Version: 4, HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: st.RootHash(), Timestamp: uint32(time.Now().Unix()), Bits: *nBits} //nolint:gosec
+	for ok, _, _ := header.HasMetTargetDifficulty(); !ok; ok, _, _ = header.HasMetTargetDifficulty() {
+		header.Nonce++
+	}
+
+	block := &model.Block{Header: header, CoinbaseTx: coinbase, Height: 1, Subtrees: []*chainhash.Hash{st.RootHash()}, TransactionCount: txCount + 1}
+	require.NoError(b, chain.AddBlock(ctx, block, "bench"))
+
+	bv := &BlockValidation{
+		logger:                        logger,
+		settings:                      tSettings,
+		blockchainClient:              chain,
+		utxoStore:                     utxoStore,
+		subtreeStore:                  subtreeStore,
+		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
+		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
+		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if err := bv.setTxMinedStatus(ctx, block.Hash()); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
