@@ -566,7 +566,7 @@ func (x *GetLaneMapRowsResponse) GetRows() []*LaneMapRow {
 	return nil
 }
 
-// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. Where it does not, the lane is returned with first 0.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 0; a lane with no hand-out is left out.
 type GetLaneCapGrantsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"`
