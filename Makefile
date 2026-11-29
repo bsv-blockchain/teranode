@@ -4,6 +4,10 @@ SHELL=/bin/bash
 
 DEBUG_FLAGS=
 TXMETA_TAG=
+# Extra comma-separated Go build tags for the teranode binary, e.g. EXTRA_BUILD_TAGS=failpoints
+EXTRA_BUILD_TAGS ?=
+comma := ,
+EXTRA_BUILD_TAGS_SUFFIX = $(if $(EXTRA_BUILD_TAGS),$(comma)$(EXTRA_BUILD_TAGS))
 SETTINGS_CONTEXT_DEFAULT := docker.ci
 LOCAL_TEST_START_FROM_STATE ?=
 
@@ -103,19 +107,19 @@ clean_backup:
 # tagged contexts; removing it from build targets changes nothing in the binary.
 .PHONY: build-teranode-with-dashboard
 build-teranode-with-dashboard: set_debug_flags set_txmetacache_flag build-dashboard
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG} --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -X main.StartFromState=${START_FROM_STATE}"  -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -X main.StartFromState=${START_FROM_STATE}"  -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
 
 .PHONY: build-teranode
 build-teranode: set_debug_flags set_txmetacache_flag
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG} --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
 
 .PHONY: build-teranode-no-debug
 build-teranode-no-debug: set_txmetacache_flag
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -a -tags aerospike,${TXMETA_TAG} --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -s -w" -gcflags "-l -B" -o teranode_no_debug.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -a -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -s -w" -gcflags "-l -B" -o teranode_no_debug.run .
 
 .PHONY: build-teranode-ci
 build-teranode-ci: set_debug_flags set_txmetacache_flag
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -race -tags aerospike,${TXMETA_TAG} --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -race -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
 
 .PHONY: build-chainintegrity
 build-chainintegrity: set_debug_flags
@@ -182,12 +186,16 @@ install-tools:
 # under -race and coverage, which took 9m20s on main by itself in October 2026,
 # so 10m left no room for new container tests there.
 #
-# TEST_EXCLUDE drops packages (paths relative to the module) from `make test`; CI
-# sets it to run the slowest package in its own job via `make test-pkgs`.
+# TEST_EXCLUDE drops packages (paths relative to the module, space-separated) from
+# `make test`; CI sets it to run the slowest packages in jobs of their own via
+# `make test-pkgs`.
 # TEST_COVERPROFILE names the coverage file either target writes.
 TEST_EXCLUDE ?=
 TEST_COVERPROFILE ?= coverage.out
-TEST_FLAGS = -race -tags "testtxmetacache" -count=1 -timeout=20m -coverprofile=$(TEST_COVERPROFILE) -coverpkg=./...
+# TEST_BUILD_FLAGS are the flags that shape the test build, so the build cache
+# entries `test-build-pkgs` writes are the ones `make test` reads.
+TEST_BUILD_FLAGS = -race -tags "testtxmetacache" -coverpkg=./...
+TEST_FLAGS = $(TEST_BUILD_FLAGS) -count=1 -timeout=20m -coverprofile=$(TEST_COVERPROFILE)
 UNIT_TEST_PKGS = $(filter-out $(addprefix github.com/bsv-blockchain/teranode/,$(TEST_EXCLUDE)),$(shell go list ./... | grep -v github.com/bsv-blockchain/teranode/test/ | sort))
 
 .PHONY: test
@@ -202,6 +210,14 @@ test-pkgs:
 	@test -n "$(TEST_PKGS)" || { echo "TEST_PKGS is empty"; exit 1; }
 	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
 	SETTINGS_CONTEXT=test $$(go env GOPATH)/bin/gotestsum --format pkgname -- $(TEST_FLAGS) $(addprefix ./,$(TEST_PKGS))
+
+# compile, without running, the test binaries of the packages in TEST_PKGS into the
+# Go build cache. Main's unit-test job runs it for the packages other test jobs run,
+# since it is the only job that saves the build cache.
+.PHONY: test-build-pkgs
+test-build-pkgs:
+	@test -n "$(TEST_PKGS)" || { echo "TEST_PKGS is empty"; exit 1; }
+	d="$$(mktemp -d)" && go test -c -o "$$d/" $(TEST_BUILD_FLAGS) $(addprefix ./,$(TEST_PKGS)) && rm -rf "$$d"
 
 # run the tests too slow for `make test` under -race and coverage (TERANODE_HEAVY_TESTS), without -race.
 # The PR test job runs it after `make test`.
@@ -400,6 +416,16 @@ network-chaos-test:
 	@docker image inspect teranode:latest >/dev/null 2>&1 || { echo "teranode:latest image not found. Run 'make build' (or 'compose/multinode.sh up N --build') first."; exit 1; }
 	@mkdir -p /tmp/teranode-test-results
 	cd test/multinode && gotestsum --format pkgname -- -v -count=1 -tags network_chaos -timeout=30m -parallel=1 -run . 2>&1 | tee /tmp/teranode-test-results/network-chaos-results.txt
+
+# Crash-consistency failpoint tests. Rebuilds teranode:latest with the
+# "failpoints" build tag (so util/failpoint.Inject can crash the node at a
+# named seam), then runs the TestFailpoint* multinode scenarios.
+.PHONY: network-chaos-failpoint-test
+network-chaos-failpoint-test:
+	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
+	docker build --build-arg EXTRA_BUILD_TAGS=failpoints -t teranode:latest .
+	@mkdir -p /tmp/teranode-test-results
+	cd test/multinode && gotestsum --format pkgname -- -v -count=1 -tags network_chaos,failpoints -timeout=30m -parallel=1 -run TestFailpoint 2>&1 | tee /tmp/teranode-test-results/network-chaos-failpoint-results.txt
 
 # Split-per-service variant of the network-chaos suite. Brings up its own
 # -allinone=0 stack (~32 containers) so per-service chaos verbs are available.
