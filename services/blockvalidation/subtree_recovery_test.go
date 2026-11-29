@@ -26,13 +26,15 @@ import (
 // the wrong hash is refused, no peer is struck, and a legacy peer, which has no URL, is passed over.
 func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	const (
-		goodURL = "http://good-peer:8090/api/v1"
-		badURL  = "http://bad-peer:8090/api/v1"
+		goodURL      = "http://good-peer:8090/api/v1"
+		badURL       = "http://bad-peer:8090/api/v1"
+		maliciousURL = "http://malicious-peer:8090/api/v1"
 	)
 
 	good := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-subtree"), DataHubURL: goodURL}
 	bad := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-wrong-subtree"), DataHubURL: badURL}
 	legacy := &p2p.PeerInfo{ID: peer.ID("legacy-peer-without-a-data-hub")}
+	malicious := &p2p.PeerInfo{ID: peer.ID("peer-recorded-as-malicious"), DataHubURL: maliciousURL}
 
 	tests := []struct {
 		name    string
@@ -43,6 +45,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
 		{name: "a legacy peer is passed over", peers: []*p2p.PeerInfo{legacy, good}},
 		{name: "only a body with the wrong hash leaves the block unmarked", peers: []*p2p.PeerInfo{bad}, wantErr: true},
+		{name: "a peer recorded as malicious is not asked", peers: []*p2p.PeerInfo{malicious}, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -75,13 +78,15 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", badURL, subtreeHash), httpmock.NewBytesResponder(200, wrong))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 
 			// The best height is well past the block's, as on a node that kept syncing.
 			bestHeight := &blockchain.Mock{}
 			bestHeight.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
 
 			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}}
-			p2pClient := &subtreeAttributionP2PClient{peers: tt.peers}
+			p2pClient := &maliciousPeerP2PClient{subtreeAttributionP2PClient: &subtreeAttributionP2PClient{peers: tt.peers}, malicious: malicious.ID}
 			f.bv.subtreeRecovery = &peerSubtreeRecovery{server: &Server{
 				logger:           f.bv.logger,
 				settings:         f.bv.settings,
@@ -121,6 +126,17 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
 	}
+}
+
+// maliciousPeerP2PClient reports one peer as malicious.
+type maliciousPeerP2PClient struct {
+	*subtreeAttributionP2PClient
+
+	malicious peer.ID
+}
+
+func (c *maliciousPeerP2PClient) IsPeerMalicious(_ context.Context, peerID string) (bool, string, error) {
+	return peerID == c.malicious.String(), "recorded as malicious", nil
 }
 
 // deleteAtRecordingStore records the delete-at height each file type was last written with.
