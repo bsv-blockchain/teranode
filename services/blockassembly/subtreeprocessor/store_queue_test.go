@@ -1077,9 +1077,8 @@ func TestReorgScenario_StoreQueue_ARemoveCancelsTheRequestsOfTheSubtreesItRetire
 	}
 }
 
-// A candidate published before the Remove holds only stored subtrees, because the template is cut at
-// the stored prefix. The cancelled requests are of subtrees no template referenced, so a later
-// SubmitMiningSolution on that candidate finds its files.
+// A template references only stored subtrees, and cancelling a later request for one of them leaves
+// its files in place, so a later SubmitMiningSolution on that candidate finds them.
 func TestStoreQueue_ACandidateWhoseSubtreeLeftTheChainStillHasItsFiles(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	set := NewStoredSet()
