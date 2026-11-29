@@ -556,10 +556,11 @@ func (s *SQL) handover(ctx context.Context, tx *sql.Tx, l uint8, grantMin uint64
 //     settles_first. A build from before the handover wrote settles_last_taken only beside
 //     settles_first, as a grant's settles pair, which is no handover; a release with no Handover
 //     writes neither; a lapsed close writes neither;
-//   - it is the lane's newest lease (lane_lease holds one row per lane, the newest), and the lane's
-//     newest hand-out is its own, so no lease has taken the lane since;
-//   - the reported position lies in one of its own rows, at most its newest row's last;
-//   - every row at or above the start is its own.
+//   - it is the lane's newest lease: lane_lease holds one row per lane, the newest;
+//   - the reported position lies in one of its own rows, at most the lane's newest row's last, so
+//     the row holding it is its own;
+//   - every row at or above the start is its own. With the check before it, that also means no
+//     row of a later lease, nor one from before the lease, lies above the reported position.
 //
 // The start is that position plus one, or, for a lease that took nothing (0), its own first
 // position: never position 1, and never a position below the lease's first, which an older lease
@@ -585,7 +586,7 @@ func (s *SQL) handoverFrom(ctx context.Context, tx *sql.Tx, l uint8, newest lane
 		return 0, errors.NewStorageError("could not read the close of lane %d's last lease", l, err)
 	}
 
-	if kind != closeClean || settlesFirst.Valid || !lastTaken.Valid || !newest.used || !bytes.Equal(newest.leaseID, closed) {
+	if kind != closeClean || settlesFirst.Valid || !lastTaken.Valid || !newest.used {
 		return 0, nil
 	}
 
