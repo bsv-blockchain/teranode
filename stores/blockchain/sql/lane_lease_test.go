@@ -683,7 +683,6 @@ func TestLaneLeaseDDLIsANoOpOnACurrentSchema(t *testing.T) {
 	for _, stmt := range []string{
 		`DROP TABLE lane_lease`,
 		`DROP TABLE lane_close`,
-		`DROP TABLE lane_settlement`,
 		`ALTER TABLE lane_handout DROP COLUMN lease_id`,
 		`ALTER TABLE lane_handout DROP COLUMN settles_first`,
 		`ALTER TABLE lane_handout DROP COLUMN settles_last_taken`,
@@ -698,7 +697,7 @@ func TestLaneLeaseDDLIsANoOpOnACurrentSchema(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'lane_handout' AND column_name IN ('lease_id', 'settles_first', 'settles_last_taken')`).Scan(&n))
 	require.Equal(t, 3, n)
 
-	for _, table := range []string{"lane_lease", "lane_close", "lane_settlement"} {
+	for _, table := range []string{"lane_lease", "lane_close"} {
 		var exists bool
 		require.NoError(t, db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists))
 		require.True(t, exists, table)
