@@ -893,7 +893,9 @@ func TestAFailedLaneBitmapsWriteStopsQueuingItsRetryAtShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	subtreeDone, allDone, err := server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend))
+	result := make(chan subtreeprocessor.StoreResult, 1)
+
+	subtreeDone, allDone, err := server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap, Result: result}, make(chan *subtreeRetrySend))
 	require.NoError(t, err)
 
 	time.AfterFunc(100*time.Millisecond, cancel)
@@ -910,10 +912,13 @@ func TestAFailedLaneBitmapsWriteStopsQueuingItsRetryAtShutdown(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the subtree's storage never finished")
 	}
+
+	require.True(t, awaitResult(t, result).Cancelled, "a retry the shutdown kept from being queued settles cancelled")
 }
 
-// TestEveryRetryOfASubtreeCarriesItsLaneBitmaps: the retry queued for a failed meta or subtree file
-// write carries the subtree's kept lane bitmaps, as one for a failed lane bitmaps write does.
+// TestEveryRetryOfASubtreeCarriesItsLaneBitmaps: a retry that writes the subtree file carries the
+// subtree's kept lane bitmaps, as one for a failed lane bitmaps write does; a meta-only retry writes
+// no subtree file, so it carries none.
 func TestEveryRetryOfASubtreeCarriesItsLaneBitmaps(t *testing.T) {
 	for _, refused := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree} {
 		t.Run(string(refused), func(t *testing.T) {
@@ -932,6 +937,12 @@ func TestEveryRetryOfASubtreeCarriesItsLaneBitmaps(t *testing.T) {
 
 			for len(retries) > 0 {
 				retry := <-retries
+				if len(retry.subtreeBytes) == 0 {
+					require.Equal(t, fileformat.FileTypeSubtreeMeta, refused, "only a meta retry writes no subtree file")
+
+					continue
+				}
+
 				require.True(t, retry.hasLaneBitmaps)
 				require.Equal(t, []uint64{20, 21, 22}, retry.laneBitmaps[4].ToArray())
 			}

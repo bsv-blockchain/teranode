@@ -919,6 +919,7 @@ func (ba *BlockAssembly) storeSubtreeDataWithRetry(ctx context.Context, subtreeR
 
 		if err != nil {
 			ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to retry store subtree lane bitmaps: %s", subtreeRetry.subtreeHash.String(), err)
+			subtreeRetry.lastErr = err
 			ba.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "subtree lane bitmaps")
 
 			return err
@@ -1283,6 +1284,8 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 		if laneBitmapsErr != nil {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
+			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
+			// keeps it from being queued
 			select {
 			case subtreeRetryChan <- &subtreeRetrySend{
 				subtreeHash:    *subtree.RootHash(),
@@ -1290,8 +1293,11 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 				laneBitmaps:    laneBitmaps,
 				hasLaneBitmaps: hasLaneBitmaps,
 				retries:        0,
+				outcome:        outcome,
+				lastErr:        laneBitmapsErr,
 			}:
 			case <-ctx.Done():
+				outcome.cancel(ctx.Err())
 			}
 			subtreeDoneCh <- false
 			close(subtreeDoneCh)
