@@ -209,95 +209,81 @@ func TestGapBV056_PostCommitUnlockFailureKeepsCommittedBlocksSubtreeFiles(t *tes
 	require.False(t, created.Locked, "committed block's outputs must not stay locked after the unlock failure")
 }
 
-// TestGapBV056_PostCommitUnlockExhaustedAbortsWithoutRemovingFiles covers the case the retries
-// cannot fix: every unlock fails. tryQuickValidation must abort with the block-committed marker,
-// keep the committed block's .subtree file, and return a transient error class, so the legacy park
-// keeps the block for a retry instead of rejecting one that is already stored.
+// TestGapBV056_UnlockExhaustedLeavesTheBlockUnstored covers the case the retries cannot fix: every
+// unlock fails. The unlock runs before the store, so the block is not stored and the error is a
+// transient local fault: catch-up retries quick validation, which unlocks again.
 //
-// The outputs stay locked: that is the known residual of bitcoin-sv/teranode#4987, and the last
-// assertion records it so a future recovery path has to change this test on purpose.
-//
-// Mutation proof: removing the isBlockCommitted branch in tryQuickValidation sends the error to the
-// local-fault branch, which deletes the .subtree file and returns a local error. Wrapping the
-// exhausted unlock in a ProcessingError instead of a ServiceError fails the transient assertion.
-func TestGapBV056_PostCommitUnlockExhaustedAbortsWithoutRemovingFiles(t *testing.T) {
-	h, _, subtreeRoot, childHash, failing, tryNormal, quickErr := gap056QuickValidate(t, 1_000)
+// Mutation proof: wrapping the exhausted unlock in a ProcessingError instead of a ServiceError
+// fails the transient assertion; storing before the unlock stores the block.
+func TestGapBV056_UnlockExhaustedLeavesTheBlockUnstored(t *testing.T) {
+	h, block, _, childHash, failing, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, notCommitted: true})
 
 	require.Error(t, quickErr)
-	require.True(t, isBlockCommitted(quickErr), "the post-commit failure must carry the block-committed marker: %v", quickErr)
-	require.True(t, errors.IsTransientLocalError(quickErr), "the post-commit failure must read as transient to the legacy park: %v", quickErr)
-	require.False(t, tryNormal, "a committed block must not fall through to normal validation")
+	require.False(t, isBlockCommitted(quickErr), "the block is not stored, so the error must not say it may be: %v", quickErr)
+	require.True(t, errors.IsTransientLocalError(quickErr), "the failure must read as transient to the legacy park: %v", quickErr)
+	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
 	require.Equal(t, int32(postCommitUnlockRetries+1), failing.unlockCalls.Load(), "every retry must have been attempted")
 
-	exists, err := h.subtreeStore.Exists(h.ctx, subtreeRoot[:], fileformat.FileTypeSubtree)
+	stored, err := h.chain.GetBlockExists(h.ctx, block.Hash())
 	require.NoError(t, err)
-	require.True(t, exists, "committed block has subtrees_set=true but its .subtree file was deleted")
+	require.False(t, stored, "a block whose unlock failed must not be stored")
 
 	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
 	require.NoError(t, err)
-	require.True(t, created.Locked, "no recovery path unlocks a committed block's outputs after the retries are exhausted")
+	require.True(t, created.Locked, "the retry unlocks the outputs; this attempt could not")
 }
 
-// TestGapBV056_PostCommitUnlockPanicAbortsWithoutRemovingFiles covers a panic in the post-commit
-// unlock. recoverChildPanic turns it into a local-panic error, and commitBlock wraps that in the
-// block-committed error, so the error tryQuickValidation sees carries both markers. The committed
-// block's .subtree file must stay, and the panic marker must survive for releaseCatchupLock.
-//
-// Mutation proof: letting the isLocalPanic branch in tryQuickValidation take an error that carries
-// both markers (adding && !isLocalPanic(err) to the isBlockCommitted check) sends it to the
-// local-panic sweep, which deletes the committed block's .subtree file.
-func TestGapBV056_PostCommitUnlockPanicAbortsWithoutRemovingFiles(t *testing.T) {
-	h, _, subtreeRoot, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, panicOnUnlockFail: true})
+// TestGapBV056_UnlockPanicLeavesTheBlockUnstored covers a panic in the unlock. recoverChildPanic
+// turns it into a local-panic error. The unlock runs before the store, so the block is not stored,
+// the error carries no block-committed marker, and the panic marker survives for releaseCatchupLock.
+func TestGapBV056_UnlockPanicLeavesTheBlockUnstored(t *testing.T) {
+	h, block, _, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, panicOnUnlockFail: true, notCommitted: true})
 
 	require.Error(t, quickErr)
-	require.True(t, isBlockCommitted(quickErr), "the post-commit failure must carry the block-committed marker: %v", quickErr)
-	require.True(t, isLocalPanic(quickErr), "the panic marker must survive the block-committed wrap: %v", quickErr)
-	require.False(t, tryNormal, "a committed block must not fall through to normal validation")
+	require.False(t, isBlockCommitted(quickErr), "the block is not stored: %v", quickErr)
+	require.True(t, isLocalPanic(quickErr), "the panic marker must survive: %v", quickErr)
+	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
 
-	exists, err := h.subtreeStore.Exists(h.ctx, subtreeRoot[:], fileformat.FileTypeSubtree)
+	stored, err := h.chain.GetBlockExists(h.ctx, block.Hash())
 	require.NoError(t, err)
-	require.True(t, exists, "committed block has subtrees_set=true but its .subtree file was deleted")
+	require.False(t, stored, "a block whose unlock panicked must not be stored")
 }
 
-// TestGapBV056_PostCommitUnlockRetriesSurviveCancelledCatchupContext covers a cancelled catch-up
-// context during the post-commit unlock. In catch-up, ctx is the errgroup context, which a failure
-// elsewhere in the run cancels. Here the first unlock fails and cancels ctx in the same step. The
-// retries must still run, and the block's outputs must end unlocked.
+// TestGapBV056_UnlockRetriesSurviveCancelledCatchupContext covers a cancelled catch-up context
+// during the unlock. In catch-up, ctx is the errgroup context, which a failure elsewhere in the run
+// cancels. Here the first unlock fails and cancels ctx in the same step. The retries must still run,
+// and the block's outputs must end unlocked, whatever the store then does on the cancelled ctx.
 //
 // Mutation proof: running the retries on ctx instead of context.WithoutCancel(ctx) in
 // unlockSubtreeTransactionsWithRetry stops after one unlock, with only "context canceled", and
 // leaves the child output locked.
-func TestGapBV056_PostCommitUnlockRetriesSurviveCancelledCatchupContext(t *testing.T) {
-	h, _, subtreeRoot, childHash, failing, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{
+func TestGapBV056_UnlockRetriesSurviveCancelledCatchupContext(t *testing.T) {
+	h, _, _, childHash, failing, tryNormal, _ := gap056QuickValidateWith(t, gap056Config{
 		failUnlocks:        1,
 		cancelOnUnlockFail: true,
+		notCommitted:       true,
 	})
 
-	require.NoError(t, quickErr, "a cancelled catch-up context must not stop the post-commit unlock retries")
-	require.False(t, tryNormal, "a committed block must not fall through to normal validation")
+	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
 	require.GreaterOrEqual(t, failing.unlockCalls.Load(), int32(2), "the failed unlock must have been retried")
-
-	exists, err := h.subtreeStore.Exists(h.ctx, subtreeRoot[:], fileformat.FileTypeSubtree)
-	require.NoError(t, err)
-	require.True(t, exists, "committed block has subtrees_set=true but its .subtree file was deleted")
 
 	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
 	require.NoError(t, err)
-	require.False(t, created.Locked, "committed block's outputs must not stay locked when the catch-up context is cancelled")
+	require.False(t, created.Locked, "the outputs must not stay locked when the catch-up context is cancelled")
 }
 
-// TestGapBV056_PostCommitUnlockTimeoutKeepsStoreError covers retries stopped by postCommitTimeout.
-// The returned error must carry the last store error, not only the context error.
-func TestGapBV056_PostCommitUnlockTimeoutKeepsStoreError(t *testing.T) {
+// TestGapBV056_UnlockTimeoutKeepsStoreError covers retries stopped by postCommitTimeout. The
+// returned error must carry the last store error, not only the context error.
+func TestGapBV056_UnlockTimeoutKeepsStoreError(t *testing.T) {
 	saved := postCommitTimeout
 	postCommitTimeout = 0
 
 	t.Cleanup(func() { postCommitTimeout = saved })
 
-	_, _, _, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000}) //nolint:dogsled // only the results matter here
+	_, _, _, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, notCommitted: true}) //nolint:dogsled // only the results matter here
 
 	require.Error(t, quickErr)
-	require.True(t, isBlockCommitted(quickErr), "the post-commit failure must carry the block-committed marker: %v", quickErr)
+	require.False(t, isBlockCommitted(quickErr), "the block is not stored: %v", quickErr)
 	require.False(t, tryNormal)
 	require.Contains(t, quickErr.Error(), gap056DriverError{}.Error(), "the store error must stay in the returned error")
 }
@@ -392,9 +378,8 @@ func TestGapBV056_AddBlockErrorAfterCommitFinishesTheCommit(t *testing.T) {
 // every existence probe attempt fails, so commitBlock cannot tell if the block is stored. It must
 // abort with the block-committed marker and keep the .subtree file.
 //
-// The block is stored here, and its outputs stay locked: the residual tracked in
-// bsv-blockchain/teranode#2015, reached only once the probe retries run out. The last assertion
-// records it so a future recovery path has to change this test on purpose.
+// The block is stored here. Its outputs were unlocked before the store, so they are spendable
+// although the commit could not confirm it.
 func TestGapBV056_AddBlockErrorWithFailedProbeAbortsWithoutRemovingFiles(t *testing.T) {
 	var chain *gap056AmbiguousAddBlockChain
 
@@ -419,16 +404,17 @@ func TestGapBV056_AddBlockErrorWithFailedProbeAbortsWithoutRemovingFiles(t *test
 
 	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
 	require.NoError(t, err)
-	require.True(t, created.Locked, "no recovery path unlocks a stored block's outputs once the probe retries are exhausted")
+	require.False(t, created.Locked, "the outputs were unlocked before the store")
 }
 
 // TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute: AddBlock fails and the probe and its
 // recheck say the block is not stored, so the error stays a local fault and the .subtree file is
-// swept. The block holds its reserved id, so quick validation retries it.
+// swept. The outputs were unlocked before the store and stay unlocked under the unstored block,
+// whose reservation holds; quick validation's retry then stores it.
 func TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute(t *testing.T) {
 	var chain *gap056AmbiguousAddBlockChain
 
-	h, block, subtreeRoot, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{
+	h, block, subtreeRoot, childHash, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{
 		wrapChain: func(c blockchain.ClientI, _ context.CancelFunc) blockchain.ClientI {
 			chain = &gap056AmbiguousAddBlockChain{ClientI: c}
 			return chain
@@ -448,6 +434,15 @@ func TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute(t *testing.T) {
 	exists, err := h.subtreeStore.Exists(h.ctx, subtreeRoot[:], fileformat.FileTypeSubtree)
 	require.NoError(t, err)
 	require.False(t, exists, "the local-fault route sweeps the attempt's .subtree file")
+
+	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
+	require.NoError(t, err)
+	require.False(t, created.Locked, "the outputs were unlocked before the refused store")
+
+	require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(block), "legacy"), errors.ErrBlockQuickValidationUnfinished, "the reservation must hold every other route off")
+
+	h.bv.blockchainClient = h.chain
+	require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(block), "peer", ""), "quick validation's retry must store the block")
 }
 
 // TestGapBV056_AddBlockErrorWithTransientProbeFailureFinishesTheCommit covers an AddBlock that
