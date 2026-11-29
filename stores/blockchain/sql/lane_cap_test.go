@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -111,6 +112,74 @@ func TestLaneCapGrants(t *testing.T) {
 
 		_, err = s.LaneCapGrants(ctx, capHeight)
 		require.Error(t, err, "a read that cannot run")
+	})
+
+	// A handover: lease P holds 1-10,000 (height 80), 10,001-20,000 (90) and an untaken spare
+	// (95), and releases at 15,000. C continues at 15,001 (100) and gets 25,001-35,000 (105). The
+	// spare is gone, and the walk reads C's first row like any other. Whatever the height, a position
+	// taken at or above it is never below the cap.
+	runLaneHandoutTests(t, "a handover's rows", func(t *testing.T, s *SQL) {
+		ctx := context.Background()
+
+		open := func(height uint32) (lane.LeaseID, lane.Grant) {
+			req := leaseOpen("pod")
+			req.Height = height
+
+			id, g, _, err := s.OpenLaneLease(ctx, req)
+			require.NoError(t, err)
+
+			return id, g
+		}
+
+		after := func(id lane.LeaseID, cur lane.Grant, height uint32) lane.Grant {
+			req := leaseRenew(id, cur)
+			req.WantGrant, req.CurrentLast, req.Height = true, cur.Last, height
+
+			g, granted, _, err := s.RenewLaneLease(ctx, req)
+			require.NoError(t, err)
+			require.True(t, granted)
+
+			return g
+		}
+
+		p, g1 := open(80)
+		g2 := after(p, g1, 90)
+		after(p, g2, 95)
+		require.False(t, releaseWith(t, s, p, 0, 15_000, true))
+
+		c, h1 := open(100)
+		require.Equal(t, uint64(15_001), h1.First)
+		after(c, h1, 105)
+		require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}, {15_001, 25_000}, {25_001, 35_000}}, laneRanges(t, s, 0))
+
+		// takes are the positions given out, by range, and the highest tip each can be taken at under
+		// the rules: P's first grant before its spare was recorded at 95, the rest of P's before C
+		// opened at 100, and C's at any height.
+		takes := []struct {
+			first  uint64
+			height uint32
+		}{{1, 95}, {10_001, 100}, {15_001, math.MaxUint32}, {25_001, math.MaxUint32}}
+
+		for height, want := range map[uint32]lane.CapGrant{
+			90:  {Lane: 0, First: 0, Height: 80},
+			100: {Lane: 0, First: 1, Height: 80},
+			101: {Lane: 0, First: 10_001, Height: 90},
+			105: {Lane: 0, First: 10_001, Height: 90},
+			106: {Lane: 0, First: 15_001, Height: 100},
+		} {
+			got, err := s.LaneCapGrants(ctx, height)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			got[0].HandedAt = time.Time{}
+			require.Equal(t, want, got[0], "cap height %d", height)
+
+			for _, tk := range takes {
+				if tk.height >= height {
+					require.False(t, got[0].Below(lane.Pack(0, tk.first)), "cap height %d: a position taken at %d is capped", height, tk.height)
+				}
+			}
+		}
 	})
 
 	// A hand-out row whose values do not fit is refused, not passed on.
