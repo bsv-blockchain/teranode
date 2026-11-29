@@ -315,7 +315,7 @@ message GetLaneCapGrantsRequest {
 // LaneCapGrant is where one lane's positions older than the requested height end (lane.CapGrant).
 message LaneCapGrant {
   uint32 lane = 1;
-  uint64 first = 2;          // positions below it, unpacked, are older than the height; 0 for none
+  uint64 first = 2;          // positions below it, unpacked, are older than the height while grant heights rise; 0 for none
   uint32 height = 3;         // the lowest chain tip recorded on that grant and the lane's newer ones
   int64 handed_at_nanos = 4; // the earliest time recorded on the same grants, Unix nanoseconds on the database's clock
 }

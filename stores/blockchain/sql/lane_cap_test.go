@@ -38,14 +38,16 @@ func TestLaneCapGrants(t *testing.T) {
 			wantHeight uint32
 			why        string
 		}{
-			1:   {[]uint32{80, 90, 95, 100, 105}, 1, 90, "rising heights: 95 is the first below, 90 the grant before it"},
-			2:   {[]uint32{80, 85, 90}, 1, 85, "the newest is below the height: the second newest caps"},
-			3:   {[]uint32{200}, -1, 200, "one grant above the height"},
-			4:   {[]uint32{50}, -1, 50, "one grant below the height"},
-			5:   {[]uint32{90, 105}, -1, 90, "two grants, the first below: nothing before it"},
-			6:   {[]uint32{105, 110}, -1, 105, "two grants above the height"},
-			7:   {[]uint32{130, 60, 140, 150}, 0, 60, "the tip fell: the lowest height read is the grant below, not the cap grant's"},
-			8:   {[]uint32{100, 105, 110}, -1, 100, "every grant at or above the height"},
+			1: {[]uint32{80, 90, 95, 100, 105}, 1, 90, "rising heights: 95 is the first below, 90 the grant before it"},
+			2: {[]uint32{80, 85, 90}, 1, 85, "the newest is below the height: the second newest caps"},
+			3: {[]uint32{200}, -1, 200, "one grant above the height"},
+			4: {[]uint32{50}, -1, 50, "one grant below the height"},
+			5: {[]uint32{90, 105}, -1, 90, "two grants, the first below: nothing before it"},
+			6: {[]uint32{105, 110}, -1, 105, "two grants above the height"},
+			7: {[]uint32{130, 60, 140, 150}, 0, 60, "the tip fell: the lowest height read is the grant below, not the cap grant's"},
+			8: {[]uint32{100, 105, 110}, -1, 100, "every grant at or above the height"},
+			// A known limit: grant 0's positions were taken at height 150, yet lie below the cap grant.
+			11:  {[]uint32{150, 40, 50, 160, 170}, 1, 40, "the tip fell for two grants: the walk stops past the newer low one"},
 			255: {[]uint32{150}, -1, 150, "the last lane"},
 		}
 
