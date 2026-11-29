@@ -271,7 +271,8 @@ func blockIDToUint32(id uint64, blockHash string) (uint32, error) {
 // can belong to other blocks that hold it too, such as a stored fork, and StoreBlock
 // refuses an id another block holds, so taking one of them wedged the block.
 //
-// If sweepStaleReservations has deleted the reservation, a retry gets a new id.
+// If the reservation is gone (deleted by an older build's sweep, by a rewind, or by
+// StoreBlock's id-order refusal), a retry gets a new id.
 // The retry restamps every transaction that already exists with it (SetMinedMulti
 // in createAndSpendUTXOsForBatch), so the transactions carry the id the block is
 // stored under, plus the old id, which no block is stored under.

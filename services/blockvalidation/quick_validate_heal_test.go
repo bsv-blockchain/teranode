@@ -304,6 +304,37 @@ func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing
 	}
 }
 
+// A run cut after all its creates and before the second pass leaves no record missing, so only the
+// reservation holds full validation off. However old the reservation is, the sweep keeps it, and
+// full validation's store is refused until quick validation finishes the block.
+func TestQuickValidate_CutAfterAllCreates_SweepKeepsTheBlockForQuickValidation(t *testing.T) {
+	want := cleanSpenders(t)
+
+	h := newPreBindHarness(t, nil)
+	h.useCheckpointAbove()
+	h.bv.settings.DataFolder = t.TempDir()
+	store := h.openFileChain()
+
+	f := h.interruptedBlock()
+	h.cutQuickValidation(f, interruptionCuts[2])
+
+	_, err := store.GetDB().ExecContext(h.ctx, `UPDATE block_id_reservations SET reserved_at = datetime('now', '-2 hours') WHERE hash = $1`, f.block.Hash()[:])
+	require.NoError(t, err)
+
+	sweeper, ok := store.(interface{ SweepStaleReservations(context.Context) })
+	require.True(t, ok, "the SQL blockchain store sweeps reservations")
+	sweeper.SweepStaleReservations(h.ctx)
+
+	h.openFileChain() // a restart, so only the durable reservation is left
+
+	err = h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy")
+	require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+	h.requireNotStored(f.block)
+
+	require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+	h.requireBlockComplete(f, want)
+}
+
 // storedWithoutItsRecords puts the harness in the state a node is left in by a cut run whose block
 // another route stored before this fix: the block stored under a new id with no reservation left.
 // before, when given, runs on the fresh chain before anything is stored.

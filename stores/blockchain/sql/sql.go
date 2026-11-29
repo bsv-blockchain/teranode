@@ -84,12 +84,11 @@ const errCouldNotCreateBlocksTable = "could not create blocks table"
 // TTL and is reclaimed by the age-based sweep below.
 const blockIDReservationTTL = 10 * time.Minute
 
-// staleReservationSweepAge bounds how long a durable block-id reservation
-// (block_id_reservations) survives without a commit before reservationSweepLoop
-// sweeps it. Set well above any plausible single-block processing time (and above
-// blockIDReservationTTL) so an in-flight block is never swept mid-processing; only
-// genuinely abandoned reservations (fetched but never committed — e.g. a block
-// that failed validation) are reclaimed, bounding table growth.
+// staleReservationSweepAge is how old a durable block-id reservation (block_id_reservations)
+// must be before reservationSweepLoop may reclaim it, and it reclaims one only when its block is
+// stored. A reservation of a block that is not stored is kept however old it is: quick validation
+// takes it before it writes any of the block's records, so it marks a run that may have stopped
+// part way, and StoreBlock refuses every route but quick validation's commit while it exists.
 const staleReservationSweepAge = 1 * time.Hour
 
 // rebuildOffChainSetTimeout bounds the duration of rebuildOffChainSet calls made with
@@ -2734,15 +2733,10 @@ func (s *SQL) logShadowCompareTotals() {
 // var (not const) only so tests can shorten it; production never reassigns it.
 var reservationSweepInterval = 10 * time.Minute
 
-// reservationSweepLoop periodically reclaims abandoned durable block-id
-// reservations. It runs INDEPENDENTLY of blockchain_use_in_memory_chain_check:
-// block_id_reservations is written by AssignBlockID on every ingestion path
-// regardless of that toggle, so its sweep must run regardless too. (The
-// off-chain-set backgroundRefreshLoop is toggle-gated because the off-chain set
-// only matters when the toggle is on; that gating must not also disable this
-// sweep, or a toggle-off node would never reclaim reservations for blocks that get
-// an id but never commit — failed validation, crash-before-commit, abandoned
-// forks — letting the table grow unbounded.)
+// reservationSweepLoop periodically reclaims durable block-id reservations left beside a stored
+// block (SweepStaleReservations). It runs INDEPENDENTLY of blockchain_use_in_memory_chain_check:
+// block_id_reservations is written by AssignBlockID regardless of that toggle, so its sweep must
+// run regardless too.
 //
 // The interval is passed as a parameter (evaluated synchronously at the go
 // statement in New) rather than read from the reservationSweepInterval global,
@@ -2758,19 +2752,19 @@ func (s *SQL) reservationSweepLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
-			s.sweepStaleReservations(ctx)
+			s.SweepStaleReservations(ctx)
 			cancel()
 		}
 	}
 }
 
-// sweepStaleReservations deletes durable block-id reservations older than
-// staleReservationSweepAge. Reservations for committed blocks are already removed
-// by StoreBlock; this reclaims rows for blocks that were fetched but never
-// committed (e.g. failed validation, crash before commit), bounding table growth.
-// Best-effort: a failure is logged and retried on the next tick. Uses each
-// engine's own clock and native timestamp format to avoid Go/DB time-format skew.
-func (s *SQL) sweepStaleReservations(ctx context.Context) {
+// SweepStaleReservations deletes durable block-id reservations older than
+// staleReservationSweepAge whose block is stored. StoreBlock removes the reservation of the block
+// it commits; this reclaims one left beside a stored block, which a store racing AssignBlockID can
+// leave. A reservation of a block that is not stored is kept, whatever its age: see
+// staleReservationSweepAge. Best-effort: a failure is logged and retried on the next tick. Uses
+// each engine's own clock and native timestamp format to avoid Go/DB time-format skew.
+func (s *SQL) SweepStaleReservations(ctx context.Context) {
 	mins := int(staleReservationSweepAge / time.Minute)
 
 	var (
@@ -2779,10 +2773,10 @@ func (s *SQL) sweepStaleReservations(ctx context.Context) {
 	)
 
 	if s.engine == util.Postgres {
-		q = `DELETE FROM block_id_reservations WHERE reserved_at < NOW() - make_interval(mins => $1)`
+		q = `DELETE FROM block_id_reservations WHERE reserved_at < NOW() - make_interval(mins => $1) AND EXISTS (SELECT 1 FROM blocks WHERE blocks.hash = block_id_reservations.hash)`
 		arg = mins
 	} else {
-		q = `DELETE FROM block_id_reservations WHERE reserved_at < datetime('now', $1)`
+		q = `DELETE FROM block_id_reservations WHERE reserved_at < datetime('now', $1) AND EXISTS (SELECT 1 FROM blocks WHERE blocks.hash = block_id_reservations.hash)`
 		arg = fmt.Sprintf("-%d minutes", mins)
 	}
 
