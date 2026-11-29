@@ -136,11 +136,14 @@ func (h *preBindHarness) interruptedBlock() interruptedBlock {
 	coinbase := preBindCoinbase(h.t, 0xc0)
 	_, roots, merkleRoot := h.multiSubtreeBody(coinbase, [][]*bt.Tx{txs})
 
-	return interruptedBlock{
-		block:   h.newPreBindBlock(coinbase, roots, merkleRoot, uint64(len(txs)+1)),
-		txs:     txs,
-		parents: []*bt.Tx{p1, p2, p3},
+	block := h.newPreBindBlock(coinbase, roots, merkleRoot, uint64(len(txs)+1))
+
+	block.SizeInBytes = uint64(model.BlockHeaderSize + 1 + coinbase.Size())
+	for _, tx := range txs {
+		block.SizeInBytes += uint64(tx.Size())
 	}
+
+	return interruptedBlock{block: block, txs: txs, parents: []*bt.Tx{p1, p2, p3}}
 }
 
 // cutQuickValidation runs quick validation of f.block on a store cut as cut says, and then leaves
@@ -334,6 +337,34 @@ func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing
 			h.requireBlockComplete(f, want)
 		})
 	}
+
+	// A failure before the reservation leaves no record written, so normal validation may take it.
+	t.Run("a failure before the reservation falls through", func(t *testing.T) {
+		h := newPreBindHarness(t, nil)
+		h.useCheckpointAbove()
+
+		f := h.interruptedBlock()
+		server, catchupCtx := h.newAbortServer()
+		catchupCtx.blockUpTo = f.block
+
+		chain := h.bv.blockchainClient
+		h.bv.blockchainClient = &killChain{ClientI: chain, k: &killSwitch{at: 1}}
+
+		writeJobsChan := make(chan *SubtreeWriteJob, 16)
+
+		g, gCtx := errgroup.WithContext(h.ctx)
+		g.Go(func() error { return h.bv.subtreeWriteWorker(gCtx, writeJobsChan) })
+
+		tryNormal, err := server.tryQuickValidation(h.ctx, f.block, catchupCtx, "peer", "http://peer", writeJobsChan, nil)
+
+		close(writeJobsChan)
+		require.NoError(t, g.Wait())
+
+		require.NoError(t, err)
+		require.True(t, tryNormal, "with no id reserved, normal validation takes the block")
+		require.Zero(t, f.block.ID)
+		h.requireNotStored(f.block)
+	})
 }
 
 // A run cut after all its creates and before the second pass leaves no record missing, so only the
@@ -1045,15 +1076,21 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
 					_, failure := crashRun(t, mode, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
 						if stored, _ := h.chain.GetBlockExists(h.ctx, f.block.Hash()); !stored {
-							err := h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy")
+							err := h.chain.AddBlock(h.ctx, blockForQuickValidationRetry(f.block), "legacy")
 							if errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
 								server, _ := h.newAbortServer()
-								err = server.quickValidateLegacyBlock(h.ctx, sameBlock(f.block), "peer", "legacy")
+								err = server.quickValidateLegacyBlock(h.ctx, blockForQuickValidationRetry(f.block), "peer", "legacy")
 							}
 
 							if err != nil {
 								return err
 							}
+						}
+
+						if stored, err := h.chain.GetBlock(h.ctx, f.block.Hash()); err != nil {
+							return err
+						} else if stored.SizeInBytes != f.block.SizeInBytes {
+							return errors.NewProcessingError("stored with size %d, not %d", stored.SizeInBytes, f.block.SizeInBytes)
 						}
 
 						return h.setMinedAsTheWorkerDoes(f.block)
@@ -1134,10 +1171,10 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 	return h
 }
 
-// A quick validation that finished every create and spend while another route stored the block under
-// a new id leaves complete records carrying the reserved id, which no block holds. setMined runs the
-// heal on that id; it changes nothing, and the block is marked mined, not invalid.
-func TestSetMined_CompleteRecordsUnderAnUnstoredID_HealedAndMarked(t *testing.T) {
+// A quick validation cut after all its creates leaves every record present, tagged with the id it
+// reserved, and the second-wave inputs unspent. A route that stores the block under a new id makes
+// setMined succeed, so only the unstored id it finds on the records can start the heal.
+func TestSetMined_CutAfterAllCreates_StoredUnderANewID_HealedAndMarked(t *testing.T) {
 	want := cleanSpenders(t)
 
 	h := newPreBindHarness(t, nil)
@@ -1146,11 +1183,9 @@ func TestSetMined_CompleteRecordsUnderAnUnstoredID_HealedAndMarked(t *testing.T)
 	store := h.openFileChain()
 
 	f := h.interruptedBlock()
-	h.bv.settings.BlockValidation.SubtreeBatchPrefetchDepth = 0
-	_, err := h.bv.processBlockSubtrees(h.ctx, f.block, false, nil)
-	require.NoError(t, err, "the run must finish every create and spend")
+	h.cutQuickValidation(f, interruptionCuts[2])
 
-	_, err = store.GetDB().ExecContext(h.ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, f.block.Hash()[:])
+	_, err := store.GetDB().ExecContext(h.ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, f.block.Hash()[:])
 	require.NoError(t, err)
 	h.openFileChain()
 

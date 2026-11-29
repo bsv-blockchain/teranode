@@ -2208,13 +2208,7 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 		// same way here: catch-up, the other route that can, may not come back.
 		u.logger.Warnf("[processBlockFound][%s] quick validation of this block did not finish; finishing it with quick validation", hash.String())
 
-		return u.quickValidateLegacyBlock(ctx, &model.Block{
-			Header:           block.Header,
-			CoinbaseTx:       block.CoinbaseTx,
-			Height:           block.Height,
-			Subtrees:         block.Subtrees,
-			TransactionCount: block.TransactionCount,
-		}, peerID, baseURL)
+		return u.quickValidateLegacyBlock(ctx, blockForQuickValidationRetry(block), peerID, baseURL)
 	}
 
 	if err != nil {
@@ -2231,6 +2225,20 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	}
 
 	return nil
+}
+
+// blockForQuickValidationRetry copies the parts of block that quick validation reads and stores,
+// without the id or state full validation's attempt left on it. SizeInBytes is stored with the
+// block and never written again, so it must travel too.
+func blockForQuickValidationRetry(block *model.Block) *model.Block {
+	return &model.Block{
+		Header:           block.Header,
+		CoinbaseTx:       block.CoinbaseTx,
+		Height:           block.Height,
+		Subtrees:         block.Subtrees,
+		TransactionCount: block.TransactionCount,
+		SizeInBytes:      block.SizeInBytes,
+	}
 }
 
 // quickValidateLegacyBlock quick-validates a legacy block and maps the result to the errors the

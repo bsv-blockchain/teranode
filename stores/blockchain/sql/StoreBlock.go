@@ -1238,16 +1238,6 @@ RETURNING id
 	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
 }
 
-// checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
-//
-// Ids come from one sequence that only grows, and a child's id is reserved only
-// after its parent is stored, so a child always sits above its parent. The ancestry
-// queries depend on that: CheckBlockIsAncestorOfBlock and CheckBlockIsInCurrentChain
-// bound their parent_id walk by the gap between two ids, so a child stored below its
-// parent would make them answer "not an ancestor" for a true ancestor. The one known
-// way to break the rule is a reservation that outlives a rewind: the parent is
-// deleted and stored again under a new, higher id, while the child keeps the lower
-// id it reserved before. Genesis has no parent and is never checked.
 // refuseUnfinishedQuickValidation refuses a valid block stored without an id while quick
 // validation holds an id reservation for its hash. Only quick validation takes a reservation, and
 // it writes every record of the block, tagged with the reserved id, before it stores the block
@@ -1298,6 +1288,16 @@ func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *ch
 	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] quick validation holds an id reservation for this block and has not finished it", blockHash.String())
 }
 
+// checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
+//
+// Ids come from one sequence that only grows, and a child's id is reserved only
+// after its parent is stored, so a child always sits above its parent. The ancestry
+// queries depend on that: CheckBlockIsAncestorOfBlock and CheckBlockIsInCurrentChain
+// bound their parent_id walk by the gap between two ids, so a child stored below its
+// parent would make them answer "not an ancestor" for a true ancestor. The one known
+// way to break the rule is a reservation that outlives a rewind: the parent is
+// deleted and stored again under a new, higher id, while the child keeps the lower
+// id it reserved before. Genesis has no parent and is never checked.
 func checkBlockIDAboveParent(block *model.Block, id, parentID uint64) error {
 	if id > parentID {
 		return nil
