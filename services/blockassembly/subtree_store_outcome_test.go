@@ -170,40 +170,43 @@ func exists(t *testing.T, store interface {
 	return ok
 }
 
-func TestSubtreeStoreResult_SetFailsOnceThenSucceeds_StoredAndAnnouncedOnceThroughTheSender(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 1)
+// One failed Set then a retry stores the subtree and its meta once; the late announcement follows SkipNotification.
+func TestSubtreeStoreResult_SetFailsOnceThenSucceeds_StoredOnceAndAnnouncementFollowsSkipNotification(t *testing.T) {
+	tests := []struct {
+		name             string
+		skipNotification bool
+		wantAnnounced    bool
+	}{
+		{name: "announced_through_the_sender", skipNotification: false, wantAnnounced: true},
+		{name: "skip_notification_suppresses_the_announcement", skipNotification: true, wantAnnounced: false},
+	}
 
-	fault := blobfault.New(store)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
-	server.subtreeStore = fault
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 1)
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, false))
+			fault := blobfault.New(store)
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
+			server.subtreeStore = fault
 
-	require.NoError(t, result.Err)
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, result.SubtreeStored)
-	require.True(t, result.MetaStored)
-	require.False(t, result.ExistedAlready)
-	require.Equal(t, 2, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "one failed Set and the retry")
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, tc.skipNotification))
 
-	p.requireAnnounced(t, subtree.RootHash())
-}
+			require.NoError(t, result.Err)
+			require.True(t, result.OK(), "%+v", result)
+			require.True(t, result.SubtreeStored)
+			require.True(t, result.MetaStored)
+			require.False(t, result.ExistedAlready)
+			require.Equal(t, 2, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "one failed Set and the retry")
 
-func TestSubtreeStoreResult_SkipNotificationSuppressesTheLateAnnouncement(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 2)
-
-	fault := blobfault.New(store)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
-	server.subtreeStore = fault
-
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, true))
-
-	require.True(t, result.OK(), "%+v", result)
-	p.requireNoAnnouncement(t)
+			if tc.wantAnnounced {
+				p.requireAnnounced(t, subtree.RootHash())
+			} else {
+				p.requireNoAnnouncement(t)
+			}
+		})
+	}
 }
 
 func TestSubtreeStoreResult_BothWritesFailOnce_OneResultAndOneAnnouncement(t *testing.T) {
