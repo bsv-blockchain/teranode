@@ -44,8 +44,10 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/bump"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/jellydator/ttlcache/v3"
@@ -179,6 +181,11 @@ type subtreeRetrySend struct {
 
 	// subtreeMetaBytes contains the serialized subtree meta data to be stored
 	subtreeMetaBytes []byte
+
+	// laneBitmaps are the subtree's kept lane bitmaps when it was queued, written as its lane
+	// bitmaps file before the subtree file, so the retry does not depend on them still being kept
+	laneBitmaps    lane.LaneBitmaps
+	hasLaneBitmaps bool
 
 	// retries tracks the number of storage attempts made for this subtree
 	// Used to implement exponential backoff and maximum retry limits
@@ -897,8 +904,27 @@ func (ba *BlockAssembly) storeSubtreeMetaWithRetry(ctx context.Context, subtreeR
 	return err
 }
 
-// storeSubtreeDataWithRetry attempts to store subtree data with retry logic.
+// storeSubtreeDataWithRetry attempts to store subtree data with retry logic. At shadow it writes
+// the subtree's lane bitmaps file first, as storeSubtreeData does, and retries both when that
+// write fails.
 func (ba *BlockAssembly) storeSubtreeDataWithRetry(ctx context.Context, subtreeRetry *subtreeRetrySend, subtreeRetryChan chan *subtreeRetrySend, dah uint32) error {
+	if ba.keepsLanePositions() {
+		var err error
+
+		if subtreeRetry.hasLaneBitmaps {
+			err = ba.writeLaneBitmapsFile(ctx, lane.SubtreeBitmaps{SubtreeHash: subtreeRetry.subtreeHash, Lanes: subtreeRetry.laneBitmaps}, dah)
+		} else {
+			err = ba.writeKeptLaneBitmapsFile(ctx, subtreeRetry.subtreeHash, ba.blockAssembler.utxoStore.GetBlockHeight(), dah)
+		}
+
+		if err != nil {
+			ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to retry store subtree lane bitmaps: %s", subtreeRetry.subtreeHash.String(), err)
+			ba.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "subtree lane bitmaps")
+
+			return err
+		}
+	}
+
 	err := ba.subtreeStore.Set(ctx,
 		subtreeRetry.subtreeHash[:],
 		fileformat.FileTypeSubtree,
@@ -1216,16 +1242,22 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 	// laneBitmapsDone is closed once the write of the subtree's lane bitmaps has finished or failed.
 	// The subtree file waits for it, as subtree validation's does, so a subtree file is never
-	// written before its lane bitmaps are. A failed encode or write is logged and the subtree is
-	// still stored, as subtree validation does at shadow, so a stored subtree can lack the file. A
-	// peer's block that lists it then counts its bitmaps as missing; a block this node mines uses
-	// the kept bitmaps. Without lanes it is closed now and nothing waits.
+	// written before its lane bitmaps are. A write the store refused (laneBitmapsErr) leaves the
+	// subtree file to the retry processor, which writes the bitmaps file first, as a failed subtree
+	// file write does. Without lanes it is closed now and nothing waits.
 	laneBitmapsDone := make(chan struct{})
+
+	var laneBitmapsErr error
+
+	// The kept bitmaps are read once, here: the write and every retry queued for this request use
+	// them, so they cannot age out of memory in between.
+	laneBitmaps, hasLaneBitmaps := ba.laneRetryBitmaps(*subtree.RootHash())
+
 	if lanes {
 		go func() {
 			defer close(laneBitmapsDone)
 
-			ba.writeKeptLaneBitmapsFile(ctx, *subtree.RootHash(), height, dah)
+			laneBitmapsErr = ba.writeCapturedLaneBitmapsFile(ctx, *subtree.RootHash(), laneBitmaps, hasLaneBitmaps, height, dah)
 		}()
 	} else {
 		close(laneBitmapsDone)
@@ -1249,6 +1281,24 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 		// at shadow, after the subtree's lane bitmaps
 		<-laneBitmapsDone
 
+		if laneBitmapsErr != nil {
+			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
+			select {
+			case subtreeRetryChan <- &subtreeRetrySend{
+				subtreeHash:    *subtree.RootHash(),
+				subtreeBytes:   subtreeBytes,
+				laneBitmaps:    laneBitmaps,
+				hasLaneBitmaps: hasLaneBitmaps,
+				retries:        0,
+			}:
+			case <-ctx.Done():
+			}
+			subtreeDoneCh <- false
+			close(subtreeDoneCh)
+
+			return
+		}
+
 		storedOK := true
 		writeStart := time.Now()
 
@@ -1268,11 +1318,13 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			} else {
 				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), err)
 				subtreeRetryChan <- &subtreeRetrySend{
-					subtreeHash:  *subtree.RootHash(),
-					subtreeBytes: subtreeBytes,
-					retries:      0,
-					outcome:      outcome,
-					lastErr:      err,
+					subtreeHash:    *subtree.RootHash(),
+					subtreeBytes:   subtreeBytes,
+					laneBitmaps:    laneBitmaps,
+					hasLaneBitmaps: hasLaneBitmaps,
+					retries:        0,
+					outcome:        outcome,
+					lastErr:        err,
 				}
 				storedOK = false
 			}
@@ -2180,6 +2232,10 @@ func (ba *BlockAssembly) SubmitMiningSolution(ctx context.Context, req *blockass
 		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[SubmitMiningSolution] service not initialised"))
 	}
 
+	if ba.blockAssembler.DeepReorgHalted() {
+		return nil, errors.WrapGRPC(ba.blockAssembler.deepReorgHaltedError())
+	}
+
 	// Check if unmined transactions are still being loaded
 	if ba.blockAssembler.unminedTransactionsLoading.Load() {
 		ba.logger.Warnf("[SubmitMiningSolution] service not ready - unmined transactions are still being loaded")
@@ -2680,6 +2736,10 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 		}
 	}
 
+	// crash-consistency seam: after the coinbase write attempt, before AddBlock (block not yet
+	// added or announced); subtree storage may still be in flight on the async workers
+	failpoint.Inject(failpoint.BlockAssemblyPersistBeforeAddBlock)
+
 	ba.logger.Debugf("[BlockAssembly][%s][%s] add block to blockchain", jobID, block.Header.Hash())
 	ba.logger.Debugf("[BlockAssembly][%s][%s] block difficulty: %s", jobID, block.Header.Hash(), block.Header.Bits.CalculateDifficulty().String())
 	// Safe without a nil check: the guard at the top of this function already established a
@@ -2705,6 +2765,14 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 	// lane bitmaps and stored in the block's database transaction; see ownLaneRows.
 	if laneRows := ba.ownLaneRows(callerCtx, block); laneRows != nil {
 		addBlockOpts = append(addBlockOpts, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
+	}
+
+	// A submission prepared while the halt began is refused here. One already past this check is
+	// still added: the halt does not wait on AddBlock, which has no deadline. The block extends its
+	// candidate's parent, which may be on an earlier branch, and the blockchain service decides
+	// where it goes.
+	if ba.blockAssembler.DeepReorgHalted() {
+		return nil, ba.blockAssembler.deepReorgHaltedError()
 	}
 
 	if err = ba.blockchainClient.AddBlock(callerCtx, block, "", addBlockOpts...); err != nil {
@@ -2976,6 +3044,20 @@ func (ba *BlockAssembly) SubtreeCount() int {
 	return ba.blockAssembler.SubtreeCount()
 }
 
+// reset runs the reset a reset RPC asked for and waits for its result. It is an operator reset
+// when the call carries OperatorResetMetadataKey with the value "true", as the
+// resetblockassembly command's does, and an ordinary one otherwise. While halted on a deep reorg
+// an ordinary reset is refused, unless it is merged with an operator reset queued beside it. A
+// caller whose deadline ends may get its context error while its reset still runs.
+func (ba *BlockAssembly) reset(ctx context.Context, fullReset, validateInputs bool) error {
+	switch {
+	case isOperatorReset(ctx):
+		return ba.blockAssembler.OperatorResetAndWait(ctx, fullReset, validateInputs)
+	default:
+		return ba.blockAssembler.resetAndWait(ctx, resetRequest{FullReset: fullReset, ValidateInputs: validateInputs})
+	}
+}
+
 func (ba *BlockAssembly) ResetBlockAssembly(ctx context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.EmptyMessage, error) {
 	_, _, deferFn := tracing.Tracer("blockassembly").Start(ctx, "ResetBlockAssembly",
 		tracing.WithParentStat(ba.stats),
@@ -2989,7 +3071,9 @@ func (ba *BlockAssembly) ResetBlockAssembly(ctx context.Context, _ *blockassembl
 		return nil, errors.WrapGRPC(errors.NewServiceNotReadyError(errServiceNotReadyUnminedLoading))
 	}
 
-	ba.blockAssembler.Reset(false)
+	if err := ba.reset(ctx, false, false); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
 
 	return &blockassembly_api.EmptyMessage{}, nil
 }
@@ -3007,7 +3091,9 @@ func (ba *BlockAssembly) ResetBlockAssemblyFully(ctx context.Context, _ *blockas
 		return nil, errors.WrapGRPC(errors.NewServiceNotReadyError(errServiceNotReadyUnminedLoading))
 	}
 
-	ba.blockAssembler.Reset(true)
+	if err := ba.reset(ctx, true, false); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
 
 	return &blockassembly_api.EmptyMessage{}, nil
 }
@@ -3029,7 +3115,9 @@ func (ba *BlockAssembly) ResetBlockAssemblyValidateInputs(ctx context.Context, _
 		return nil, errors.WrapGRPC(errors.NewServiceNotReadyError(errServiceNotReadyUnminedLoading))
 	}
 
-	ba.blockAssembler.ResetWithInputValidation()
+	if err := ba.reset(ctx, false, true); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
 
 	return &blockassembly_api.EmptyMessage{}, nil
 }
