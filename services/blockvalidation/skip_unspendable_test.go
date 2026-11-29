@@ -90,6 +90,20 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// Quick validation tags its creates with the id it reserved, which legacy's store does
+			// not take, so the records carry an id with no blocks row. That must not invalidate.
+			name: "records carrying a reserved id with no block are marked, not invalidated",
+			setup: func(t *testing.T, f *setMinedFixture) {
+				hashes := make([]*chainhash.Hash, 0, len(f.spendable))
+				for _, tx := range f.spendable {
+					hashes = append(hashes, tx.TxIDChainHash())
+				}
+
+				_, err := f.utxoStore.SetMinedMulti(context.Background(), hashes, utxo.MinedBlockInfo{BlockID: 987654, BlockHeight: f.block.Height, OnLongestChain: true})
+				require.NoError(t, err)
+			},
+		},
+		{
 			name: "an unspendable transaction that has a record is tagged",
 			setup: func(t *testing.T, f *setMinedFixture) {
 				_, err := f.utxoStore.Create(context.Background(), f.unspendable[0], f.block.Height)
@@ -124,6 +138,7 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 
 			_, meta, err := f.blockchainClient.GetBlockHeader(ctx, f.block.Hash())
 			require.NoError(t, err)
+			require.False(t, meta.Invalid, "the block is marked mined, not invalid")
 
 			for _, tx := range f.spendable {
 				data, getErr := f.utxoStore.Get(ctx, tx.TxIDChainHash())
