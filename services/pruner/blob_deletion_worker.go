@@ -443,10 +443,9 @@ func (h *unminedHold) lower(raised uint64) {
 // due at or below its height. The hold is lowered
 // when no such block is at or below this pass's height, as in-flight blocks above it are not yet due.
 //
-// What bounds the disk is the number of blocks setMined has not marked: only their own subtree
-// files are kept, and a block's files go at most one retention after it is marked. Block assembly
-// waits for those blocks in WaitForPendingBlocks, so a node with blocks stuck unmarked stops
-// advancing rather than piling them up.
+// What bounds the disk is the number of blocks GetBlocksMinedNotSet returns: only their own subtree
+// files are kept, and a block's files go at most one retention after it is marked. Catch-up stores
+// further blocks without waiting for mined_set, so nothing here caps that number.
 func (s *Server) unminedSubtreeHolds(ctx context.Context, blockHeight uint32) (map[chainhash.Hash]uint32, error) {
 	raised, pending := s.unminedHold.pending()
 	if !pending {
@@ -498,6 +497,9 @@ func heldUntil(holds map[chainhash.Hash]uint32, deletion *blockchain_api.Schedul
 	return until, held
 }
 
+// keepHeldDeletionTimeout bounds the two blockchain store calls that keep one held deletion.
+const keepHeldDeletionTimeout = 30 * time.Second
+
 // keepHeldDeletion moves a held deletion to until instead of deleting its file. Moving is an upsert,
 // so when the block persister cancelled the row after this pass acquired it, the upsert inserts a new
 // one, with another id. That row is cancelled at once, which leaves the file permanent as the
@@ -505,6 +507,10 @@ func heldUntil(holds map[chainhash.Hash]uint32, deletion *blockchain_api.Schedul
 // the file is not deleted either.
 func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.ScheduledDeletion, until uint32, blockHashStr string, blockHeight uint32) bool {
 	storeType := storetypes.BlobStoreType(deletion.StoreType)
+
+	// Bounded, so a row another writer holds cannot stall the only loop that deletes files.
+	ctx, cancel := context.WithTimeout(ctx, keepHeldDeletionTimeout)
+	defer cancel()
 
 	id, _, err := s.blockchainClient.ScheduleBlobDeletion(ctx, deletion.BlobKey, deletion.FileType, storeType, until)
 	if err != nil {

@@ -45,10 +45,10 @@ func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *mod
 	return nil
 }
 
-// peerSubtreeRecovery is the subtreeRecovery the Server gives its BlockValidation. It asks every
-// teranode peer the node knows, in reputation order, until one serves a file that checks out. It
-// strikes no peer: an old subtree a peer has pruned is not misbehaviour, and a body that fails its
-// check is refused and the next peer asked.
+// peerSubtreeRecovery is the subtreeRecovery the Server gives its BlockValidation. It asks the peers
+// GetPeersForCatchup returns that have a data hub URL and are not recorded as malicious, in that
+// list's order, until one serves a file that checks out. It strikes no peer: an old subtree a peer
+// has pruned is not misbehaviour, and a body that fails its check is refused and the next peer asked.
 type peerSubtreeRecovery struct {
 	server *Server
 }
