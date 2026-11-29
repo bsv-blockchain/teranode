@@ -547,7 +547,7 @@ func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow
 	return laneMapRowsFromProto(resp.GetRows())
 }
 
-// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while its grant heights do not fall (lane.CapGrant).
+// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
 func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})
 	if err != nil {

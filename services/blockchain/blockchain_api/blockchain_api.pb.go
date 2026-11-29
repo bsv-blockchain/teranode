@@ -611,11 +611,11 @@ func (x *GetLaneCapGrantsRequest) GetHeight() uint32 {
 	return 0
 }
 
-// LaneCapGrant is where one lane's positions older than the requested height end, while its grant heights do not fall (lane.CapGrant).
+// LaneCapGrant is where one lane's positions older than the requested height end, while the chain tip does not fall (lane.CapGrant).
 type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
-	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, are older than the height while grant heights rise; 0 for none
+	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, are older than the height while the chain tip does not fall; 0 for none
 	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on that grant and the lane's newer ones
 	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same grants, Unix nanoseconds on the database's clock
 	unknownFields protoimpl.UnknownFields

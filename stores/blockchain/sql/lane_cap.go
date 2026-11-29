@@ -20,7 +20,7 @@ const capGrantPage = 256
 const laneCapGrantSQL = `SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 ORDER BY first DESC LIMIT $3`
 
 // LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
-// lane's positions are older than height while its grant heights do not fall, by lane (laneCapGrant).
+// lane's positions are older than height while the chain tip does not fall, by lane (laneCapGrant).
 func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	var out []lane.CapGrant
 
@@ -41,10 +41,11 @@ func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant
 // laneCapGrant walks lane l's grants from the newest down. Call G_j the oldest grant at or above
 // height, or the slot after the newest grant when the newest is below it. Every position of a grant
 // is taken before the grant two after it is asked for (lane.Allocator), and G_{j-1} was handed out
-// below height, so while the lane's grant heights do not fall, every position below G_{j-2} was taken
-// below height. After the tip falls, an older grant at or above height can lie below G_{j-2} and is
-// not read (laneCapGrantSQL). The cap grant is G_{j-2},
-// with First 0, capping nothing, when the lane has no G_{j-2}. Its Height and HandedAt are the
+// below height, so while the chain tip does not fall, every position below G_{j-2} was taken below
+// height. After the tip falls, a position below G_{j-2} can have been taken at or above height: in an
+// older grant recorded at or above it, which the walk does not read (laneCapGrantSQL), or while the
+// tip stood above it and then fell back, which no row records. The cap grant is G_{j-2}, with First
+// 0, capping nothing, when the lane has no G_{j-2}. Its Height and HandedAt are the
 // lowest of every row the walk read, from G_{j-2}, or the lane's first grant when there is none, up
 // to the newest, so a window from them holds every position at or above First. It returns false
 // only for a lane with no hand-out.

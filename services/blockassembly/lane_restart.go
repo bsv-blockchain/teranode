@@ -26,10 +26,12 @@ import (
 // grant is the grant two before the lane's first grant handed out at or above the cap height, or the
 // lane's second-newest grant when it has none (lane.CapGrant). A grant is used until it is used up,
 // however old, but every position of a grant is taken before the grant two after it is asked for, so
-// while a lane's grant heights do not fall, a record whose position is below its lane's cap grant was
-// created below the cap height, and is dropped as capped. After the tip falls for two grants, records
-// of an older grant handed out at or above the cap height can lie below the cap grant too. A lane with fewer grants caps nothing, and every positioned record of a lane
-// with no grant at all is capped. The window starts at the lowest hand-out time (Aerospike) or
+// while the chain tip does not fall, a record whose position is below its lane's cap grant was
+// created below the cap height, and is dropped as capped. After the tip falls, a record created at or
+// above the cap height can lie below the cap grant too: one from an older grant recorded at or above
+// it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
+// with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
+// capped. The window starts at the lowest hand-out time (Aerospike) or
 // height (utxoset) on the cap grants and every grant above them, less a margin.
 
 const (
@@ -77,8 +79,8 @@ const (
 	// row the index holds or below the lane's floor.
 	laneRecMinedRow   = "mined_row"
 	laneRecMinedFloor = "mined_floor"
-	// laneRecCapped: unmined, below its lane's cap grant, so created before the cap while the lane's
-	// grant heights did not fall.
+	// laneRecCapped: unmined, below its lane's cap grant, so created before the cap while the chain tip
+	// did not fall.
 	laneRecCapped = "capped"
 	// laneRecConflicting: a double-spend's loser.
 	laneRecConflicting = "conflicting"
