@@ -1198,3 +1198,47 @@ func TestSetMined_CutAfterAllCreates_StoredUnderANewID_HealedAndMarked(t *testin
 
 	h.requireBlockComplete(f, want)
 }
+
+// A store call can land in part: on Aerospike a combined call spends each input in a batch and then
+// creates the record, so a kill between them leaves the spends with no record. Quick validation must
+// finish the block from that state, on both stores and with the lock taken or skipped.
+func TestQuickValidate_CombinedCallLandsInPart_RetryFinishes(t *testing.T) {
+	want := cleanSpenders(t)
+
+	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
+		for _, landed := range []struct {
+			name string
+			txs  []int
+		}{
+			{name: "one transaction's spends", txs: []int{0}},
+			{name: "every combined call's spends", txs: []int{0, 3, 5}},
+		} {
+			t.Run(landed.name, func(t *testing.T) {
+				h := newCrashHarness(t, mode)
+				f := h.interruptedBlock()
+
+				parentOf := map[chainhash.Hash]*bt.Tx{}
+				for _, parent := range f.parents {
+					parentOf[*parent.TxIDChainHash()] = parent
+				}
+
+				for _, i := range landed.txs {
+					spender := f.txs[i].Clone()
+					for _, in := range spender.Inputs {
+						out := parentOf[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+						in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
+					}
+
+					_, err := h.utxoStore.Spend(h.ctx, spender, f.block.Height)
+					require.NoError(t, err, "precondition: the spends land")
+
+					_, err = h.utxoStore.Get(h.ctx, f.txs[i].TxIDChainHash())
+					require.ErrorIs(t, err, errors.ErrTxNotFound, "precondition: the record does not")
+				}
+
+				require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+				h.requireBlockComplete(f, want)
+			})
+		}
+	})
+}
