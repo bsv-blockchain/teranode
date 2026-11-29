@@ -3113,7 +3113,7 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 //   - ctx: Context for cancellation
 //   - hold: optional; when given, the returned subtrees stay mapped from before they are
 //     read here until the caller releases the hold, so a block or reset that retires them
-//     in between cannot unmap them (mmap mode)
+//     in between cannot unmap them (mmap mode); Stop closes them regardless of a hold
 //
 // Returns:
 //   - *model.MiningCandidate: Mining candidate block

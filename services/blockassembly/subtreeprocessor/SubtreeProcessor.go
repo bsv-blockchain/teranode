@@ -96,7 +96,7 @@ type NewSubtreeRequest struct {
 	SkipNotification  bool                                                    // Whether to skip notification to the network
 	ErrChan           chan error                                              // Channel for error reporting
 	OnStorageComplete func()                                                  // Called when storage completes to trigger cleanup
-	Release           func()                                                  // Called once the request's work has ended, whatever its outcome; nil when nothing is held
+	Release           func()                                                  // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
 }
 
 // Done tells the processor the work for this request has ended, so the subtree it held
