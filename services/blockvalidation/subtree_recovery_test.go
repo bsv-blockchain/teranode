@@ -3,6 +3,8 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"io"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -10,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jarcoal/httpmock"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -72,12 +76,17 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", badURL, subtreeHash), httpmock.NewBytesResponder(200, wrong))
 
+			// The best height is well past the block's, as on a node that kept syncing.
+			bestHeight := &blockchain.Mock{}
+			bestHeight.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
+
+			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}}
 			p2pClient := &subtreeAttributionP2PClient{peers: tt.peers}
 			f.bv.subtreeRecovery = &peerSubtreeRecovery{server: &Server{
 				logger:           f.bv.logger,
 				settings:         f.bv.settings,
-				subtreeStore:     f.subtreeStore,
-				blockchainClient: f.blockchainClient,
+				subtreeStore:     recording,
+				blockchainClient: bestHeight,
 				p2pClient:        p2pClient,
 			}}
 
@@ -106,8 +115,39 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			dataStored, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 			require.NoError(t, existsErr)
 			require.True(t, dataStored, "the subtree data, needed to judge the skipped records, is fetched too")
+
+			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeToCheck], "kept a retention past the best height")
+			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
 	}
+}
+
+// deleteAtRecordingStore records the delete-at height each file type was last written with.
+type deleteAtRecordingStore struct {
+	blob.Store
+
+	mu  sync.Mutex
+	dah map[fileformat.FileType]uint32
+}
+
+func (s *deleteAtRecordingStore) record(fileType fileformat.FileType, opts []options.FileOption) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.dah[fileType] = options.NewFileOptions(opts...).DAH
+}
+
+func (s *deleteAtRecordingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	s.record(fileType, opts)
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+func (s *deleteAtRecordingStore) SetFromReader(ctx context.Context, key []byte, fileType fileformat.FileType, reader io.ReadCloser, opts ...options.FileOption) error {
+	s.record(fileType, opts)
+
+	return s.Store.SetFromReader(ctx, key, fileType, reader, opts...)
 }
 
 // TestPeerSubtreeRecovery_DeleteAtHeight pins the height a recovered file is kept until: the

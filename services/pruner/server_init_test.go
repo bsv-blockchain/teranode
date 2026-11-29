@@ -66,6 +66,10 @@ func TestInit_LoggedSQLStoreProvidesPrunerService(t *testing.T) {
 
 	require.NoError(t, server.Init(ctx))
 	require.NotNil(t, server.prunerService)
+
+	// A block left unmarked before a restart has no wait to time out for it again.
+	_, holding := server.unminedHold.pending()
+	require.True(t, holding, "a new pruner starts with the hold on unmarked blocks raised")
 }
 
 // Init looks through every wrapper, not only the outermost one.

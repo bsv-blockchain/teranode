@@ -1016,7 +1016,11 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := memory.New()
-			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
+			txStore := memory.New()
+			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+				storetypes.SUBTREESTORE: store,
+				storetypes.TXSTORE:      txStore,
+			})
 
 			genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
 			require.NoError(t, err)
@@ -1026,6 +1030,16 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			waited, waitedSubtree := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
 			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false)
 			_, markedSubtree := storeBlockWithSubtree(t, sqlStore, store, notWaited.Hash(), 3, true)
+
+			// A blob in another store under the same key as a held subtree is not held.
+			require.NoError(t, txStore.Set(ctx, waitedSubtree[:], fileformat.FileTypeTesting, []byte("not a subtree file")))
+			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+				BlobKey:        waitedSubtree[:],
+				FileType:       string(fileformat.FileTypeTesting),
+				StoreType:      int32(storetypes.TXSTORE),
+				DeleteAtHeight: 3,
+			})
+			require.NoError(t, err)
 
 			if tt.raised {
 				server.unminedHold.raise()
@@ -1041,6 +1055,10 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			requireSubtreeFiles(t, store, waitedSubtree, tt.raised, "the files of the block waited for")
 			requireSubtreeFiles(t, store, notWaitedSubtree, tt.raised, "the files of an unmarked block nobody waited for")
 
+			otherStore, err := txStore.Exists(ctx, waitedSubtree[:], fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			require.False(t, otherStore, "only subtree store files are held")
+
 			if !tt.raised {
 				return
 			}
@@ -1055,10 +1073,18 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 				require.Equal(t, passHeight+retention, d.DeleteAtHeight)
 			}
 
+			// A later pass with the blocks still unmarked keeps them again.
+			server.processBlobDeletionsAtHeight(passHeight+retention, chainhash.Hash{})
+			_, err = observer.waitFor(5 * time.Second)
+			require.NoError(t, err)
+
+			requireSubtreeFiles(t, store, waitedSubtree, true, "still unmarked at the next pass")
+			requireSubtreeFiles(t, store, notWaitedSubtree, true, "still unmarked at the next pass")
+
 			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, waited.Hash(), nil))
 			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, notWaited.Hash(), nil))
 
-			server.processBlobDeletionsAtHeight(passHeight+retention, chainhash.Hash{})
+			server.processBlobDeletionsAtHeight(passHeight+2*retention, chainhash.Hash{})
 			_, err = observer.waitFor(5 * time.Second)
 			require.NoError(t, err)
 

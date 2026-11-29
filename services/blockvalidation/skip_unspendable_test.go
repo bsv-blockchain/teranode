@@ -1,14 +1,18 @@
 package blockvalidation
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -138,4 +142,96 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 			}
 		})
 	}
+}
+
+// scriptedSetMinedStore answers SetMinedMulti with answer and records every call.
+type scriptedSetMinedStore struct {
+	calls  [][]*chainhash.Hash
+	answer func(hashes []*chainhash.Hash) (map[chainhash.Hash][]uint32, error)
+}
+
+func (s *scriptedSetMinedStore) SetMinedMulti(_ context.Context, hashes []*chainhash.Hash, _ utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	s.calls = append(s.calls, append([]*chainhash.Hash(nil), hashes...))
+
+	return s.answer(hashes)
+}
+
+// TestSkippedRecordStore_StoreAnswers pins how the wrapper treats what the store answers: a failure
+// that is not a missing record is returned as it is, and a candidate whose record exists reports the
+// block ids the store gave it, which the double-spend check reads.
+func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
+	const blockID = uint32(42)
+
+	ctx := context.Background()
+	f := newSetMinedFixture(t, 4, 2)
+	f.block.SubtreeSlices = []*subtreepkg.Subtree{f.subtree}
+
+	hashes := make([]*chainhash.Hash, 0, len(f.subtree.Nodes)-1)
+	for i := 1; i < len(f.subtree.Nodes); i++ {
+		hashes = append(hashes, &f.subtree.Nodes[i].Hash)
+	}
+
+	withRecord := *f.unspendable[0].TxIDChainHash()
+	missing := *f.unspendable[1].TxIDChainHash()
+	info := utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: f.block.Height}
+
+	t.Run("a failure that is not a missing record is returned as it is", func(t *testing.T) {
+		storageErr := errors.NewStorageError("injected store failure")
+		store := &scriptedSetMinedStore{answer: func([]*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			return nil, storageErr
+		}}
+
+		_, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.ErrorIs(t, err, storageErr)
+		require.Len(t, store.calls, 1, "no subtree is read and nothing is sent again")
+	})
+
+	t.Run("a candidate with a record reports its own block ids", func(t *testing.T) {
+		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			out := make(map[chainhash.Hash][]uint32, len(batch))
+
+			for _, h := range batch {
+				if *h == missing {
+					return nil, errors.NewTxNotFoundError("transaction not found: %s", h)
+				}
+
+				out[*h] = []uint32{blockID}
+				if *h == withRecord {
+					out[*h] = []uint32{7, blockID}
+				}
+			}
+
+			return out, nil
+		}}
+
+		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err)
+		require.Len(t, result, len(hashes), "every submitted hash is answered, so the caller sees no coverage gap")
+		require.Equal(t, []uint32{7, blockID}, result[withRecord])
+		require.Equal(t, []uint32{blockID}, result[missing])
+	})
+}
+
+// TestUnspendableTransactions pins the subtree data read the wrapper relies on: a coinbase at the
+// front is passed over, and a transaction that does not match its node fails the read.
+func TestUnspendableTransactions(t *testing.T) {
+	f := newSetMinedFixture(t, 4, 2)
+	ctx := context.Background()
+
+	data, err := f.subtreeStore.Get(ctx, f.subtree.RootHash()[:], fileformat.FileTypeSubtreeData)
+	require.NoError(t, err)
+
+	skip := func(tx *bt.Tx) bool { return shouldSkipUnspendableCreate(false, f.bv.settings, tx, f.block.Height) }
+	want := map[chainhash.Hash]struct{}{*f.unspendable[0].TxIDChainHash(): {}, *f.unspendable[1].TxIDChainHash(): {}}
+
+	got, err := unspendableTransactions(bytes.NewReader(data), f.subtree, skip)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	got, err = unspendableTransactions(bytes.NewReader(append(f.block.CoinbaseTx.Bytes(), data...)), f.subtree, skip)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "a coinbase at the front of the first subtree is passed over")
+
+	_, err = unspendableTransactions(bytes.NewReader(append(f.spendable[0].Bytes(), data...)), f.subtree, skip)
+	require.ErrorIs(t, err, subtreepkg.ErrTxHashMismatch)
 }

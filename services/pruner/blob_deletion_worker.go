@@ -439,8 +439,8 @@ func (h *unminedHold) lower(raised uint64) {
 
 // unminedSubtreeHolds returns, while the hold is raised, the subtree hashes of every block still
 // waiting to be marked mined, each with the height its files are kept until: the retention counted
-// from this pass's height, or from the block's own when that is higher. A file is only ever moved
-// later, because every row this pass acquires is due at or below its height. The hold is lowered
+// from this pass's height. A file is only ever moved later, because every row this pass acquires is
+// due at or below its height. The hold is lowered
 // when no such block is at or below this pass's height, as in-flight blocks above it are not yet due.
 //
 // What bounds the disk is the number of blocks setMined has not marked: only their own subtree
@@ -471,11 +471,9 @@ func (s *Server) unminedSubtreeHolds(ctx context.Context, blockHeight uint32) (m
 			behind++
 		}
 
-		until := max(block.Height, blockHeight) + retention
-
 		for _, subtreeHash := range block.Subtrees {
 			if subtreeHash != nil {
-				holds[*subtreeHash] = until
+				holds[*subtreeHash] = blockHeight + retention
 			}
 		}
 	}
