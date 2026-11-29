@@ -529,6 +529,7 @@ func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, er
 		LeaseId:   r.Lease[:],
 		Lane:      uint32(r.Lane),
 		LastTaken: r.LastTaken,
+		Handover:  r.Handover,
 	})
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)

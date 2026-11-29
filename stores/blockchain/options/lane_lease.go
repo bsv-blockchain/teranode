@@ -42,6 +42,9 @@ type LaneLeaseRelease struct {
 	Lane  uint8
 	// LastTaken is the highest position the holder gave out in the lane, zero when it gave out none.
 	LastTaken uint64
+	// Handover says no record carries a position of this lease above LastTaken, so the lane's next
+	// lease may start right after it, or at this lease's first position when LastTaken is zero.
+	Handover bool
 }
 
 // WithLaneMapRows has StoreBlock insert the block's lane map rows in the block's own database

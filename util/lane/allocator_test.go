@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -1386,9 +1387,41 @@ type scriptedLeases struct {
 	sent     []Renewal
 	releases []Release
 	closedAt int // releases sent before the first Close, -1 until then
-	// rows is every hand-out row written, with the event number it was written at.
+	// releaseAnswer is how the next release is answered: ok (or empty), lost (recorded, then an
+	// error, as a lost reply) or error (not recorded).
+	releaseAnswer string
+	// handover is each lane's release with Handover, until the lane's next open; handovers counts
+	// the opens that continued one.
+	handover  map[uint8]Release
+	handovers int
+	// rows is every hand-out row standing, with the event number it was written at; a handover
+	// deletes the released lease's rows at and above its start.
 	rows  []scriptedRow
 	event *int
+}
+
+// handoverStart is where a new lease on lane l starts after a release with Handover, 0 for none:
+// right after the released lease's last taken, or at its first row when it took nothing, as long as
+// the lane's newest row is that lease's own.
+func (f *scriptedLeases) handoverStart(l uint8) uint64 {
+	h, ok := f.handover[l]
+	if !ok || f.newest[l].lease != h.Lease {
+		return 0
+	}
+
+	if h.LastTaken != 0 {
+		return h.LastTaken + 1
+	}
+
+	first := uint64(0)
+
+	for _, r := range f.rows {
+		if r.lease == h.Lease && (first == 0 || r.g.First < first) {
+			first = r.g.First
+		}
+	}
+
+	return first
 }
 
 // scriptedRow is a hand-out row the scripted service wrote, and when.
@@ -1446,6 +1479,14 @@ func (f *scriptedLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant,
 	id := LeaseID{f.seq}
 	f.open[id] = l
 
+	if from := f.handoverStart(l); from != 0 {
+		f.handovers++
+		f.rows = slices.DeleteFunc(f.rows, func(r scriptedRow) bool { return r.g.Lane == l && r.g.First >= from })
+		f.high[l] = from - 1
+	}
+
+	delete(f.handover, l)
+
 	f.last = f.grant(id, l, 0)
 	if f.answer == "bad" {
 		f.last = f.badGrant(l)
@@ -1492,8 +1533,21 @@ func (f *scriptedLeases) RenewLaneLease(_ context.Context, r Renewal) (RenewResu
 }
 
 func (f *scriptedLeases) ReleaseLaneLease(_ context.Context, r Release) (bool, error) {
+	if f.releaseAnswer == "error" {
+		return false, errors.NewServiceUnavailableError("blockchain service down")
+	}
+
 	f.releases = append(f.releases, r)
+
+	if _, open := f.open[r.Lease]; open && r.Handover {
+		f.handover[r.Lane] = r
+	}
+
 	delete(f.open, r.Lease)
+
+	if f.releaseAnswer == "lost" {
+		return false, errors.NewServiceUnavailableError("reply lost")
+	}
 
 	return false, nil
 }
@@ -1521,7 +1575,6 @@ type allocModel struct {
 	highest  map[uint8]uint64
 	lastGood time.Time
 	released bool
-	releases []Release
 }
 
 func (m *allocModel) install(g Grant) {
@@ -1592,23 +1645,37 @@ func (m *allocModel) want() bool {
 // interleaving. It checks each answer and each request against a model kept from the rules, and
 // then the invariants, the two-grant ordering block assembly's restart relies on among them.
 func TestAllocatorKeepsItsInvariants(t *testing.T) {
+	handovers := 0
+
 	for seed := uint64(1); seed <= 60; seed++ {
-		runAllocModel(t, seed, 400)
+		handovers += runAllocModel(t, seed, 400)
 	}
+
+	require.Positive(t, handovers, "some restart continues its lane")
 }
 
-func runAllocModel(t *testing.T, seed uint64, steps int) {
+// runAllocModel returns how many opens continued a released lane.
+func runAllocModel(t *testing.T, seed uint64, steps int) int {
 	rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // test randomness
 	clk := newStepClock()
 	tm := Timings{Renew: time.Hour, Stop: 2 * time.Minute}
 	m := &allocModel{t: tm, highest: map[uint8]uint64{}}
 	event := 0
-	src := &scriptedLeases{clk: clk, rng: rng, highest: m.highest, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, open: map[LeaseID]uint8{}, closedAt: -1, event: &event}
+	src := &scriptedLeases{clk: clk, rng: rng, highest: m.highest, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, open: map[LeaseID]uint8{},
+		closedAt: -1, handover: map[uint8]Release{}, event: &event}
 
 	// The test turns the loop, so the loop never starts and Close has none to wait for.
-	a := NewAllocator(src, "pod-3", tm, nil)
-	a.now, a.started = clk.Now, true
-	close(a.done)
+	start := func() *Allocator {
+		a := NewAllocator(src, "pod-3", tm, nil)
+		a.now, a.started = clk.Now, true
+		close(a.done)
+
+		return a
+	}
+
+	a := start()
+
+	var releases []Release // the releases every process of the run should send, in order
 
 	type takeAt struct {
 		v     uint64
@@ -1683,7 +1750,7 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 			ops = append(ops, fmt.Sprintf("step %s", d))
 			clk.step(d)
 
-		case op < 99:
+		case op < 97:
 			// One turn of the allocator's loop, as run takes it.
 			src.answer = []string{"ok", "ok", "ok", "ok", "slow", "error", "lost", "lost", "closed", "bad", "nogrant"}[rng.IntN(11)]
 			src.during = nil
@@ -1705,7 +1772,7 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 					require.Error(t, err)
 				case !m.acceptable(src.last):
 					require.Error(t, err)
-					m.releases = append(m.releases, Release{Lease: LeaseID{src.seq}, Lane: src.last.Lane})
+					releases = append(releases, Release{Lease: LeaseID{src.seq}, Lane: src.last.Lane})
 				default:
 					require.NoError(t, err)
 
@@ -1776,26 +1843,49 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 				}
 			}
 
-		default:
+		case step == steps:
 			ops = append(ops, "close")
 
 			m.released = true
 			if m.leased {
-				m.releases = append(m.releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken})
+				releases = append(releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken, Handover: true})
 			}
 
+			src.closedAt = -1
 			require.NoError(t, a.Close())
 			require.Equal(t, len(src.releases), src.closedAt, "the release goes out before the client closes")
 			takeOne()
+
+		default:
+			// The process restarts: it stops cleanly, its release reply is lost, its release fails, or
+			// it crashes and sends none. The next process remembers nothing of what this one gave out.
+			kind := []string{"clean", "clean", "lost", "error", "crash"}[rng.IntN(5)]
+			ops = append(ops, "restart "+kind)
+
+			if kind != "crash" {
+				if m.leased && kind != "error" {
+					releases = append(releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken, Handover: true})
+				}
+
+				src.releaseAnswer, src.closedAt = kind, -1
+				require.NoError(t, a.Close())
+				src.releaseAnswer = ""
+			}
+
+			m = &allocModel{t: tm, highest: map[uint8]uint64{}}
+			src.highest = m.highest
+			a = start()
 		}
 	}
 
-	require.Equal(t, m.releases, src.releases)
+	require.Equal(t, releases, src.releases)
 
-	// The invariants, from what the allocator gave out and what the service wrote alone. No position
-	// lies outside a grant its lease accepted, a position comes twice in a lane only after it was
-	// returned, no grant is accepted twice, and every position of a lane's grant k is taken before
-	// the lane's grant k+2 is written. (The model checks the stop on every take.)
+	// The invariants, from what the allocator gave out and what the service wrote alone, across every
+	// process of the run. No position lies outside a grant its lease accepted, a position comes twice
+	// in a lane only after it was returned, no grant is accepted twice, a lane's standing rows rise by
+	// first in the order they were written, and every position of a row's effective range (its first to
+	// one below the next row's first) is taken before the row two after it is written. (The model
+	// checks the stop on every take.)
 	highest, leaseTaken := map[uint8]uint64{}, map[LeaseID]uint64{}
 
 	for _, tk := range takes {
@@ -1808,8 +1898,18 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 			"position %d:%d lies in no grant its lease accepted", l, p)
 
 		rows := slices.DeleteFunc(slices.Clone(src.rows), func(r scriptedRow) bool { return r.g.Lane != l })
-		k := slices.IndexFunc(rows, func(r scriptedRow) bool { return r.g.First <= p && p <= r.g.Last })
-		require.GreaterOrEqual(t, k, 0, "position %d:%d lies in no row the service wrote", l, p)
+		slices.SortFunc(rows, func(a, b scriptedRow) int { return cmp.Compare(a.g.First, b.g.First) })
+
+		for i := 1; i < len(rows); i++ {
+			require.Greater(t, rows[i].at, rows[i-1].at, "lane %d: row %d starts above row %d but was written before it", l, i, i-1)
+		}
+
+		k := slices.IndexFunc(rows, func(r scriptedRow) bool { return r.g.First > p }) - 1
+		if k == -2 {
+			k = len(rows) - 1
+		}
+
+		require.True(t, k >= 0 && p <= rows[k].g.Last, "position %d:%d lies in no row the service wrote", l, p)
 
 		if k+2 < len(rows) {
 			require.Less(t, tk.at, rows[k+2].at, "position %d:%d of row %d is taken after row %d was written", l, p, k, k+2)
@@ -1837,11 +1937,14 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 	for i, r := range src.releases {
 		if _, ok := grants[r.Lease]; ok {
 			require.Equal(t, leaseTaken[r.Lease], src.releases[i].LastTaken, "the release carries the highest position taken")
+			require.True(t, r.Handover, "a lease's release hands over")
 		} else {
 			// A first grant the allocator refused is released with nothing taken.
 			require.Equal(t, Release{Lease: r.Lease, Lane: r.Lane}, r)
 		}
 	}
+
+	return src.handovers
 }
 
 // BenchmarkAllocatorNextParallel measures Next with every goroutine of the run contending on the

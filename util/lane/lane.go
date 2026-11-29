@@ -9,9 +9,10 @@
 // again, only inside the grant it came from (Allocator.Return), so takes within a
 // grant need not rise. A lease lapses unless renewed; its holder stops giving out
 // positions before the service can close it and give the lane to another process,
-// and every grant in a lane starts above the lane's last one, so no two records
-// carry the same position in a lane, and the grants rise in the order they were
-// recorded. A lane position is unique among the records created under the grants
+// and every grant in a lane starts above every position given out in it before:
+// above the lane's last grant, or, after a lease's clean release with handover,
+// right after the last position that lease gave out. So no two records carry the
+// same position in a lane, and the grants rise in the order they were recorded. A lane position is unique among the records created under the grants
 // recorded in one blockchain database and is written once, so later work can say
 // which block took a record by keeping, per lane per block, the range of positions
 // it took and the holes in that range, instead of writing to the record. A range
@@ -119,7 +120,8 @@ func NewLeaseID() (LeaseID, error) {
 
 // Grant is a stretch of positions in a leased lane that the holder may use: First to Last
 // inclusive. The blockchain service records it before the holder uses it. Each grant in a lane
-// starts one above that lane's newest grant, whoever held it.
+// starts one above that lane's newest grant, whoever held it, except the first grant after a
+// handover (Release.Handover), which starts right after the released lease's last taken position.
 type Grant struct {
 	Lane  uint8
 	First uint64
@@ -165,6 +167,10 @@ type Release struct {
 	// LastTaken is the highest position the lease gave out in the lane, zero when it gave out none.
 	// No record carries a position of this lease above it.
 	LastTaken uint64
+	// Handover lets the lane's next lease start right after LastTaken, or at this lease's first
+	// position when LastTaken is zero. A release without it, such as one from an older build, leaves
+	// the next lease to start above the lane's newest grant.
+	Handover bool
 }
 
 // LeaseSource opens, renews and releases lane leases. The blockchain client implements it.

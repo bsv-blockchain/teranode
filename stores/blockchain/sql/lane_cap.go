@@ -39,10 +39,10 @@ func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant
 }
 
 // laneCapGrant walks lane l's grants from the newest down. Call G_j the oldest grant at or above
-// height, or the slot after the newest grant when the newest is below it. Every position of a grant
-// is taken before the grant two after it is asked for (lane.Allocator), and G_{j-1} was handed out
-// below height, so while the chain tip does not fall, every position below G_{j-2} was taken below
-// height. After the tip falls, a position below G_{j-2} can have been taken at or above height: in an
+// height, or the slot after the newest grant when the newest is below it. Every position of a row's
+// effective range, its first to one below the next row's first, is taken before the row two after it
+// is recorded (lane.CapGrant), a handover's rows included, and G_{j-1} was handed out below height,
+// so while the chain tip does not fall, every position below G_{j-2} was taken below height. After the tip falls, a position below G_{j-2} can have been taken at or above height: in an
 // older grant recorded at or above it, which the walk does not read (laneCapGrantSQL), or while the
 // tip stood above it and then fell back, which no row records. The cap grant is G_{j-2}, with First
 // 0, capping nothing, when the lane has no G_{j-2}. Its Height and HandedAt are the

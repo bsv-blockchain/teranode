@@ -8038,6 +8038,7 @@ type ReleaseLaneLeaseRequest struct {
 	LeaseId       []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
 	Lane          uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
 	LastTaken     uint64                 `protobuf:"varint,3,opt,name=last_taken,json=lastTaken,proto3" json:"last_taken,omitempty"` // Highest position this lease gave out; 0 when it gave none out
+	Handover      bool                   `protobuf:"varint,6,opt,name=handover,proto3" json:"handover,omitempty"`                    // The lane's next lease may start right after last_taken, or at this lease's first position when last_taken is 0. An older build sends false, and the next lease starts above the lane's newest grant
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8091,6 +8092,13 @@ func (x *ReleaseLaneLeaseRequest) GetLastTaken() uint64 {
 		return x.LastTaken
 	}
 	return 0
+}
+
+func (x *ReleaseLaneLeaseRequest) GetHandover() bool {
+	if x != nil {
+		return x.Handover
+	}
+	return false
 }
 
 // ReleaseLaneLeaseResponse answers a release.
@@ -8688,12 +8696,13 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x06closed\x18\x01 \x01(\bR\x06closed\x12\x18\n" +
 	"\agranted\x18\x02 \x01(\bR\agranted\x12\x14\n" +
 	"\x05first\x18\x03 \x01(\x04R\x05first\x12\x12\n" +
-	"\x04last\x18\x04 \x01(\x04R\x04last\"\x96\x01\n" +
+	"\x04last\x18\x04 \x01(\x04R\x04last\"\xb2\x01\n" +
 	"\x17ReleaseLaneLeaseRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x1d\n" +
 	"\n" +
-	"last_taken\x18\x03 \x01(\x04R\tlastTakenJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\rsettles_firstR\x12settles_last_taken\"A\n" +
+	"last_taken\x18\x03 \x01(\x04R\tlastTaken\x12\x1a\n" +
+	"\bhandover\x18\x06 \x01(\bR\bhandoverJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\rsettles_firstR\x12settles_last_taken\"A\n" +
 	"\x18ReleaseLaneLeaseResponse\x12%\n" +
 	"\x0ealready_closed\x18\x01 \x01(\bR\ralreadyClosed*F\n" +
 	"\fFSMEventType\x12\b\n" +

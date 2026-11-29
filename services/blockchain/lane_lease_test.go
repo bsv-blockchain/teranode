@@ -524,7 +524,8 @@ func TestLaneClientStartEndsWithItsContext(t *testing.T) {
 // TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire sends a renewal and a release through a real
 // gRPC client and server and reads the rows they wrote. The rate and the grant time set the grant's
 // size, current_last makes a repeated request return the first one's grant, and the last position
-// taken lands on the close row. A second release of the closed lease is not a clean close.
+// taken and the handover land on the close row, so the holder's next lease continues right after it.
+// A second release of the closed lease is not a clean close.
 func TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire(t *testing.T) {
 	server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
 		tuned.BlockChain.LaneGrantMin = 100
@@ -587,20 +588,26 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 	require.NoError(t, err)
 	require.Equal(t, uint64(10101), next.Grant.First, "a request for the grant after it is a new grant")
 
-	already, err := src.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: opened.Lane, LastTaken: 9000})
+	already, err := src.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: opened.Lane, LastTaken: 9000, Handover: true})
 	require.NoError(t, err)
 	require.False(t, already)
 
-	var last int64
+	var last, handover int64
 
-	require.NoError(t, store.GetDB().QueryRow(`SELECT last FROM lane_close WHERE lease_id = $1`, id[:]).Scan(&last))
+	require.NoError(t, store.GetDB().QueryRow(`SELECT last, settles_last_taken FROM lane_close WHERE lease_id = $1`, id[:]).Scan(&last, &handover))
 	require.Equal(t, int64(9000), last)
+	require.Equal(t, int64(9000), handover, "the handover reaches the store")
 
 	already, err = src.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: opened.Lane, LastTaken: 9000})
 	require.NoError(t, err)
 	require.True(t, already)
 
 	require.Equal(t, cleans+1, testutil.ToFloat64(prometheusBlockchainLaneLeaseCloses.WithLabelValues("clean")), "only the first release is a clean close")
+
+	// The holder's next lease continues its lane right after 9,000, sized like the last grant.
+	_, reopened, err := src.OpenLaneLease(ctx, "holder-wire")
+	require.NoError(t, err)
+	require.Equal(t, lane.Grant{Lane: 0, First: 9001, Last: 19_000}, reopened)
 }
 
 // TestStartedServiceSweepsASilentLease checks that Start runs the sweep: a lease that nobody

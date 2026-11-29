@@ -64,7 +64,13 @@ type Timings struct {
 //
 // Every position of a grant is taken before the grant two after it is asked for: the spare is asked
 // for only after the move to the current grant, and the move happens only once every position of the
-// grant before, returned ones included, is given out. Block assembly's restart relies on that.
+// grant before, returned ones included, is given out. Block assembly's restart relies on that, in the
+// lane-wide form CapGrant states: a lane's rows rise by first in time, and the positions of a row's
+// effective range, from its first to one below the next row's first, are given out under its own
+// lease before the row two after it is recorded.
+//
+// Close releases the lease with the highest position given out and Handover, so the lane's next
+// lease, usually this process's own after a restart, starts right after it, with no gap.
 //
 // It renews the lease every Renew. Once Stop has passed since the last renewal that succeeded was
 // sent, it gives out no position, because the service closes a silent lease after its close time
@@ -261,7 +267,7 @@ func (a *Allocator) Close() error {
 	}
 
 	a.mu.Lock()
-	leased, release := a.leased, Release{Lease: a.lease, Lane: a.lane, LastTaken: a.leaseTaken}
+	leased, release := a.leased, Release{Lease: a.lease, Lane: a.lane, LastTaken: a.leaseTaken, Handover: true}
 	a.mu.Unlock()
 
 	if leased {
@@ -594,7 +600,9 @@ func (a *Allocator) open() error {
 
 // releaseRefused closes a lease whose first grant this process refused, with no position taken.
 // Left open, it would hold its lane until it lapsed, and every retry of open would hold another
-// lane the same way. The release is best effort: if it fails, the lease lapses as before.
+// lane the same way. It does not hand over: the next open of this process, back on the same lane,
+// would then get the same refused start again. The release is best effort: if it fails, the lease
+// lapses as before.
 func (a *Allocator) releaseRefused(id LeaseID, l uint8) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
