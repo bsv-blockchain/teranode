@@ -303,6 +303,10 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 			require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
 			h.requireBlockComplete(f, want)
 
+			// A record still missing after the heal, such as one quick validation skips, must not
+			// make every later setMined failure run the pass again.
+			require.NoError(t, h.utxoStore.Delete(h.ctx, f.txs[6].TxIDChainHash()))
+
 			healed, err := h.bv.healIncompleteQuickValidation(h.ctx, f.block.Hash())
 			require.NoError(t, err)
 			require.False(t, healed, "a block is healed once per process")

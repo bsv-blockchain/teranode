@@ -1914,7 +1914,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return nil
 		}
 
-		return errors.NewProcessingError("[setTxMined][%s] error updating tx mined status", block.Hash().String(), err)
+		return markMinedStatusNotWritten(errors.NewProcessingError("[setTxMined][%s] error updating tx mined status", block.Hash().String(), err))
 	}
 
 	// Close mmap-backed subtrees and clear to free memory. Routed through

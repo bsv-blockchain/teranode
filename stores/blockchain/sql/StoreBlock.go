@@ -1261,18 +1261,25 @@ RETURNING id
 // the block to it.
 //
 // Free in normal running: the in-memory reservation is checked first, then the durable one, and
-// that read replaces the reservation delete this path used to make after the insert.
+// that statement replaces the reservation delete this path used to make after the insert.
 func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *chainhash.Hash) error {
-	id, reserved := uint64(0), false
+	reserved := s.blockIDReservations.Get(*blockHash) != nil
 
-	if item := s.blockIDReservations.Get(*blockHash); item != nil {
-		id, reserved = item.Value(), true
-	} else {
-		var err error
-
-		if id, reserved, err = s.durableReservationID(ctx, blockHash); err != nil {
-			return err
+	if !reserved {
+		// An UPDATE that changes nothing, so the check costs what the delete it replaces cost: one
+		// statement that reads no row back. It counts the durable reservation, which outlives the
+		// in-memory one across a restart.
+		res, err := s.db.ExecContext(ctx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, blockHash[:])
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
 		}
+
+		n, err := res.RowsAffected()
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
+		}
+
+		reserved = n > 0
 	}
 
 	if !reserved {
@@ -1288,7 +1295,7 @@ func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *ch
 		return nil
 	}
 
-	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] quick validation holds id %d for this block and has not finished it", blockHash.String(), id)
+	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] quick validation holds an id reservation for this block and has not finished it", blockHash.String())
 }
 
 func checkBlockIDAboveParent(block *model.Block, id, parentID uint64) error {

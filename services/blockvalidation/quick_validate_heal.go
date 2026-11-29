@@ -12,13 +12,23 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 )
 
+// minedStatusNotWrittenKey marks setTxMinedStatus failing to write the block's mined status to
+// its UTXO records, which is how a missing record fails it.
+const minedStatusNotWrittenKey = "mined_status_not_written"
+
+// markMinedStatusNotWritten tags err with minedStatusNotWrittenKey. err must be non-nil.
+func markMinedStatusNotWritten(err *errors.Error) error {
+	err.SetData(minedStatusNotWrittenKey, true)
+	return err
+}
+
 // retrySetMinedAfterHeal runs when setTxMinedStatus failed for blockHash. If the block is one a
 // quick validation stopped part way and another route then stored, as a shutdown during quick
 // validation left mainnet's block 398,436, it finishes the block's records and marks the block
-// again. Otherwise it returns setMinedErr unchanged. It costs nothing until setMined has failed.
+// again. Otherwise it returns setMinedErr unchanged. It costs nothing until setMined has failed to
+// write the block's records, the one failure a missing record causes.
 func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash *chainhash.Hash, setMinedErr error) error {
-	var requeue *setMinedRequeueError
-	if errors.As(setMinedErr, &requeue) || errors.Is(setMinedErr, errors.ErrBlockNotFound) || ctx.Err() != nil {
+	if !hasErrorMarker(setMinedErr, minedStatusNotWrittenKey) || ctx.Err() != nil {
 		return setMinedErr
 	}
 
@@ -102,10 +112,7 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
-	if err = u.unlockSubtreeTransactionsIfNeeded(ctx, block, "healIncompleteQuickValidation"); err != nil {
-		return false, err
-	}
-
+	// No unlock pass: the setMined that follows clears the lock flag on every record it marks.
 	u.quickValidationHealed.Store(*blockHash, struct{}{})
 	u.logger.Infof("[setTxMined][%s] wrote the missing records of block %d", blockHash.String(), block.Height)
 

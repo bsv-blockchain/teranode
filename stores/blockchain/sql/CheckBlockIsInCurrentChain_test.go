@@ -980,7 +980,6 @@ func TestCheckBlockIsInCurrentChain_GuardRaisedAfterTheCallersCheckIsSeen(t *tes
 	require.Equal(t, answeredBySQL, route)
 }
 
-
 // TestStoreBlock_ExtendHoldsTheGuardOnlyOnForkedSetNodes pins the scope of the guard a
 // common extend raises. On a forked-set node it has to be held from before the INSERT,
 // because a row written true can still be classified onto a fork, and absence from the
