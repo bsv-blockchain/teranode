@@ -15,6 +15,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/usql"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/lib/pq"
 )
 
 // laneHandoutLockID is the Postgres advisory lock that serialises lane
@@ -80,11 +83,14 @@ const (
 // On SQLite every lease call takes it, because one process owns the file and concurrent writers on
 // a shared cache fail with a table lock instead of waiting.
 
-// OpenLaneLease closes stale leases, then takes a free lane with a first grant targeting GrantMin
-// positions, capped by settings.MaxLaneGrant and the positions remaining in the lane. A lane with
-// no lease row and no hand-out comes first, lowest number first; after that the lane closed longest
-// ago, where a lane that has hand-outs but no lease row counts as closed at its newest hand-out.
-// With no lane free it returns a service error, and the caller retries.
+// OpenLaneLease closes stale leases, then takes a free lane. The holder's own closed lane comes
+// first, the most recently closed of them; then a lane with no lease row and no hand-out, lowest
+// number first; after that the lane closed longest ago, where a lane that has hand-outs but no lease
+// row counts as closed at its newest hand-out. Its first grant targets GrantMin positions, or the
+// size of the lane's newest hand-out when that is larger, capped by settings.MaxLaneGrant and the
+// positions remaining in the lane, and starts right after the last taken position of a lease that
+// handed the lane over (handover), or else above the lane's newest hand-out. With no lane free it
+// returns a service error, and the caller retries.
 // lapsed is how many stale leases it closed first, for the same metric the sweep feeds.
 func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lane.LeaseID, lane.Grant, int, error) {
 	if req.Holder == "" {
@@ -543,11 +549,64 @@ func (s *SQL) handover(ctx context.Context, tx *sql.Tx, l uint8, grantMin uint64
 		return 0, size, err
 	}
 
-	if _, err = tx.ExecContext(ctx, `DELETE FROM lane_handout WHERE lane = $1 AND first >= $2`, int(l), lane.ToSigned(from)); err != nil {
-		return 0, 0, errors.NewStorageError("could not replace the untaken grants of lane %d", l, err)
+	if replaced, err := s.replaceUntaken(ctx, tx, l, from); err != nil || !replaced {
+		return 0, size, err
 	}
 
 	return from, size, nil
+}
+
+// replaceUntaken deletes lane l's hand-out rows at and above from. A database role granted only
+// SELECT and INSERT on lane_handout, as lane_handout needed before the handover, may not delete: on
+// Postgres the delete runs under a savepoint, and a refusal rolls back to it and reports false, so
+// the open appends as before instead of failing every start. It is logged, since every restart of
+// that node then leaves a gap.
+func (s *SQL) replaceUntaken(ctx context.Context, tx *sql.Tx, l uint8, from uint64) (bool, error) {
+	const replace = `DELETE FROM lane_handout WHERE lane = $1 AND first >= $2`
+
+	if s.engine != util.Postgres {
+		if _, err := tx.ExecContext(ctx, replace, int(l), lane.ToSigned(from)); err != nil {
+			return false, errors.NewStorageError("could not replace the untaken grants of lane %d", l, err)
+		}
+
+		return true, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT lane_handover`); err != nil {
+		return false, errors.NewStorageError("could not set the savepoint for lane %d's handover", l, err)
+	}
+
+	_, err := tx.ExecContext(ctx, replace, int(l), lane.ToSigned(from))
+
+	switch {
+	case err == nil:
+		return true, nil
+	case !isInsufficientPrivilege(err):
+		return false, errors.NewStorageError("could not replace the untaken grants of lane %d", l, err)
+	}
+
+	if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT lane_handover`); rbErr != nil {
+		return false, errors.NewStorageError("could not roll back lane %d's refused handover", l, rbErr)
+	}
+
+	s.logger.Warnf("[lane] lane %d's new lease starts above its newest grant, not at %d, because this database role may not DELETE from lane_handout; grant DELETE on lane_handout so a restart continues its lane: %v", l, from, err)
+
+	return false, nil
+}
+
+// isInsufficientPrivilege reports whether err is PostgreSQL's 42501, insufficient_privilege.
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == usql.PgErrInsufficientPriv
+	}
+
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return string(pqErr.Code) == usql.PgErrInsufficientPriv
+	}
+
+	return false
 }
 
 // handoverFrom returns the position a new lease on lane l starts at when the lane's previous lease

@@ -1109,6 +1109,60 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 	})
 }
 
+// A database role granted only SELECT and INSERT on lane_handout, as the lane tables needed before the
+// handover, may not delete the released lease's untaken grants. Its open then appends, as before the
+// handover, rather than failing every start.
+func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	connStr, teardown, err := postgres.SetupTestPostgresContainer()
+	if err != nil {
+		t.Skipf("PostgreSQL container not available: %v", err)
+	}
+
+	defer func() { _ = teardown() }()
+
+	u, err := url.Parse(connStr)
+	require.NoError(t, err)
+
+	owner, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	role := fmt.Sprintf("lane_no_delete_%d", rand.Uint64N(1<<40)) //nolint:gosec // test randomness
+	for _, q := range []string{
+		`CREATE ROLE ` + role + ` LOGIN PASSWORD 'lane'`,
+		`GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO ` + role,
+		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ` + role,
+		// Every start of the store alters blocks, so the node's role owns it; the lane tables stay
+		// the owner's, as when the database owner created them for a role without CREATE.
+		`ALTER TABLE blocks OWNER TO ` + role,
+	} {
+		_, err := owner.db.ExecContext(t.Context(), q)
+		require.NoError(t, err, q)
+	}
+
+	t.Cleanup(func() {
+		_, _ = owner.db.ExecContext(context.Background(), `REASSIGN OWNED BY `+role+` TO CURRENT_USER`)
+		_, _ = owner.db.ExecContext(context.Background(), `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM `+role)
+		_, _ = owner.db.ExecContext(context.Background(), `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM `+role)
+		_, _ = owner.db.ExecContext(context.Background(), `DROP ROLE `+role)
+	})
+
+	u.User = url.UserPassword(role, "lane")
+
+	s, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	id, g1 := openFor(t, s, "pod")
+	require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+	_, h := openFor(t, s, "pod")
+	require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "appends above the untaken grant it may not replace")
+	require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}}, laneRanges(t, s, 0))
+}
+
 // checkLaneInvariants checks what must hold however the lease calls interleave: every hand-out in a
 // lane starts above every position an earlier one may have given out, which is its last, or, for a
 // lease that handed over, the last taken position its release reported; a later hand-out never

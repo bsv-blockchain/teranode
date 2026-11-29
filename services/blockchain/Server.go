@@ -1657,7 +1657,7 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 }
 
 // maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// for ever in lane_handout, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.

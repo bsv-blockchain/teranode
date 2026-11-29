@@ -12,7 +12,8 @@ type LaneLeaseOpen struct {
 	Holder string
 	// Height is the best block height at the time, recorded for operators.
 	Height uint32
-	// GrantMin requests the first grant's size, capped by the grant limit and positions left.
+	// GrantMin requests the first grant's size, or the size of the lane's last grant when that is
+	// larger, capped by the grant limit and positions left.
 	GrantMin uint64
 	// CloseAfter is the close time of the sweep that runs, under the hand-out lock, before a lane is chosen.
 	CloseAfter time.Duration
