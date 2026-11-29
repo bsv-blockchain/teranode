@@ -952,10 +952,18 @@ func TestStoredSet_WithoutAMetaOnlyTheSubtreeIsNeeded(t *testing.T) {
 // The processor's stall rule leaves a root alone while its write is in the retry processor, and
 // only the store side can tell it so: the count must be up while the retried write is held.
 func TestStoredSet_ARootIsRetryingWhileItsRetriedWriteIsHeld(t *testing.T) {
-	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeMeta} {
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLaneBitmaps} {
 		t.Run(fileType.String(), func(t *testing.T) {
 			server, set := storedSetServer(t)
 			subtree, txMap := makeSubtree(t, 107)
+
+			if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+				// at shadow, with the subtree's bitmaps kept, so its lane bitmaps file is written first
+				server, _, subtree, txMap = laneStorageFailureServer(t, "retrying", func(m *memory.Memory) blob.Store { return m })
+				server.storedSet = subtreeprocessor.NewStoredSet()
+				set = server.storedSet
+			}
+
 			root := *subtree.RootHash()
 
 			// the first write is held, then fails; the retry meets a second rule that holds it too
