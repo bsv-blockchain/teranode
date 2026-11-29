@@ -76,8 +76,9 @@ type Timings struct {
 // sent, it gives out no position, because the service closes a silent lease after its close time
 // and may then give the lane to another holder. With no position to give, Next waits a bounded time
 // and then fails with service unavailable, and the create fails with it: no record goes out without
-// a position. A lease the service reports closed is dropped, and a new one opened, usually on
-// another lane.
+// a position. A lease the service reports closed is dropped, and a new one opened, usually on the
+// same lane again, which the service then starts above its newest grant: a closed lease hands
+// nothing over.
 //
 // A store hands back, with Return, a position it took and can prove no record carries. Next gives
 // a returned position out again before the grant's next new one, but only from the grant it came
@@ -248,10 +249,13 @@ func (a *Allocator) canTakeLocked() bool {
 	return a.next != 0 && (a.next <= a.cur.Last || len(a.returned) > 0 || a.hasSpare)
 }
 
-// Close stops the allocator, tries to release its lease with the highest position it gave out, and
-// then closes src if src is an io.Closer. A release that fails, such as one sent to a blockchain service
-// that has already stopped, is logged and the lease lapses at the service's close time. Positions not handed out are lost, which is safe: the service never
-// hands them out again.
+// Close stops the allocator, releases its lease with the highest position it gave out and Handover,
+// and then closes src if src is an io.Closer. When the release succeeds, the lane's next lease starts
+// right after that position and gives out the rest of this lease's grants. A release that fails,
+// such as one sent to a blockchain service that has already stopped, is logged and the lease lapses
+// at the service's close time; the next lease then starts above the lane's newest grant, and this
+// lease's untaken positions stay unused. Returned positions not yet given out again stay unused
+// either way.
 func (a *Allocator) Close() error {
 	a.mu.Lock()
 	a.released = true

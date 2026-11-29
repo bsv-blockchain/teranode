@@ -73,7 +73,9 @@ const (
 // hand-out is the requesting lease's own and starts right after that position, the request is a
 // repeat of one whose reply was lost, and it gets that hand-out back instead of a new one
 // (repeatedGrant). So a lost reply leaves no hand-out nobody uses, and a holder's rows follow one
-// another with no gap. The settles columns of lane_handout and lane_close are no longer written.
+// another with no gap. lane_handout's settles columns and lane_close.settles_first are no longer
+// written; a handover writes its release's last taken position to lane_close.settles_last_taken
+// (handoverLastTaken).
 //
 // Times are on the database clock, so a sweep run from any blockchain pod judges every lease by
 // the same clock. Closing is one conditional UPDATE from open to closed, and only the caller whose
