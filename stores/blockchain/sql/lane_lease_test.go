@@ -966,7 +966,7 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		next, h := openFor(t, s, "pod")
 		require.Equal(t, lane.Grant{Lane: 0, First: 15_001, Last: 135_000}, h, "right after the last taken, sized like the last grant")
 		require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}, {15_001, 135_000}}, laneRanges(t, s, 0), "the untaken spare is replaced")
-		require.Equal(t, lane.Grant{Lane: 0, First: 135_001, Last: 255_000}, grantAfter(t, s, next, h, 0), "the first spare is as large as the first grant")
+		require.Equal(t, uint64(135_001), grantAfter(t, s, next, h, 0).First, "the next grant appends above the handover's")
 	})
 
 	runLaneHandoutTests(t, "at a used-up grant, where the spare starts", func(t *testing.T, s *SQL) {
@@ -1639,10 +1639,6 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) int {
 					size = max(size, req.Rate*120)
 				}
 
-				// A lease's first grant request gets at least its first grant's size.
-				if n := m.newest[ls.lane]; req.CurrentLast != 0 && n.lease == ls && m.high[ls.lane] == req.CurrentLast && len(ls.grants) == 1 {
-					size = max(size, min(m.high[ls.lane]-n.first+1, settings.MaxLaneGrant))
-				}
 
 				if m.repeats(ls, req.CurrentLast) {
 					require.Equal(t, lane.Grant{Lane: ls.lane, First: m.newest[ls.lane].first, Last: m.high[ls.lane]}, g, "a repeated request gets the newest hand-out")

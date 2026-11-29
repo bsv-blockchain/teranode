@@ -125,6 +125,9 @@ type Allocator struct {
 	// at the last two renewals, for the rate.
 	taken   uint64
 	samples [2]rateSample
+	// rateFromTake is set at an open and cleared by the lease's first new take, which restarts the
+	// samples there.
+	rateFromTake bool
 
 	wake      chan struct{}
 	startOnce sync.Once
@@ -379,6 +382,15 @@ func (a *Allocator) takeLocked() (v uint64, ok bool, changed chan struct{}, err 
 
 	v = Pack(a.cur.Lane, a.next)
 
+	if a.rateFromTake {
+		// The rate counts from the lease's first take, not from its open: a process opens its lease
+		// before its services start, and the wait in between would dilute the rate its first grant
+		// requests report, so their grants would come small and soon.
+		a.rateFromTake = false
+		now := a.now()
+		a.samples = [2]rateSample{{now, a.taken}, {now, a.taken}}
+	}
+
 	a.highest[a.cur.Lane] = a.next
 	a.leaseTaken = a.next
 	a.taken++
@@ -587,7 +599,7 @@ func (a *Allocator) open() error {
 	a.installLocked(g)
 	a.hasSpare, a.leaseTaken = false, 0
 	a.lastGood = sent
-	a.samples = [2]rateSample{{sent, a.taken}, {sent, a.taken}}
+	a.samples, a.rateFromTake = [2]rateSample{{sent, a.taken}, {sent, a.taken}}, true
 	a.broadcastLocked()
 
 	prometheusLaneCurrent.Set(float64(g.Lane))
@@ -681,9 +693,9 @@ func (a *Allocator) renew(want bool) error {
 }
 
 // rateLocked is new positions given out per second, returned ones given out again left out, since
-// the request before last that succeeded, renewal or grant request alike: between 30 and 60 seconds
-// at a 30-second renewal with no grant request in between, and shorter when grant requests come
-// close together.
+// the request before last that succeeded, renewal or grant request alike, or since the lease's first
+// take when that is later: between 30 and 60 seconds at a 30-second renewal with no grant request in
+// between, and shorter when grant requests come close together.
 func (a *Allocator) rateLocked(at time.Time) uint64 {
 	base := a.samples[0]
 

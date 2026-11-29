@@ -511,6 +511,11 @@ type simService struct {
 	lanes  uint8
 	seq    byte
 	reqs   chan simRequest
+	// handover is each lane's release with Handover; laneOf is each holder's last lane, which an
+	// open by that holder takes back once it is released; first is each lease's first position.
+	handover map[uint8]Release
+	laneOf   map[string]uint8
+	first    map[LeaseID]uint64
 }
 
 type simRequest struct {
@@ -518,15 +523,37 @@ type simRequest struct {
 	reply chan RenewResult
 }
 
-func (s *simService) OpenLaneLease(context.Context, string) (LeaseID, Grant, error) {
+// OpenLaneLease opens on the holder's released lane, continuing it right after its last taken
+// position with a grant sized like the lane's last, as the service does; otherwise on a new lane
+// with the minimum.
+func (s *simService) OpenLaneLease(_ context.Context, holder string) (LeaseID, Grant, error) {
 	s.seq++
-	l := s.lanes
-	s.lanes++
+	id := LeaseID{s.seq}
 
-	g := Grant{Lane: l, First: s.high[l] + 1, Last: s.high[l] + s.min}
-	s.high[l], s.newest[l] = g.Last, leaseGrantStart{LeaseID{s.seq}, g.First}
+	l, ok := s.laneOf[holder]
+	h, released := s.handover[l]
 
-	return LeaseID{s.seq}, g, nil
+	var g Grant
+
+	switch {
+	case ok && released && s.newest[l].lease == h.Lease:
+		from := h.LastTaken + 1
+		if h.LastTaken == 0 {
+			from = s.first[h.Lease]
+		}
+
+		g = Grant{Lane: l, First: from, Last: from + s.high[l] - s.newest[l].first}
+		delete(s.handover, l)
+	default:
+		l = s.lanes
+		s.lanes++
+		g = Grant{Lane: l, First: s.high[l] + 1, Last: s.high[l] + s.min}
+	}
+
+	s.laneOf[holder], s.first[id] = l, g.First
+	s.high[l], s.newest[l] = g.Last, leaseGrantStart{id, g.First}
+
+	return id, g, nil
 }
 
 func (s *simService) RenewLaneLease(_ context.Context, r Renewal) (RenewResult, error) {
@@ -536,7 +563,13 @@ func (s *simService) RenewLaneLease(_ context.Context, r Renewal) (RenewResult, 
 	return <-reply, nil
 }
 
-func (s *simService) ReleaseLaneLease(context.Context, Release) (bool, error) { return false, nil }
+func (s *simService) ReleaseLaneLease(_ context.Context, r Release) (bool, error) {
+	if r.Handover {
+		s.handover[r.Lane] = r
+	}
+
+	return false, nil
+}
 
 func (s *simService) answer(r Renewal) RenewResult {
 	if !r.WantGrant {
@@ -573,13 +606,22 @@ type simCell struct {
 	// mayWait: the cell's burst outruns half a grant within a round trip (G / (2L)), so its takes
 	// may wait.
 	mayWait bool
+	// restart, when set, restarts every holder then: it releases its lease, a new allocator opens
+	// one, and takes resume startIdle later, as a daemon's services start after its first grant.
+	restart, startIdle time.Duration
+	// min is blockchain_laneGrantMin, 10,000 when 0.
+	min uint64
 }
 
 type simResult struct {
 	// waits counts takes that waited, and attempts every Next that found no position, a waiting
-	// take's retries included.
-	takes, waits, steadyWaits, attempts uint64
-	worst                               time.Duration
+	// take's retries included. restartWaits counts the waits from the restart on.
+	takes, waits, steadyWaits, attempts, restartWaits uint64
+	worst                                             time.Duration
+	// before and after are each holder's last grant before the restart and first grant after it;
+	// lastTaken is what its release reported.
+	before, after []Grant
+	lastTaken     []uint64
 }
 
 // simHolder is one process in the simulation.
@@ -606,24 +648,36 @@ func runSimCell(t *testing.T, c simCell) simResult {
 	start := clk.Now()
 	end, steady := start.Add(c.run), start.Add(c.warmUp)
 	rng := rand.New(rand.NewPCG(uint64(c.rtt), uint64(c.holders))) //nolint:gosec // test randomness
-	svc := &simService{min: 10_000, gd: c.gd, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, reqs: make(chan simRequest)}
+	minimum := c.min
+	if minimum == 0 {
+		minimum = 10_000
+	}
+
+	svc := &simService{min: minimum, gd: c.gd, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, reqs: make(chan simRequest),
+		handover: map[uint8]Release{}, laneOf: map[string]uint8{}, first: map[LeaseID]uint64{}}
 	jitter := func(d time.Duration) time.Duration { return time.Duration(float64(d) * (0.8 + 0.4*rng.Float64())) }
 	freeAt := start
 
 	noWait, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	hs := make([]*simHolder, c.holders)
-	for i := range hs {
+	open := func(i int) *Allocator {
 		a := NewAllocator(svc, fmt.Sprintf("pod-%d", i), Timings{Renew: renew, Stop: 2 * time.Minute}, nil)
 		a.now, a.started = clk.Now, true
 		close(a.done)
 		require.NoError(t, a.open(), "the lease and first grant come before any take")
 
-		hs[i] = &simHolder{a: a, nextTake: start, nextTick: start.Add(renew)}
+		return a
+	}
+
+	hs := make([]*simHolder, c.holders)
+	for i := range hs {
+		hs[i] = &simHolder{a: open(i), nextTake: start, nextTick: start.Add(renew)}
 	}
 
 	var res simResult
+
+	restartAt, restarted := start.Add(c.restart), c.restart == 0
 
 	interval := func(now time.Time) time.Duration {
 		if now.Sub(start) < c.idle {
@@ -669,6 +723,10 @@ func runSimCell(t *testing.T, c simCell) simResult {
 				if !now.Before(steady) {
 					res.steadyWaits++
 				}
+
+				if c.restart != 0 && !now.Before(restartAt) {
+					res.restartWaits++
+				}
 			}
 
 			return
@@ -706,6 +764,32 @@ func runSimCell(t *testing.T, c simCell) simResult {
 			} else {
 				consider(h, h.nextTick, "tick")
 			}
+		}
+
+		if !restarted && !at.Before(restartAt) {
+			restarted = true
+			clk.step(restartAt.Sub(clk.Now()))
+
+			for i, h := range hs {
+				if h.inflight { // the old process's request never gets its answer
+					h.req.reply <- RenewResult{}
+					_ = <-h.done
+				}
+
+				h.a.mu.Lock()
+				l := h.a.lane
+				res.before = append(res.before, Grant{Lane: l, First: svc.newest[l].first, Last: svc.high[l]})
+				res.lastTaken = append(res.lastTaken, h.a.leaseTaken)
+				h.a.mu.Unlock()
+
+				require.NoError(t, h.a.Close())
+
+				a := open(i)
+				res.after = append(res.after, a.cur)
+				hs[i] = &simHolder{a: a, nextTake: restartAt.Add(c.startIdle), nextTick: restartAt.Add(renew)}
+			}
+
+			continue
 		}
 
 		if at.After(end) {
@@ -784,12 +868,26 @@ func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 	cells = append(cells, simCell{name: "100k/s, 0.8 s pause", holders: 1, rate: 100_000, rtt: 50 * time.Millisecond, gd: 2 * time.Second,
 		run: 6 * time.Second, warmUp: time.Second, pause: [2]time.Duration{3 * time.Second, 3800 * time.Millisecond}})
 
+	// A restart: every holder releases, a new process opens on its lane five seconds before its takes
+	// resume, as the daemon takes its first grant before its services start, at a grant minimum of
+	// 500 as on mainnet-aero. Takes may wait only at the run's first, fresh open.
+	for _, rtt := range []time.Duration{time.Millisecond, 50 * time.Millisecond, 500 * time.Millisecond} {
+		cells = append(cells,
+			simCell{name: "4,000/s restart", holders: 1, rate: 4000, rtt: rtt, gd: 2 * time.Minute, min: 500, restart: 3 * time.Minute,
+				startIdle: 5 * time.Second, run: 6 * time.Minute, warmUp: 3 * time.Minute, mayWait: true},
+			simCell{name: "100k/s restart", holders: 1, rate: 100_000, rtt: rtt, gd: 2 * time.Second, min: 500, restart: 3 * time.Second,
+				startIdle: 5 * time.Second, run: 12 * time.Second, warmUp: 3 * time.Second, mayWait: true},
+			simCell{name: "1.3M/s over 13 restart", holders: 13, rate: 100_000, rtt: rtt, gd: 2 * time.Second, min: 500, restart: 2 * time.Second,
+				startIdle: 5 * time.Second, run: 10 * time.Second, warmUp: 2 * time.Second, mayWait: true},
+		)
+	}
+
 	for _, c := range cells {
 		t.Run(fmt.Sprintf("%s, %s", c.name, c.rtt), func(t *testing.T) {
 			before := readLaneMetrics()
 			res := runSimCell(t, c)
 
-			t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.worst)
+			t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running, %d after the restart), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.restartWaits, res.worst)
 			require.Equal(t, float64(res.attempts), readLaneMetrics().since(before).waits, "every wait is counted")
 			require.Zero(t, res.steadyWaits, "no take waits in steady running")
 
@@ -798,6 +896,17 @@ func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 			}
 
 			require.LessOrEqual(t, res.worst, 2*c.rtt*6/5+time.Duration(c.holders)*time.Millisecond+time.Millisecond, "a wait lasts at most two round trips")
+
+			if c.restart != 0 {
+				require.Zero(t, res.restartWaits, "no take waits after the restart")
+				require.Len(t, res.after, c.holders)
+
+				for i, g := range res.after {
+					require.Equal(t, res.before[i].Lane, g.Lane, "the holder gets its lane back")
+					require.Equal(t, res.lastTaken[i]+1, g.First, "right after its last taken")
+					require.Equal(t, res.before[i].Len(), g.Len(), "sized like the lane's last grant")
+				}
+			}
 		})
 	}
 }

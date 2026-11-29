@@ -458,8 +458,7 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx, holder string) (u
 // recordGrant records the lane's next grant: size positions starting one above the lane's newest
 // hand-out, or at from when it is not 0 (a handover, which has already deleted the rows at and
 // above from). A request repeated after a lost reply gets the hand-out that reply carried instead
-// (repeatedGrant); an open passes currentLast 0, which never repeats. A lease's first grant request
-// gets at least the size of its first grant (firstSpareSize). It runs under the hand-out lock.
+// (repeatedGrant); an open passes currentLast 0, which never repeats. It runs under the hand-out lock.
 func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast, from uint64) (lane.Grant, error) {
 	st, err := readLaneState(ctx, tx, l)
 	if err != nil {
@@ -468,10 +467,6 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 
 	if s.repeatedGrant(st, id, currentLast) {
 		return lane.Grant{Lane: l, First: st.first, Last: st.last}, nil
-	}
-
-	if size, err = s.firstSpareSize(ctx, tx, st, id, l, size, currentLast); err != nil {
-		return lane.Grant{}, err
 	}
 
 	first := lane.FirstPosition
@@ -646,34 +641,6 @@ func (s *SQL) handoverFrom(ctx context.Context, tx *sql.Tx, l uint8, newest lane
 	}
 
 	return from, nil
-}
-
-// firstSpareSize gives a lease's first grant request at least the size of the lease's first grant,
-// capped by settings.MaxLaneGrant. That request goes out at half the first grant with a rate
-// measured since the open, which counts the start-up time before the process created anything, so
-// it can be far below the process's rate. After a restart the first grant is sized from the lane's
-// previous lease (handover), and this keeps the spare that size too. Any later request is sized by
-// rate alone.
-func (s *SQL) firstSpareSize(ctx context.Context, tx *sql.Tx, st laneState, id lane.LeaseID, l uint8, size, currentLast uint64) (uint64, error) {
-	if currentLast == 0 || !st.used || st.last != currentLast || !s.heldBy(st, id) {
-		return size, nil
-	}
-
-	firstSize := min(st.last-st.first+1, settings.MaxLaneGrant)
-	if size >= firstSize {
-		return size, nil
-	}
-
-	below, err := readHandoutBelow(ctx, tx, l, st.first)
-	if err != nil {
-		return 0, err
-	}
-
-	if below.used && s.heldBy(below, id) {
-		return size, nil // the lease has an older grant, so this is not its first request
-	}
-
-	return firstSize, nil
 }
 
 // heldBy reports whether the hand-out went to lease id.
