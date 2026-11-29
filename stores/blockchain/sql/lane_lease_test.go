@@ -1065,6 +1065,42 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		require.Equal(t, uint64(15_501), again.First)
 	})
 
+	runLaneHandoutTests(t, "a last taken below the lease's own grants appends", func(t *testing.T, s *SQL) {
+		id, _ := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		next, h := openFor(t, s, "pod")
+		require.Equal(t, uint64(401), h.First)
+		require.False(t, releaseWith(t, s, next, 0, 300, true), "300 lies in the older lease's grant")
+
+		_, again := openFor(t, s, "pod")
+		require.Equal(t, h.Last+1, again.First)
+	})
+
+	runLaneHandoutTests(t, "a row of another lease above the last taken appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		g2 := grantAfter(t, s, id, g1, 0)
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		_, err := s.db.ExecContext(t.Context(), `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES (0, 5000, 5000, 'old', 1, $1)`, time.Now())
+		require.NoError(t, err)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, g2.Last+1, h.First, "the handover would replace a row that is not the lease's")
+	})
+
+	runLaneHandoutTests(t, "the holder's own exhausted lane is skipped", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, g1.Last, true))
+
+		_, err := s.db.ExecContext(t.Context(), `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES (0, $1, $2, 'old', 1, $3)`,
+			lane.ToSigned(g1.Last+1), lane.ToSigned(lane.MaxPosition), time.Now())
+		require.NoError(t, err)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, uint8(1), h.Lane)
+	})
+
 	runLaneHandoutTests(t, "a holder whose lane is still open takes another", func(t *testing.T, s *SQL) {
 		openFor(t, s, "pod")
 
