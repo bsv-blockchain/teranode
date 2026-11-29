@@ -428,6 +428,32 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
 	})
 
+	t.Run("grant used up, spare held", func(t *testing.T) {
+		src := newFakeLeases(2)
+		a := newTestAllocator(t, src, quiet, nil)
+
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+		next(t, a)
+		require.Eventually(t, a.hasSpareGrant, 5*time.Second, time.Millisecond)
+		next(t, a)
+
+		require.NoError(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), "the next take moves to the spare")
+	})
+
+	t.Run("grant used up, a position returned", func(t *testing.T) {
+		src := newFakeLeases(2)
+		src.gate = make(chan struct{})
+		a := newTestAllocator(t, src, quiet, nil)
+		t.Cleanup(func() { close(src.gate) })
+
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+		next(t, a)
+		v := next(t, a)
+		require.True(t, a.Return(v))
+
+		require.NoError(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), "the next take gives the returned position")
+	})
+
 	t.Run("past the stop", func(t *testing.T) {
 		clk := newStepClock()
 		a := newTestAllocator(t, newFakeLeases(10), Timings{Renew: time.Hour, Stop: time.Minute}, clk)
