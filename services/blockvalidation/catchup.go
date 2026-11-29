@@ -2975,7 +2975,6 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 			}
 		case <-ctx.Done():
 			// See the corrupt-branch comment above: skip cleanup rather than risk hanging.
-			// Normal validation re-creates whatever this attempt left behind.
 			u.logger.Warnf("[catchup:tryQuickValidation][%s] block %s: catch-up context cancelled while waiting for subtree writes to settle, skipping cleanup",
 				catchupCtx.blockUpTo.Hash().String(), block.Hash().String())
 		}
@@ -2983,6 +2982,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 			// Normal validation would read spend-journal rows the netting store did not
 			// write for the part of this block it applied. Retry quick validation instead.
 			return false, newNettedRouteRefusal("[tryQuickValidation][%s] quick validation of a block below the checkpoint on a netting UTXO store failed; it is retried, not validated another way", block.Hash().String(), err)
+		}
+
+		// The block holds the id quick validation reserved, so its records may be partly written,
+		// and normal validation would skip each one it finds and store the block under that id.
+		// Retry quick validation instead: it spends again and skips what exists.
+		if block.ID != 0 {
+			return false, errors.NewServiceError("[tryQuickValidation][%s] quick validation failed after it reserved the block's id and may have written part of its records; it is retried, not validated another way", block.Hash().String(), err)
 		}
 
 		// Quick validation failed, try normal validation

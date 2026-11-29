@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // cutStore stands for a node that stops part way through quick validation's writes, as a
@@ -233,10 +234,9 @@ func spendingFrom(tx, parent *bt.Tx) *bt.Tx {
 	return extended
 }
 
-// A quick validation cut short by a shutdown wrote only part of its block. Legacy then recovered
-// the parked block from disk and stored it through full validation, which trusted the leftover
-// .subtree file and records, and setMined failed for good. The store must now be refused, and
-// quick validation must finish the block as a clean run would, wherever the cut fell.
+// A quick validation cut short wrote part of its block, and full validation stored the block over
+// the leftovers. That store must now be refused, and quick validation must finish the block as a
+// clean run would, wherever the cut fell.
 func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T) {
 	want := cleanSpenders(t)
 
@@ -256,6 +256,50 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""), "quick validation must finish the block")
 			h.requireBlockComplete(f, want)
 			require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
+		})
+	}
+}
+
+// A catch-up quick validation that fails after it reserved the block's id must not fall through to
+// normal validation, which would store the block under that id over the partial records. The
+// retry of quick validation then finishes the block as a clean run does.
+func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing.T) {
+	want := cleanSpenders(t)
+
+	for _, cut := range interruptionCuts {
+		t.Run(cut.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+
+			f := h.interruptedBlock()
+			server, catchupCtx := h.newAbortServer()
+			catchupCtx.blockUpTo = f.block
+
+			ctx, cancel := context.WithCancel(h.ctx)
+			defer cancel()
+
+			store := h.bv.utxoStore
+			h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: func() {}}
+
+			writeJobsChan := make(chan *SubtreeWriteJob, 16)
+
+			g, gCtx := errgroup.WithContext(ctx)
+			g.Go(func() error { return h.bv.subtreeWriteWorker(gCtx, writeJobsChan) })
+
+			tryNormal, err := server.tryQuickValidation(ctx, f.block, catchupCtx, "peer", "http://peer", writeJobsChan, nil)
+
+			close(writeJobsChan)
+			require.NoError(t, g.Wait())
+
+			require.False(t, tryNormal, "normal validation must not take a block quick validation has started")
+			require.Error(t, err)
+			require.True(t, isLocalCatchupFault(err), "the retry charges no peer, got %v", err)
+			h.requireNotStored(f.block)
+
+			h.bv.utxoStore = store
+
+			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+			h.requireBlockComplete(f, want)
 		})
 	}
 }
@@ -282,10 +326,9 @@ func (h *preBindHarness) storedWithoutItsRecords(f interruptedBlock, cut interru
 	require.NoError(h.t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"))
 }
 
-// A block already stored without the records its cut run never wrote, as mainnet's block 398,436
-// is: setMined fails on the missing records, and the failure path must write them and mark the
-// block. Two cuts leave records missing; the other two leave every record and are out of reach of
-// a setMined failure (see the PR).
+// A block already stored without the records its cut run never wrote: setMined fails on them, and
+// its failure path must write them and mark the block. Only the two cuts that leave records missing
+// make setMined fail.
 func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 	want := cleanSpenders(t)
 

@@ -2936,10 +2936,11 @@ func TestTryQuickValidation_LaterBatchFailure_SweepsOwnSubtreeFiles(t *testing.T
 
 	tryNormal, err := h.runCatchupSweep(fixture.block)
 
-	// The branch taken is asserted through its observable contract: the local-fault
-	// branch is the only one that returns (true, nil).
-	require.NoError(t, err, "a local UTXO fault is neither corrupt nor unquarantined, so nothing is returned")
-	require.True(t, tryNormal, "the run must fall through to normal validation, which is what makes deleting only quick validation's own output correct")
+	// The local-fault branch sweeps quick validation's own output and, since the block holds its
+	// reserved id, returns a local error so quick validation retries it.
+	require.Error(t, err)
+	require.True(t, isLocalCatchupFault(err), "a local UTXO fault charges no peer, got %v", err)
+	require.False(t, tryNormal, "a block quick validation started is retried by quick validation, not validated another way")
 
 	// THE COVERAGE THAT WAS LOST: batch 0's own build product is gone.
 	for _, root := range batch0 {

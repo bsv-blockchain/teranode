@@ -436,8 +436,9 @@ func TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute(t *testing.T) {
 		notCommitted: true,
 	})
 
-	require.NoError(t, quickErr)
-	require.True(t, tryNormal, "a block proven not stored takes the local-fault route to normal validation")
+	require.Error(t, quickErr)
+	require.True(t, isLocalCatchupFault(quickErr), "got %v", quickErr)
+	require.False(t, tryNormal, "a block proven not stored takes the local-fault route and is retried by quick validation")
 	require.Equal(t, int32(2), chain.probeCalls.Load(), "a not-stored answer must be rechecked once before the sweep")
 
 	stored, err := h.chain.GetBlockExists(h.ctx, block.Hash())
