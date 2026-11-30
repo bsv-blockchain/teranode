@@ -97,13 +97,15 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 		}
 
 		cases := []struct {
-			name      string
-			failCall  int // 1-based PreserveTransactions call that fails; 0 for none
-			wantSizes []int
-			wantErr   bool
+			name       string
+			failCall   int // 1-based PreserveTransactions call that fails; 0 for none
+			cancelCall int // 1-based PreserveTransactions call after which the context is cancelled; 0 for none
+			wantSizes  []int
+			wantErr    bool
 		}{
 			{name: "every chunk succeeds", wantSizes: []int{2, 2, 1}},
 			{name: "a failed chunk stops the rest", failCall: 2, wantSizes: []int{2, 2}, wantErr: true},
+			{name: "a cancelled context stops the rest", cancelCall: 1, wantSizes: []int{2}, wantErr: true},
 		}
 
 		for _, tc := range cases {
@@ -127,9 +129,16 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 					seen  = map[chainhash.Hash]int{}
 				)
 
+				callCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+
 				capture := func(args mock.Arguments) {
 					txIDs := args.Get(1).([]chainhash.Hash)
 					sizes = append(sizes, len(txIDs))
+
+					if len(sizes) == tc.cancelCall {
+						cancel()
+					}
 
 					for _, h := range txIDs {
 						seen[h]++
@@ -138,14 +147,17 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 
 				preserveUntil := uint32(10) + chunkSettings.UtxoStore.ParentPreservationBlocks
 
-				if tc.failCall == 0 {
-					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil)
-				} else {
+				switch {
+				case tc.failCall > 0:
 					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil).Times(tc.failCall - 1)
 					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(errors.NewStorageError("chunk failed")).Once()
+				case tc.cancelCall > 0:
+					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil).Times(tc.cancelCall)
+				default:
+					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil)
 				}
 
-				count, err := PreserveParentsOfOldUnminedTransactions(ctx, mockStore, 10, "<test-hash>", chunkSettings, logger)
+				count, err := PreserveParentsOfOldUnminedTransactions(callCtx, mockStore, 10, "<test-hash>", chunkSettings, logger)
 
 				require.Equal(t, tc.wantSizes, sizes)
 

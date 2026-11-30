@@ -139,9 +139,9 @@ func PreserveParentsOfOldUnminedTransactions(ctx context.Context, s Store, block
 	}
 
 	// The parents go to the store in bounded calls straight from the map, never as one slice of
-	// all of them: a store has a request limit of its own (Aerospike refuses a request over
-	// 120 MiB, a postgres message stops at 1 GiB), and the map already holds the only copy we
-	// need. The map keeps each parent to one write per cycle, and a failed call stops the rest:
+	// all of them: a store has a request limit of its own (the Aerospike client refuses a request over
+	// its MaxBufferSize, a postgres message stops at 1 GiB), and the map already holds the only copy
+	// we need. The map keeps each parent to one write per cycle, and a failed call stops the rest:
 	// the caller skips the deletion phase on any error and the next cycle preserves them all again.
 	preserveUntilHeight := blockHeight + settings.UtxoStore.ParentPreservationBlocks
 	chunkSize := PreserveChunkSize(settings)
@@ -190,9 +190,9 @@ func PreserveParentsOfOldUnminedTransactions(ctx context.Context, s Store, block
 const defaultPreserveChunkSize = 1024
 
 // maxPreserveChunkSize caps the chunk however large pruner_utxoChunkSize is set. The Aerospike
-// client refuses any request over 120 MiB before sending it. A preserve record is about 132 bytes
-// on the Lua path (648,158,330 bytes for ~4.9M records on one node) and a few hundred on the
-// expressions path, so even a whole chunk on one node stays well under a quarter of the limit.
+// client refuses any request over aerospike.MaxBufferSize (util/aerospike.go sets 512 MiB) before
+// sending it. A Lua-path preserve record is about 132 bytes (one node's 648,158,330-byte share of
+// 19.58M parents on 4 nodes), so a whole chunk at the cap is about 13 MB on one node.
 const maxPreserveChunkSize = 100_000
 
 // PreserveChunkSize is how many transactions one PreserveTransactions call from the pruner, and one

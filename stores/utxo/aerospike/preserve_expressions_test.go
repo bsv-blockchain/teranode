@@ -210,8 +210,8 @@ func TestPreserveTransactionsWithExpressions_LuaParity(t *testing.T) {
 }
 
 // A preserve larger than one chunk must go out as several bounded BatchOperate calls, never one
-// request sized by the input: the client refuses any request over 120 MiB, and the pruner hands
-// over every parent of every old unmined transaction at once.
+// request sized by the input: the client refuses any request over its MaxBufferSize, and a caller
+// can pass any number of transactions.
 func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 	t.Parallel()
 
@@ -223,6 +223,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 		name          string
 		txCount       int
 		failCall      int // 1-based preserve BatchOperate that fails without writing; 0 for none
+		cancelCall    int // 1-based preserve BatchOperate after which the context is cancelled; 0 for none
 		wantSizes     []int
 		wantPreserved int // the first wantPreserved txs are preserved, the rest untouched
 	}{
@@ -230,6 +231,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 		{name: "exactly one full chunk", txCount: 3, wantSizes: []int{3}, wantPreserved: 3},
 		{name: "partial last chunk", txCount: 7, wantSizes: []int{3, 3, 1}, wantPreserved: 7},
 		{name: "a failed chunk stops the rest", txCount: 7, failCall: 2, wantSizes: []int{3, 3}, wantPreserved: 3},
+		{name: "a cancelled context stops the rest", txCount: 7, cancelCall: 1, wantSizes: []int{3}, wantPreserved: 3},
 	}
 
 	for _, useExpressions := range []bool{false, true} {
@@ -275,6 +277,9 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 						sizes []int
 					)
 
+					callCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+
 					store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 						// the page-count read that follows each preserve is a BatchRead; count only the preserve writes
 						if len(records) > 0 {
@@ -282,6 +287,9 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 								mu.Lock()
 								sizes = append(sizes, len(records))
 								failNow := len(sizes) == tc.failCall
+								if len(sizes) == tc.cancelCall {
+									cancel()
+								}
 								mu.Unlock()
 
 								if failNow {
@@ -294,8 +302,8 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 					})
 					defer store.SetBatchOperateFn(nil)
 
-					err := store.PreserveTransactions(ctx, txIDs, 999)
-					if tc.failCall > 0 {
+					err := store.PreserveTransactions(callCtx, txIDs, 999)
+					if tc.failCall > 0 || tc.cancelCall > 0 {
 						require.Error(t, err)
 					} else {
 						require.NoError(t, err)
