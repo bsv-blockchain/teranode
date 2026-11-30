@@ -353,6 +353,9 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 		// corruptLocalSubtree replaces the local subtree file with another subtree's bytes, one that
 		// lists a transaction the block does not hold.
 		corruptLocalSubtree bool
+		// forgeHeaderAs stores, under this file type, another subtree's node list behind the stale
+		// subtree's own header root, so only hashing the nodes tells it from the real file.
+		forgeHeaderAs fileformat.FileType
 		// forkLookup makes the height 2 lookup return the fork block, not on the best chain.
 		forkLookup bool
 		// listLikeAerospike lists records with no block ids and with the conflicting and coinbase
@@ -397,6 +400,17 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			retention:           1,
 		},
 		{
+			name:          "a local subtree file whose header root is its key over another node list",
+			forgeHeaderAs: fileformat.FileTypeSubtree,
+			retention:     1,
+		},
+		{
+			name:          "a forged file to check beside a good subtree file uses the good one",
+			forgeHeaderAs: fileformat.FileTypeSubtreeToCheck,
+			retention:     1,
+			wantHealed:    []string{"stale"},
+		},
+		{
 			name:             "the block is not marked mined",
 			staleNotMinedSet: true,
 			retention:        1,
@@ -436,6 +450,13 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 				other, otherBytes := healSubtreeOf(t, w.txs["notInBlock"])
 				require.NotEqual(t, other.RootHash(), w.staleSubtree.RootHash())
 				require.NoError(t, w.f.subtreeStore.Set(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree, otherBytes, options.WithAllowOverwrite(true)))
+			}
+
+			if tt.forgeHeaderAs != fileformat.FileTypeUnknown {
+				_, otherBytes := healSubtreeOf(t, w.txs["notInBlock"])
+				forged := append([]byte{}, otherBytes...)
+				copy(forged[:chainhash.HashSize], w.staleSubtree.RootHash()[:])
+				require.NoError(t, w.f.subtreeStore.Set(ctx, w.staleSubtree.RootHash()[:], tt.forgeHeaderAs, forged, options.WithAllowOverwrite(true)))
 			}
 
 			removedByTest := map[string]bool{}
@@ -707,7 +728,7 @@ func TestRunStaleUnminedHeal_NeverPanicsOutOfTheNode(t *testing.T) {
 	require.NotPanics(t, func() { w.f.bv.runStaleUnminedHeal(context.Background()) })
 }
 
-func TestRunStaleUnminedHeal_LogsASummary(t *testing.T) {
+func TestRunStaleUnminedHeal_DeletesAProvenStaleRecord(t *testing.T) {
 	ctx := context.Background()
 	w := newStaleHealWorld(t, true)
 	w.f.bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")

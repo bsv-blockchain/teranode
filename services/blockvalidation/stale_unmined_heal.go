@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -151,14 +152,20 @@ func (u *BlockValidation) runPendingStaleHeal(ctx context.Context, pending map[u
 }
 
 func (u *BlockValidation) logStaleHealReport(pass string, report staleHealReport) {
+	// The fetch pass works on the heights the local pass left waiting and has no cutoff of its own.
+	scope := ""
+	if report.cutoff > 0 {
+		scope = fmt.Sprintf(" at or below height %d", report.cutoff)
+	}
+
 	if report.candidates == 0 {
-		u.logger.Debugf("[staleUnminedHeal] %s: no old unmined records at or below height %d", pass, report.cutoff)
+		u.logger.Debugf("[staleUnminedHeal] %s: no old unmined records%s", pass, scope)
 
 		return
 	}
 
-	u.logger.Infof("[staleUnminedHeal] %s: old unmined records at or below height %d: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer",
-		pass, report.cutoff, report.candidates, report.heights, report.healed, report.notProven, report.kept, report.failed, report.awaitingFetch, report.subtreesNoFile)
+	u.logger.Infof("[staleUnminedHeal] %s: old unmined records%s: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer",
+		pass, scope, report.candidates, report.heights, report.healed, report.notProven, report.kept, report.failed, report.awaitingFetch, report.subtreesNoFile)
 }
 
 func sortedHeights(byHeight map[uint32][]staleCandidate) []uint32 {
@@ -398,6 +405,15 @@ func (u *BlockValidation) bestChainMinedBlockAt(ctx context.Context, height uint
 // candidate it lists into proven. A subtree that cannot be read proves nothing.
 func (u *BlockValidation) proveInSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, fileType fileformat.FileType, remaining map[chainhash.Hash]struct{}, proven []chainhash.Hash) []chainhash.Hash {
 	subtree, err := u.readSubtreeBoundToKey(ctx, subtreeHash, fileType)
+	if err != nil && fileType == fileformat.FileTypeSubtreeToCheck {
+		// A FileTypeSubtreeToCheck copy that fails the check can sit beside a good FileTypeSubtree copy.
+		toCheckErr := err
+
+		if subtree, err = u.readSubtreeBoundToKey(ctx, subtreeHash, fileformat.FileTypeSubtree); err != nil {
+			err = errors.NewStorageError("unusable as %s (%v) and as %s", fileformat.FileTypeSubtreeToCheck, toCheckErr, fileformat.FileTypeSubtree, err)
+		}
+	}
+
 	if err != nil {
 		u.logger.Warnf("[staleUnminedHeal][%s] subtree %s not usable: %v", block.Hash().String(), subtreeHash.String(), err)
 
@@ -431,7 +447,9 @@ func (u *BlockValidation) readSubtreeBoundToKey(ctx context.Context, key *chainh
 		return nil, errors.NewStorageError("failed to deserialize subtree %s", key.String(), err)
 	}
 
-	if err = model.ValidateSubtreeMatchesKey(subtree, key); err != nil {
+	// The node list decides which records are deleted, so the nodes must hash to key, not only the
+	// root the file's header claims.
+	if err = model.ValidateSubtreeNodesMatchKey(subtree, key); err != nil {
 		return nil, errors.NewStorageError("subtree %s", key.String(), err)
 	}
 
