@@ -59,6 +59,7 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_block_assembler_candidate_time_clock_skew` | Counter | Mining-candidate polls refused because the parent's median-time-past floor is above the two-hour future bound, so no valid block timestamp exists; a non-zero rate means the local clock is far behind the network and block production has stopped |
 | `teranode_blockassembly_subtree_stored`                       | Histogram | Histogram of subtree stored duration in block assembler                          |
 | `teranode_blockassembly_subtree_store_failed_total`           | Counter   | Subtree stores reported failed, whatever the cause; a request counts once         |
+| `teranode_blockassembly_late_announcement_dropped_total`      | Counter   | Announcements of a stored subtree given up because the notification sender did not take them within a minute; nothing records them, so the subtree is not announced |
 | `teranode_blockassembly_transactions`                         | Gauge     | Number of transactions currently in the block assembler subtree processor        |
 | `teranode_blockassembly_queued_transactions`                  | Gauge     | Number of transactions currently queued in the block assembler subtree processor |
 | `teranode_blockassembly_subtrees`                             | Gauge     | Number of subtrees currently in the block assembler subtree processor            |

@@ -514,6 +514,30 @@ func TestSubtreeStoreResult_ShutdownDuringMetaBuildBackoff_Cancelled(t *testing.
 	require.False(t, result.OK())
 }
 
+// A late announcement the notification sender does not take within the wait is given up, and the
+// drop is counted: nothing else records the lost announcement.
+func TestSubtreeStoreOutcome_LateAnnouncementSenderStalled_DropCounted(t *testing.T) {
+	setForTest(t, &lateAnnounceGiveUp, 10*time.Millisecond)
+	initPrometheusMetrics()
+
+	before := testutil.ToFloat64(prometheusBlockAssemblyLateAnnouncementDropped)
+
+	late := make(chan chainhash.Hash) // nothing reads it: the sender is stalled
+	outcome := &subtreeStoreOutcome{
+		pending: 1,
+		skip:    true,
+		late:    late,
+		settled: func(subtreeprocessor.StoreResult) bool { return true },
+		logger:  ulogger.TestLogger{},
+	}
+
+	outcome.subtreeStored(false)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(prometheusBlockAssemblyLateAnnouncementDropped) == before+1
+	}, 5*time.Second, time.Millisecond)
+}
+
 // alreadyPublished answers every subtree Set as the file store does when another writer published
 // the name between the existence check and the write.
 type alreadyPublished struct {

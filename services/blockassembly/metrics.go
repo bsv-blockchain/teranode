@@ -91,6 +91,11 @@ var (
 	// that could not be serialized or whose delete-at-height could not be updated.
 	prometheusBlockAssemblySubtreeStoreFailed prometheus.Counter
 
+	// prometheusBlockAssemblyLateAnnouncementDropped counts announcements of a stored subtree given up
+	// because the notification sender did not take them in time. Nothing records the lost
+	// announcement, so a peer fetches that subtree on its own instead.
+	prometheusBlockAssemblyLateAnnouncementDropped prometheus.Counter
+
 	// prometheusBlockAssemblyHeldShed counts the subset of those sheds caused by the in-memory transaction limit rather than the ingest queue bound
 	prometheusBlockAssemblyHeldShed prometheus.Counter
 
@@ -250,6 +255,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "blockassembly",
 			Name:      "subtree_store_failed_total",
 			Help:      "Subtree stores reported failed, whatever the cause",
+		},
+	)
+
+	prometheusBlockAssemblyLateAnnouncementDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "late_announcement_dropped_total",
+			Help:      "Announcements of a stored subtree given up because the notification sender did not take them within the wait; nothing records them, so the subtree is not announced",
 		},
 	)
 

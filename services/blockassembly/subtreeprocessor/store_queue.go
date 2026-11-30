@@ -561,8 +561,8 @@ func (q *StoreQueue) queued(st *subtreepkg.Subtree) bool {
 // send silently and the reorg announces after its marks, which a subtree still being written, or
 // retried, would otherwise miss. When it reports false the request has settled, and the caller
 // announces a stored subtree itself. Only the requests outstanding at this call are tagged: if they
-// all exhaust their retries they settle without announcing, and a later store of the subtree, by the
-// stored-prefix watcher's silent re-send, is not announced.
+// all exhaust their retries they settle without announcing, and the stored-prefix watch records that
+// loss and announces when its re-send stores.
 func (q *StoreQueue) AnnounceOnSuccess(st *subtreepkg.Subtree) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -616,7 +616,8 @@ func (q *StoreQueue) answered(it *storeItem, err error) {
 // settled ends the request's charge, and admits what now fits. It reports whether the request was
 // stored (res.OK()) and was told to announce its subtree (AnnounceOnSuccess): the caller announces it, and
 // since the flag is claimed and the request unregistered under one lock, a request is announced either
-// here or by the announce-only request of a reorg that found it stored, never both or neither.
+// here or by the announce-only request of a reorg that found it stored, not by both.
+// The caller's announcement can still be given up when the notification sender stalls (a counted drop).
 func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 	q.mu.Lock()
 

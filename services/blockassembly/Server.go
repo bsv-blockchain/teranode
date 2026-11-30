@@ -1359,6 +1359,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	// The typed result of this request, posted to subtreeRequest.Result once its store is settled
 	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
 	outcome := newSubtreeStoreOutcome(subtreeRequest, metaApplicable, ba.lateAnnounce)
+	outcome.logger = ba.logger
 	if ba.storedSet != nil {
 		outcome.track(ba.storedSet, *subtree.RootHash())
 	}
@@ -1400,13 +1401,14 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			// set needs it: a subtree whose file landed and whose meta failed is sent again by the
 			// processor and would never reach the set otherwise. The build runs here, before the
 			// caller is answered, so every waiter on ErrChan or Result waits for it: a fork reorg's
-			// store pass waits for every chained subtree, and right after the forward steps a meta is
+			// store pass waits for the subtrees it awaits (every chained subtree, or the first K0 when the cut
+			// and blockassembly_reorgAwaitedSubtrees are on), and right after the forward steps a meta is
 			// often still in flight, so the reorg can build it a second time here, and a failed write
 			// can block on a full subtreeRetryChan. The processor's re-send does not wait, and reads
 			// the live maps like every first-write meta build. A reset that clears them supersedes the
 			// request, and the build then ends as cancelled, not failed. It also delays the ordered
-			// announcements behind this request by one meta build; only a re-send, which does not
-			// announce, or a rare late send finds a subtree without its meta.
+			// announcements behind this request by one meta build; only a re-send, which announces only when
+			// an earlier announcement was lost, or a rare late send finds a subtree without its meta.
 			if subtreeRequest.Result == nil && ba.storedSet == nil {
 				outcome.metaAbsent()
 			} else if metaExists, existsErr := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta); existsErr != nil {
