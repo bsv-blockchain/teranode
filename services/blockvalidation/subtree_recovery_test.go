@@ -87,9 +87,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				nodes = append(nodes, node.Hash[:]...)
 			}
 
-			// The wrong body is a well-formed node list in another order, so it hashes to another root.
-			wrong := make([]byte, 0, len(nodes))
-			for i := len(f.subtree.Nodes) - 1; i >= 0; i-- {
+			// The wrong body is a well-formed node list in another order, coinbase placeholder still
+			// first, so it reaches the root check and hashes to another root.
+			wrong := append(make([]byte, 0, len(nodes)), f.subtree.Nodes[0].Hash[:]...)
+			for i := len(f.subtree.Nodes) - 1; i > 0; i-- {
 				wrong = append(wrong, f.subtree.Nodes[i].Hash[:]...)
 			}
 
