@@ -44,14 +44,14 @@ func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant
 // is recorded (lane.CapGrant), a handover's rows included, and G_{j-1} was handed out below height,
 // so while the chain tip does not fall, every position below G_{j-2} was taken below height. After the tip falls, a position below G_{j-2} can have been taken at or above height: in an
 // older grant recorded at or above it, which the walk does not read (laneCapGrantSQL), or while the
-// tip stood above it and then fell back, which no row records. The cap grant is G_{j-2}, with First
-// 0, capping nothing, when the lane has no G_{j-2}. Its Height and HandedAt are the
+// tip stood above it and then fell back, which no row records. The cap grant is G_{j-2}; a lane with no
+// G_{j-2} gets First lane.FirstPosition, which caps nothing. Its Height and HandedAt are the
 // lowest of every row the walk read, from G_{j-2}, or the lane's first grant when there is none, up
 // to the newest, so a window from them holds every position at or above First. It returns false
 // only for a lane with no hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, height uint32) (lane.CapGrant, bool, error) {
 	var (
-		g = lane.CapGrant{Lane: l, Height: math.MaxUint32}
+		g = lane.CapGrant{Lane: l, First: lane.FirstPosition, Height: math.MaxUint32}
 		// belowRead and cutRead are set once the walk has read G_{j-1} and G_{j-2}.
 		belowRead, cutRead bool
 		read               int

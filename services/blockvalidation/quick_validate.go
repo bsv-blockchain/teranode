@@ -419,6 +419,14 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
 
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlock")
+	if err != nil || stored {
+		return err
+	}
+
+	defer release()
+
 	if len(block.Subtrees) > 0 {
 		// Prove the peer-supplied body hashes to the checkpoint-certified header
 		// BEFORE the pipeline is entered, so no block-id assignment and no UTXO
@@ -469,6 +477,33 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	}
 
 	return u.commitBlock(ctx, block, peerID, "quickValidateBlock")
+}
+
+// takeQuickWriteGate takes the block's write gate for a quick validation and then checks
+// whether the block is stored. A stored block is done, by this route or another: stored is
+// true, nothing is held, and the caller returns nil. Writing its records again would bring
+// back any the pruner has deleted, unmined and with outputs the chain spent (blockWriteGate).
+func (u *BlockValidation) takeQuickWriteGate(ctx context.Context, block *model.Block, caller string) (release func(), stored bool, err error) {
+	release, err = u.writeGate.acquire(ctx, *block.Hash())
+	if err != nil {
+		return nil, false, errors.NewServiceError("[%s][%s] stopped waiting for another validation of this block", caller, block.Hash().String(), err)
+	}
+
+	exists, err := u.GetBlockExists(ctx, block.Hash())
+	if err != nil {
+		release()
+
+		return nil, false, errors.NewServiceError("[%s][%s] failed to check whether the block is stored", caller, block.Hash().String(), err)
+	}
+
+	if exists {
+		release()
+		u.logger.Infof("[%s][%s] block is already stored, not writing its records again", caller, block.Hash().String())
+
+		return nil, true, nil
+	}
+
+	return release, false, nil
 }
 
 // quickValidateBlockAsync performs optimized validation with async file writes.
@@ -568,6 +603,14 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 	if outpointOnly {
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
+
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlockAsync")
+	if err != nil || stored {
+		return emptyWG, nil, err
+	}
+
+	defer release()
 
 	// Nil when the block carries no subtrees, so nothing was queued to the writer.
 	var barrier *subtreeWriteBarrier

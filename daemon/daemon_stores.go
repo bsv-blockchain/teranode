@@ -65,6 +65,10 @@ type Stores struct {
 	// goes to the blockchain store directly (laneLeaseSource).
 	blockchainInProcess bool
 
+	// skipLaneLease is set for a process that runs no service creating records (createsRecords):
+	// its UTXO store gets no lane position source, so it takes no lease and its creates fail.
+	skipLaneLease bool
+
 	// constructedClients retains every gRPC client the daemon constructs
 	// (both daemonStores singletons and the fresh-per-construction clients
 	// otherwise discarded into locals) so daemon.closeClients can close each
@@ -110,7 +114,7 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 	}
 
 	// Lane positions go to the real store, before any test wrapper, so the allocator is found on it.
-	if appSettings.UtxoStore.LaneMigration.Stamps() {
+	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneLease {
 		if err := d.giveLanePositions(ctx, logger, appSettings, store); err != nil {
 			// The singleton stays unset, so a retry starts clean, and the store just opened is not leaked.
 			if closeErr := store.Close(ctx); closeErr != nil {
@@ -188,8 +192,8 @@ var laneLeaseSource = func(ctx context.Context, d *Stores, logger ulogger.Logger
 // the process creates records through that store, so that is one allocator and one lane lease per
 // process, with no change at any call site. It waits for the lease and the first grant before the
 // store goes to any service, so no create waits for them, and fails the start if they do not come
-// within laneFirstGrantWait. So every process that opens the store at shadow holds a lane, whether or
-// not it ever creates a record. A store that cannot write lane positions, such as null or pebble,
+// within laneFirstGrantWait. A process that runs no service creating records (skipLaneLease) never
+// gets here, so it holds no lane. A store that cannot write lane positions, such as null or pebble,
 // makes startup fail at shadow.
 func (d *Stores) giveLanePositions(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings,
 	store utxostore.Store) error {
