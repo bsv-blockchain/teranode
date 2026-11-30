@@ -3979,6 +3979,44 @@ func TestSubtreeStorageWorkerReleasesAnAbandonedRequestAfterItsStoreEnds(t *test
 	})
 }
 
+// A request whose subtree write waits for a writer slot still reads the subtree, so it is released
+// once, after the wait ends with the context.
+func TestSubtreeStorageWorkerReleasesARequestAfterItsWriteWaitedForASlot(t *testing.T) {
+	ba, _ := setupServer(t)
+
+	ba.writeSem = make(chan struct{}, 1)
+	ba.writeSem <- struct{}{} // the only slot is taken
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	st, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, st.AddNode(chainhash.HashH([]byte("write-waits-for-a-slot")), 1, 1))
+
+	var released atomic.Int32
+
+	workChan := make(chan *subtreeStorageWork, 1)
+	workChan <- &subtreeStorageWork{request: subtreeprocessor.NewSubtreeRequest{Subtree: st, Release: func() { released.Add(1) }}}
+	close(workChan)
+
+	workerDone := make(chan struct{})
+
+	go func() {
+		defer close(workerDone)
+
+		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult, 1))
+	}()
+
+	require.Never(t, func() bool { return released.Load() > 0 }, 200*time.Millisecond, 20*time.Millisecond,
+		"the request was released while its write still waited for a slot")
+
+	cancel()
+	<-workerDone
+
+	require.Equal(t, int32(1), released.Load())
+}
+
 // A request the listener cannot hand to a worker before its context ends must be released, once.
 func TestRunNewSubtreeListenerReleasesARequestItCouldNotQueue(t *testing.T) {
 	ba, _ := setupServerWithSettings(t, func(s *settings.Settings) {
