@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -14,6 +15,9 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 )
+
+// staleHealRecordTimeout bounds the read, delete and read-back of one record. A var so a test can shorten it.
+var staleHealRecordTimeout = 30 * time.Second
 
 // A transaction of a stored block can have a UTXO record that is unmined, with no block id and
 // UnminedSince set to that block's height, after the pruner had deleted the block's mined record
@@ -202,13 +206,15 @@ func (u *BlockValidation) staleHealPass(ctx context.Context, fetch bool) (staleH
 	}
 
 	// The window block assembly keeps live: a record with UnminedSince above tip - retention is
-	// reloaded as a live transaction, so it is never a candidate.
-	retention := u.settings.UtxoStore.UnminedTxRetention
-	if tip <= retention {
+	// reloaded as a live transaction, so it is never a candidate. The depth is also kept past the
+	// deepest fork catch-up accepts (validateForkDepth, coinbase maturity), so a proving block cannot
+	// leave the best chain for a rival block that a stamp of the same transaction could come from.
+	depth := max(u.settings.UtxoStore.UnminedTxRetention, uint32(u.settings.ChainCfgParams.CoinbaseMaturity)+1)
+	if tip <= depth {
 		return report, nil, nil
 	}
 
-	report.cutoff = tip - retention
+	report.cutoff = tip - depth
 
 	byHeight, err := u.collectStaleUnminedCandidates(ctx, report.cutoff, &report)
 	if err != nil {
@@ -461,6 +467,11 @@ func (u *BlockValidation) readSubtreeBoundToKey(ctx context.Context, key *chainh
 // with no block id, not conflicting and not a coinbase. After the delete it reads the record back,
 // and only then takes the transaction out of block assembly.
 func (u *BlockValidation) deleteProvenStaleRecord(ctx context.Context, hash *chainhash.Hash, height, blockID uint32, report *staleHealReport) {
+	// The heal runs under the service's context, which has no deadline. A delete waiting on a row lock
+	// is given up and counted as failed, and the next start tries the record again.
+	ctx, cancel := context.WithTimeout(ctx, staleHealRecordTimeout)
+	defer cancel()
+
 	data, err := u.utxoStore.Get(ctx, hash, fields.BlockIDs, fields.Conflicting, fields.IsCoinbase, fields.UnminedSince)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) {

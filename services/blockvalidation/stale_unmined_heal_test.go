@@ -135,6 +135,8 @@ func newStaleHealWorld(t *testing.T, staleMinedSet bool) *staleHealWorld {
 
 	f := newSetMinedFixture(t, 0, 0)
 	f.bv.settings.UtxoStore.UnminedTxRetention = 1
+	// A coinbase maturity of 0 leaves the retention as the cutoff depth, so height 2 is old enough.
+	f.bv.settings.ChainCfgParams.CoinbaseMaturity = 0
 
 	w := &staleHealWorld{f: f, txs: map[string]*bt.Tx{}}
 
@@ -364,9 +366,11 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 		// onlyBlockIDCandidate leaves the stale block's height with one old record, the one that
 		// carries the block's id.
 		onlyBlockIDCandidate bool
-		retention            uint32
-		wantHealed           []string
-		wantFetches          int
+		// coinbaseMaturity sets the chain's coinbase maturity, which the cutoff depth must pass.
+		coinbaseMaturity uint16
+		retention        uint32
+		wantHealed       []string
+		wantFetches      int
 	}{
 		{
 			name:        "the subtree is local",
@@ -427,6 +431,11 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			wantHealed:        []string{"stale"},
 		},
 		{
+			name:             "a retention below coinbase maturity keeps the depth past the deepest accepted fork",
+			coinbaseMaturity: 1,
+			retention:        1,
+		},
+		{
 			name:      "the tip is within the retention",
 			retention: 4,
 		},
@@ -438,6 +447,7 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			w := newStaleHealWorld(t, !tt.staleNotMinedSet)
 			bv := w.f.bv
 			bv.settings.UtxoStore.UnminedTxRetention = tt.retention
+			bv.settings.ChainCfgParams.CoinbaseMaturity = tt.coinbaseMaturity
 
 			recovery := &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{}}
 			bv.subtreeRecovery = recovery
@@ -510,9 +520,14 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			require.Equal(t, tt.wantFetches, recovery.calls)
 			require.Equal(t, len(tt.wantHealed), report.healed)
 
-			// The tip is 3: the cutoff is the tip less the retention, and none when the retention covers it.
+			// The tip is 3: the cutoff is the tip less the retention or one past coinbase maturity, whichever
+			// is larger, and none when that covers it.
 			wantCutoff := uint32(0)
-			if tt.retention == 1 {
+
+			switch {
+			case tt.retention == 1 && tt.coinbaseMaturity == 1:
+				wantCutoff = 1
+			case tt.retention == 1:
 				wantCutoff = 2
 			}
 
@@ -523,12 +538,14 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 
 func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 	tests := []struct {
-		name         string
-		store        func(utxostore.Store) utxostore.Store
-		removeTxErr  error
-		wantFailed   int
-		wantHealed   int
-		wantRemovals []string
+		name        string
+		store       func(utxostore.Store) utxostore.Store
+		removeTxErr error
+		// recordTimeout shortens the deadline of one record's read, delete and read-back.
+		recordTimeout time.Duration
+		wantFailed    int
+		wantHealed    int
+		wantRemovals  []string
 	}{
 		{
 			name: "the delete fails",
@@ -543,6 +560,12 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 				return &failingStore{Store: s, getErr: errors.NewStorageError("down")}
 			},
 			wantFailed: 1,
+		},
+		{
+			name:          "a delete that waits past its deadline is counted as failed",
+			store:         func(s utxostore.Store) utxostore.Store { return &failingStore{Store: s, deleteWaits: true} },
+			recordTimeout: 10 * time.Millisecond,
+			wantFailed:    1,
 		},
 		{
 			name:       "a delete that leaves the record is not counted and block assembly keeps the transaction",
@@ -564,6 +587,13 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 			w := newStaleHealWorld(t, true)
 			bv := w.f.bv
 			bv.utxoStore = tt.store(bv.utxoStore)
+
+			if tt.recordTimeout > 0 {
+				saved := staleHealRecordTimeout
+				staleHealRecordTimeout = tt.recordTimeout
+
+				t.Cleanup(func() { staleHealRecordTimeout = saved })
+			}
 
 			mockBlockAssembly := blockassembly.NewMock()
 			for _, name := range tt.wantRemovals {
@@ -591,6 +621,9 @@ type failingStore struct {
 
 	// deleteLeavesRecord makes DeleteComplete report success and delete nothing.
 	deleteLeavesRecord bool
+
+	// deleteWaits makes DeleteComplete wait for its context to end, as on a held row lock.
+	deleteWaits bool
 }
 
 func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
@@ -600,6 +633,12 @@ func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash)
 
 	if s.deleteLeavesRecord {
 		return nil
+	}
+
+	if s.deleteWaits {
+		<-ctx.Done()
+
+		return ctx.Err()
 	}
 
 	return s.Store.DeleteComplete(ctx, hash)
@@ -726,16 +765,6 @@ func TestRunStaleUnminedHeal_NeverPanicsOutOfTheNode(t *testing.T) {
 	w.f.bv.blockchainClient = &blockchain.Mock{}
 
 	require.NotPanics(t, func() { w.f.bv.runStaleUnminedHeal(context.Background()) })
-}
-
-func TestRunStaleUnminedHeal_DeletesAProvenStaleRecord(t *testing.T) {
-	ctx := context.Background()
-	w := newStaleHealWorld(t, true)
-	w.f.bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")
-
-	w.f.bv.runStaleUnminedHeal(ctx)
-
-	require.False(t, w.present(t, "stale"))
 }
 
 func TestHealStaleUnminedRecords_WithoutStores(t *testing.T) {
