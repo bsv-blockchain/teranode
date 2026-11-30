@@ -712,9 +712,12 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 	for _, tc := range []struct {
 		name         string
 		headerProven bool
+		freshCopy    bool
 	}{
 		{name: "header proven: committed", headerProven: true},
 		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
+		// Legacy sends a new copy with no id, so the store is refused and quick validation finishes it.
+		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_full_after_failed_quick")
@@ -749,8 +752,25 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				}).
 				Return(nil).Once()
 
-			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", tc.headerProven, block)
+			sent := block
+			if tc.freshCopy {
+				sent = blockForQuickValidationRetry(block)
+			}
+
+			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", tc.headerProven, sent)
 			us.subtreeValidation.AssertExpectations(t)
+
+			if tc.freshCopy {
+				require.NoError(t, err)
+				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.client.addedBlocks(), "full validation's store, refused, then quick validation's")
+
+				stored, err := us.client.GetBlock(ctx, block.Hash())
+				require.NoError(t, err)
+				require.NotZero(t, sent.SizeInBytes, "precondition: full validation measured the block")
+				require.Equal(t, sent.SizeInBytes, stored.SizeInBytes, "the hand-back keeps the size full validation measured")
+
+				return
+			}
 
 			if tc.headerProven {
 				require.NoError(t, err, "a header-proven block must not be judged on fees an earlier quick attempt recorded as 0")
