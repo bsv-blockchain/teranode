@@ -475,6 +475,19 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "the created record without a position")
 	require.Equal(t, fewer+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer))
 
+	// Each position goes to the subtree of its transaction, also when the subtrees alternate.
+	split := quickLanePositionsFrom(bv.withQuickLanePositions(context.Background()))
+	split.addCreated([]utxo.SpendAndCreateMultiResult{
+		{Status: utxo.MultiTxCreated, Meta: &meta.Data{LanePosition: lane.Pack(7, 1)}},
+		{Status: utxo.MultiTxCreated, Meta: &meta.Data{LanePosition: lane.Pack(7, 2)}},
+		{Status: utxo.MultiTxCreated, Meta: &meta.Data{LanePosition: lane.Pack(7, 3)}},
+	}, []int{0, 1, 0})
+	split.add(1, lane.Pack(7, 4))
+
+	bitmaps := split.subtreeBitmaps(2)
+	require.Equal(t, []uint64{1, 3}, bitmaps[0][7].ToArray())
+	require.Equal(t, []uint64{2, 4}, bitmaps[1][7].ToArray())
+
 	for _, store := range []decorateFailingStore{
 		{whole: errors.NewStorageError("decorate failed")},
 		{item: errors.NewStorageError("record unreadable")},
@@ -492,8 +505,8 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "a record without a position is counted though the rows failed")
 	}
 
-	// A read that stalls ends at quickLaneReadTimeout, 30 s by default, and the block goes
-	// without rows.
+	// A read that stalls ends at quickLaneReadTimeout, 30 s by default, and the attempt stores
+	// nothing.
 	timeout := quickLaneReadTimeout
 	require.Equal(t, 30*time.Second, timeout)
 

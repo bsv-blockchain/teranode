@@ -55,6 +55,10 @@ type quickLanePositions struct {
 	// pending are positions not yet added to subtrees, by subtree index and lane.
 	pending  map[int]map[uint8][]uint64
 	npending int
+	// lastIdx and lastPending are the subtree the last position went to and its pending map, so a
+	// run of positions from one subtree looks the subtree up once.
+	lastIdx     int
+	lastPending map[uint8][]uint64
 	// subtrees are the per-lane bitmaps of each subtree, by its index in the block.
 	subtrees map[int]lane.LaneBitmaps
 	// unpositioned counts records stored with no valid position: written before shadow, or by a
@@ -117,10 +121,15 @@ func (q *quickLanePositions) addLocked(subtreeIdx int, v uint64) {
 		return
 	}
 
-	byLane := q.pending[subtreeIdx]
-	if byLane == nil {
-		byLane = map[uint8][]uint64{}
-		q.pending[subtreeIdx] = byLane
+	byLane := q.lastPending
+	if byLane == nil || q.lastIdx != subtreeIdx {
+		byLane = q.pending[subtreeIdx]
+		if byLane == nil {
+			byLane = map[uint8][]uint64{}
+			q.pending[subtreeIdx] = byLane
+		}
+
+		q.lastIdx, q.lastPending = subtreeIdx, byLane
 	}
 
 	l, p := lane.Unpack(v)
