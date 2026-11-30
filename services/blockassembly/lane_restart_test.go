@@ -169,10 +169,9 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 		store func(t *testing.T) laneTestStore
 		// readsOldParent: the store reads P, whose last-update time the spend moved.
 		readsOldParent bool
-		marginKnown    bool
 	}{
-		{"utxoset", newLaneUtxosetStore, false, true},
-		{"aerospike", newLaneAerospikeStore, true, false},
+		{"utxoset", newLaneUtxosetStore, false},
+		{"aerospike", newLaneAerospikeStore, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -186,13 +185,13 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				return createLaneTestTx(t, store, tx, height, pos, true)
 			}
 
-			// Before the window: on Aerospike, more than the margin before the first grant's time;
-			// on utxoset, below its height less the margin. P is an old parent block 1003 took; B is
+			// Before the window: on Aerospike, before the first grant's time; on utxoset, below its
+			// height. P is an old parent block 1003 took; B is
 			// read by neither store.
 			p := create(1, nil, 900, lane.Pack(1, 20))
 			create(2, nil, 990, lane.Pack(1, 16))
 
-			handedAt := time.Now().Add(laneRestartMargin + time.Second)
+			handedAt := time.Now().Add(time.Second)
 
 			time.Sleep(2 * time.Second)
 
@@ -205,7 +204,6 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no grant inside the cap: capped
 			c := create(10, nil, 1000, lane.Pack(1, 40)) // a double-spend's loser: conflicting
 			z := create(11, nil, 1000, lane.None)        // no_position, and in today's pool
-			create(12, nil, 995, lane.Pack(1, 17))       // in the margin: keep, counted in utxoset's margin
 
 			// The child spends P inside the window, which moves P's last-update time: Aerospike
 			// reads P and drops it as mined, utxoset does not read it. The child is kept.
@@ -265,7 +263,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, laneRunDone, res.outcome)
 
 			minedRow := uint64(1)
-			read := uint64(12)
+			read := uint64(11)
 
 			if tc.readsOldParent {
 				minedRow++
@@ -273,7 +271,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			require.Equal(t, map[string]uint64{
-				laneRecKeep:        5,
+				laneRecKeep:        4,
 				laneRecMinedRow:    minedRow,
 				laneRecMinedFloor:  1,
 				laneRecCapped:      2,
@@ -282,15 +280,10 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneRecAfterReload: 1,
 			}, res.records)
 			require.Equal(t, read, res.stats.Records)
-			require.Equal(t, tc.marginKnown, res.stats.MarginKnown)
-
-			if tc.marginKnown {
-				require.Equal(t, uint64(1), res.stats.MarginRecords, "E, written one block below the first grant")
-			}
 
 			require.Equal(t, map[string]uint64{
 				laneSampleBoth:            2,
-				laneSampleLanesOnly:       3,
+				laneSampleLanesOnly:       2,
 				laneSampleTodayMined:      1,
 				laneSampleTodayCapped:     1,
 				laneSampleTodayNoPosition: 1,
@@ -313,22 +306,14 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneLastReadRecords:          float64(read),
 				laneLastTodayReadRecords:     9,
 				laneLastTodayKept:            6,
-				laneLastWouldKeep:            5,
+				laneLastWouldKeep:            4,
 				laneLastReadRatio:            float64(read) / 9,
 				laneLastCapBlocks:            11,
 				laneLastCapBlocksWithoutRows: 9,
 				laneLastSampleRate:           1,
 			}
 
-			if tc.marginKnown {
-				last[laneLastMarginRecords] = 1
-			}
-
 			requireLaneRestartPublished(t, res, last)
-
-			if !tc.marginKnown {
-				require.False(t, prometheusLaneRestartLast.DeleteLabelValues(laneLastMarginRecords), "no margin count where the store cannot tell")
-			}
 		})
 	}
 }
@@ -619,7 +604,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 
 // The window starts at the earliest time and lowest height over the lanes' cap grants, but no
 // earlier than the cap block. Unread transactions in a lane that caps nothing count as capped only
-// if created more than the margin before it.
+// if created before it.
 func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
@@ -661,14 +646,15 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
-				tx(10, lane.Pack(1, 34), capAt.Add(-time.Minute)), // inside the margin: missed, not capped
+				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap block: capped
+				tx(16, lane.Pack(1, 36), capAt),                   // at the cap block: missed, not capped
 				tx(12, lane.None, capAt.Add(-time.Hour)),          // no position, however old
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
 		},
 		{
 			// A target within the retention has cap height 0: no floor, so age caps nothing.
@@ -828,7 +814,7 @@ func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
 }
 
 // timedLaneWindow is a window reader that keeps, as Aerospike does, every record last updated at or
-// after the window's start less its margin.
+// after the window's start.
 type timedLaneWindow struct {
 	records []utxo.LaneWindowRecord
 	updated []time.Time
@@ -842,7 +828,7 @@ func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow,
 	var read []utxo.LaneWindowRecord
 
 	for i, rec := range w.records {
-		if !w.updated[i].Before(win.From.Add(-win.Margin)) {
+		if !w.updated[i].Before(win.From) {
 			read = append(read, rec)
 		}
 	}

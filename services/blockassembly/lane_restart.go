@@ -32,23 +32,15 @@ import (
 // above the cap height can lie below the cap grant too: one from an older grant recorded at or above
 // it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
 // with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
-// capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
+// capped. The window starts at the earliest CapGrant.HandedAt (Aerospike) or the
 // lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
 // to them. A sampled transaction of today's pool the window did not read counts as no position when
 // it has none; as capped when its lane has no grant, its position is below the lane's cap grant, or,
-// with a cap height above 0, it was created more than laneRestartMargin before the cap block; and as
-// not read otherwise.
+// with a cap height above 0, it was created before the cap block; and as not read otherwise.
 
 const (
-	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
-	// begins: five minutes on Aerospike, whose last-update times come from its nodes' clocks and
-	// grant times from the blockchain database's; one block on utxoset, whose rows carry the
-	// creating process's own tip.
-	laneRestartMargin       = 5 * time.Minute
-	laneRestartMarginBlocks = 1
-
 	// laneRestartSampleTarget is about how many of today's kept transactions the hash comparison
 	// samples.
 	laneRestartSampleTarget = 50_000
@@ -121,7 +113,7 @@ const (
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
 	// laneSampleTodayCapped: in today's pool, judged capped, or not read with a position in a lane with
-	// no grant, below its cap grant, or created more than laneRestartMargin before the cap block.
+	// no grant, below its cap grant, or created before the cap block.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"
@@ -502,8 +494,6 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		}
 	}
 
-	res.window.Margin, res.window.MarginBlocks = laneRestartMargin, laneRestartMarginBlocks
-
 	j := &laneJudge{t: t, caps: caps, laneSample: map[chainhash.Hash]laneTodayEntry{}}
 
 	if len(caps) == 0 {
@@ -564,9 +554,9 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	j.finish(&res)
 	logLaneRestartDisagreements(ctx, deps, j, t)
 
-	deps.logger.Infof("[laneRestart] target %s at %d, cap height %d, window from %s (height %d) less %s (%d block): read %d records, %d bytes, in %s (%d in the margin, margin known %t, %d external); today's reload read %d and kept %d; would keep %d; by outcome %v; sample one in %d: %v; %d of %d cap blocks without rows",
-		t.target.String(), t.targetHeight, capHeight, res.window.From.Format(time.RFC3339Nano), res.window.FromHeight, res.window.Margin, res.window.MarginBlocks,
-		res.stats.Records, res.stats.Bytes, res.stats.Duration, res.stats.MarginRecords, res.stats.MarginKnown, res.stats.External,
+	deps.logger.Infof("[laneRestart] target %s at %d, cap height %d, window from %s (height %d): read %d records, %d bytes, in %s (%d external); today's reload read %d and kept %d; would keep %d; by outcome %v; sample one in %d: %v; %d of %d cap blocks without rows",
+		t.target.String(), t.targetHeight, capHeight, res.window.From.Format(time.RFC3339Nano), res.window.FromHeight,
+		res.stats.Records, res.stats.Bytes, res.stats.Duration, res.stats.External,
 		t.read, t.kept, res.records[laneRecKeep], res.records, res.sampleRate, res.sample, res.capBlocksWithoutRows, res.capBlocks)
 
 	return res
@@ -608,9 +598,7 @@ type laneJudge struct {
 	t    *laneRestartToday
 	view *lane.ChainView
 	caps map[uint8]lane.CapGrant
-	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0. A
-	// transaction created within laneRestartMargin before it was inside the read, so the time rule does
-	// not cap it.
+	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0.
 	floor time.Time
 	// laneSample holds sampled transactions the window would keep that today's sample does not
 	// have, up to laneRestartLaneSampleMax.
@@ -697,7 +685,7 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
-		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.Add(-laneRestartMargin).UnixMilli():
+		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
 			return laneSampleTodayCapped
 		}
 
