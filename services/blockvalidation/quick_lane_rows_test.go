@@ -895,7 +895,28 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	var fixture *model.Block
 
 	f.layout, f.txs, fixture = quickLaneBlock(t, key, root)
-	f.block = quickLaneFirstBlock(t, f.bv, f.client, fixture)
+
+	// Block 1 on genesis, its header committing to its coinbase and transactions, with the ID
+	// quick validation reserves for it.
+	f.block = quickLaneChainBlock(t, f.bv.settings.ChainCfgParams.GenesisHash, 1, fixture)
+
+	leaves := make([]chainhash.Hash, 0, 1+len(f.txs))
+	leaves = append(leaves, *f.block.CoinbaseTx.TxIDChainHash())
+
+	for _, tx := range f.txs {
+		leaves = append(leaves, *tx.TxIDChainHash())
+	}
+
+	f.block.Header.HashMerkleRoot = merkleRootOf(leaves)
+	for ok, _, _ := f.block.Header.HasMetTargetDifficulty(); !ok; ok, _, _ = f.block.Header.HasMetTargetDifficulty() {
+		f.block.Header.Nonce++
+	}
+
+	id, err := f.client.AssignBlockID(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	f.block.ID, err = blockIDToUint32(id, f.block.Hash().String())
+	require.NoError(t, err)
 
 	return f
 }
@@ -914,21 +935,6 @@ func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
 	cleared, err := clearer.ClearBlockIDReservations(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), cleared, "the block's reservation was held")
-}
-
-// quickLaneFirstBlock is fixture as block 1 on genesis, with the ID quick validation reserves for it.
-func quickLaneFirstBlock(t *testing.T, bv *BlockValidation, client blockchain.ClientI, fixture *model.Block) *model.Block {
-	t.Helper()
-
-	block := quickLaneChainBlock(t, bv.settings.ChainCfgParams.GenesisHash, 1, fixture)
-
-	id, err := client.AssignBlockID(context.Background(), block.Hash())
-	require.NoError(t, err)
-
-	block.ID, err = blockIDToUint32(id, block.Hash().String())
-	require.NoError(t, err)
-
-	return block
 }
 
 // quickLaneChainBlock is fixture as a block at height on parent, with a header that meets the

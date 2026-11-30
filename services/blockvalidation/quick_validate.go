@@ -779,9 +779,8 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 		case stored:
 			// Usually this insert committed, with subtrees_set, and mined_set when lanes are off. The
 			// block can also have been stored by another route first, so the insert failed as a
-			// duplicate: that route then
-			// owns the block's flags. Either way the block is stored, so a sweep is wrong and the
-			// unlock is safe. Finish the commit tail.
+			// duplicate: that route then owns the block's flags. Either way the block is stored, so a
+			// sweep is wrong and the unlock is safe. Finish the commit tail.
 			u.logger.Warnf("[%s][%s] AddBlock returned an error but the block is stored, continuing the commit: %v", caller, block.Hash().String(), err)
 
 			storedHere = false

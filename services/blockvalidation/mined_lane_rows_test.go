@@ -269,12 +269,12 @@ func withSubtreeFiles(t *testing.T, f quickLaneCommitFixture) {
 	f.block.Subtrees = make([]*chainhash.Hash, len(f.layout))
 
 	for i, txs := range f.layout {
-		leaves := len(txs)
+		count := len(txs)
 		if i == 0 {
-			leaves++
+			count++
 		}
 
-		st, err := subtreepkg.NewTreeByLeafCount(nextPowerOfTwo(leaves))
+		st, err := subtreepkg.NewTreeByLeafCount(nextPowerOfTwo(count))
 		require.NoError(t, err)
 
 		if i == 0 {
@@ -622,4 +622,24 @@ func benchMinedStep(b *testing.B, shadow bool) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// merkleRootOf is the Bitcoin merkle root of hashes, the last of an odd level paired with itself.
+func merkleRootOf(hashes []chainhash.Hash) *chainhash.Hash {
+	level := slices.Clone(hashes)
+
+	for len(level) > 1 {
+		if len(level)%2 == 1 {
+			level = append(level, level[len(level)-1])
+		}
+
+		next := make([]chainhash.Hash, 0, len(level)/2)
+		for i := 0; i < len(level); i += 2 {
+			next = append(next, chainhash.DoubleHashH(append(level[i][:], level[i+1][:]...)))
+		}
+
+		level = next
+	}
+
+	return &level[0]
 }
