@@ -1051,15 +1051,23 @@ type quickLaneCommitFixture struct {
 	layout          [][]*bt.Tx
 	txs             []*bt.Tx
 	block           *model.Block
+	source          *quickLaneSource
 }
 
 func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture {
 	t.Helper()
 
+	return newQuickLaneCommitFixtureOn(t, quickLaneStores()[0], seed)
+}
+
+// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind.
+func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string) quickLaneCommitFixture {
+	t.Helper()
+
 	initPrometheusMetrics()
 
-	f := quickLaneCommitFixture{kind: quickLaneStores()[0]}
-	f.bv, f.store, _ = newQuickLaneHarness(t, f.kind)
+	f := quickLaneCommitFixture{kind: kind}
+	f.bv, f.store, f.source = newQuickLaneHarness(t, f.kind)
 	f.blockChainStore, f.client = withQuickLaneBlockchain(t, f.bv)
 
 	root, key := seedRoot(t, f.store, 4, seed)

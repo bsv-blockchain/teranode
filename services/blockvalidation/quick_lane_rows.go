@@ -386,7 +386,8 @@ var quickLaneLateInsertTimeout = 10 * time.Second
 // which may have stored the block without rows. The insert is insert-only, so it writes the rows
 // only where the stored block has none, and rows that differ from those stored are refused and
 // counted in teranode_lane_row_insert_failures_total, as is any other failure. It runs detached
-// from ctx, as commitBlock's probe does, so a caller that has given up does not cut it short.
+// from ctx, as commitBlock's probe does, so a caller that has given up does not cut it short. A
+// process that stops before the insert leaves the rows to the next start (recoverLaneRows).
 func (u *BlockValidation) insertLaneRowsOfStoredBlock(ctx context.Context, block *model.Block, rows []lane.MapRow, caller string) {
 	insertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quickLaneLateInsertTimeout)
 	defer cancel()

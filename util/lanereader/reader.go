@@ -42,9 +42,9 @@ import (
 )
 
 const (
-	// startBlocks is how many main-chain blocks the index loads at start: two days. The rows of
+	// StartBlocks is how many main-chain blocks the index loads at start: two days. The rows of
 	// those 100 or more deep fold straight into the floors.
-	startBlocks = 288
+	StartBlocks = 288
 
 	// pollInterval is how often the follower reads the best block.
 	pollInterval = time.Second
@@ -102,7 +102,7 @@ type Reader struct {
 	source      Source
 	settleDepth uint32
 	// startBlocks is how many main-chain blocks a build loads, and maxWalk how far a walk back
-	// looks for a held block; startBlocks and maxWalk outside tests.
+	// looks for a held block; StartBlocks and maxWalk outside tests.
 	startBlocks uint64
 	maxWalk     int
 	walkBatch   uint64
@@ -220,7 +220,7 @@ func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *R
 func newReader(logger ulogger.Logger, source Source, settleDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, loading: make(chan struct{}, 1), now: time.Now}
+	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: StartBlocks, maxWalk: maxWalk, walkBatch: walkBatch, loading: make(chan struct{}, 1), now: time.Now}
 	r.idx.Store(lane.NewIndex(settleDepth))
 
 	return r
