@@ -161,7 +161,9 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			if until, held := heldUntil(holds, deletion); held {
 				heldCount++
 
-				if !s.keepHeldDeletion(ctx, deletion, until, blockHashStr, blockHeight) {
+				// After one failure the rest are left due without a call, so a blockchain service
+				// that is not answering costs this batch one keep deadline, not one per row.
+				if !holdFailed && !s.keepHeldDeletion(ctx, deletion, until, blockHashStr, blockHeight) {
 					holdFailed = true
 				}
 
@@ -497,22 +499,19 @@ func heldUntil(holds map[chainhash.Hash]uint32, deletion *blockchain_api.Schedul
 	return until, held
 }
 
-// keepHeldDeletionTimeout bounds the two blockchain store calls that keep one held deletion.
+// keepHeldDeletionTimeout bounds the blockchain store call that keeps one held deletion.
 const keepHeldDeletionTimeout = 30 * time.Second
 
-// keepHeldDeletion moves a held deletion to until instead of deleting its file. Moving is an upsert,
-// so when the row was cancelled after this pass acquired it, usually by the block persister, the
-// upsert inserts a new one with another id. That row is cancelled at once. When the persister made
-// the cancel, that leaves the file permanent as the persister made it. It reports false when the row
-// could not be moved or that cancel failed, and then the file is not deleted either.
+// keepHeldDeletion moves a held deletion, by its id, to until instead of deleting its file. A row that
+// is gone was cancelled after this pass acquired it, usually by the block persister, and the move
+// leaves it gone. It reports false when the row could not be moved, and then the file is not
+// deleted either.
 func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.ScheduledDeletion, until uint32, blockHashStr string, blockHeight uint32) bool {
-	storeType := storetypes.BlobStoreType(deletion.StoreType)
-
 	// Bounded, so a row another writer holds cannot stall the only loop that deletes files.
 	ctx, cancel := context.WithTimeout(ctx, keepHeldDeletionTimeout)
 	defer cancel()
 
-	id, _, err := s.blockchainClient.ScheduleBlobDeletion(ctx, deletion.BlobKey, deletion.FileType, storeType, until)
+	moved, err := s.blockchainClient.RescheduleBlobDeletion(ctx, deletion.Id, until)
 	if err != nil {
 		s.logger.Warnf("[pruner][%s:%d] blob deletion: failed to keep subtree file %x (%s) of a block waiting to be marked mined until height %d: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, until, err)
 		blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
@@ -520,15 +519,8 @@ func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.
 		return false
 	}
 
-	if id != deletion.Id {
-		if _, err = s.blockchainClient.CancelBlobDeletion(ctx, deletion.BlobKey, deletion.FileType, storeType); err != nil {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, and cancelling the row this pass wrote failed: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, err)
-			blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
-
-			return false
-		}
-
-		s.logger.Debugf("[pruner][%s:%d] blob deletion: keeping subtree file %x (%s) returned another deletion id, cancelled the row this pass wrote", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType)
+	if !moved {
+		s.logger.Debugf("[pruner][%s:%d] blob deletion: deletion %d of subtree file %x (%s) was cancelled while held", blockHashStr, blockHeight, deletion.Id, deletion.BlobKey, deletion.FileType)
 
 		return true
 	}

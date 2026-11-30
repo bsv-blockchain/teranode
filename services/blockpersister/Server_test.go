@@ -879,6 +879,10 @@ func (m *MockBlockchainClient) CancelBlobDeletion(ctx context.Context, blobKey [
 	return false, nil
 }
 
+func (m *MockBlockchainClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
+	return false, nil
+}
+
 func (m *MockBlockchainClient) ListScheduledDeletions(ctx context.Context, minHeight, maxHeight uint32, storeType storetypes.BlobStoreType, filterByStore bool, limit, offset int) ([]*blockchain_api.ScheduledDeletion, int, error) {
 	return nil, 0, nil
 }

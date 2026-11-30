@@ -236,6 +236,9 @@ service BlockchainAPI {
   // CancelBlobDeletion cancels a previously scheduled blob deletion.
   rpc CancelBlobDeletion(CancelBlobDeletionRequest) returns (CancelBlobDeletionResponse) {}
 
+  // RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height. It never inserts one.
+  rpc RescheduleBlobDeletion(RescheduleBlobDeletionRequest) returns (RescheduleBlobDeletionResponse) {}
+
   // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
   rpc ListScheduledDeletions(ListScheduledDeletionsRequest) returns (ListScheduledDeletionsResponse) {}
 
@@ -1150,6 +1153,15 @@ message CancelBlobDeletionRequest {
 message CancelBlobDeletionResponse {
   bool cancelled = 1;
   string message = 2;
+}
+
+message RescheduleBlobDeletionRequest {
+  int64 deletion_id = 1;
+  uint32 delete_at_height = 2;
+}
+
+message RescheduleBlobDeletionResponse {
+  bool rescheduled = 1;
 }
 
 message ListScheduledDeletionsRequest {

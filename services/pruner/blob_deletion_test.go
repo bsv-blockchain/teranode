@@ -551,18 +551,35 @@ type blobDeletionServiceClient struct {
 	service *blockchain.Blockchain
 	store   *blockchainsql.SQL
 
-	// beforeSchedule, when set, runs before each ScheduleBlobDeletion, to land a concurrent write.
-	beforeSchedule func(blobKey []byte, fileType string)
+	// beforeReschedule, when set, runs before each RescheduleBlobDeletion, to land a concurrent write.
+	beforeReschedule func(deletionID int64)
+	// rescheduleErr, when set, fails every RescheduleBlobDeletion; reschedules counts the calls.
+	rescheduleErr error
+	reschedules   int
 }
 
-func (c *blobDeletionServiceClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+// RescheduleBlobDeletion goes through the blockchain service's own handler.
+func (c *blobDeletionServiceClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
+	c.reschedules++
+
 	if err := requireKeepDeadline(ctx); err != nil {
 		return false, err
 	}
 
-	err := c.store.CancelBlobDeletion(ctx, blobKey, fileType, int32(storeType))
+	if c.rescheduleErr != nil {
+		return false, c.rescheduleErr
+	}
 
-	return err == nil, err
+	if c.beforeReschedule != nil {
+		c.beforeReschedule(deletionID)
+	}
+
+	resp, err := c.service.RescheduleBlobDeletion(ctx, &blockchain_api.RescheduleBlobDeletionRequest{DeletionId: deletionID, DeleteAtHeight: deleteAtHeight})
+	if err != nil {
+		return false, err
+	}
+
+	return resp.Rescheduled, nil
 }
 
 // requireKeepDeadline refuses a call the pruner makes to keep a held deletion without its own bound.
@@ -575,29 +592,10 @@ func requireKeepDeadline(ctx context.Context) error {
 	return nil
 }
 
-// GetBlocksMinedNotSet and ScheduleBlobDeletion go to the store behind the service, which is
-// what the service itself does for them.
+// GetBlocksMinedNotSet goes to the store behind the service, which is what the service itself
+// does for it.
 func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
 	return c.store.GetBlocksMinedNotSet(ctx)
-}
-
-func (c *blobDeletionServiceClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
-	if err := requireKeepDeadline(ctx); err != nil {
-		return 0, false, err
-	}
-
-	if c.beforeSchedule != nil {
-		c.beforeSchedule(blobKey, fileType)
-	}
-
-	id, err := c.store.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
-		BlobKey:        blobKey,
-		FileType:       fileType,
-		StoreType:      int32(storeType),
-		DeleteAtHeight: deleteAtHeight,
-	})
-
-	return id, err == nil, err
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
@@ -1036,11 +1034,13 @@ func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
 // Once marked, a block's files go at the moved height and the hold is lowered.
 func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 	tests := []struct {
-		name   string
-		raised bool
+		name      string
+		raised    bool
+		moveFails bool
 	}{
 		{name: "after a timeout the unmarked blocks' files are kept", raised: true},
 		{name: "with no timeout files go by height as before", raised: false},
+		{name: "a failed move keeps the files and stops moving the rest", raised: true, moveFails: true},
 	}
 
 	for _, tt := range tests {
@@ -1076,6 +1076,11 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 				server.unminedHold.raise()
 			}
 
+			client := server.blockchainClient.(*blobDeletionServiceClient)
+			if tt.moveFails {
+				client.rescheduleErr = errors.NewServiceUnavailableError("blockchain service unavailable")
+			}
+
 			const passHeight = uint32(20)
 
 			server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
@@ -1090,7 +1095,11 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, otherStore, "only subtree store files are held")
 
-			if !tt.raised {
+			if tt.moveFails {
+				require.Equal(t, 1, client.reschedules, "after one failed move the other held rows are left due without a call")
+			}
+
+			if !tt.raised || tt.moveFails {
 				return
 			}
 
@@ -1129,8 +1138,8 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 }
 
 // TestBlobDeletion_HeldFileMadePermanentStaysPermanent lands the block persister's cancel between
-// the pass acquiring a held row and moving it. Moving would put the row back; it is cancelled again,
-// so the file stays permanent.
+// the pass acquiring a held row and moving it. The move finds no row and puts none back, so the file
+// stays permanent.
 func TestBlobDeletion_HeldFileMadePermanentStaysPermanent(t *testing.T) {
 	ctx := context.Background()
 	store := memory.New()
@@ -1143,8 +1152,10 @@ func TestBlobDeletion_HeldFileMadePermanentStaysPermanent(t *testing.T) {
 	_, subtreeHash := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
 
 	client := server.blockchainClient.(*blobDeletionServiceClient)
-	client.beforeSchedule = func(blobKey []byte, fileType string) {
-		require.NoError(t, sqlStore.CancelBlobDeletion(ctx, blobKey, fileType, int32(storetypes.SUBTREESTORE)))
+	client.beforeReschedule = func(int64) {
+		for _, fileType := range subtreeFileTypes {
+			_ = sqlStore.CancelBlobDeletion(ctx, subtreeHash[:], string(fileType), int32(storetypes.SUBTREESTORE))
+		}
 	}
 
 	server.unminedHold.raise()

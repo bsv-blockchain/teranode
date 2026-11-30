@@ -84,9 +84,9 @@ type Server struct {
 	blobDeletionObserver BlobDeletionObserver
 
 	// unminedHold is raised when a mined_set wait times out, and at start. While it is raised, each
-	// blob deletion pass keeps the subtree files of blocks still waiting to be marked mined (see
-	// unminedSubtreeHolds). A pass that finds none of those blocks at or below its height lowers it,
-	// so normal running pays two atomic loads per pass.
+	// blob deletion pass lists the blocks still waiting to be marked mined and keeps their subtree
+	// files (see unminedSubtreeHolds). A pass that finds none of those blocks at or below its height
+	// lowers it, and while it is lowered a pass pays two atomic loads for it.
 	unminedHold unminedHold
 
 	// The stamp worker. stamper is nil for a store that does not stamp, and then no worker

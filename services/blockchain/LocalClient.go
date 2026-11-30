@@ -583,6 +583,11 @@ func (c *LocalClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fi
 	return false, errors.NewProcessingError(errNotImplemented)
 }
 
+// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height.
+func (c *LocalClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
+	return false, errors.NewProcessingError(errNotImplemented)
+}
+
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.
 func (c *LocalClient) ListScheduledDeletions(ctx context.Context, minHeight, maxHeight uint32, storeType storetypes.BlobStoreType, filterByStore bool, limit, offset int) ([]*blockchain_api.ScheduledDeletion, int, error) {
 	return nil, 0, errors.NewProcessingError(errNotImplemented)

@@ -97,6 +97,7 @@ const (
 	BlockchainAPI_GetBestHeightAndTime_FullMethodName                = "/blockchain_api.BlockchainAPI/GetBestHeightAndTime"
 	BlockchainAPI_ScheduleBlobDeletion_FullMethodName                = "/blockchain_api.BlockchainAPI/ScheduleBlobDeletion"
 	BlockchainAPI_CancelBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/CancelBlobDeletion"
+	BlockchainAPI_RescheduleBlobDeletion_FullMethodName              = "/blockchain_api.BlockchainAPI/RescheduleBlobDeletion"
 	BlockchainAPI_ListScheduledDeletions_FullMethodName              = "/blockchain_api.BlockchainAPI/ListScheduledDeletions"
 	BlockchainAPI_GetPendingBlobDeletions_FullMethodName             = "/blockchain_api.BlockchainAPI/GetPendingBlobDeletions"
 	BlockchainAPI_RemoveBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/RemoveBlobDeletion"
@@ -257,6 +258,8 @@ type BlockchainAPIClient interface {
 	ScheduleBlobDeletion(ctx context.Context, in *ScheduleBlobDeletionRequest, opts ...grpc.CallOption) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(ctx context.Context, in *CancelBlobDeletionRequest, opts ...grpc.CallOption) (*CancelBlobDeletionResponse, error)
+	// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height. It never inserts one.
+	RescheduleBlobDeletion(ctx context.Context, in *RescheduleBlobDeletionRequest, opts ...grpc.CallOption) (*RescheduleBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -963,6 +966,16 @@ func (c *blockchainAPIClient) CancelBlobDeletion(ctx context.Context, in *Cancel
 	return out, nil
 }
 
+func (c *blockchainAPIClient) RescheduleBlobDeletion(ctx context.Context, in *RescheduleBlobDeletionRequest, opts ...grpc.CallOption) (*RescheduleBlobDeletionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RescheduleBlobDeletionResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_RescheduleBlobDeletion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListScheduledDeletionsResponse)
@@ -1184,6 +1197,8 @@ type BlockchainAPIServer interface {
 	ScheduleBlobDeletion(context.Context, *ScheduleBlobDeletionRequest) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error)
+	// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height. It never inserts one.
+	RescheduleBlobDeletion(context.Context, *RescheduleBlobDeletionRequest) (*RescheduleBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -1411,6 +1426,9 @@ func (UnimplementedBlockchainAPIServer) ScheduleBlobDeletion(context.Context, *S
 }
 func (UnimplementedBlockchainAPIServer) CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CancelBlobDeletion not implemented")
+}
+func (UnimplementedBlockchainAPIServer) RescheduleBlobDeletion(context.Context, *RescheduleBlobDeletionRequest) (*RescheduleBlobDeletionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RescheduleBlobDeletion not implemented")
 }
 func (UnimplementedBlockchainAPIServer) ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListScheduledDeletions not implemented")
@@ -2653,6 +2671,24 @@ func _BlockchainAPI_CancelBlobDeletion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_RescheduleBlobDeletion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RescheduleBlobDeletionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).RescheduleBlobDeletion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_RescheduleBlobDeletion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).RescheduleBlobDeletion(ctx, req.(*RescheduleBlobDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_ListScheduledDeletions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListScheduledDeletionsRequest)
 	if err := dec(in); err != nil {
@@ -3049,6 +3085,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CancelBlobDeletion",
 			Handler:    _BlockchainAPI_CancelBlobDeletion_Handler,
+		},
+		{
+			MethodName: "RescheduleBlobDeletion",
+			Handler:    _BlockchainAPI_RescheduleBlobDeletion_Handler,
 		},
 		{
 			MethodName: "ListScheduledDeletions",

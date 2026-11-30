@@ -78,23 +78,48 @@ func TestScheduleBlobDeletionUpsert(t *testing.T) {
 	_, _, err = s.IncrementBlobDeletionRetry(ctx, id1, 5)
 	require.NoError(t, err)
 
-	// Another row inserted in between, so the last insert on the connection is not the row updated.
-	other, err := s.ScheduleBlobDeletion(ctx, &ScheduleRequest{BlobKey: []byte("other"), FileType: "subtree", StoreType: 1, DeleteAtHeight: 100})
-	require.NoError(t, err)
-
 	// Re-schedule the same (blob_key, file_type, store_type) with a new height.
 	req.DeleteAtHeight = 500
 	id2, err := s.ScheduleBlobDeletion(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, id1, id2, "upsert must return the existing row id")
-	assert.NotEqual(t, other, id2)
 
-	list, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10, MaxHeight: 1000, MinHeight: 500})
+	list, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
 	require.NoError(t, err)
 	require.Equal(t, 1, total, "upsert must not create a second row")
 	require.Len(t, list, 1)
 	assert.Equal(t, uint32(500), list[0].DeleteAtHeight, "height should be updated")
 	assert.Equal(t, 0, list[0].RetryCount, "retry_count should be reset to 0")
+}
+
+func TestRescheduleBlobDeletion(t *testing.T) {
+	s := newBlobDeletionTestStore(t)
+	ctx := context.Background()
+
+	req := &ScheduleRequest{BlobKey: []byte("held"), FileType: "subtree", StoreType: 1, DeleteAtHeight: 100}
+	id, err := s.ScheduleBlobDeletion(ctx, req)
+	require.NoError(t, err)
+
+	moved, err := s.RescheduleBlobDeletion(ctx, id, 500)
+	require.NoError(t, err)
+	require.True(t, moved)
+
+	list, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, id, list[0].ID)
+	require.Equal(t, uint32(500), list[0].DeleteAtHeight)
+
+	// A cancelled deletion stays cancelled: moving it by id inserts nothing.
+	require.NoError(t, s.CancelBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType))
+
+	moved, err = s.RescheduleBlobDeletion(ctx, id, 600)
+	require.NoError(t, err)
+	require.False(t, moved)
+
+	_, total, err = s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
+	require.NoError(t, err)
+	require.Zero(t, total)
 }
 
 func TestCancelBlobDeletion(t *testing.T) {

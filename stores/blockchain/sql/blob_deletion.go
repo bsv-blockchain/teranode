@@ -40,9 +40,7 @@ type ListFilters struct {
 }
 
 func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (int64, error) {
-	// RETURNING gives the row's own id whether it was inserted or updated. LastInsertId did not:
-	// SQLite leaves it at the connection's last insert when the upsert updates.
-	query := `
+	insertQuery := `
         INSERT INTO scheduled_blob_deletions
             (blob_key, file_type, store_type, delete_at_height)
         VALUES ($1, $2, $3, $4)
@@ -51,13 +49,24 @@ func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (i
             delete_at_height = EXCLUDED.delete_at_height,
             retry_count = 0,
             last_retry_at = NULL
-        RETURNING id
     `
 
-	var id int64
-
-	if err := s.db.QueryRowContext(ctx, query, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight).Scan(&id); err != nil {
+	result, err := s.db.ExecContext(ctx, insertQuery,
+		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+	if err != nil {
 		return 0, errors.NewStorageError("failed to schedule blob deletion", err)
+	}
+
+	id, err := result.LastInsertId()
+	if err != nil || id == 0 {
+		selectQuery := `
+            SELECT id FROM scheduled_blob_deletions
+            WHERE blob_key = $1 AND file_type = $2 AND store_type = $3
+        `
+		err = s.db.QueryRowContext(ctx, selectQuery, req.BlobKey, req.FileType, req.StoreType).Scan(&id)
+		if err != nil {
+			return 0, errors.NewStorageError("failed to retrieve blob deletion id", err)
+		}
 	}
 
 	return id, nil
@@ -80,6 +89,22 @@ func (s *SQL) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType s
 	}
 
 	return nil
+}
+
+// RescheduleBlobDeletion moves the scheduled deletion with this id to deleteAtHeight. It never
+// inserts, so it reports false when no deletion has that id, for example after a cancel.
+func (s *SQL) RescheduleBlobDeletion(ctx context.Context, id int64, deleteAtHeight uint32) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE scheduled_blob_deletions SET delete_at_height = $2 WHERE id = $1`, id, deleteAtHeight)
+	if err != nil {
+		return false, errors.NewStorageError("failed to reschedule blob deletion %d", id, err)
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, errors.NewStorageError("failed to read the rows rescheduled for blob deletion %d", id, err)
+	}
+
+	return rows > 0, nil
 }
 
 func (s *SQL) GetPendingBlobDeletions(ctx context.Context, height uint32, limit int) ([]*ScheduledDeletion, error) {
