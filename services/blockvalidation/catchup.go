@@ -2886,11 +2886,9 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 			return false, err
 		}
 
-		// This check must come before the local-panic one below. A panic in a post-commit
-		// unlock goroutine reaches here wrapped in the block-committed error, so err carries
-		// both markers, and the local-panic branch would sweep files that the stored block is
-		// recorded as having. Returning err unchanged keeps the panic marker, so
-		// releaseCatchupLock still labels the run local_panic.
+		// This check must come before the local-panic one below, so an error that carries both
+		// markers keeps the files the stored block is recorded as having. Returning err unchanged
+		// keeps the panic marker, so releaseCatchupLock still labels the run local_panic.
 		//
 		// Two outcomes abort here, without a sweep, rather than fall through to the local-fault
 		// branch below. Its sweep and its fall-through are each wrong for both of them.

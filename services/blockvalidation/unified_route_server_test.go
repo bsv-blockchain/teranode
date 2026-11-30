@@ -718,6 +718,8 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
 		// Legacy sends a new copy with no id, so the store is refused and quick validation finishes it.
 		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
+		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not stored.
+		{name: "a fresh copy with no header proof: the invalid verdict is refused too", headerProven: false, freshCopy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_full_after_failed_quick")
@@ -768,6 +770,10 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				require.NoError(t, err)
 				require.NotZero(t, sent.SizeInBytes, "precondition: full validation measured the block")
 				require.Equal(t, sent.SizeInBytes, stored.SizeInBytes, "the hand-back keeps the size full validation measured")
+
+				_, meta, err := us.client.GetBlockHeader(ctx, block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "quick validation stores the block valid")
 
 				return
 			}

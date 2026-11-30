@@ -1967,7 +1967,7 @@ const postCommitUnlockRetries = 3
 
 var postCommitUnlockRetryBackoff = 100 * time.Millisecond
 
-// postCommitTimeout bounds the unlock retries commitBlock runs after AddBlock, on a context
+// postCommitTimeout bounds the unlock retries commitBlock runs before AddBlock, on a context
 // detached from the caller's. It only stops a hung store. commitBlock is registered with
 // backgroundTasks, so a shutdown waits for this work, but only up to Server.Stop's own deadline
 // (service_manager_stopTimeout, 30s by default) less up to 5s kept for Close, not up to this

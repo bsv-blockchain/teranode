@@ -2544,7 +2544,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// CoinbaseTx is non-nil here: the coinbaseNotDelivered precheck at the top of this
 				// function rejects a block without one.
 				if len(block.Subtrees) == 0 && block.CheckCoinbaseOnlyBodyBound() == nil {
-					u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+					if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+						return refused
+					}
 				} else {
 					// Not rejectFinalHeaderVerdict: that one states the verdict is final, and this
 					// one is not — it is lifted if the parent is reconsidered.
@@ -3088,7 +3090,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) {
 						if !opts.IsRevalidation {
-							u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error())
+							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error()); refused != nil {
+								return refused
+							}
 						}
 
 						return errors.NewBlockInvalidError("[ValidateBlock][%s] block contains a floater (unconfirmed parent not in block): %s", block.Hash().String(), err)
@@ -3110,7 +3114,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// either way.
 				if !opts.IsRevalidation {
 					if bodyBoundToHeader {
-						u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+						if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+							return refused
+						}
 					} else {
 						u.logger.Warnf("[ValidateBlock][%s] not persisting invalid verdict: this validation did not bind the body to the header: %s", block.Hash().String(), reason)
 					}
@@ -3125,7 +3131,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 				if errors.Is(iterationError, errors.ErrBlockInvalid) && !opts.IsRevalidation {
 					reason := iterationError.Error()
-					u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason)
+					if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
+						return refused
+					}
 				}
 
 				return iterationError
@@ -3396,7 +3404,11 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 // NOTE: This must NOT be called during block revalidation, as the block already
 // exists in the database. Calling AddBlock (INSERT) for an existing block will
 // fail with a duplicate key constraint violation.
-func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) {
+//
+// The store refuses the record while quick validation holds the block's id reservation, since the
+// verdict may come from what a cut quick validation left. That refusal is returned, and no invalid
+// notification is sent, so the caller returns it in place of its verdict and the block is retried.
+func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
 	// Store the block marked as invalid so we have a record of it. A block that
@@ -3409,7 +3421,11 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 		storeOpts = append(storeOpts, blockchainoptions.WithID(uint64(block.ID)))
 	}
 
-	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); storeErr != nil {
+	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); errors.Is(storeErr, errors.ErrBlockQuickValidationUnfinished) {
+		u.logger.Warnf("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished: %v", block.Hash().String(), storeErr)
+
+		return storeErr
+	} else if storeErr != nil {
 		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
 	} else {
 		// Update cache to reflect that block exists
@@ -3419,6 +3435,8 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	}
 
 	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
+
+	return nil
 }
 
 // rejectForkBelowCheckpoint applies bitcoin-sv's bad-fork-prior-to-checkpoint rule

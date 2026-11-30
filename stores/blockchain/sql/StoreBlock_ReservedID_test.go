@@ -265,12 +265,13 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.ErrorIs(t, err, errors.ErrBlockExists)
 			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
 		}},
-		{"an invalid block stores without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
+		{"an invalid block is refused without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
 			_, err := s.AssignBlockID(ctx, block1.Hash())
 			require.NoError(t, err)
 
 			_, _, err = s.StoreBlock(ctx, block1, "", options.WithInvalid(true))
-			require.NoError(t, err, "an invalid record trusts no UTXO state, so the reservation does not hold it back")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a verdict on a block quick validation started may come from what it left")
+			requireNoBlockRow(t, s, "refused invalid store")
 		}},
 	}
 
