@@ -525,6 +525,51 @@ func TestMinedStepRowsRule(t *testing.T) {
 	}
 }
 
+// The mined step's lane part writes no rows for a run that unmarks the block, a block stored as
+// invalid, a block of only its coinbase or lanes off, even with the block's lane bitmaps files in
+// place; the first row is the control that does get rows.
+func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
+	cases := []struct {
+		name  string
+		unset bool
+		alter func(f quickLaneCommitFixture, block *model.Block, meta *model.BlockHeaderMeta)
+		rows  bool
+	}{
+		{name: "a block that takes rows", rows: true},
+		{name: "a run that unmarks the block", unset: true},
+		{name: "a block stored as invalid", alter: func(_ quickLaneCommitFixture, _ *model.Block, meta *model.BlockHeaderMeta) { meta.Invalid = true }},
+		{name: "a block of only its coinbase", alter: func(_ quickLaneCommitFixture, block *model.Block, _ *model.BlockHeaderMeta) {
+			block.TransactionCount = 1
+		}},
+		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
+			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+		}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newQuickLaneCommitFixture(t, "MINED_SKIP_"+c.name)
+			withSubtreeFiles(t, f)
+
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			storeByFullValidation(t, f)
+
+			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+			require.NoError(t, err)
+
+			block := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+			if c.alter != nil {
+				c.alter(f, block, meta)
+			}
+
+			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0))
+			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
+		})
+	}
+}
+
 // BenchmarkMinedStep times setMined over a stored block of 511 transactions in one subtree, each
 // spending its own stored parent: the worker's run for one block, record writes and the block's
 // mined_set write included, with lanes off and at shadow, where it also reads the subtree's lane
