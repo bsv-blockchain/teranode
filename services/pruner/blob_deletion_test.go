@@ -1062,6 +1062,17 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false)
 			_, markedSubtree := storeBlockWithSubtree(t, sqlStore, store, notWaited.Hash(), 3, true)
 
+			// The lane bitmaps file is keyed by the subtree's hash in the subtree store too, so the hold
+			// keeps it. The type is fileformat.FileTypeSubtreeLaneBitmaps in PR 2369.
+			require.NoError(t, store.Set(ctx, waitedSubtree[:], laneBitmapsFileType, []byte("lane bitmaps")))
+			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+				BlobKey:        waitedSubtree[:],
+				FileType:       string(laneBitmapsFileType),
+				StoreType:      int32(storetypes.SUBTREESTORE),
+				DeleteAtHeight: 3,
+			})
+			require.NoError(t, err)
+
 			// A blob in another store under the same key as a held subtree is not held.
 			require.NoError(t, txStore.Set(ctx, waitedSubtree[:], fileformat.FileTypeTesting, []byte("not a subtree file")))
 			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
@@ -1091,6 +1102,10 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			requireSubtreeFiles(t, store, waitedSubtree, tt.raised, "the files of the block waited for")
 			requireSubtreeFiles(t, store, notWaitedSubtree, tt.raised, "the files of an unmarked block nobody waited for")
 
+			laneBitmaps, err := store.Exists(ctx, waitedSubtree[:], laneBitmapsFileType)
+			require.NoError(t, err)
+			require.Equal(t, tt.raised, laneBitmaps, "the lane bitmaps file of the block waited for")
+
 			otherStore, err := txStore.Exists(ctx, waitedSubtree[:], fileformat.FileTypeTesting)
 			require.NoError(t, err)
 			require.False(t, otherStore, "only subtree store files are held")
@@ -1107,7 +1122,7 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 
 			due, err := sqlStore.GetPendingBlobDeletions(ctx, passHeight+retention, 100)
 			require.NoError(t, err)
-			require.Len(t, due, 2*len(subtreeFileTypes), "each kept file is due again one retention later")
+			require.Len(t, due, 2*len(subtreeFileTypes)+1, "each kept file, lane bitmaps included, is due again one retention later")
 
 			for _, d := range due {
 				require.Equal(t, passHeight+retention, d.DeleteAtHeight)
@@ -1196,6 +1211,9 @@ func TestUnminedSubtreeHolds_BlockAtPassHeight(t *testing.T) {
 		require.Equal(t, tt.holding, holding, "unmarked block at height %d", tt.height)
 	}
 }
+
+// laneBitmapsFileType is the lane bitmaps file a subtree has beside its subtree files.
+const laneBitmapsFileType = fileformat.FileType("subtreeLaneBitmaps")
 
 // subtreeFileTypes are the files storeBlockWithSubtree writes for a block's subtree.
 var subtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
