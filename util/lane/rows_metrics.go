@@ -115,7 +115,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_insert_failures_total",
-			Help:      "Blocks whose attempted map rows were not stored, so the block's store could go on: the rows could not be built (block validation or block assembly), parsed (the blockchain service) or checked (the blockchain store), the block ID does not fit the map, or their insert failed and was rolled back to its savepoint. Rows already stored for that block ID are left in place. In the blockchain store a block is counted once it is stored, from the attempt that stored it, so a retried store counts once and a store that fails counts nothing; a failure of the savepoint itself aborts the block's transaction and is not counted. Block validation's start-up pass, which gives rows to recent main-chain blocks stored without them, counts under peer each block whose rows it failed to read or insert, again at each start it fails, and once a pass that could not read the chain. block is peer or own",
+			Help:      "Blocks whose attempted map rows were not stored, so the block's store could go on: the rows could not be built (block validation or block assembly), parsed (the blockchain service) or checked (the blockchain store), the block ID does not fit the map, or their insert failed and was rolled back to its savepoint. Rows already stored for that block ID are left in place. In the blockchain store a block is counted once it is stored, from the attempt that stored it, so a retried store counts once and a store that fails counts nothing; a failure of the savepoint itself aborts the block's transaction and is not counted. Block validation's start-up pass, which gives rows to recent main-chain blocks stored without them, counts under peer, again at each start it fails, each block whose block, subtree files, record positions or rows it could not read, or whose rows it could not insert, and once a pass that could not read the chain. block is peer or own",
 		}, []string{"block"})
 	})
 }
@@ -171,8 +171,10 @@ func CountMissingBitmaps(block, reason string, n int) {
 	prometheusLaneMissingBitmaps.WithLabelValues(block, reason).Add(float64(n))
 }
 
-// CountTxsWithoutPosition counts n transactions left out of a subtree's bitmaps by service. It is
-// called once per subtree validated, so a transaction counts again in every subtree it is in.
+// CountTxsWithoutPosition counts n transactions left out of lane bitmaps or rows by service.
+// Subtree validation and block assembly call it once per subtree, so a transaction counts again in
+// every subtree it is in. Block validation calls it once per quick-validation attempt that reaches
+// row building, and once when its start-up pass inserts a block's rows.
 func CountTxsWithoutPosition(service string, n int) {
 	if n <= 0 {
 		return
@@ -185,8 +187,10 @@ func CountTxsWithoutPosition(service string, n int) {
 // CountRowInsertFailure counts a block whose attempted rows were not stored, so its store could go
 // on: they could not be built, parsed or checked, its block ID does not fit the map, or their
 // insert failed and was rolled back to its savepoint, which leaves rows already stored for the
-// block ID in place. The blockchain store calls it once the block is stored, once per block. block
-// is BlockPeer or BlockOwn.
+// block ID in place. The blockchain store calls it once the block is stored, once per block. Block
+// validation's start-up pass also calls it, under BlockPeer and again at each start, for a stored
+// block it could not read or whose rows it could not insert, and once when it cannot read the
+// chain. block is BlockPeer or BlockOwn.
 func CountRowInsertFailure(block string) {
 	if !knownBlock(block) {
 		return
