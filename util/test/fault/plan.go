@@ -43,7 +43,8 @@ type Call struct {
 	// Method is the interface method name.
 	Method string
 	// Args are the call's arguments, excluding a leading context.Context. A variadic
-	// argument is recorded as its slice.
+	// argument is recorded as its slice. They are the caller's values, not copies: a pointer
+	// or slice the caller changes after the call changes the logged argument too.
 	Args []any
 	// Err is the error the decorator returned (nil when it succeeded or returns no error).
 	Err error
@@ -110,9 +111,24 @@ func (p *Plan) On(method string) *Rule {
 
 	r := &Rule{plan: p, method: method, fires: func(int) bool { return true }}
 
+	// enter ranges over p.rules under matchMu, so a rule added while calls are in flight
+	// takes it too.
+	p.matchMu.Lock()
 	p.mu.Lock()
 	p.rules = append(p.rules, r)
 	p.mu.Unlock()
+	p.matchMu.Unlock()
+
+	return r
+}
+
+// set applies a change to the rule under the plan's match lock, so a rule configured while
+// decorated calls are in flight does not race with the matching in enter.
+func (r *Rule) set(change func()) *Rule {
+	r.plan.matchMu.Lock()
+	defer r.plan.matchMu.Unlock()
+
+	change()
 
 	return r
 }
@@ -123,102 +139,92 @@ func (r *Rule) In(store string) *Rule {
 		panic(fmt.Sprintf("fault: %s has no method %q", store, r.method))
 	}
 
-	r.store = store
-
-	return r
+	return r.set(func() { r.store = store })
 }
 
 // Where restricts the rule to calls for which match returns true. A call the filter rejects
-// does not count towards the rule's trigger.
+// does not count towards the rule's trigger. match may read the plan (Count, Calls), but it
+// must not call Reset, a decorator or a rule setter on this plan: they wait for the match it is
+// inside.
 func (r *Rule) Where(match func(Call) bool) *Rule {
-	r.where = match
-	return r
+	return r.set(func() { r.where = match })
 }
 
 // Always fires on every matching call. It is the default trigger.
 func (r *Rule) Always() *Rule {
-	r.fires = func(int) bool { return true }
-	return r
+	return r.set(func() { r.fires = func(int) bool { return true } })
 }
 
 // Nth fires on the nth matching call only (1-based).
 func (r *Rule) Nth(n int) *Rule {
-	r.fires = func(i int) bool { return i == n }
-	return r
+	return r.set(func() { r.fires = func(i int) bool { return i == n } })
 }
 
 // FirstN fires on the first n matching calls, then lets every later call through.
 func (r *Rule) FirstN(n int) *Rule {
-	r.fires = func(i int) bool { return i <= n }
-	return r
+	return r.set(func() { r.fires = func(i int) bool { return i <= n } })
 }
 
 // AfterN lets the first n matching calls through, then fires on every later call.
 func (r *Rule) AfterN(n int) *Rule {
-	r.fires = func(i int) bool { return i > n }
-	return r
+	return r.set(func() { r.fires = func(i int) bool { return i > n } })
 }
 
 // Every fires on every nth matching call (the nth, 2nth, ...).
 func (r *Rule) Every(n int) *Rule {
-	r.fires = func(i int) bool { return i%n == 0 }
-	return r
+	return r.set(func() { r.fires = func(i int) bool { return i%n == 0 } })
 }
 
 // Probability fires on each matching call with probability p, from a source seeded with seed
 // so a failing run can be replayed.
 func (r *Rule) Probability(p float64, seed int64) *Rule {
-	r.prob = p
-	r.rnd = rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic test randomness
-	r.fires = func(int) bool { return r.rnd.Float64() < r.prob }
+	rnd := rand.New(rand.NewSource(seed)) //nolint:gosec // deterministic test randomness
 
-	return r
+	return r.set(func() {
+		r.prob, r.rnd = p, rnd
+		r.fires = func(int) bool { return r.rnd.Float64() < r.prob }
+	})
 }
 
 // Fail returns err without calling the wrapped implementation. The method must return an error.
 func (r *Rule) Fail(err error) *Rule {
 	r.requireErrorReturn("Fail")
-	r.act, r.err = actFail, err
 
-	return r
+	return r.set(func() { r.act, r.err = actFail, err })
 }
 
 // ApplyThenFail calls the wrapped implementation and then returns err in place of its error:
 // the effect happened but the caller is told it did not (an acknowledgement lost after commit).
-// The method must return an error.
+// When the wrapped call fails, its own error is returned, since nothing landed. The method must
+// return an error.
 func (r *Rule) ApplyThenFail(err error) *Rule {
 	r.requireErrorReturn("ApplyThenFail")
-	r.act, r.err = actApplyThenFail, err
 
-	return r
+	return r.set(func() { r.act, r.err = actApplyThenFail, err })
 }
 
 // Delay sleeps for d before calling the wrapped implementation. A cancelled context ends the
 // sleep early and is returned as the call's error when the method returns one.
 func (r *Rule) Delay(d time.Duration) *Rule {
-	r.act, r.delay = actDelay, d
-	return r
+	return r.set(func() { r.act, r.delay = actDelay, d })
 }
 
 // Block holds the call until release is closed, then calls the wrapped implementation. A
 // cancelled context ends the wait and is returned as the call's error when the method
 // returns one.
 func (r *Rule) Block(release <-chan struct{}) *Rule {
-	r.act, r.release = actBlock, release
-	return r
+	return r.set(func() { r.act, r.release = actBlock, release })
 }
 
 // Panic panics with v instead of calling the wrapped implementation.
 func (r *Rule) Panic(v any) *Rule {
-	r.act, r.panicV = actPanic, v
-	return r
+	return r.set(func() { r.act, r.panicV = actPanic, v })
 }
 
 // Observe calls fn with the call, then calls the wrapped implementation unchanged. Use it to
 // signal a test when a call starts. fn runs on the caller's goroutine, outside the plan's lock.
 func (r *Rule) Observe(fn func(Call)) *Rule {
-	r.act, r.observe = actObserve, fn
-	return r
+	return r.set(func() { r.act, r.observe = actObserve, fn })
 }
 
 func (r *Rule) requireErrorReturn(what string) {
@@ -229,7 +235,7 @@ func (r *Rule) requireErrorReturn(what string) {
 	}
 }
 
-// Calls returns a copy of the log, in call order.
+// Calls returns a copy of the log, in call order. Each Call's Args is shared with the log.
 func (p *Plan) Calls() []Call {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -398,7 +404,7 @@ func (c *call) wait(timer <-chan time.Time, release <-chan struct{}) error {
 
 // after records the call's outcome and applies ApplyThenFail.
 func (c *call) after(err error) error {
-	if c.rule != nil && c.rule.act == actApplyThenFail {
+	if c.rule != nil && c.rule.act == actApplyThenFail && err == nil {
 		err = c.rule.err
 	}
 

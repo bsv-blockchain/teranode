@@ -85,34 +85,66 @@ func TestProbabilityIsReproducibleFromItsSeed(t *testing.T) {
 	require.Contains(t, first, false)
 }
 
-func TestFailDoesNotCallTheWrappedStore(t *testing.T) {
-	plan := fault.NewPlan()
-	plan.On("Set").Fail(errInjected)
+func TestFailAndApplyThenFail(t *testing.T) {
+	innerErr := errors.NewProcessingError("inner store failed")
 
-	inner := blobmemory.New()
-	s := fault.NewBlobStore(inner, plan)
+	tests := []struct {
+		name      string
+		configure func(outer, inner *fault.Plan)
+		wantErr   error
+		landed    bool
+	}{
+		{"fail does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Fail(errInjected) }, errInjected, false},
+		{"apply then fail applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenFail(errInjected) }, errInjected, true},
+		{"apply then fail keeps the wrapped call's own error", func(outer, inner *fault.Plan) {
+			outer.On("Set").ApplyThenFail(errInjected)
+			inner.On("Set").Fail(innerErr)
+		}, innerErr, false},
+	}
 
-	err := s.Set(context.Background(), key("b"), fileformat.FileTypeSubtree, []byte("B"))
-	require.ErrorIs(t, err, errInjected)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outer, inner := fault.NewPlan(), fault.NewPlan()
+			tt.configure(outer, inner)
 
-	exists, err := inner.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
-	require.NoError(t, err)
-	require.False(t, exists, "a failed call must not reach the wrapped store")
+			store := blobmemory.New()
+			s := fault.NewBlobStore(fault.NewBlobStore(store, inner), outer)
+
+			err := s.Set(context.Background(), key("b"), fileformat.FileTypeSubtree, []byte("B"))
+			require.ErrorIs(t, err, tt.wantErr)
+			require.ErrorIs(t, outer.Calls()[0].Err, tt.wantErr, "the log records the error the caller got")
+
+			exists, err := store.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
+			require.NoError(t, err)
+			require.Equal(t, tt.landed, exists)
+		})
+	}
 }
 
-func TestApplyThenFailAppliesTheEffect(t *testing.T) {
+// Rules may be added and configured while decorated calls are in flight; run with -race.
+func TestRulesCanBeAddedWhileCallsAreInFlight(t *testing.T) {
 	plan := fault.NewPlan()
-	plan.On("Set").ApplyThenFail(errInjected)
+	s := blobStore(t, plan)
 
-	inner := blobmemory.New()
-	s := fault.NewBlobStore(inner, plan)
+	done := make(chan struct{})
 
-	err := s.Set(context.Background(), key("b"), fileformat.FileTypeSubtree, []byte("B"))
-	require.ErrorIs(t, err, errInjected, "the caller is told the call failed")
+	go func() {
+		defer close(done)
 
-	exists, err := inner.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
-	require.NoError(t, err)
-	require.True(t, exists, "the wrapped store applied the call")
+		for i := 0; i < 200; i++ {
+			_, _ = s.Exists(context.Background(), key("a"), fileformat.FileTypeSubtree)
+		}
+	}()
+
+	for i := 0; i < 50; i++ {
+		plan.On("Exists").Where(func(fault.Call) bool { return false }).Nth(1).Fail(errInjected)
+	}
+
+	<-done
+
+	exists, err := s.Exists(context.Background(), key("a"), fileformat.FileTypeSubtree)
+	require.NoError(t, err, "a rule whose filter rejects every call never fires")
+	require.True(t, exists)
 }
 
 func TestDelay(t *testing.T) {
@@ -300,9 +332,10 @@ func TestSharedPlanLogsCallsAcrossDecoratorsInOrder(t *testing.T) {
 	_, _, err := client.GetBestBlockHeader(context.Background())
 	require.NoError(t, err)
 
-	var trace []string
+	calls := plan.Calls()
+	trace := make([]string, 0, len(calls))
 
-	for i, c := range plan.Calls() {
+	for i, c := range calls {
 		require.Equal(t, i+1, c.Seq)
 		trace = append(trace, c.Store+"."+c.Method)
 	}

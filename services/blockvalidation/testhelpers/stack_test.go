@@ -92,8 +92,10 @@ func TestNewStack_FaultsCoverEveryStore(t *testing.T) {
 	_, _ = s.TxStore.Exists(s.Ctx, []byte("k"), fileformat.FileTypeTx)
 	_, _ = s.BlockStore.Exists(s.Ctx, []byte("k"), fileformat.FileTypeBlock)
 
-	var stores []string
-	for _, c := range plan.Calls() {
+	calls := plan.Calls()
+	stores := make([]string, 0, len(calls))
+
+	for _, c := range calls {
 		stores = append(stores, c.Store)
 	}
 

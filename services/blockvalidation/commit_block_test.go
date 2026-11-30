@@ -33,10 +33,6 @@ func newCommitBlockHarness(t *testing.T) (*BlockValidation, *model.Block, contex
 	t.Helper()
 	initPrometheusMetrics()
 
-	// commitBlock observes the quick-commit histograms; without this the tests pass only when an
-	// earlier test in the run happened to register the metrics.
-	initPrometheusMetrics()
-
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
 

@@ -711,7 +711,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 			block, _, child := unifiedRouteSpendingBlockPaying(t, us, 0x19, subsidy+1_000)
 			key := block.Subtrees[0]
 
-			us.client.failNextAddBlock = errors.NewServiceError("injected AddBlock failure")
+			us.calls.On("AddBlock").Nth(1).Fail(errors.NewServiceError("injected AddBlock failure"))
 			require.Error(t, us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block))
 
 			childMeta, err := us.utxoStore.Get(ctx, child.TxIDChainHash())
@@ -740,7 +740,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			if tc.headerProven {
 				require.NoError(t, err, "a header-proven block must not be judged on fees an earlier quick attempt recorded as 0")
-				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks())
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
 
 				return
 			}

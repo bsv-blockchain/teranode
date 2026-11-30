@@ -33,7 +33,9 @@ import (
 //
 // The fields are the dependencies to hand to NewBlockValidation (or to a test's own harness).
 // When faults are enabled they are the decorated values; the Inner* fields hold the real ones,
-// for setup and assertions that must not be faulted or logged.
+// for setup and assertions that must not be faulted or logged. With faults, InnerBlockchain and
+// Blockchain are separate LocalClients, each with its own subscribers: a block added through
+// one notifies only the subscribers of that one. Without faults they are the same client.
 type Stack struct {
 	Ctx      context.Context
 	Logger   ulogger.Logger
@@ -197,7 +199,9 @@ func NewPeer(t testing.TB, handler http.Handler) *httptest.Server {
 	return srv
 }
 
-// KafkaCapture records every message published to one in-memory Kafka topic.
+// KafkaCapture records the messages published to one in-memory Kafka topic. The broker hands
+// them over through a 100-message buffer and drops a message when it is full, so a burst of more
+// than 100 messages published faster than the capture drains them can lose some.
 type KafkaCapture struct {
 	Topic string
 	URL   *url.URL
