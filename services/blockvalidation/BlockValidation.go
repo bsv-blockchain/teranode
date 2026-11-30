@@ -85,8 +85,8 @@ type ValidateBlockOptions struct {
 
 	// IsRequeuedRetry marks an attempt that the revalidation worker started for a block that
 	// failed BEFORE it was stored. It stops that retry from enqueuing itself again, and it makes
-	// the retry return at once, without waiting, when another validation of the block is in
-	// flight or holds its write gate. It must NOT be confused with IsRevalidation, which asserts
+	// the retry return at once, without waiting, when another validation still owns the
+	// block's validation slot or holds its write gate. It must NOT be confused with IsRevalidation, which asserts
 	// the block is already on the chain and marked invalid, a precondition this path does not meet.
 	IsRequeuedRetry bool
 
@@ -1070,12 +1070,13 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 	default:
 	}
 
-	// Another validation of the block holds its write gate, so this attempt wrote nothing. Wait for
-	// the gate off the worker and queue the block again, without spending a retry. A not-yet-added
+	// This attempt wrote nothing because the block's validation slot is taken or its write gate is
+	// held. Wait off the worker until that attempt has finished and the gate is free, then queue the
+	// block again without spending a retry. A not-yet-added
 	// retry also waits out the grace window, as below, so it does not read its own busy result.
 	var gateBusy *blockWriteGateBusyError
 	if errors.As(err, &gateBusy) {
-		u.logger.Infof("[BlockValidation:start][%s] another validation of this block holds its write gate, revalidating once it is free", blockData.block.String())
+		u.logger.Infof("[BlockValidation:start][%s] another validation of this block still owns its validation slot or holds its write gate, revalidating once that attempt has finished and the gate is free", blockData.block.String())
 
 		var delay time.Duration
 		if blockData.useFullValidation {

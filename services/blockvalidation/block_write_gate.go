@@ -29,18 +29,18 @@ type blockWriteGate struct {
 	onWait func(hash chainhash.Hash)
 }
 
-// blockWriteGateBusyError is returned by a caller that does not wait for the gate, such as the
-// revalidation worker, when another validation of the block holds it.
+// blockWriteGateBusyError is returned by a caller that does not wait, such as the revalidation
+// worker, when another validation still owns the block's validation slot or holds its write gate.
 type blockWriteGateBusyError struct{}
 
 func (*blockWriteGateBusyError) Error() string {
-	return "another validation of this block holds its write gate"
+	return "another validation of this block still owns its validation slot or holds its write gate"
 }
 
 // newBlockWriteGateBusyError returns a ServiceError, which callers retry later, that errors.As
 // finds as a *blockWriteGateBusyError.
 func newBlockWriteGateBusyError(caller string, hash *chainhash.Hash) error {
-	err := errors.NewServiceError("[%s][%s] another validation of this block holds its write gate", caller, hash.String())
+	err := errors.NewServiceError("[%s][%s] another validation of this block still owns its validation slot or holds its write gate", caller, hash.String())
 	err.SetWrappedErr(&blockWriteGateBusyError{})
 
 	return err
