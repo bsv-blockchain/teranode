@@ -154,8 +154,7 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 	st := stp.chainedSubtrees[i]
 	result := make(chan StoreResult, 1)
 
-	select {
-	case stp.newSubtreeChan <- NewSubtreeRequest{
+	req := NewSubtreeRequest{
 		Subtree:          st,
 		ParentTxMap:      stp.currentTxMap,
 		superseded:       stp.supersedeToken(),
@@ -163,7 +162,11 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 		SkipNotification: true,
 		Result:           result,
 		ErrChan:          make(chan error, 1),
-	}:
+		Release:          stp.pinForStorage(st),
+	}
+
+	select {
+	case stp.newSubtreeChan <- req:
 		w.lastSent[root] = now
 		w.pending[root] = result
 
@@ -171,6 +174,8 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 
 		return true
 	default:
+		req.Done()
+
 		return false
 	}
 }
