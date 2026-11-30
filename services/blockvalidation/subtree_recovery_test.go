@@ -128,7 +128,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}, failSet: tt.failSet}
 			p2pClient := &maliciousPeerP2PClient{subtreeAttributionP2PClient: &subtreeAttributionP2PClient{peers: tt.peers}, malicious: malicious.ID}
+			// Wired as in production, so a strike would reach the peer client.
+			f.bv.p2pClient = p2pClient
 			f.bv.subtreeRecovery = &peerSubtreeRecovery{server: &Server{
+				blockValidation:  f.bv,
 				logger:           f.bv.logger,
 				settings:         f.bv.settings,
 				subtreeStore:     recording,
@@ -171,6 +174,36 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeToCheck], "kept a retention past the best height")
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
+	}
+}
+
+// TestSubtreeNodeCount pins the node count a recovered subtree must have: every subtree but the
+// last holds the same power of two, and the last holds the rest.
+func TestSubtreeNodeCount(t *testing.T) {
+	for _, tt := range []struct {
+		txCount         uint64
+		subtrees, index int
+		want            uint64
+		wantErr         bool
+	}{
+		{txCount: 13, subtrees: 1, index: 0, want: 13},
+		{txCount: 1029, subtrees: 2, index: 0, want: 1024},
+		{txCount: 1029, subtrees: 2, index: 1, want: 5},
+		{txCount: 2048, subtrees: 2, index: 1, want: 1024},
+		{txCount: 9, subtrees: 3, index: 2, want: 1},
+		{txCount: 9, subtrees: 3, index: 1, want: 4},
+		{txCount: 2, subtrees: 3, index: 0, wantErr: true},
+		{txCount: 9, subtrees: 3, index: 3, wantErr: true},
+	} {
+		got, err := subtreeNodeCount(tt.txCount, tt.subtrees, tt.index)
+		if tt.wantErr {
+			require.Error(t, err, "%d transactions in %d subtrees, subtree %d", tt.txCount, tt.subtrees, tt.index)
+
+			continue
+		}
+
+		require.NoError(t, err)
+		require.Equal(t, tt.want, got, "%d transactions in %d subtrees, subtree %d", tt.txCount, tt.subtrees, tt.index)
 	}
 }
 
