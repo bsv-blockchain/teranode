@@ -235,11 +235,13 @@ p2p_allow_private_ips=false  # RFC1918 private networks
 ```
 
 `p2p_allow_private_ips` also governs the static SSRF check on peer-supplied DataHub URLs.
-With `false` (the default) a literal-IP URL is rejected unless it is a global unicast address
-outside the IANA special-purpose blocks: loopback, RFC1918 private, RFC6598 shared address
-space (100.64.0.0/10, carrier NAT and Tailscale-style overlays), link-local, multicast,
-broadcast, unspecified, benchmarking, documentation and reserved ranges, plus the IPv6
-transition ranges that embed an IPv4 address. A rejected URL is not merely ignored: the
+With `false` (the default) a literal-IP URL is rejected if it is not a global unicast address,
+or if it falls in one of an enumerated list of special-purpose blocks: loopback, RFC1918
+private, RFC6598 shared address space (100.64.0.0/10, carrier NAT and Tailscale-style
+overlays), link-local, multicast, broadcast, unspecified, benchmarking, documentation and
+reserved ranges, the IPv6 transition ranges that embed an IPv4 address, and the IPv6
+site-local (fec0::/10), ORCHID and SRv6 SID ranges. The list is a denylist, not a rule: a
+special-purpose block it does not name is accepted. A rejected URL is not merely ignored: the
 announcing peer is charged a protocol violation, so a node that keeps advertising such an
 address is banned by its peers after a few announcements. With `true` the address checks are
 skipped, so an announced URL naming any such address is accepted into the peer registry. The

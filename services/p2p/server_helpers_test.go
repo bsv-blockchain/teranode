@@ -996,6 +996,13 @@ func TestIsUnsafeIP(t *testing.T) {
 		{"ipv4_compatible_embeds_private", "::a00:1", "IPv4-compatible address"},
 		{"ipv4_compatible_embeds_public", "::808:808", "IPv4-compatible address"},
 		{"public_ipv6_next_to_teredo", "2001:1::1", ""},
+		{"benchmarking_ipv6", "2001:2::1", "benchmarking address"},
+		{"orchid", "2001:10::1", "ORCHID address"},
+		{"orchid_v2", "2001:20::1", "ORCHID address"},
+		{"doc_ipv6_3fff", "3fff::1", "documentation address"},
+		{"srv6_sid", "5f00::1", "SRv6 SID address"},
+		{"site_local", "fec0::1", "site-local address"},
+		{"ipv4_translated", "::ffff:0:808:808", "IPv4-translated address"},
 	}
 
 	for _, tt := range tests {

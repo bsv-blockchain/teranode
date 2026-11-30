@@ -499,9 +499,11 @@ type unsafeIPRange struct {
 	reason string
 }
 
-// unsafeIPRanges lists the IANA special-purpose blocks (RFC 6890) that are
-// not covered by IsLoopback / IsPrivate / IsLinkLocal* / IsUnspecified /
-// IsGlobalUnicast. The load-bearing entry is RFC 6598 shared address space:
+// unsafeIPRanges is the enumerated denylist of special-purpose blocks (IANA
+// registries, RFC 6890) that IsLoopback / IsPrivate / IsLinkLocal* /
+// IsUnspecified / IsGlobalUnicast do not classify. It is a list, not a rule:
+// a block added to the registries later passes until it is added here. The
+// load-bearing entry is RFC 6598 shared address space:
 // carrier NAT, and the overlay range Tailscale hands out, so an operator that
 // reaches internal services over such an overlay would otherwise have them
 // exposed to peer-advertised URLs. The IPv6 transition ranges embed an IPv4
@@ -520,9 +522,16 @@ var unsafeIPRanges = mustParseUnsafeIPRanges(
 	unsafeIPRangeSpec{"64:ff9b::/96", "NAT64 address"},
 	unsafeIPRangeSpec{"64:ff9b:1::/48", "local-use NAT64 address"},
 	unsafeIPRangeSpec{"100::/64", "discard-only address"},
+	unsafeIPRangeSpec{"::ffff:0:0:0/96", "IPv4-translated address"},
 	unsafeIPRangeSpec{"2001::/32", "Teredo address"},
+	unsafeIPRangeSpec{"2001:2::/48", "benchmarking address"},
+	unsafeIPRangeSpec{"2001:10::/28", "ORCHID address"},
+	unsafeIPRangeSpec{"2001:20::/28", "ORCHID address"},
 	unsafeIPRangeSpec{"2001:db8::/32", "documentation address"},
 	unsafeIPRangeSpec{"2002::/16", "6to4 address"},
+	unsafeIPRangeSpec{"3fff::/20", "documentation address"},
+	unsafeIPRangeSpec{"5f00::/16", "SRv6 SID address"},
+	unsafeIPRangeSpec{"fec0::/10", "site-local address"},
 )
 
 type unsafeIPRangeSpec struct {
@@ -545,10 +554,11 @@ func mustParseUnsafeIPRanges(specs ...unsafeIPRangeSpec) []unsafeIPRange {
 // isUnsafeIP checks if an IP address points to an internal/unsafe network.
 // Returns a non-empty reason string if unsafe, empty string if safe.
 //
-// The policy is default-deny: anything that is not a global unicast address
-// is unsafe, and the global-unicast space is further filtered by the
-// special-purpose blocks in unsafeIPRanges, because IsGlobalUnicast() alone
-// still admits RFC 1918, RFC 6598, TEST-NET and reserved space. This is the
+// Anything that is not a global unicast address is unsafe, and the
+// global-unicast space is further filtered by the enumerated denylist in
+// unsafeIPRanges, because IsGlobalUnicast() alone still admits RFC 1918,
+// RFC 6598, TEST-NET and reserved space. A special-purpose block missing from
+// that list is treated as global unicast and passes. This is the
 // static pre-filter's policy only, applied to literal IPs in announced URLs
 // (a hostname is never resolved here, see validateDataHubURL); the
 // connection-time policy is util.DefaultSSRFDialPolicy, which is deliberately
