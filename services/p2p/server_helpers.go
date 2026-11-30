@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -391,22 +392,27 @@ func (s *Server) addProtocolViolation(peerID string) {
 
 // handleGossipDecodeError logs and scores a failed json.Unmarshal of a gossip
 // payload. The message bus only scores a malformed outer envelope, so garbage
-// inside a valid envelope must be charged here or a flood of it is free. Only
-// structurally invalid JSON is scored: a field type mismatch (another
-// implementation encoding an ignored field differently) is dropped unscored,
-// so a benign wire-format divergence cannot ban a peer. The two halves log
-// differently on purpose: a syntax error is short, but an UnmarshalTypeError
-// echoes the offending literal in full, up to the topic's message cap, so
-// that half never writes err to the log.
+// inside a valid envelope must be charged here or a flood of it is free.
+// Structurally invalid JSON is scored, and so is a valid document whose top
+// level is not an object, which no implementation sends by accident. Only a
+// field type mismatch inside an object (another implementation encoding an
+// ignored field differently) is dropped unscored, so a benign wire-format
+// divergence cannot ban a peer. Only the syntax-error line writes err: an
+// UnmarshalTypeError can echo the offending literal in full, up to the
+// topic's message cap.
 func (s *Server) handleGossipDecodeError(handlerName string, m []byte, fromID string, isSelf bool, err error) {
-	if !json.Valid(m) {
+	switch trimmed := bytes.TrimLeft(m, " \t\r\n"); {
+	case !json.Valid(m):
 		s.logger.Errorf("[%s] malformed JSON from peer %s: %v", handlerName, fromID, err)
-		if !isSelf {
-			s.addProtocolViolation(fromID)
-		}
+	case len(trimmed) == 0 || trimmed[0] != '{':
+		s.logger.Errorf("[%s] undecodable message from peer %s: top-level JSON value is not an object", handlerName, fromID)
+	default:
+		s.logger.Errorf("[%s] undecodable message from peer %s: field type mismatch, dropped unscored", handlerName, fromID)
 		return
 	}
-	s.logger.Errorf("[%s] undecodable message from peer %s: field type mismatch, dropped unscored", handlerName, fromID)
+	if !isSelf {
+		s.addProtocolViolation(fromID)
+	}
 }
 
 // isBlacklistedBaseURL checks the given baseURL against the operator-configured

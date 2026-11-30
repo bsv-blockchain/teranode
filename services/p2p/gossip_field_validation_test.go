@@ -660,6 +660,26 @@ func TestHandleTopics_MalformedInnerJSONScored(t *testing.T) {
 			require.NotContains(t, capture.errors(), marker[:64], "type-mismatch log must not echo peer-controlled bytes")
 		})
 
+		// A document whose top level is not an object is not a wire-format
+		// divergence any implementation produces, so it is scored, and the
+		// scored log line must not echo a large scalar either.
+		for _, payload := range []string{`[]`, `0`, `"x"`, strings.Repeat("7", 512)} {
+			t.Run(name+"_non_object_scored/"+payload[:min(len(payload), 8)], func(t *testing.T) {
+				server, remotePeerID, _, banScore := newGossipFieldTestServer(t)
+				capture := &errorCaptureLogger{}
+				server.logger = capture
+				require.True(t, json.Valid([]byte(payload)))
+
+				handler(server, context.Background(), []byte(payload), remotePeerID.String())
+
+				requireNoNotification(t, server, "non-object message must be dropped")
+				require.Equal(t, blockchain.DefaultBanConfig().ReasonPoints[ReasonProtocolViolation], banScore(),
+					"non-object message must be scored as one protocol violation")
+				require.NotContains(t, capture.errors(), "field type mismatch", "a non-object document is not a field type mismatch")
+				require.NotContains(t, capture.errors(), strings.Repeat("7", 64), "log must not echo peer-controlled bytes")
+			})
+		}
+
 		// The banned-peer skip must run before decoding so a banned peer's
 		// garbage does not keep triggering AddBanScore RPCs.
 		t.Run(name+"_banned_peer_not_rescored", func(t *testing.T) {
