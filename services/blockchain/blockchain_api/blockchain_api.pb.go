@@ -256,8 +256,8 @@ type AddBlockRequest struct {
 	OptionInvalid       bool                   `protobuf:"varint,10,opt,name=optionInvalid,proto3" json:"optionInvalid,omitempty"`                                              // Option to invalidate block when adding
 	OptionID            uint64                 `protobuf:"varint,11,opt,name=optionID,proto3" json:"optionID,omitempty"`                                                        // Optional block ID
 	CoinbaseBump        []byte                 `protobuf:"bytes,12,opt,name=coinbase_bump,json=coinbaseBump,proto3" json:"coinbase_bump,omitempty"`                             // Coinbase BUMP (BRC-74 merkle proof)
-	LaneMapRows         []*LaneMapRow          `protobuf:"bytes,13,rep,name=lane_map_rows,json=laneMapRows,proto3" json:"lane_map_rows,omitempty"`                              // Lane map rows, stored in the block's transaction (utxostore_laneMigration shadow)
-	LaneMapRowsOwnBlock bool                   `protobuf:"varint,14,opt,name=lane_map_rows_own_block,json=laneMapRowsOwnBlock,proto3" json:"lane_map_rows_own_block,omitempty"` // The lane map rows are of a block this node mined, for the lane metrics' block label; sent only with rows
+	LaneMapRows         []*LaneMapRow          `protobuf:"bytes,13,rep,name=lane_map_rows,json=laneMapRows,proto3" json:"lane_map_rows,omitempty"`                              // Deprecated: ignored by the server; block validation's mined step writes a block's lane map rows
+	LaneMapRowsOwnBlock bool                   `protobuf:"varint,14,opt,name=lane_map_rows_own_block,json=laneMapRowsOwnBlock,proto3" json:"lane_map_rows_own_block,omitempty"` // Deprecated: ignored by the server, with lane_map_rows
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }

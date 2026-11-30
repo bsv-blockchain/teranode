@@ -131,13 +131,6 @@ func TestClientAddBlockSendsTheLaneMapRows(t *testing.T) {
 	require.Empty(t, capture.req.GetLaneMapRows())
 }
 
-
-func laneInsertFailures(t *testing.T) float64 {
-	t.Helper()
-
-	return laneSeries(t, "teranode_lane_row_insert_failures_total", lane.BlockPeer, "")
-}
-
 // laneSeries is the counter value, or the histogram's observation count, of metric's series for
 // block and, when not empty, stage.
 func laneSeries(t *testing.T, metric, block, stage string) float64 {
@@ -197,7 +190,6 @@ func TestClientAddBlockMarksOurOwnBlocksLaneMapRows(t *testing.T) {
 	require.NoError(t, c.AddBlock(context.Background(), blk, "", options.WithOwnBlockLaneMapRows(nil)))
 	require.False(t, capture.req.GetLaneMapRowsOwnBlock(), "no mark without rows")
 }
-
 
 // laneRowsServer answers a Client's GetLaneMapRows from a server, as gRPC would.
 type laneRowsServer struct {

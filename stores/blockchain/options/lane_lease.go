@@ -51,6 +51,9 @@ type LaneLeaseRelease struct {
 // WithLaneMapRows has StoreBlock insert the block's lane map rows in the block's own database
 // transaction, so the rows commit with the block and only with it. The rows are measured, never
 // acted on: a row the store cannot insert is rolled back alone, counted, and the block is stored.
+// No caller on this build passes it: block validation's mined step writes a block's rows, and the
+// blockchain service's AddBlock drops rows a gRPC request carries, while a LocalClient still hands
+// them to the store.
 func WithLaneMapRows(rows []lane.MapRow) StoreBlockOption {
 	return func(opts *StoreBlockOptions) {
 		opts.LaneMapRows = rows
@@ -58,7 +61,7 @@ func WithLaneMapRows(rows []lane.MapRow) StoreBlockOption {
 }
 
 // WithOwnBlockLaneMapRows is WithLaneMapRows for a block this node mined, so the lane metrics
-// count its rows under block="own" rather than as a peer's.
+// count its rows under block="own" rather than as a peer's. No caller on this build passes it.
 func WithOwnBlockLaneMapRows(rows []lane.MapRow) StoreBlockOption {
 	return func(opts *StoreBlockOptions) {
 		opts.LaneMapRows = rows
