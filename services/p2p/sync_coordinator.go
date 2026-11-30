@@ -743,7 +743,8 @@ func (sc *SyncCoordinator) HandleCatchupFailure(reason string) {
 		// from when its run began: a run longer than the cooldown has outlived it,
 		// so the re-selection below would hand the slot straight back to this peer.
 		// With no other eligible peer, selection finds none and enters backoff, and
-		// the next monitor tick after it retries the peer.
+		// the first monitor tick after it retries the peer. A forced peer skips the
+		// cooldown and is re-picked at once.
 		if err := sc.registryRecordSyncAttempt(failedPeer); err != nil {
 			sc.warnfUnlessStopping("[SyncCoordinator] RecordSyncAttempt(catchup failure) failed for %s: %v", failedPeer, err)
 		}

@@ -3072,6 +3072,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			//   -> SyncCoordinator benches the failed peer, clears currentSyncPeer and calls
 			//      triggerSyncLocked: a different peer is picked at once when one is eligible,
 			//      and a sole peer waits for the coordinator's backoff before it is retried.
+			//      A peer forced with p2p_force_sync_peer skips the bench and is re-picked.
 			//
 			// A marker gate here is dead code in production: fetchAndStoreSubtreeAndSubtreeData
 			// applies markCatchupFailureReported unconditionally to every all-peers-failed
