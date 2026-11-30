@@ -608,7 +608,7 @@ func isLocalhostHostname(hostname string) bool {
 // - Private network addresses (10.x.x.x, 172.16-31.x.x, 192.168.x.x, fc00::/7)
 // - Shared address space / carrier NAT (100.64.0.0/10)
 // - Link-local addresses (169.254.x.x, fe80::/10)
-// - Any other non-global-unicast or IANA special-purpose address (see isUnsafeIP)
+// - Any other non-global-unicast address, or one in a special-purpose block isUnsafeIP lists
 //
 // This is a cheap static pre-filter only: it deliberately performs no DNS resolution, since
 // that would let a peer trigger a blocking lookup per announcement, so a hostname passes here
