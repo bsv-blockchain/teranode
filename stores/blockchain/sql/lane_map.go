@@ -239,7 +239,10 @@ const (
 // lane.SameRow, succeeds and writes nothing; a call whose rows differ from what is stored, by one
 // row or by the set of rows, fails and writes nothing. The rows are checked with
 // lane.CheckMapRows first. A block with no rows records nothing, so a later call with rows for it
-// is a first insert.
+// is a first insert. Rows are kept for ever: DeleteBlock, which the rewind tool uses, removes the
+// block and leaves its rows. Block IDs come from a sequence that never hands one out again
+// (BIGSERIAL, SQLite AUTOINCREMENT), so such rows name a block ID no block has, and a reader
+// resolves rows through their blocks.
 func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
 	if err := lane.CheckMapRows(rows); err != nil {
 		return errors.NewProcessingError("block %d", blockID, err)
@@ -270,13 +273,11 @@ func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane
 	return nil
 }
 
-// insertLaneMapRowsTx is InsertLaneMapRows inside a caller's transaction, so the block gate can
-// commit a block's rows with the block itself. On Postgres it takes the block's lane write lock
-// first, held to the end of tx, so two writers of one block never both see no rows and insert
-// different ones. On SQLite the lock is laneWriteMu, which only the caller can hold for the whole
-// transaction: the caller takes it before beginning tx and releases it after the commit, as
-// StoreBlock (lockLaneProcess) and InsertLaneMapRows (lockLaneProcessUntil) do. StoreBlock calls it through
-// insertLaneMapRowsWithBlock, under a savepoint in the block's own transaction.
+// insertLaneMapRowsTx is InsertLaneMapRows' write inside its transaction. On Postgres it takes the
+// block's lane write lock first, held to the end of tx, so two writers of one block never both see
+// no rows and insert different ones. On SQLite the lock is laneWriteMu, which only the caller can
+// hold for the whole transaction: InsertLaneMapRows takes it (lockLaneProcessUntil) before it
+// begins tx and releases it after the commit.
 func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
 	if err := s.lockLaneWrite(ctx, tx, laneMapLockClass, blockID); err != nil {
 		return err

@@ -60,8 +60,6 @@ func TestAddBlockStoresNoLaneMapRowsItCarries(t *testing.T) {
 				subtreeHashes[i] = hash[:]
 			}
 
-			inserts := laneSeries(t, "teranode_lane_gate_seconds", lane.BlockPeer, lane.GateStageInsert) +
-				laneSeries(t, "teranode_lane_gate_seconds", lane.BlockOwn, lane.GateStageInsert)
 			failures := laneSeries(t, "teranode_lane_row_insert_failures_total", lane.BlockPeer, "") +
 				laneSeries(t, "teranode_lane_row_insert_failures_total", lane.BlockOwn, "")
 
@@ -84,8 +82,6 @@ func TestAddBlockStoresNoLaneMapRowsItCarries(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, got)
 
-			require.Equal(t, inserts, laneSeries(t, "teranode_lane_gate_seconds", lane.BlockPeer, lane.GateStageInsert)+
-				laneSeries(t, "teranode_lane_gate_seconds", lane.BlockOwn, lane.GateStageInsert))
 			require.Equal(t, failures, laneSeries(t, "teranode_lane_row_insert_failures_total", lane.BlockPeer, "")+
 				laneSeries(t, "teranode_lane_row_insert_failures_total", lane.BlockOwn, ""))
 		})
@@ -98,37 +94,6 @@ func TestLaneMapRowsFromProtoTakesTheWidestFields(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint8(255), got[0].Lane)
 	require.Equal(t, lane.RowTag(255), got[0].Tag)
-}
-
-// addBlockCapture records the AddBlock request a Client sends.
-type addBlockCapture struct {
-	blockchain_api.BlockchainAPIClient
-	req *blockchain_api.AddBlockRequest
-}
-
-func (c *addBlockCapture) AddBlock(_ context.Context, in *blockchain_api.AddBlockRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-	c.req = in
-	return &emptypb.Empty{}, nil
-}
-
-// The client puts the rows WithLaneMapRows names on the request, and none without it.
-func TestClientAddBlockSendsTheLaneMapRows(t *testing.T) {
-	tc := setup(t)
-	blk := mockBlock(tc, t)
-
-	rows := []lane.MapRow{{Lane: 7, First: 1, Last: 9, Tag: lane.RowTagRange}}
-
-	capture := &addBlockCapture{}
-	c := &Client{client: capture, logger: tc.logger}
-
-	require.NoError(t, c.AddBlock(context.Background(), blk, "peer", options.WithLaneMapRows(rows)))
-
-	got, err := laneMapRowsFromProto(capture.req.GetLaneMapRows())
-	require.NoError(t, err)
-	require.Equal(t, rows, got)
-
-	require.NoError(t, c.AddBlock(context.Background(), blk, "peer"))
-	require.Empty(t, capture.req.GetLaneMapRows())
 }
 
 // laneSeries is the counter value, or the histogram's observation count, of metric's series for
@@ -169,28 +134,6 @@ func laneSeries(t *testing.T, metric, block, stage string) float64 {
 	return sum
 }
 
-// The client marks rows given WithOwnBlockLaneMapRows as our own block's, and sends the mark only
-// with rows, so a block stored without lanes is the same on the wire.
-func TestClientAddBlockMarksOurOwnBlocksLaneMapRows(t *testing.T) {
-	tc := setup(t)
-	blk := mockBlock(tc, t)
-
-	rows := []lane.MapRow{{Lane: 7, First: 1, Last: 9, Tag: lane.RowTagRange}}
-
-	capture := &addBlockCapture{}
-	c := &Client{client: capture, logger: tc.logger}
-
-	require.NoError(t, c.AddBlock(context.Background(), blk, "", options.WithOwnBlockLaneMapRows(rows)))
-	require.True(t, capture.req.GetLaneMapRowsOwnBlock())
-	require.Len(t, capture.req.GetLaneMapRows(), 1)
-
-	require.NoError(t, c.AddBlock(context.Background(), blk, "peer", options.WithLaneMapRows(rows)))
-	require.False(t, capture.req.GetLaneMapRowsOwnBlock(), "a peer's block")
-
-	require.NoError(t, c.AddBlock(context.Background(), blk, "", options.WithOwnBlockLaneMapRows(nil)))
-	require.False(t, capture.req.GetLaneMapRowsOwnBlock(), "no mark without rows")
-}
-
 // laneRowsServer answers a Client's GetLaneMapRows from a server, as gRPC would.
 type laneRowsServer struct {
 	blockchain_api.BlockchainAPIClient
@@ -205,7 +148,7 @@ func (c *laneRowsServer) InsertLaneMapRows(ctx context.Context, in *blockchain_a
 	return c.server.InsertLaneMapRows(ctx, in)
 }
 
-// A reader reads back the rows AddBlock stored, through the server and a client, and nothing for a
+// A reader reads back a block's stored rows, through the server and a client, and nothing for a
 // block without rows.
 func TestGetLaneMapRowsReturnsTheRowsStoredWithTheBlock(t *testing.T) {
 	tc := setup(t)
@@ -216,11 +159,12 @@ func TestGetLaneMapRowsReturnsTheRowsStoredWithTheBlock(t *testing.T) {
 		{Lane: 7, First: 1, Last: 90_000, Tag: lane.RowTagRange},
 	}
 
-	_, _, err := tc.server.store.StoreBlock(context.Background(), blk, "peer", options.WithLaneMapRows(rows))
+	_, _, err := tc.server.store.StoreBlock(context.Background(), blk, "peer")
 	require.NoError(t, err)
 
 	_, meta, err := tc.server.store.GetBlockHeader(context.Background(), blk.Hash())
 	require.NoError(t, err)
+	require.NoError(t, tc.server.store.InsertLaneMapRows(context.Background(), meta.ID, rows))
 
 	c := &Client{client: &laneRowsServer{server: tc.server}, logger: tc.logger}
 

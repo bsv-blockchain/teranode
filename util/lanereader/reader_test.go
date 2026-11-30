@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
-	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -146,13 +145,12 @@ func (c *chain) addBlock(parent *stored, txCount uint64, rows ...[]lane.MapRow) 
 		all = append(all, r...)
 	}
 
-	var opts []options.StoreBlockOption
-	if len(all) > 0 {
-		opts = append(opts, options.WithLaneMapRows(all))
-	}
-
-	id, h, err := c.store.StoreBlock(context.Background(), blk, "", opts...)
+	id, h, err := c.store.StoreBlock(context.Background(), blk, "")
 	require.NoError(c.t, err)
+
+	if len(all) > 0 {
+		require.NoError(c.t, c.store.InsertLaneMapRows(context.Background(), uint32(id), all)) //nolint:gosec // test block IDs are small
+	}
 
 	return &stored{hash: *blk.Hash(), id: uint32(id), height: h} //nolint:gosec // test block IDs are small
 }

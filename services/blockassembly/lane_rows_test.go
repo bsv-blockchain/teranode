@@ -332,10 +332,7 @@ func TestOwnBlockLaneRows(t *testing.T) {
 
 				require.Equal(t, uint64(len(ownLaneTxs)+1), mined.block.TransactionCount, "the tx without a position is mined")
 
-				opts := mined.addBlockOpts.lastOpts()
-				require.Nil(t, opts.LaneMapRows, "block validation's mined step writes the rows, not the block's store")
-				require.False(t, opts.LaneMapRowsOwnBlock)
-				require.Empty(t, mined.rows)
+				require.Empty(t, mined.rows, "block validation's mined step writes the rows, not the block's store")
 
 				bitmaps := make([]lane.LaneBitmaps, len(mined.block.Subtrees))
 
@@ -380,9 +377,6 @@ func TestOwnBlockLaneRows(t *testing.T) {
 
 				require.Equal(t, uint64(len(ownLaneTxs)+1), mined.block.TransactionCount)
 
-				opts := mined.addBlockOpts.lastOpts()
-				require.Nil(t, opts.LaneMapRows)
-				require.False(t, opts.LaneMapRowsOwnBlock)
 				require.Empty(t, mined.rows)
 
 				for _, subtreeHash := range mined.block.Subtrees {

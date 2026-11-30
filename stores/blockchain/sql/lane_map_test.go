@@ -910,3 +910,52 @@ func TestLaneMapHoleDataStorageNeverBlocksStartup(t *testing.T) {
 func TestLaneMapStorageLockTimeoutSQLMatchesTheConstant(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", laneMapStorageLockTimeout.Milliseconds()), laneMapStorageLockTimeoutSQL)
 }
+
+// blockLaneRows is a block's rows: lane 7 taken whole from 1 to 90,000 and lane 200 with holes.
+func blockLaneRows(t *testing.T) []lane.MapRow {
+	t.Helper()
+
+	full := roaring64.New()
+	full.AddRange(1, 90_001)
+
+	lane7, err := lane.BuildMapRows(7, full)
+	require.NoError(t, err)
+
+	return append(lane7, holedRows(t, 200, 5_000, 5_001, 5_003, 7_000)...)
+}
+
+func requireRowsOf(t *testing.T, s *SQL, blockID uint64, want []lane.MapRow) {
+	t.Helper()
+
+	got, err := s.LaneMapRows(context.Background(), uint32(blockID)) //nolint:gosec // a test block ID
+	require.NoError(t, err)
+	require.Len(t, got, len(want))
+
+	for i := range want {
+		same, err := lane.SameRow(want[i], got[i])
+		require.NoError(t, err)
+		require.True(t, same, "row %d", i)
+	}
+}
+
+// DeleteBlock, which the rewind tool uses, removes the block and leaves its lane map rows.
+func TestDeleteBlockLeavesItsLaneMapRows(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "delete", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+		rows := blockLaneRows(t)
+
+		id1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+		require.NoError(t, s.InsertLaneMapRows(ctx, uint32(id1), rows)) //nolint:gosec // a test block ID
+
+		require.NoError(t, s.DeleteBlock(ctx, block1.Hash()))
+
+		stored, err := s.GetBlockExists(ctx, block1.Hash())
+		require.NoError(t, err)
+		require.False(t, stored)
+
+		requireRowsOf(t, s, id1, rows)
+	})
+}

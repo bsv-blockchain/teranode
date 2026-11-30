@@ -13,14 +13,9 @@ import (
 // not in each service, because the subtree writers, block validation and the blockchain store all
 // report into the same series.
 
-// Gate stages: build is the mined step merging a block's lane bitmaps files into rows, observed
-// for every block under peer; insert is observed only when the blockchain store inserts rows inside
-// the block's own database transaction. A block whose rows the mined step inserts has no insert
-// observation, so the two do not sum to its gate time.
-const (
-	GateStageBuild  = "build"
-	GateStageInsert = "insert"
-)
+// GateStageBuild is the gate stage observed: the mined step merging a block's lane bitmaps files
+// into rows, for every block, this node's own included, under peer.
+const GateStageBuild = "build"
 
 // Why a block's rows were not built.
 const (
@@ -78,7 +73,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "gate_seconds",
-			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build (merging the subtrees' lane bitmaps into rows, in block validation's mined step after reading them from the subtree store, for every block, this node's own included, under peer) and insert (observed only when the blockchain store inserts rows inside the block's own database transaction, which no caller on this build asks for; the mined step's later insert is not observed, so for a block whose rows the mined step inserts the build stage alone is recorded). block is peer or own",
+			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build, merging the subtrees' lane bitmaps into rows in block validation's mined step after reading them from the subtree store, for every block, this node's own included, under block peer. The insert that follows is not timed",
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 4, 12),
 		}, []string{"block", "stage"})
 		prometheusLaneRowBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -117,7 +112,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_insert_failures_total",
-			Help:      "Blocks whose lane map rows were not stored, under peer unless the blockchain store says otherwise. Block validation's mined step counts each block whose rows it could not build or insert: the block stays not yet mined and the step runs again, which counts again. A quick-validation attempt counts one when it could not read every existing record's position, and then does not store the block. The blockchain store counts a block it stored whose rows, given with the block, could not be checked, did not fit the map or were rolled back to their savepoint, once per stored block. block is peer or own",
+			Help:      "Blocks whose lane map rows were not stored, under block peer. Block validation's mined step counts each block whose rows it could not build or insert: the block stays not yet mined and the step runs again, which counts again. A quick-validation attempt counts one when it could not read every existing record's position, and then does not store the block",
 		}, []string{"block"})
 	})
 }
@@ -189,8 +184,7 @@ func CountTxsWithoutPosition(service string, n int) {
 // CountRowInsertFailure counts a block whose lane map rows were not stored. Block validation's
 // mined step calls it, under BlockPeer, for a block whose rows it could not build or insert, again
 // at each retry; quick validation for an attempt that could not read every existing record's
-// position, and then stores nothing; the blockchain store once per stored block whose rows, given
-// with the block, were not stored. block is BlockPeer or BlockOwn.
+// position, and then stores nothing. block is BlockPeer or BlockOwn.
 func CountRowInsertFailure(block string) {
 	if !knownBlock(block) {
 		return

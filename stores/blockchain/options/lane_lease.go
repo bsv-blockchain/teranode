@@ -47,34 +47,3 @@ type LaneLeaseRelease struct {
 	// lease may start right after it, or at this lease's first position when LastTaken is zero.
 	Handover bool
 }
-
-// WithLaneMapRows has StoreBlock insert the block's lane map rows in the block's own database
-// transaction, so the rows commit with the block and only with it. The rows are measured, never
-// acted on: a row the store cannot insert is rolled back alone, counted, and the block is stored.
-// No caller on this build passes it: block validation's mined step writes a block's rows, and the
-// blockchain service's AddBlock drops rows a gRPC request carries, while a LocalClient still hands
-// them to the store.
-func WithLaneMapRows(rows []lane.MapRow) StoreBlockOption {
-	return func(opts *StoreBlockOptions) {
-		opts.LaneMapRows = rows
-	}
-}
-
-// WithOwnBlockLaneMapRows is WithLaneMapRows for a block this node mined, so the lane metrics
-// count its rows under block="own" rather than as a peer's. No caller on this build passes it.
-func WithOwnBlockLaneMapRows(rows []lane.MapRow) StoreBlockOption {
-	return func(opts *StoreBlockOptions) {
-		opts.LaneMapRows = rows
-		opts.LaneMapRowsOwnBlock = true
-	}
-}
-
-// LaneMetricsBlock is the block label the lane metrics give the block these options store:
-// lane.BlockOwn for a block this node mined, lane.BlockPeer otherwise.
-func (o StoreBlockOptions) LaneMetricsBlock() string {
-	if o.LaneMapRowsOwnBlock {
-		return lane.BlockOwn
-	}
-
-	return lane.BlockPeer
-}

@@ -463,8 +463,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.dropReservation(t)
 
 				full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
-				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true),
-					blockchainoptions.WithLaneMapRows(rowsOf(t, []uint64{lane.Pack(9, 1)}))))
+				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true)))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), full.Hash(), rowsOf(t, []uint64{lane.Pack(9, 1)})))
 			},
 			rows:     true,
 			failures: 1,
