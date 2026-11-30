@@ -57,9 +57,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		failSet error
 		// stored is a same-root list with one node too many, already in the store unvalidated;
 		// replaced is the same list written over the one recovery stores.
-		stored   bool
-		replaced bool
-		wantErr  bool
+		stored        bool
+		replaced      bool
+		alwaysReplace bool
+		wantErr       bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
 		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
@@ -73,6 +74,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
 		{name: "a stored list with the last node repeated is dropped and fetched again", peers: []*p2p.PeerInfo{good}, stored: true},
 		{name: "a list replaced after recovery stores it is dropped and fetched again", peers: []*p2p.PeerInfo{good}, replaced: true},
+		{name: "a list replaced after every fetch stops after the last fetch", peers: []*p2p.PeerInfo{good}, replaced: true, alwaysReplace: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -158,6 +160,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}, failSet: tt.failSet}
 			if tt.replaced {
 				recording.replaceWith = paddedBytes
+				recording.replaceAlways = tt.alwaysReplace
 			}
 			p2pClient := &maliciousPeerP2PClient{subtreeAttributionP2PClient: &subtreeAttributionP2PClient{peers: tt.peers}, malicious: malicious.ID}
 			// Wired as in production, so a strike would reach the peer client.
@@ -189,7 +192,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			if tt.wantErr {
 				require.Error(t, err)
 				require.False(t, mined)
-				require.False(t, stored, "a body that does not hash to the subtree is never stored")
+				require.LessOrEqual(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", goodURL, subtreeHash)], maxSubtreeRecoveries, "one attempt fetches at most maxSubtreeRecoveries times")
+				require.False(t, stored, "a list with the wrong root or nodes is not left behind")
 
 				return
 			}
@@ -286,8 +290,10 @@ type deleteAtRecordingStore struct {
 	// failSet, when set, is what every Set returns instead of writing.
 	failSet error
 
-	// replaceWith, when set, overwrites the first subtree list Set writes, as another writer could.
-	replaceWith []byte
+	// replaceWith, when set, overwrites the first subtree list Set writes, as another writer could;
+	// with replaceAlways it overwrites every one.
+	replaceWith   []byte
+	replaceAlways bool
 }
 
 func (s *deleteAtRecordingStore) record(fileType fileformat.FileType, opts []options.FileOption) {
@@ -309,7 +315,10 @@ func (s *deleteAtRecordingStore) Set(ctx context.Context, key []byte, fileType f
 	}
 
 	if fileType == fileformat.FileTypeSubtreeToCheck && s.replaceWith != nil {
-		value, s.replaceWith = s.replaceWith, nil
+		value = s.replaceWith
+		if !s.replaceAlways {
+			s.replaceWith = nil
+		}
 
 		return s.Store.Set(ctx, key, fileType, value, options.WithAllowOverwrite(true))
 	}

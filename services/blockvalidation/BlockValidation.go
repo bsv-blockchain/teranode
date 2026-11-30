@@ -1879,7 +1879,8 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		// A missing subtree is fetched from a peer and the load tried again. GetSubtrees counts the
 		// loaded nodes into TransactionCount, and a count that differs from the stored one can mean
 		// a peer's unvalidated list with the right root and the wrong nodes, which is dropped and
-		// fetched the same way. Every load the block goes on with has passed that check.
+		// fetched the same way. A validated FileTypeSubtree is left in place, and the block goes on
+		// with it.
 		for attempt := 0; u.subtreeRecovery != nil; attempt++ {
 			if err == nil && block.TransactionCount != storedTxCount {
 				err = u.dropWrongSubtreeLists(ctx, block, storedTxCount)
