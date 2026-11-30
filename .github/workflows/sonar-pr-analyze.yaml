@@ -222,7 +222,7 @@ jobs:
     if: needs.resolve-pr.outputs.active == 'true'
     # arm64-safe: only downloads aggregate Sonar inputs + runs the scanner CLI
     # (arm64-available); no Go build, no containers.
-    runs-on: teranode-runner-4-core-arm
+    runs-on: bsva-aws-arm64-8
     permissions:
       actions: read
       contents: read

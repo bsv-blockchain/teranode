@@ -18,7 +18,7 @@ env:
 jobs:
   longtest:
     name: Long Tests (${{ github.event.inputs.run_id || 'scheduled' }})
-    runs-on: teranode-runner-16-core
+    runs-on: bsva-aws-x64-16
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4

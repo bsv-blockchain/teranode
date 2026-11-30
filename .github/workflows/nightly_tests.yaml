@@ -14,6 +14,9 @@ permissions:
   pull-requests: read
   packages: write
 
+# Runners: on main, the on-demand (-od) labels, which only main's runs of this
+# workflow can use; a workflow_dispatch on another branch gets the spot label of
+# the same shape.
 jobs:
   # Chain Integrity Test with 3 block generators.
   # Muted: docker-compose-3blasters.yml pulls teranode-coinbase from a private ECR registry that CI has no
@@ -24,7 +27,8 @@ jobs:
   chainintegrity:
     name: Chain Integrity Test
     if: false
-    runs-on: teranode-runner-16-core
+    # x86: docker-compose-3blasters.yml starts an SV Node container (amd64 only).
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-x64-16-od' || 'bsva-aws-x64-16' }}
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -189,7 +193,8 @@ jobs:
   # TestShouldRejectOversizedTx is also uncovered but is left out because it fails on main.
   daemon-uncovered-tests:
     name: daemon uncovered tests
-    runs-on: teranode-runner-16-core
+    # x86: TestMultistreamLongestChainSelection starts SV Node containers (amd64 only).
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-x64-16-od' || 'bsva-aws-x64-16' }}
     timeout-minutes: 30
     steps:
       - name: Checkout code
@@ -214,7 +219,8 @@ jobs:
 
   chaostest:
     name: chaostest
-    runs-on: teranode-runner-4-core
+    # arm64: no SV Node; postgres, redpanda and toxiproxy all publish arm64 images.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     steps:
       - name: Login to Docker Hub
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
@@ -292,7 +298,8 @@ jobs:
 
   chaostest2:
     name: chaostest2
-    runs-on: teranode-runner-4-core
+    # arm64: same containers as chaostest.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     steps:
       - name: Login to Docker Hub
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
@@ -396,7 +403,8 @@ jobs:
   # trend upward. The sample series (and, on failure, heap/goroutine profiles) are uploaded for diagnosis.
   soaktest:
     name: soaktest
-    runs-on: teranode-runner-4-core
+    # arm64: in-process daemon, no containers.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     timeout-minutes: 160
     steps:
       - name: Checkout code

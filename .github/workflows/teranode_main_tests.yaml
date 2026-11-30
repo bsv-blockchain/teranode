@@ -15,12 +15,15 @@ permissions:
   contents: read
   pull-requests: read
 
+# Runners: on main, the on-demand (-od) labels, which only main's runs of this
+# workflow can use; the caller also runs on staging, release/* and tags, which
+# get the spot label of the same shape.
 jobs:
   go-test:
     name: Go test ${{ matrix.shard }}
     # ARM runner (see teranode_pr_tests.yaml): more headroom for the heavy
     # `make test` -race+coverage compile; runs natively on arm64.
-    runs-on: teranode-runner-16-core-arm
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-16-od' || 'bsva-aws-arm64-16' }}
     # make test is split across runners. The slowest packages (200-340 s each under
     # -race and coverage) take about as long alone as beside the rest, so they are
     # bound by the clock, not by cores, and all run together in the slow shard. That
@@ -149,7 +152,7 @@ jobs:
 
   smoketest:
     name: smoketest
-    runs-on: teranode-runner-8-core
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-x64-8-od' || 'bsva-aws-x64-8' }}
     continue-on-error: true
     steps:
       - name: Login to Docker Hub
@@ -192,7 +195,7 @@ jobs:
   prunertest:
     name: prunertest
     # arm64: aerospike (8.1, arm64), no SV-node (see teranode_pr_smoketests.yaml).
-    runs-on: teranode-runner-8-core-arm
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     continue-on-error: true
     steps:
       - name: Login to Docker Hub
@@ -251,7 +254,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [teranode-runner-8-core, teranode-runner-8-core-arm]
+        runner: [bsva-aws-x64-8-od, bsva-aws-arm64-8-od]
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
@@ -297,7 +300,8 @@ jobs:
 
   sonarqube:
     name: Sonarqube
-    runs-on: teranode-runner-8-core
+    # arm64: merges coverage, runs golangci-lint and the scanner; no containers.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     needs: go-test
     timeout-minutes: 15
     steps:

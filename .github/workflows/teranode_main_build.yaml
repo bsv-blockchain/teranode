@@ -72,5 +72,5 @@ jobs:
         GIT_COMMIT=${{ needs.calculate-version.outputs.git_commit }}
         GIT_SHA=${{ needs.calculate-version.outputs.git_sha }}
       architectures: '["amd64", "arm64"]'
-      runner_labels: '{"amd64":"teranode-runner-16-core","arm64":"teranode-runner-16-core-arm","manifest":"ubuntu-latest"}'
+      runner_labels: '{"amd64":"bsva-aws-x64-16","arm64":"bsva-aws-arm64-16","manifest":"ubuntu-latest"}'
     secrets: inherit

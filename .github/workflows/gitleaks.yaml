@@ -15,7 +15,7 @@ jobs:
   gitleaks:
     name: gitleaks
     # arm64-safe: downloads the gitleaks binary and scans git history only.
-    runs-on: teranode-runner-4-core-arm
+    runs-on: bsva-aws-arm64-8
     env:
       GITLEAKS_VERSION: "8.18.4"
     steps:
