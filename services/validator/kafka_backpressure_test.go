@@ -1751,6 +1751,36 @@ func TestFetchPauser_PausedWhileAnyReasonHolds(t *testing.T) {
 	}
 }
 
+// A capped hold is released at its cap, once, and a cap left over from an
+// earlier hold of the same reason cannot release a later one.
+func TestFetchPauser_HoldCappedReleasesAtTheCap(t *testing.T) {
+	consumer := &fakeConsumer{}
+	pauser := newFetchPauser(consumer)
+
+	var capped atomic.Int32
+
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
+	require.Equal(t, 1, consumer.pauseCount())
+	require.Eventually(t, func() bool { return consumer.resumeCount() == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(1), capped.Load())
+
+	// A hold released before its cap, then held again with no cap in reach.
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
+	pauser.set(fetchPauseCheckpoint, false)
+	pauser.holdCapped(fetchPauseCheckpoint, time.Hour, func() { capped.Add(1) })
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, 3, consumer.pauseCount())
+	require.Equal(t, 2, consumer.resumeCount(), "only the explicit release resumed")
+	require.Equal(t, int32(1), capped.Load())
+
+	pauser.set(fetchPauseCheckpoint, false)
+	require.Equal(t, 3, consumer.resumeCount())
+
+	// No cap when the retention is unknown.
+	pauser.holdCapped(fetchPauseCheckpoint, 0, func() { capped.Add(1) })
+	require.Empty(t, pauser.caps)
+}
+
 // A Kafka message waiting on a utxoset node whose height reads fail pauses
 // the consumer NewServer was given, and fetching resumes when the wait ends;
 // the stalled message is returned as an error, so it stays uncommitted.
@@ -1758,7 +1788,7 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 	running := blockchain.FSMStateRUNNING
 	client := &blockchain.Mock{}
 	client.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
-	client.On("GetBestHeightAndTime", mock.Anything).Return(0, 0, errors.NewServiceError("blockchain down"))
+	client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down"))
 
 	kafkaURL, err := url.Parse("memory://localhost/new-server-fetch-pauser")
 	require.NoError(t, err)
@@ -1776,8 +1806,9 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	handled := make(chan error, 1)
+	msg := kafkaTxMessage(t)
 
-	go func() { handled <- server.handleKafkaTxMessage(ctx, kafkaTxMessage(t)) }()
+	go func() { handled <- server.handleKafkaTxMessage(ctx, msg) }()
 
 	require.Eventually(t, func() bool { return pauses() == 1 }, 3*time.Second, 10*time.Millisecond)
 	require.Zero(t, resumes())

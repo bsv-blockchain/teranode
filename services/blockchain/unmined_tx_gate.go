@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -101,7 +102,8 @@ type UnminedTxGate struct {
 	route   string
 	refused prometheus.Counter
 
-	// lastLogNanos is the unix time of the last refusal log line, and
+	// lastLogNanos is when the last refusal log line was written, in
+	// nanoseconds since start (zero for never), and
 	// sinceLog the refusals since then. Both are atomics because the
 	// propagation and validator intakes call Refuses from many goroutines.
 	lastLogNanos atomic.Int64
@@ -137,13 +139,40 @@ type UnminedTxGate struct {
 	stalled   int
 	onStall   func()
 	onRecover func()
+
+	// betweenDecisionLoads, when a test sets it, runs between the freshness
+	// load and the reached load in RefusesAfterCheckpointAnswer, so a test can
+	// land a height read exactly there. It is nil in production.
+	betweenDecisionLoads func()
 }
 
 // NewUnminedTxGate returns a gate for one intake route. route is stored as
 // given; production callers pass one of the UnminedTxRoute constants. tSettings decides whether the checkpoint rule is
 // on: it is when the UTXO store URL selects a store that nets below the
 // checkpoint and the network has checkpoints. A nil tSettings turns it off.
+//
+// It logs whether the rule is on for its route. With the rule on, it also
+// starts its first height read here, so
+// a node restarted at the tip learns it is past the checkpoint before its first
+// transaction, on every route, rather than refusing that transaction.
 func NewUnminedTxGate(logger ulogger.Logger, client ClientI, tSettings *settings.Settings, route string) *UnminedTxGate {
+	g := newUnminedTxGate(logger, client, tSettings, route)
+
+	switch {
+	case g.client == nil:
+	case g.highestCheckpoint == 0:
+		g.logger.Infof("[UnminedTxGate][%s] checkpoint rule off: the UTXO store URL does not select a store that nets below the checkpoint, or the network has no checkpoints", g.route)
+	default:
+		g.logger.Infof("[UnminedTxGate][%s] checkpoint rule on: the UTXO store nets below the checkpoint, so unmined transactions are refused until the best height is known to have reached checkpoint %d", g.route, g.highestCheckpoint)
+		g.scheduleHeightRead()
+	}
+
+	return g
+}
+
+// newUnminedTxGate builds the gate without starting a height read, so a test
+// can decide when the first read runs.
+func newUnminedTxGate(logger ulogger.Logger, client ClientI, tSettings *settings.Settings, route string) *UnminedTxGate {
 	var highest uint32
 	if tSettings != nil && tSettings.ChainCfgParams != nil && utxo.NetsBelowCheckpointURL(tSettings.UtxoStore.UtxoStore) {
 		highest = model.HighestCheckpointHeight(tSettings.ChainCfgParams.Checkpoints)
@@ -229,7 +258,13 @@ func (g *UnminedTxGate) readBestHeight(scheduled int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), bestHeightReadTimeout)
 	defer cancel()
 
-	height, _, err := g.client.GetBestHeightAndTime(ctx)
+	// The best header alone: GetBestHeightAndTime also reads 11 headers for the
+	// median time, which this answer does not need and which can fail it.
+	_, meta, err := g.client.GetBestBlockHeader(ctx)
+	if err == nil && meta == nil {
+		err = errors.NewProcessingError("the best block header came back without its height")
+	}
+
 	if err != nil {
 		g.readFailNanos.Store(scheduled)
 		g.warnReadFailure(err)
@@ -239,7 +274,7 @@ func (g *UnminedTxGate) readBestHeight(scheduled int64) {
 
 	// reached before readOKNanos: a waiter that sees this read as fresh must
 	// also see its answer.
-	if height >= g.highestCheckpoint {
+	if meta.Height >= g.highestCheckpoint {
 		g.reached.Store(true)
 	}
 
@@ -315,8 +350,8 @@ func (g *UnminedTxGate) RefusesAfterCheckpointAnswer(ctx context.Context, txHash
 		// fresh read seen here has its reached answer visible to the next load.
 		fresh := g.readOKNanos.Load() >= began
 
-		if betweenDecisionLoads != nil {
-			betweenDecisionLoads()
+		if g.betweenDecisionLoads != nil {
+			g.betweenDecisionLoads()
 		}
 
 		if g.reached.Load() {
@@ -381,11 +416,6 @@ func (g *UnminedTxGate) stallEnd() {
 	}
 }
 
-// betweenDecisionLoads, when a test sets it, runs between the freshness load
-// and the reached load in RefusesAfterCheckpointAnswer, so a test can land a
-// height read exactly there. It is nil in production.
-var betweenDecisionLoads func()
-
 // warnReadFailure logs a failed height read at most once per refusal log
 // interval. Without it a node that keeps refusing because the blockchain
 // service never answers looks the same as one still below the checkpoint.
@@ -397,7 +427,7 @@ func (g *UnminedTxGate) warnReadFailure(err error) {
 		return
 	}
 
-	g.logger.Warnf("[UnminedTxGate][%s] cannot read the best height, so unmined transactions stay refused until it reaches checkpoint %d: %v", g.route, g.highestCheckpoint, err)
+	g.logger.Warnf("[UnminedTxGate][%s] cannot read the best height, so unmined transactions stay refused until a read shows checkpoint %d is reached: %v", g.route, g.highestCheckpoint, err)
 }
 
 // Route returns the route string the gate was built with, which in production
@@ -451,10 +481,10 @@ func (g *UnminedTxGate) RefusedTotal() float64 {
 func (g *UnminedTxGate) logRefusal(txHash *chainhash.Hash, reason string) {
 	count := g.sinceLog.Add(1)
 
-	now := time.Now().UnixNano()
+	now := g.sinceStart()
 	last := g.lastLogNanos.Load()
 
-	if now-last < int64(unminedTxRefusedLogInterval) || !g.lastLogNanos.CompareAndSwap(last, now) {
+	if (last != 0 && now-last < int64(unminedTxRefusedLogInterval)) || !g.lastLogNanos.CompareAndSwap(last, now) {
 		return
 	}
 
@@ -467,5 +497,5 @@ func (g *UnminedTxGate) logRefusal(txHash *chainhash.Hash, reason string) {
 		latest = txHash.String()
 	}
 
-	g.logger.Infof("[UnminedTxGate][%s] refused %d unmined transactions while syncing, latest %s refused because %s", g.route, count, latest, reason)
+	g.logger.Infof("[UnminedTxGate][%s] refused %d unmined transactions, latest %s refused because %s", g.route, count, latest, reason)
 }

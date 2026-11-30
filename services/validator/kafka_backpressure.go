@@ -612,7 +612,7 @@ func (c *kafkaBackpressureController) resume(reason string) {
 	prometheusKafkaBackpressureResumeTotal.Inc()
 	prometheusKafkaBackpressurePausedSecondsTotal.Add(pausedFor.Seconds())
 
-	c.logger.Warnf("[Validator] kafka backpressure: resumed tx consumer after %s (%s)", pausedFor, reason)
+	c.logger.Warnf("[Validator] kafka backpressure: released its pause on the tx consumer after %s (%s); the consumer resumes unless another pause reason still holds", pausedFor, reason)
 }
 
 // resumeOnExit is the shutdown/exit guard: if still paused, resume so a restart
@@ -683,6 +683,10 @@ func (v *Server) startKafkaBackpressure(ctx context.Context) {
 func (v *Server) kafkaTopicRetention() time.Duration {
 	retentionMs := int64(600000)
 
+	if v.settings == nil {
+		return time.Duration(retentionMs) * time.Millisecond
+	}
+
 	if u := v.settings.Kafka.ValidatorTxsConfig; u != nil {
 		parsed, err := strconv.ParseInt(util.GetQueryParam(u, "retention", "600000"), 10, 64)
 		if err != nil || parsed <= 0 {
@@ -740,17 +744,63 @@ type fetchPauser struct {
 	mu       sync.Mutex
 	consumer pausableConsumer
 	held     map[string]bool
+	caps     map[string]*time.Timer
 }
 
 func newFetchPauser(consumer pausableConsumer) *fetchPauser {
-	return &fetchPauser{consumer: consumer, held: make(map[string]bool)}
+	return &fetchPauser{consumer: consumer, held: make(map[string]bool), caps: make(map[string]*time.Timer)}
 }
 
 // set holds or releases reason, pausing the consumer when the first reason is
-// held and resuming it when the last is released.
+// held and resuming it when the last is released. Releasing a reason also
+// stops its cap.
 func (p *fetchPauser) set(reason string, paused bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.setLocked(reason, paused)
+}
+
+// holdCapped holds reason, and releases it after maxPause unless it was
+// released first, calling onCap under the pauser's lock just before. A cap
+// from an earlier hold never releases a later one. maxPause <= 0 means no cap.
+func (p *fetchPauser) holdCapped(reason string, maxPause time.Duration, onCap func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.setLocked(reason, true)
+
+	if maxPause <= 0 {
+		return
+	}
+
+	if earlier := p.caps[reason]; earlier != nil {
+		earlier.Stop()
+	}
+
+	var capTimer *time.Timer
+
+	capTimer = time.AfterFunc(maxPause, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+
+		if p.caps[reason] != capTimer {
+			return
+		}
+
+		onCap()
+		p.setLocked(reason, false)
+	})
+	p.caps[reason] = capTimer
+}
+
+func (p *fetchPauser) setLocked(reason string, paused bool) {
+	if !paused {
+		if capTimer := p.caps[reason]; capTimer != nil {
+			capTimer.Stop()
+			delete(p.caps, reason)
+		}
+	}
 
 	wasPaused := len(p.held) > 0
 
@@ -779,11 +829,11 @@ func (r fetchPauseReason) PauseAll()  { r.pauser.set(r.reason, true) }
 func (r fetchPauseReason) ResumeAll() { r.pauser.set(r.reason, false) }
 
 // fetchPauseFor returns the consumer lever for one pause reason. NewServer arms
-// the shared pauser before any owner asks; one made here covers a server built
-// as a struct literal, as tests do.
+// the shared pauser before any owner asks; a server built as a struct literal,
+// as tests do, is armed here the same way.
 func (v *Server) fetchPauseFor(reason string) pausableConsumer {
 	if v.fetchPauser == nil {
-		v.fetchPauser = newFetchPauser(v.consumerClient)
+		v.armFetchPauser(v.consumerClient)
 	}
 
 	return fetchPauseReason{pauser: v.fetchPauser, reason: reason}
@@ -794,16 +844,28 @@ func (v *Server) fetchPauseFor(reason string) pausableConsumer {
 // for its checkpoint answer and a height read has failed since it began, because
 // the consumer keeps fetching into per-partition queues with no bound while every
 // handler waits. A read that succeeds, however slowly, never pauses.
+//
+// The pause is capped at the topic retention, as the backpressure controller's
+// held pause is: past it the broker would delete records the consumer never
+// fetched, which propagation has already acknowledged. At the cap fetching
+// resumes, and fetched records queue in memory until reads recover.
 func (v *Server) armFetchPauser(consumer pausableConsumer) {
 	v.fetchPauser = newFetchPauser(consumer)
 
 	v.unminedTxGate.SetStallHooks(
 		func() {
-			v.logger.Warnf("[Validator] pausing the Kafka transaction consumer: the unmined transaction gate cannot read the best height to judge a message")
-			v.fetchPauser.set(fetchPauseCheckpoint, true)
+			retention := v.kafkaTopicRetention()
+
+			v.logger.Warnf("[Validator] pausing the Kafka transaction consumer for up to %s: the unmined transaction gate cannot read the best height to judge a message", retention)
+			prometheusKafkaCheckpointPaused.Set(1)
+			v.fetchPauser.holdCapped(fetchPauseCheckpoint, retention, func() {
+				v.logger.Errorf("[Validator] the unmined transaction gate's pause on the Kafka transaction consumer reached the topic retention %s with height reads still failing; resuming so the broker does not delete records not yet fetched, which queue in memory until reads recover", retention)
+				prometheusKafkaCheckpointPaused.Set(0)
+			})
 		},
 		func() {
 			v.logger.Infof("[Validator] the unmined transaction gate is answering again; releasing its pause on the Kafka transaction consumer")
+			prometheusKafkaCheckpointPaused.Set(0)
 			v.fetchPauser.set(fetchPauseCheckpoint, false)
 		},
 	)

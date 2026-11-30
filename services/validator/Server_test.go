@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/validator/validator_api"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -511,7 +512,7 @@ func TestHandleKafkaTxMessage_RefusedWhileSyncing(t *testing.T) {
 		name      string
 		state     blockchain.FSMStateType
 		netting   bool
-		height    int
+		height    uint32
 		heightErr bool
 		refuses   bool
 		wantErr   bool
@@ -540,9 +541,12 @@ func TestHandleKafkaTxMessage_RefusedWhileSyncing(t *testing.T) {
 					heightErr = errors.NewServiceError("blockchain down")
 				}
 
-				// A syncing node refuses before it needs a height.
-				if tt.state != blockchain.FSMStateCATCHINGBLOCKS {
-					blockchainClient.On("GetBestHeightAndTime", mock.Anything).Return(tt.height, 0, heightErr)
+				// NewServer starts the first height read. A syncing node refuses
+				// without waiting for it, so the read may land after the test.
+				read := blockchainClient.On("GetBestBlockHeader", mock.Anything).
+					Return(&model.BlockHeader{}, &model.BlockHeaderMeta{Height: tt.height}, heightErr)
+				if tt.state == blockchain.FSMStateCATCHINGBLOCKS {
+					read.Maybe()
 				}
 			}
 

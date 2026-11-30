@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test/mocklogger"
@@ -25,7 +26,7 @@ func gateInState(t *testing.T, state FSMStateType, route string) *UnminedTxGate 
 	client := &Mock{}
 	client.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
 
-	return NewUnminedTxGate(ulogger.TestLogger{}, client, nil, route)
+	return newUnminedTxGate(ulogger.TestLogger{}, client, nil, route)
 }
 
 // gateSettings returns settings whose network has one checkpoint, at height
@@ -37,6 +38,16 @@ func gateSettings(t *testing.T, scheme string) *settings.Settings {
 		ChainCfgParams: &chaincfg.Params{Checkpoints: []chaincfg.Checkpoint{{Height: 100}}},
 		UtxoStore:      settings.UtxoStoreSettings{UtxoStore: &url.URL{Scheme: scheme, Host: "localhost"}},
 	}
+}
+
+// bestHeader is what a test client returns from GetBestBlockHeader: a header
+// at height, or err.
+func bestHeader(height uint32, err error) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return &model.BlockHeader{}, &model.BlockHeaderMeta{Height: height}, nil
 }
 
 // fsmRead is what a test client returns from GetFSMCurrentState.
@@ -84,7 +95,7 @@ func TestUnminedTxGate_StateReadFailureAccepts(t *testing.T) {
 	client := &Mock{}
 	client.On("GetFSMCurrentState", mock.Anything).Return((*FSMStateType)(nil), errors.NewServiceError("blockchain down"))
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, client, nil, "test_read_failure")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, client, nil, "test_read_failure")
 
 	require.False(t, gate.Refuses(context.Background(), nil))
 	require.InDelta(t, 0.0, gate.RefusedTotal(), 0)
@@ -97,7 +108,7 @@ func TestUnminedTxGate_NilAccepts(t *testing.T) {
 	require.False(t, nilGate.Refuses(context.Background(), nil))
 	require.InDelta(t, 0.0, nilGate.RefusedTotal(), 0)
 
-	noClient := NewUnminedTxGate(ulogger.TestLogger{}, nil, gateSettings(t, "utxoset"), "test_no_client")
+	noClient := newUnminedTxGate(ulogger.TestLogger{}, nil, gateSettings(t, "utxoset"), "test_no_client")
 	require.False(t, noClient.Refuses(context.Background(), nil))
 }
 
@@ -130,7 +141,7 @@ func TestUnminedTxGate_NettingStoreRefusesBelowHighestCheckpoint(t *testing.T) {
 		name      string
 		scheme    string
 		state     *FSMStateType // nil: the state read fails
-		height    int
+		height    uint32
 		heightErr bool
 		// refusesAfterRead is the answer once the first height read is done.
 		// Before it, a netting store always refuses.
@@ -149,6 +160,7 @@ func TestUnminedTxGate_NettingStoreRefusesBelowHighestCheckpoint(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client := &Mock{}
+			client.Test(t)
 			t.Cleanup(func() { client.AssertExpectations(t) })
 			fsmRead(client, tt.state)
 
@@ -163,19 +175,20 @@ func TestUnminedTxGate_NettingStoreRefusesBelowHighestCheckpoint(t *testing.T) {
 					err = errors.NewServiceError("blockchain down")
 				}
 
-				client.On("GetBestHeightAndTime", mock.Anything).Run(func(args mock.Arguments) {
+				client.On("GetBestBlockHeader", mock.Anything).Run(func(args mock.Arguments) {
 					if deadline, ok := args.Get(0).(context.Context).Deadline(); ok {
 						deadlineLeft = time.Until(deadline)
 					}
-				}).Return(tt.height, 0, err).Once()
+				}).Return(bestHeader(tt.height, err)).Once()
 			}
 
 			logger := mocklogger.NewTestLogger()
-			gate := NewUnminedTxGate(logger, client, gateSettings(t, tt.scheme), "test_checkpoint_"+tt.name)
+			gate := newUnminedTxGate(logger, client, gateSettings(t, tt.scheme), "test_checkpoint_"+tt.name)
 			before := gate.RefusedTotal()
 
 			require.Equal(t, netting, gate.Refuses(context.Background(), &chainhash.Hash{}), "before the first read")
 			waitForHeightRead(t, gate)
+			gate.heightReadNanos.Store(gate.sinceStart()) // the next call stays inside the interval on a slow runner
 			require.Equal(t, tt.refusesAfterRead, gate.Refuses(context.Background(), &chainhash.Hash{}), "after the first read")
 			require.Equal(t, tt.wantReached, gate.reached.Load())
 
@@ -218,14 +231,15 @@ func TestUnminedTxGate_NettingStoreRefusesBelowHighestCheckpoint(t *testing.T) {
 func TestUnminedTxGate_HeightReadIntervalAndLatch(t *testing.T) {
 	idle := FSMStateIDLE
 	client := &Mock{}
+	client.Test(t)
 	t.Cleanup(func() { client.AssertExpectations(t) })
 	fsmRead(client, &idle)
 
 	release := make(chan struct{})
-	client.On("GetBestHeightAndTime", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(50, 0, nil).Once()
-	client.On("GetBestHeightAndTime", mock.Anything).Return(150, 0, nil).Once()
+	client.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(bestHeader(50, nil)).Once()
+	client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(150, nil)).Once()
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_interval")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_interval")
 	ctx := context.Background()
 
 	require.True(t, gate.Refuses(ctx, nil), "unknown refuses and starts read 1")
@@ -235,9 +249,9 @@ func TestUnminedTxGate_HeightReadIntervalAndLatch(t *testing.T) {
 	close(release)
 	waitForHeightRead(t, gate)
 
-	gate.heightReadNanos.Store(gate.sinceStart() - int64(bestHeightReadInterval) + int64(200*time.Millisecond))
+	gate.heightReadNanos.Store(gate.sinceStart())
 	require.True(t, gate.Refuses(ctx, nil), "inside the interval: no read")
-	client.AssertNumberOfCalls(t, "GetBestHeightAndTime", 1)
+	client.AssertNumberOfCalls(t, "GetBestBlockHeader", 1)
 
 	gate.heightReadNanos.Store(gate.sinceStart() - int64(bestHeightReadInterval) - int64(time.Millisecond))
 	require.True(t, gate.Refuses(ctx, nil), "interval passed: read 2 starts, still below until it lands")
@@ -246,7 +260,7 @@ func TestUnminedTxGate_HeightReadIntervalAndLatch(t *testing.T) {
 
 	gate.heightReadNanos.Store(0)
 	require.False(t, gate.Refuses(ctx, nil), "reached is kept without reading")
-	client.AssertNumberOfCalls(t, "GetBestHeightAndTime", 2)
+	client.AssertNumberOfCalls(t, "GetBestBlockHeader", 2)
 }
 
 // The interval and timeout are fixed, not tuning: a longer interval or timeout
@@ -262,11 +276,11 @@ func TestUnminedTxGate_HeightReadTimeoutFreesTheSlot(t *testing.T) {
 	fsmRead(client, &idle)
 
 	// The client answers only when the read's own deadline ends it.
-	client.On("GetBestHeightAndTime", mock.Anything).Run(func(args mock.Arguments) {
+	client.On("GetBestBlockHeader", mock.Anything).Run(func(args mock.Arguments) {
 		<-args.Get(0).(context.Context).Done()
-	}).Return(0, 0, errors.NewServiceError("deadline")).Once()
+	}).Return(bestHeader(0, errors.NewServiceError("deadline"))).Once()
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_timeout")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_timeout")
 
 	start := time.Now()
 	require.True(t, gate.Refuses(context.Background(), nil))
@@ -278,7 +292,7 @@ func TestUnminedTxGate_HeightReadTimeoutFreesTheSlot(t *testing.T) {
 // once it holds the slot: not after the checkpoint was reached, and not inside
 // the interval. The strict mock fails the test on any read.
 func TestUnminedTxGate_ScheduleRechecksInsideTheSlot(t *testing.T) {
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "utxoset"), "test_checkpoint_recheck")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "utxoset"), "test_checkpoint_recheck")
 
 	gate.reached.Store(true)
 	gate.scheduleHeightRead()
@@ -311,8 +325,8 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 	t.Run("rule_off_and_nil", func(t *testing.T) {
 		off := &Mock{}
 		fsmRead(off, &running)
-		decide(t, NewUnminedTxGate(ulogger.TestLogger{}, off, gateSettings(t, "postgres"), "test_decide_off"), false)
-		off.AssertNotCalled(t, "GetBestHeightAndTime", mock.Anything)
+		decide(t, newUnminedTxGate(ulogger.TestLogger{}, off, gateSettings(t, "postgres"), "test_decide_off"), false)
+		off.AssertNotCalled(t, "GetBestBlockHeader", mock.Anything)
 
 		var nilGate *UnminedTxGate
 		decide(t, nilGate, false)
@@ -327,9 +341,9 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		}{{"off", "postgres", false}, {"reached", "utxoset", true}, {"below", "utxoset", false}} {
 			syncing := &Mock{}
 			fsmRead(syncing, &catching)
-			syncing.On("GetBestHeightAndTime", mock.Anything).Return(0, 0, errors.NewServiceError("blockchain down")).Maybe()
+			syncing.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(0, errors.NewServiceError("blockchain down"))).Maybe()
 
-			gate := NewUnminedTxGate(ulogger.TestLogger{}, syncing, gateSettings(t, tt.scheme), "test_decide_syncing_"+tt.name)
+			gate := newUnminedTxGate(ulogger.TestLogger{}, syncing, gateSettings(t, tt.scheme), "test_decide_syncing_"+tt.name)
 			gate.reached.Store(tt.reached)
 			before := gate.RefusedTotal()
 
@@ -342,29 +356,29 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 	t.Run("state_read_failure_waits_for_the_height", func(t *testing.T) {
 		client := &Mock{}
 		fsmRead(client, nil)
-		client.On("GetBestHeightAndTime", mock.Anything).Return(50, 0, nil).Once()
-		decide(t, NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_state_fails"), true)
+		client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(50, nil)).Once()
+		decide(t, newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_state_fails"), true)
 		client.AssertExpectations(t)
 	})
 
 	t.Run("fresh_read_decides", func(t *testing.T) {
 		for _, tt := range []struct {
-			height      int
+			height      uint32
 			wantRefused bool
 		}{{50, true}, {150, false}} {
 			client := &Mock{}
 			fsmRead(client, &running)
-			client.On("GetBestHeightAndTime", mock.Anything).Return(tt.height, 0, nil).Once()
+			client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(tt.height, nil)).Once()
 			// A later read would answer the other way: only the first, fresh one may decide.
-			client.On("GetBestHeightAndTime", mock.Anything).Return(200-tt.height, 0, nil).Maybe()
+			client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(200-tt.height, nil)).Maybe()
 
-			gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_fresh")
+			gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_fresh")
 			decide(t, gate, tt.wantRefused)
 
 			if !tt.wantRefused {
 				// Reached: later messages decide with no further read.
 				decide(t, gate, false)
-				client.AssertNumberOfCalls(t, "GetBestHeightAndTime", 1)
+				client.AssertNumberOfCalls(t, "GetBestBlockHeader", 1)
 			}
 		}
 	})
@@ -374,9 +388,9 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		fsmRead(client, &running)
 
 		release := make(chan struct{})
-		client.On("GetBestHeightAndTime", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(150, 0, nil).Once()
+		client.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(bestHeader(150, nil)).Once()
 
-		gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_in_flight")
+		gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_in_flight")
 		require.True(t, gate.Refuses(ctx, nil), "starts the read")
 
 		go func() {
@@ -385,7 +399,7 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		}()
 
 		decide(t, gate, false)
-		client.AssertNumberOfCalls(t, "GetBestHeightAndTime", 1)
+		client.AssertNumberOfCalls(t, "GetBestBlockHeader", 1)
 	})
 
 	t.Run("in_flight_below_read_is_not_fresh", func(t *testing.T) {
@@ -393,10 +407,10 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		fsmRead(client, &running)
 
 		release := make(chan struct{})
-		client.On("GetBestHeightAndTime", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(50, 0, nil).Once()
-		client.On("GetBestHeightAndTime", mock.Anything).Return(150, 0, nil).Once()
+		client.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(bestHeader(50, nil)).Once()
+		client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(150, nil)).Once()
 
-		gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_in_flight_below")
+		gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_in_flight_below")
 		require.True(t, gate.Refuses(ctx, nil), "starts the read")
 
 		go func() {
@@ -405,16 +419,16 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		}()
 
 		decide(t, gate, false)
-		client.AssertNumberOfCalls(t, "GetBestHeightAndTime", 2)
+		client.AssertNumberOfCalls(t, "GetBestBlockHeader", 2)
 	})
 
 	t.Run("stale_below_answer_reads_again", func(t *testing.T) {
 		client := &Mock{}
 		fsmRead(client, &running)
-		client.On("GetBestHeightAndTime", mock.Anything).Return(50, 0, nil).Once()
-		client.On("GetBestHeightAndTime", mock.Anything).Return(150, 0, nil).Once()
+		client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(50, nil)).Once()
+		client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(150, nil)).Once()
 
-		gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_stale")
+		gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_stale")
 		decide(t, gate, true)
 
 		gate.heightReadNanos.Store(0)
@@ -425,9 +439,9 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 	t.Run("unreadable_height_returns_ctx_error", func(t *testing.T) {
 		client := &Mock{}
 		fsmRead(client, &running)
-		client.On("GetBestHeightAndTime", mock.Anything).Return(0, 0, errors.NewServiceError("blockchain down"))
+		client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(0, errors.NewServiceError("blockchain down")))
 
-		gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_fail")
+		gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decide_fail")
 		failCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
 
@@ -453,10 +467,10 @@ func TestUnminedTxGate_StallHooks(t *testing.T) {
 	slow := &Mock{}
 	fsmRead(slow, &running)
 	slowRead := func(mock.Arguments) { time.Sleep(1200 * time.Millisecond) }
-	slow.On("GetBestHeightAndTime", mock.Anything).Run(slowRead).Return(50, 0, nil).Once()
-	slow.On("GetBestHeightAndTime", mock.Anything).Run(slowRead).Return(150, 0, nil).Once()
+	slow.On("GetBestBlockHeader", mock.Anything).Run(slowRead).Return(bestHeader(50, nil)).Once()
+	slow.On("GetBestBlockHeader", mock.Anything).Run(slowRead).Return(bestHeader(150, nil)).Once()
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, slow, gateSettings(t, "utxoset"), "test_stall_slow")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, slow, gateSettings(t, "utxoset"), "test_stall_slow")
 	hooks(gate)
 	gate.readFailNanos.Store(1) // a read that failed before the decision began does not count
 	require.True(t, gate.Refuses(context.Background(), nil), "starts the first slow read")
@@ -470,9 +484,9 @@ func TestUnminedTxGate_StallHooks(t *testing.T) {
 	down := &Mock{}
 	down.On("GetFSMCurrentState", mock.Anything).Return(&catching, nil).Once()
 	fsmRead(down, &running)
-	down.On("GetBestHeightAndTime", mock.Anything).Return(0, 0, errors.NewServiceError("blockchain down"))
+	down.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(0, errors.NewServiceError("blockchain down")))
 
-	gate = NewUnminedTxGate(ulogger.TestLogger{}, down, gateSettings(t, "utxoset"), "test_stall_down")
+	gate = newUnminedTxGate(ulogger.TestLogger{}, down, gateSettings(t, "utxoset"), "test_stall_down")
 	hooks(gate)
 
 	refused, err = gate.RefusesAfterCheckpointAnswer(context.Background(), nil)
@@ -511,9 +525,9 @@ func TestUnminedTxGate_AnswerFixedForTheCall(t *testing.T) {
 	running := FSMStateRUNNING
 	client := &Mock{}
 	t.Cleanup(func() { client.AssertExpectations(t) })
-	client.On("GetBestHeightAndTime", mock.Anything).Return(150, 0, nil).Once()
+	client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(150, nil)).Once()
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_fixed")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_checkpoint_fixed")
 
 	// The state read returns only after the read this call scheduled has landed.
 	client.On("GetFSMCurrentState", mock.Anything).Run(func(mock.Arguments) {
@@ -532,13 +546,12 @@ func TestUnminedTxGate_ReadLandingInsideTheDecisionAccepts(t *testing.T) {
 	t.Cleanup(func() { client.AssertExpectations(t) })
 	client.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
 
-	gate := NewUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decision_loads")
+	gate := newUnminedTxGate(ulogger.TestLogger{}, client, gateSettings(t, "utxoset"), "test_decision_loads")
 
-	betweenDecisionLoads = func() {
+	gate.betweenDecisionLoads = func() {
 		gate.reached.Store(true)
 		gate.readOKNanos.Store(gate.sinceStart())
 	}
-	t.Cleanup(func() { betweenDecisionLoads = nil })
 
 	refused, err := gate.RefusesAfterCheckpointAnswer(context.Background(), nil)
 	require.NoError(t, err)
@@ -552,18 +565,41 @@ func waitForHeightRead(t *testing.T, gate *UnminedTxGate) {
 	require.Eventually(t, func() bool { return !gate.heightReading.Load() }, 5*time.Second, time.Millisecond)
 }
 
+// NewUnminedTxGate logs the rule for its route and starts the first height read
+// itself, so a node restarted at the tip accepts its first transaction.
+func TestUnminedTxGate_FirstReadStartsAtConstruction(t *testing.T) {
+	running := FSMStateRUNNING
+	client := &Mock{}
+	client.Test(t)
+	t.Cleanup(func() { client.AssertExpectations(t) })
+	fsmRead(client, &running)
+	client.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(150, nil)).Once()
+
+	logger := mocklogger.NewTestLogger()
+	gate := NewUnminedTxGate(logger, client, gateSettings(t, "utxoset"), "test_first_read_on")
+	waitForHeightRead(t, gate)
+	require.False(t, gate.Refuses(context.Background(), nil), "judged by the read construction started")
+	logger.AssertNumberOfCalls(t, "Infof", 1)
+
+	// Rule off: logged too, and no read (the strict mock has no expectation).
+	off := &Mock{}
+	off.Test(t)
+	NewUnminedTxGate(logger, off, gateSettings(t, "postgres"), "test_first_read_off")
+	logger.AssertNumberOfCalls(t, "Infof", 2)
+}
+
 // The settings argument decides the rule, so each intake must pass its own.
 func TestUnminedTxGate_CheckpointHeight(t *testing.T) {
-	require.Equal(t, uint32(100), NewUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "utxoset"), "test_height_on").CheckpointHeight())
-	require.Zero(t, NewUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "postgres"), "test_height_off").CheckpointHeight())
-	require.Zero(t, NewUnminedTxGate(ulogger.TestLogger{}, &Mock{}, nil, "test_height_nil").CheckpointHeight())
+	require.Equal(t, uint32(100), newUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "utxoset"), "test_height_on").CheckpointHeight())
+	require.Zero(t, newUnminedTxGate(ulogger.TestLogger{}, &Mock{}, gateSettings(t, "postgres"), "test_height_off").CheckpointHeight())
+	require.Zero(t, newUnminedTxGate(ulogger.TestLogger{}, &Mock{}, nil, "test_height_nil").CheckpointHeight())
 
 	// Read times are measured from the gate's start on the monotonic clock,
 	// not as wall-clock unix time.
-	require.Less(t, NewUnminedTxGate(ulogger.TestLogger{}, nil, nil, "test_since_start").sinceStart(), int64(time.Hour))
+	require.Less(t, newUnminedTxGate(ulogger.TestLogger{}, nil, nil, "test_since_start").sinceStart(), int64(time.Hour))
 
 	var nilGate *UnminedTxGate
 	require.Zero(t, nilGate.CheckpointHeight())
 	require.Empty(t, nilGate.Route())
-	require.Equal(t, "test_height_on", NewUnminedTxGate(ulogger.TestLogger{}, nil, nil, "test_height_on").Route())
+	require.Equal(t, "test_height_on", newUnminedTxGate(ulogger.TestLogger{}, nil, nil, "test_height_on").Route())
 }

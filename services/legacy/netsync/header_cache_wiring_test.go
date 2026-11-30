@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
@@ -76,10 +77,10 @@ func TestNew_BuildsAHeaderCache(t *testing.T) {
 	client.Mock.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(false, nil)
 	// New seeds the block-size tracker from the last blocks of the chain (seedBlockSizes).
 	client.Mock.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).Return([]*model.BlockHeader{}, []*model.BlockHeaderMeta{}, nil)
-	// The gate checks below read the state and start a height read.
+	// Each gate reads the best header when it is built, and the checks below
+	// read the state.
 	running := blockchain2.FSMStateRUNNING
 	client.Mock.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
-	client.Mock.On("GetBestHeightAndTime", mock.Anything).Return(0, 0, nil)
 
 	config := &Config{
 		ChainParams: &chaincfg.MainNetParams,
@@ -126,7 +127,8 @@ func TestNew_BuildsAHeaderCache(t *testing.T) {
 	} {
 		require.Equal(t, tt.route, tt.gate.Route())
 		require.Equal(t, uint32(100), tt.gate.CheckpointHeight(), tt.route)
-		require.True(t, tt.gate.Refuses(ctx, nil), "%s: below the checkpoint, so a gate with the client refuses", tt.route)
+		require.Eventually(t, func() bool { return !tt.gate.Refuses(ctx, nil) }, 3*time.Second, 10*time.Millisecond,
+			"%s: the gate's own read at construction finds the tip past the checkpoint", tt.route)
 	}
 }
 

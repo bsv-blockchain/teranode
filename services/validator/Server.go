@@ -170,8 +170,8 @@ type Server struct {
 	unminedTxGate *blockchain.UnminedTxGate
 
 	// fetchPauser shares the Kafka consumer between the backpressure controller
-	// and the unmined transaction gate, each pausing it for its own reason. Nil
-	// until Start arms it, and nil when there is no consumer.
+	// and the unmined transaction gate, each pausing it for its own reason.
+	// NewServer arms it when it is given a consumer.
 	fetchPauser *fetchPauser
 }
 

@@ -2257,6 +2257,10 @@ func TestNew_UnminedTxGateTakesSettings(t *testing.T) {
 	tSettings.ChainCfgParams = &params
 	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
 
-	ps := New(ulogger.TestLogger{}, tSettings, nil, nil, &blockchain.Mock{}, nil, nil)
+	// The gate starts its first height read when it is built.
+	client := &blockchain.Mock{}
+	client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down")).Maybe()
+
+	ps := New(ulogger.TestLogger{}, tSettings, nil, nil, client, nil, nil)
 	require.Equal(t, uint32(100), ps.unminedTxGate.CheckpointHeight())
 }

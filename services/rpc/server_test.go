@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/services/rpc/bsvjson"
@@ -979,7 +980,11 @@ func TestNewServer(t *testing.T) {
 		}
 		tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: utxo.NettingStoreScheme, Host: "localhost"}
 
-		server, err := NewServer(logger, tSettings, &blockchain.Mock{}, nil, nil, nil, nil, nil, nil, nil)
+		// The gate starts its first height read when it is built.
+		client := &blockchain.Mock{}
+		client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down")).Maybe()
+
+		server, err := NewServer(logger, tSettings, client, nil, nil, nil, nil, nil, nil, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { util.RemoveListener(tSettings.Context, "rpc", "http://") })
 
