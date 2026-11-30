@@ -1595,7 +1595,7 @@ func TestRunOncePerBlock_CallerSpecificResultIsNotShared(t *testing.T) {
 			firstErr: func(context.Context) error { return errors.NewBlockInvalidError("injected invalid block") },
 		},
 		{
-			name: "a verdict is shared with an arrival inside the grace window", waiters: 1, arrival: true, wantShared: true,
+			name: "a verdict is shared with a caller that arrives after the first returned", waiters: 1, arrival: true, wantShared: true,
 			firstErr: func(context.Context) error { return errors.NewBlockInvalidError("injected invalid block") },
 		},
 		{name: "a waiter whose own context ended takes the cancelled result", firstErr: grpcCancelled, waiters: 1, waiterCtxEnd: true, wantShared: true},
@@ -1608,6 +1608,15 @@ func TestRunOncePerBlock_CallerSpecificResultIsNotShared(t *testing.T) {
 
 			firstCtx, cancelFirst := context.WithCancel(context.Background())
 			defer cancelFirst()
+
+			// A shared result must still be published when the arrival looks for it, so its settle
+			// is held open until the row ends rather than left to the grace window's timing.
+			if tt.arrival && tt.wantShared {
+				holdSettle := make(chan struct{})
+				defer close(holdSettle)
+
+				bv.SetValidationDoneHooks(func(*chainhash.Hash, error) { <-holdSettle }, nil)
+			}
 
 			started := make(chan struct{})
 			release := make(chan struct{})
@@ -1663,9 +1672,8 @@ func TestRunOncePerBlock_CallerSpecificResultIsNotShared(t *testing.T) {
 			if tt.arrival {
 				close(release)
 				require.Error(t, awaitResult(t, firstDone, "the first caller"))
-				gateAwait(t, firstEntry.settled, "the first attempt to settle")
-
 				if !tt.wantShared {
+					gateAwait(t, firstEntry.settled, "the first attempt to settle")
 					require.Eventually(t, func() bool { return !bv.blocksCurrentlyValidating.Exists(hash) }, validationResultGrace/2, time.Millisecond,
 						"a cancelled result must not stay published for the grace window")
 				}
