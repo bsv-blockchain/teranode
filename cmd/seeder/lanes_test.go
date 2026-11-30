@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -39,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	usql "github.com/bsv-blockchain/teranode/util/usql"
+	"github.com/klauspost/compress/zstd"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
@@ -68,10 +70,12 @@ func TestSeedLayoutHandsOutPositionsByHeight(t *testing.T) {
 func positionsInFileOrder(t *testing.T, path string, lanes *seededLanes) []uint64 {
 	t.Helper()
 
-	f, reader, _, _, err := openUTXOSetFile(path)
+	s, _, _, err := openUTXOSetFile(path, false)
 	require.NoError(t, err)
 
-	defer func() { _ = f.Close() }()
+	defer func() { _ = s.Close() }()
+
+	reader := s.reader
 
 	p := lanes.positioner()
 
@@ -181,6 +185,8 @@ type seedFixture struct {
 	tip      chainhash.Hash
 	tipH     uint32
 	records  []*utxopersister.UTXOWrapper
+	// compressed is set once the set is replaced by a directory of zstd pieces.
+	compressed bool
 }
 
 // newSeedFixture writes blocks 1 to tipHeight on genesis and a UTXO set of records at the given
@@ -288,7 +294,40 @@ func (f *seedFixture) writeSet() {
 	require.NoError(f.t, os.WriteFile(f.utxoFile(), data, 0o600))
 }
 
-func (f *seedFixture) utxoFile() string { return filepath.Join(f.dir, f.name+".utxo-set") }
+func (f *seedFixture) utxoFile() string {
+	if f.compressed {
+		return filepath.Join(f.dir, f.name+".utxo-set"+compressedUTXOSetExtension)
+	}
+
+	return filepath.Join(f.dir, f.name+".utxo-set")
+}
+
+// compress replaces the fixture's UTXO set with a directory of zstd pieces of pieceSize bytes.
+func (f *seedFixture) compress(pieceSize int) {
+	f.t.Helper()
+
+	plain := f.utxoFile()
+
+	data, err := os.ReadFile(plain)
+	require.NoError(f.t, err)
+
+	enc, err := zstd.NewWriter(nil)
+	require.NoError(f.t, err)
+
+	defer func() { _ = enc.Close() }()
+
+	dir := plain + compressedUTXOSetExtension
+	require.NoError(f.t, os.Mkdir(dir, 0o700))
+
+	for i, off := 0, 0; off < len(data); i, off = i+1, off+pieceSize {
+		piece := enc.EncodeAll(data[off:min(off+pieceSize, len(data))], nil)
+		require.NoError(f.t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("piece_%04d.zst", i)), piece, 0o600))
+	}
+
+	require.NoError(f.t, os.Remove(plain))
+
+	f.compressed = true
+}
 
 // seed runs the whole seeder over the fixture.
 func (f *seedFixture) seed(force bool) error {
@@ -410,13 +449,16 @@ func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 	// The second snapshot holds fewer records than the check for stale records reads. On Postgres,
 	// the blockchain store mainnet runs, the header and UTXO passes run together.
 	cases := []struct {
-		name     string
-		heights  []uint32
-		postgres bool
+		name       string
+		heights    []uint32
+		postgres   bool
+		compressed bool
 	}{
-		{"sqlite", fixtureHeights, false},
-		{"sqlite short snapshot", fixtureHeights[:3], false},
-		{"postgres", fixtureHeights, true},
+		{"sqlite", fixtureHeights, false, false},
+		{"sqlite short snapshot", fixtureHeights[:3], false, false},
+		{"postgres", fixtureHeights, true, false},
+		// Every read the seed makes goes through the decoder, across piece boundaries.
+		{"sqlite compressed in pieces", fixtureHeights, false, true},
 	}
 
 	for _, c := range cases {
@@ -425,7 +467,7 @@ func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 			hang := time.AfterFunc(5*time.Minute, func() { panic(t.Name() + " did not finish in 5 minutes") })
 			t.Cleanup(func() { hang.Stop() })
 
-			seedStampsPositionsAndRows(t, c.heights, c.postgres)
+			seedStampsPositionsAndRows(t, c.heights, c.postgres, c.compressed)
 		})
 	}
 }
@@ -447,8 +489,12 @@ func requireCleanClose(t *testing.T, store blockchain_store.Store, grant lane.Gr
 	require.Equal(t, grant.Last, lane.FromSigned(last), "the close counts the whole grant used")
 }
 
-func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
+func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compressed bool) {
 	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, heights)
+
+	if compressed {
+		f.compress(97)
+	}
 
 	if postgres {
 		dsn, teardown, err := tpostgres.SetupTestPostgresContainer()
@@ -572,13 +618,13 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	}
 	t.Cleanup(restore)
 
-	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
+	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false, "")
 	require.ErrorContains(t, err, "failed to clear lastProcessed.dat")
 	requireSeedRecords(t, other, f.tip, true)
 
 	// At off too: the records still describe what the stopped run left in the UTXO store.
 	f.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
-	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
+	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false, "")
 	f.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 	require.ErrorContains(t, err, "failed to clear lastProcessed.dat")
 	requireSeedRecords(t, other, f.tip, true)
@@ -591,18 +637,18 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 
 	// A forced run whose import starts and stops clears both records first, so neither
 	// vouches for the records it left.
-	runImport = func(context.Context, ulogger.Logger, utxo.Store, string, importOptions) error {
+	runUTXOImport = func(context.Context, ulogger.Logger, utxo.Store, string, importOptions) error {
 		return errors.NewProcessingError("import stopped")
 	}
-	t.Cleanup(func() { runImport = importUTXOSet })
-	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
-	runImport = importUTXOSet
+	t.Cleanup(func() { runUTXOImport = importUTXOSet })
+	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false, "")
+	runUTXOImport = importUTXOSet
 	require.ErrorContains(t, err, "import stopped")
 	requireSeedRecords(t, other, f.tip, false)
 
 	// A forced import that starts clears the rows-done record, and a plain re-run then
 	// writes the rows and the checkpoint again.
-	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
+	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false, "")
 	require.NoError(t, err)
 
 	written, err = seededRowsWritten(ctx, other, f.tip)
@@ -731,7 +777,7 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 			require.NoError(t, err)
 
-			tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false)
+			tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
 			require.NoError(t, err)
 
 			if importedAt == settings.LaneMigrationShadow {

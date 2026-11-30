@@ -113,14 +113,16 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		return nil, errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
 	}
 
-	f, reader, _, tipHeight, err := openUTXOSetFile(utxoFile)
+	s, _, tipHeight, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return nil, err
 	}
 
 	defer func() {
-		_ = f.Close()
+		_ = s.Close()
 	}()
+
+	reader := s.reader
 
 	// The tip height sizes the per-height arrays, so one read from the file is bounded first.
 	if tipHeight > maxSeedTipHeight {
@@ -174,7 +176,7 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 		l.nonCoinbase++
 	}
 
-	if err = checkCountedFooter(f, footer, l.total(), utxos); err != nil {
+	if err = checkCountedFooter(s.footerSource(), footer, l.total(), utxos); err != nil {
 		return nil, errors.NewProcessingError("counting the records of %s", utxoFile, err)
 	}
 
@@ -191,16 +193,20 @@ func countSeedLayout(ctx context.Context, utxoFile string) (*seedLayout, error) 
 }
 
 // checkCountedFooter compares the counts read with the file's footer: the bytes the records ended
-// at, or, when they ended at a clean EOF, the footer read by seeking.
-func checkCountedFooter(f *os.File, footer []byte, txs, utxos uint64) error {
+// at, or, when they ended at a clean EOF, the footer read by seeking f. A compressed set has no f,
+// so its footer comes from the stream or not at all.
+func checkCountedFooter(f io.Reader, footer []byte, txs, utxos uint64) error {
 	var (
 		wantTxs, wantUTXOs uint64
 		err                error
 	)
 
-	if footer != nil {
+	switch {
+	case footer != nil:
 		wantTxs, wantUTXOs, err = utxopersister.DecodeFooter(footer)
-	} else {
+	case f == nil:
+		err = errors.NewProcessingError("the records ended without a footer")
+	default:
 		wantTxs, wantUTXOs, err = utxopersister.GetFooter(f)
 	}
 
@@ -328,14 +334,16 @@ func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSett
 		}
 	}()
 
-	f, reader, _, _, err := openUTXOSetFile(utxoFile)
+	s, _, _, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return err
 	}
 
 	defer func() {
-		_ = f.Close()
+		_ = s.Close()
 	}()
+
+	reader := s.reader
 
 	for i := 0; i < probedRecords; i++ {
 		frame, _, readErr := utxopersister.ReadUTXOWrapperFrame(reader, nil)
@@ -709,10 +717,10 @@ func forgetSeededRows(ctx context.Context, store blockchain.Store, tip chainhash
 }
 
 // holdsSeedRecords reports whether the blockchain store holds the done records of a shadow seed of
-// the snapshot in utxoFile, which an import at off clears. Only a regular file is read here: a
-// pipe can be read once, and a file that cannot be read is reported by the import.
+// the snapshot in utxoFile, which an import at off clears. A named pipe is not read here, because
+// it can be read once, and a set that cannot be read is reported by the import.
 func holdsSeedRecords(ctx context.Context, store blockchain.Store, utxoFile string) (bool, error) {
-	if info, err := os.Stat(utxoFile); err != nil || !info.Mode().IsRegular() {
+	if info, err := os.Stat(utxoFile); err != nil || info.Mode()&os.ModeNamedPipe != 0 {
 		return false, nil
 	}
 
@@ -821,14 +829,16 @@ const probedRecords = 16
 // while the rows name the new ones. With requirePresent, a record missing from the store is refused
 // too, for a run that relies on a completed import. It looks up the file's first records only.
 func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile string, lanes *seededLanes, requirePresent bool) error {
-	f, reader, _, _, err := openUTXOSetFile(utxoFile)
+	s, _, _, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return err
 	}
 
 	defer func() {
-		_ = f.Close()
+		_ = s.Close()
 	}()
+
+	reader := s.reader
 
 	p := lanes.positioner()
 
