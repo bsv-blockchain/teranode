@@ -176,6 +176,31 @@ func TestGetUtxoStoreWithLaneMigrationShadowGivesTheStoreASource(t *testing.T) {
 	require.Equal(t, 1, allocators, "the allocator is retained for close, once")
 }
 
+// At shadow, a process that runs no service creating records asks for no lease source and holds no
+// allocator, so it takes no lane.
+func TestGetUtxoStoreWithLaneMigrationShadowTakesNoLeaseInAProcessThatDoesNotCreate(t *testing.T) {
+	ctx := context.Background()
+
+	appSettings, opened := laneStoreFixture(t, "lane_no_creator", true, func() (lane.LeaseSource, error) {
+		require.Fail(t, "a process that creates no records asks for no lease source")
+
+		return nil, nil
+	})
+
+	d := &Stores{skipLaneLease: true}
+
+	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
+	require.NoError(t, err)
+	require.Same(t, opened, store)
+
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+
+	for _, client := range d.constructedClients {
+		_, ok := client.(*lane.Allocator)
+		require.False(t, ok, "no allocator is retained")
+	}
+}
+
 // plainStore has only what utxo.Store promises, so it cannot take lane positions and has nothing to
 // unwrap to.
 type plainStore struct {

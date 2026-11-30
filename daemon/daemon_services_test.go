@@ -64,6 +64,42 @@ func TestLaneReaderWanted(t *testing.T) {
 	}
 }
 
+// A process takes a lane lease at start only if it creates records: the validator, block validation,
+// subtree validation, legacy or block assembly, or propagation or RPC with a local validator.
+func TestLaneLeaseWanted(t *testing.T) {
+	services := []string{serviceValidatorFormal, serviceBlockValidationFormal, serviceSubtreeValidationFormal, serviceLegacyFormal,
+		serviceBlockAssemblyFormal, servicePropagationFormal, serviceRPCFormal, serviceAssetFormal, servicePrunerFormal, serviceAlertFormal,
+		serviceBlockPersisterFormal, serviceUtxoPersisterFormal, serviceNameP2PFormal, serviceBlockchainFormal}
+
+	only := func(on string) []string {
+		args := make([]string, 0, len(services))
+
+		for _, s := range services {
+			flag := "0"
+			if s == on {
+				flag = "1"
+			}
+
+			args = append(args, "-"+strings.ToLower(s)+"="+flag)
+		}
+
+		return args
+	}
+
+	for _, s := range []string{serviceValidatorFormal, serviceBlockValidationFormal, serviceSubtreeValidationFormal, serviceLegacyFormal, serviceBlockAssemblyFormal} {
+		require.True(t, laneLeaseWanted(only(s), false), s)
+	}
+
+	for _, s := range []string{servicePropagationFormal, serviceRPCFormal} {
+		require.True(t, laneLeaseWanted(only(s), true), "%s with a local validator", s)
+		require.False(t, laneLeaseWanted(only(s), false), "%s with a remote validator", s)
+	}
+
+	for _, s := range []string{serviceAssetFormal, servicePrunerFormal, serviceAlertFormal, serviceBlockPersisterFormal, serviceUtxoPersisterFormal, serviceNameP2PFormal, serviceBlockchainFormal} {
+		require.False(t, laneLeaseWanted(only(s), true), s)
+	}
+}
+
 // At off, starting the lane reader starts nothing and clears a reader left from before.
 func TestStartLaneReaderAtOffStartsNothing(t *testing.T) {
 	u, err := url.Parse("sqlitememory:///")
