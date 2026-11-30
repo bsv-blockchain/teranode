@@ -716,7 +716,7 @@ func (u *BlockValidation) checkQuickValidationCoinbase(block *model.Block, calle
 }
 
 // commitBlock performs the shared final commit for the quick-validation path:
-// add the block to the blockchain (subtrees + mined already set), unlock any
+// add the block to the blockchain (subtrees set, and mined set when lanes are off), unlock any
 // locked UTXOs, and mark the block present in cache. It sends no
 // BlockSubtreesSet notification, because the insert already wrote subtrees_set. Extracted verbatim from quickValidateBlock /
 // quickValidateBlockAsync so both share one commit tail.

@@ -384,8 +384,9 @@ func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainh
 
 // quickLaneRows builds the lane map rows of block from the positions its quick validation
 // collected on ctx. It returns no rows when lanes are off, the block has no transaction besides its
-// coinbase, or its records hold no position; complete is false only when the rows were due and
-// could not be built, which is counted and logged.
+// coinbase, or its records hold no position. complete is false, counted and logged, when a read of
+// existing positions failed, the rows could not be built, or a lane bitmaps file could not be
+// written; the block must not then be stored.
 func (u *BlockValidation) quickLaneRows(ctx context.Context, block *model.Block) (rows []lane.MapRow, complete bool) {
 	q := quickLanePositionsFrom(ctx)
 	if q == nil || len(block.Subtrees) == 0 {

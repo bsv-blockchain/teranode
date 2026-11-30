@@ -438,7 +438,7 @@ func (s decorateFailingStore) BatchDecorate(ctx context.Context, items []*utxo.U
 
 // The collection takes created records only, counts a record without a position, holds its
 // positions in per-lane bitmaps past the pending bound, and a failed read of existing records
-// stores the block without rows, counted, rather than failing it.
+// makes the rows incomplete, counted, so the block is not stored.
 func TestQuickLanePositionsCollect(t *testing.T) {
 	tSettings := testutil.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
@@ -713,8 +713,8 @@ func laneServiceMetric(t *testing.T, metric, service string) float64 {
 	return sum
 }
 
-// commitBlock stores a quick-validated block with its rows, which the lane reader and the pruner's
-// lane rule then judge, and stores it without rows when its positions cannot be read.
+// commitBlock stores a quick-validated block and its mined step gives it its rows, which the lane
+// reader and the pruner's lane rule then judge; it stores nothing when its positions cannot be read.
 func TestQuickValidatedBlockCommit(t *testing.T) {
 	t.Run("rows reach the reader and the pruner", func(t *testing.T) {
 		f := newQuickLaneCommitFixture(t, "QUICK_LANE_READER")
@@ -934,9 +934,9 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	return f
 }
 
-// dropReservation clears the block's id reservation, the durable row and this process's copy, so
-// full validation can store the block first also where StoreBlock refuses a block with no id while
-// quick validation holds its reservation (refuseUnfinishedQuickValidation, bsv-blockchain/teranode#2372).
+// dropReservation clears the block's id reservation, the durable row and this process's copy. This
+// branch's StoreBlock does not check it for a block stored with no id; bsv-blockchain/teranode#2372
+// refuses such a store while the reservation is held, so the tests also pass merged with it.
 func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
 	t.Helper()
 

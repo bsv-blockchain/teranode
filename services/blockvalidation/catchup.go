@@ -2913,7 +2913,7 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 		// and normal validation would find the block stored and do nothing. No write can still be
 		// in flight: awaitSubtreeWrites returned nil before commitBlock ran, so no waitDone join is
 		// needed. If the block is stored, its outputs stay locked and nothing unlocks them later
-		// (bsv-blockchain/teranode#2015): the setMined worker skips a block with mined_set, and a
+		// (bsv-blockchain/teranode#2015): the mined step unlocks nothing, and a
 		// stored block is skipped by catch-up and by processBlockFound.
 		// Quick validation spends locked outputs anyway (WithIgnoreLocked), so a later checkpointed
 		// block that spends them still commits. Only a spend through full validation or the
