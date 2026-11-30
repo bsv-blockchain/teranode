@@ -334,8 +334,8 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 }
 
 // noteMinedWrite records whether today's mined write of the best block has finished, reading its
-// mined_set flag every poll: a block's rows commit with it, today's mined state lands seconds
-// later, and a reorg or an invalidation can clear the flag again. A failed read, or a write still
+// mined_set flag every poll: the flag lands after the block is stored (seconds after it for block
+// assembly's own block, whose rows commit with it), and a reorg or an invalidation can clear it. A failed read, or a write still
 // unfinished minedWriteLimit after the block was stored, leaves no block pending, so its answers
 // count as they did.
 func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
@@ -550,9 +550,10 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 }
 
 // rereadRows reads once the rows of each block in rowsDue, after a poll found the best block
-// mined, and gives the index those it finds (Index.FillRows): by then the mined step of each such
-// block below it has inserted its rows, or found none to insert. A read that fails keeps the block
-// for the next poll. Rows that land later still are read at the next rebuild.
+// mined, and gives the index those it finds (Index.FillRows). A read that succeeds drops the
+// block, also when it finds no rows, and it can run before that block's own mined step has
+// inserted them. A read that fails keeps the block for the next poll. Rows that land after the
+// read are loaded at the next rebuild.
 func (r *Reader) rereadRows(ctx context.Context) {
 	if !r.bestMined || len(r.rowsDue) == 0 || !r.lockLoad(ctx) {
 		return
