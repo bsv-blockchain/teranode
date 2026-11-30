@@ -785,6 +785,7 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		subtreeStore,
 		blockchainClient,
 		blockassembly.WithTxMetaProducer(txMetaProducer),
+		blockassembly.WithTxRechecker(newTxEraRechecker(createLogger(serviceBlockAssembly), appSettings, utxoStore)),
 	))
 }
 

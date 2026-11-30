@@ -120,6 +120,12 @@ type BlockAssembler struct {
 	// settleRetryScheduled is set while a retry of a failed settleTemplate is scheduled.
 	settleRetryScheduled atomic.Bool
 
+	// txRechecker rechecks a transaction kept out for the height it was validated at; nil
+	// leaves it out (tx_era_recheck.go). eraReloadRequested is set while a reload for one the
+	// dequeue kept out waits to be taken.
+	txRechecker        TxRechecker
+	eraReloadRequested atomic.Bool
+
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
 	// undecidedExcludeAfter is left out of a load instead of failing it (see undecidedLoad).
@@ -390,6 +396,7 @@ type blockAssemblerOptions struct {
 	txMetaEvictor    *subtreeprocessor.TxMetaEvictor
 	laneBitmapsKeep  subtreeprocessor.LaneBitmapsKeeper
 	retainedSubtrees func() []*subtree.Subtree
+	txRechecker      TxRechecker
 }
 
 // WithRetainedSubtrees keeps the subtrees fn returns mapped when the subtree processor
@@ -484,6 +491,7 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		blockchainClient:    blockchainClient,
 		subtreeProcessor:    subtreeProcessor,
 		txMetaEvictor:       options.txMetaEvictor,
+		txRechecker:         options.txRechecker,
 		defaultMiningNBits:  defaultMiningBits,
 		resetCh:             make(chan resetRequest, 2),
 		reconcileCh:         make(chan struct{}, 1),
@@ -501,6 +509,11 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 	// advancing. BeatIfStarted, not Beat: WaitForPendingBlocks also runs from
 	// Start, before the loop owns the heartbeat (issue 1447).
 	subtreeProcessor.SetProgressHook(b.heartbeat.BeatIfStarted)
+
+	// A transaction the dequeue keeps out for its validated height is rechecked by a reload.
+	if b.txRechecker != nil {
+		subtreeProcessor.SetTxEraDropHook(b.requestEraReload)
+	}
 
 	return b, nil
 }
@@ -1900,6 +1913,8 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 	if err != nil {
 		return nil, err
 	}
+
+	b.recheckOutOfEra(ctx, txs, heights)
 
 	return b.subtreeProcessor.FilterUnminedTxEra(txs, heights), nil
 }
@@ -5891,6 +5906,8 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		// Drain never splits an equal-CreatedAt group across batches, so the
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
+
+		b.recheckOutOfEra(ctx, batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
 
