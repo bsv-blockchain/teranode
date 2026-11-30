@@ -865,6 +865,60 @@ func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapp
 	require.Empty(t, stp.retiredSubtrees)
 }
 
+// In mmap mode every store request the reorg and the restore of a failed movement send to the queue
+// reads its subtree's nodes, so each holds a pin until the store is done with it.
+func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
+	paths := map[string]func(stp *SubtreeProcessor, ctx context.Context){
+		"awaitQueuedStores": func(stp *SubtreeProcessor, ctx context.Context) {
+			require.Error(t, stp.awaitQueuedStores(ctx, "test", 0))
+		},
+		"announceChainedSubtrees": func(stp *SubtreeProcessor, ctx context.Context) {
+			require.NoError(t, stp.announceChainedSubtrees(ctx, "test"))
+		},
+		"wantRestored": func(stp *SubtreeProcessor, _ context.Context) {
+			stp.wantRestored(stp.chainedSubtrees)
+		},
+	}
+
+	for name, send := range paths {
+		t.Run(name, func(t *testing.T) {
+			q := NewStoreQueue(1 << 40)
+			stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
+				stp.storeQueue = q
+				stp.mmapDir = t.TempDir()
+			})
+			addStoredPrefixTxs(t, stp, 8*5)
+
+			// settle what the build sent, so the path has to send again
+			for q.Len() > 0 {
+				req, _, ok := q.Take(t.Context())
+				require.True(t, ok)
+
+				req.Done()
+				req.Settled()
+			}
+
+			require.Empty(t, stp.storagePins.Pinned())
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			send(stp, ctx)
+
+			var mapped []*subtreepkg.Subtree
+
+			for _, st := range stp.chainedSubtrees {
+				if st.IsMmapBacked() {
+					mapped = append(mapped, st)
+				}
+			}
+
+			require.NotEmpty(t, mapped)
+			require.True(t, samePointers(mapped, stp.storagePins.Pinned()), "a request was sent without a pin on its subtree")
+		})
+	}
+}
+
 // handleMoveForwardRequest's rollback puts its chain back after the block's rechain retired it.
 func TestStoreQueue_AFailedMoveForwardLeavesItsRestoredChainWanted(t *testing.T) {
 	stp, block := newMoveForwardCommitBoundaryProcessor(t)
