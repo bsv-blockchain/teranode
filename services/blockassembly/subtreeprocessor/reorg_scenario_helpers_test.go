@@ -101,6 +101,10 @@ type reorgScenarioConfig struct {
 	// blocks too (B, P and F), as when the winning miner mined X as well.
 	lostChildParentsInWinners bool
 
+	// lostChildrenInWinners puts the lost-block children in the winning blocks too, as when the
+	// winning miner mined them (without their parent X unless lostChildParentsInWinners is set).
+	lostChildrenInWinners bool
+
 	// lostChildChain makes the lost-block children a chain instead of one child per X: the first
 	// spends X, and each following one spends the one before it (C spends X, D spends C).
 	lostChildChain bool
@@ -501,6 +505,12 @@ func newReorgScenario(t testing.TB, cfg reorgScenarioConfig) *reorgScenario {
 	if cfg.lostChildParentsInWinners {
 		for x := range cfg.lostChildOfPending {
 			sc.winnerIDs = append(sc.winnerIDs, kindRawD1|scenarioID(x))
+		}
+	}
+
+	if cfg.lostChildrenInWinners {
+		for j := range cfg.lostChildOfPending {
+			sc.winnerIDs = append(sc.winnerIDs, kindRawD1|scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost+j))
 		}
 	}
 
