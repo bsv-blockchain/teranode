@@ -11,8 +11,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -981,9 +983,32 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	_, err = deps.capTime(context.Background(), blockHeader2.Hash(), 3, 3)
 	require.Error(t, err, "no block at that height on the target's chain")
 
+	limited := &headerLimitClient{ClientI: ba.blockchainClient, limit: 1}
+	ba.blockchainClient, ba.settings.BlockChain.MaxBlockHeadersPerRequest = limited, 1
+	at, err = deps.capTime(context.Background(), blockHeader2.Hash(), 2, 1)
+	require.NoError(t, err, "a server limit below the blocks to read")
+	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at)
+	require.Equal(t, []uint64{1, 1}, limited.counts, "one request per header, each within the limit")
+
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")
 	require.Equal(t, ba.settings.UtxoStore.UnminedTxRetention, deps.retention)
+}
+
+// headerLimitClient refuses a header read above limit, as the blockchain service does, and records each count.
+type headerLimitClient struct {
+	blockchain.ClientI
+	limit  uint64
+	counts []uint64
+}
+
+func (c *headerLimitClient) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	c.counts = append(c.counts, count)
+	if count > c.limit {
+		return nil, nil, errors.NewInvalidArgumentError("%d headers requested, maximum is %d", count, c.limit)
+	}
+
+	return c.ClientI.GetBlockHeaders(ctx, hash, count)
 }
 
 // blockingWindowStore is a UTXO store whose window read blocks until its run is cancelled, and says

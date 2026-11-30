@@ -367,16 +367,32 @@ func (b *BlockAssembler) laneRestartDeps() laneRestartDeps {
 }
 
 // laneCapTime returns when the blockchain database recorded the block at height on target's chain.
+// It reads the headers back from target in requests of at most blockchain_maxBlockHeadersPerRequest,
+// the most the blockchain service hands out in one request.
 func (b *BlockAssembler) laneCapTime(ctx context.Context, target *chainhash.Hash, targetHeight, height uint32) (time.Time, error) {
-	_, metas, err := b.blockchainClient.GetBlockHeaders(ctx, target, uint64(targetHeight-height)+1)
-	if err != nil {
-		return time.Time{}, err
+	limit := uint64(1_000_000)
+	if b.settings != nil && b.settings.BlockChain.MaxBlockHeadersPerRequest > 0 {
+		limit = uint64(b.settings.BlockChain.MaxBlockHeadersPerRequest)
 	}
 
-	for _, m := range metas {
-		if m.Height == height {
-			return time.Unix(int64(m.Timestamp), 0), nil
+	from, remaining := target, uint64(targetHeight-height)+1
+	for remaining > 0 {
+		headers, metas, err := b.blockchainClient.GetBlockHeaders(ctx, from, min(remaining, limit))
+		if err != nil {
+			return time.Time{}, err
 		}
+
+		for _, m := range metas {
+			if m.Height == height {
+				return time.Unix(int64(m.Timestamp), 0), nil
+			}
+		}
+
+		if len(headers) == 0 || uint64(len(headers)) >= remaining {
+			break
+		}
+
+		from, remaining = headers[len(headers)-1].HashPrevBlock, remaining-uint64(len(headers))
 	}
 
 	return time.Time{}, errors.NewProcessingError("no block at height %d on the chain of %s", height, target.String())
