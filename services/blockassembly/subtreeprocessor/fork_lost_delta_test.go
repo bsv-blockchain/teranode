@@ -84,7 +84,7 @@ func TestReorgScenario_ForkLostDeltaMatchesComputeReorgDelta(t *testing.T) {
 
 						got := pre
 						if winners == 2 {
-							mask, ok := markFirstSet(first, union, 4)
+							mask, ok := markFirstSet(ctx, first, union, 4)
 							require.True(t, ok)
 
 							got = deriveForkDelta(pre, mask, union, 4)
@@ -468,7 +468,13 @@ func TestReorgScenario_ForkLostDeltaRefusesWhenTheUnionMissesAHash(t *testing.T)
 	secondOnly, _, err := stp.buildUnionSet(ctx, []*model.Block{second})
 	require.NoError(t, err)
 
-	mask, ok := markFirstSet(firstSet, secondOnly, 2)
+	mask, ok := markFirstSet(ctx, firstSet, secondOnly, 2)
+	require.False(t, ok)
+	require.Nil(t, mask)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	mask, ok = markFirstSet(cancelled, firstSet, firstSet, 2)
 	require.False(t, ok)
 	require.Nil(t, mask)
 
@@ -478,6 +484,32 @@ func TestReorgScenario_ForkLostDeltaRefusesWhenTheUnionMissesAHash(t *testing.T)
 
 	// pre.D2 holds hashes of the first block, which this union lacks
 	require.Nil(t, deriveForkDelta(pre, make([]atomic.Uint64, (secondOnly.Positions()+63)/64), secondOnly, 2))
+}
+
+type cancelDuringMaskScanContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int32
+}
+
+func (c *cancelDuringMaskScanContext) Err() error {
+	if c.checks.Add(1) == 3 {
+		c.cancel()
+	}
+
+	return c.Context.Err()
+}
+
+// Cancellation after the scan starts stops it without returning a partial mask.
+func TestReorgScenario_ForkLostDeltaStopsFirstSetScanOnCancellation(t *testing.T) {
+	set := buildSet(t, randHashes(128, 17), 128, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scanCtx := &cancelDuringMaskScanContext{Context: ctx, cancel: cancel}
+	mask, ok := markFirstSet(scanCtx, set, set, 1)
+	require.False(t, ok)
+	require.Nil(t, mask)
 }
 
 // The tests run the derivation over several chunks of candidates: the concatenation keeps the order.
@@ -541,7 +573,7 @@ func requireDerivedMatches(t *testing.T, stp *SubtreeProcessor, lost *model.Bloc
 	want, err := stp.computeReorgDelta(ctx, []*model.Block{lost}, union, 4)
 	require.NoError(t, err)
 
-	mask, ok := markFirstSet(first, union, 4)
+	mask, ok := markFirstSet(ctx, first, union, 4)
 	require.True(t, ok)
 
 	got := deriveForkDelta(pre, mask, union, 4)

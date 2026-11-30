@@ -154,26 +154,45 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 }
 
 // markFirstSet is one bit for every position of union, set for the hashes of first. A hash of first that
-// union lacks cannot be: it returns false then, and the mask is not to be used.
-func markFirstSet(first, union *SortedHashSet, workers int) ([]atomic.Uint64, bool) {
+// union lacks cannot be: it returns false then, and the mask is not to be used. Cancellation stops the scan.
+func markFirstSet(ctx context.Context, first, union *SortedHashSet, workers int) ([]atomic.Uint64, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+
+	if !first.frozen.Load() {
+		panic(errNotFrozen)
+	}
+
 	mask := make([]atomic.Uint64, (union.Positions()+63)/64)
 
 	var missed atomic.Bool
 
-	first.IterPositions(workers, func(_ int, _ uint64, h *chainhash.Hash) {
-		pos, ok := union.Find(*h)
-		if !ok {
-			missed.Store(true)
-			return
-		}
+	// Iterate here so cancellation can end each partition's scan, not just skip its callback.
+	parallelFor(len(first.parts), workers, func(p int) {
+		keys := first.parts[p].keys
+		for i := range keys {
+			if ctx.Err() != nil {
+				return
+			}
+			if i > 0 && keys[i] == keys[i-1] {
+				continue
+			}
 
-		word, bit := &mask[pos/64], uint64(1)<<(pos%64)
-		if word.Load()&bit == 0 {
-			word.Or(bit)
+			pos, ok := union.Find(keys[i])
+			if !ok {
+				missed.Store(true)
+				continue
+			}
+
+			word, bit := &mask[pos/64], uint64(1)<<(pos%64)
+			if word.Load()&bit == 0 {
+				word.Or(bit)
+			}
 		}
 	})
 
-	if missed.Load() {
+	if missed.Load() || ctx.Err() != nil {
 		return nil, false
 	}
 
