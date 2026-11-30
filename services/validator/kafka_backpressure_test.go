@@ -1345,6 +1345,7 @@ func TestKafkaTopicRetention(t *testing.T) {
 
 	tSettings.Kafka.ValidatorTxsConfig = nil
 	require.Equal(t, 10*time.Minute, v.kafkaTopicRetention(), "no topic URL uses the producer default")
+	require.Equal(t, 10*time.Minute, (&Server{}).kafkaTopicRetention(), "no settings use it too")
 
 	for raw, want := range map[string]time.Duration{
 		"kafka://localhost:9092/txs?partitions=1":                 10 * time.Minute,
@@ -1764,13 +1765,18 @@ func TestFetchPauser_HoldCappedReleasesAtTheCap(t *testing.T) {
 	require.Eventually(t, func() bool { return consumer.resumeCount() == 1 }, 2*time.Second, 5*time.Millisecond)
 	require.Equal(t, int32(1), capped.Load())
 
-	// A hold released before its cap, then held again with no cap in reach.
+	// A hold released before its cap: the cap goes with it.
 	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
 	pauser.set(fetchPauseCheckpoint, false)
+	require.Empty(t, pauser.caps)
+	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, int32(1), capped.Load(), "a released hold's cap never fires")
+
+	// Held again with no cap in reach.
 	pauser.holdCapped(fetchPauseCheckpoint, time.Hour, func() { capped.Add(1) })
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, 3, consumer.pauseCount())
-	require.Equal(t, 2, consumer.resumeCount(), "only the explicit release resumed")
+	require.Equal(t, 2, consumer.resumeCount(), "only the explicit releases resumed")
 	require.Equal(t, int32(1), capped.Load())
 
 	pauser.set(fetchPauseCheckpoint, false)
@@ -1842,5 +1848,17 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 	cancel()
 	require.Error(t, <-handled)
 	require.Equal(t, 1, resumes(), "the stall's end finds the pause already released")
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	// A second stall that ends before the cap: the stall's end releases it.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() { handled <- server.handleKafkaTxMessage(ctx2, msg) }()
+
+	require.Eventually(t, func() bool { return pauses() == 2 }, 3*time.Second, 10*time.Millisecond)
+	require.InDelta(t, 1.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	cancel2()
+	require.Error(t, <-handled)
+	require.Equal(t, 2, resumes())
 	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
 }

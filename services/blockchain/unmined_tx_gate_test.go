@@ -108,7 +108,8 @@ func TestUnminedTxGate_NilAccepts(t *testing.T) {
 	require.False(t, nilGate.Refuses(context.Background(), nil))
 	require.InDelta(t, 0.0, nilGate.RefusedTotal(), 0)
 
-	noClient := newUnminedTxGate(ulogger.TestLogger{}, nil, gateSettings(t, "utxoset"), "test_no_client")
+	noClient := NewUnminedTxGate(ulogger.TestLogger{}, nil, gateSettings(t, "utxoset"), "test_no_client")
+	require.False(t, noClient.heightReading.Load(), "no client, no read at construction")
 	require.False(t, noClient.Refuses(context.Background(), nil))
 }
 
@@ -124,6 +125,8 @@ func TestUnminedTxGate_LogsOncePerInterval(t *testing.T) {
 
 	// The first refusal logged and reset the pending count; four are pending.
 	require.Equal(t, uint64(4), gate.sinceLog.Load())
+
+	require.Less(t, gate.lastLogNanos.Load(), int64(time.Hour), "timed from the gate's start, not the wall clock")
 
 	// Open the interval again: the next refusal logs all five pending.
 	gate.lastLogNanos.Store(0)
@@ -449,6 +452,18 @@ func TestUnminedTxGate_RefusesAfterCheckpointAnswer(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.False(t, refused)
 		waitForHeightRead(t, gate)
+
+		// A header with no height is a failed read, not a crash.
+		noMeta := &Mock{}
+		noMeta.Test(t)
+		fsmRead(noMeta, &running)
+		noMeta.On("GetBestBlockHeader", mock.Anything).Return(&model.BlockHeader{}, (*model.BlockHeaderMeta)(nil), nil)
+
+		gate = newUnminedTxGate(ulogger.TestLogger{}, noMeta, gateSettings(t, "utxoset"), "test_decide_no_meta")
+		require.True(t, gate.Refuses(ctx, nil))
+		waitForHeightRead(t, gate)
+		require.Positive(t, gate.readFailNanos.Load())
+		require.False(t, gate.reached.Load())
 	})
 }
 
