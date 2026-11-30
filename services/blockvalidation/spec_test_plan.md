@@ -503,8 +503,8 @@ A crash point is a moment where the process can stop, or a call can fail, betwee
 | F4 | inside the chained spend wave | some spends done | replay | as F2 |
 | F5 | between batches | earlier batches applied | replay, reusing the ID from the first transaction | same ID; correct even if that transaction was mined elsewhere before |
 | F6 | all batches applied, before the unlock | outputs locked unless the lock skip applies, no block row, reservation held | quick validation's retry | no orphaned locked outputs |
-| F7 | after the unlock, before AddBlock, or AddBlock fails and the block is not stored | outputs unlocked, no block row, reservation held; a store without an id is refused | quick validation's retry | same result as a clean quick validation |
-| F7a | AddBlock refuses the id as not above the parent's | outputs unlocked, no block row, reservation dropped; a store without an id is allowed | quick validation's retry under a new id, or any route, since every record is written | same result as a clean quick validation |
+| F7 | after the unlock, before AddBlock, or AddBlock fails for a reason other than F7a and the block is not stored | outputs unlocked, no block row, reservation held; a store without an id is refused | quick validation's retry | same result as a clean quick validation |
+| F7a | AddBlock refuses the id as not above the parent's | outputs unlocked, no block row, reservation dropped; a store without an id is allowed | quick validation's retry on a freshly decoded block reserves a new id and stores it | as a clean quick validation; a full validation without a header proof on the outpoint-only path can instead reject the block on its fee-0 records and store it invalid |
 | F8 | after AddBlock | committed, outputs unlocked | not needed | — |
 | F9 | after AddBlock, before cache update | cache only | not needed | — |
 | F10 | async subtree write fails | committed with `subtrees_set`, files never written (GAP-BV-029) | **none** | every `subtrees_set` block has its files |
