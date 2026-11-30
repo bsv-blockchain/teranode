@@ -74,13 +74,13 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 		require.True(t, want.HandedAt.Equal(got[i].HandedAt), "%s, want %s", got[i].HandedAt, want.HandedAt)
 	}
 
-	// First 0 is a lane that caps nothing, and it crosses the wire with its height and time.
-	store.grants = []lane.CapGrant{{Lane: 1, First: 0, Height: 996, HandedAt: handedAt}}
+	// A lane that caps nothing has First lane.FirstPosition, and it crosses the wire with its height and time.
+	store.grants = []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 996, HandedAt: handedAt}}
 
 	got, err = c.LaneCapGrants(context.Background(), 995)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	require.Zero(t, got[0].First)
+	require.Equal(t, lane.FirstPosition, got[0].First)
 	require.Equal(t, uint32(996), got[0].Height)
 	require.True(t, handedAt.Equal(got[0].HandedAt))
 
@@ -93,6 +93,7 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 	for name, g := range map[string]*blockchain_api.LaneCapGrant{
 		"lane above 255":       {Lane: lane.MaxLane + 1, First: 1},
 		"first above the lane": {Lane: 1, First: lane.MaxPosition + 1},
+		"first 0":              {Lane: 1, First: 0},
 	} {
 		raw := &Client{client: &rawCapGrants{resp: &blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{g}}}, logger: tc.logger}
 

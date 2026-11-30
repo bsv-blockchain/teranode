@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pebble"
@@ -209,6 +210,46 @@ func TestGetUtxoStoreWithLaneMigrationShadowGivesTheStoreASource(t *testing.T) {
 	}
 
 	require.Equal(t, 1, allocators, "the allocator is retained for close, once")
+}
+
+// At shadow, a process that runs no service creating records asks for no lease source and holds no
+// allocator, so it takes no lane, and a create through its store fails and writes nothing.
+func TestGetUtxoStoreWithLaneMigrationShadowTakesNoLeaseInAProcessThatDoesNotCreate(t *testing.T) {
+	ctx := context.Background()
+
+	appSettings, _ := laneStoreFixture(t, "lane_no_creator", true, func() (lane.LeaseSource, error) {
+		require.Fail(t, "a process that creates no records asks for no lease source")
+
+		return nil, nil
+	})
+
+	storeURL, err := url.Parse("sqlitememory:///lane_no_creator_factory")
+	require.NoError(t, err)
+
+	appSettings.UtxoStore.UtxoStore = storeURL
+	newMainUtxoStore = func(ctx context.Context, logger ulogger.Logger, s *settings.Settings) (utxostore.Store, error) {
+		return utxofactory.NewStore(ctx, logger, s, "main", false)
+	}
+
+	d := &Stores{skipLaneLease: true}
+
+	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+
+	root := tests.BuildMultiWorkload(t, 0xe7, 1, 1).Roots[0]
+
+	_, _, err = store.SpendAndCreate(ctx, root, 900, utxostore.WithCreateOnly())
+	require.Error(t, err, "the factory's unconfigured source refuses the position")
+
+	_, err = store.Get(ctx, root.TxIDChainHash())
+	require.Error(t, err, "no record was written")
+
+	for _, client := range d.constructedClients {
+		_, ok := client.(*lane.Allocator)
+		require.False(t, ok, "no allocator is retained")
+	}
 }
 
 // plainStore has only what utxo.Store promises, so it cannot take lane positions and has nothing to
@@ -530,8 +571,8 @@ func TestGetUtxoStoreGivesTheSourceToTheStoreBeneathAWrapper(t *testing.T) {
 	require.Equal(t, lane.Pack(9, 1), md.LanePosition)
 }
 
-// The lease is open before GetUtxoStore returns, so a process that never creates records still
-// holds a lane, and a create does not open another.
+// In a process that creates records the lease is open before GetUtxoStore returns, so a create
+// does not open another.
 func TestGetUtxoStoreTakesTheLeaseBeforeItReturns(t *testing.T) {
 	ctx := context.Background()
 	source := &laneSource{}

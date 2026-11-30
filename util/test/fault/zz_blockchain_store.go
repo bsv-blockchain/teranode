@@ -856,17 +856,17 @@ func (w *BlockchainStore) ReleaseLaneLease(p0 context.Context, p1 options.LaneLe
 	return r0, r1
 }
 
-func (w *BlockchainStore) RenewLaneLease(p0 context.Context, p1 options.LaneLeaseRenew) (r0 lane.Grant, r1 bool, r2 bool, r3 error) {
+func (w *BlockchainStore) RenewLaneLease(p0 context.Context, p1 options.LaneLeaseRenew) (r0 lane.Grant, r1 bool, r2 bool, r3 bool, r4 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "RenewLaneLease", true, p1)
 	if err := c.before(); err != nil {
-		r3 = c.after(err)
-		return r0, r1, r2, r3
+		r4 = c.after(err)
+		return r0, r1, r2, r3, r4
 	}
 
-	r0, r1, r2, r3 = w.inner.RenewLaneLease(p0, p1)
-	r3 = c.after(r3)
+	r0, r1, r2, r3, r4 = w.inner.RenewLaneLease(p0, p1)
+	r4 = c.after(r4)
 
-	return r0, r1, r2, r3
+	return r0, r1, r2, r3, r4
 }
 
 func (w *BlockchainStore) RevalidateBlock(p0 context.Context, p1 *chainhash.Hash) (r0 error) {
