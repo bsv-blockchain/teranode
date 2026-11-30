@@ -21,7 +21,8 @@ import (
 // none of them holds mined_set back. A failure returns an error, which leaves mined_set false for
 // the retry, unless the block already has rows: those are kept, and the block is marked mined.
 // withoutRecord is the number of the block's transactions stored without a record (laneRows):
-// quick validation's commit knows it, and the setMined worker passes 0.
+// quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
+// as a mismatch there, and the rows still go in.
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64) error {
 	if unsetMined || meta.Invalid || block.TransactionCount <= 1 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
