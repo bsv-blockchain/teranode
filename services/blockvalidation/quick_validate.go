@@ -328,13 +328,6 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	)
 	defer deferFn()
 
-	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlock")
-	if err != nil || stored {
-		return err
-	}
-
-	defer release()
-
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key. Written
 	// as a deferred rewrite of the named return rather than a call on each failure
 	// path, because the whole-block pass and all three processing variants return
@@ -425,6 +418,14 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	if outpointOnly {
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
+
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlock")
+	if err != nil || stored {
+		return err
+	}
+
+	defer release()
 
 	if len(block.Subtrees) > 0 {
 		// Prove the peer-supplied body hashes to the checkpoint-certified header
@@ -553,13 +554,6 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 	emptyWG := &sync.WaitGroup{}
 	wg = emptyWG
 
-	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlockAsync")
-	if err != nil || stored {
-		return emptyWG, nil, err
-	}
-
-	defer release()
-
 	// Enforce the block-version floor before any body/coinbase inspection (header-first parity
 	// with svnode ContextualCheckBlockHeader). Needs only header version, height, and params.
 	if err := model.CheckBlockVersion(block.Header.Version, block.Height, u.settings.ChainCfgParams); err != nil {
@@ -609,6 +603,14 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 	if outpointOnly {
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
+
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlockAsync")
+	if err != nil || stored {
+		return emptyWG, nil, err
+	}
+
+	defer release()
 
 	// Nil when the block carries no subtrees, so nothing was queued to the writer.
 	var barrier *subtreeWriteBarrier

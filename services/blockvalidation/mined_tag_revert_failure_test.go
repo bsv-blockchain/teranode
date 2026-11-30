@@ -3,6 +3,8 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -279,4 +282,290 @@ func TestMinedTagRevertFailure_LeavesMinedSetUnsetAndSurfacesError(t *testing.T)
 	require.False(t, revertedMeta.MinedSet,
 		"the revert's SetMinedMulti failed (setTxMinedStatus returned err=%v) yet mined_set was set, so the sweep will never retry and the spend keeps a stale tag", revertErr)
 	require.Error(t, revertErr, "the revert failure must surface")
+}
+
+// awaitResult receives one validation result, failing by name if it never comes.
+func awaitResult(t *testing.T, result <-chan error, what string) error {
+	t.Helper()
+
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(gateHangGuard):
+		require.FailNow(t, "timed out waiting for "+what)
+
+		return nil
+	}
+}
+
+// racingFullPass stands in for subtree validation's pass over a block. It reads which of the
+// block's transactions have records, waits on resume, then creates those it saw missing with no
+// block id, as the validator's Create does, and fails.
+type racingFullPass struct {
+	*subtreevalidation.MockSubtreeValidation
+
+	store       utxostore.Store
+	txs         []*bt.Tx
+	height      uint32
+	snapshotted chan struct{}
+	resume      chan struct{}
+}
+
+func (pass *racingFullPass) CheckBlockSubtrees(ctx context.Context, _ *model.Block, _, _ string, _ bool) error {
+	missing := make([]*bt.Tx, 0, len(pass.txs))
+
+	for _, tx := range pass.txs {
+		if _, err := pass.store.Get(ctx, tx.TxIDChainHash()); err != nil {
+			if !isRecordMissing(err) {
+				return err
+			}
+
+			missing = append(missing, tx)
+		}
+	}
+
+	close(pass.snapshotted)
+
+	select {
+	case <-pass.resume:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	for _, tx := range missing {
+		if _, _, err := pass.store.SpendAndCreate(ctx, tx, pass.height, utxostore.WithCreateOnly()); err != nil {
+			return err
+		}
+	}
+
+	return errors.NewProcessingError("injected failure after the pass wrote its records")
+}
+
+func isRecordMissing(err error) bool {
+	return errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound)
+}
+
+// quickEntryPoints are the two quick validation routes, each run to completion on one block.
+var quickEntryPoints = []struct {
+	name string
+	run  func(t *testing.T, ctx context.Context, validation *BlockValidation, block *model.Block) error
+}{
+	{
+		name: "quickValidateBlock",
+		run: func(_ *testing.T, ctx context.Context, validation *BlockValidation, block *model.Block) error {
+			return validation.quickValidateBlock(ctx, block, "test", "")
+		},
+	},
+	{
+		name: "quickValidateBlockAsync",
+		run: func(t *testing.T, ctx context.Context, validation *BlockValidation, block *model.Block) error {
+			writeJobs := startTestSubtreeWriteWorker(t, validation)
+			waitGroup, _, err := validation.quickValidateBlockAsync(ctx, block, "test", "", writeJobs)
+
+			if waitGroup != nil {
+				waitGroup.Wait()
+			}
+
+			return err
+		},
+	},
+}
+
+// cloneBlock returns an independent copy, so two validations never share one block value.
+func cloneBlock(t *testing.T, block *model.Block) *model.Block {
+	t.Helper()
+
+	blockBytes, err := block.Bytes()
+	require.NoError(t, err)
+
+	clone, err := model.NewBlockFromBytes(blockBytes)
+	require.NoError(t, err)
+
+	return clone
+}
+
+// storeQuickValidationFiles gives the harness block the subtree files quick validation reads.
+func storeQuickValidationFiles(t *testing.T, ctx context.Context, harness *minedTagHarness) {
+	t.Helper()
+
+	subtreeStore := harness.validation.subtreeStore
+	subtreeHash := harness.block.Subtrees[0]
+
+	subtreeBytes, err := subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, subtreeBytes))
+
+	subtree, err := subtreepkg.NewSubtreeFromBytes(subtreeBytes)
+	require.NoError(t, err)
+
+	subtreeData := subtreepkg.NewSubtreeData(subtree)
+	require.NoError(t, subtreeData.AddTx(harness.block.CoinbaseTx, 0))
+	require.NoError(t, subtreeData.AddTx(harness.spendTx, 1))
+
+	subtreeDataBytes, err := subtreeData.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, subtreeDataBytes))
+}
+
+// nextBlockSpend builds the transaction a later block uses to take output 0 of tx.
+func nextBlockSpend(t *testing.T, tx *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	child := bt.NewTx()
+	require.NoError(t, child.FromUTXOs(&bt.UTXO{
+		TxIDHash:      tx.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: tx.Outputs[0].LockingScript,
+		Satoshis:      tx.Outputs[0].Satoshis,
+	}))
+	child.AddOutput(&bt.Output{Satoshis: 1, LockingScript: tx.Outputs[0].LockingScript})
+
+	return child
+}
+
+// requireNoUnminedRecord asserts tx has no record, or one stamped with a block id.
+func requireNoUnminedRecord(t *testing.T, ctx context.Context, store utxostore.Store, tx *bt.Tx) {
+	t.Helper()
+
+	data, err := store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+	if err != nil {
+		require.True(t, isRecordMissing(err), "unexpected error reading the record: %v", err)
+
+		return
+	}
+
+	require.NotEmpty(t, data.BlockIDs, "the record exists with no block id, so nothing will ever mark it mined")
+}
+
+// requireOutputNotUnspent asserts output 0 of tx is spent or its record is gone.
+func requireOutputNotUnspent(t *testing.T, ctx context.Context, store utxostore.Store, tx *bt.Tx) {
+	t.Helper()
+
+	resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: tx.TxIDChainHash(), Vout: 0})
+	if err != nil {
+		require.True(t, isRecordMissing(err), "unexpected error reading the output: %v", err)
+
+		return
+	}
+
+	require.NotNil(t, resp.SpendingData, "an output the next block spent reads unspent")
+}
+
+// TestWriteGate_QuickAndFullValidationOfOneBlock: while a full validation holds a block, a quick
+// validation of it waits, so a record the pruner removed is never written back with no block id.
+//
+// Real: both stores, ValidateBlock, both quick routes, the gate. Mocked: the full pass's subtree
+// check, which snapshots, waits, writes unmined and fails. The next block's spend and the pruner
+// run by hand between the quick write and the resumed pass.
+func TestWriteGate_QuickAndFullValidationOfOneBlock(t *testing.T) {
+	for _, entry := range quickEntryPoints {
+		t.Run(entry.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			harness := newMinedTagHarness(t, ctx, "write_gate_race_"+entry.name)
+			defer harness.validation.StopCaches()
+
+			store := harness.utxoStore
+			spendTx := harness.spendTx
+			validation := harness.validation
+
+			// Block B's transaction has no record when the full pass looks.
+			require.NoError(t, store.Delete(ctx, spendTx.TxIDChainHash()))
+			storeQuickValidationFiles(t, ctx, harness)
+
+			pass := &racingFullPass{
+				MockSubtreeValidation: &subtreevalidation.MockSubtreeValidation{},
+				store:                 store,
+				txs:                   []*bt.Tx{spendTx},
+				height:                minedTagBlockHeight,
+				snapshotted:           make(chan struct{}),
+				resume:                make(chan struct{}),
+			}
+			validation.subtreeValidationClient = pass
+
+			var (
+				resumeOnce sync.Once
+				waited     atomic.Bool
+			)
+
+			resumePass := func() { resumeOnce.Do(func() { close(pass.resume) }) }
+
+			// With the gate, quick validation waits on the full one, which only moves on once it
+			// resumes. Without it, quick validation never waits and this never runs.
+			validation.writeGate.onWait = func(chainhash.Hash) {
+				waited.Store(true)
+				resumePass()
+			}
+
+			fullDone := make(chan error, 1)
+
+			go func() { fullDone <- validation.ValidateBlock(ctx, harness.block, "test") }()
+
+			gateAwait(t, pass.snapshotted, "the full pass to snapshot which records exist")
+
+			quickBlock := cloneBlock(t, harness.block)
+			quickDone := make(chan error, 1)
+
+			go func() { quickDone <- entry.run(t, ctx, validation, quickBlock) }()
+
+			nextBlockApplied := false
+			applyNextBlock := func() {
+				_, _, err := store.SpendAndCreate(ctx, nextBlockSpend(t, spendTx), minedTagBlockHeight+1, utxostore.WithSpendOnly())
+				require.NoError(t, err)
+
+				nextBlockApplied = true
+			}
+
+			var quickErr error
+
+			select {
+			case quickErr = <-quickDone:
+				// Quick validation finished before the pass resumed: later blocks spend, and
+				// the pruner removes the fully spent record.
+				applyNextBlock()
+				require.NoError(t, store.Delete(ctx, spendTx.TxIDChainHash()))
+				resumePass()
+			case <-pass.resume:
+				quickErr = awaitResult(t, quickDone, "quick validation after the gate released it")
+			case <-ctx.Done():
+				require.FailNow(t, "neither quick validation finished nor the gate made it wait")
+			}
+
+			require.Error(t, awaitResult(t, fullDone, "the full validation"), "the full pass fails")
+			require.NoError(t, quickErr)
+
+			if !nextBlockApplied {
+				applyNextBlock()
+			}
+
+			requireNoUnminedRecord(t, ctx, store, spendTx)
+			requireOutputNotUnspent(t, ctx, store, spendTx)
+			require.True(t, waited.Load(), "quick validation waited for the full validation")
+		})
+	}
+}
+
+// TestWriteGate_QuickValidationSkipsStoredBlock: a quick validation of a block that is already
+// stored writes nothing, so a record the pruner removed does not come back.
+func TestWriteGate_QuickValidationSkipsStoredBlock(t *testing.T) {
+	for _, entry := range quickEntryPoints {
+		t.Run(entry.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			harness := newMinedTagHarness(t, ctx, "write_gate_stored_"+entry.name)
+			defer harness.validation.StopCaches()
+
+			require.NoError(t, harness.validation.ValidateBlock(ctx, harness.block, "test"))
+			require.NoError(t, harness.utxoStore.Delete(ctx, harness.spendTx.TxIDChainHash()))
+			storeQuickValidationFiles(t, ctx, harness)
+
+			require.NoError(t, entry.run(t, ctx, harness.validation, cloneBlock(t, harness.block)))
+
+			_, err := harness.utxoStore.Get(ctx, harness.spendTx.TxIDChainHash())
+			require.Error(t, err)
+			require.True(t, isRecordMissing(err), "the stored block's record was written back: %v", err)
+		})
+	}
 }

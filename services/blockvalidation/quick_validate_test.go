@@ -37,6 +37,7 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Once()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -50,7 +51,16 @@ func TestQuickValidateBlock(t *testing.T) {
 		suite.MockBlockchain.AssertCalled(t, "AssignBlockID", mock.Anything, mock.Anything)
 		suite.MockBlockchain.AssertCalled(t, "AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 
-		arguments := suite.MockBlockchain.Calls[1].Arguments
+		var arguments mock.Arguments
+
+		for _, call := range suite.MockBlockchain.Calls {
+			if call.Method == "AddBlock" {
+				arguments = call.Arguments
+			}
+		}
+
+		require.NotNil(t, arguments, "AddBlock was not called")
+
 		addedBlock := arguments.Get(1).(*model.Block)
 		assert.Equal(t, uint32(0), addedBlock.Height, "Block height should be set correctly")
 		assert.Equal(t, block.Header.Hash(), addedBlock.Header.Hash(), "Block hash should match")
@@ -75,6 +85,7 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
