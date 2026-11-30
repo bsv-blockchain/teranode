@@ -198,9 +198,9 @@ re-run with `-force`. When an import fails before any pass has handed a record t
 its workers, its error asks for no wipe and the seeder deletes the record if this
 run wrote it; a `-force` run keeps a record an earlier failed import left.
 
-With a sidecar, a plain set is hashed once, before the import, and each import
-pass then compares only its tip, while each pass over a compressed set hashes the
-bytes it reads. With `-skipChecksum` or no sidecar, the passes compare only the
+With a sidecar and without `-skipChecksum`, a plain set is hashed once, before the
+import, and each import pass then compares only its tip, while each pass over a
+compressed set hashes the bytes it reads and compares them with the sidecar. With `-skipChecksum` or no sidecar, the passes compare only the
 tip. Do not replace the set while a seed runs.
 
 This check is a defense against transfer/storage corruption, not tampering:

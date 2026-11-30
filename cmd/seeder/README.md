@@ -84,7 +84,7 @@ only the tip. Either way, do not change the set while a seed runs.
 
 ### Tuning (UTXO import)
 
-The UTXO set is imported in two concurrent passes over the same file: one for transactions that fit a single UTXO store record, one for transactions spanning multiple records (highest unspent output index >= `utxostore_utxoBatchSize`), which take a much slower create path. The first error in either pass stops the import, and a re-run starts it again from the beginning; after a compressed import stops early, or a plain set fails part-way through its read, wipe the UTXO store first (see above). Settings:
+The UTXO set is imported in two concurrent passes over the same file: one for transactions that fit a single UTXO store record, one for transactions spanning multiple records (highest unspent output index >= `utxostore_utxoBatchSize`), which take a much slower create path. The first error in either pass stops the import, and a re-run starts it again from the beginning; after a compressed import stops early once a pass has handed a record to its workers, or a plain set fails part-way through its read, wipe the UTXO store first. A compressed import that fails before that asks for no wipe (see above). Settings:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
