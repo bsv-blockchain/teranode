@@ -76,6 +76,9 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	startPruner := d.shouldStart(servicePrunerFormal, args)
 	startProbe := d.shouldStart(serviceProbeFormal, args)
 
+	// Only a process that creates records takes a lane lease when it opens the UTXO store.
+	d.daemonStores.skipLaneLease = !laneLeaseWanted(args, appSettings.Validator.UseLocalValidator)
+
 	// Create the application count based on the services that are going to be started
 	d.appCount += len(d.externalServices)
 
@@ -135,8 +138,6 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		d.startLaneReader(ctx, appSettings, createLogger)
 	}
 
-	// Only a process that creates records takes a lane lease when it opens the UTXO store.
-	d.daemonStores.skipLaneLease = !laneLeaseWanted(args, appSettings.Validator.UseLocalValidator)
 
 	// Loop through and start each service if needed
 	for _, s := range starters {
@@ -814,11 +815,11 @@ func laneReaderWanted(args []string, localValidator bool) bool {
 }
 
 // createsRecords reports whether a process creates transaction records, and so takes its lane lease
-// and first grant at start: one running the validator, block validation, subtree validation, legacy
-// or block assembly, or a service that sends its transactions to a validator running in-process
-// (propagation, RPC). Any other process, such as asset or the pruner, takes no lease.
-func createsRecords(validator, blockValidation, subtreeValidation, legacy, blockAssembly, validatorClient, localValidator bool) bool {
-	return validator || blockValidation || subtreeValidation || legacy || blockAssembly || (validatorClient && localValidator)
+// and first grant at start: one running the validator, block validation, subtree validation or block
+// assembly, or a service that sends its transactions to a validator running in-process (propagation,
+// legacy, RPC). Any other process, such as asset or the pruner, takes no lease.
+func createsRecords(validator, blockValidation, subtreeValidation, blockAssembly, validatorClient, localValidator bool) bool {
+	return validator || blockValidation || subtreeValidation || blockAssembly || (validatorClient && localValidator)
 }
 
 // laneLeaseWanted is createsRecords for the services args and the config switch on, as Start reads
@@ -828,9 +829,8 @@ func laneLeaseWanted(args []string, localValidator bool) bool {
 		serviceEnabled(serviceValidatorFormal, args),
 		serviceEnabled(serviceBlockValidationFormal, args),
 		serviceEnabled(serviceSubtreeValidationFormal, args),
-		serviceEnabled(serviceLegacyFormal, args),
 		serviceEnabled(serviceBlockAssemblyFormal, args),
-		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceRPCFormal, args),
+		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceLegacyFormal, args) || serviceEnabled(serviceRPCFormal, args),
 		localValidator,
 	)
 }
