@@ -222,6 +222,10 @@ type SubtreeProcessor struct {
 	droppedTxs   map[chainhash.Hash]struct{}
 	droppedCount atomic.Int64
 
+	// strandedHeld is the held-back transactions a move-back dropped because their parent was not
+	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
+	strandedHeld []chainhash.Hash
+
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
 	// of them mined stays out. See recent_mined_sets.go.
@@ -6022,6 +6026,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		stp.reverseCascadedConflictingSet = nil
 	}()
 
+	stp.clearStrandedHeld()
+	defer stp.clearStrandedHeld()
+
 	// The in-place fast path (issue 2269) takes the whole move back and forward when it applies. A decline
 	// leaves everything as it found it and falls through to the loops below.
 	slowBackBlocks, slowForwardBlocks := moveBackBlocks, moveForwardBlocks
@@ -6392,6 +6399,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// blockHeightRetention-unminedTxRetention window in which parents were pruned from
 	// under live children.
 	movedBackAssemblyHashes := movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
+
+	// A held-back transaction the move-back dropped is out of the tx map, but no less a moved-back
+	// transaction the winners may not mine: its record is still marked mined.
+	movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
 
 	movedBackBlockTxMap = nil // free up memory
 
