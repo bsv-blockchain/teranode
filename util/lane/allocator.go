@@ -625,14 +625,14 @@ func (a *Allocator) open() error {
 // releaseRefused closes a lease whose first grant this process refused, with no position taken.
 // Left open, it would hold its lane until it lapsed, and every retry of open would hold another
 // lane the same way. It reports nothing taken and no handover, and the service does not give a
-// holder back a lane whose last lease closed that way, so the retry takes another lane. The release is best effort: if
-// it fails, the lease lapses as before.
+// holder back a lane whose last lease closed that way, so the retry takes another lane. The release
+// is best effort: an error is only logged.
 func (a *Allocator) releaseRefused(id LeaseID, l uint8) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
 
 	if _, err := a.src.ReleaseLaneLease(ctx, Release{Lease: id, Lane: l}); err != nil {
-		a.logger.Warnf("[lane] could not release the refused lease on lane %d for %s; it closes as lapsed: %v", l, a.holder, err)
+		a.logger.Warnf("[lane] could not release the refused lease on lane %d for %s: %v", l, a.holder, err)
 	}
 }
 
