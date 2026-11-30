@@ -2060,7 +2060,8 @@ func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, er
 // runOncePerBlock ensures validation runs only once per block.
 // Another caller waits; if the finished attempt's result is caller-specific
 // (isCallerSpecificResult) and this caller's context is still active, this caller validates the
-// block, otherwise it returns the finished attempt's result.
+// block unless another caller has already taken the entry over, in which case it waits for that
+// attempt; otherwise it returns the finished attempt's result.
 // validationResultGrace is how long a finished validation's result that is not caller-specific
 // stays published for concurrent arrivals of the same block before runOncePerBlock drops the
 // entry, and a re-entry in that window is answered from it. A caller-specific result is dropped
