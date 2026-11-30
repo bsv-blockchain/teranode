@@ -1018,3 +1018,83 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 	require.Empty(t, revalidation,
 		"revalidation must NOT strike the stale announcing peer on the optimistic-background branch (bitcoin-sv/teranode#4692)")
 }
+
+// TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute: a block queued before any route stored
+// it is left alone once one has, and every other combination still runs the subtree check.
+func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
+	tests := []struct {
+		name                string
+		queuedUnstored      bool
+		stored              bool
+		optimisticallyAdded bool
+		wantSubtreeCheck    bool
+	}{
+		{name: "queued unstored and now stored is left alone", queuedUnstored: true, stored: true, wantSubtreeCheck: false},
+		{name: "queued unstored and still unstored is revalidated", queuedUnstored: true, stored: false, wantSubtreeCheck: true},
+		{name: "optimistic requeue of a stored block is revalidated", queuedUnstored: false, stored: true, optimisticallyAdded: true, wantSubtreeCheck: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			initPrometheusMetrics()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			bv, block, _ := newCorruptRevalidationHarness(ctx, t, tt.stored)
+			defer bv.StopCaches()
+
+			err := bv.reValidateBlock(ctx, revalidateBlockData{
+				block:               block,
+				baseURL:             "test",
+				queuedUnstored:      tt.queuedUnstored,
+				optimisticallyAdded: tt.optimisticallyAdded,
+			})
+
+			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
+			require.True(t, ok)
+
+			if tt.wantSubtreeCheck {
+				subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+				return
+			}
+
+			require.NoError(t, err)
+			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// TestReValidateBlock_WaitsForTheBlockWriteGate: while another validation holds the block's write
+// gate, the revalidation does not start its subtree check.
+func TestReValidateBlock_WaitsForTheBlockWriteGate(t *testing.T) {
+	initPrometheusMetrics()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	bv, block, _ := newCorruptRevalidationHarness(ctx, t, false)
+	defer bv.StopCaches()
+
+	waiting := make(chan struct{}, 1)
+	bv.writeGate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
+
+	holder, err := bv.writeGate.acquire(ctx, *block.Hash())
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- bv.reValidateBlock(ctx, revalidateBlockData{block: block, baseURL: "test"}) }()
+
+	gateAwait(t, waiting, "the revalidation to find the gate held")
+
+	subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
+	require.True(t, ok)
+	subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+	holder()
+
+	_ = awaitResult(t, done, "the revalidation after the gate was released")
+	subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}

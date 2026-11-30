@@ -451,12 +451,8 @@ func requireOutputNotUnspent(t *testing.T, ctx context.Context, store utxostore.
 	require.NotNil(t, resp.SpendingData, "an output the next block spent reads unspent")
 }
 
-// TestWriteGate_QuickAndFullValidationOfOneBlock: while a full validation holds a block, a quick
-// validation of it waits, so a record the pruner removed is never written back with no block id.
-//
-// Real: both stores, ValidateBlock, both quick routes, the gate. Mocked: the full pass's subtree
-// check, which snapshots, waits, writes unmined and fails. The next block's spend and the pruner
-// run by hand between the quick write and the resumed pass.
+// TestWriteGate_QuickAndFullValidationOfOneBlock: quick validation waits for a full validation of the
+// same block, so a record the pruner removed is not written back with no block id.
 func TestWriteGate_QuickAndFullValidationOfOneBlock(t *testing.T) {
 	for _, entry := range quickEntryPoints {
 		t.Run(entry.name, func(t *testing.T) {
@@ -566,6 +562,90 @@ func TestWriteGate_QuickValidationSkipsStoredBlock(t *testing.T) {
 			_, err := harness.utxoStore.Get(ctx, harness.spendTx.TxIDChainHash())
 			require.Error(t, err)
 			require.True(t, isRecordMissing(err), "the stored block's record was written back: %v", err)
+		})
+	}
+}
+
+// headerFailingChain fails the failOnCall-th GetBlockHeaders call and signals when it does.
+type headerFailingChain struct {
+	blockchain.ClientI
+
+	failOnCall int32
+	calls      atomic.Int32
+	reached    chan struct{}
+}
+
+func (chain *headerFailingChain) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if chain.calls.Add(1) == chain.failOnCall {
+		close(chain.reached)
+
+		return nil, nil, errors.NewServiceError("injected parent header failure")
+	}
+
+	return chain.ClientI.GetBlockHeaders(ctx, hash, count)
+}
+
+// TestWriteGate_ReleasedBeforeRevalidationIsQueued: after a "failed to get block headers" the
+// block's gate is free while the revalidation queue is full and the enqueue blocks.
+func TestWriteGate_ReleasedBeforeRevalidationIsQueued(t *testing.T) {
+	tests := []struct {
+		name           string
+		failOnCall     int32
+		disableOptimal bool
+	}{
+		{name: "optimistic branch", failOnCall: 1},
+		{name: "non-optimistic branch", failOnCall: 2, disableOptimal: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			harness := newMinedTagHarness(t, ctx, "write_gate_enqueue_"+tt.name)
+			defer harness.validation.StopCaches()
+
+			validation := harness.validation
+			chain := &headerFailingChain{ClientI: harness.chain, failOnCall: tt.failOnCall, reached: make(chan struct{})}
+			validation.blockchainClient = chain
+
+			// A running worker that never drains makes the enqueue block once the queue is full.
+			validation.revalidateWorkerRunning.Store(true)
+			validation.revalidateWorkerStopped = make(chan struct{})
+			validation.revalidateBlockChan <- revalidateBlockData{}
+
+			validateDone := make(chan error, 1)
+
+			go func() {
+				validateDone <- validation.ValidateBlockWithOptions(ctx, harness.block, "test", &ValidateBlockOptions{DisableOptimisticMining: tt.disableOptimal})
+			}()
+
+			gateAwait(t, chain.reached, "the parent header read to fail")
+
+			// The validation is either still before its release or already past it, blocked on
+			// the full queue. Only a released gate lets this acquire return.
+			acquired := gateAcquireAsync(&validation.writeGate, ctx, *harness.block.Hash())
+
+			var got gateAcquireResult
+			select {
+			case got = <-acquired:
+			case <-time.After(gateHangGuard):
+				cancel()
+				require.FailNow(t, "the gate stayed held while the revalidation enqueue was blocked")
+			}
+
+			require.NoError(t, got.err)
+			got.release()
+
+			// Drain the queue so the blocked enqueue completes and the validation returns.
+			<-validation.revalidateBlockChan
+
+			queued := <-validation.revalidateBlockChan
+			require.True(t, queued.queuedUnstored, "the block is queued as unstored")
+
+			err := awaitResult(t, validateDone, "the validation to return")
+			require.Error(t, err)
+			require.ErrorContains(t, err, "failed to get block headers")
 		})
 	}
 }

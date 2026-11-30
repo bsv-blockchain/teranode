@@ -187,6 +187,11 @@ type revalidateBlockData struct {
 	// baseURL is the source URL from which the block was originally retrieved
 	baseURL string
 
+	// queuedUnstored marks a block queued before any route stored it. If another route has
+	// stored it by the time the worker runs, the worker leaves it: writing its records again
+	// would bring back any the pruner has deleted (blockWriteGate).
+	queuedUnstored bool
+
 	// retries tracks the number of revalidation attempts
 	retries int
 
@@ -2193,11 +2198,14 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 		// Wait for a quick validation of this block to finish before checking whether it is
 		// stored, so this validation never writes records beside one (blockWriteGate).
-		release, gateErr := u.writeGate.acquire(ctx, *blockHash)
+		acquired, gateErr := u.writeGate.acquire(ctx, *blockHash)
 		if gateErr != nil {
 			return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
 		}
 
+		// Released early before a revalidation is queued: the queue can block, and the queued
+		// attempt takes the gate itself.
+		release := sync.OnceFunc(acquired)
 		defer release()
 
 		// Check if block already exists to prevent duplicate validation (unless revalidating)
@@ -2433,7 +2441,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, parentBlockHeadersMeta, err = u.parentHeaderRun(ctx, block, previousBlockHeaderCount)
 			if err != nil {
 				ctxLogger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -2990,7 +2999,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, blockHeadersMeta, err := u.parentHeaderRun(ctx, block, u.settings.BlockValidation.PreviousBlockHeaderCount)
 			if err != nil {
 				u.logger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -3999,6 +4009,11 @@ func (u *BlockValidation) ReValidateBlock(block *model.Block, baseURL string) {
 	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL})
 }
 
+// reValidateUnstoredBlock is ReValidateBlock for a block no route had stored when it was queued.
+func (u *BlockValidation) reValidateUnstoredBlock(block *model.Block, baseURL string) {
+	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL, queuedUnstored: true})
+}
+
 // reValidateOptimisticallyAddedBlock re-queues a block that was already optimistically
 // AddBlock'd (so it is on-chain) but has NOT successfully completed block.Valid, for
 // revalidation. Unlike ReValidateBlock it carries optimisticallyAdded=true, so a corrupt
@@ -4242,6 +4257,28 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		u.enqueueSetMined(blockData.block.Header.HashPrevBlock)
 
 		return errors.NewBlockParentNotMinedError("[reValidateBlock][%s] parent block %s not mined yet", blockData.block.Hash().String(), blockData.block.Header.HashPrevBlock.String())
+	}
+
+	// The subtree pass writes the block's records, so it takes the block's write gate like quick
+	// and full validation do (blockWriteGate).
+	release, err := u.writeGate.acquire(ctx, *blockData.block.Hash())
+	if err != nil {
+		return errors.NewServiceError("[reValidateBlock][%s] stopped waiting for another validation of this block", blockData.block.Hash().String(), err)
+	}
+
+	defer release()
+
+	if blockData.queuedUnstored {
+		stored, existsErr := u.blockchainClient.GetBlockExists(ctx, blockData.block.Hash())
+		if existsErr != nil {
+			return errors.NewServiceError("[reValidateBlock][%s] failed to check whether the block is stored", blockData.block.Hash().String(), existsErr)
+		}
+
+		if stored {
+			u.logger.Infof("[reValidateBlock][%s] another route stored the block after it was queued, not writing its records again", blockData.block.Hash().String())
+
+			return nil
+		}
 	}
 
 	// validate all the subtrees in the block
