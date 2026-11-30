@@ -97,7 +97,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_count_mismatches_total",
-			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less its coinbase and less the transactions stored without a record; counted and logged. In block validation's mined step the block then gets no rows and stays not yet mined for the retry. A block whose bitmaps hold no position has no rows and, with transactions besides its coinbase, counts as fewer, and is marked mined. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. For a peer's block the bitmaps are its subtrees' lane bitmaps files; for a block this node mined they are the ones block assembly kept. block is peer or own",
+			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less its coinbase and less the transactions stored without a record; counted and logged, and the rows still go in. A block whose bitmaps hold no position has no rows and, with transactions besides its coinbase, counts as fewer. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. For a peer's block the bitmaps are its subtrees' lane bitmaps files; for a block this node mined they are the ones block assembly kept. block is peer or own",
 		}, []string{"block", "direction"})
 		prometheusLaneMissingBitmaps = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

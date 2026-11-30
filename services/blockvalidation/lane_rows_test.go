@@ -153,9 +153,9 @@ func TestLaneRowsAreNotBuiltWithoutASubtreeStore(t *testing.T) {
 	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 }
 
-// A count mismatch fails the mined step: the block gets no rows and stays not yet mined. Only the
-// transactions stored without a record are left out of the count.
-func TestLaneRowsFailOnACountMismatch(t *testing.T) {
+// A count mismatch is counted and the rows still go with the block; checkLaneRowCount returns it as
+// an error for Step 5's gate. Only the transactions stored without a record are left out of the count.
+func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationShadow)
 
 	for _, tc := range []struct {
@@ -170,14 +170,19 @@ func TestLaneRowsFailOnACountMismatch(t *testing.T) {
 		before := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction)
 
 		rows, err := u.laneRows(context.Background(), block, 0)
-		require.Error(t, err)
-		require.Nil(t, rows)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
 		require.Equal(t, before+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction))
+		require.Error(t, u.checkLaneRowCount(block, 6, 0))
 	}
 
 	// Nine transactions, two of them stored without a record: the six members match.
 	block.TransactionCount = 9
+	matched := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
+
 	require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block, 2)), 2)
+	require.Equal(t, matched, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
+	require.NoError(t, u.checkLaneRowCount(block, 6, 2))
 
 	// More transactions without a record than the block holds besides its coinbase is no wrap
 	// past zero either.
