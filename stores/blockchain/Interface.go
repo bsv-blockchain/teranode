@@ -471,9 +471,11 @@ type Store interface {
 	// rule an implementation must follow.
 	OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (id lane.LeaseID, grant lane.Grant, lapsed int, err error)
 
-	// RenewLaneLease renews a lease and, if asked, records its next grant. closed reports a lease
-	// that is closed or no longer the lane's current one; nothing is written for it.
-	RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, closed bool, err error)
+	// RenewLaneLease renews a lease and, if asked, records its next grant. recorded is true when this
+	// call wrote the grant, and false when it repeats one an earlier call wrote and whose reply was
+	// lost. closed reports a lease that is closed or no longer the lane's current one; nothing is
+	// written for it.
+	RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, recorded, closed bool, err error)
 
 	// ReleaseLaneLease closes a lease cleanly. alreadyClosed reports a lease closed before.
 	ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease) (alreadyClosed bool, err error)

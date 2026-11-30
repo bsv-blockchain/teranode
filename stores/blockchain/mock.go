@@ -697,7 +697,7 @@ func (m *MockStore) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen
 	panic(implementMe)
 }
 
-func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, error) {
+func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, bool, error) {
 	panic(implementMe)
 }
 

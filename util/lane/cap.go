@@ -8,9 +8,10 @@ import "time"
 const SeedHolderPrefix = "seeder@"
 
 // CapGrant is where one lane's positions older than a height end, while the chain tip does not fall:
-// block assembly's restart window starts at it (the lanes design, "Job two: block assembly's
-// restart"). It is the grant two before the lane's first grant handed out at or above the height, or
-// the lane's second-newest grant when every grant is below the height.
+// block assembly's restart window starts from it, but no earlier than the cap block (the lanes
+// design, "Job two: block assembly's restart"). It is the grant two before the lane's first grant
+// handed out at or above the height, or the lane's second-newest grant when every grant is below
+// the height.
 //
 // The rule it rests on is stated on a row's effective range, its first position to one below the
 // next row's first. A lane's rows rise by first in the order they were recorded, and every position
@@ -26,11 +27,11 @@ const SeedHolderPrefix = "seeder@"
 type CapGrant struct {
 	Lane uint8
 	// First is that grant's first position in the lane, unpacked: while the chain tip does not fall,
-	// positions below it are older than the height. 0 when that grant does not exist, so nothing is
-	// taken to be below the cap.
+	// positions below it are older than the height. FirstPosition when that grant does not exist, which
+	// no position is below, so the lane caps nothing.
 	First uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
-	// newer ones, or on all of the lane's grants when First is 0, a seed's grant never among them.
+	// newer ones, or on all of the lane's grants when that grant does not exist, a seed's grant never among them.
 	Height uint32
 	// HandedAt is the earliest time the blockchain service recorded on the same grants, on the
 	// database's clock.

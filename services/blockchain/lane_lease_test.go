@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,8 +90,8 @@ func TestServerLaneLeaseOpenRenewRelease(t *testing.T) {
 	require.Equal(t, cleans+1, testutil.ToFloat64(prometheusBlockchainLaneLeaseCloses.WithLabelValues("clean")))
 }
 
-// A renewal request that names current_last, sent again, gets the same grant, and one that names
-// the new grant's last gets the next.
+// A renewal request that names current_last, sent again, gets the same grant and is not counted
+// again, and one that names the new grant's last gets the next.
 func TestServerRenewLaneLeaseRepeatsAGrantRequest(t *testing.T) {
 	tc := setup(t)
 	ctx := context.Background()
@@ -101,14 +102,18 @@ func TestServerRenewLaneLeaseRepeatsAGrantRequest(t *testing.T) {
 	require.NoError(t, err)
 
 	req := &blockchain_api.RenewLaneLeaseRequest{LeaseId: g.LeaseId, Lane: g.Lane, WantGrant: true, CurrentLast: g.Last}
+	grants := prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane)))
+	counted := testutil.ToFloat64(grants)
 
 	first, err := tc.server.RenewLaneLease(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, &blockchain_api.RenewLaneLeaseResponse{Granted: true, First: 501, Last: 1000}, first)
+	require.InDelta(t, counted+1, testutil.ToFloat64(grants), 0)
 
 	again, err := tc.server.RenewLaneLease(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, first, again)
+	require.InDelta(t, counted+1, testutil.ToFloat64(grants), 0, "the repeat wrote no row, so it is not counted")
 
 	req.CurrentLast = first.Last
 

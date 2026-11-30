@@ -139,7 +139,7 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 			return err
 		}
 
-		grant, err = s.recordGrant(ctx, tx, id, chosen, size, req.Holder, req.Height, 0, from)
+		grant, _, err = s.recordGrant(ctx, tx, id, chosen, size, req.Holder, req.Height, 0, from)
 		if err != nil {
 			return err
 		}
@@ -166,11 +166,12 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 // RenewLaneLease records a renewal at the database's now. With WantGrant it also records the next
 // grant, targeting Rate × GrantDuration and at least GrantMin, capped by settings.MaxLaneGrant and
 // the positions remaining in the lane, or returns the one a lost reply never delivered
-// (repeatedGrant). A lease that is closed, or is not the lane's current one, gets closed = true and
-// nothing is written.
-func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, closed bool, err error) {
+// (repeatedGrant). recorded is true when this call wrote the grant, even if a retry of its
+// transaction only found that row again, and false when an earlier call wrote it. A lease that is
+// closed, or is not the lane's current one, gets closed = true and nothing is written.
+func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, recorded, closed bool, err error) {
 	if req.WantGrant && req.GrantMin == 0 {
-		return lane.Grant{}, false, false, errors.NewInvalidArgumentError("lane grant size must be at least 1")
+		return lane.Grant{}, false, false, false, errors.NewInvalidArgumentError("lane grant size must be at least 1")
 	}
 
 	err = s.leaseTx(ctx, req.WantGrant, func(tx *sql.Tx) error {
@@ -184,7 +185,8 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 		if n, err := res.RowsAffected(); err != nil {
 			return errors.NewStorageError("could not renew the lane lease", err)
 		} else if n == 0 {
-			closed = true
+			// An earlier attempt of this call that rolled back wrote nothing, so keep nothing it set.
+			grant, granted, recorded, closed = lane.Grant{}, false, false, true
 			return nil
 		}
 
@@ -192,12 +194,15 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 			return nil
 		}
 
-		grant, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
+		var wrote bool
+
+		grant, wrote, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
 		if err != nil {
 			return err
 		}
 
-		granted = true
+		// A retry after a commit whose reply was lost repeats the row this call already wrote.
+		granted, recorded = true, recorded || wrote
 
 		if renewLeaseAttemptHook != nil {
 			return renewLeaseAttemptHook(tx)
@@ -206,10 +211,10 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 		return nil
 	})
 	if err != nil {
-		return lane.Grant{}, false, false, leaseError("could not renew a lane lease", err)
+		return lane.Grant{}, false, false, false, leaseError("could not renew a lane lease", err)
 	}
 
-	return grant, granted, closed, nil
+	return grant, granted, recorded, closed, nil
 }
 
 // ReleaseLaneLease closes a lease cleanly and records the highest position its holder gave out. A
@@ -474,15 +479,16 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx, holder string) (u
 // recordGrant records the lane's next grant: size positions starting one above the lane's newest
 // hand-out, or at from when it is not 0 (a handover, which has already deleted the rows at and
 // above from). A request repeated after a lost reply gets the hand-out that reply carried instead
-// (repeatedGrant); an open passes currentLast 0, which never repeats. It runs under the hand-out lock.
-func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast, from uint64) (lane.Grant, error) {
+// (repeatedGrant); an open passes currentLast 0, which never repeats. recorded reports whether it
+// wrote a row, which a repeat does not. It runs under the hand-out lock.
+func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast, from uint64) (grant lane.Grant, recorded bool, err error) {
 	st, err := readLaneState(ctx, tx, l)
 	if err != nil {
-		return lane.Grant{}, err
+		return lane.Grant{}, false, err
 	}
 
 	if s.repeatedGrant(st, id, currentLast) {
-		return lane.Grant{Lane: l, First: st.first, Last: st.last}, nil
+		return lane.Grant{Lane: l, First: st.first, Last: st.last}, false, nil
 	}
 
 	first := lane.FirstPosition
@@ -492,7 +498,7 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 		first = from
 	case st.used:
 		if st.exhausted {
-			return lane.Grant{}, errors.NewServiceError("lane %d has no positions left", l)
+			return lane.Grant{}, false, errors.NewServiceError("lane %d has no positions left", l)
 		}
 
 		first = st.last + 1
@@ -505,17 +511,17 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 
 	if holder == "" {
 		if err = tx.QueryRowContext(ctx, `SELECT holder FROM lane_lease WHERE lane = $1`, int(l)).Scan(&holder); err != nil {
-			return lane.Grant{}, errors.NewStorageError("could not read the lane lease holder", err)
+			return lane.Grant{}, false, errors.NewStorageError("could not read the lane lease holder", err)
 		}
 	}
 
 	if _, err = s.laneExec(ctx, tx, recordGrantSQL,
 		int(l), lane.ToSigned(first), lane.ToSigned(last), holder, int64(height), s.leaseParam(id),
 	); err != nil {
-		return lane.Grant{}, errors.NewStorageError("could not record the lane grant", err)
+		return lane.Grant{}, false, errors.NewStorageError("could not record the lane grant", err)
 	}
 
-	return lane.Grant{Lane: l, First: first, Last: last}, nil
+	return lane.Grant{Lane: l, First: first, Last: last}, true, nil
 }
 
 // repeatedGrant reports whether a grant request repeats one that already recorded its grant: the

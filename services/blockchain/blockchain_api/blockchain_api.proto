@@ -307,7 +307,7 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 0; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
 message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }
@@ -315,8 +315,8 @@ message GetLaneCapGrantsRequest {
 // LaneCapGrant is where one lane's positions older than the requested height end, while the chain tip does not fall (lane.CapGrant).
 message LaneCapGrant {
   uint32 lane = 1;
-  uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 0 for none
-  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when first is 0
+  uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 1, the lowest position, when the lane has no cap grant, which caps nothing
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 

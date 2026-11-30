@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +40,7 @@ func TestLaneCapGrants(t *testing.T) {
 		const capHeight = 100
 
 		// heights of each lane's grants, oldest first, and the index of the grant that is the cap
-		// grant, -1 when the lane has no grant two before the first at or above the height
+		// grant, -1 when the lane has no grant two before the first at or above the height and so caps nothing
 		lanes := map[uint8]struct {
 			heights    []uint32
 			capIdx     int
@@ -95,7 +96,7 @@ func TestLaneCapGrants(t *testing.T) {
 		recordTestGrantBy(t, s, 14, 1, 1_000, 0, seedHolder)
 		recordTestGrantBy(t, s, 14, 1_001, 2_000, 150, "teranode@host")
 
-		notSeeds := map[uint8]lane.CapGrant{13: {Lane: 13, First: 0, Height: 0}, 14: {Lane: 14, First: 0, Height: 150}}
+		notSeeds := map[uint8]lane.CapGrant{13: {Lane: 13, First: lane.FirstPosition, Height: 0}, 14: {Lane: 14, First: lane.FirstPosition, Height: 150}}
 
 		got, err := s.LaneCapGrants(context.Background(), capHeight)
 		require.NoError(t, err)
@@ -112,7 +113,7 @@ func TestLaneCapGrants(t *testing.T) {
 			c, ok := lanes[g.Lane]
 			require.True(t, ok, "lane %d", g.Lane)
 
-			wantFirst, handedIdx := uint64(0), 0
+			wantFirst, handedIdx := lane.FirstPosition, 0
 			if c.capIdx >= 0 {
 				wantFirst, handedIdx = firstOf(c.capIdx), c.capIdx
 			}
@@ -129,7 +130,7 @@ func TestLaneCapGrants(t *testing.T) {
 
 		require.True(t, got[0].Below(lane.Pack(1, 1_000)))
 		require.False(t, got[0].Below(lane.Pack(1, 1_001)))
-		require.False(t, got[2].Below(lane.Pack(3, 1)), "First 0 caps nothing")
+		require.False(t, got[2].Below(lane.Pack(3, 1)), "a lane with no cap grant caps nothing")
 		require.Equal(t, uint8(255), got[len(got)-1].Lane)
 
 		// One row answers whether any grant is at or above a height, in any lane.
@@ -173,7 +174,7 @@ func TestLaneCapGrants(t *testing.T) {
 			req := leaseRenew(id, cur)
 			req.WantGrant, req.CurrentLast, req.Height = true, cur.Last, height
 
-			g, granted, _, err := s.RenewLaneLease(ctx, req)
+			g, granted, _, _, err := s.RenewLaneLease(ctx, req)
 			require.NoError(t, err)
 			require.True(t, granted)
 
@@ -199,7 +200,7 @@ func TestLaneCapGrants(t *testing.T) {
 		}{{1, 95}, {10_001, 100}, {15_001, math.MaxUint32}, {25_001, math.MaxUint32}}
 
 		for height, want := range map[uint32]lane.CapGrant{
-			90:  {Lane: 0, First: 0, Height: 80},
+			90:  {Lane: 0, First: lane.FirstPosition, Height: 80},
 			100: {Lane: 0, First: 1, Height: 80},
 			101: {Lane: 0, First: 10_001, Height: 90},
 			105: {Lane: 0, First: 10_001, Height: 90},
@@ -218,6 +219,26 @@ func TestLaneCapGrants(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	// A chain started at genesis gives its first lease a grant at height 0. Once that lease closes, the
+	// lane is still returned and caps nothing, so its records are read rather than capped.
+	runLaneHandoutTests(t, "a closed lease's grant at height 0", func(t *testing.T, s *SQL) {
+		open := leaseOpen("validator")
+		open.Height = 0
+
+		id, g, _, err := s.OpenLaneLease(context.Background(), open)
+		require.NoError(t, err)
+
+		_, err = s.ReleaseLaneLease(context.Background(), options.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First + 10})
+		require.NoError(t, err)
+
+		got, err := s.LaneCapGrants(context.Background(), 100)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, g.Lane, got[0].Lane)
+		require.Equal(t, lane.FirstPosition, got[0].First, "one grant caps nothing")
+		require.Zero(t, got[0].Height)
 	})
 
 	// A hand-out row whose values do not fit is refused, not passed on.
