@@ -26,7 +26,9 @@ var laneCapGrantSQL = fmt.Sprintf(`SELECT first, height, handed_at FROM lane_han
 const laneGrantAtOrAboveSQL = `SELECT lane, first, height FROM lane_handout WHERE height >= $1 LIMIT 1`
 
 // LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false when
-// there is none. It reads at most one row, so it answers whether any exists without walking them.
+// there is none. It returns at most one row, but lane_handout has no index on height, so when no
+// hand-out matches the database reads all of them; the seeder calls it on a database that should
+// hold few or none.
 func (s *SQL) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
 	var l, first, h int64
 

@@ -498,7 +498,7 @@ type Store interface {
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 
 	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
-	// when there is none, reading at most one hand-out.
+	// when there is none. It returns at most one, but may read every hand-out to find none.
 	LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error)
 
 	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
