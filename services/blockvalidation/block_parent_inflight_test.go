@@ -756,6 +756,10 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 		{name: "a live waiter takes over a cancelled attempt", waiters: 1, wantRuns: 1},
 		{name: "a live waiter takes over before the cancelled attempt has settled", waiters: 1, holdFirstSettle: true, wantRuns: 1},
 		{name: "the first takeover also ends cancelled and the second waiter takes over from it", waiters: 2, firstTakeoverCancelled: true, wantRuns: 2},
+		{
+			name: "the first takeover replaces the unsettled attempt's entry, also ends cancelled, and the second waiter takes over", waiters: 2,
+			holdFirstSettle: true, firstTakeoverCancelled: true, wantRuns: 2,
+		},
 		{name: "a waiter whose own context ended gives up", waiters: 1, waiterCtxEnded: true},
 		{name: "a requeued retry holds nothing", requeuedRetry: true},
 	}
@@ -790,6 +794,8 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 
 			var cancelledSettles atomic.Int32
 
+			firstSettling := make(chan struct{})
+
 			wakes := make(chan bool, 64)
 			bv.SetValidationDoneHooks(func(_ *chainhash.Hash, err error) {
 				if err == nil {
@@ -798,6 +804,7 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 
 				switch cancelledSettles.Add(1) {
 				case 1:
+					close(firstSettling)
 					<-firstSettleHold
 				case 2:
 					<-takeoverSettleHold
@@ -882,7 +889,9 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 
 			remaining := tt.waiters
 
-			if !tt.holdFirstSettle {
+			if tt.holdFirstSettle {
+				gateAwait(t, firstSettling, "the first attempt's settle hook to start")
+			} else {
 				gateAwait(t, firstEntry.settled, "the first attempt to settle")
 			}
 
@@ -898,6 +907,23 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 				}
 
 				switch {
+				case tt.holdFirstSettle && tt.firstTakeoverCancelled:
+					close(holds[0])
+					require.Error(t, awaitResult(t, waiterDone, "the first takeover"))
+					remaining--
+
+					// It replaced the first attempt's entry, which its held settle hook kept in place.
+					takeover, ok := bv.blocksCurrentlyValidating.Get(*parent)
+					require.True(t, ok)
+					require.NotSame(t, firstEntry, takeover)
+
+					close(takeoverSettleHold)
+					gateAwait(t, takeover.settled, "the first takeover to settle")
+					require.Eventually(t, func() bool { return !bv.blocksCurrentlyValidating.Exists(*parent) }, 2*time.Second, time.Millisecond)
+					require.True(t, bv.IsValidating(parent), "with no entry left, the second waiter alone must hold the children")
+
+					close(holds[1])
+					close(firstSettleHold)
 				case tt.holdFirstSettle:
 					close(holds[0])
 					require.NoError(t, awaitResult(t, waiterDone, "the takeover"))
@@ -943,6 +969,10 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 			}
 
 			require.False(t, bv.IsValidating(parent))
+
+			bv.validatingMu.Lock()
+			defer bv.validatingMu.Unlock()
+			require.Empty(t, bv.validationWaiters, "a block no caller waits on must leave no count behind")
 		})
 	}
 }
