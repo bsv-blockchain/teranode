@@ -903,7 +903,7 @@ func TestStaleUnminedHeal_FetchWaitsForCatchup(t *testing.T) {
 			require.Equal(t, tt.wantFinished, started, "the fetch part starts only with pending work and a peer")
 
 			if tt.wantFinished {
-				<-bv.staleHeal.done
+				waitStaleHealDone(t, bv)
 			} else if bv.staleHeal.done != nil {
 				select {
 				case <-bv.staleHeal.done:
@@ -945,7 +945,7 @@ func TestCatchup_StartsThePendingStaleHeal(t *testing.T) {
 
 	_ = server.catchup(cancelled, w.window, "", "http://test-peer")
 
-	<-bv.staleHeal.done
+	waitStaleHealDone(t, bv)
 	require.False(t, w.present(t, "stale"))
 }
 
@@ -1055,5 +1055,16 @@ func BenchmarkStaleUnminedCandidates(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// waitStaleHealDone waits for the fetch part to end, so a hang fails by name instead of at the package timeout.
+func waitStaleHealDone(t *testing.T, bv *BlockValidation) {
+	t.Helper()
+
+	select {
+	case <-bv.staleHeal.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stale heal's fetch part did not end within 10s")
 	}
 }
