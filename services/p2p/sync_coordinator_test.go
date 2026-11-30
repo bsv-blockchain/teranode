@@ -234,8 +234,8 @@ func TestSyncCoordinator_HandleCatchupFailure_NoSyncPeer(t *testing.T) {
 }
 
 // A catchup failure must not hand the slot straight back to the peer that just
-// failed: another eligible peer takes it, and a sole peer waits for the next monitor
-// tick. A forced peer, or one the registry fails to bench, is still re-picked at once.
+// failed: another eligible peer takes it, and a sole peer waits for the first monitor
+// tick after backoff. A forced peer, or one the registry fails to bench, is re-picked.
 func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing.T) {
 	cases := []struct {
 		name                  string
@@ -252,7 +252,7 @@ func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing
 			wantAfterTick: "other",
 		},
 		{
-			name:          "sole peer is retried on the next monitor tick, not at once",
+			name:          "sole peer is retried on the first monitor tick after backoff, not at once",
 			peers:         map[string][]byte{"failed": {0x09}},
 			wantAfterFail: "",
 			wantAfterTick: "failed",
@@ -318,6 +318,10 @@ func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing
 
 			sc.HandleCatchupFailure("peer_data_unavailable")
 			require.Equal(t, tc.wantAfterFail, sc.GetCurrentSyncPeer())
+			sc.mu.RLock()
+			newClaim := !sc.syncStartTime.IsZero()
+			sc.mu.RUnlock()
+			require.Equal(t, tc.wantAfterFail != "", newClaim, "a held slot must come from a fresh claim, not the failed one left in place")
 
 			// Expire any backoff the failure entered, then run one monitor tick.
 			sc.mu.Lock()
