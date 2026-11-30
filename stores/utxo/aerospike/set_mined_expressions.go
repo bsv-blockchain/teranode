@@ -810,7 +810,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		if err == nil {
 			err = clearErr
 		} else {
-			err = errors.Join(err, clearErr)
+			// The cleanup error goes first: Error() prints at most 20 links, and the
+			// mined batch's own errors are not capped.
+			err = errors.Join(clearErr, err)
 		}
 	}
 

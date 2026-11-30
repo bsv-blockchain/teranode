@@ -160,3 +160,50 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 		}
 	}
 }
+
+// TestSetMinedMultiReMineWithAMissingExtraRecord: on the expression path, a
+// same-block re-mine of a transaction with a missing extra record keeps
+// `creating` on the master and fails on every retry, because SetLocked cannot
+// unlock the missing record.
+func TestSetMinedMultiReMineWithAMissingExtraRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	settings := test.CreateBaseTestSettings(t)
+
+	settings.UtxoStore.UtxoBatchSize = 4
+	settings.Aerospike.EnableSetMinedFilterExpressions = true
+
+	client, store, _, cleanup := initAerospike(t, settings, logger)
+	defer cleanup()
+
+	// Ten outputs at batch size 4: the master and extra records 1 and 2.
+	parent := createTransactionWithOutputs(10)
+	parentHash := parent.TxIDChainHash()
+
+	_, err := store.Create(ctx, parent, 604315)
+	require.NoError(t, err)
+
+	mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 604315, OnLongestChain: true}
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{parentHash}, mined)
+	require.NoError(t, err)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parentHash, 2))
+	require.NoError(t, err)
+
+	_, err = client.Delete(nil, key)
+	require.NoError(t, err)
+
+	markCreating(t, client, store, parentHash, 0)
+
+	for range 2 {
+		_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{parentHash}, mined)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, "[applyLockClearWork] failed to unlock 1 FILTERED_OUT txs")
+		require.True(t, recordHasCreatingBin(t, client, store, parentHash, 0), "the master of an incomplete transaction must keep creating")
+	}
+}

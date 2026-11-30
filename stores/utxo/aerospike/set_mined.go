@@ -245,7 +245,9 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 		if err == nil {
 			err = clearErr
 		} else {
-			err = errors.Join(err, clearErr)
+			// The cleanup error goes first: Error() prints at most 20 links, and the
+			// mined batch's own errors are not capped.
+			err = errors.Join(clearErr, err)
 		}
 	}
 
@@ -669,8 +671,15 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash)
 			continue
 		}
 
-		extraRecs, _ := br.Record.Bins[fields.TotalExtraRecs.String()].(int)
+		extraRecs, countOK := br.Record.Bins[fields.TotalExtraRecs.String()].(int)
 		_, masterCreating := br.Record.Bins[fields.Creating.String()]
+
+		// Without a count, clearing the master could mark a transaction complete
+		// with extra records nobody checked.
+		if masterCreating && !countOK {
+			readErr = append(readErr, errors.NewStorageError("[readExtraRecordCounts][%s] the master has creating but no extra record count", ids[i].String()))
+			continue
+		}
 
 		if extraRecs > 0 || masterCreating {
 			items = append(items, lockClearItem{txID: ids[i], childCount: max(extraRecs, 0), master: masterCreating})
@@ -714,9 +723,15 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash)
 // only when every extra record of its transaction came back cleared. A failed or
 // missing extra record leaves `creating` on the master.
 //
-// A KEY_NOT_FOUND is not an error: a record that does not exist cannot be holding
-// a lock. On an extra record it still withholds the master clear.
+// A KEY_NOT_FOUND is not an error here: a record that does not exist cannot be
+// holding a lock. On an extra record it still withholds the master clear, and on
+// the FILTERED_OUT path SetLocked then fails on the missing record, so
+// SetMinedMulti returns an error.
 func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
+	if !slices.ContainsFunc(items, func(it lockClearItem) bool { return it.childCount > 0 || it.master }) {
+		return nil
+	}
+
 	batchWritePolicy := util.GetAerospikeBatchWritePolicy(s.settings)
 	batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	clearLockedOp := aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
@@ -768,14 +783,20 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	)
 
 	incomplete := make([]bool, len(items))
+	missing := make(map[int][]uint32)
 
 	if len(childRecords) > 0 {
-		// A non-nil top-level error here is a transport/batch-level failure, surfaced
-		// hard, and no master is cleared. The benign per-record KEY_NOT_FOUND tolerance
-		// below relies on Aerospike reporting missing records per-record
-		// (BatchRecord.Err), not as a top-level error.
+		// A top-level error leaves the outcome of some records unknown, so no master
+		// is cleared. The records are still read below: a node that holds one record
+		// of the batch runs it as a single command, which returns that record's
+		// failure here as well as on the record. KEY_NOT_FOUND comes back on the
+		// record only.
 		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), childRecords); err != nil {
-			return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag", err)
+			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag", err))
+
+			for n := range incomplete {
+				incomplete[n] = true
+			}
 		}
 
 		for i, br := range childRecords {
@@ -789,7 +810,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 
 			if isKeyNotFound(recErr) {
 				if items[ref.item].master {
-					s.logger.Warnf("[clearLockedOnRecordsMulti][%s] extra record %d is missing, so the master keeps its creating bin", items[ref.item].txID.String(), ref.idx)
+					missing[ref.item] = append(missing[ref.item], ref.idx)
 				}
 
 				continue
@@ -798,6 +819,8 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 			failed = append(failed, failedClear{txID: items[ref.item].txID, idx: ref.idx, cause: recErr})
 		}
 	}
+
+	s.warnMissingExtraRecords(items, missing)
 
 	// The master write deletes only `creating`, and only when the bin is there, so
 	// a master without it is not rewritten and comes back FILTERED_OUT.
@@ -828,18 +851,18 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	if len(masterRecords) > 0 {
 		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), masterRecords); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear creating on %d master records", len(masterRecords), err))
-		} else {
-			for i, br := range masterRecords {
-				recErr := br.BatchRec().Err
+		}
 
-				// A FILTERED_OUT master has no `creating` bin to delete.
-				var aErr *aerospike.AerospikeError
-				if recErr == nil || (errors.As(recErr, &aErr) && aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT)) {
-					continue
-				}
+		for i, br := range masterRecords {
+			recErr := br.BatchRec().Err
 
-				failed = append(failed, failedClear{txID: items[masterItems[i]].txID, idx: 0, cause: recErr})
+			// A FILTERED_OUT master has no `creating` bin to delete.
+			var aErr *aerospike.AerospikeError
+			if recErr == nil || (errors.As(recErr, &aErr) && aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT)) {
+				continue
 			}
+
+			failed = append(failed, failedClear{txID: items[masterItems[i]].txID, idx: 0, cause: recErr})
 		}
 	}
 
@@ -956,10 +979,46 @@ func packClearPieces(pieces []string) (string, []string) {
 	return strings.Join(pieces[:n], "; "), pieces[n:]
 }
 
-// indexRanges writes ascending record indexes as ranges: 1-3 and 5.
+// maxMissingWarnings bounds the warning lines one clear logs for transactions
+// with missing extra records; the rest are counted in one more line.
+const maxMissingWarnings = 10
+
+// warnMissingExtraRecords logs one line per transaction whose master keeps
+// `creating` because extra records are missing, naming at most
+// maxClearRangesPerPiece record ranges.
+func (s *Store) warnMissingExtraRecords(items []lockClearItem, missing map[int][]uint32) {
+	logged := 0
+
+	for n := range items {
+		idxs, ok := missing[n]
+		if !ok {
+			continue
+		}
+
+		if logged == maxMissingWarnings {
+			s.logger.Warnf("[clearLockedOnRecordsMulti] %d more transactions have missing extra records and keep creating on their master", len(missing)-logged)
+			return
+		}
+
+		ranges := indexRanges(idxs)
+		more := ""
+
+		if len(ranges) > maxClearRangesPerPiece {
+			more = " and " + strconv.Itoa(len(ranges)-maxClearRangesPerPiece) + " more ranges"
+			ranges = ranges[:maxClearRangesPerPiece]
+		}
+
+		s.logger.Warnf("[clearLockedOnRecordsMulti][%s] extra records %s%s are missing, so the master keeps its creating bin", items[n].txID.String(), strings.Join(ranges, ","), more)
+		logged++
+	}
+}
+
+// indexRanges writes ascending record indexes as ranges: 1-3 and 5. A
+// repeated index is named once.
 func indexRanges(idxs []uint32) []string {
 	sorted := slices.Clone(idxs)
 	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
 
 	var ranges []string
 

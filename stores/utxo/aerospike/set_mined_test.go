@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -41,11 +43,13 @@ func txWithOutputs(t *testing.T, numOutputs int) *bt.Tx {
 
 // failRecordsAfterBatch runs every cleanup batch for real, then fails with a
 // TIMEOUT each record whose key is in keys and that match selects. The flag it
-// returns reports whether such a record was sent.
-func failRecordsAfterBatch(t *testing.T, store *Store, client *uaerospike.Client, keys []*aerospike.Key, match func(aerospike.BatchRecordIfc) bool) *bool {
+// returns reports whether such a record was sent. The hook stays installed: the
+// store is the test's own, and a batcher goroutine may still run it after the
+// call under test returns.
+func failRecordsAfterBatch(t *testing.T, store *Store, client *uaerospike.Client, keys []*aerospike.Key, match func(aerospike.BatchRecordIfc) bool) *atomic.Bool {
 	t.Helper()
 
-	seen := false
+	var seen atomic.Bool
 
 	store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		if err := client.BatchOperate(policy, records); err != nil {
@@ -59,7 +63,7 @@ func failRecordsAfterBatch(t *testing.T, store *Store, client *uaerospike.Client
 
 			for _, key := range keys {
 				if string(r.BatchRec().Key.Digest()) == string(key.Digest()) {
-					seen = true
+					seen.Store(true)
 					r.BatchRec().Record = nil
 					r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 				}
@@ -68,8 +72,6 @@ func failRecordsAfterBatch(t *testing.T, store *Store, client *uaerospike.Client
 
 		return nil
 	}
-
-	t.Cleanup(func() { store.batchOperateFn = nil })
 
 	return &seen
 }
@@ -137,6 +139,14 @@ func TestReadExtraRecordCounts(t *testing.T) {
 	items, err = store.readExtraRecordCounts([]chainhash.Hash{*single.TxIDChainHash()})
 	require.NoError(t, err)
 	require.Equal(t, []lockClearItem{{txID: single.TxIDChainHash(), master: true}}, items)
+
+	// A creating master without a count gets no item: its extra records are unknown.
+	require.NoError(t, client.PutBins(nil, recordKey(t, store, single.TxIDChainHash(), 0), aerospike.NewBin(fields.TotalExtraRecs.String(), nil)))
+
+	items, err = store.readExtraRecordCounts([]chainhash.Hash{*single.TxIDChainHash()})
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.ErrorContains(t, err, single.TxIDChainHash().String()+"] the master has creating but no extra record count")
+	require.Empty(t, items)
 }
 
 // TestExtraRecordItemsReportsReadFailures checks the per-record handling of the
@@ -185,8 +195,6 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 // read or a clear fails: each failure names its transaction, the failing
 // transaction's master keeps `creating`, and healthy transactions still lose it.
 func TestApplyLockClearWorkReportsFailures(t *testing.T) {
-	t.Parallel()
-
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -291,7 +299,7 @@ func TestApplyLockClearWorkReportsFailures(t *testing.T) {
 
 			// The healthy transaction comes first, so a failure named after the wrong item shows.
 			err := store.applyLockClearWork(ctx, lockClearWork{fullUnlock: fullUnlock})
-			require.True(t, *attempted)
+			require.True(t, attempted.Load())
 			require.ErrorIs(t, err, errors.ErrStorageError)
 			require.NotContains(t, err.Error(), hashes[0].String())
 
@@ -318,8 +326,6 @@ func TestApplyLockClearWorkReportsFailures(t *testing.T) {
 // `creating`, never creates or needlessly rewrites a master, and waits for every
 // extra record of its transaction.
 func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
-	t.Parallel()
-
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -401,6 +407,43 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.True(t, hasCreating(t, client, store, txHash, 0), "an incomplete transaction must keep creating on its master")
 		require.False(t, exists(t, recordKey(t, store, txHash, 2)), "the missing extra record stays missing")
 	})
+
+	t.Run("one warning line per transaction with missing extra records", func(t *testing.T) {
+		warnings := &warnCapture{}
+		warnStore, _ := newSharedTestStore(t, warnings, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
+		warnStore.utxoBatchSize = 4
+
+		txHash := create(t, 13, true)
+
+		for idx := uint32(1); idx <= 3; idx++ {
+			_, err := client.Delete(nil, recordKey(t, store, txHash, idx))
+			require.NoError(t, err)
+		}
+
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, master: true}}))
+		require.Equal(t, []string{"[clearLockedOnRecordsMulti][" + txHash.String() + "] extra records 1-3 are missing, so the master keeps its creating bin"}, warnings.Lines())
+	})
+
+	t.Run("a one-record batch that fails whole still names its record", func(t *testing.T) {
+		txHash := create(t, 6, true)
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1), aerospike.NewBin(fields.Creating.String(), true)))
+
+		// A node with one record of the batch runs it as a single command, which
+		// returns the record's error as the batch's error too.
+		store.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			timeout := &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+			records[0].BatchRec().Err = timeout
+
+			return timeout
+		}
+
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 1, master: true}})
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, txHash.String()+" records 1 (ResultCode: TIMEOUT)")
+		require.True(t, hasCreating(t, client, store, txHash, 0), "the master must keep creating after a failed batch")
+	})
 }
 
 // TestFailedClearsError checks the clear error's record ranges and its byte
@@ -448,10 +491,10 @@ func TestFailedClearsError(t *testing.T) {
 		require.ErrorContains(t, err, fmt.Sprintf("; and %d more pieces, logged as warnings", 400-inError))
 
 		// Every record the error leaves out is in a warning line within the budget.
-		require.NotEmpty(t, warnings.lines)
+		require.NotEmpty(t, warnings.Lines())
 
 		all := err.Error()
-		for _, line := range warnings.lines {
+		for _, line := range warnings.Lines() {
 			_, lineNames, found := strings.Cut(line, "not named in the returned error: ")
 			require.True(t, found)
 			require.LessOrEqual(t, len(lineNames), maxClearErrorBytes)
@@ -504,14 +547,27 @@ func TestFailedClearsError(t *testing.T) {
 	})
 }
 
-// warnCapture is a test logger that keeps each warning line.
+// warnCapture is a test logger that keeps each warning line. A store's
+// background goroutines may log while the test reads, so it locks.
 type warnCapture struct {
 	ulogger.TestLogger
+	mu    sync.Mutex
 	lines []string
 }
 
 func (w *warnCapture) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	w.lines = append(w.lines, fmt.Sprintf(format, args...))
+}
+
+// Lines returns the warning lines kept so far.
+func (w *warnCapture) Lines() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return slices.Clone(w.lines)
 }
 
 // TestApplyLockClearWorkReportsEveryFailure checks that a failed read of the
