@@ -500,7 +500,7 @@ func seederHolder() string {
 		host = "unknown-host"
 	}
 
-	return "seeder@" + host
+	return lane.SeedHolderPrefix + host
 }
 
 // takeSeederGrant returns the grant a seed of the snapshot at tip takes its positions from: the one

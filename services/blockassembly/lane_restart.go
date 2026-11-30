@@ -30,8 +30,8 @@ import (
 // created below the cap height, and is dropped as capped. After the tip falls, a record created at or
 // above the cap height can lie below the cap grant too: one from an older grant recorded at or above
 // it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
-// with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
-// capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
+// with fewer grants caps nothing, and every positioned record of a lane with no grant at all, or only
+// a seed's grant (lane.SeedHolderPrefix), is capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
 // lowest CapGrant.Height (utxoset) over the lanes returned. Those are the earliest time and lowest
 // height on a lane's cap grant and its newer grants, or on all its grants when it caps nothing, so a
 // lane that caps nothing can pull the window back too.
@@ -65,7 +65,7 @@ var laneRestartViewWait = 10 * time.Minute
 const (
 	laneRunDone        = "done"
 	laneRunUnsupported = "unsupported"
-	// laneRunNoGrant: no lane has a grant, so there is no window to read.
+	// laneRunNoGrant: no lane has a grant other than a seed's, so there is no window to read.
 	laneRunNoGrant = "no_qualifying_grant"
 	// laneRunNotReady: the lane index did not reach the target in time, so nothing was read.
 	laneRunNotReady  = "not_ready"

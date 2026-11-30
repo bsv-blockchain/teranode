@@ -472,6 +472,20 @@ func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 	}
 }
 
+// handoutCount returns how many grants the blockchain store has handed out.
+func handoutCount(t *testing.T, store blockchain_store.Store) int {
+	t.Helper()
+
+	withDB, ok := store.(interface{ GetDB() *usql.DB })
+	require.True(t, ok)
+
+	var n int
+
+	require.NoError(t, withDB.GetDB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM lane_handout`).Scan(&n))
+
+	return n
+}
+
 // requireCleanClose checks the seed's lease closed clean with every position of grant counted used.
 func requireCleanClose(t *testing.T, store blockchain_store.Store, grant lane.Grant) {
 	t.Helper()
@@ -526,9 +540,12 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.False(t, ok)
 
+	// Block assembly's restart leaves the seed's grant out of its cap grants, so the seed's records
+	// count as capped and never date its window.
 	grants, err := bc.LaneCapGrants(ctx, 0)
 	require.NoError(t, err)
-	require.Len(t, grants, 1)
+	require.Empty(t, grants)
+	require.Equal(t, 1, handoutCount(t, bc))
 
 	exists, err := blockAssemblerStateExists(ctx, bc)
 	require.NoError(t, err)
@@ -538,9 +555,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.Equal(t, grant, f.recordedGrant())
 	f.requireStamped(grant)
 
-	grants, err = f.blockchainStore().LaneCapGrants(ctx, 0)
-	require.NoError(t, err)
-	require.Len(t, grants, 1, "the re-run took no new grant")
+	require.Equal(t, 1, handoutCount(t, f.blockchainStore()), "the re-run took no new grant")
 
 	// A done seed whose records were since spent and pruned is still done on a plain re-run, but
 	// one of its records imported again since, at off or from another grant, is refused.
@@ -985,9 +1000,7 @@ func TestSeederGrantAfterAnUnrecordedOne(t *testing.T) {
 		require.ErrorContains(t, err, "could not record the seeder's lane grant")
 	}
 
-	earlier, err := store.LaneCapGrants(ctx, 0)
-	require.NoError(t, err)
-	require.Len(t, earlier, 2, "the two stopped runs left a grant in each of two lanes")
+	require.Equal(t, 2, handoutCount(t, store), "the two stopped runs each left a grant")
 
 	g, err := takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, tip, 5)
 	require.NoError(t, err)

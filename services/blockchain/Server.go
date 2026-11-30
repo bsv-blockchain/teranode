@@ -1798,6 +1798,11 @@ func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings 
 		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder is %d bytes, above %d", len(holder), maxLaneHolderBytes)
 	}
 
+	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
+	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
+	}
+
 	_, meta, err := store.GetBestBlockHeader(ctx)
 	if err != nil {
 		return lane.LeaseID{}, lane.Grant{}, err

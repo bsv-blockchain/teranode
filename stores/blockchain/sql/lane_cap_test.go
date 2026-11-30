@@ -14,12 +14,19 @@ import (
 func recordTestGrant(t *testing.T, s *SQL, l uint8, first, last uint64, height uint32) {
 	t.Helper()
 
+	recordTestGrantBy(t, s, l, first, last, height, "test")
+}
+
+// recordTestGrantBy is recordTestGrant for a holder.
+func recordTestGrantBy(t *testing.T, s *SQL, l uint8, first, last uint64, height uint32, holder string) {
+	t.Helper()
+
 	ctx := context.Background()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 
-	_, err = s.laneExec(ctx, tx, recordGrantSQL, int(l), lane.ToSigned(first), lane.ToSigned(last), "test", int64(height), nil)
+	_, err = s.laneExec(ctx, tx, recordGrantSQL, int(l), lane.ToSigned(first), lane.ToSigned(last), holder, int64(height), nil)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 }
@@ -79,11 +86,29 @@ func TestLaneCapGrants(t *testing.T) {
 
 		// lane 10 has no hand-out at all
 
+		// A seed's grant, at height 0 under the seeder's holder, is left out: lane 12 holds only
+		// one, and in lane 14 only the later grant is read. Lane 13's height-0 grant, a
+		// genesis-started node's, is read.
+		seedHolder := lane.SeedHolderPrefix + "host"
+		recordTestGrantBy(t, s, 12, 1, 1_000, 0, seedHolder)
+		recordTestGrantBy(t, s, 13, 1, 1_000, 0, "teranode@host")
+		recordTestGrantBy(t, s, 14, 1, 1_000, 0, seedHolder)
+		recordTestGrantBy(t, s, 14, 1_001, 2_000, 150, "teranode@host")
+
+		notSeeds := map[uint8]lane.CapGrant{13: {Lane: 13, First: 0, Height: 0}, 14: {Lane: 14, First: 0, Height: 150}}
+
 		got, err := s.LaneCapGrants(context.Background(), capHeight)
 		require.NoError(t, err)
-		require.Len(t, got, len(lanes), "a lane with no hand-out is absent")
+		require.Len(t, got, len(lanes)+len(notSeeds), "a lane with no hand-out, or only a seed's, is absent")
 
 		for _, g := range got {
+			if want, isNotSeed := notSeeds[g.Lane]; isNotSeed {
+				require.Equal(t, want.First, g.First, "lane %d", g.Lane)
+				require.Equal(t, want.Height, g.Height, "lane %d", g.Lane)
+
+				continue
+			}
+
 			c, ok := lanes[g.Lane]
 			require.True(t, ok, "lane %d", g.Lane)
 

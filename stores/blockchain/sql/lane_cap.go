@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"time"
 
@@ -17,8 +18,9 @@ const capGrantPage = 256
 // primary key (lane, first). lane_handout has no index on height, so the walk goes down the key
 // and stops one row past the first row below the height: it reads the grants newer than that row,
 // and at most one page of capGrantPage rows past them. A grant older than that row with a height at
-// or above the height, recorded before the tip fell, is not found.
-const laneCapGrantSQL = `SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 ORDER BY first DESC LIMIT $3`
+// or above the height, recorded before the tip fell, is not found. It skips a seed's grant: a row at
+// height 0 whose holder starts with lane.SeedHolderPrefix, compared case for case on both engines.
+var laneCapGrantSQL = fmt.Sprintf(`SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 AND NOT (height = 0 AND substr(holder, 1, %d) = $4) ORDER BY first DESC LIMIT $3`, len(lane.SeedHolderPrefix))
 
 // laneGrantAtOrAboveSQL finds any one hand-out row at or above a height.
 const laneGrantAtOrAboveSQL = `SELECT lane, first, height FROM lane_handout WHERE height >= $1 LIMIT 1`
@@ -85,7 +87,7 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, height uint32) (lane.Ca
 	before := int64(math.MaxInt64)
 
 	for !cutRead {
-		rows, err := s.db.QueryContext(ctx, laneCapGrantSQL, int(l), before, capGrantPage)
+		rows, err := s.db.QueryContext(ctx, laneCapGrantSQL, int(l), before, capGrantPage, lane.SeedHolderPrefix)
 		if err != nil {
 			return g, false, errors.NewStorageError("read lane %d hand-outs", l, err)
 		}
