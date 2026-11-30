@@ -57,8 +57,9 @@ func (r *nodeRuns) each(lo, hi int, fn func(subtreepkg.Node) error) error {
 // and copies each node once, into the subtree that takes it, on up to GOMAXPROCS goroutines at a time,
 // where bulkBuildSubtrees needs them copied into one slice first (issue 2269, PR 9). Every subtree gets
 // the same contiguous run of the list as there, so the leaf order, the subtrees and the bookkeeping it
-// leaves are the same. The subtrees are installed once all are built, so a failure installs none of them
-// and retires the ones it built.
+// leaves are the same. A failure before the subtrees are chained retires the ones this call built. If
+// the trailing open subtree cannot be allocated after the full ones are chained, it returns the error
+// and the caller restores and retires them.
 func (stp *SubtreeProcessor) streamBuildSubtrees(ctx context.Context, runs [][]subtreepkg.Node, subtreeSize int) error {
 	list := newNodeRuns(runs)
 	if list.total == 0 {
