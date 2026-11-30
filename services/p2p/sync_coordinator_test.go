@@ -299,11 +299,10 @@ func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing
 				}
 			}
 
-			// The failed run began more than the 1-minute sync-attempt cooldown ago,
-			// so its start stamp no longer benches it.
+			// LastSyncAttempt stays unset, which the cooldown treats like a start
+			// stamp older than one minute: a run that outlived its cooldown.
 			sc.mu.Lock()
 			sc.currentSyncPeer = "failed"
-			sc.syncStartTime = time.Now().Add(-90 * time.Second)
 			sc.mu.Unlock()
 
 			sc.HandleCatchupFailure("peer_data_unavailable")
