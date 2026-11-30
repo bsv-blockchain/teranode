@@ -1940,7 +1940,7 @@ func (u *BlockValidation) writeSubtreeFilesFromTxs(ctx context.Context, block *m
 	return nil
 }
 
-// unlockSubtreeTransactionsIfNeeded runs the post-AddBlock unlock pass that clears the
+// unlockSubtreeTransactionsIfNeeded runs the unlock pass, before AddBlock, that clears the
 // per-tx lock taken during quick validation — unless the QuickValidateSkipUtxoLock
 // optimization applies to this block, in which case the UTXOs were never locked at create
 // time and there is nothing to unlock. callerTag identifies the caller in error messages.

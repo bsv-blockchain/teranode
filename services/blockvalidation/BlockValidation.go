@@ -4349,7 +4349,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 }
 
 // quickValidateSkipsUtxoLock reports whether quick validation should create UTXOs
-// unlocked and skip the post-AddBlock unlock pass for this block. Gated by the
+// unlocked and skip the unlock pass before AddBlock for this block. Gated by the
 // BlockValidation.QuickValidateSkipUtxoLock setting (default off) AND restricted to
 // blocks at or below the highest checkpoint. Uses the standard chain-config checkpoints
 // (not the catchup override) so it fails safe — keeping the lock for any block above the

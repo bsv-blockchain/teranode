@@ -35,7 +35,7 @@ type gap056FailingUnlockStore struct {
 	onFail func()
 
 	// beforeUnlock, when set, runs at the start of every unlock, before any injected failure. A
-	// test uses it to hold the post-commit unlock in flight.
+	// test uses it to hold the unlock in flight.
 	beforeUnlock func()
 
 	// panicOnFail makes each injected failure a panic instead of an error.
@@ -53,7 +53,7 @@ func (s *gap056FailingUnlockStore) SetLocked(ctx context.Context, txHashes []cha
 		}
 
 		if s.panicOnFail {
-			panic("gap056: simulated panic in the post-commit unlock")
+			panic("gap056: simulated panic in the unlock before AddBlock")
 		}
 
 		return gap056DriverError{}
@@ -68,7 +68,7 @@ type gap056DriverError struct{}
 
 func (gap056DriverError) Error() string { return "gap056: simulated unlock failure before AddBlock" }
 
-// shrinkPostCommitUnlockRetryBackoff makes the post-commit unlock retries, and the existence probe's
+// shrinkPostCommitUnlockRetryBackoff makes the unlock retries, and the existence probe's
 // retries and recheck, near-immediate for one test.
 func shrinkPostCommitUnlockRetryBackoff(t *testing.T) {
 	t.Helper()
@@ -174,7 +174,7 @@ func gap056QuickValidateWith(t *testing.T, cfg gap056Config) (*preBindHarness, *
 
 	// Preconditions: the unlock was attempted (so the failure was injected), and AddBlock committed
 	// the block with subtrees_set.
-	require.Positive(t, failing.unlockCalls.Load(), "precondition: the post-commit unlock must have been attempted")
+	require.Positive(t, failing.unlockCalls.Load(), "precondition: the unlock must have been attempted")
 
 	_, meta, err := h.chain.GetBlockHeader(h.ctx, block.Hash())
 	require.NoError(t, err, "precondition: the block must have been committed by AddBlock")

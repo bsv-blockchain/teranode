@@ -80,7 +80,7 @@ func TestCommitBlock_ShutdownWaitsForInFlightUnlock(t *testing.T) {
 	})
 
 	require.True(t, lockedOnHold.Load(), "precondition: the outputs must be locked while the unlock is held")
-	require.False(t, returnedEarly.Load(), "Wait returned while the post-commit unlock was still in flight")
+	require.False(t, returnedEarly.Load(), "Wait returned while the unlock was still in flight")
 
 	select {
 	case <-waitReturned:
