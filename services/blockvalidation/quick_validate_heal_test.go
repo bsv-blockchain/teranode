@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -26,11 +28,13 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	aerospikestore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -120,17 +124,37 @@ type interruptedBlock struct {
 }
 
 func (h *preBindHarness) interruptedBlock() interruptedBlock {
+	return h.interruptedBlockWidening(-1)
+}
+
+// interruptedBlockWidening is interruptedBlock with four more outputs on txs[wide], so on an
+// Aerospike store with two outputs a record that transaction takes three records.
+func (h *preBindHarness) interruptedBlockWidening(wide int) interruptedBlock {
 	h.t.Helper()
 
 	p1, p2, p3 := h.storeExtendedParent(0xc1), h.storeExtendedParent(0xc2), h.storeExtendedParent(0xc3)
 
-	a1 := preBindSpendOf(h.t, p1, 9_000)
-	a2 := preBindSpendOf(h.t, a1, 8_000)
-	a3 := preBindSpendOf(h.t, a2, 7_000)
-	b1 := preBindSpendOf(h.t, p2, 9_000)
-	b2 := preBindSpendOf(h.t, b1, 8_000)
-	c1 := preBindSpendOf(h.t, p3, 9_000)
-	c2 := preBindSpendOf(h.t, c1, 8_000)
+	built := 0
+	spend := func(parent *bt.Tx, satoshis uint64) *bt.Tx {
+		tx := preBindSpendOf(h.t, parent, satoshis)
+		if built == wide {
+			for range 4 {
+				tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: 100, LockingScript: tx.Outputs[0].LockingScript})
+			}
+		}
+
+		built++
+
+		return tx
+	}
+
+	a1 := spend(p1, 9_000)
+	a2 := spend(a1, 8_000)
+	a3 := spend(a2, 7_000)
+	b1 := spend(p2, 9_000)
+	b2 := spend(b1, 8_000)
+	c1 := spend(p3, 9_000)
+	c2 := spend(c1, 8_000)
 
 	txs := []*bt.Tx{a1, a2, a3, b1, b2, c1, c2}
 	coinbase := preBindCoinbase(h.t, 0xc0)
@@ -601,6 +625,7 @@ func TestSetMined_StoredWithoutItsRecords_WorkerHeals(t *testing.T) {
 type killSwitch struct {
 	mu        sync.Mutex
 	at        int
+	target    string // when set, the write named target dies instead of the one numbered at
 	lostReply bool
 	calls     int
 	dead      bool
@@ -621,7 +646,7 @@ func (k *killSwitch) gate(name string) (run bool, err error) {
 	k.calls++
 	k.names = append(k.names, name)
 
-	if k.at == 0 || k.calls != k.at {
+	if k.target != "" && name != k.target || k.target == "" && (k.at == 0 || k.calls != k.at) {
 		return true, nil
 	}
 
@@ -633,6 +658,14 @@ func (k *killSwitch) gate(name string) (run bool, err error) {
 	}
 
 	return k.lostReply, err
+}
+
+// isDead reports whether the node has died, without counting a write.
+func (k *killSwitch) isDead() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return k.dead
 }
 
 // die cancels the killed process's context. A wrapper calls it after a write whose reply is lost.
@@ -907,13 +940,17 @@ func crashRun(t *testing.T, mode crashMode, at int, lostReply bool, recoverBlock
 	h.bv.settings.DataFolder = t.TempDir()
 	h.openFileChain()
 
-	f := h.interruptedBlock()
+	return h.crashAndRecover(h.interruptedBlock(), &killSwitch{at: at, lostReply: lostReply}, recoverBlock)
+}
+
+// crashAndRecover is crashRun on h's stores for block f, killed by k.
+func (h *preBindHarness) crashAndRecover(f interruptedBlock, k *killSwitch, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
 	child := h.childOf(f)
 
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
-	k := &killSwitch{at: at, lostReply: lostReply, onDeath: cancel}
+	k.onDeath = cancel
 	utxoStore, subtreeStore, chain := h.bv.utxoStore, h.bv.subtreeStore, h.bv.blockchainClient
 
 	h.bv.utxoStore = &killUtxoStore{Store: utxoStore, k: k}
@@ -1114,12 +1151,17 @@ type crashMode struct {
 // and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
 // transactions.
 func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
+	forEachCrashModeOn(t, []string{"sqlite", "aerospike"}, fn)
+}
+
+// forEachCrashModeOn is forEachCrashMode on the named backends only.
+func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, mode crashMode)) {
 	var aerospikeURL *url.URL
 
 	parent := t
 	sets := &atomic.Int64{}
 
-	for _, backend := range []string{"sqlite", "aerospike"} {
+	for _, backend := range backends {
 		for _, skipLock := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s skip lock %t", backend, skipLock), func(t *testing.T) {
 				mode := crashMode{backend: backend, skipLock: skipLock, sets: sets}
@@ -1241,4 +1283,346 @@ func TestQuickValidate_CombinedCallLandsInPart_RetryFinishes(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A transaction with more outputs than one Aerospike record holds is written as several records,
+// each marked creating until the last is in. Kill the process at each of those writes, then recover
+// as catch-up does: the block must end as a clean run leaves it, with every record cleared to spend.
+func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *testing.T) {
+	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		for _, wide := range []struct {
+			name string
+			tx   int
+		}{
+			{name: "a combined call's transaction", tx: 0},
+			{name: "a create-only transaction", tx: 1},
+		} {
+			for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}} {
+				t.Run(fmt.Sprintf("%s records land in order %v", wide.name, order), func(t *testing.T) {
+					want, names, failure := wideCrashRun(t, mode, wide.tx, order, "", false, false)
+					require.Empty(t, failure, "the clean run must complete the block")
+
+					var inner []string
+					for _, name := range names {
+						if strings.HasPrefix(name, "aerospike ") || name == "blob.Set "+fileformat.FileTypeTx.String() {
+							inner = append(inner, name)
+						}
+					}
+
+					require.Len(t, inner, 8, "the lock, the blob, three records and three clears: %v", names)
+
+					for _, name := range inner {
+						for _, lostReply := range []bool{false, true} {
+							// One kill that leaves the lock waits out its real TTL; the rest delete it.
+							waitTTL := name == "aerospike create record 0" && lostReply && !mode.skipLock && wide.tx == 0 && order[0] == 0
+
+							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
+								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
+								require.Empty(t, failure)
+								require.Equal(t, want, got, "every record and spend must match a clean run")
+							})
+						}
+					}
+				})
+			}
+		}
+	})
+}
+
+// wideCrashRun is crashRun with txs[wideTx] three records long on an Aerospike store, killed at
+// the write named target, or never when target is "". It returns the recovered records and spends.
+func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target string, lostReply, waitTTL bool) (got map[string]string, names []string, failure string) {
+	h := newCrashHarness(t, mode)
+	h.bv.settings.DataFolder = t.TempDir()
+	h.openFileChain()
+
+	store, ok := h.utxoStore.(*aerospikestore.Store)
+	require.True(t, ok)
+	store.SetUtxoBatchSize(2)
+
+	f := h.interruptedBlockWidening(wideTx)
+	k := &killSwitch{target: target, lostReply: lostReply}
+	w := armWideCreateKill(t, store, f.txs[wideTx], order, k)
+
+	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
+		h.bv.spendRetryBackoff = 10 * time.Millisecond
+
+		if w.disarm() {
+			// While the dead process's lock holds, quick validation may fail, as this node's fault
+			// and not the peer's; nothing it does then may stop the block finishing once the lock goes.
+			if err := h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""); err != nil && !isLocalCatchupFault(err) {
+				return errors.NewProcessingError("catch-up would charge the peer for the held lock", err)
+			}
+
+			w.expireLock(waitTTL)
+		}
+
+		if err := h.recoverByCatchup(f.block); err != nil {
+			return err
+		}
+
+		got = h.recordsAndSpends(f)
+
+		return spendFromEveryRecord(h, f.txs[wideTx], f.block.Height+1)
+	})
+
+	return got, names, failure
+}
+
+// wideCreateKill makes k count the writes the Aerospike store makes inside one create of a
+// transaction three records long: the creation lock, the external blob, each record of the create
+// batch in order, each child's creating-flag clear and then the master's.
+type wideCreateKill struct {
+	t        *testing.T
+	k        *killSwitch
+	store    *aerospikestore.Store
+	external blob.Store
+	order    []int
+	records  map[string]int
+
+	mu       sync.Mutex
+	lockKey  *aerospike.Key
+	lockBins []*aerospike.Bin
+	lockTTL  uint32
+	inFlight bool // the lock is taken and the master's clear has not returned
+}
+
+func armWideCreateKill(t *testing.T, store *aerospikestore.Store, tx *bt.Tx, order []int, k *killSwitch) *wideCreateKill {
+	w := &wideCreateKill{t: t, k: k, store: store, external: store.GetExternalStore(), order: order, records: map[string]int{}}
+
+	for i := range order {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), uint32(i))) //nolint:gosec // i < 3
+		require.NoError(t, err)
+
+		w.records[string(key.Digest())] = i
+	}
+
+	store.SetLockPutFn(w.putLock)
+	store.SetBatchOperateFn(w.batchOperate)
+	store.SetExternalStore(&killBlobStore{Store: w.external, k: k})
+
+	return w
+}
+
+func (w *wideCreateKill) putLock(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+	run, err := w.k.gate("aerospike creation lock")
+	if !run {
+		return aerospike.ErrNetwork
+	}
+
+	putErr := w.store.GetClient().PutBins(policy, key, bins...)
+	if putErr == nil {
+		w.mu.Lock()
+		w.lockKey, w.lockBins, w.lockTTL, w.inFlight = key, bins, policy.Expiration, true
+		w.mu.Unlock()
+	}
+
+	if err != nil {
+		w.k.die()
+
+		return aerospike.ErrNetwork
+	}
+
+	return putErr
+}
+
+// batchOperate lands the create's and the clears' records one at a time in w.order, so a kill can
+// fall between two records of one batch. Every other batch runs as it is until the node dies.
+func (w *wideCreateKill) batchOperate(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+	client := w.store.GetClient()
+
+	kind, byIndex := w.wideWrite(records)
+	if kind == "" {
+		if w.k.isDead() {
+			return aerospike.ErrNetwork
+		}
+
+		return client.BatchOperate(policy, records)
+	}
+
+	var (
+		landed []aerospike.BatchRecordIfc
+		died   bool
+	)
+
+	for _, idx := range w.order {
+		record, ok := byIndex[idx]
+		if !ok {
+			continue
+		}
+
+		run, err := w.k.gate(fmt.Sprintf("aerospike %s record %d", kind, idx))
+		if run {
+			landed = append(landed, record)
+		}
+
+		if err != nil {
+			died = true
+
+			break
+		}
+	}
+
+	if len(landed) > 0 {
+		if opErr := client.BatchOperate(policy, landed); opErr != nil && !died {
+			return opErr
+		}
+	}
+
+	if died {
+		w.k.die()
+
+		return aerospike.ErrNetwork
+	}
+
+	if _, master := byIndex[0]; kind == "clear" && master {
+		w.mu.Lock()
+		w.inFlight = false
+		w.mu.Unlock()
+	}
+
+	return nil
+}
+
+// wideWrite names a batch of the wide transaction's own records: "create" for the create, "clear"
+// for a clear of the creating flag while the lock is held, or "" for any other batch.
+func (w *wideCreateKill) wideWrite(records []aerospike.BatchRecordIfc) (string, map[int]aerospike.BatchRecordIfc) {
+	byIndex := map[int]aerospike.BatchRecordIfc{}
+	action := aerospike.RecordExistsAction(-1)
+
+	for _, record := range records {
+		write, ok := record.(*aerospike.BatchWrite)
+		if !ok || write.Policy == nil {
+			return "", nil
+		}
+
+		idx, ok := w.records[string(write.Key.Digest())]
+		if !ok {
+			return "", nil
+		}
+
+		byIndex[idx] = record
+		action = write.Policy.RecordExistsAction
+	}
+
+	w.mu.Lock()
+	inFlight := w.inFlight
+	w.mu.Unlock()
+
+	switch {
+	case action == aerospike.CREATE_ONLY:
+		return "create", byIndex
+	case action == aerospike.UPDATE_ONLY && inFlight:
+		return "clear", byIndex
+	default:
+		return "", nil
+	}
+}
+
+// disarm stands for the next process: the store's own writes again. It reports whether the dead
+// process held the creation lock, and puts that lock back under a token no release matches, since a
+// dead process never releases it and the killed run's goroutine still may.
+func (w *wideCreateKill) disarm() bool {
+	w.store.SetLockPutFn(nil)
+	w.store.SetBatchOperateFn(nil)
+	w.store.SetExternalStore(w.external)
+
+	w.mu.Lock()
+	held := w.inFlight && w.k.isDead()
+	w.mu.Unlock()
+
+	if !held {
+		return false
+	}
+
+	bins := make([]*aerospike.Bin, 0, len(w.lockBins))
+	for _, bin := range w.lockBins {
+		if bin.Name == "lock_token" {
+			bin = aerospike.NewBin(bin.Name, "held by the dead process")
+		}
+
+		bins = append(bins, bin)
+	}
+
+	policy := aerospike.NewWritePolicy(0, w.lockTTL)
+	policy.RecordExistsAction = aerospike.REPLACE
+	require.NoError(w.t, w.store.GetClient().PutBins(policy, w.lockKey, bins...))
+
+	return true
+}
+
+// expireLock ends the dead process's lock: by waiting out its TTL on the server when waitTTL is
+// set, or else by deleting it, which is what the TTL does.
+func (w *wideCreateKill) expireLock(waitTTL bool) {
+	client := w.store.GetClient()
+
+	if !waitTTL {
+		_, err := client.Delete(nil, w.lockKey)
+		require.NoError(w.t, err)
+
+		return
+	}
+
+	require.Eventually(w.t, func() bool {
+		exists, err := client.Exists(nil, w.lockKey)
+		return err == nil && !exists
+	}, time.Duration(w.lockTTL+15)*time.Second, time.Second, "the lock must expire with its TTL")
+}
+
+// recordsAndSpends describes each of f's records, and who spends each of its outputs, in a form
+// a clean run and a recovered run compare by.
+func (h *preBindHarness) recordsAndSpends(f interruptedBlock) map[string]string {
+	h.t.Helper()
+
+	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(h.t, err)
+
+	described := map[string]string{}
+
+	for i, tx := range f.txs {
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.Locked, fields.Creating)
+		require.NoError(h.t, err)
+
+		described[fmt.Sprintf("tx %d record", i)] = fmt.Sprintf("stored block only %t locked %t creating %t",
+			slices.Equal(record.BlockIDs, []uint32{blockMeta.ID}), record.Locked, record.Creating)
+
+		for vout, output := range tx.Outputs {
+			utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), output, uint32(vout)) //nolint:gosec // vout < 5
+			require.NoError(h.t, err)
+
+			resp, err := h.utxoStore.GetSpend(h.ctx, &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: uint32(vout), UTXOHash: utxoHash}) //nolint:gosec // vout < 5
+			require.NoError(h.t, err)
+
+			spender := ""
+			if resp.SpendingData != nil && resp.SpendingData.TxID != nil {
+				spender = resp.SpendingData.TxID.String()
+			}
+
+			described[fmt.Sprintf("tx %d output %d", i, vout)] = fmt.Sprintf("status %d spender %q", resp.Status, spender)
+		}
+	}
+
+	return described
+}
+
+// spendFromEveryRecord spends an output held in each of wide's records but the master's, which
+// fails while a record still carries the creating flag.
+func spendFromEveryRecord(h *preBindHarness, wide *bt.Tx, height uint32) error {
+	spender := bt.NewTx()
+
+	for _, vout := range []uint32{2, 4} {
+		in := &bt.Input{PreviousTxOutIndex: vout, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}),
+			PreviousTxSatoshis: wide.Outputs[vout].Satoshis, PreviousTxScript: wide.Outputs[vout].LockingScript}
+		if err := in.PreviousTxIDAdd(wide.TxIDChainHash()); err != nil {
+			return err
+		}
+
+		spender.Inputs = append(spender.Inputs, in)
+	}
+
+	spender.Outputs = append(spender.Outputs, &bt.Output{Satoshis: 150, LockingScript: wide.Outputs[0].LockingScript})
+
+	_, err := h.utxoStore.Spend(h.ctx, spender, height)
+
+	return err
 }
