@@ -837,6 +837,68 @@ func TestReorgScenario_SlowPathFlushDropsLostChildOfAParentThatIsNotEmitted(t *t
 	}
 }
 
+// C is in the moved-back block and spends X, which is in the tx map but in no subtree, so C is dropped
+// from the template. Its record must still leave the longest chain, unless a winning block mines C.
+func TestReorgScenario_SlowPathMarksDroppedLostChildNotOnLongestChain(t *testing.T) {
+	for _, minedByWinner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("minedByWinner=%v", minedByWinner), func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.lostChildOfPending = 1
+			cfg.lostChildrenInWinners = minedByWinner
+			sc := newReorgScenario(t, cfg)
+
+			x := sc.hash(kindRawD1)
+			c := sc.hash(kindRawD1 | scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost))
+
+			// X leaves the subtrees and stays in the tx map.
+			subtrees := append([]*subtreepkg.Subtree{sc.stp.currentSubtree.Load()}, sc.stp.chainedSubtrees...)
+			removed := false
+
+			for _, st := range subtrees {
+				for i, n := range st.Nodes {
+					if n.Hash == x {
+						require.NoError(t, st.RemoveNodeAtIndex(i))
+
+						removed = true
+
+						break
+					}
+				}
+
+				if removed {
+					break
+				}
+			}
+
+			require.True(t, removed, "X was in a subtree")
+			require.True(t, sc.stp.currentTxMap.Exists(x), "X stays in the tx map")
+
+			// The scenario stores raw D1 as unmined; B mined C.
+			require.NoError(t, sc.utxo.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{c}, true))
+
+			before, err := sc.utxo.Get(t.Context(), &c, fields.UnminedSince)
+			require.NoError(t, err)
+			require.Zero(t, before.UnminedSince, "precondition: C is mined in the lost block")
+
+			require.NoError(t, sc.run(t))
+
+			require.NotContains(t, txHashes(assemblyNodes(sc.stp)), c, "C is out of the template")
+			require.False(t, sc.stp.currentTxMap.Exists(c), "C is out of the tx map")
+
+			after, err := sc.utxo.Get(t.Context(), &c, fields.UnminedSince)
+			require.NoError(t, err)
+
+			if minedByWinner {
+				require.Zero(t, after.UnminedSince, "a winning block mined C")
+				require.NotContains(t, sc.utxo.marked(false), c)
+			} else {
+				require.NotZero(t, after.UnminedSince, "no winning block mined C, so it is off the longest chain")
+				require.Contains(t, sc.utxo.marked(false), c)
+			}
+		})
+	}
+}
+
 // A pending Q that spends the lost-block child C sits ahead of C's parent X, so C waits for X and Q
 // for C. With X also in the winning blocks, X leaves the assembly and C and Q keep X's place.
 func TestReorgScenario_SlowPathKeepsPendingSpenderBehindLostChild(t *testing.T) {
