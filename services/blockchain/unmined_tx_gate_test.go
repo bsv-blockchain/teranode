@@ -517,6 +517,30 @@ func TestUnminedTxGate_StallHooks(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, int32(1), recovers.Load(), "one onRecover, after the last wait returns")
 	waitForHeightRead(t, gate)
+
+	// A state read that never answers is cut off like a height read, so the
+	// decision still reaches the failed read that stalls it.
+	hung := &Mock{}
+	hung.Test(t)
+	hung.On("GetFSMCurrentState", mock.Anything).Run(func(args mock.Arguments) {
+		<-args.Get(0).(context.Context).Done()
+	}).Return((*FSMStateType)(nil), errors.NewServiceError("no answer"))
+	hung.On("GetBestBlockHeader", mock.Anything).Return(bestHeader(0, errors.NewServiceError("blockchain down")))
+
+	stalls.Store(0)
+	recovers.Store(0)
+
+	gate = newUnminedTxGate(ulogger.TestLogger{}, hung, gateSettings(t, "utxoset"), "test_stall_hung_state")
+	hooks(gate)
+
+	hungCtx, cancelHung := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelHung()
+
+	_, err = gate.RefusesAfterCheckpointAnswer(hungCtx, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, int32(1), stalls.Load(), "stalled although every state read hung")
+	require.Equal(t, int32(1), recovers.Load())
+	waitForHeightRead(t, gate)
 }
 
 // Refuses judges the checkpoint once per call: a read that lands while the call

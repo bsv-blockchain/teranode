@@ -128,7 +128,7 @@ func TestNew_BuildsAHeaderCache(t *testing.T) {
 		require.Equal(t, tt.route, tt.gate.Route())
 		require.Equal(t, uint32(100), tt.gate.CheckpointHeight(), tt.route)
 		require.Eventually(t, func() bool { return !tt.gate.Refuses(ctx, nil) }, 3*time.Second, 10*time.Millisecond,
-			"%s: the gate's own read at construction finds the tip past the checkpoint", tt.route)
+			"%s: the gate learns the tip is past the checkpoint", tt.route)
 	}
 }
 

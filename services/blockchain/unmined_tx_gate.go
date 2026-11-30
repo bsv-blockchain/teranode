@@ -339,7 +339,14 @@ func (g *UnminedTxGate) RefusesAfterCheckpointAnswer(ctx context.Context, txHash
 	}()
 
 	for {
-		state, err := g.client.GetFSMCurrentState(ctx)
+		// Bounded like a height read: a blockchain service that accepts the
+		// call and never answers must not hold the decision here, before it can
+		// schedule the read whose failure pauses fetching.
+		stateCtx, cancelState := context.WithTimeout(ctx, bestHeightReadTimeout)
+		state, err := g.client.GetFSMCurrentState(stateCtx)
+
+		cancelState()
+
 		if err == nil && state != nil && IsSyncingState(*state) {
 			g.refuse(txHash, "the FSM is "+state.String())
 

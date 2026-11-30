@@ -1776,9 +1776,12 @@ func TestFetchPauser_HoldCappedReleasesAtTheCap(t *testing.T) {
 	pauser.set(fetchPauseCheckpoint, false)
 	require.Equal(t, 3, consumer.resumeCount())
 
-	// No cap when the retention is unknown.
+	// No cap when the retention is unknown, and an earlier hold's cap goes.
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
 	pauser.holdCapped(fetchPauseCheckpoint, 0, func() { capped.Add(1) })
 	require.Empty(t, pauser.caps)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(1), capped.Load())
 }
 
 // A Kafka message waiting on a utxoset node whose height reads fail pauses
@@ -1801,7 +1804,12 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 	pauses := func() int { count, _ := consumer.counts(); return count }
 	resumes := func() int { _, count := consumer.counts(); return count }
 
-	server := NewServer(ulogger.TestLogger{}, nettingSettings(t), nil, client, consumer, nil, nil, nil, nil)
+	// A two-second topic retention caps the gate's pause within the test.
+	tSettings := nettingSettings(t)
+	tSettings.Kafka.ValidatorTxsConfig, err = url.Parse("kafka://localhost/validator-txs?retention=2000")
+	require.NoError(t, err)
+
+	server := NewServer(ulogger.TestLogger{}, tSettings, nil, client, consumer, nil, nil, nil, nil)
 	server.validator = &MockValidator{}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1812,6 +1820,7 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 
 	require.Eventually(t, func() bool { return pauses() == 1 }, 3*time.Second, 10*time.Millisecond)
 	require.Zero(t, resumes())
+	require.InDelta(t, 1.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
 
 	// The backpressure controller's lever holds its own reason on the same
 	// pauser, so its resume cannot undo the gate's pause.
@@ -1826,7 +1835,12 @@ func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
 	backpressure.ResumeAll()
 	require.Zero(t, resumes())
 
+	// Reads still fail: the pause is released at the topic retention.
+	require.Eventually(t, func() bool { return resumes() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
 	cancel()
 	require.Error(t, <-handled)
-	require.Equal(t, 1, resumes())
+	require.Equal(t, 1, resumes(), "the stall's end finds the pause already released")
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
 }
