@@ -994,13 +994,15 @@ func packClearPieces(pieces []string) (string, []string) {
 	return strings.Join(pieces[:n], "; "), pieces[n:]
 }
 
-// maxMissingWarnings bounds the warning lines one clear logs for transactions
-// with missing extra records; the rest are counted in one more line.
+// maxMissingWarnings bounds the per-transaction warning lines one clear logs
+// for missing extra records; the rest share one more line.
 const maxMissingWarnings = 10
 
-// warnMissingExtraRecords logs one line per transaction whose master keeps
-// `creating` because extra records are missing, naming at most
-// maxClearRangesPerPiece record ranges.
+// warnMissingExtraRecords logs one line for each of the first
+// maxMissingWarnings transactions whose master keeps `creating` because extra
+// records are missing, naming at most maxClearRangesPerPiece record ranges.
+// Further transactions share one line that names txids up to
+// maxClearErrorBytes and counts the rest.
 func (s *Store) warnMissingExtraRecords(items []lockClearItem, missing map[int][]uint32) {
 	logged := 0
 
