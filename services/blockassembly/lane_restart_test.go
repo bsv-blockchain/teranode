@@ -969,7 +969,7 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	coinbaseTx, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
 	require.NoError(t, err)
 
-	for _, h := range []*model.BlockHeader{blockHeader1, blockHeader2} {
+	for _, h := range []*model.BlockHeader{blockHeader1, blockHeader2, blockHeader3} {
 		require.NoError(t, ba.blockchainClient.AddBlock(context.Background(), &model.Block{Header: h, CoinbaseTx: coinbaseTx, TransactionCount: 1, Subtrees: []*chainhash.Hash{}}, ""))
 	}
 
@@ -983,12 +983,12 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	_, err = deps.capTime(context.Background(), blockHeader2.Hash(), 3, 3)
 	require.Error(t, err, "no block at that height on the target's chain")
 
-	limited := &headerLimitClient{ClientI: ba.blockchainClient, limit: 1}
-	ba.blockchainClient, ba.settings.BlockChain.MaxBlockHeadersPerRequest = limited, 1
-	at, err = deps.capTime(context.Background(), blockHeader2.Hash(), 2, 1)
+	limited := &headerLimitClient{ClientI: ba.blockchainClient, limit: 2}
+	ba.blockchainClient, ba.settings.BlockChain.MaxBlockHeadersPerRequest = limited, 2
+	at, err = deps.capTime(context.Background(), blockHeader3.Hash(), 3, 1)
 	require.NoError(t, err, "a server limit below the blocks to read")
-	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at)
-	require.Equal(t, []uint64{1, 1}, limited.counts, "one request per header, each within the limit")
+	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at, "the next request starts below the oldest header of the one before")
+	require.Equal(t, []uint64{2, 1}, limited.counts, "each request within the limit")
 
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")
