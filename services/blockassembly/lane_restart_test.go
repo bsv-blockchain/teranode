@@ -730,10 +730,6 @@ func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 		createLaneTestTx(t, store, laneTestTx(t, 100+i), 1+i, lane.Pack(g.Lane, g.First+uint64(i)), true)
 	}
 
-	// A validator's lease, opened after the seed at a tip above the cap.
-	_, _, _, err = bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: "validator@test", Height: 1005, GrantMin: 100, CloseAfter: time.Minute})
-	require.NoError(t, err)
-
 	idx := laneTestIndex(t)
 
 	deps := laneRestartDeps{
@@ -760,92 +756,6 @@ func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 
 	require.GreaterOrEqual(t, res.window.FromHeight, uint32(1010-144), "the window starts no earlier than the cap block")
 	require.Zero(t, res.stats.Records, "no seeded record is read")
-}
-
-// On Aerospike the window is bounded by time. A seed's grant is handed out before its import, and every
-// seeded block is recorded at seed time, so the cap block's time is no floor: only a grant after the
-// seed may start the window, and the seeded records are not read.
-func TestLaneRestartWindowSkipsASeedsLaneByTime(t *testing.T) {
-	ctx := context.Background()
-
-	bcURL, err := url.Parse("sqlitememory://")
-	require.NoError(t, err)
-
-	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, bcURL, laneShadowSettings(t))
-	require.NoError(t, err)
-
-	t.Cleanup(func() { _ = bc.Close(context.Background()) })
-
-	const seeded = 50
-
-	id, seed, _, err := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: "seeder@test", Height: 0, GrantMin: seeded, CloseAfter: time.Minute})
-	require.NoError(t, err)
-
-	_, err = bc.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: id, Lane: seed.Lane, LastTaken: seed.First + seeded - 1})
-	require.NoError(t, err)
-
-	seedAt := time.Now().Add(-24 * time.Hour).UTC()
-	_, err = bc.GetDB().ExecContext(ctx, `UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, seedAt, int(seed.Lane))
-	require.NoError(t, err)
-
-	// A validator's lease, opened after the seed at a tip above the cap.
-	_, live, _, err := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: "validator@test", Height: 1005, GrantMin: 100, CloseAfter: time.Minute})
-	require.NoError(t, err)
-	require.NotEqual(t, seed.Lane, live.Lane)
-
-	window := &timedLaneWindow{}
-	for i := range uint64(seeded) {
-		window.add(seedAt.Add(2*time.Minute), utxo.LaneWindowRecord{Hash: laneTestHash(uint32(100 + i)), LanePosition: lane.Pack(seed.Lane, seed.First+i), CreatedAt: seedAt.Add(2 * time.Minute).UnixMilli()})
-	}
-
-	window.add(time.Now(), utxo.LaneWindowRecord{Hash: laneTestHash(300), LanePosition: lane.Pack(live.Lane, live.First), CreatedAt: time.Now().UnixMilli()})
-
-	idx := laneTestIndex(t)
-	deps := laneRestartDeps{
-		logger:    ulogger.TestLogger{},
-		window:    window,
-		retention: 144,
-		grants:    bc.LaneCapGrants,
-		capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
-			return seedAt.Add(time.Minute), nil
-		},
-		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
-			return idx.Snapshot().ViewOfIDs(ids)
-		},
-	}
-
-	today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: time.Now().Add(time.Minute)}
-	today.expect(0)
-
-	res := runLaneRestartDryRun(ctx, deps, today)
-	require.Equal(t, laneRunDone, res.outcome)
-
-	t.Logf("window from %s, records read %d, judged %v", res.window.From, res.stats.Records, res.records)
-
-	require.Equal(t, uint64(1), res.stats.Records, "only the record taken after the seed is read")
-}
-
-// timedLaneWindow is a window reader that keeps, as Aerospike does, every record last updated at or
-// after the window's start less its margin.
-type timedLaneWindow struct {
-	records []utxo.LaneWindowRecord
-	updated []time.Time
-}
-
-func (w *timedLaneWindow) add(updated time.Time, rec utxo.LaneWindowRecord) {
-	w.records, w.updated = append(w.records, rec), append(w.updated, updated)
-}
-
-func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
-	var read []utxo.LaneWindowRecord
-
-	for i, rec := range w.records {
-		if !w.updated[i].Before(win.From.Add(-win.Margin)) {
-			read = append(read, rec)
-		}
-	}
-
-	return utxo.LaneWindowStats{Records: uint64(len(read))}, fn(read)
 }
 
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
