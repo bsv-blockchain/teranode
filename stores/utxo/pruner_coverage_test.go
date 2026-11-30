@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -98,13 +99,16 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 
 		cases := []struct {
 			name       string
+			chunkSize  int // 0 means 2
 			failCall   int // 1-based PreserveTransactions call that fails; 0 for none
 			cancelCall int // 1-based PreserveTransactions call after which the context is cancelled; 0 for none
 			wantSizes  []int
 			wantErr    bool
 		}{
 			{name: "every chunk succeeds", wantSizes: []int{2, 2, 1}},
+			{name: "parents that fill the last chunk send no empty call", chunkSize: 5, wantSizes: []int{5}},
 			{name: "a failed chunk stops the rest", failCall: 2, wantSizes: []int{2, 2}, wantErr: true},
+			{name: "a failed last partial chunk is returned", failCall: 3, wantSizes: []int{2, 2, 1}, wantErr: true},
 			{name: "a cancelled context stops the rest", cancelCall: 1, wantSizes: []int{2}, wantErr: true},
 		}
 
@@ -113,6 +117,9 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 				chunkSettings := test.CreateBaseTestSettings(t)
 				chunkSettings.UtxoStore.UnminedTxRetention = 5
 				chunkSettings.Pruner.UTXOChunkSize = 2
+				if tc.chunkSize > 0 {
+					chunkSettings.Pruner.UTXOChunkSize = tc.chunkSize
+				}
 
 				mockIter := new(MockUnminedTxIterator)
 				// five unique parents, parent 2 shared by two children
@@ -163,6 +170,16 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 
 				if tc.wantErr {
 					require.Error(t, err)
+
+					if tc.failCall > 0 {
+						preservedBefore := 0
+						for _, size := range tc.wantSizes[:tc.failCall-1] {
+							preservedBefore += size
+						}
+
+						require.ErrorContains(t, err, fmt.Sprintf("(%d of 5 preserved before the failure)", preservedBefore))
+					}
+
 					return
 				}
 
