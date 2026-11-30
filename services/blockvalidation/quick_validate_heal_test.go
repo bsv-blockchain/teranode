@@ -1028,7 +1028,7 @@ func (h *preBindHarness) blockCompleteFailure(f interruptedBlock, child *model.B
 // complete and its child validating.
 func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		names, failure := crashRun(t, mode, 0, false, func(h *preBindHarness, f interruptedBlock) error { return nil })
+		names, failure := crashRun(t, mode, 0, false, func(h *preBindHarness, f interruptedBlock) error { return h.setMinedAsTheWorkerDoes(f.block) })
 		require.Empty(t, failure, "the clean run must complete the block")
 
 		t.Logf("a clean run makes %d writes: %v", len(names), names)
