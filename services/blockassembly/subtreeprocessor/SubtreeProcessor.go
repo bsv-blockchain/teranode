@@ -99,12 +99,21 @@ type NewSubtreeRequest struct {
 	Result            chan StoreResult                                        // Optional: receives the final outcome of the store, once; the caller makes it buffered (capacity 1)
 	Class             StoreClass                                              // Chain (default) or Snapshot; only with a StoreQueue
 	AnnounceOnly      bool                                                    // Announce an already stored subtree without storing it; only with a StoreQueue
+	Release           func()                                                  // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
 
 	superseded *atomic.Bool // set by reset() when the state this request was built from is retired; see Superseded
 
 	answered func(err error)            // set by a StoreQueue: see Answered
 	settled  func(res StoreResult) bool // set by a StoreQueue: see Settled
 	failing  func()                     // set by a StoreQueue: see Failing
+}
+
+// Done tells the processor the work for this request has ended, so the subtree it held
+// mapped for the store can be closed.
+func (r NewSubtreeRequest) Done() {
+	if r.Release != nil {
+		r.Release()
+	}
 }
 
 // moveBlockRequest represents a request to move a block in the chain.
@@ -270,6 +279,18 @@ type SubtreeProcessor struct {
 	// back, so they are closed when the block or move-back step commits, on reset or on
 	// Stop instead of immediately. Owned by the processor goroutine.
 	retiredSubtrees []*subtreepkg.Subtree
+
+	// retainedSubtrees, when set, lists subtrees that something outside the processor
+	// still reads: cached mining jobs and storage not yet finished. closeRetiredSubtrees
+	// keeps them mapped. It runs on the processor goroutine and must be safe to call
+	// while the owner changes what it holds.
+	retainedSubtrees func() []*subtreepkg.Subtree
+
+	// storagePins holds the subtrees sent to storage from the send until the store's work
+	// has ended: the request waits in newSubtreeChan and the storage queue, where a block
+	// or reset can retire the subtree, and the worker then serializes it and the completion
+	// callback walks its nodes.
+	storagePins SubtreePins
 
 	// catchUpRollbackSubtrees are the chained and current subtrees from before a
 	// catch-up, which its rollback puts back if any block fails. closeRetiredSubtrees
@@ -3485,6 +3506,15 @@ func (stp *SubtreeProcessor) processorContext() context.Context {
 	return context.Background()
 }
 
+// pinForStorage keeps st mapped until the returned function runs, which the storage worker
+// does through NewSubtreeRequest.Done and the sender does itself when the send fails.
+func (stp *SubtreeProcessor) pinForStorage(st *subtreepkg.Subtree) func() {
+	hold := stp.storagePins.NewHold()
+	hold.Pin(st)
+
+	return hold.Release
+}
+
 // sendNewSubtree delivers req on newSubtreeChan while honouring ctx
 // cancellation, so a stalled, backpressured, or shut-down listener cannot wedge
 // the single subtree-processor goroutine. Returns ctx.Err() if cancelled before
@@ -3576,6 +3606,7 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 		OnStorageComplete: func() {
 			stp.cleanupDeletedTxs(oldSubtree)
 		},
+		Release: stp.pinForStorage(oldSubtree),
 	}
 
 	// Respect processor context cancellation while sending: a full newSubtreeChan buffer with a
@@ -3583,6 +3614,8 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 	// context-aware sends in the Start() select loop and reorgBlocks.
 	ctx := stp.processorContext()
 	if err := stp.sendNewSubtree(ctx, req); err != nil {
+		req.Done()
+
 		return errors.NewProcessingError("[%s] cancelled while sending subtree to newSubtreeChan", oldSubtreeHash.String(), err)
 	}
 
@@ -4794,7 +4827,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 		// buffer during a large (>1000 subtree) reorg must not block this
 		// goroutine forever if the consumer has been cancelled. Matches the
 		// select pattern used by the other newSubtreeChan sends.
-		if err := stp.sendNewSubtree(ctx, NewSubtreeRequest{
+		req := NewSubtreeRequest{
 			Subtree:     subtree,
 			ParentTxMap: stp.currentTxMap,
 			superseded:  stp.supersedeToken(),
@@ -4805,7 +4838,12 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 				stp.cleanupDeletedTxs(st)
 			},
 			SkipNotification: skipNotification,
-		}); err != nil {
+			Release:          stp.pinForStorage(subtree),
+		}
+
+		if err := stp.sendNewSubtree(ctx, req); err != nil {
+			req.Done()
+
 			return errors.NewProcessingError("[%s] context cancelled while announcing subtrees", caller, err)
 		}
 	}
@@ -5138,8 +5176,9 @@ func (stp *SubtreeProcessor) retireSubtrees(subtrees ...*subtreepkg.Subtree) {
 // closeRetiredSubtrees closes the retired subtrees nothing in the processor still
 // holds. A failed block movement puts its input subtrees back while they sit in
 // retiredSubtrees, a catch-up's rollback puts back the subtrees from before it, and
-// the precomputed mining data may still point at a retired one, so those are kept
-// for a later close rather than unmapped under a reader.
+// the precomputed mining data may still point at a retired one, and cached mining
+// jobs and unfinished storage read subtrees too (retainedSubtrees), so those are
+// kept for a later close rather than unmapped under a reader.
 func (stp *SubtreeProcessor) closeRetiredSubtrees() {
 	// the cleanups of dropped store requests read subtrees that are about to be unmapped
 	if stp.storeQueue != nil {
@@ -5173,18 +5212,36 @@ func (stp *SubtreeProcessor) closeRetiredSubtrees() {
 		}
 	}
 
+	// the queued store requests of a retired subtree nothing holds go first, with their callbacks,
+	// which read its nodes, and their pins
+	if stp.storeQueue != nil {
+		for _, st := range stp.retiredSubtrees {
+			if _, ok := held[st]; !ok {
+				stp.storeQueue.removeQueued(st)
+			}
+		}
+
+		stp.runDroppedCleanups()
+	}
+
+	// what is still pinned is read after the queue gave up its pins: a request a worker took, a
+	// reader, a cached job
+	for _, st := range stp.storagePins.Pinned() {
+		held[st] = struct{}{}
+	}
+
+	if stp.retainedSubtrees != nil {
+		for _, st := range stp.retainedSubtrees() {
+			held[st] = struct{}{}
+		}
+	}
+
 	var kept []*subtreepkg.Subtree
 
 	for _, st := range stp.retiredSubtrees {
 		if _, ok := held[st]; ok {
 			kept = append(kept, st)
 			continue
-		}
-
-		// its queued store requests go first, with their callbacks, which read its nodes
-		if stp.storeQueue != nil {
-			stp.storeQueue.removeQueued(st)
-			stp.runDroppedCleanups()
 		}
 
 		st.Close()
@@ -9807,11 +9864,14 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 			SkipNotification:  skipNotification,
 			ErrChan:           errCh,
 			OnStorageComplete: func() { stp.cleanupDeletedTxs(oldSubtree) },
+			Release:           stp.pinForStorage(oldSubtree),
 		}
 
 		// Respect context cancellation while sending: a full newSubtreeChan buffer during a large
 		// reorg must not block this goroutine forever if the consumer has been cancelled.
 		if err := stp.sendNewSubtree(ctx, req); err != nil {
+			req.Done()
+
 			return errors.NewProcessingError("[%s] cancelled while sending subtree to newSubtreeChan", oldSubtreeHash.String(), err)
 		}
 

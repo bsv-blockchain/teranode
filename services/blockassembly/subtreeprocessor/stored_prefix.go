@@ -171,11 +171,14 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 		SkipNotification: true,
 		Result:           result,
 		ErrChan:          make(chan error, 1),
+		Release:          stp.pinForStorage(st),
 	}
 
 	if stp.storeQueue != nil {
 		// A request a worker has is not recovered by waiting: a write with no deadline can hang.
 		if stp.storeQueue.queued(st) {
+			req.Done()
+
 			return false
 		}
 
@@ -187,6 +190,8 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 		select {
 		case stp.newSubtreeChan <- req:
 		default:
+			req.Done()
+
 			return false
 		}
 	}

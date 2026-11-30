@@ -85,8 +85,9 @@ type StoreQueue struct {
 	// set with nothing stale left (Wanted, or the marked request was taken): one scan clears it.
 	staleHint bool
 
-	// cleanups are the OnStorageComplete callbacks of dropped requests, for the processor to run:
-	// they read the nodes of a subtree that has left the chain and may be unmapped any moment.
+	// cleanups are the OnStorageComplete callbacks of dropped requests, each followed by the
+	// release of the request's pin, for the processor to run: they read the nodes of a subtree that
+	// has left the chain and may be unmapped any moment.
 	cleanups []func()
 
 	// announceLost holds the roots of dropped requests that would have announced their subtree, until
@@ -490,9 +491,15 @@ func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeIt
 		close(it.first)
 		close(it.finished)
 
-		if it.req.OnStorageComplete != nil {
-			q.cleanups = append(q.cleanups, it.req.OnStorageComplete)
-		}
+		// the pin goes after the callback, which reads the subtree's nodes
+		req := it.req
+		q.cleanups = append(q.cleanups, func() {
+			if req.OnStorageComplete != nil {
+				req.OnStorageComplete()
+			}
+
+			req.Done()
+		})
 	}
 
 	return dropped

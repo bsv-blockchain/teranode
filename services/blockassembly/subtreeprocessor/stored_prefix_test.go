@@ -836,3 +836,70 @@ func TestStoredPrefixWatch_AResendDoesNotCleanUpTheDeletedTxs(t *testing.T) {
 	require.Len(t, requests.cleanup, 1)
 	require.Nil(t, requests.cleanup[0])
 }
+
+// In mmap mode a re-send reads the subtree's nodes for its meta build, so it holds a pin the store
+// releases with Done, and a send the full queue refused leaves none.
+func TestStoredPrefixWatch_AResendPinsItsSubtreeUntilDone(t *testing.T) {
+	stp, set, _ := newWatchedProcessor(t, func(stp *SubtreeProcessor) { stp.mmapDir = t.TempDir() })
+
+	st := stp.chainedSubtrees[1]
+	require.True(t, st.IsMmapBacked(), "the chained subtrees must be mmap-backed for this test to mean anything")
+
+	pins := func() int {
+		stp.storagePins.mu.Lock()
+		defer stp.storagePins.mu.Unlock()
+
+		return stp.storagePins.n[st]
+	}
+
+	before := pins()
+
+	set.Finish(chainRoot(stp, 1), StoreResult{Err: errors.NewStorageError("x")}, false)
+
+	stp.newSubtreeChan = make(chan NewSubtreeRequest) // nobody receives: the send takes default
+	stp.maintainStoredPrefix(time.Now())
+	require.Equal(t, before, pins(), "a refused send left its subtree pinned")
+
+	queue := make(chan NewSubtreeRequest, 1)
+	stp.newSubtreeChan = queue
+	stp.maintainStoredPrefix(time.Now().Add(time.Second))
+
+	req := <-queue
+	require.Same(t, st, req.Subtree)
+	require.Equal(t, before+1, pins(), "the re-send does not hold its subtree")
+
+	req.Done()
+	require.Equal(t, before, pins(), "Done did not release the re-send's pin")
+}
+
+// With a store queue, a re-send of a subtree that has a request no worker took is refused, and the
+// refused request leaves no pin behind.
+func TestStoredPrefixWatch_ARefusedResendWithAStoreQueueLeavesNoPin(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	set := NewStoredSet()
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+		stp.mmapDir = t.TempDir()
+	})
+	addStoredPrefixTxs(t, stp, 40)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	st := stp.chainedSubtrees[1]
+	require.True(t, st.IsMmapBacked())
+
+	// the build's own request for it waits in the queue, which nobody takes from
+	require.True(t, q.queued(st))
+
+	pins := func() int {
+		stp.storagePins.mu.Lock()
+		defer stp.storagePins.mu.Unlock()
+
+		return stp.storagePins.n[st]
+	}
+
+	before := pins()
+
+	set.Finish(chainRoot(stp, 1), StoreResult{Err: errors.NewStorageError("x")}, false)
+	require.False(t, stp.sendChainedSubtreeAgain(1, chainRoot(stp, 1), time.Now()))
+	require.Equal(t, before, pins(), "the refused re-send left its subtree pinned")
+}

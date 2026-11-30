@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/stretchr/testify/require"
+	"slices"
 )
 
 // Issue 2269, plan PR 2b: a fork reorg stores the subtrees it built before it writes any
@@ -670,5 +671,71 @@ func TestReorgScenario_AwaitedSubtrees_TheNextBlockIsNotStarvedByTheBacklog(t *t
 	for _, root := range g.takenRoots()[before:] {
 		_, ok := fresh[root]
 		require.True(t, ok, "after the block a worker took a request of the old chain's tail")
+	}
+}
+
+// In mmap mode a fork reorg whose wait for the stores times out leaves requests in flight, and the
+// reset that follows must not unmap a subtree one of them still reads before its Done.
+func TestReorgScenario_AwaitedStore_ATimedOutWaitKeepsInFlightSubtreesMappedThroughTheReset(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		inFlight []NewSubtreeRequest
+	)
+
+	// the awaited stores never answer, as writes that hang; the others finish as a worker would
+	hold := func(req NewSubtreeRequest) {
+		if req.Result != nil {
+			mu.Lock()
+			inFlight = append(inFlight, req)
+			mu.Unlock()
+
+			return
+		}
+
+		answerStored(req)
+		req.Done()
+	}
+
+	cfg := smallScenarioConfig()
+	cfg.reorgStoreDeadline = 100 * time.Millisecond
+	cfg.mmapDir = t.TempDir()
+	cfg.storeConsumer = hold
+
+	sc := newReorgScenario(t, cfg)
+
+	require.ErrorContains(t, sc.run(t), "did not finish")
+	require.True(t, sc.stp.failedForkReorgNeedsReset.Load())
+
+	mu.Lock()
+	requests := slices.Clone(inFlight)
+	mu.Unlock()
+
+	var reading []*subtreepkg.Subtree
+
+	for _, req := range requests {
+		if req.Subtree.IsMmapBacked() {
+			reading = append(reading, req.Subtree)
+		}
+	}
+
+	require.NotEmpty(t, reading, "the timed-out wait must leave mmap-backed requests in flight")
+
+	require.NoError(t, sc.stp.reset(&model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, nil, nil, false, func() error { return nil }))
+
+	// a subtree that was unmapped is on no list any more; compared by pointer, as one must not be printed
+	for _, st := range reading {
+		require.True(t, slices.Contains(sc.stp.retiredSubtrees, st), "a subtree an in-flight request reads was closed by the reset")
+	}
+
+	for _, req := range requests {
+		req.Done()
+	}
+
+	require.Empty(t, sc.stp.storagePins.Pinned(), "a pin outlived its request")
+
+	sc.stp.closeRetiredSubtrees()
+
+	for _, st := range reading {
+		require.False(t, slices.Contains(sc.stp.retiredSubtrees, st), "a subtree stayed mapped after its request was done")
 	}
 }

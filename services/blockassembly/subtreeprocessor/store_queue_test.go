@@ -833,6 +833,171 @@ func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testi
 	require.Empty(t, q.takeCleanups(), "and no callback is left that would read it after")
 }
 
+// newMmapQueueProcessor is a processor in mmap mode that sends to a store queue of limit bytes, with
+// five subtrees chained. Nothing takes from the queue, so a test decides which requests a worker has.
+func newMmapQueueProcessor(t *testing.T, limit uint64) (*SubtreeProcessor, *StoreQueue) {
+	t.Helper()
+
+	q := NewStoreQueue(limit)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+		stp.mmapDir = t.TempDir()
+	})
+	addStoredPrefixTxs(t, stp, 8*5)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	return stp, q
+}
+
+// In mmap mode a request the queue drops, or removes with its retired subtree, releases its pin after
+// its callback ran, and a request a worker took keeps its subtree mapped until it is done.
+func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapped(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 3000) // room for two of the processor's requests, 1408 bytes each
+
+	// the first subtree of the processor was built before the mmap directory was set, and the queue
+	// holds two requests
+	takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTaking()
+
+	var taken NewSubtreeRequest
+
+	for taken.Subtree == nil || !taken.Subtree.IsMmapBacked() {
+		var ok bool
+
+		taken, _, ok = q.Take(takeCtx)
+		require.True(t, ok, "no mmap-backed request was ready to take")
+	}
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees() // at the limit: the waiting requests are dropped
+	stp.closeRetiredSubtrees()
+
+	require.Equal(t, []*subtreepkg.Subtree{taken.Subtree}, stp.storagePins.Pinned(), "only the request a worker has still pins")
+	require.Equal(t, []*subtreepkg.Subtree{taken.Subtree}, stp.retiredSubtrees, "its subtree stays mapped, the others are closed")
+
+	taken.Done()
+	stp.closeRetiredSubtrees()
+
+	require.Empty(t, stp.storagePins.Pinned())
+	require.Empty(t, stp.retiredSubtrees)
+}
+
+// Two requests for one subtree each hold a pin: the queue dropping the one no worker took must not
+// unmap what the worker that took the other reads.
+func TestStoreQueue_ADroppedRequestDoesNotReleaseTheSiblingAWorkerTook(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 1<<40)
+
+	takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTaking()
+
+	var taken NewSubtreeRequest
+
+	for taken.Subtree == nil || !taken.Subtree.IsMmapBacked() {
+		var ok bool
+
+		taken, _, ok = q.Take(takeCtx)
+		require.True(t, ok, "no mmap-backed request was ready to take")
+	}
+
+	st := taken.Subtree
+	pins := func() int {
+		stp.storagePins.mu.Lock()
+		defer stp.storagePins.mu.Unlock()
+
+		return stp.storagePins.n[st]
+	}
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1), Release: stp.pinForStorage(st)})
+	require.Equal(t, 2, pins())
+
+	q.removeQueued(st) // drops the sibling, not the one a worker has
+	stp.runDroppedCleanups()
+	require.Equal(t, 1, pins(), "the drop released the pin of the request a worker took")
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees()
+	stp.closeRetiredSubtrees()
+	require.True(t, slices.Contains(stp.retiredSubtrees, st), "the subtree a worker reads was closed")
+
+	taken.Done()
+	stp.closeRetiredSubtrees()
+	require.False(t, slices.Contains(stp.retiredSubtrees, st), "the subtree stayed mapped after its last request was done")
+}
+
+// In mmap mode every store request the reorg and the restore of a failed movement send to the queue
+// reads its subtree's nodes, so each holds a pin until the store is done with it.
+func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
+	paths := map[string]func(stp *SubtreeProcessor, ctx context.Context){
+		"awaitQueuedStores": func(stp *SubtreeProcessor, ctx context.Context) {
+			require.Error(t, stp.awaitQueuedStores(ctx, "test", len(stp.chainedSubtrees), 0))
+		},
+		"announceChainedSubtrees": func(stp *SubtreeProcessor, ctx context.Context) {
+			require.NoError(t, stp.announceChainedSubtrees(ctx, "test"))
+		},
+		"wantRestored": func(stp *SubtreeProcessor, _ context.Context) {
+			stp.wantRestored(stp.chainedSubtrees)
+		},
+	}
+
+	for name, send := range paths {
+		t.Run(name, func(t *testing.T) {
+			stp, q := newMmapQueueProcessor(t, 1<<40)
+
+			// settle what the build sent, so the path has to send again
+			takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stopTaking()
+
+			for q.Len() > 0 {
+				req, _, ok := q.Take(takeCtx)
+				require.True(t, ok)
+
+				req.Done()
+				req.Settled()
+			}
+
+			require.Empty(t, stp.storagePins.Pinned())
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			send(stp, ctx)
+
+			var mapped []*subtreepkg.Subtree
+
+			for _, st := range stp.chainedSubtrees {
+				if st.IsMmapBacked() {
+					mapped = append(mapped, st)
+				}
+			}
+
+			require.NotEmpty(t, mapped)
+			require.True(t, samePointers(mapped, stp.storagePins.Pinned()), "a request was sent without a pin on its subtree")
+		})
+	}
+}
+
+// In mmap mode a worker that cancels a stale request when it comes to it leaves the request's pin
+// for the processor to release after the request's callback, and the subtree is closed after that.
+func TestStoreQueue_ARequestCancelledAtDequeueReleasesItsPin(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 1<<40)
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees() // every request of the chain is stale now
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, _, ok := q.Take(ctx) // cancels them all, finds nothing to take
+	require.False(t, ok)
+	require.Zero(t, q.Len())
+	require.NotEmpty(t, stp.storagePins.Pinned(), "the pins wait for the callbacks of the cancelled requests")
+
+	stp.closeRetiredSubtrees()
+
+	require.Empty(t, stp.storagePins.Pinned(), "a cancelled request left its subtree pinned")
+	require.Empty(t, stp.retiredSubtrees)
+}
+
 // handleMoveForwardRequest's rollback puts its chain back after the block's rechain retired it.
 func TestStoreQueue_AFailedMoveForwardLeavesItsRestoredChainWanted(t *testing.T) {
 	stp, block := newMoveForwardCommitBoundaryProcessor(t)
