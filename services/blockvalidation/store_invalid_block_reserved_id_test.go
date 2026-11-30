@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
@@ -65,38 +66,67 @@ func TestStoreInvalidBlock_KeepsTheReservedBlockID(t *testing.T) {
 	require.Equal(t, uint32(reserved), meta.ID, "the row must carry the id the block's transactions were stamped with") //nolint:gosec
 }
 
-// A block that never had an id reserved (block.ID == 0) must still be stored
-// invalid, under whatever id the store allocates.
-func TestStoreInvalidBlock_WithoutReservedIDStillStores(t *testing.T) {
-	initPrometheusMetrics()
+// A block stored invalid without its id gets a fresh one, unless quick validation still holds a
+// reservation for it: then the store refuses, and catch-up must read the refusal as a local fault.
+func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reserved bool
+	}{
+		{name: "no reservation: stored invalid under a fresh id"},
+		{name: "a reservation held: refused as a local fault", reserved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initPrometheusMetrics()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	utxoStore, _, _, txStore, subtreeStore, deferFunc := setup(t)
-	defer deferFunc()
+			utxoStore, _, _, txStore, subtreeStore, deferFunc := setup(t)
+			defer deferFunc()
 
-	tSettings := test.CreateBaseTestSettings(t)
+			tSettings := test.CreateBaseTestSettings(t)
 
-	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
-	require.NoError(t, err)
+			blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
 
-	blockchainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
-	require.NoError(t, err)
+			blockchainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
+			require.NoError(t, err)
 
-	coinbaseTx := shortScriptSigCoinbaseForService(t)
-	hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, &chainhash.Hash{0x02})
+			coinbaseTx := shortScriptSigCoinbaseForService(t)
+			hdr := minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, &chainhash.Hash{0x02})
 
-	block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), 1, 0) //nolint:gosec
-	require.NoError(t, err)
-	require.Zero(t, block.ID)
+			block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), 1, 0) //nolint:gosec
+			require.NoError(t, err)
 
-	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
+			if tc.reserved {
+				_, err = blockchainClient.AssignBlockID(ctx, block.Hash())
+				require.NoError(t, err)
+			}
 
-	require.NoError(t, bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation before any id was reserved"))
+			require.Zero(t, block.ID)
 
-	_, meta, err := blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
-	require.NoError(t, err)
-	require.True(t, meta.Invalid)
-	require.NotZero(t, meta.ID)
+			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
+
+			err = bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation without its id")
+
+			if tc.reserved {
+				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				require.True(t, isLocalCatchupFault(err), "catch-up must not charge the peer for the refusal: %v", err)
+
+				exists, existsErr := blockchainClient.GetBlockExists(ctx, block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "a refused store writes no row")
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			_, meta, err := blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
+			require.NoError(t, err)
+			require.True(t, meta.Invalid)
+			require.NotZero(t, meta.ID)
+		})
+	}
 }

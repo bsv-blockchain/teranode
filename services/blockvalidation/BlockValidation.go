@@ -3083,7 +3083,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// depends on FSM state:
 				//   - caught up (RUNNING): a floater that will never confirm
 				//     (SetMinedMulti->MinedSet invariant) — consensus-invalid, persist
-				//     invalid so we never retry it.
+				//     invalid so we never retry it, unless the store refuses because quick
+				//     validation has not finished the block; that refusal is returned.
 				//   - sync (CATCHINGBLOCKS): a #1031 catchup-ordering
 				//     parent we have not absorbed yet — stay incomplete so catchup
 				//     retries another peer; never poison the DB.
@@ -3426,7 +3427,8 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); errors.Is(storeErr, errors.ErrBlockQuickValidationUnfinished) {
 		u.logger.Warnf("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished: %v", block.Hash().String(), storeErr)
 
-		return storeErr
+		// A ServiceError, as the valid store's refusal is, so catch-up reads it as a local fault.
+		return errors.NewServiceError("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished", block.Hash().String(), storeErr)
 	} else if storeErr != nil {
 		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
 	} else {
