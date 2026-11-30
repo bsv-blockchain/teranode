@@ -117,10 +117,9 @@ func (m *movedBackMarks) retainedBytes() uint64 {
 	return bytes
 }
 
-// A Go map of 32-byte keys and a bool costs at least 38 bytes an entry: its slots are 33 bytes, one
-// control byte each, and it grows before it is more than 7/8 full. The frozen set must stay near its 33.
-// The sizes are counted from the structures' own slices rather than read from the heap, which other
-// tests' garbage and goroutines skew.
+// The frozen marks must hold fewer bytes than a Go map's floor of 38 per 32-byte key and bool (33-byte
+// slots plus a control byte, grown before 7/8 full). Sizes come from the slices' caps, not the heap,
+// which other tests' garbage skews.
 func TestMovedBackMarks_HoldsFewerBytesThanAGoMap(t *testing.T) {
 	const (
 		n             = 400_000
@@ -138,10 +137,9 @@ func TestMovedBackMarks_HoldsFewerBytesThanAGoMap(t *testing.T) {
 	require.Less(t, frozen, goMap*9/10, "frozen %d bytes against a Go map's at least %d", frozen, goMap)
 }
 
-// BenchmarkReorgMovedBackMarks times the marks of the slow reorg's moved-back blocks: building what is
-// kept of them, probing every forward transaction against it, and listing the moved-back transactions
-// block assembly still holds. gomap is what the slow path did before issue 2269 (PR 9): a Go map of hash
-// to bool filled and probed by one goroutine. frozen is movedBackMarks.
+// BenchmarkReorgMovedBackMarks times the slow reorg's moved-back marks: build, probe of every forward
+// transaction, and listing of the moved-back transactions assembly still holds. gomap is the earlier
+// single-goroutine Go map; frozen is movedBackMarks.
 func BenchmarkReorgMovedBackMarks(b *testing.B) {
 	lostN, winnersN := 1<<20, 4<<20
 	if testing.Short() { // the benchmark-compare job runs with -short

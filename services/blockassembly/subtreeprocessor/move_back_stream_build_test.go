@@ -109,10 +109,9 @@ func TestStreamBuildSubtrees_MatchesBulkBuild(t *testing.T) {
 	}
 }
 
-// The move-back build used to copy every node of the new assembly into one list before it built a
-// subtree. With the subtrees mapped outside the heap, what the heap allocates while a move-back builds
-// is that list, the subtrees' hashing and the block's own arrays, so the list shows in the difference
-// between a move-back that builds it and one that does not.
+// The move-back build must not copy every node of the new assembly into one list first. The subtrees
+// are mapped off-heap, so that list shows as the heap difference between a move-back that builds it
+// and one that does not.
 func TestMoveBackBulkBuild_ReadsThePendingNodesInPlace(t *testing.T) {
 	const (
 		size    = 1024
@@ -245,12 +244,9 @@ func (stp *SubtreeProcessor) moveBackBuildBeforePR9(ctx context.Context, block [
 	return stp.bulkBuildSubtrees(ctx, allNodes, subtreeSize)
 }
 
-// BenchmarkReorgMoveBackBuild times the build of the move-back (issue 2269, PR 9) on a pending set and a
-// lost block, three ways: before is the build as it was, copying every node into one list; stream is
-// the build now, for a lost block with no transaction pending, which reads the nodes where they are;
-// held is the build now for one that has a single, whose children are held behind their pending parents,
-// which still needs the list and its per-node lookups. The subtrees are mapped outside the heap, so B/op
-// is the list and the block's arrays.
+// BenchmarkReorgMoveBackBuild times the move-back build three ways: before copies every node into one
+// list; stream reads the nodes in place (no lost transaction pending); held is the walk for a block
+// with a pending transaction, which still needs the list. B/op is the list and the block's arrays.
 func BenchmarkReorgMoveBackBuild(b *testing.B) {
 	// the timed region is a few milliseconds behind a processor and a pending set built per iteration,
 	// which the benchmark-compare job's -short run (-benchtime=1s, three times) would repeat for minutes
@@ -306,11 +302,9 @@ func BenchmarkReorgMoveBackBuild(b *testing.B) {
 	}
 }
 
-// A lost block's transaction the tx era keeps out on a move-back is left out of the tx map, and
-// so of the held walk's arrays. The nodes the walk reads must leave it out at the same positions:
-// otherwise a kept-out transaction enters the template and a kept one is lost. Here b spends a
-// transaction already kept out, so it goes, with its pending child; c is already pending, which
-// takes the move-back down the held walk instead of the streamed build.
+// A transaction the tx era keeps out must be left out of the held walk's nodes at the same positions
+// as its arrays, or a kept-out one enters the template and a kept one is lost. b spends a kept-out
+// transaction, so it goes with its pending child; c is pending, which takes the held walk.
 func TestMoveBackBulkBuild_LeavesOutWhatTheTxEraKeepsOut(t *testing.T) {
 	stp := newTestSubtreeProcessorForDequeueStaleness(t, context.Background())
 	stp.SetTxEra(150)
