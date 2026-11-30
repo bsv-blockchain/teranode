@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -270,6 +271,12 @@ func TestInsertLaneMapRowsStoresTheRowsOfAStoredBlock(t *testing.T) {
 			_, meta, err := tc.server.store.GetBlockHeader(ctx, blk.Hash())
 			require.NoError(t, err)
 
+			if !local {
+				resp, insertErr := tc.server.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blk.Hash()[:], Rows: laneMapRowsToProto(rows)})
+				require.NoError(t, insertErr)
+				require.NotNil(t, resp, "the server answers with an empty message, which gRPC needs")
+			}
+
 			require.NoError(t, c.InsertLaneMapRows(ctx, blk.Hash(), rows))
 			require.NoError(t, c.InsertLaneMapRows(ctx, blk.Hash(), rows), "the same rows again write nothing")
 			require.Error(t, c.InsertLaneMapRows(ctx, blk.Hash(), other), "other rows are refused")
@@ -289,7 +296,7 @@ func TestInsertLaneMapRowsStoresTheRowsOfAStoredBlock(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = tc.server.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blk.Hash()[:], Rows: laneMapRowsToProto(rows)})
-		require.Error(t, err)
+		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
 
 		_, meta, err := tc.server.store.GetBlockHeader(ctx, blk.Hash())
 		require.NoError(t, err)
@@ -308,7 +315,7 @@ func TestInsertLaneMapRowsStoresTheRowsOfAStoredBlock(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = tc.server.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: []byte{1, 2}, Rows: laneMapRowsToProto(rows)})
-		require.Error(t, err, "a hash of the wrong length")
+		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument, "a hash of the wrong length")
 
 		_, err = tc.server.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blk.Hash()[:], Rows: []*blockchain_api.LaneMapRow{{Lane: 256, First: 1, Last: 1}}})
 		require.Error(t, err, "a row that does not fit")
