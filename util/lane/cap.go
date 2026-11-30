@@ -3,8 +3,8 @@ package lane
 import "time"
 
 // CapGrant is where one lane's positions older than a height end, while the chain tip does not fall:
-// block assembly's restart window starts at it (the lanes design, "Job two: block assembly's
-// restart"). It is the grant two before the lane's first grant handed out at or above the height, or
+// block assembly's restart window starts from it, but no earlier than the cap block (the lanes design,
+// "Job two: block assembly's restart"). It is the grant two before the lane's first grant handed out at or above the height, or
 // the lane's second-newest grant when every grant is below the height, because every position of a
 // grant is taken before the grant two after it is asked for (Allocator).
 // After the tip falls (an invalidated block, or a reorg to a lower tip), a position below First can

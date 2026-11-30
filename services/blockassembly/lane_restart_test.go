@@ -638,11 +638,12 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
+				tx(8, lane.Pack(1, 33), time.UnixMilli(0)), // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 1},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 2},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -793,14 +794,21 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	require.Equal(t, grant.Lane, got[0].Lane)
 	require.Equal(t, lane.FirstPosition, got[0].First)
 
-	header, meta, err := ba.blockchainClient.GetBestBlockHeader(context.Background())
+	coinbaseTx, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
 	require.NoError(t, err)
 
-	at, err := deps.capTime(context.Background(), header.Hash(), meta.Height, meta.Height)
-	require.NoError(t, err)
-	require.Equal(t, time.Unix(int64(meta.Timestamp), 0), at, "the cap block's insert time")
+	for _, h := range []*model.BlockHeader{blockHeader1, blockHeader2} {
+		require.NoError(t, ba.blockchainClient.AddBlock(context.Background(), &model.Block{Header: h, CoinbaseTx: coinbaseTx, TransactionCount: 1, Subtrees: []*chainhash.Hash{}}, ""))
+	}
 
-	_, err = deps.capTime(context.Background(), header.Hash(), meta.Height+1, meta.Height+1)
+	_, capMeta, err := ba.blockchainClient.GetBlockHeader(context.Background(), blockHeader1.Hash())
+	require.NoError(t, err)
+
+	at, err := deps.capTime(context.Background(), blockHeader2.Hash(), 2, 1)
+	require.NoError(t, err)
+	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at, "the cap block's insert time, a block below the target")
+
+	_, err = deps.capTime(context.Background(), blockHeader2.Hash(), 3, 3)
 	require.Error(t, err, "no block at that height on the target's chain")
 
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
