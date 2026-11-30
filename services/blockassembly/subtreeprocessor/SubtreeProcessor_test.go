@@ -121,27 +121,56 @@ func TestGetTransactionHashesDoesNotBlockProcessorAfterCallerCancellation(t *tes
 }
 
 // TestRemoveOutlivesTheCallersContext pins that a removal is still delivered when the caller's
-// context ends before the processor takes it, as a gRPC handler's does when RemoveTx returns.
+// context ends before the processor takes it, as a gRPC handler's does when RemoveTx returns, and
+// that the send gives up once the processor has stopped.
 func TestRemoveOutlivesTheCallersContext(t *testing.T) {
-	stp := &SubtreeProcessor{
-		removeTxCh: make(chan chainhash.Hash),
-		removeMap:  txmap.NewSplitSwissMap(256, 16),
+	tests := []struct {
+		name             string
+		processorStopped bool
+		wantDelivered    bool
+	}{
+		{name: "the caller's context ended", wantDelivered: true},
+		{name: "the processor stopped", processorStopped: true},
 	}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp := &SubtreeProcessor{
+				removeTxCh: make(chan chainhash.Hash),
+				removeMap:  txmap.NewSplitSwissMap(256, 16),
+			}
 
-	hash := chainhash.HashH([]byte("removed"))
-	require.NoError(t, stp.Remove(ctx, hash))
+			processorCtx, stopProcessor := context.WithCancel(t.Context())
+			defer stopProcessor()
 
-	// Long enough for a send that gave up on the cancelled context to have done so.
-	time.Sleep(50 * time.Millisecond)
+			stp.processorCtx.Store(&processorCtx)
 
-	select {
-	case got := <-stp.removeTxCh:
-		require.Equal(t, hash, got)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the removal was dropped with the caller's context")
+			if tt.processorStopped {
+				stopProcessor()
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			hash := chainhash.HashH([]byte("removed"))
+			require.NoError(t, stp.Remove(ctx, hash))
+
+			// Long enough for a send that gives up on a cancelled context to have done so.
+			time.Sleep(50 * time.Millisecond)
+
+			wait := 5 * time.Second
+			if !tt.wantDelivered {
+				wait = 200 * time.Millisecond
+			}
+
+			select {
+			case got := <-stp.removeTxCh:
+				require.True(t, tt.wantDelivered, "a stopped processor still had the removal sent")
+				require.Equal(t, hash, got)
+			case <-time.After(wait):
+				require.False(t, tt.wantDelivered, "the removal was dropped with the caller's context")
+			}
+		})
 	}
 }
 
