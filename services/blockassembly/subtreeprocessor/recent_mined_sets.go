@@ -9,6 +9,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/ulogger"
 )
 
 // recentMinedSet is the transaction set of a block that block assembly moved forward onto. It is
@@ -72,8 +74,13 @@ func (r *recentMinedSets) storeLocked(sets []recentMinedSet) {
 // sets of the blocks it moved in the last retention plus the newest. A nil or empty set, or a
 // retention of 0, keeps nothing, but still drops the expired sets: a catch-up of empty blocks
 // must not hold an earlier block's set past its retention.
+//
+// The retention is blockassembly_minedTxSetRetention plus the double-spend window. The block's
+// drain leaves a batch younger than the window queued, and the dequeue loop places it when the
+// window has passed, so the set must outlive the window or a tx the block mined goes back into
+// block assembly.
 func (stp *SubtreeProcessor) keepMinedSet(block *model.Block, txs *SortedHashSet) {
-	retention := stp.settings.BlockAssembly.MinedTxSetRetention
+	retention := stp.minedSetRetention()
 	if retention <= 0 || block == nil || txs == nil || txs.Length() == 0 {
 		stp.pruneMinedSets()
 		return
@@ -99,6 +106,29 @@ func (stp *SubtreeProcessor) keepMinedSet(block *model.Block, txs *SortedHashSet
 	}
 
 	r.storeLocked(append(sets, entry))
+}
+
+// minedSetRetention is how long keepMinedSet keeps a block's set: blockassembly_minedTxSetRetention
+// plus the double-spend window. A retention of 0 keeps nothing even with a window: the window
+// alone leaves no margin, since a batch stamped as the block moves is let out as the set expires.
+func (stp *SubtreeProcessor) minedSetRetention() time.Duration {
+	retention := stp.settings.BlockAssembly.MinedTxSetRetention
+	if retention <= 0 {
+		return 0
+	}
+
+	return retention + max(stp.settings.BlockAssembly.DoubleSpendWindow, 0)
+}
+
+// warnMinedSetRetentionOff warns when blockassembly_minedTxSetRetention is 0 or less while the
+// double-spend window is above 0: no set is kept, so a transaction a block mined that the window
+// held back in the queue can go back into block assembly when the window lets it out.
+func warnMinedSetRetentionOff(logger ulogger.Logger, tSettings *settings.Settings) {
+	if tSettings.BlockAssembly.MinedTxSetRetention > 0 || tSettings.BlockAssembly.DoubleSpendWindow <= 0 {
+		return
+	}
+
+	logger.Warnf("BlockAssembly.MinedTxSetRetention=%s keeps no mined transaction set while DoubleSpendWindow=%s; a transaction a block mined, held back by the window, can re-enter block assembly", tSettings.BlockAssembly.MinedTxSetRetention, tSettings.BlockAssembly.DoubleSpendWindow)
 }
 
 func (s *recentMinedSet) expired(now time.Time) bool {
@@ -220,6 +250,10 @@ func (stp *SubtreeProcessor) filterRecentlyMined(batches []*TxBatch, skip *Sorte
 				b.validatedHeights[kept] = b.validatedHeights[i]
 			}
 
+			if len(b.positions) == len(b.nodes) {
+				b.positions[kept] = b.positions[i]
+			}
+
 			kept++
 		}
 
@@ -231,6 +265,12 @@ func (stp *SubtreeProcessor) filterRecentlyMined(batches []*TxBatch, skip *Sorte
 			b.validatedHeights = b.validatedHeights[:kept]
 		} else {
 			b.validatedHeights = nil
+		}
+
+		if len(b.positions) == len(b.nodes) {
+			b.positions = b.positions[:kept]
+		} else {
+			b.positions = nil
 		}
 
 		b.nodes = b.nodes[:kept]
@@ -331,12 +371,16 @@ func countLateMinedDropped(dropped int) {
 // filterHandOff returns a batch arriving at the queue without the transactions a kept block set
 // holds, so a hand-off is checked against the sets kept when it arrives, and the newest set it
 // was checked against, for TxBatch.checkedSeq. It never changes the caller's slices, which a
-// refused hand-off sends again: when it drops anything it returns new ones. validatedHeights may
-// be nil.
-func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, uint64) {
+// refused hand-off sends again: when it drops anything it returns new ones. validatedHeights and
+// positions may be nil; a positions of another length than nodes is returned as nil.
+func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32, positions []uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64, uint64) {
+	if len(positions) != len(nodes) {
+		positions = nil
+	}
+
 	kept := stp.recentMined.load()
 	if len(kept) == 0 || len(nodes) == 0 || len(nodes) != len(txInpoints) {
-		return nodes, txInpoints, validatedHeights, 0
+		return nodes, txInpoints, validatedHeights, positions, 0
 	}
 
 	var checkedSeq uint64
@@ -356,7 +400,7 @@ func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints [
 	}
 
 	if first < 0 {
-		return nodes, txInpoints, validatedHeights, checkedSeq
+		return nodes, txInpoints, validatedHeights, positions, checkedSeq
 	}
 
 	keptNodes := make([]subtreepkg.Node, first, len(nodes))
@@ -370,6 +414,12 @@ func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints [
 		copy(keptHeights, validatedHeights[:first])
 	}
 
+	var keptPositions []uint64
+	if positions != nil {
+		keptPositions = make([]uint64, first, len(nodes))
+		copy(keptPositions, positions[:first])
+	}
+
 	for i := first + 1; i < len(nodes); i++ {
 		if inKeptSet(kept, nodes[i].Hash) {
 			continue
@@ -381,11 +431,15 @@ func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints [
 		if keptHeights != nil {
 			keptHeights = append(keptHeights, validatedHeights[i])
 		}
+
+		if keptPositions != nil {
+			keptPositions = append(keptPositions, positions[i])
+		}
 	}
 
 	countLateMinedDropped(len(nodes) - len(keptNodes))
 
-	return keptNodes, keptInpoints, keptHeights, checkedSeq
+	return keptNodes, keptInpoints, keptHeights, keptPositions, checkedSeq
 }
 
 func inKeptSet(sets []recentMinedSet, h chainhash.Hash) bool {
