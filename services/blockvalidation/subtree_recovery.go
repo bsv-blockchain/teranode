@@ -8,7 +8,6 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
-	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 )
 
 // subtreeRecovery fetches a stored block's subtree files from peers when setMined finds them gone.
@@ -16,7 +15,7 @@ import (
 // mined, and a block that came through legacy has no peer URL to fetch them from again.
 type subtreeRecovery interface {
 	// fetchSubtree writes the subtree as FileTypeSubtreeToCheck, after checking it hashes to
-	// subtreeHash and has nodes nodes, none of them zero.
+	// subtreeHash and has nodes nodes, none of them zero. A list that fails is never stored.
 	fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, nodes uint64) error
 	// fetchSubtreeData writes the subtree's transactions as FileTypeSubtreeData, after checking
 	// each one against its node in subtree.
@@ -96,39 +95,29 @@ func (r *peerSubtreeRecovery) fetchSubtree(ctx context.Context, block *model.Blo
 	freshness := newSubtreeFreshness()
 
 	return r.fromAnyPeer(ctx, "subtree", subtreeHash, func(peerID, baseURL string, bypassCache bool) error {
-		subtree, fetchErr := r.server.fetchAndStoreSubtreeWith(ctx, block, subtreeHash, peerID, baseURL, freshness, peerFetch{bypassCache: bypassCache, dah: dah})
+		subtree, fetchErr := r.server.fetchAndStoreSubtreeWith(ctx, block, subtreeHash, peerID, baseURL, freshness, peerFetch{bypassCache: bypassCache, dah: dah, nodes: nodes})
 		if fetchErr != nil {
 			return fetchErr
 		}
 
-		// setMined loads the block's subtrees again, so this copy is only checked.
-		defer func() {
-			_ = subtree.Close()
-		}()
-
-		return r.checkNodes(ctx, subtree, subtreeHash, nodes, peerID)
+		// setMined loads the block's subtrees again, so this copy is not used.
+		return subtree.Close()
 	})
 }
 
-// checkNodes refuses a stored subtree whose node list has the right root but is not the block's:
-// a list padded with a zero hash or a repeated last node hashes to the same root as the list
-// without them. The refused file is deleted, so the next peer's copy is fetched instead.
-func (r *peerSubtreeRecovery) checkNodes(ctx context.Context, subtree *subtreepkg.Subtree, subtreeHash *chainhash.Hash, nodes uint64, peerID string) error {
-	refused := uint64(subtree.Length()) != nodes // nolint: gosec
-
-	for i := 0; !refused && i < len(subtree.Nodes); i++ {
-		refused = subtree.Nodes[i].Hash.Equal(chainhash.Hash{})
+// hasNodes reports whether subtree has exactly nodes nodes and none of them is zero.
+func hasNodes(subtree *subtreepkg.Subtree, nodes uint64) bool {
+	if uint64(subtree.Length()) != nodes { // nolint: gosec
+		return false
 	}
 
-	if !refused {
-		return nil
+	for i := range subtree.Nodes {
+		if subtree.Nodes[i].Hash.Equal(chainhash.Hash{}) {
+			return false
+		}
 	}
 
-	if err := r.server.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
-		return errors.NewStorageError("[setTxMined] failed to delete refused subtree %s from peer %s", subtreeHash.String(), peerID, err)
-	}
-
-	return errors.NewNetworkInvalidResponseError("[setTxMined] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), subtree.Length(), nodes)
+	return true
 }
 
 func (r *peerSubtreeRecovery) fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error {

@@ -553,6 +553,10 @@ type peerFetch struct {
 	strike bool
 	// dah is the delete-at height of the stored file.
 	dah uint32
+	// nodes, when not zero, is the node count the subtree must have. A list with another count or
+	// with a zero node is refused before it is stored: a repeated last node or a zero node after it
+	// keeps the root, so the root check alone cannot refuse it.
+	nodes uint64
 }
 
 // catchupFetch is the peerFetch catch-up uses: strike only on the cache-busted retry, and keep the
@@ -717,6 +721,10 @@ func (u *Server) fetchAndStoreSubtreeWith(ctx context.Context, block *model.Bloc
 		// fault) and is preserved, as is non-IsLocalError so tryPeerForSubtree's peer-failure charge
 		// still lands.
 		return nil, markCacheBypassRetryable(errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree bytes for %s that hash to %s", peerID, subtreeHash.String(), computed))
+	}
+
+	if fetch.nodes != 0 && !hasNodes(subtree, fetch.nodes) {
+		return nil, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), numberOfNodes, fetch.nodes)
 	}
 
 	subtreeBytes, err := subtree.Serialize()
