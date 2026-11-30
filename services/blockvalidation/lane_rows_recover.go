@@ -127,7 +127,6 @@ func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainh
 	}
 
 	q := &quickLanePositions{pending: map[uint8][]uint64{}, lanes: lane.LaneBitmaps{}}
-	read := 0
 
 	for i, subtreeHash := range block.Subtrees {
 		hashes, err := u.subtreeTxHashes(ctx, subtreeHash, i == 0)
@@ -149,12 +148,11 @@ func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainh
 			return laneRecoverMissing, errors.NewProcessingError("%d of its transactions have no record", missing)
 		}
 
-		// The first transactions read decide whether the block's records hold positions at all.
-		if read == 0 && len(hashes) > 0 && !positioned {
+		// The first subtree with transactions decides whether the block's records hold positions
+		// at all: once one holds a position, positioned stays true.
+		if len(hashes) > 0 && !positioned {
 			return laneRecoverNoPositions, nil
 		}
-
-		read += len(hashes)
 	}
 
 	q.mu.Lock()

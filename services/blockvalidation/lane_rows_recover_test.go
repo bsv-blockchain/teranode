@@ -192,6 +192,7 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 
 				withoutPosition := laneTxsWithoutPosition(t)
 				failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
+				fewer := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer)
 				outcomes := next.recoverLaneRows(context.Background())
 
 				require.Equal(t, c.reads, store.calls.Load(), "reads of record positions")
@@ -203,6 +204,7 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 				}
 
 				require.Equal(t, withoutPosition+wantWithout, laneTxsWithoutPosition(t), "records counted without a position")
+				require.Equal(t, fewer+wantWithout, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer), "rows short of the block counted")
 
 				wantFailures := 0.0
 				if outcomes[laneRecoverFailed] > 0 {
@@ -396,13 +398,16 @@ func (c *recordingInsertClient) InsertLaneMapRows(context.Context, *chainhash.Ha
 }
 
 // positionStore answers every position read with a new position, as a store whose records hold
-// positions does, with no store behind it.
+// positions does, with no store behind it, and counts the records read.
 type positionStore struct {
 	utxo.Store
-	next atomic.Uint64
+	next  atomic.Uint64
+	items atomic.Int64
 }
 
 func (s *positionStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+	s.items.Add(int64(len(items)))
+
 	for _, it := range items {
 		it.Data = &meta.Data{LanePosition: lane.Pack(7, s.next.Add(1))}
 	}
@@ -412,7 +417,7 @@ func (s *positionStore) BatchDecorate(_ context.Context, items []*utxo.Unresolve
 
 // benchChainBlock is a block at height on parent whose header meets the regtest target, with a
 // coinbase of its own.
-func benchChainBlock(b *testing.B, parent *chainhash.Hash, height uint32, txCount uint64) *model.Block {
+func benchChainBlock(b testing.TB, parent *chainhash.Hash, height uint32, txCount uint64) *model.Block {
 	b.Helper()
 
 	coinbase := bt.NewTx()
@@ -548,4 +553,213 @@ func (s *subtreeReadCountingStore) GetIoReader(ctx context.Context, key []byte, 
 	s.reads.Add(1)
 
 	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// recoverChain is a blockchain client whose reads the start-up pass makes can fail, or mark a block
+// invalid, and which records how many headers the pass asked for.
+type recoverChain struct {
+	blockchain.ClientI
+	bestErr, headersErr, rowsErr, insertErr error
+	dropMeta                                bool
+	invalid                                 uint32
+	asked                                   uint64
+	rowReads                                int
+}
+
+func (c *recoverChain) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.bestErr != nil {
+		return nil, nil, c.bestErr
+	}
+
+	return c.ClientI.GetBestBlockHeader(ctx)
+}
+
+func (c *recoverChain) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	c.asked = n
+
+	if c.headersErr != nil {
+		return nil, nil, c.headersErr
+	}
+
+	headers, metas, err := c.ClientI.GetBlockHeaders(ctx, hash, n)
+
+	for _, m := range metas {
+		if m.ID == c.invalid {
+			m.Invalid = true
+		}
+	}
+
+	if c.dropMeta && len(metas) > 0 {
+		metas = metas[1:]
+	}
+
+	return headers, metas, err
+}
+
+func (c *recoverChain) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
+	c.rowReads++
+
+	if c.rowsErr != nil {
+		return nil, c.rowsErr
+	}
+
+	return c.ClientI.LaneMapRows(ctx, id)
+}
+
+func (c *recoverChain) InsertLaneMapRows(ctx context.Context, hash *chainhash.Hash, rows []lane.MapRow) error {
+	if c.insertErr != nil {
+		return c.insertErr
+	}
+
+	return c.ClientI.InsertLaneMapRows(ctx, hash, rows)
+}
+
+// The start-up pass on a block below the tip, read through its subtree files: the coinbase is left
+// out wherever its subtree ends, a to-check file serves when there is no validated one, a file that
+// does not match its key fails the block, and every failure of the chain reads is counted.
+func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
+	const txs = 6
+
+	cases := []struct {
+		name string
+		// layout is how many transactions each subtree holds; the coinbase comes first in subtree 0.
+		layout   []int
+		toCheck  bool
+		wrongKey bool
+		chain    recoverChain
+		// want is the outcomes; members the rows' members when inserted; reads the records read.
+		want     map[string]int
+		members  uint64
+		reads    int64
+		failures float64
+	}{
+		{name: "two subtrees", layout: []int{3, 3}, want: map[string]int{laneRecoverInserted: 1}, members: txs, reads: txs},
+		{name: "a first subtree of only the coinbase", layout: []int{0, txs}, want: map[string]int{laneRecoverInserted: 1}, members: txs, reads: txs},
+		{name: "the to-check file", layout: []int{3, 3}, toCheck: true, want: map[string]int{laneRecoverInserted: 1}, members: txs, reads: txs},
+		{name: "a subtree file that does not match its key", layout: []int{3, 3}, wrongKey: true, want: map[string]int{laneRecoverFailed: 1}, reads: 3, failures: 1},
+		{name: "an invalid block", layout: []int{3, 3}, chain: recoverChain{invalid: 1}, want: map[string]int{}},
+		{name: "a failed row read", layout: []int{3, 3}, chain: recoverChain{rowsErr: errors.NewServiceError("rows")}, want: map[string]int{laneRecoverFailed: 1}, failures: 1},
+		{name: "a failed insert", layout: []int{3, 3}, chain: recoverChain{insertErr: errors.NewServiceError("insert")}, want: map[string]int{laneRecoverFailed: 1}, reads: txs, failures: 1},
+		{name: "a failed best block read", layout: []int{3, 3}, chain: recoverChain{bestErr: errors.NewServiceError("best")}, want: map[string]int{}, failures: 1},
+		{name: "a failed header read", layout: []int{3, 3}, chain: recoverChain{headersErr: errors.NewServiceError("headers")}, want: map[string]int{}, failures: 1},
+		{name: "headers without their metas", layout: []int{3, 3}, chain: recoverChain{dropMeta: true}, want: map[string]int{}, failures: 1},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			initPrometheusMetrics()
+
+			tSettings := testutil.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+			chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
+
+			client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+			require.NoError(t, err)
+
+			subtrees := blobmemory.New()
+			store := &positionStore{}
+
+			block := benchChainBlock(t, tSettings.ChainCfgParams.GenesisHash, 1, txs+1)
+			next := 0
+
+			for i, n := range c.layout {
+				leaves := n
+				if i == 0 {
+					leaves++
+				}
+
+				st, err := subtreepkg.NewTreeByLeafCount(nextPowerOfTwo(leaves))
+				require.NoError(t, err)
+
+				if i == 0 {
+					require.NoError(t, st.AddCoinbaseNode())
+				}
+
+				for range n {
+					next++
+
+					var h chainhash.Hash
+					binary.LittleEndian.PutUint64(h[:], uint64(next)) //nolint:gosec // a test index
+					require.NoError(t, st.AddNode(h, 1, 250))
+				}
+
+				b, err := st.Serialize()
+				require.NoError(t, err)
+
+				fileType := fileformat.FileTypeSubtree
+				if c.toCheck {
+					fileType = fileformat.FileTypeSubtreeToCheck
+				}
+
+				key := st.RootHash()
+				if c.wrongKey && i == 1 {
+					key = &chainhash.Hash{0xff}
+				}
+
+				require.NoError(t, subtrees.Set(context.Background(), key[:], fileType, b))
+				block.Subtrees = append(block.Subtrees, key)
+			}
+
+			require.NoError(t, client.AddBlock(context.Background(), block, ""))
+
+			// A block of only its coinbase on top, so the rowless block is not the tip.
+			child := benchChainBlock(t, block.Hash(), 2, 1)
+			require.NoError(t, client.AddBlock(context.Background(), child, ""))
+
+			_, meta, err := client.GetBlockHeader(context.Background(), block.Hash())
+			require.NoError(t, err)
+
+			chain := c.chain
+			chain.ClientI = client
+
+			if chain.invalid != 0 {
+				chain.invalid = meta.ID
+			}
+
+			bv := &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, subtreeStore: subtrees, utxoStore: store, blockchainClient: &chain}
+
+			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
+			mismatches := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
+
+			require.Equal(t, c.want, bv.recoverLaneRows(context.Background()))
+			if c.chain.bestErr == nil {
+				require.Equal(t, uint64(lanereader.StartBlocks), chain.asked, "the lane reader's start window")
+			}
+			require.Equal(t, c.reads, store.items.Load(), "records read")
+			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
+			require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""), "the rows hold every transaction but the coinbase")
+
+			if c.chain.bestErr != nil || c.chain.headersErr != nil || c.chain.dropMeta {
+				require.Zero(t, chain.rowReads, "an aborted pass reads no block's rows")
+			}
+
+			rows, err := client.LaneMapRows(context.Background(), meta.ID)
+			require.NoError(t, err)
+
+			if c.members == 0 {
+				require.Empty(t, rows)
+
+				return
+			}
+
+			members := uint64(0)
+
+			for _, r := range rows {
+				taken, err := r.Check()
+				require.NoError(t, err)
+
+				if taken == nil {
+					members += r.Last - r.First + 1
+
+					continue
+				}
+
+				members += taken.GetCardinality()
+			}
+
+			require.Equal(t, c.members, members)
+		})
+	}
 }
