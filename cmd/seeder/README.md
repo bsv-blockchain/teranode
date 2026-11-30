@@ -19,7 +19,9 @@ The UTXO set can stay compressed on disk. When `<hash>.utxo-set` is absent, the
 seeder reads `<hash>.utxo-set.zst` instead, decompressing as it reads. That path
 is either one zstd file or a directory of zstd pieces. The pieces are every
 `*.zst` file in the directory, read in name order, so their names must sort in
-stream order (`piece_0000.zst`, `piece_0001.zst`, ...). Each piece is any byte
+stream order (`piece_000000.zst`, `piece_000001.zst`, ...). Every piece name
+must have the same length, so zero-padded numbers sort as numbers; the seeder
+refuses a directory whose piece names differ in length. Each piece is any byte
 range of the set compressed on its own, as a resumable download writes them;
 other files in the directory, such as unfinished `.part` files, are ignored. The
 compressed set and every piece must be regular files: each import pass opens
@@ -45,7 +47,9 @@ skips a transaction that already exists, so a re-run would keep them. The
 seeder writes `seederImportIncomplete.dat` to the block store before a
 compressed import and clears it once every pass has read the whole set,
 checking the sidecar's checksum when there is one; while it exists, a plain
-re-run refuses. Wipe the UTXO store, then re-run with `-force`. A missing or cut piece that removes
+re-run refuses. Wipe the UTXO store, then re-run with `-force`. An import that
+fails before it hands any record to the store, such as a set that changed after
+the seed read its tip, clears the record it wrote: the store is as it was. A missing or cut piece that removes
 bytes from the stream fails the seed, through the footer counts or the zstd
 decoder. A changed byte inside a
 piece is caught by zstd's frame checksum when the pieces carry one (the `zstd`
@@ -66,6 +70,12 @@ corruption/transfer errors, not tampering). Pass `-skipChecksum` only when
 the caller has already verified the same files (as a fetch script does after
 download); verification reads each file in full. A compressed UTXO set is the
 exception: see above.
+
+A plain UTXO set is checked once, before the import, and each import pass then
+reads it again and compares only its tip. A plain set replaced between the check
+and the import with one of the same tip is imported unchecked, so do not change
+the set while a seed runs. A compressed set has no such gap: each pass checks the
+bytes it reads.
 
 ### Tuning (UTXO import)
 

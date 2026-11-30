@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -684,13 +685,35 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	// A compressed set is checked only as it is imported, so until the import
 	// finishes, the UTXO store may hold records from a damaged piece. This record
 	// makes a plain re-run refuse until the operator wipes the store and uses -force.
-	if isCompressedUTXOSet(utxoFile) {
+	compressed := isCompressedUTXOSet(utxoFile)
+	recordExisted := false
+
+	if compressed {
+		// A -force re-run keeps a record an earlier failed import left: that
+		// import's records are still in the store unless the operator wiped it.
+		if recordExisted, err = blockStore.Exists(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); err != nil {
+			return nil, errors.NewStorageError("failed to read the record of an import in progress", err)
+		}
+
 		if err = blockStore.Set(ctx, nil, fileformat.FileTypeDat, []byte(utxoFile+"\n"), bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix(), bloboptions.WithAllowOverwrite(true)); err != nil {
 			return nil, errors.NewStorageError("failed to record that an import of %s has started", utxoFile, err)
 		}
 	}
 
-	if err = importUTXOSet(ctx, logger, utxoStore, utxoFile, opts); err != nil {
+	var recordsSent atomic.Bool
+
+	opts.recordsSent = &recordsSent
+
+	if err = runUTXOImport(ctx, logger, utxoStore, utxoFile, opts); err != nil {
+		// A failure before any record reached the store (the set changed, a
+		// frame's window is too large, the options are out of range) left the
+		// store as it was, so this run's record would demand a needless wipe.
+		if compressed && !recordExisted && !recordsSent.Load() {
+			if delErr := blockStore.Del(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+				logger.Warnf("the import stored nothing, but clearing %s.dat failed, so a plain re-run will ask for a wipe: %v", incompleteImportFilename, delErr)
+			}
+		}
+
 		return nil, err
 	}
 
@@ -923,6 +946,10 @@ type importOptions struct {
 	coinbaseTxs            map[chainhash.Hash]*bt.Tx
 	expectedSHA256         string      // hex SHA-256 of the uncompressed set; "" skips the check
 	tip                    *utxoSetTip // the tip the seed records; each pass must read the same one
+	// recordsSent, when set, becomes true once any pass hands a record to its
+	// workers, which may store it, so the caller can tell a failure that left
+	// the store untouched.
+	recordsSent *atomic.Bool
 }
 
 // importUTXOSet imports every record of the .utxo-set file at utxoFile into
@@ -952,6 +979,11 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 		if info, err := os.Stat(utxoFile); err == nil && info.Mode()&os.ModeNamedPipe != 0 {
 			return errors.NewConfigurationError("%s is a named pipe, but utxostore_utxoBatchSize %d makes the import read it in two concurrent passes; a pipe needs a single pass (utxostore_utxoBatchSize 0, on a store that accepts it) or the file unpacked to disk", utxoFile, opts.utxoBatchSize)
 		}
+	}
+
+	recordsSent := opts.recordsSent
+	if recordsSent == nil {
+		recordsSent = new(atomic.Bool)
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -990,8 +1022,24 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 				})
 			}
 
+			// A worker may store the first record this pass sends, so mark it as
+			// sent before the send. One reader runs per pass, so marked needs no lock.
+			marked := false
+			send := func(maxIndex uint32) bool {
+				if accept != nil && !accept(maxIndex) {
+					return false
+				}
+
+				if !marked {
+					recordsSent.Store(true)
+					marked = true
+				}
+
+				return true
+			}
+
 			pg.Go(func() error {
-				err := readUTXOFrames(pCtx, logger, s.footerSource(), s.reader, frameCh, name, accept)
+				err := readUTXOFrames(pCtx, logger, s.footerSource(), s.reader, frameCh, name, send)
 				if err == nil && s.decoder != nil && s.decoder.err != io.EOF {
 					err = errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
 				}
@@ -1038,8 +1086,9 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 
 	// zstd checks a frame's checksum only at the frame's end, so until every
 	// pass has read and hashed the whole set, any record already stored may
-	// have come from a damaged piece, whatever stopped the import.
-	if err != nil && compressed {
+	// have come from a damaged piece, whatever stopped the import. A failure
+	// before any record reached the store left it as it was.
+	if err != nil && compressed && recordsSent.Load() {
 		return errors.NewProcessingError("the import of the compressed UTXO set %s stopped before the whole set was read and checked. Records stored so far may come from a damaged piece, and a re-run keeps a record that already exists, so wipe the UTXO store, then re-run with -force", utxoFile, err)
 	}
 
@@ -1099,6 +1148,10 @@ func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Ha
 // syncExternalStore is syncFilesystem, held in a variable so a test can make the
 // final sync fail after a good import.
 var syncExternalStore = syncFilesystem
+
+// runUTXOImport is importUTXOSet, held in a variable so a test can make the
+// import fail with or without storing records.
+var runUTXOImport = importUTXOSet
 
 // resumeUnsafeAfterHostCrash reports whether utxoStoreURL has a file:// external
 // store with fsyncMode=none. Such a store can keep a zero-length or partial

@@ -150,7 +150,7 @@ teranode-cli seeder -inputDir <folder> -hash <hash> [-skipHeaders] [-skipUTXOs] 
 
 Options:
 
-- `-inputDir`: Specifies the input directory containing UTXO set and headers files. The UTXO set is `<hash>.utxo-set`, or `<hash>.utxo-set.zst` compressed with zstd: one file, or a directory of `*.zst` pieces read in name order. A zstd frame whose window is at most 512 MiB is accepted, which every `zstd` level and `--long` up to 29 stay within; a frame with a larger window is refused.
+- `-inputDir`: Specifies the input directory containing UTXO set and headers files. The UTXO set is `<hash>.utxo-set`, or `<hash>.utxo-set.zst` compressed with zstd: one file, or a directory of `*.zst` pieces read in name order, whose names must all have the same length (`piece_000000.zst`, `piece_000001.zst`, ...). A zstd frame whose window is at most 512 MiB is accepted, which every `zstd` level and `--long` up to 29 stay within; a frame with a larger window is refused.
 - `-hash`: Hash of the UTXO set / headers to process.
 - `-skipHeaders`: (Optional) Skip processing of headers.
 - `-skipUTXOs`: (Optional) Skip processing of UTXOs.
@@ -194,7 +194,11 @@ so the seeder records in the block store that the import started
 (`seederImportIncomplete.dat`) and clears it once every pass has read the whole
 set, checking the sidecar's checksum when there is one.
 While that record exists, a plain re-run refuses: wipe the UTXO store, then
-re-run with `-force`.
+re-run with `-force`. An import that fails before it hands any record to the store
+clears the record it wrote.
+
+A plain set is checked once, before the import; each import pass then reads it
+again but compares only its tip. Do not replace a plain set while a seed runs.
 
 This check is a defense against transfer/storage corruption, not tampering:
 the sidecar itself is unauthenticated, so it cannot detect a snapshot and its

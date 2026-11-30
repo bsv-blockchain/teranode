@@ -88,8 +88,11 @@ func uncompressedUTXOSetPath(path string) string {
 // utxoSetPieces returns the zstd files of the compressed UTXO set at path in
 // stream order: path itself when it is a file, otherwise every *.zst file in
 // the directory, sorted by name. Other files, such as a fetch's unfinished
-// .part files, are ignored. Nothing here notices a missing piece: one that
-// removes records is caught later by the footer counts or the checksum.
+// .part files, are ignored. Every piece name must have the same length, so
+// that name order is numeric order for zero-padded numbers: piece_10000.zst
+// would otherwise sort before piece_1001.zst. Nothing here notices a missing
+// piece: one that removes records is caught later by the footer counts or the
+// checksum.
 //
 // Every piece must be a regular file. Each import pass opens the pieces itself,
 // and two passes on one named pipe would split its bytes between them; a pipe
@@ -130,6 +133,10 @@ func utxoSetPieces(path string) ([]string, error) {
 
 		if !pieceInfo.Mode().IsRegular() {
 			return nil, errors.NewConfigurationError("UTXO set piece %s is not a regular file; a named pipe must use the plain .utxo-set name", piece)
+		}
+
+		if len(pieces) > 0 && len(e.Name()) != len(filepath.Base(pieces[0])) {
+			return nil, errors.NewConfigurationError("UTXO set pieces %s and %s in %s have names of different lengths; pieces are read in name order, so zero-pad their numbers to one width", filepath.Base(pieces[0]), e.Name(), path)
 		}
 
 		pieces = append(pieces, piece)
