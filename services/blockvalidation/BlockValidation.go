@@ -2222,8 +2222,8 @@ func isCallerSpecificResult(err error) bool {
 }
 
 // claimValidation inserts result as hash's attempt, or returns the attempt already there and
-// counts the caller as waiting on hash. Both happen under validatingMu, so a waiter is counted
-// before the attempt it waits on can publish its result.
+// counts the caller as waiting on hash. Both happen under validatingMu, so the caller is counted
+// before that attempt can drop its entry.
 func (u *BlockValidation) claimValidation(hash chainhash.Hash, result *validationResult) (*validationResult, bool) {
 	u.validatingMu.Lock()
 	defer u.validatingMu.Unlock()
