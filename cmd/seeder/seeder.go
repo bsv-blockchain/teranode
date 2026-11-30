@@ -709,7 +709,9 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		// frame's window is too large, the options are out of range) left the
 		// store as it was, so this run's record would demand a needless wipe.
 		if compressed && !recordExisted && !recordsSent.Load() {
-			if delErr := blockStore.Del(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+			// A Ctrl-C in the first seconds is the likeliest such failure, so the
+			// delete must not depend on ctx.
+			if delErr := blockStore.Del(context.WithoutCancel(ctx), nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
 				logger.Warnf("the import stored nothing, but clearing %s.dat failed, so a plain re-run will ask for a wipe: %v", incompleteImportFilename, delErr)
 			}
 		}
@@ -1052,7 +1054,8 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 
 				// A plain set's read that failed on its own, not because another
 				// part of the import stopped it, may have handed bad records to the
-				// workers. A compressed set gets this advice on any failure, below.
+				// workers. A compressed set gets this advice below, once any pass
+				// has sent a record.
 				if err != nil && pCtx.Err() == nil && !compressed {
 					return errors.NewProcessingError("reading the UTXO set %s failed part-way. Records read before the failure may already be in the UTXO store, and a re-run keeps a record that already exists, so wipe the UTXO store before seeding again", utxoFile, err)
 				}

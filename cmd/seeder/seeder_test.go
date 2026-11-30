@@ -553,12 +553,18 @@ func TestProcessUTXOs_CompressedInput_FailureBeforeAnyRecordClearsTheRecord(t *t
 		runUTXOImport = f
 	}(runUTXOImport)
 
+	var cancelRun context.CancelFunc
+
 	failImport := func(stored bool) {
 		runUTXOImport = func(_ context.Context, _ ulogger.Logger, _ utxo.Store, _ string, opts importOptions) error {
 			require.True(t, recordExists(), "the record is written before the import starts")
 
 			if stored {
 				opts.recordsSent.Store(true)
+			}
+
+			if cancelRun != nil {
+				cancelRun()
 			}
 
 			return errors.NewProcessingError("injected import failure")
@@ -569,6 +575,15 @@ func TestProcessUTXOs_CompressedInput_FailureBeforeAnyRecordClearsTheRecord(t *t
 	_, err := processUTXOs(ctx, ulogger.TestLogger{}, tSettings, chain, dir, "", false, false, sum)
 	require.ErrorContains(t, err, "injected import failure")
 	require.False(t, recordExists(), "nothing was stored, so nothing needs a wipe")
+
+	// The same when the operator cancels the seed before any record was sent.
+	runCtx, cancel := context.WithCancel(ctx)
+	cancelRun = cancel
+	_, err = processUTXOs(runCtx, ulogger.TestLogger{}, tSettings, chain, dir, "", false, false, sum)
+	require.ErrorContains(t, err, "injected import failure")
+	require.False(t, recordExists(), "a cancelled seed that sent nothing needs no wipe")
+
+	cancelRun = nil
 
 	failImport(true)
 	_, err = processUTXOs(ctx, ulogger.TestLogger{}, tSettings, chain, dir, "", false, false, sum)
@@ -727,5 +742,69 @@ func requireStoredOutputs(ctx context.Context, t *testing.T, store utxo.Store, w
 			require.Equal(t, int(utxo.Status_OK), spend.Status, "tx %s output %d must be unspent", w.TxID, want.Index)
 			require.Nil(t, spend.SpendingData, "tx %s output %d", w.TxID, want.Index)
 		}
+	}
+}
+
+// Reading the tip must decompress only the start of the set: pieces after
+// the first are garbage here and must never be reached.
+func TestReadUTXOSetTip_CompressedReadsOnlyTheStart(t *testing.T) {
+	plain := writeCompleteSnapshotFile(t, benchWrappers("tip", 3000, 0))
+
+	for _, pieceSize := range []int{0, 64 << 10} {
+		path, _ := compressedSnapshot(t, plain, pieceSize)
+
+		if pieceSize > 0 {
+			pieces, err := utxoSetPieces(path)
+			require.NoError(t, err)
+			require.Greater(t, len(pieces), 1)
+
+			for _, p := range pieces[1:] {
+				require.NoError(t, os.WriteFile(p, []byte("not zstd"), 0o600))
+			}
+		}
+
+		tip, err := readUTXOSetTip(path)
+		require.NoError(t, err)
+		require.Equal(t, uint32(200), tip.height)
+		require.Equal(t, byte(0xcc), tip.hash[0])
+	}
+}
+
+// The decoder takes a frame whose window is at most 512 MiB and refuses a larger one,
+// so a set compressed with a bigger window fails rather than using that memory.
+func TestReadUTXOSetTip_ZstdWindowLimit(t *testing.T) {
+	data, err := os.ReadFile(writeCompleteSnapshotFile(t, benchWrappers("window", 10, 0)))
+	require.NoError(t, err)
+
+	// One zstd frame, no checksum, declaring the window, then data as one raw last block.
+	frameWithWindow := func(descriptor byte) []byte {
+		frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, descriptor}
+		block := uint32(len(data))<<3 | 1 //nolint:gosec // a few KiB
+		frame = append(frame, byte(block), byte(block>>8), byte(block>>16))
+
+		return append(frame, data...)
+	}
+
+	dir := t.TempDir()
+
+	for _, tc := range []struct {
+		name       string
+		descriptor byte // window log 10 + descriptor>>3
+		accepted   bool
+	}{
+		{"512 MiB window", 0x98, true},
+		{"1 GiB window", 0xa0, false},
+	} {
+		path := filepath.Join(dir, fmt.Sprintf("%x.utxo-set.zst", tc.descriptor))
+		require.NoError(t, os.WriteFile(path, frameWithWindow(tc.descriptor), 0o600))
+
+		tip, err := readUTXOSetTip(path)
+		if !tc.accepted {
+			require.ErrorContains(t, err, "window", tc.name)
+			continue
+		}
+
+		require.NoError(t, err, tc.name)
+		require.Equal(t, uint32(200), tip.height, tc.name)
 	}
 }
