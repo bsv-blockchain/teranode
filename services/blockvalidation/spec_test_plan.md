@@ -502,9 +502,9 @@ A crash point is a moment where the process can stop, or a call can fail, betwee
 | F3 | inside the store's create wave (`SpendAndCreateMulti`) | some creates done | replay | as F2 |
 | F4 | inside the chained spend wave | some spends done | replay | as F2 |
 | F5 | between batches | earlier batches applied | replay, reusing the ID from the first transaction | same ID; correct even if that transaction was mined elsewhere before |
-| F6 | all batches applied, before AddBlock | locked outputs, no block row | replay, or none if never retried | no orphaned locked outputs |
-| F7 | AddBlock fails | as F6; full validation then runs over partial state | full validation | same result as a clean full validation |
-| F8 | after AddBlock, before or during unlock | committed, outputs locked; on a non-crash error, subtree files deleted (GAP-BV-056) | **none** (GAP-BV-030) | outputs unlocked; files present |
+| F6 | all batches applied, before the unlock | outputs locked unless the lock skip applies, no block row, reservation held | quick validation's retry | no orphaned locked outputs |
+| F7 | after the unlock, or AddBlock fails | outputs unlocked, no block row, reservation held; a store without an id is refused | quick validation's retry | same result as a clean quick validation |
+| F8 | after AddBlock | committed, outputs unlocked | not needed | — |
 | F9 | after unlock, before cache update | cache only | not needed | — |
 | F10 | async subtree write fails | committed with `subtrees_set`, files never written (GAP-BV-029) | **none** | every `subtrees_set` block has its files |
 

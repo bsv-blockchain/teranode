@@ -15,9 +15,9 @@ import (
 
 // TestCommitBlock_ShutdownWaitsForInFlightUnlock covers the shutdown half of
 // bitcoin-sv/teranode#4987. Server.Stop waits on BlockValidation.Wait, and that waits only for work
-// registered with backgroundTasks. commitBlock's post-commit unlock runs on a context a shutdown
-// does not cancel, so unless commitBlock is registered, Wait returns while the unlock is still in
-// flight and the process can exit with a committed block's outputs locked.
+// registered with backgroundTasks. commitBlock's unlock runs on a context a shutdown does not
+// cancel, so unless commitBlock is registered, Wait returns while the unlock is still in flight and
+// the process can exit before the block is stored.
 //
 // Here the unlock is held in flight while Wait runs. Wait must not return until the unlock has
 // finished, and the block's outputs must end unlocked.

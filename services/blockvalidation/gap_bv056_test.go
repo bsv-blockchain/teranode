@@ -19,7 +19,7 @@ import (
 )
 
 // gap056FailingUnlockStore is the real sqlitememory UTXO store except that the first failUnlocks
-// post-commit unlocks (SetLocked(..., false)) fail. Later unlocks go through to the real store.
+// unlocks (SetLocked(..., false)), which run before AddBlock, fail. Later unlocks go through.
 //
 // The failure is a bare driver-style error, not a teranode StorageError, as the SQL store gives
 // from db.Begin and txn.Commit. A StorageError would read as transient through any wrap, so it
@@ -66,7 +66,7 @@ func (s *gap056FailingUnlockStore) SetLocked(ctx context.Context, txHashes []cha
 // the stdlib errors package and forbidigo forbids fmt.Errorf in this package.
 type gap056DriverError struct{}
 
-func (gap056DriverError) Error() string { return "gap056: simulated unlock failure after AddBlock" }
+func (gap056DriverError) Error() string { return "gap056: simulated unlock failure before AddBlock" }
 
 // shrinkPostCommitUnlockRetryBackoff makes the post-commit unlock retries, and the existence probe's
 // retries and recheck, near-immediate for one test.
@@ -186,9 +186,8 @@ func gap056QuickValidateWith(t *testing.T, cfg gap056Config) (*preBindHarness, *
 // TestGapBV056_PostCommitUnlockFailureKeepsCommittedBlocksSubtreeFiles covers GAP-BV-056
 // (BV-QUICK-015, BV-QUICK-021, BV-COMMIT-002), bitcoin-sv/teranode#4987.
 //
-// Once AddBlock has committed a block with subtrees_set and mined_set, a failing post-commit unlock
-// is retried, and the block's .subtree files are never deleted. Here only the first unlock fails,
-// so the retry clears the lock and quick validation succeeds.
+// A failing unlock is retried before the store. Here only the first unlock fails, so the retry
+// clears the lock, quick validation stores the block, and its .subtree files are kept.
 //
 // Mutation proof: calling unlockSubtreeTransactionsIfNeeded once instead of
 // unlockSubtreeTransactionsWithRetry in commitBlock fails the first assertion, because the single
@@ -275,6 +274,7 @@ func TestGapBV056_UnlockBeforeTheStore(t *testing.T) {
 			zeroTimeout: true,
 			check: func(t *testing.T, r result) {
 				require.False(t, isBlockCommitted(r.quickErr), "the block is not stored: %v", r.quickErr)
+				require.Equal(t, int32(1), r.failing.unlockCalls.Load(), "a zero timeout stops the retries after the first attempt")
 				require.Contains(t, r.quickErr.Error(), gap056DriverError{}.Error(), "the store error must stay in the returned error")
 			},
 		},

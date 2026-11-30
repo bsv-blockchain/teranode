@@ -453,9 +453,9 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-013.** In outpoint-only mode, quick validation SHALL skip parent-output reads and fee computation, and SHALL record subtree fees as 0. Outpoint-only creates and spends MUST be refused above the highest hardcoded checkpoint.
 
-**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked and unlocked only after the block has been added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
+**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked, and unlocked after every record of the block is written and before the block is added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
 
-**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked even if the process stops between adding the block and unlocking its outputs.
+**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked, and the block stored, even if the process stops between unlocking its outputs and adding the block.
 
 **BV-QUICK-016.** A transaction's spends MUST NOT be issued before the creation of every in-block parent has been committed.
 
@@ -948,7 +948,7 @@ stateDiagram-v2
 
 **AC-BV-QUICK-009.1.** Given a quick-route body whose merkle root does not match, then no block ID MUST be assigned and no UTXO record MUST be created or spent.
 
-**AC-BV-QUICK-015.1.** Given the process stops after AddBlock and before unlock for a quick-validated block, then after restart every output the block created MUST be unlocked.
+**AC-BV-QUICK-015.1.** Given the process stops after the unlock and before AddBlock for a quick-validated block, then after restart quick validation MUST store the block and every output it created MUST be unlocked.
 
 **AC-BV-QUICK-017.1.** Given the UTXO store returns a retryable error on the chained create wave, then the create MUST be retried before the block fails.
 
@@ -1326,6 +1326,7 @@ After 3 failed `RUN` attempts the node stays in `CATCHINGBLOCKS` (`catchup.go` ~
 *Affects:* BV-QUICK-015.
 A crash between AddBlock and unlock leaves the block's outputs locked, and the block is then known, so the unlock is never re-run. Block Assembly's startup unlock covers only unmined transactions. Not verified end-to-end.
 *Work required:* unlock in a sweep, or make the unlock part of the block's commit record.
+*Resolved:* by bsv-blockchain/teranode#2372, which unlocks before AddBlock; the block's id reservation then holds it for quick validation's retry (`TestQuickValidate_KillAtEveryWrite_CatchupRecovers`). The text above describes the behaviour before the fix.
 
 **GAP-BV-031.** Chained create wave has no retry. **Resolved** by bsv-blockchain/teranode#1909.
 *Affects:* BV-QUICK-017.
@@ -1566,7 +1567,7 @@ These are unresolved design questions, distinct from Conformance Gaps.
     | BV-INGRESS-017 | Synchronous callers get `ERR_SERVICE_ERROR` when the parent is missing | Mirrors the unified-route behaviour |
     | BV-BODY-018 (second half) | Re-check the size recomputed from the loaded body against `excessiveblocksize` | Comment says the authoritative size is recomputed; nothing re-checks it |
     | BV-OPTIMISTIC-008 | Revalidate an optimistically added block after restart, before `subtrees_set` | Code documents the crash case as a known limitation only |
-    | BV-QUICK-015 | Outputs must end up unlocked after a crash between AddBlock and unlock | No recovery path found |
+    | BV-QUICK-015 | Outputs must end up unlocked after a crash between the unlock and AddBlock | Resolved by bsv-blockchain/teranode#2372 |
     | BV-QUICK-024 | Refuse to start with unspendable-skip plus Block Persister | Setting doc warns but does not require enforcement |
     | BV-CATCHUP-024 | Peer-switch numbers (30 s warm-up, 3 switches, 60 s apart) | Defaults of a monitor that production never calls |
     | BV-STARTUP-006 | Readiness fails if the invalid-block producer cannot be created | Setting doc: "must not be disabled in production" |

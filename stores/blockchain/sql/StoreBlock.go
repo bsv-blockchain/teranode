@@ -1242,16 +1242,16 @@ RETURNING id
 // validation holds an id reservation for its hash. Within teranode only quick validation takes a
 // reservation (the blockchain AssignBlockID RPC reserves any hash it is sent), and it writes every
 // record of the block, tagged with the reserved id, before it stores the block
-// under that id, which drops the reservation. So a reservation means a quick validation of this
-// block started and has not committed, and it may have stopped part way, as a shutdown or a crash
+// under that id, which drops the reservation. So a reservation taken by quick validation means a
+// quick validation of this block started and has not committed, and it may have stopped part way, as a shutdown or a crash
 // leaves it. Its records then look like any other existing record: full validation skips the
 // transactions it finds and never spends the inputs a cut run left unspent, and it trusts a
 // .subtree file the run wrote before its creates finished. Storing the block that way left
 // mainnet records that were never created and inputs that were never spent. Quick validation
 // spends again and skips what exists, so it alone can finish the block, and this refusal leaves
-// the block to it. An invalid verdict is refused too: quick validation reserves an id only for a
-// block on the checkpointed chain, so full validation's verdict against it comes from what the
-// cut run left, such as a .subtree file whose fees it wrote as 0.
+// the block to it. An invalid verdict is refused too: when quick validation took the reservation, the
+// block's headers were proved to a checkpoint, so the verdict comes from what the cut run left,
+// such as a .subtree file whose fees it wrote as 0.
 //
 // Free in normal running: the in-memory reservation is checked first, then the durable one, and
 // that statement replaces the reservation delete this path used to make after the insert.
