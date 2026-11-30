@@ -40,7 +40,7 @@ type staleHealReport struct {
 	notProven      int // not found in a subtree of the best-chain block, or that block does not qualify
 	kept           int // proven, but the record has a block id, is conflicting, is a coinbase or changed
 	subtreesNoFile int // subtrees of those blocks neither local nor served by a peer
-	failed         int // proven, but not confirmed deleted: the read before the delete failed, the delete returned an error, or the record is still there
+	failed         int // proven, but the read before the delete failed (not as not-found), the delete returned an error (even if the record is gone), or the record is still there
 	awaitingFetch  int // not proven locally, in a block with a subtree file missing, left for a fetch
 	removeFailed   int // deleted, but RemoveTx returned an error, so the transaction may still be in block assembly
 }
@@ -496,9 +496,12 @@ func (u *BlockValidation) deleteProvenStaleRecord(ctx context.Context, hash *cha
 		return
 	}
 
-	// The delete does not check that the outputs are spent. It relies on the pruner's rule: a record gets
-	// a delete-at-height only when it is mined on the best chain and every output is spent. So the mined
-	// record this one replaces was fully spent, and deleting it loses no unspent output.
+	// The delete does not check that the outputs are spent. It relies on when the pruner may delete a
+	// non-conflicting record: once it is mined on the best chain and has no spendable output left, either
+	// because every output is spent or because it was created mined with none (an OP_RETURN-only
+	// transaction). So the mined record this one replaces had no spendable output, and deleting it loses
+	// none. A conflicting record can be stamped while it still has unspent outputs, and the check above
+	// keeps it.
 	//
 	// Non-pruner deletes need no branch here: removeCoinbaseUtxos takes the block off the best chain or
 	// restores the records with their block ids, and a mined record unwindShed deletes turns stale only
