@@ -27,6 +27,11 @@ const (
 	// releaseTimeout bounds the release Close sends.
 	releaseTimeout = 5 * time.Second
 
+	// rateLeadIn is how far before a lease's first take its rate is measured from, never before the
+	// open. Measured from the first take itself, a burst in its first microseconds would report a
+	// rate many times the real one, and the service would size a grant from it.
+	rateLeadIn = 100 * time.Millisecond
+
 	// maxReturned bounds the positions of one grant held for reuse. Next hands a returned position
 	// out before a new one, so in steady running the stack holds one or two; the bound keeps a flood
 	// of returns from growing it, and a return past it stays burned.
@@ -127,7 +132,7 @@ type Allocator struct {
 	taken   uint64
 	samples [2]rateSample
 	// rateFromTake is set at an open and cleared by the lease's first new take, which restarts the
-	// samples there.
+	// samples rateLeadIn before it, or at the open when that is later.
 	rateFromTake bool
 
 	wake      chan struct{}
@@ -387,12 +392,17 @@ func (a *Allocator) takeLocked() (v uint64, ok bool, changed chan struct{}, err 
 	v = Pack(a.cur.Lane, a.next)
 
 	if a.rateFromTake {
-		// The rate counts from the lease's first take, not from its open: a process opens its lease
-		// before its services start, and the wait in between would dilute the rate its first grant
-		// requests report, so their grants would come small and soon.
+		// The rate counts from just before the lease's first take, not from its open: a process opens
+		// its lease before its services start, and the wait in between would dilute the rate its
+		// first grant requests report, so their grants would come small and soon.
 		a.rateFromTake = false
-		now := a.now()
-		a.samples = [2]rateSample{{now, a.taken}, {now, a.taken}}
+
+		from := a.now().Add(-rateLeadIn)
+		if from.Before(a.samples[0].at) {
+			from = a.samples[0].at
+		}
+
+		a.samples = [2]rateSample{{from, a.taken}, {from, a.taken}}
 	}
 
 	a.highest[a.cur.Lane] = a.next
@@ -616,9 +626,9 @@ func (a *Allocator) open() error {
 
 // releaseRefused closes a lease whose first grant this process refused, with no position taken.
 // Left open, it would hold its lane until it lapsed, and every retry of open would hold another
-// lane the same way. It does not hand over: the next open of this process, back on the same lane,
-// would then get the same refused start again. The release is best effort: if it fails, the lease
-// lapses as before.
+// lane the same way. It does not hand over, and the service does not give a holder back a lane
+// whose last lease closed that way, so the retry takes another lane. The release is best effort: if
+// it fails, the lease lapses as before.
 func (a *Allocator) releaseRefused(id LeaseID, l uint8) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
@@ -668,7 +678,12 @@ func (a *Allocator) renew(want bool) error {
 	}
 
 	a.lastGood = sent
-	a.samples[0], a.samples[1] = a.samples[1], rateSample{sent, a.taken}
+
+	// A renewal sent before the first take restarted the samples would put a sample older than the
+	// restart after it.
+	if !sent.Before(a.samples[1].at) {
+		a.samples[0], a.samples[1] = a.samples[1], rateSample{sent, a.taken}
+	}
 
 	if want && !res.Granted {
 		return errors.NewProcessingError("[lane] blockchain service renewed the lease of %s without the grant it asked for", a.holder)
@@ -697,8 +712,8 @@ func (a *Allocator) renew(want bool) error {
 }
 
 // rateLocked is new positions given out per second, returned ones given out again left out, since
-// the request before last that succeeded, renewal or grant request alike, or since the lease's first
-// take when that is later: between 30 and 60 seconds at a 30-second renewal with no grant request in
+// the request before last that succeeded, renewal or grant request alike, or since rateLeadIn before
+// the lease's first take when that is later: between 30 and 60 seconds at a 30-second renewal with no grant request in
 // between, and shorter when grant requests come close together.
 func (a *Allocator) rateLocked(at time.Time) uint64 {
 	base := a.samples[0]

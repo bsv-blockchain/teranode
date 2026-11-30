@@ -452,6 +452,74 @@ func TestLanePositionsSurviveABlockchainRestart(t *testing.T) {
 	})
 }
 
+// swappable sends every lease call to the store behind current, which a test can replace, as a
+// failover to a database that lost its newest rows does.
+type swappable struct {
+	current atomic.Pointer[LocalClient]
+}
+
+func (s *swappable) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	return s.current.Load().OpenLaneLease(ctx, holder)
+}
+
+func (s *swappable) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	return s.current.Load().RenewLaneLease(ctx, r)
+}
+
+func (s *swappable) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
+	return s.current.Load().ReleaseLaneLease(ctx, r)
+}
+
+// A database that comes back without a lane's newest grants grants that lane below what the
+// process gave out, and the process refuses it. The retry takes another lane, so creates resume
+// after one refusal, not after one refusal per grant the process had used.
+func TestLaneAllocatorLeavesALaneWhoseFirstGrantItRefused(t *testing.T) {
+	ctx := context.Background()
+
+	before, _ := newLocalLeaseClient(t)
+	src := &swappable{}
+	src.current.Store(before)
+
+	a := lane.NewAllocator(src, "pod", lane.Timings{Renew: 20 * time.Millisecond, Stop: time.Hour}, nil)
+	t.Cleanup(func() { _ = a.Close() })
+
+	var v uint64
+
+	for range 350 {
+		var err error
+
+		v, err = a.Next(ctx)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, uint8(0), lane.Lane(v))
+
+	// The restored database holds only pod's first grant on lane 0, under a lease that lapsed.
+	after, store := newLocalLeaseClient(t)
+	_, g, err := after.OpenLaneLease(ctx, "pod")
+	require.NoError(t, err)
+	require.Equal(t, lane.Grant{Lane: 0, First: 1, Last: 100}, g)
+
+	ageLaneLeases(t, store, 10*time.Minute)
+	_, err = store.CloseStaleLaneLeases(ctx, 3*time.Minute)
+	require.NoError(t, err)
+
+	src.current.Store(after)
+
+	require.Eventually(t, func() bool {
+		var l int
+		return store.GetDB().QueryRow(`SELECT lane FROM lane_lease WHERE closed_at IS NULL`).Scan(&l) == nil && l == 1
+	}, 10*time.Second, 10*time.Millisecond, "the retry takes lane 1, not a grant above the refused one on lane 0")
+
+	var refused int
+	require.NoError(t, store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean'`).Scan(&refused))
+	require.Equal(t, 1, refused, "one first grant refused, and released")
+
+	v, err = a.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint8(1), lane.Lane(v))
+}
+
 // The daemon cancels its context before it closes its clients, so a lane client built on that
 // context would have closed its connection before the allocator's release went out. The release
 // must still land, and close the lease clean.
@@ -522,10 +590,8 @@ func TestLaneClientStartEndsWithItsContext(t *testing.T) {
 }
 
 // TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire sends a renewal and a release through a real
-// gRPC client and server and reads the rows they wrote. The rate and the grant time set the grant's
-// size, current_last makes a repeated request return the first one's grant, and the last position
-// taken and the handover land on the close row, so the holder's next lease continues right after it.
-// A second release of the closed lease is not a clean close.
+// gRPC client and server: the rate, current_last, the last taken and the handover each reach the
+// rows they decide, and a second release of the closed lease is not a clean close.
 func TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire(t *testing.T) {
 	server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
 		tuned.BlockChain.LaneGrantMin = 100

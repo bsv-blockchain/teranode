@@ -114,10 +114,8 @@ func TestLaneCapGrants(t *testing.T) {
 		require.Error(t, err, "a read that cannot run")
 	})
 
-	// A handover: lease P holds 1-10,000 (height 80), 10,001-20,000 (90) and an untaken spare
-	// (95), and releases at 15,000. C continues at 15,001 (100) and gets 25,001-35,000 (105). The
-	// spare is gone, and the walk reads C's first row like any other. Whatever the height, a position
-	// taken at or above it is never below the cap.
+	// A handover: P releases at 15,000 inside its second grant and C continues at 15,001. Whatever
+	// the height, a position taken at or above it is never below the cap.
 	runLaneHandoutTests(t, "a handover's rows", func(t *testing.T, s *SQL) {
 		ctx := context.Background()
 

@@ -952,8 +952,6 @@ func laneRanges(t *testing.T, s *SQL, l uint8) [][2]uint64 {
 // that lease's last taken position, sized like its last grant, and replaces its untaken grants. Every
 // other close appends above the lane's newest hand-out, and no position goes to two leases.
 func TestOpenLaneLeaseHandsOver(t *testing.T) {
-	t.Parallel() // a database of its own on the shared server
-
 	runLaneHandoutTests(t, "inside a grant, on the holder's own lane", func(t *testing.T, s *SQL) {
 		id, g1 := openFor(t, s, "pod")
 		g2 := grantAfter(t, s, id, g1, 0)
@@ -1010,7 +1008,12 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		require.False(t, releaseWith(t, s, id, 0, 400, false))
 
 		_, h := openFor(t, s, "pod")
-		require.Equal(t, g1.Last+1, h.First, "an older build reports no handover")
+		require.Equal(t, uint8(1), h.Lane, "not the holder's own lane")
+
+		useUpLanesFrom(t, s, 2)
+
+		_, other := openFor(t, s, "other")
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, other, "an older build reports no handover")
 	})
 
 	runLaneHandoutTests(t, "a close row with a settles pair appends", func(t *testing.T, s *SQL) {
@@ -1022,7 +1025,22 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		require.NoError(t, err)
 
 		_, h := openFor(t, s, "pod")
-		require.Equal(t, g1.Last+1, h.First)
+		require.Equal(t, uint8(1), h.Lane, "not the holder's own lane")
+
+		useUpLanesFrom(t, s, 2)
+
+		_, other := openFor(t, s, "other")
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, other)
+	})
+
+	runLaneHandoutTests(t, "a release without handover does not bring its holder back", func(t *testing.T, s *SQL) {
+		// The allocator releases a lease whose first grant it refused this way, so each retry
+		// takes another lane rather than a grant above the refused one on the same lane.
+		for want := range uint8(3) {
+			id, g := openFor(t, s, "pod")
+			require.Equal(t, lane.Grant{Lane: want, First: 1, Last: 10_000}, g)
+			require.False(t, releaseWith(t, s, id, want, 0, false))
+		}
 	})
 
 	runLaneHandoutTests(t, "a last taken outside the lease's grants appends", func(t *testing.T, s *SQL) {
@@ -1117,20 +1135,15 @@ func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
 		t.Skip("skipping postgres-backed test in -short mode")
 	}
 
-	connStr, teardown, err := postgres.SetupTestPostgresContainer()
-	if err != nil {
-		t.Skipf("PostgreSQL container not available: %v", err)
-	}
-
-	defer func() { _ = teardown() }()
-
-	u, err := url.Parse(connStr)
-	require.NoError(t, err)
+	// Cleanups run in reverse: the role's store closes, the role goes, then the owner's store and
+	// the database.
+	u, _ := newSchemaTestDB(t)
 
 	owner, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = owner.Close(context.Background()) })
 
-	role := fmt.Sprintf("lane_no_delete_%d", rand.Uint64N(1<<40)) //nolint:gosec // test randomness
+	role := testRoleName("lane_no_delete", u)
 	for _, q := range []string{
 		`CREATE ROLE ` + role + ` LOGIN PASSWORD 'lane'`,
 		`GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO ` + role,
@@ -1150,10 +1163,12 @@ func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
 		_, _ = owner.db.ExecContext(context.Background(), `DROP ROLE `+role)
 	})
 
-	u.User = url.UserPassword(role, "lane")
+	roleURL := *u
+	roleURL.User = url.UserPassword(role, "lane")
 
-	s, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	s, err := New(ulogger.TestLogger{}, &roleURL, test.CreateBaseTestSettings(t))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 	id, g1 := openFor(t, s, "pod")
 	require.False(t, releaseWith(t, s, id, 0, 400, true))
@@ -1246,7 +1261,9 @@ type modelLease struct {
 	lane   uint8
 	holder string
 	closed bool
-	// handover is set by a clean release with Handover, which reported lastTaken.
+	// lapsed is set when the lease closed as lapsed, and handover by a clean release with Handover,
+	// which reported lastTaken. An open prefers its holder's own lane only after one of them.
+	lapsed    bool
 	handover  bool
 	lastTaken uint64
 	age       time.Duration // how far ageLeases has moved its last renewal back
@@ -1382,16 +1399,16 @@ func (m *leaseModel) lapsing(closeAfter time.Duration) []*modelLease {
 
 func (m *leaseModel) lapse(swept []*modelLease) {
 	for _, ls := range swept {
-		ls.closed = true
+		ls.closed, ls.lapsed = true, true
 		last := ls.grants[len(ls.grants)-1].Last
 		m.closes = append(m.closes, modelClose{m.key(ls.id), ls.lane, closeLapsed, lane.ToSigned(last), -1})
 	}
 }
 
-// choose is the lanes an open may take: the holder's own closed lane closed most recently, else the
-// lowest never-used lane, else the lane closed longest ago, skipping exhausted lanes. Leases the
-// open's own sweep closes share one close time, so any of them may come first; closedAt is the
-// close time the store recorded for each earlier close.
+// choose is the lanes an open may take: the holder's own lane closed most recently, lapsed or with a
+// handover, else the lowest never-used lane, else the lane closed longest ago, skipping exhausted
+// lanes. Leases the open's own sweep closes share one close time, so any of them may come first;
+// closedAt is the close time the store recorded for each earlier close.
 func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time, holder string) []uint8 {
 	type candidate struct {
 		lane  uint8
@@ -1410,7 +1427,7 @@ func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time, h
 		case ls.holder != holder || m.exhausted(l):
 		case justClosed[l]:
 			own = append(own, candidate{l, time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)})
-		case ls.closed:
+		case ls.closed && (ls.lapsed || ls.handover):
 			own = append(own, candidate{l, closedAt[l]})
 		}
 	}

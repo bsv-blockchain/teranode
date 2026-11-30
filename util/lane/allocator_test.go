@@ -1462,21 +1462,81 @@ func TestAllocatorRefusesABadGrant(t *testing.T) {
 }
 
 // The rate a renewal reports is the positions given out since the renewal before last, per second,
-// so the service can size the next grant to it.
+// so the service can size the next grant to it. It counts from 100 ms before the lease's first take,
+// or from the open when that is later, so a burst right after a long idle is not taken for a flood.
 func TestAllocatorReportsItsRateOnAGrantRequest(t *testing.T) {
-	clk := newStepClock()
-	src := newFakeLeases(1000)
-	a := newTestAllocator(t, src, Timings{Renew: time.Hour, Stop: 2 * time.Hour}, clk)
+	for _, tc := range []struct {
+		name      string
+		idle, gap time.Duration
+		rate      uint64
+	}{
+		{"500 positions in 10 seconds", 0, 10 * time.Second, 50},
+		{"500 positions in a millisecond, 5 seconds after the open", 5 * time.Second, time.Millisecond, 4950},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newStepClock()
+			src := newFakeLeases(1000)
+			a := newTestAllocator(t, src, Timings{Renew: time.Hour, Stop: 2 * time.Hour}, clk)
 
-	next(t, a)
-	clk.step(10 * time.Second)
+			require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+			clk.step(tc.idle)
+			next(t, a)
+			clk.step(tc.gap)
 
-	for i := 1; i < 500; i++ {
-		next(t, a) // the 500th is half of the grant, so a grant request goes out
+			for i := 1; i < 500; i++ {
+				next(t, a) // the 500th is half of the grant, so a grant request goes out
+			}
+
+			require.Eventually(t, func() bool { return len(src.grantRequests()) == 1 }, 5*time.Second, time.Millisecond)
+			require.Equal(t, tc.rate, src.grantRequests()[0].Rate)
+		})
+	}
+}
+
+// duringRenewal runs during while a renewal is in flight.
+type duringRenewal struct {
+	*fakeLeases
+	during func()
+}
+
+func (d *duringRenewal) RenewLaneLease(ctx context.Context, r Renewal) (RenewResult, error) {
+	if d.during != nil {
+		d.during()
 	}
 
-	require.Eventually(t, func() bool { return len(src.grantRequests()) == 1 }, 5*time.Second, time.Millisecond)
-	require.Equal(t, uint64(50), src.grantRequests()[0].Rate, "500 positions in 10 seconds")
+	return d.fakeLeases.RenewLaneLease(ctx, r)
+}
+
+// A renewal sent before the lease's first take restarted the rate, and answered after, keeps no
+// sample: it would put a sample older than the restart after it.
+func TestAllocatorDropsTheSampleOfARenewalInFlightAcrossTheFirstTake(t *testing.T) {
+	clk := newStepClock()
+	src := &duringRenewal{fakeLeases: newFakeLeases(1000)}
+	a := NewAllocator(src, "pod-3", Timings{Renew: time.Hour, Stop: 2 * time.Hour}, nil)
+	a.now, a.started = clk.Now, true
+	close(a.done)
+	require.NoError(t, a.open())
+
+	var from time.Time
+
+	src.during = func() {
+		clk.step(5 * time.Second)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		from = clk.Now().Add(-rateLeadIn)
+		_, ok, _, err := a.takeLocked()
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+
+	require.NoError(t, a.renew(false))
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	require.Equal(t, [2]rateSample{{from, 0}, {from, 0}}, a.samples)
 }
 
 // scriptedLeases is the lease source of the invariant test. The test sets how it answers the next
