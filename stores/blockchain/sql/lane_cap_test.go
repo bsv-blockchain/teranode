@@ -31,7 +31,7 @@ func TestLaneCapGrants(t *testing.T) {
 		const capHeight = 100
 
 		// heights of each lane's grants, oldest first, and the index of the grant that is the cap
-		// grant, -1 when the lane has no grant two before the first at or above the height
+		// grant, -1 when the lane has no grant two before the first at or above the height and so caps nothing
 		lanes := map[uint8]struct {
 			heights    []uint32
 			capIdx     int
@@ -86,7 +86,7 @@ func TestLaneCapGrants(t *testing.T) {
 			c, ok := lanes[g.Lane]
 			require.True(t, ok, "lane %d", g.Lane)
 
-			wantFirst, handedIdx := uint64(0), 0
+			wantFirst, handedIdx := lane.FirstPosition, 0
 			if c.capIdx >= 0 {
 				wantFirst, handedIdx = firstOf(c.capIdx), c.capIdx
 			}
@@ -103,7 +103,7 @@ func TestLaneCapGrants(t *testing.T) {
 
 		require.True(t, got[0].Below(lane.Pack(1, 1_000)))
 		require.False(t, got[0].Below(lane.Pack(1, 1_001)))
-		require.False(t, got[2].Below(lane.Pack(3, 1)), "First 0 caps nothing")
+		require.False(t, got[2].Below(lane.Pack(3, 1)), "a lane with no cap grant caps nothing")
 		require.Equal(t, uint8(255), got[len(got)-1].Lane)
 
 		ctx, cancel := context.WithCancel(context.Background())
