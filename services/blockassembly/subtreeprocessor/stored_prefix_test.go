@@ -871,3 +871,28 @@ func TestStoredPrefixWatch_AResendPinsItsSubtreeUntilDone(t *testing.T) {
 	req.Done()
 	require.Equal(t, before, pins(), "Done did not release the re-send's pin")
 }
+
+// With a store queue, a re-send of a subtree that has a request no worker took is refused, and the
+// refused request leaves no pin behind.
+func TestStoredPrefixWatch_ARefusedResendWithAStoreQueueLeavesNoPin(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	set := NewStoredSet()
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+		stp.mmapDir = t.TempDir()
+	})
+	addStoredPrefixTxs(t, stp, 40)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	st := stp.chainedSubtrees[1]
+	require.True(t, st.IsMmapBacked())
+
+	// the build's own request for it waits in the queue, which nobody takes from
+	require.True(t, q.queued(st))
+
+	before := len(stp.storagePins.Pinned())
+
+	set.Finish(chainRoot(stp, 1), StoreResult{Err: errors.NewStorageError("x")}, false)
+	require.False(t, stp.sendChainedSubtreeAgain(1, chainRoot(stp, 1), time.Now()))
+	require.Len(t, stp.storagePins.Pinned(), before, "the refused re-send left its subtree pinned")
+}

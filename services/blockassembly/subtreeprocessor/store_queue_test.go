@@ -829,10 +829,12 @@ func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testi
 	require.Empty(t, q.takeCleanups(), "and no callback is left that would read it after")
 }
 
-// In mmap mode a request the queue drops, or removes with its retired subtree, releases its pin after
-// its callback ran, and a request a worker took keeps its subtree mapped until it is done.
-func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapped(t *testing.T) {
-	q := NewStoreQueue(3000) // room for two of the processor's requests, 1408 bytes each
+// newMmapQueueProcessor is a processor in mmap mode that sends to a store queue of limit bytes, with
+// five subtrees chained. Nothing takes from the queue, so a test decides which requests a worker has.
+func newMmapQueueProcessor(t *testing.T, limit uint64) (*SubtreeProcessor, *StoreQueue) {
+	t.Helper()
+
+	q := NewStoreQueue(limit)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
 		stp.storeQueue = q
 		stp.mmapDir = t.TempDir()
@@ -840,15 +842,26 @@ func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapp
 	addStoredPrefixTxs(t, stp, 8*5)
 	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
 
+	return stp, q
+}
+
+// In mmap mode a request the queue drops, or removes with its retired subtree, releases its pin after
+// its callback ran, and a request a worker took keeps its subtree mapped until it is done.
+func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapped(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 3000) // room for two of the processor's requests, 1408 bytes each
+
 	// the first subtree of the processor was built before the mmap directory was set, and the queue
 	// holds two requests
+	takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTaking()
+
 	var taken NewSubtreeRequest
 
 	for taken.Subtree == nil || !taken.Subtree.IsMmapBacked() {
 		var ok bool
 
-		taken, _, ok = q.Take(t.Context())
-		require.True(t, ok)
+		taken, _, ok = q.Take(takeCtx)
+		require.True(t, ok, "no mmap-backed request was ready to take")
 	}
 
 	stp.precomputedMiningData.Store(nil)
@@ -863,6 +876,48 @@ func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapp
 
 	require.Empty(t, stp.storagePins.Pinned())
 	require.Empty(t, stp.retiredSubtrees)
+}
+
+// Two requests for one subtree each hold a pin: the queue dropping the one no worker took must not
+// unmap what the worker that took the other reads.
+func TestStoreQueue_ADroppedRequestDoesNotReleaseTheSiblingAWorkerTook(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 1<<40)
+
+	takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopTaking()
+
+	var taken NewSubtreeRequest
+
+	for taken.Subtree == nil || !taken.Subtree.IsMmapBacked() {
+		var ok bool
+
+		taken, _, ok = q.Take(takeCtx)
+		require.True(t, ok, "no mmap-backed request was ready to take")
+	}
+
+	st := taken.Subtree
+	pins := func() int {
+		stp.storagePins.mu.Lock()
+		defer stp.storagePins.mu.Unlock()
+
+		return stp.storagePins.n[st]
+	}
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1), Release: stp.pinForStorage(st)})
+	require.Equal(t, 2, pins())
+
+	q.removeQueued(st) // drops the sibling, not the one a worker has
+	stp.runDroppedCleanups()
+	require.Equal(t, 1, pins(), "the drop released the pin of the request a worker took")
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees()
+	stp.closeRetiredSubtrees()
+	require.True(t, slices.Contains(stp.retiredSubtrees, st), "the subtree a worker reads was closed")
+
+	taken.Done()
+	stp.closeRetiredSubtrees()
+	require.False(t, slices.Contains(stp.retiredSubtrees, st), "the subtree stayed mapped after its last request was done")
 }
 
 // In mmap mode every store request the reorg and the restore of a failed movement send to the queue
@@ -882,16 +937,14 @@ func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 
 	for name, send := range paths {
 		t.Run(name, func(t *testing.T) {
-			q := NewStoreQueue(1 << 40)
-			stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
-				stp.storeQueue = q
-				stp.mmapDir = t.TempDir()
-			})
-			addStoredPrefixTxs(t, stp, 8*5)
+			stp, q := newMmapQueueProcessor(t, 1<<40)
 
 			// settle what the build sent, so the path has to send again
+			takeCtx, stopTaking := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stopTaking()
+
 			for q.Len() > 0 {
-				req, _, ok := q.Take(t.Context())
+				req, _, ok := q.Take(takeCtx)
 				require.True(t, ok)
 
 				req.Done()
