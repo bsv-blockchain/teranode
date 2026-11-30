@@ -845,7 +845,8 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		_, complete := bv.writeQuickLaneBitmaps(redo, block)
 		require.False(t, complete)
 
-		require.Error(t, bv.commitBlock(redo, block, "", "test"))
+		err := bv.commitBlock(redo, block, "", "test")
+		require.True(t, errors.IsTransientLocalError(err), "a local fault the legacy park keeps the block for, not a rejection: %v", err)
 
 		exists, err := client.GetBlockExists(ctx, block.Hash())
 		require.NoError(t, err)

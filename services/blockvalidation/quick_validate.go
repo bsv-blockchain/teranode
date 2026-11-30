@@ -744,12 +744,14 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	// (commitMinedLaneRows) inserts its lane map rows before it sets mined_set. The rows come from
 	// each subtree's lane bitmaps file, written here first from the positions of the records this
 	// attempt wrote or found. Positions that could not all be read, or a file not written, fail the
-	// commit before the store, and the block is validated again.
+	// commit before the store with a ServiceError: a fault of this node, not of the block, so the
+	// legacy park keeps the block for a retry (parkCommitFailure) and catch-up falls through to
+	// normal validation.
 	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
 
 	withoutRecord, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
 	if !filesComplete {
-		return errors.NewProcessingError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
+		return errors.NewServiceError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
 	}
 
 	addOpts := []options.StoreBlockOption{
