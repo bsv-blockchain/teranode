@@ -472,8 +472,6 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	c.add(5, 4, 5)
 	c.tip(5) // blocks 1 to 3 fold
 
-	require.ElementsMatch(t, []uint32{4, 5}, c.idx.Snapshot().AwaitingRows())
-
 	for _, tc := range []struct {
 		name string
 		id   uint32
@@ -501,11 +499,7 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, got, "rows already held are never replaced")
 
-	require.ElementsMatch(t, []uint32{4, 5}, c.idx.Snapshot().AwaitingRows(), "not published until the next Publish")
-
 	c.idx.Publish()
-
-	require.ElementsMatch(t, []uint32{5}, c.idx.Snapshot().AwaitingRows())
 
 	a := c.main().Lookup(Pack(3, 9))
 	require.True(t, a.Mined)

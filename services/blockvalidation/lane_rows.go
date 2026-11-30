@@ -35,9 +35,11 @@ var laneBitmapReadTimeout = 5 * time.Second
 // laneRows builds block's lane map rows from its subtrees' lane bitmaps files, for the mined
 // step. It returns no rows when lanes are off or the block has no subtrees. A missing or unreadable
 // file is written again from its subtree's records (rewriteSubtreeLaneBitmaps), and the subtree's
-// other files are kept, since the block is stored. A file not read in time, or rows that cannot be
-// built, is an error, which leaves the block not yet mined for the retry.
-func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block) ([]lane.MapRow, error) {
+// other files are kept, since the block is stored. A file not read in time, rows that cannot be
+// built, or rows whose members do not match the block's count (checkLaneRowCount) are an error,
+// which leaves the block not yet mined for the retry. withoutRecord is the number of the block's
+// transactions stored without a record, as catch-up stores one it skipped as unspendable.
+func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, withoutRecord uint64) ([]lane.MapRow, error) {
 	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil || len(block.Subtrees) == 0 {
 		return nil, nil
 	}
@@ -87,15 +89,19 @@ func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block) ([]l
 
 	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
 	lane.ObserveBlockRows(lane.BlockPeer, rows)
-	u.checkLaneRowCount(block, rows.Members, 0)
+	if err = u.checkLaneRowCount(block, rows.Members, withoutRecord); err != nil {
+		return nil, err
+	}
 
 	return rows.Rows, nil
 }
 
 // checkLaneRowCount compares the members of a block's rows with its transactions less the
 // coinbase, which the rows leave out, and less withoutRecord, the transactions the block was stored
-// without a record for, and counts and logs a difference.
-func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, withoutRecord uint64) {
+// without a record for, and counts and logs a difference. A difference is an error, except for rows
+// with no member at all: a block whose records hold no position, as one stored before shadow, gets
+// no rows and is marked mined.
+func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, withoutRecord uint64) error {
 	var want uint64
 	if block.TransactionCount > 0 {
 		want = block.TransactionCount - 1
@@ -104,7 +110,7 @@ func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, without
 	want -= min(want, withoutRecord)
 
 	if members == want {
-		return
+		return nil
 	}
 
 	direction := lane.MismatchFewer
@@ -114,6 +120,12 @@ func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, without
 
 	lane.CountRowMismatch(lane.BlockPeer, direction)
 	u.logger.Warnf("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
+
+	if members == 0 {
+		return nil
+	}
+
+	return errors.NewProcessingError("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
 }
 
 // Outcomes of one subtree's lane bitmaps read.

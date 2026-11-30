@@ -434,7 +434,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 }
 
 // The mined step sets mined_set without rows for a block that can have none: one of only its
-// coinbase, or one whose lane bitmaps files hold no position. A block with transactions and no
+// coinbase, or one whose lane bitmaps files hold no position. Files whose positions do not match the
+// block's transactions leave it not yet mined, without rows. A block with transactions and no
 // subtree list, stored from its header alone, is marked mined without rows, as today's step marks it.
 func TestMinedStepRowsRule(t *testing.T) {
 	cases := []struct {
@@ -469,6 +470,22 @@ func TestMinedStepRowsRule(t *testing.T) {
 			mined:    true,
 			rows:     true,
 			failures: 1,
+		},
+		{
+			name: "a block whose lane bitmaps files hold one position fewer than its transactions",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				bitmaps := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
+
+				for _, bm := range bitmaps[1] {
+					bm.Remove(bm.Minimum())
+
+					break
+				}
+
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, bitmaps))
+				storeByFullValidation(t, f)
+			},
 		},
 		{
 			name: "a block of only its coinbase",

@@ -1933,7 +1933,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0]); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
 		return err
 	}
 

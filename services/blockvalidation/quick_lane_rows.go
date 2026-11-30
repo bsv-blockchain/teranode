@@ -382,18 +382,16 @@ func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainh
 	return r
 }
 
-// quickLaneRows builds the lane map rows of block from the positions its quick validation
-// collected on ctx. It returns no rows when lanes are off, the block has no transaction besides its
-// coinbase, or its records hold no position. complete is false, counted and logged, when a read of
-// existing positions failed, the rows could not be built, or a lane bitmaps file could not be
-// written; the block must not then be stored.
-func (u *BlockValidation) quickLaneRows(ctx context.Context, block *model.Block) (rows []lane.MapRow, complete bool) {
+// writeQuickLaneBitmaps writes each of block's subtrees' lane bitmaps file from the positions its
+// quick validation collected on ctx, so the mined step builds the block's rows from them, as from
+// the files subtree validation writes. It returns the number of the block's transactions stored
+// without a record, which the rows leave out. complete is false, counted and logged, when a read of
+// existing positions failed or a file could not be written; the block must not then be stored.
+func (u *BlockValidation) writeQuickLaneBitmaps(ctx context.Context, block *model.Block) (withoutRecord uint64, complete bool) {
 	q := quickLanePositionsFrom(ctx)
 	if q == nil || len(block.Subtrees) == 0 {
-		return nil, true
+		return 0, true
 	}
-
-	start := time.Now()
 
 	q.mu.Lock()
 	q.flushLocked()
@@ -404,60 +402,37 @@ func (u *BlockValidation) quickLaneRows(ctx context.Context, block *model.Block)
 
 	if failed != nil {
 		lane.CountRowInsertFailure(lane.BlockPeer)
-		u.logger.Warnf("[quickLaneRows][%s] not storing the block: the lane positions of its existing records could not be read: %v", block.Hash().String(), failed)
+		u.logger.Warnf("[writeQuickLaneBitmaps][%s] not storing the block: the lane positions of its existing records could not be read: %v", block.Hash().String(), failed)
 
-		return nil, false
+		return 0, false
 	}
 
-	bitmaps := q.subtreeBitmaps(len(block.Subtrees))
-
-	built, err := lane.BuildBlockRows(bitmaps)
-	if err != nil {
-		lane.CountRowInsertFailure(lane.BlockPeer)
-		u.logger.Warnf("[quickLaneRows][%s] not storing the block: its lane rows could not be built: %v", block.Hash().String(), err)
-
-		return nil, false
-	}
-
-	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
-	lane.ObserveBlockRows(lane.BlockPeer, built)
-	u.checkLaneRowCount(block, built.Members, uint64(noRecord)) //nolint:gosec // a count is never negative
-
-	// Each subtree's lane bitmaps file, as subtree validation writes one, before the block is stored,
-	// so the retry of the mined step reads the same rows from them.
-	if err = u.storeQuickLaneBitmaps(ctx, block, bitmaps); err != nil {
+	if err := u.storeQuickLaneBitmaps(ctx, block, q.subtreeBitmaps(len(block.Subtrees))); err != nil {
 		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
-		u.logger.Warnf("[quickLaneRows][%s] not storing the block: a subtree's lane bitmaps file was not written: %v", block.Hash().String(), err)
+		u.logger.Warnf("[writeQuickLaneBitmaps][%s] not storing the block: a subtree's lane bitmaps file was not written: %v", block.Hash().String(), err)
 
-		return nil, false
+		return 0, false
 	}
 
-	return built.Rows, true
+	return uint64(noRecord), true //nolint:gosec // a count is never negative
 }
 
 // commitMinedLaneRows is quick validation's mined step, at shadow: its creates already marked every
-// record mined, so it inserts the block's rows, the same rows its lane bitmaps files hold, and sets
-// mined_set. A failure leaves mined_set false, and the block is queued for the setMined worker,
-// whose full run is the retry the mined-not-set sweep also reaches. A block AddBlock found stored,
-// possibly by another route under another id, is left to that worker too: only it marks the
-// records with the stored block's id.
-func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.Block, rows []lane.MapRow, storedHere bool, caller string) {
+// record mined, so it runs the mined step's lane part (storeMinedLaneRows), which builds the rows
+// from the files writeQuickLaneBitmaps wrote, and sets mined_set. A failure leaves mined_set false,
+// and the block is queued for the setMined worker, whose full run is the retry the mined-not-set
+// sweep also reaches. A block AddBlock found stored, possibly by another route under another id,
+// is left to that worker too: only it marks the records with the stored block's id.
+func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.Block, withoutRecord uint64, storedHere bool, caller string) {
 	if !storedHere {
 		u.enqueueSetMined(block.Hash())
 
 		return
 	}
 
-	var err error
-
-	if len(rows) > 0 {
-		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows); err != nil {
-			lane.CountRowInsertFailure(lane.BlockPeer)
-		}
-	}
-
+	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
+	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord)
 	if err == nil {
-		// The block was stored just above, so its mined_set generation is still the first one.
 		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
 	}
 
@@ -484,7 +459,7 @@ func (u *BlockValidation) storeQuickLaneBitmaps(ctx context.Context, block *mode
 
 		if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
 			bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {
-			return errors.NewStorageError("[quickLaneRows][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+			return errors.NewStorageError("[writeQuickLaneBitmaps][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 		}
 	}
 

@@ -330,7 +330,7 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	)
 	defer deferFn()
 
-	// At shadow, collects the lane positions this attempt's records carry; see quickLaneRows.
+	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
 	ctx = u.withQuickLanePositions(ctx)
 
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key. Written
@@ -508,7 +508,7 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 	)
 	defer deferFn()
 
-	// At shadow, collects the lane positions this attempt's records carry; see quickLaneRows.
+	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
 	ctx = u.withQuickLanePositions(ctx)
 
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key — see
@@ -741,14 +741,14 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	start := time.Now()
 
 	// At utxostore_laneMigration shadow the block is stored not yet mined, and the mined step
-	// (commitMinedLaneRows) inserts its lane map rows before it sets mined_set. The rows come from the
-	// positions of the records this attempt wrote or found, and each subtree's lane bitmaps file is
-	// written first. Positions that could not all be read, or a file not written, fail the commit
-	// before the store, and the block is validated again.
+	// (commitMinedLaneRows) inserts its lane map rows before it sets mined_set. The rows come from
+	// each subtree's lane bitmaps file, written here first from the positions of the records this
+	// attempt wrote or found. Positions that could not all be read, or a file not written, fail the
+	// commit before the store, and the block is validated again.
 	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
 
-	rows, rowsComplete := u.quickLaneRows(ctx, block)
-	if !rowsComplete {
+	withoutRecord, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
+	if !filesComplete {
 		return errors.NewProcessingError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
 	}
 
@@ -812,7 +812,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
 
 	if lanes {
-		u.commitMinedLaneRows(ctx, block, rows, storedHere, caller)
+		u.commitMinedLaneRows(ctx, block, withoutRecord, storedHere, caller)
 	}
 
 	start = time.Now()

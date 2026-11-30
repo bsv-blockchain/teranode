@@ -290,7 +290,7 @@ func TestQuickValidationLaneRowsAreTheRecordsPositions(t *testing.T) {
 					require.LessOrEqual(t, flaky.failTimes.Load(), int32(0), "the fault fired")
 				}
 
-				require.Equal(t, rowsOf(t, positions), quickRows(bv.quickLaneRows(ctx, block)))
+				require.Equal(t, rowsOf(t, positions), quickRows(t, bv, ctx, block))
 				require.NotContains(t, positions, storedLanePositions(t, store, []*bt.Tx{root})[0], "the rows hold the block's records only")
 				require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""), "the rows hold every transaction besides the coinbase")
 			})
@@ -305,11 +305,11 @@ func TestQuickValidationLaneRowsAreTheRecordsPositions(t *testing.T) {
 				redo := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 				positions := storedLanePositions(t, store, txs)
 				require.Equal(t, first, positions[:3], "a record keeps the position it was written with")
-				require.Equal(t, rowsOf(t, positions), quickRows(bv.quickLaneRows(redo, block)))
+				require.Equal(t, rowsOf(t, positions), quickRows(t, bv, redo, block))
 
 				again := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 				require.Equal(t, positions, storedLanePositions(t, store, txs))
-				require.Equal(t, rowsOf(t, positions), quickRows(bv.quickLaneRows(again, block)), "a block found whole gets the same rows")
+				require.Equal(t, rowsOf(t, positions), quickRows(t, bv, again, block), "a block found whole gets the same rows")
 			})
 		})
 	}
@@ -357,8 +357,17 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	_, err = store.Get(context.Background(), opReturn.TxIDChainHash())
 	require.ErrorIs(t, err, errors.ErrTxNotFound, "the unspendable transaction is stored without a record")
 
-	require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), quickRows(bv.quickLaneRows(ctx, block)))
+	withoutRecord, complete := bv.writeQuickLaneBitmaps(ctx, block)
+	require.True(t, complete)
+	require.Equal(t, uint64(1), withoutRecord)
+
+	rows := quickRows(t, bv, ctx, block)
+	require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), rows)
+
+	// The count the mined step checks leaves the transaction without a record out, and only that one.
+	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord))
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
+	require.Error(t, bv.checkLaneRowCount(block, 2, 0))
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -375,7 +384,7 @@ func TestQuickValidationLaneRowsAtOff(t *testing.T) {
 	quickLanePositionsFrom(ctx).addNoRecord(1)
 	quickLanePositionsFrom(ctx).fail(errors.NewProcessingError("read failed"))
 
-	require.Nil(t, quickRows(bv.quickLaneRows(ctx, &model.Block{Subtrees: []*chainhash.Hash{{}}, TransactionCount: 2})))
+	require.Nil(t, quickRows(t, bv, ctx, &model.Block{Subtrees: []*chainhash.Hash{{}}, TransactionCount: 2}))
 }
 
 // decorateFailingStore fails every BatchDecorate with whole, or, when whole is nil, every item
@@ -468,12 +477,10 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	require.NotEmpty(t, q.subtrees[0])
 
 	unpositioned := laneTxsWithoutPosition(t)
-	fewer := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer)
 
-	rows := quickRows(bv.quickLaneRows(ctx, block))
+	rows := quickRows(t, bv, ctx, block)
 	require.Equal(t, rowsOf(t, append(many, lane.Pack(7, 1), lane.Pack(9, 5))), rows)
 	require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "the created record without a position")
-	require.Equal(t, fewer+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer))
 
 	// Each position goes to the subtree of its transaction, also when the subtrees alternate.
 	split := quickLanePositionsFrom(bv.withQuickLanePositions(context.Background()))
@@ -500,7 +507,7 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1), lane.None)
 		bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 
-		require.Nil(t, quickRows(bv.quickLaneRows(ctx, block)))
+		require.Nil(t, quickRows(t, bv, ctx, block))
 		require.Equal(t, failures+1, laneMetric(t, "teranode_lane_row_insert_failures_total", "", ""))
 		require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "a record without a position is counted though the rows failed")
 	}
@@ -534,13 +541,13 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		t.Log("the read's worker reached its deadline before the store")
 	}
 
-	require.Nil(t, quickRows(bv.quickLaneRows(ctx, block)))
+	require.Nil(t, quickRows(t, bv, ctx, block))
 
 	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{stall: true, late: true}}
 	ctx = bv.withQuickLanePositions(context.Background())
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
-	require.Nil(t, quickRows(bv.quickLaneRows(ctx, block)), "an answer after the bound does not count")
+	require.Nil(t, quickRows(t, bv, ctx, block), "an answer after the bound does not count")
 
 	// A store that ignores its context does not hold the block past the bound.
 	hold := make(chan struct{})
@@ -601,7 +608,7 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	// A coinbase-only block has nothing to build and records no gate time.
 	gates := laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild)
 	ctx = bv.withQuickLanePositions(context.Background())
-	require.Nil(t, quickRows(bv.quickLaneRows(ctx, &model.Block{TransactionCount: 1})))
+	require.Nil(t, quickRows(t, bv, ctx, &model.Block{TransactionCount: 1}))
 	require.Equal(t, gates, laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild))
 
 	// After a failed read no further chunk is read, in this batch or a later one. The first read
@@ -637,7 +644,7 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 
-	require.Equal(t, rowsOf(t, []uint64{lane.Pack(7, 1)}), quickRows(bv.quickLaneRows(ctx, block)))
+	require.Equal(t, rowsOf(t, []uint64{lane.Pack(7, 1)}), quickRows(t, bv, ctx, block))
 	require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t))
 }
 
@@ -723,6 +730,8 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 		ctx := context.Background()
 		logger := ulogger.TestLogger{}
+
+		withSubtreeFiles(t, f)
 
 		attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 		require.NoError(t, bv.commitBlock(attempt, block, "", "test"))
@@ -833,8 +842,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		bv.utxoStore = decorateFailingStore{Store: store, whole: errors.NewStorageError("decorate failed")}
 
 		redo := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
-		rows, complete := bv.quickLaneRows(redo, block)
-		require.Nil(t, rows)
+		_, complete := bv.writeQuickLaneBitmaps(redo, block)
 		require.False(t, complete)
 
 		require.Error(t, bv.commitBlock(redo, block, "", "test"))
@@ -1104,7 +1112,7 @@ func BenchmarkQuickLaneRows(b *testing.B) {
 					q.addCreated(list[:n], subtreeIdxs[:n])
 				}
 
-				rows := quickRows(bv.quickLaneRows(ctx, block))
+				rows := quickRows(b, bv, ctx, block)
 
 				b.StopTimer()
 
@@ -1127,7 +1135,23 @@ func BenchmarkQuickLaneRows(b *testing.B) {
 	}
 }
 
-// quickRows is quickLaneRows's rows, for a check that does not look at whether they are complete.
-func quickRows(rows []lane.MapRow, _ bool) []lane.MapRow {
-	return rows
+// quickRows writes the lane bitmaps files of the positions ctx collected for block, as quick
+// validation's commit does, and returns the rows those positions make: nil when the files are
+// incomplete or hold no position.
+func quickRows(t testing.TB, bv *BlockValidation, ctx context.Context, block *model.Block) []lane.MapRow {
+	t.Helper()
+
+	if _, complete := bv.writeQuickLaneBitmaps(ctx, block); !complete {
+		return nil
+	}
+
+	q := quickLanePositionsFrom(ctx)
+	if q == nil || len(block.Subtrees) == 0 {
+		return nil
+	}
+
+	built, err := lane.BuildBlockRows(q.subtreeBitmaps(len(block.Subtrees)))
+	require.NoError(t, err)
+
+	return built.Rows
 }

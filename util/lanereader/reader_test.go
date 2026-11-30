@@ -383,239 +383,70 @@ func TestReaderCountsEachKind(t *testing.T) {
 	})
 }
 
-// A block loaded without rows takes rows inserted after it on the follower's next re-read, and
-// answers rows_pending until then; one that never gets them is re-read on schedule, failed reads
-// not counted, and then answers no_rows. Blocks with rows, or of only a coinbase, are not re-read.
-func TestReaderTakesRowsInsertedAfterItLoadedTheBlock(t *testing.T) {
+// A block loaded with no rows before its mined step is read once more after a poll finds the best
+// block mined, and takes the rows its mined step inserted. A block loaded mined, one of only its
+// coinbase and one with rows are not read again; a failed read is tried on the next poll.
+func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()
 		c := newChain(t, store)
 
 		b1 := c.add(nil, takes(t, 3, 1, 2))
-		late := c.add(b1)
+		minedEmpty := c.add(b1)
+		require.NoError(t, store.SetBlockMinedSet(ctx, &minedEmpty.hash, nil))
+
+		late := c.add(minedEmpty)
 		never := c.add(late)
 		coinbaseOnly := c.addCoinbaseOnly(never)
 
 		source := &countingRows{Store: store, reads: map[uint32]int{}}
 		r := newReader(ulogger.TestLogger{}, source, 100)
-
-		clock := time.Now()
-		r.now = func() time.Time { return clock }
-
-		r.readLateRows(ctx) // before the first snapshot: nothing to re-read, and no set published
-		require.Nil(t, r.awaiting.Load())
-
-		// noRowsKind on a nil reader returns no_rows.
-		require.Equal(t, KindNoRows, (*Reader)(nil).noRowsKind(late.id))
-
-		follow(t, r)
-
 		h := chainhash.Hash{1}
 		lateRows := testutil.ToFloat64(prometheusLaneReaderLateRows)
 
-		require.Equal(t, 9, lateRowsReads, "the window the PR and the metric help give: 1 s doubling to 256 s")
-		require.Equal(t, time.Second, lateRowsFirstWait)
-
-		// Seen without rows: answers count rows_pending, and no re-read is due yet.
-		r.readLateRows(ctx)
-		require.Equal(t, 1, source.of(late.id), "loaded once, not yet read again")
-		requireCounted(t, ReaderValidator, KindRowsPending, lane.ViaNone, func() {
-			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 7), true, late.height)
-		})
-		requireCounted(t, ReaderSubtreeAlreadyMined, KindRowsPending, lane.ViaNone, func() {
-			r.CompareBlocks(ReaderSubtreeAlreadyMined, r.MainView(), h, lane.Pack(3, 7), []uint32{late.id})
-		})
-		requireCounted(t, ReaderBlockDuplicate, KindRowsPending, lane.ViaNone, func() {
-			r.compareDuplicates(r.MainView(), KindNotReady, h, late.id, false)
-		})
+		follow(t, r)
+		r.rereadRows(ctx)
+		require.Equal(t, 1, source.of(late.id), "not read again while the best block is not mined")
 
 		require.NoError(t, store.InsertLaneMapRows(ctx, late.id, takes(t, 3, 7, 8)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &coinbaseOnly.hash, nil))
+		follow(t, r)
 
-		loadsOK := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
+		source.failing.Store(true)
+		r.rereadRows(ctx)
+		source.failing.Store(false)
+		require.Equal(t, 1, source.of(late.id), "a failed read is not counted")
 
-		clock = clock.Add(lateRowsFirstWait)
-		r.readLateRows(ctx)
-
+		r.rereadRows(ctx)
 		require.Equal(t, 2, source.of(late.id))
-		require.InDelta(t, loadsOK+2, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "late and never were read")
+		require.Equal(t, 2, source.of(never.id))
 		require.InDelta(t, lateRows+1, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
 		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 7), true, late.height)
 		})
 
-		// never was re-read in that pass too. Each later re-read comes 2, 4 ... 256 s after the one
-		// before: none early, one when due, a failed one tried again a second later.
-		require.Equal(t, 2, source.of(never.id))
-
-		last := clock
-
-		for k := 1; k < lateRowsReads; k++ {
-			wait := lateRowsFirstWait << k
-
-			clock = last.Add(wait - time.Millisecond)
-			r.readLateRows(ctx)
-			require.Equal(t, 1+k, source.of(never.id), "re-read %d is not early", k+1)
-
-			clock = last.Add(wait)
-
-			if k == 3 {
-				source.failing.Store(true)
-				r.readLateRows(ctx)
-				source.failing.Store(false)
-				require.Equal(t, 1+k, source.of(never.id), "a failed read is not counted")
-
-				r.readLateRows(ctx)
-				require.Equal(t, 1+k, source.of(never.id), "a failed read is tried again a second later")
-
-				clock = clock.Add(lateRowsFirstWait)
-			}
-
-			r.readLateRows(ctx)
-			require.Equal(t, 2+k, source.of(never.id), "re-read %d when due", k+1)
-
-			want := KindRowsPending
-			if k == lateRowsReads-1 {
-				want = KindNoRows // its last re-read
-			}
-
-			requireCounted(t, ReaderValidator, want, lane.ViaNone, func() {
-				r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
-			})
-
-			last = clock
-		}
-
-		clock = clock.Add(time.Hour)
-		r.readLateRows(ctx)
-
-		require.Equal(t, 1+lateRowsReads, source.of(never.id), "loaded, then re-read lateRowsReads times")
-		require.Equal(t, 2, source.of(late.id), "not read again once it has rows")
-		require.Equal(t, 1, source.of(b1.id), "a block with rows is never read again")
-		require.Equal(t, 1, source.of(coinbaseOnly.id), "a block of only its coinbase is never read again")
-		require.InDelta(t, lateRows+1, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
-
+		r.rereadRows(ctx)
+		require.Equal(t, 2, source.of(never.id), "read again once only")
+		require.Equal(t, 2, source.of(late.id))
+		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
+		require.Equal(t, 1, source.of(minedEmpty.id), "a block loaded mined is not read again")
+		require.Equal(t, 1, source.of(coinbaseOnly.id), "a block of only its coinbase is not read again")
 		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
 		})
-
-		// One pass re-reads at most lateRowsBatch blocks; the rest wait for the next pass.
-		top := c.line(coinbaseOnly, lateRowsBatch+2)
-		follow(t, r)
-		r.readLateRows(ctx)
-
-		clock = clock.Add(lateRowsFirstWait)
-		r.readLateRows(ctx)
-
-		reread := func() int {
-			n := 0
-
-			for id := top.id - lateRowsBatch - 1; id <= top.id; id++ {
-				if source.of(id) == 2 {
-					n++
-				}
-			}
-
-			return n
-		}
-
-		require.Equal(t, lateRowsBatch, reread())
-
-		r.readLateRows(ctx)
-		require.Equal(t, lateRowsBatch+2, reread())
-
-		// Blocks whose reads keep failing move behind the rest, so they do not hold every batch.
-		more := c.line(top, lateRowsBatch+2)
-		follow(t, r)
-		r.readLateRows(ctx)
-
-		first := more.id - lateRowsBatch - 1
-		for id := first; id < first+lateRowsBatch; id++ {
-			source.failIDs.Store(id, true)
-		}
-
-		require.NoError(t, store.InsertLaneMapRows(ctx, more.id, takes(t, 3, 500)))
-
-		clock = clock.Add(lateRowsFirstWait)
-		r.readLateRows(ctx)
-		r.readLateRows(ctx)
-
-		require.Equal(t, 2, source.of(more.id-1), "read behind the failing batch")
-		require.Equal(t, 2, source.of(more.id), "read behind the failing batch")
-		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
-			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 500), true, more.height)
-		})
-
-		// Drain every earlier re-read that is due, so the next batch holds only the blocks below.
-		source.failIDs.Clear()
-
-		clock = clock.Add(time.Hour)
-		for range 4 {
-			r.readLateRows(ctx)
-		}
-
-		// The oldest due go first: two blocks seen first are read in a full batch with later ones.
-		older := c.line(more, 2)
-		follow(t, r)
-		r.readLateRows(ctx)
-
-		clock = clock.Add(lateRowsFirstWait / 2)
-		newer := c.line(older, lateRowsBatch)
-		follow(t, r)
-		r.readLateRows(ctx)
-
-		clock = clock.Add(lateRowsFirstWait)
-		r.readLateRows(ctx)
-		require.Equal(t, 2, source.of(older.id-1), "older due first")
-		require.Equal(t, 2, source.of(older.id), "older due first")
-		require.Equal(t, 1, source.of(newer.id), "the newest waits for the next pass")
-
-		r.readLateRows(ctx)
-		require.Equal(t, 2, source.of(newer.id), "and is read on it")
-
-		// The running follower, on the real clock, takes a new block's late rows on its own.
-		last2 := c.add(newer)
-
-		followCtx, stop := context.WithCancel(ctx)
-		defer stop()
-
-		r.now = time.Now
-
-		go r.follow(followCtx)
-
-		require.Eventually(t, func() bool { return r.Snapshot().TipHeight() == last2.height }, 10*time.Second, 10*time.Millisecond)
-		require.NoError(t, store.InsertLaneMapRows(ctx, last2.id, takes(t, 3, 600)))
-		require.Eventually(t, func() bool { return r.MainView().Lookup(lane.Pack(3, 600)).Mined }, 15*time.Second, 50*time.Millisecond)
 	})
 }
 
-// Due blocks are read oldest due first, whatever their IDs, and by ID when due together.
-func TestReaderSortsDueRowsOldestFirst(t *testing.T) {
-	now := time.Now()
-	late := map[uint32]*lateRead{
-		1: {due: now.Add(2 * time.Second)},
-		2: {due: now.Add(time.Second)},
-		3: {due: now},
-		4: {due: now},
-	}
-
-	due := []uint32{1, 4, 2, 3}
-	sortDue(due, late)
-
-	require.Equal(t, []uint32{3, 4, 2, 1}, due)
-}
-
-// countingRows counts the rows reads of each block that succeed, and fails them while failing is set
-// or for the blocks in failIDs.
+// countingRows counts each block's successful row reads, and fails every read while failing is set.
 type countingRows struct {
 	blockchainstore.Store
 	mu      sync.Mutex
 	reads   map[uint32]int
 	failing atomic.Bool
-	failIDs sync.Map
 }
 
 func (c *countingRows) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
-	if _, fail := c.failIDs.Load(id); fail || c.failing.Load() {
+	if c.failing.Load() {
 		return nil, errors.NewServiceError("rows read failed")
 	}
 

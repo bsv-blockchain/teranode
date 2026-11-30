@@ -20,12 +20,14 @@ import (
 // block, a run that unmarks a block, and a block whose files hold no position take no rows, and
 // none of them holds mined_set back. A failure returns an error, which leaves mined_set false for
 // the retry, unless the block already has rows: those are kept, and the block is marked mined.
-func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool) error {
+// withoutRecord is the number of the block's transactions stored without a record (laneRows):
+// quick validation's commit knows it, and the setMined worker passes 0.
+func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64) error {
 	if unsetMined || meta.Invalid || block.TransactionCount <= 1 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
 
-	rows, err := u.laneRows(ctx, block)
+	rows, err := u.laneRows(ctx, block, withoutRecord)
 	if err != nil {
 		return err
 	}

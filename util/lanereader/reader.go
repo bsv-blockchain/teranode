@@ -10,10 +10,9 @@
 // The Reader loads the rows of the last two days of main-chain blocks at start, then follows the
 // main chain: once a second it reads the best block, walks back along the chain until it meets a
 // block it holds, loads the rows of every block on the way, one call per block by ID, and moves
-// its index's tip. Rows enter the index only by ID, along the chain or, for a loaded block that has
-// none and is not yet folded, on the follower's re-reads of it for about 8.5 minutes (readLateRows),
-// so the rows of a block deleted before the index read its header, which name an ID no chain
-// reaches, never enter. A block deleted between the header read and the row read, or after it was loaded,
+// its index's tip. Rows enter the index only by ID, along the chain or, for a block loaded before
+// its mined step, on the follower's one read of it again (rereadRows), so the rows of a block
+// deleted before the index read its header, which name an ID no chain reaches, never enter. A block deleted between the header read and the row read, or after it was loaded,
 // keeps its rows in use until the next tip move, and is then off the main chain (counted off_chain
 // where a height names it) until the floors pass it; a rewind runs with the node stopped.
 // A reorg moves the tip
@@ -25,9 +24,7 @@
 package lanereader
 
 import (
-	"cmp"
 	"context"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,9 +39,9 @@ import (
 )
 
 const (
-	// StartBlocks is how many main-chain blocks the index loads at start: two days. The rows of
+	// startBlocks is how many main-chain blocks the index loads at start: two days. The rows of
 	// those 100 or more deep fold straight into the floors.
-	StartBlocks = 288
+	startBlocks = 288
 
 	// pollInterval is how often the follower reads the best block.
 	pollInterval = time.Second
@@ -63,18 +60,6 @@ const (
 
 	// maxUnreachable bounds the blocks remembered as having no held ancestor.
 	maxUnreachable = 1_024
-
-	// lateRowsReads is how many times the follower re-reads the rows of a loaded block that has
-	// none and is not yet folded, and lateRowsFirstWait the wait before the first re-read, doubling
-	// after each: 1, 2, 4 and on to 256 s, about 8.5 minutes in all. A block gets its rows after it
-	// is stored: the mined step inserts them before it marks the block mined, and a step that fails
-	// runs again. A read that fails is not counted. A block with rows is never re-read.
-	lateRowsReads     = 9
-	lateRowsFirstWait = time.Second
-
-	// lateRowsBatch bounds the blocks one pass re-reads, all within one readTimeout, so a pass
-	// holds the load token no longer than one read may take; the rest are read on later passes.
-	lateRowsBatch = 8
 
 	// minedWriteLimit is how long after a block is stored (its inserted_at) its rows' answers may
 	// count mined_pending while its mined write is unfinished. Mainnet's took about 3 s for a block
@@ -101,7 +86,7 @@ type Reader struct {
 	source      Source
 	settleDepth uint32
 	// startBlocks is how many main-chain blocks a build loads, and maxWalk how far a walk back
-	// looks for a held block; StartBlocks and maxWalk outside tests.
+	// looks for a held block; startBlocks and maxWalk outside tests.
 	startBlocks uint64
 	maxWalk     int
 	walkBatch   uint64
@@ -130,18 +115,12 @@ type Reader struct {
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
 
-	// late holds the follower's re-reads of rowless blocks, by block ID; only the follower touches
-	// it. awaiting is the set of those still to be re-read, which the answers read
-	// (KindRowsPending).
-	late     map[uint32]*lateRead
-	awaiting atomic.Pointer[map[uint32]struct{}]
-}
-
-// lateRead is a rowless block the follower re-reads: how many re-reads it has had, and when the
-// next is due.
-type lateRead struct {
-	reads int
-	due   time.Time
+	// rowsDue are loaded blocks with no rows whose mined_set was false when loaded: the mined step
+	// inserts a block's rows before it sets mined_set, so their rows can still come. The follower
+	// reads each once, after a poll finds the best block mined (rereadRows). Held under the load
+	// token. bestMined is that poll's reading; only the follower touches it.
+	rowsDue   map[uint32]struct{}
+	bestMined bool
 }
 
 // minedWait is a best block whose mined write has not finished, and when its answers stop counting
@@ -219,7 +198,7 @@ func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *R
 func newReader(logger ulogger.Logger, source Source, settleDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: StartBlocks, maxWalk: maxWalk, walkBatch: walkBatch, loading: make(chan struct{}, 1), now: time.Now}
+	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, loading: make(chan struct{}, 1), now: time.Now}
 	r.idx.Store(lane.NewIndex(settleDepth))
 
 	return r
@@ -275,7 +254,7 @@ func (r *Reader) follow(ctx context.Context) {
 
 		tip = next
 
-		r.readLateRows(ctx)
+		r.rereadRows(ctx)
 
 		sleep(ctx, pollInterval)
 	}
@@ -354,122 +333,6 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 	return best, nil
 }
 
-// readLateRows re-reads the rows of each loaded block the index holds none for and has not folded,
-// when its next re-read is due (lateRowsReads), and gives the index any it finds. A block that gets
-// rows is counted in teranode_lane_reader_late_rows_total. The blocks still to be re-read are
-// published for the answers, which count rows_pending for them instead of no_rows.
-func (r *Reader) readLateRows(ctx context.Context) {
-	s := r.Snapshot()
-	if s == nil {
-		return
-	}
-
-	now := r.now()
-	ids := s.AwaitingRows()
-	late := make(map[uint32]*lateRead, len(ids))
-	awaiting := make(map[uint32]struct{}, len(ids))
-
-	var due []uint32
-
-	for _, id := range ids {
-		lr := r.late[id]
-		if lr == nil {
-			lr = &lateRead{due: now.Add(lateRowsFirstWait)}
-		}
-
-		late[id] = lr
-
-		if lr.reads >= lateRowsReads {
-			continue
-		}
-
-		awaiting[id] = struct{}{}
-
-		if !now.Before(lr.due) {
-			due = append(due, id)
-		}
-	}
-
-	r.late = late
-
-	sortDue(due, late)
-
-	if len(due) > lateRowsBatch {
-		due = due[:lateRowsBatch]
-	}
-
-	if len(due) > 0 && r.lockLoad(ctx) {
-		r.fillLateRows(ctx, now, due, awaiting)
-		r.unlockLoad()
-	}
-
-	r.awaiting.Store(&awaiting)
-}
-
-// sortDue orders due oldest due first, then by block ID, so blocks whose reads keep failing, which
-// move back on each failure, do not hold the batch from the rest.
-func sortDue(due []uint32, late map[uint32]*lateRead) {
-	slices.SortFunc(due, func(a, b uint32) int {
-		if c := late[a].due.Compare(late[b].due); c != 0 {
-			return c
-		}
-
-		return cmp.Compare(a, b)
-	})
-}
-
-// fillLateRows re-reads the rows of each block in due, all within one readTimeout, and gives the
-// index those it finds, taking a block that got rows, or has had its last re-read, out of awaiting.
-// A read that fails is not counted, and is tried again a second later, behind the blocks due before
-// it. The caller holds the load token.
-func (r *Reader) fillLateRows(ctx context.Context, now time.Time, due []uint32, awaiting map[uint32]struct{}) {
-	idx := r.idx.Load()
-	filled := false
-
-	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
-	defer cancel()
-
-	for _, id := range due {
-		rows, err := r.source.LaneMapRows(readCtx, id)
-		if err != nil {
-			prometheusLaneReaderLoads.WithLabelValues("error").Inc()
-
-			r.late[id].due = now.Add(lateRowsFirstWait)
-
-			continue
-		}
-
-		prometheusLaneReaderLoads.WithLabelValues("ok").Inc()
-
-		lr := r.late[id]
-		lr.reads++
-		lr.due = now.Add(lateRowsFirstWait << lr.reads)
-
-		if lr.reads >= lateRowsReads {
-			delete(awaiting, id)
-		}
-
-		got, err := idx.FillRows(id, rows)
-		if err != nil {
-			r.logger.Warnf("[lanereader] block %d's rows, read again after it was loaded without any, do not load: %v", id, err)
-
-			continue
-		}
-
-		if got {
-			filled = true
-
-			delete(awaiting, id)
-			delete(r.late, id)
-			prometheusLaneReaderLateRows.Inc()
-		}
-	}
-
-	if filled {
-		idx.Publish()
-	}
-}
-
 // noteMinedWrite records whether today's mined write of the best block has finished, reading its
 // mined_set flag every poll: a block's rows commit with it, today's mined state lands seconds
 // later, and a reorg or an invalidation can clear the flag again. A failed read, or a write still
@@ -484,6 +347,8 @@ func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 	if err == nil && meta == nil {
 		err = errors.NewProcessingError("the blockchain service returned no metadata for block %s", best.String())
 	}
+
+	r.bestMined = err == nil && meta.MinedSet
 
 	switch {
 	case err != nil:
@@ -539,6 +404,7 @@ func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string)
 	}
 
 	idx := lane.NewIndex(r.settleDepth)
+	r.rowsDue = nil
 
 	if err = r.load(ctx, idx, headers, metas); err != nil {
 		return err
@@ -670,9 +536,63 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 		if err := idx.AddBlock(b, rows[i]); err != nil {
 			return err
 		}
+
+		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 1 {
+			if r.rowsDue == nil {
+				r.rowsDue = map[uint32]struct{}{}
+			}
+
+			r.rowsDue[metas[i].ID] = struct{}{}
+		}
 	}
 
 	return nil
+}
+
+// rereadRows reads once the rows of each block in rowsDue, after a poll found the best block
+// mined, and gives the index those it finds (Index.FillRows): by then the mined step of each such
+// block below it has inserted its rows, or found none to insert. A read that fails keeps the block
+// for the next poll. Rows that land later still are read at the next rebuild.
+func (r *Reader) rereadRows(ctx context.Context) {
+	if !r.bestMined || len(r.rowsDue) == 0 || !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	idx := r.idx.Load()
+	filled := false
+
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	for id := range r.rowsDue {
+		rows, err := r.source.LaneMapRows(readCtx, id)
+		if err != nil {
+			prometheusLaneReaderLoads.WithLabelValues("error").Inc()
+
+			continue
+		}
+
+		prometheusLaneReaderLoads.WithLabelValues("ok").Inc()
+		delete(r.rowsDue, id)
+
+		got, err := idx.FillRows(id, rows)
+		if err != nil {
+			r.logger.Warnf("[lanereader] block %d's rows, read again after it was loaded without any, do not load: %v", id, err)
+
+			continue
+		}
+
+		if got {
+			filled = true
+
+			prometheusLaneReaderLateRows.Inc()
+		}
+	}
+
+	if filled {
+		idx.Publish()
+	}
 }
 
 // prepare loads the ancestry of block hash, which must be stored, into the index and returns the

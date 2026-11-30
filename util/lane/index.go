@@ -408,10 +408,8 @@ type IndexSnapshot struct {
 	forkHeights map[uint32]struct{}
 	// mainNoRows counts the loaded main-chain blocks with no rows.
 	mainNoRows int
-	// awaitingRows are the loaded blocks with no rows that are not folded (AwaitingRows).
-	awaitingRows []uint32
-	stats        IndexStats
-	mainView     *ChainView
+	stats      IndexStats
+	mainView   *ChainView
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -470,10 +468,6 @@ func (s *IndexSnapshot) Block(id uint32) (BlockState, uint32) {
 
 	return BlockHasRows, b.height
 }
-
-// AwaitingRows are the loaded blocks the index holds no rows for and has not folded, which
-// FillRows can still give rows. A block of only its coinbase is never one: it has no rows by rule.
-func (s *IndexSnapshot) AwaitingRows() []uint32 { return s.awaitingRows }
 
 // MainBlockAt is the loaded main-chain block at height, if any.
 func (s *IndexSnapshot) MainBlockAt(height uint32) (uint32, bool) {
@@ -1227,10 +1221,6 @@ func (x *Index) publish() {
 			s.forkHeights[b.Height] = struct{}{}
 		case onMain && !b.hasRows:
 			s.mainNoRows++
-		}
-
-		if !b.hasRows && !b.folded {
-			s.awaitingRows = append(s.awaitingRows, id)
 		}
 	}
 
