@@ -13,9 +13,10 @@ import (
 // not in each service, because the subtree writers, block validation and the blockchain store all
 // report into the same series.
 
-// Gate stages: building a block's rows from its subtrees' bitmaps, in the block's writer, and in
-// the blockchain store checking them in memory before the block's database transaction begins,
-// then inserting them inside it. Their sum is a block's gate time.
+// Gate stages: build is the mined step merging a block's lane bitmaps files into rows, observed
+// for every block under peer; insert is observed only when the blockchain store inserts rows inside
+// the block's own database transaction. A block whose rows the mined step inserts has no insert
+// observation, so the two do not sum to its gate time.
 const (
 	GateStageBuild  = "build"
 	GateStageInsert = "insert"
@@ -26,11 +27,11 @@ const (
 	// MissingBitmapsAbsent: a subtree of a block has no lane bitmaps file when the mined step reads
 	// it.
 	MissingBitmapsAbsent = "absent"
-	// MissingBitmapsUnreadable: a subtree's lane bitmaps file could not be read or decoded (peers'
-	// blocks only).
+	// MissingBitmapsUnreadable: a subtree's lane bitmaps file could not be read or decoded, for any
+	// block the mined step reads, this node's own included.
 	MissingBitmapsUnreadable = "unreadable"
-	// MissingBitmapsTimedOut: reading a peer block's lane bitmaps files ran past its deadline or was
-	// cancelled (peers' blocks only).
+	// MissingBitmapsTimedOut: reading a block's lane bitmaps files ran past its deadline or was
+	// cancelled, for any block the mined step reads, this node's own included.
 	MissingBitmapsTimedOut = "timed_out"
 	// MissingBitmapsWriteFailed: a subtree's lane bitmaps file could not be encoded or written, by
 	// subtree validation (block peer) or block assembly (block own), or block assembly had no

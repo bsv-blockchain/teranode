@@ -32,8 +32,9 @@ func laneMapRowsToProto(rows []lane.MapRow) []*blockchain_api.LaneMapRow {
 	return out
 }
 
-// laneMapRowsFromProto reads a block's lane map rows off AddBlock. It checks only that each field
-// fits; the store checks the rows themselves before it inserts them.
+// laneMapRowsFromProto decodes lane map rows from an InsertLaneMapRows request or a GetLaneMapRows
+// response. It checks only that each field fits; the store checks the rows themselves before it
+// inserts them.
 func laneMapRowsFromProto(rows []*blockchain_api.LaneMapRow) ([]lane.MapRow, error) {
 	if len(rows) == 0 {
 		return nil, nil
