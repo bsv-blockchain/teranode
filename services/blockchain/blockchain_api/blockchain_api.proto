@@ -121,13 +121,13 @@ service BlockchainAPI {
   // A lease that is closed is answered with closed set, not an error, and the holder opens a new one.
   rpc RenewLaneLease(RenewLaneLeaseRequest) returns (RenewLaneLeaseResponse) {}
 
-  // ReleaseLaneLease closes a lane lease cleanly and records the highest position its holder gave out that may carry a record (positions at the top that came back unwritten are left out).
+  // ReleaseLaneLease closes a lane lease cleanly and records the highest position its holder gave out.
   rpc ReleaseLaneLease(ReleaseLaneLeaseRequest) returns (ReleaseLaneLeaseResponse) {}
 
   // GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
   rpc GetLaneMapRows(GetLaneMapRowsRequest) returns (GetLaneMapRowsResponse) {}
 
-  // GetLaneCapGrants returns, for each lane with one, the first grant handed out at or above a height (block assembly's restart window, utxostore_laneMigration shadow).
+  // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
   // GetBestBlockHeader retrieves the header of the current best block.
@@ -310,20 +310,20 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneCapGrantsRequest names the height the grants must be handed out at or above.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out.
 message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }
 
-// LaneCapGrant is one lane's first grant handed out at or above the requested height.
+// LaneCapGrant is where one lane's positions older than the requested height end, while the chain tip does not fall (lane.CapGrant).
 message LaneCapGrant {
   uint32 lane = 1;
-  uint64 first = 2;          // the grant's first position in the lane, unpacked
-  uint32 height = 3;         // the chain tip recorded with the grant
-  int64 handed_at_nanos = 4; // when the grant was recorded, Unix nanoseconds on the database's clock
+  uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 1, the lowest position, when the lane has no cap grant, which caps nothing
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when the lane has no cap grant
+  int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 
-// GetLaneCapGrantsResponse holds one grant per lane that has one, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.
 message GetLaneCapGrantsResponse {
   repeated LaneCapGrant grants = 1;
 }
@@ -1283,8 +1283,9 @@ message RenewLaneLeaseRequest {
   uint32 lane = 2;
   uint64 rate = 3;                // Positions taken per second, as the holder measured it
   bool want_grant = 4;            // Asks for the next grant
-  uint64 settles_first = 5;       // With want_grant: first position of the most recent grant the holder has left and not yet reported (an older one may follow on a later request or the release); 0 for none
-  uint64 settles_last_taken = 6;  // Its final number: its last position if used up, else the highest taken, lowered past positions at the top that came back unwritten. 0 with settles_first set when every position the grant gave out came back
+  reserved 5, 6;
+  reserved "settles_first", "settles_last_taken";
+  uint64 current_last = 7;        // With want_grant: last position of the holder's current grant. A newest hand-out of this lease starting right after it is returned, not a new one
 }
 
 // RenewLaneLeaseResponse answers a renewal. closed means the lease is closed and nothing was recorded.
@@ -1299,9 +1300,10 @@ message RenewLaneLeaseResponse {
 message ReleaseLaneLeaseRequest {
   bytes lease_id = 1;
   uint32 lane = 2;
-  uint64 last_taken = 3;          // Highest position this lease gave out that may carry a record: positions at the top that came back unwritten are left out; 0 when this lease gave none out or every one of them came back
-  uint64 settles_first = 4;
-  uint64 settles_last_taken = 5;
+  uint64 last_taken = 3;          // Highest position this lease gave out; 0 when it gave none out
+  reserved 4, 5;
+  reserved "settles_first", "settles_last_taken";
+  bool handover = 6;              // The lane's next lease may start right after last_taken, or at this lease's first position when last_taken is 0. An older build sends false, and the next lease starts above the lane's newest grant
 }
 
 // ReleaseLaneLeaseResponse answers a release.
