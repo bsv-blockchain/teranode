@@ -55,9 +55,11 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		name    string
 		peers   []*p2p.PeerInfo
 		failSet error
-		// stored is a same-root list with one node too many, already in the store unvalidated.
-		stored  bool
-		wantErr bool
+		// stored is a same-root list with one node too many, already in the store unvalidated;
+		// replaced is the same list written over the one recovery stores.
+		stored   bool
+		replaced bool
+		wantErr  bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
 		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
@@ -70,6 +72,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a peer behind a poisoned cache is asked again past the cache", peers: []*p2p.PeerInfo{poisoned}},
 		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
 		{name: "a stored list with the last node repeated is dropped and fetched again", peers: []*p2p.PeerInfo{good}, stored: true},
+		{name: "a list replaced after recovery stores it is dropped and fetched again", peers: []*p2p.PeerInfo{good}, replaced: true},
 	}
 
 	for _, tt := range tests {
@@ -103,7 +106,9 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			requireSameRoot(t, repeated, subtreeHash)
 			requireSameRoot(t, zeroNode, subtreeHash)
 
-			if tt.stored {
+			var paddedBytes []byte
+
+			if tt.stored || tt.replaced {
 				paddedList, parseErr := subtreepkg.NewIncompleteTreeByLeafCount(len(repeated) / chainhash.HashSize)
 				require.NoError(t, parseErr)
 				require.NoError(t, paddedList.AddCoinbaseNode())
@@ -114,8 +119,12 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 					require.NoError(t, paddedList.AddNode(*hash, 0, 0))
 				}
 
-				paddedBytes, serErr := paddedList.Serialize()
+				var serErr error
+				paddedBytes, serErr = paddedList.Serialize()
 				require.NoError(t, serErr)
+			}
+
+			if tt.stored {
 				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, paddedBytes))
 			}
 
@@ -147,6 +156,9 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			bestHeight.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
 
 			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}, failSet: tt.failSet}
+			if tt.replaced {
+				recording.replaceWith = paddedBytes
+			}
 			p2pClient := &maliciousPeerP2PClient{subtreeAttributionP2PClient: &subtreeAttributionP2PClient{peers: tt.peers}, malicious: malicious.ID}
 			// Wired as in production, so a strike would reach the peer client.
 			f.bv.p2pClient = p2pClient
@@ -273,6 +285,9 @@ type deleteAtRecordingStore struct {
 
 	// failSet, when set, is what every Set returns instead of writing.
 	failSet error
+
+	// replaceWith, when set, overwrites the first subtree list Set writes, as another writer could.
+	replaceWith []byte
 }
 
 func (s *deleteAtRecordingStore) record(fileType fileformat.FileType, opts []options.FileOption) {
@@ -289,7 +304,17 @@ func (s *deleteAtRecordingStore) Set(ctx context.Context, key []byte, fileType f
 
 	s.record(fileType, opts)
 
-	return s.Store.Set(ctx, key, fileType, value, opts...)
+	if err := s.Store.Set(ctx, key, fileType, value, opts...); err != nil {
+		return err
+	}
+
+	if fileType == fileformat.FileTypeSubtreeToCheck && s.replaceWith != nil {
+		value, s.replaceWith = s.replaceWith, nil
+
+		return s.Store.Set(ctx, key, fileType, value, options.WithAllowOverwrite(true))
+	}
+
+	return nil
 }
 
 func (s *deleteAtRecordingStore) SetFromReader(ctx context.Context, key []byte, fileType fileformat.FileType, reader io.ReadCloser, opts ...options.FileOption) error {

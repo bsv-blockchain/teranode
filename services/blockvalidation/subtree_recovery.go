@@ -23,6 +23,9 @@ type subtreeRecovery interface {
 	fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error
 }
 
+// maxSubtreeRecoveries is how many times one setMined attempt fetches subtrees and loads them again.
+const maxSubtreeRecoveries = 3
+
 // recoverMissingSubtrees fetches from a peer each of the block's subtrees that is in the subtree
 // store under neither FileTypeSubtree nor FileTypeSubtreeToCheck. txCount is the block's stored
 // transaction count, which fixes how many nodes each subtree has.
