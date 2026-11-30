@@ -613,6 +613,12 @@ func TestSeeder_SkipUTXOs_DoesNotLookForTheUTXOSet(t *testing.T) {
 
 	tSettings.BlockChain.StoreURL = chainURL
 
+	// The blockchain store's Close does not wait for its startup rebuild, which can still
+	// write a SQLite file, so this folder is removed without failing on a late file.
+	tSettings.DataFolder, err = os.MkdirTemp("", "seeder-headers-only-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(tSettings.DataFolder) })
+
 	genesis, err := newTestBlockchainStore(t).GetBlockByID(ctx, 0)
 	require.NoError(t, err)
 
@@ -649,6 +655,8 @@ func TestSeeder_SkipUTXOs_DoesNotLookForTheUTXOSet(t *testing.T) {
 
 	chain, err := blockchain.NewStore(ulogger.TestLogger{}, chainURL, tSettings)
 	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = chain.Close(ctx) })
 
 	stored, err := chain.GetBlockByID(ctx, 1)
 	require.NoError(t, err)
