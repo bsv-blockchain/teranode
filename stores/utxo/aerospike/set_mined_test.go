@@ -106,8 +106,6 @@ func isBatchWrite(r aerospike.BatchRecordIfc) bool {
 // TestReadExtraRecordCounts checks that a transaction comes back only with extra
 // records or a `creating` master, and that a missing master is skipped quietly.
 func TestReadExtraRecordCounts(t *testing.T) {
-	t.Parallel()
-
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -421,7 +419,39 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		}
 
 		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, master: true}}))
-		require.Equal(t, []string{"[clearLockedOnRecordsMulti][" + txHash.String() + "] extra records 1-3 are missing, so the master keeps its creating bin"}, warnings.Lines())
+
+		// The store's own goroutines log too; keep this function's lines.
+		var lines []string
+
+		for _, line := range warnings.Lines() {
+			if strings.HasPrefix(line, "[clearLockedOnRecordsMulti]") {
+				lines = append(lines, line)
+			}
+		}
+
+		require.Equal(t, []string{"[clearLockedOnRecordsMulti][" + txHash.String() + "] extra records 1-3 are missing, so the master keeps its creating bin"}, lines)
+	})
+
+	t.Run("a failed batch with no record errors clears no master", func(t *testing.T) {
+		first := create(t, 6, true)
+		second := create(t, 6, true)
+
+		// The writes happen, but a node failure leaves no per-record error to read.
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if err := client.BatchOperate(policy, records); err != nil {
+				return err
+			}
+
+			return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+		}
+
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: first, childCount: 1, master: true}, {txID: second, childCount: 1, master: true}})
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, "failed to clear locked flag")
+		require.True(t, hasCreating(t, client, store, first, 0), "the first master must keep creating")
+		require.True(t, hasCreating(t, client, store, second, 0), "the second master must keep creating")
 	})
 
 	t.Run("a one-record batch that fails whole still names its record", func(t *testing.T) {
@@ -452,6 +482,41 @@ func TestFailedClearsError(t *testing.T) {
 	timeout := &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 	busy := &aerospike.AerospikeError{ResultCode: types.KEY_BUSY}
 	tx := &chainhash.Hash{0x01}
+
+	t.Run("a record named twice is counted once", func(t *testing.T) {
+		store := newTestStoreForGet(t)
+
+		err := store.failedClearsError([]failedClear{{tx, 1, timeout}, {tx, 1, timeout}})
+		require.ErrorContains(t, err, "failed to clear 1 records: "+tx.String()+" records 1 (ResultCode: TIMEOUT)")
+	})
+
+	t.Run("missing record warnings cap ranges and transactions", func(t *testing.T) {
+		store := newTestStoreForGet(t)
+		warnings := &warnCapture{}
+		store.logger = warnings
+
+		items := make([]lockClearItem, 12)
+		missing := make(map[int][]uint32, 12)
+
+		for n := range items {
+			items[n] = lockClearItem{txID: &chainhash.Hash{byte(n + 1)}, childCount: 1, master: true}
+			missing[n] = []uint32{1}
+		}
+
+		// 101 scattered records on the first transaction: 101 ranges, 50 named.
+		missing[0] = nil
+		for idx := uint32(1); idx <= 201; idx += 2 {
+			missing[0] = append(missing[0], idx)
+		}
+
+		store.warnMissingExtraRecords(items, missing)
+
+		lines := warnings.Lines()
+		require.Len(t, lines, 11)
+		require.Contains(t, lines[0], ",99 and 51 more ranges are missing")
+		require.Equal(t, "[clearLockedOnRecordsMulti] 2 more transactions have missing extra records and keep creating on their master: "+
+			items[10].txID.String()+"; "+items[11].txID.String()+" (and 0 not named)", lines[10])
+	})
 
 	t.Run("ranges per result code", func(t *testing.T) {
 		store := newTestStoreForGet(t)

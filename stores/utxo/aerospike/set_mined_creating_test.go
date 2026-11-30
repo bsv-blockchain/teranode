@@ -161,10 +161,9 @@ func TestSetMinedMultiClearsCreatingOnExtraRecords(t *testing.T) {
 	}
 }
 
-// TestSetMinedMultiReMineWithAMissingExtraRecord: on the expression path, a
-// same-block re-mine of a transaction with a missing extra record keeps
-// `creating` on the master and fails on every retry, because SetLocked cannot
-// unlock the missing record.
+// TestSetMinedMultiReMineWithAMissingExtraRecord: an expressions re-mine of a
+// transaction with a missing extra record keeps `creating` on the master and
+// fails on every retry, because SetLocked cannot unlock the missing record.
 func TestSetMinedMultiReMineWithAMissingExtraRecord(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")

@@ -787,10 +787,9 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 
 	if len(childRecords) > 0 {
 		// A top-level error leaves the outcome of some records unknown, so no master
-		// is cleared. The records are still read below: a node that holds one record
-		// of the batch runs it as a single command, which returns that record's
-		// failure here as well as on the record. KEY_NOT_FOUND comes back on the
-		// record only.
+		// is cleared. Each record's own error is still read below: a batch of one
+		// record runs as a single command, which returns that record's failure here
+		// as well as on the record. A failed node can leave its records with no error.
 		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), childRecords); err != nil {
 			otherErrs = append(otherErrs, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag", err))
 
@@ -948,9 +947,15 @@ func (s *Store) failedClearsError(failed []failedClear) error {
 		}
 	}
 
+	// A transaction listed twice fails the same record twice; count it once.
+	records := make(map[failedClearKey]struct{}, len(failed))
+	for _, f := range failed {
+		records[failedClearKey{txID: *f.txID, idx: f.idx}] = struct{}{}
+	}
+
 	named, rest := packClearPieces(pieces)
 	if len(rest) == 0 {
-		return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear %d records: %s", len(failed), named)
+		return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear %d records: %s", len(records), named)
 	}
 
 	omitted := len(rest)
@@ -962,12 +967,22 @@ func (s *Store) failedClearsError(failed []failedClear) error {
 		s.logger.Warnf("[clearLockedOnRecordsMulti] failed clears not named in the returned error: %s", line)
 	}
 
-	return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear %d records: %s; and %d more pieces, logged as warnings", len(failed), named, omitted)
+	return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear %d records: %s; and %d more pieces, logged as warnings", len(records), named, omitted)
+}
+
+// failedClearKey is one record of one transaction.
+type failedClearKey struct {
+	txID chainhash.Hash
+	idx  uint32
 }
 
 // packClearPieces joins pieces until the next one would pass maxClearErrorBytes,
 // always taking at least one, and returns the pieces it did not take.
 func packClearPieces(pieces []string) (string, []string) {
+	if len(pieces) == 0 {
+		return "", nil
+	}
+
 	size := len(pieces[0])
 	n := 1
 
@@ -996,7 +1011,17 @@ func (s *Store) warnMissingExtraRecords(items []lockClearItem, missing map[int][
 		}
 
 		if logged == maxMissingWarnings {
-			s.logger.Warnf("[clearLockedOnRecordsMulti] %d more transactions have missing extra records and keep creating on their master", len(missing)-logged)
+			var rest []string
+
+			for m := n; m < len(items); m++ {
+				if _, ok := missing[m]; ok {
+					rest = append(rest, items[m].txID.String())
+				}
+			}
+
+			named, unnamed := packClearPieces(rest)
+			s.logger.Warnf("[clearLockedOnRecordsMulti] %d more transactions have missing extra records and keep creating on their master: %s (and %d not named)", len(rest), named, len(unnamed))
+
 			return
 		}
 
@@ -1052,9 +1077,11 @@ func clearFailureReason(err error) string {
 		return "ResultCode: " + aErr.ResultCode.String()
 	}
 
-	if text := err.Error(); len(text) > maxClearReasonBytes {
-		return text[:maxClearReasonBytes] + "..."
+	text := strings.ReplaceAll(err.Error(), "\n", " ")
+	if len(text) > maxClearReasonBytes {
+		// Drop a rune the cut splits, so the reason stays valid UTF-8.
+		return strings.ToValidUTF8(text[:maxClearReasonBytes], "") + "..."
 	}
 
-	return err.Error()
+	return text
 }
