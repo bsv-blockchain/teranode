@@ -663,8 +663,9 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			// At off, or at shadow once every seeded row is written, a nil tip
 			// leaves any existing BlockAssembler checkpoint untouched. At shadow
 			// with the seed's rows not all written, the tip comes back with its
-			// lanes: the caller writes the rows and then this tip's checkpoint,
-			// replacing an existing one at or below the tip. A seed made at off left records no row
+			// lanes: the caller reads the stored checkpoint, stopping if it cannot, then
+			// writes the rows and this tip's checkpoint, replacing an existing one at or
+			// below the tip. A seed made at off left records no row
 			// can name, so at shadow it is refused.
 			logger.Errorf("lastProcessed.dat exists, skipping UTXOs")
 

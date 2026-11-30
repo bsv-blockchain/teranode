@@ -382,8 +382,9 @@ func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSett
 // it also records every row written. Otherwise, as after a forced re-run that stopped before its
 // rows over an earlier checkpoint, the UTXO store must hold the file's first records at the grant's
 // positions: a grant alone proves nothing, because a seed refused after taking one leaves it
-// recorded. It then returns the tip with the lanes, and the caller writes the rows and then this
-// tip's checkpoint, unless a BlockAssembler checkpoint is already above the tip, which it keeps. A
+// recorded. It then returns the tip with the lanes. The caller reads the stored BlockAssembler
+// checkpoint first: one it cannot read or decode stops the run before any write; otherwise it writes
+// the rows, then this tip's checkpoint unless the stored one is above the tip, which it keeps. A
 // done seed returns nil.
 func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, store blockchain.Store, utxoFile string) (*utxoSetTip, error) {
 	tip, err := readUTXOSetTip(utxoFile)
@@ -420,7 +421,7 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 		return nil, err
 	}
 
-	logger.Warnf("[seeder lanes] the seed of %s is imported but its rows are not all written; writing them, and its checkpoint unless the stored one is above the tip", tip.hash.String())
+	logger.Warnf("[seeder lanes] the seed of %s is imported but its rows are not all written; once the stored checkpoint reads, writing them, and its checkpoint unless the stored one is above the tip", tip.hash.String())
 
 	tip.rowsOnly = true
 
