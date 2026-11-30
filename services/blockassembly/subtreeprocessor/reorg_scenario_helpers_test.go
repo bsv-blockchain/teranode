@@ -160,6 +160,9 @@ type reorgScenarioConfig struct {
 	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
 	reorgStoreDeadline time.Duration
 
+	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
+	mmapDir string
+
 	// storeConsumer, when set, answers every store request in place of the default listener,
 	// which answers ErrChan and Result as stored.
 	storeConsumer func(req NewSubtreeRequest)
@@ -1070,6 +1073,10 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 
 	if sc.cfg.storedSet != nil {
 		opts = append(opts, WithStoredSet(sc.cfg.storedSet))
+	}
+
+	if sc.cfg.mmapDir != "" {
+		opts = append(opts, WithMmapDir(sc.cfg.mmapDir))
 	}
 
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
