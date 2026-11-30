@@ -191,6 +191,7 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 				next.blockchainClient, next.subtreeStore = f.client, subtrees
 
 				withoutPosition := laneTxsWithoutPosition(t)
+				failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
 				outcomes := next.recoverLaneRows(context.Background())
 
 				require.Equal(t, c.reads, store.calls.Load(), "reads of record positions")
@@ -202,6 +203,13 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 				}
 
 				require.Equal(t, withoutPosition+wantWithout, laneTxsWithoutPosition(t), "records counted without a position")
+
+				wantFailures := 0.0
+				if outcomes[laneRecoverFailed] > 0 {
+					wantFailures = 1
+				}
+
+				require.Equal(t, failures+wantFailures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer), "a failed block is counted, and only that")
 				require.Equal(t, takes, f.source.next.Load(), "the start-up pass takes no position")
 				require.Equal(t, positions, recordPositions(t, f), "no record's position changes")
 

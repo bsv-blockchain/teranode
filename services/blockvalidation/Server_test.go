@@ -1265,8 +1265,8 @@ func Test_Start_FSMTransitionError(t *testing.T) {
 	mockBlockchainClient.AssertExpectations(t)
 }
 
-// At shadow the start-up lane-row pass runs before the FSM wait that starts the Kafka consumer, so
-// no block reaches this service while it runs.
+// At shadow the start-up lane-row pass runs before the gRPC server is ready and before the FSM wait
+// that starts the Kafka consumer, so no block reaches this service while it runs.
 func Test_Start_RecoversLaneRowsBeforeTheConsumer(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
@@ -1274,8 +1274,19 @@ func Test_Start_RecoversLaneRowsBeforeTheConsumer(t *testing.T) {
 
 	var order []string
 
+	readyCh := make(chan struct{})
+
 	mockBlockchainClient := &blockchain.Mock{}
-	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) { order = append(order, "lane rows") }).
+	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) {
+		// A gRPC server started beside the pass registers within this wait.
+		select {
+		case <-readyCh:
+			order = append(order, "grpc ready")
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		order = append(order, "lane rows")
+	}).
 		Return(nil, nil, errors.NewServiceError("no best block"))
 	mockBlockchainClient.On("WaitUntilFSMTransitionFromIdleState", mock.Anything).Run(func(mock.Arguments) { order = append(order, "fsm wait") }).
 		Return(errors.NewServiceError("FSM not ready"))
@@ -1289,7 +1300,7 @@ func Test_Start_RecoversLaneRowsBeforeTheConsumer(t *testing.T) {
 		blockValidation:  &BlockValidation{logger: logger, settings: tSettings, blockchainClient: mockBlockchainClient},
 	}
 
-	require.Error(t, server.Start(context.Background(), make(chan struct{})))
+	require.Error(t, server.Start(context.Background(), readyCh))
 	require.Equal(t, []string{"lane rows", "fsm wait"}, order)
 	mockBlockchainClient.AssertExpectations(t)
 }

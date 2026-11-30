@@ -40,7 +40,8 @@ const (
 	// for good. A record without a position is different: it never gains one, and quick validation
 	// leaves it out of the rows too.
 	laneRecoverMissing = "missing_records"
-	// laneRecoverFailed: a read or the insert failed.
+	// laneRecoverFailed: a read or the insert failed, counted in
+	// teranode_lane_row_insert_failures_total as quick validation's own failures are.
 	laneRecoverFailed = "failed"
 )
 
@@ -59,6 +60,7 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 
 	best, _, err := u.blockchainClient.GetBestBlockHeader(ctx)
 	if err != nil {
+		lane.CountRowInsertFailure(lane.BlockPeer)
 		u.logger.Warnf("[recoverLaneRows] not checking recent blocks for lane map rows: reading the best block: %v", err)
 
 		return outcomes
@@ -66,6 +68,7 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 
 	headers, metas, err := u.blockchainClient.GetBlockHeaders(ctx, best.Hash(), lanereader.StartBlocks)
 	if err != nil || len(headers) != len(metas) {
+		lane.CountRowInsertFailure(lane.BlockPeer)
 		u.logger.Warnf("[recoverLaneRows] not checking recent blocks for lane map rows: reading %d headers from %s: %d headers, %d metas, %v",
 			lanereader.StartBlocks, best.Hash().String(), len(headers), len(metas), err)
 
@@ -85,6 +88,7 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 		rows, err := u.blockchainClient.LaneMapRows(ctx, metas[i].ID)
 		if err != nil {
 			outcomes[laneRecoverFailed]++
+			lane.CountRowInsertFailure(lane.BlockPeer)
 			u.logger.Warnf("[recoverLaneRows][%s] reading the block's lane map rows: %v", header.Hash().String(), err)
 
 			continue
@@ -96,6 +100,10 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 
 		outcome, err := u.recoverBlockLaneRows(ctx, header.Hash())
 		outcomes[outcome]++
+
+		if outcome == laneRecoverFailed {
+			lane.CountRowInsertFailure(lane.BlockPeer)
+		}
 
 		if err != nil {
 			u.logger.Warnf("[recoverLaneRows][%s] the block stays without lane map rows (%s): %v", header.Hash().String(), outcome, err)
