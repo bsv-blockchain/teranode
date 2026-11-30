@@ -781,8 +781,8 @@ func TestStoreQueue_AFailedStoreRecoveredByTheWatchAnnouncesOnce(t *testing.T) {
 		"a later store has no outstanding announcement duty")
 }
 
-// A request dropped while the reorg waits for it is sent again, once. With no deadline a store never
-// fails the reorg; with one, the deadline still applies.
+// A request dropped while the reorg waits for it is sent again, once. With no deadline a failed
+// subtree write sent to retry does not fail the reorg; with one, the deadline still applies.
 func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
 	for name, deadline := range map[string]time.Duration{"no deadline": 0, "deadline": 5 * time.Second} {
 		t.Run(name, func(t *testing.T) {
@@ -829,6 +829,23 @@ func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A zero deadline still fails the reorg when the first store attempt reports an error before a
+// subtree write can enter retry, such as a failed retention update.
+func TestStoreQueue_AZeroDeadlineFailsOnFirstAttemptError(t *testing.T) {
+	q := NewStoreQueue(1 << 20)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	st := testQueueSubtree(t, 79)
+	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
+	q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
+
+	req, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	req.Answered(errors.NewStorageError("retention update failed"))
+
+	err := stp.awaitQueuedStores(t.Context(), "test", 0)
+	require.ErrorContains(t, err, "retention update failed")
 }
 
 // Retired, with its request still queued; its mapping is closed; a later push at the limit drops the
