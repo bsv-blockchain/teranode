@@ -680,7 +680,7 @@ func (x *LaneCapGrant) GetHandedAtNanos() int64 {
 	return 0
 }
 
-// GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane.
 type GetLaneCapGrantsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Grants        []*LaneCapGrant        `protobuf:"bytes,1,rep,name=grants,proto3" json:"grants,omitempty"`

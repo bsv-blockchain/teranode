@@ -33,8 +33,8 @@ import (
 // with fewer grants caps nothing, and every positioned record of a lane with no grant at all, or only
 // a seed's grant (lane.SeedHolderPrefix), is capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
 // lowest CapGrant.Height (utxoset) over the lanes returned. Those are the earliest time and lowest
-// height on a lane's cap grant and its newer grants, or on all its grants when it caps nothing, so a
-// lane that caps nothing can pull the window back too.
+// height on a lane's cap grant and its newer grants, or on all its grants other than a seed's when it
+// caps nothing, so a lane that caps nothing can pull the window back too.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read

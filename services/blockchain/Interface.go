@@ -116,7 +116,7 @@ type ClientI interface {
 	// shadow load them into their index.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
-	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)

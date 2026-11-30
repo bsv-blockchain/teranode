@@ -127,7 +127,7 @@ service BlockchainAPI {
   // GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
   rpc GetLaneMapRows(GetLaneMapRowsRequest) returns (GetLaneMapRowsResponse) {}
 
-  // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+  // GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
   // GetBestBlockHeader retrieves the header of the current best block.
@@ -320,7 +320,7 @@ message LaneCapGrant {
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 
-// GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane.
 message GetLaneCapGrantsResponse {
   repeated LaneCapGrant grants = 1;
 }
