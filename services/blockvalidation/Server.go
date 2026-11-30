@@ -2245,7 +2245,7 @@ func blockForQuickValidationRetry(block *model.Block) *model.Block {
 
 // quickValidateLegacyBlock quick-validates a legacy block and maps the result to the errors the
 // legacy caller's park reads. The unified route calls it, and so does a legacy block whose full
-// validation the store refused because quick validation holds the block's reservation.
+// validation the store refused because an id reservation for the block is held.
 func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Block, peerID, baseURL string) error {
 	hash := block.Hash()
 

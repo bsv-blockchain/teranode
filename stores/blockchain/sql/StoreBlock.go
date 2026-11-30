@@ -974,8 +974,8 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		}
 	}
 
-	// A block stored without an id while quick validation holds a reservation for its hash is
-	// refused, valid or invalid. See refuseUnfinishedQuickValidation.
+	// A block stored without an id while a reservation for its hash is visible and the block is not stored is refused, valid or
+	// invalid. See refuseUnfinishedQuickValidation.
 	if !useCustomID && !genesis {
 		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
 			return 0, 0, nil, false, 0, err
@@ -1238,9 +1238,9 @@ RETURNING id
 	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
 }
 
-// refuseUnfinishedQuickValidation refuses a block stored without an id while quick
-// validation holds an id reservation for its hash. Within teranode only quick validation takes a
-// reservation (the blockchain AssignBlockID RPC reserves any hash it is sent), and it writes every
+// refuseUnfinishedQuickValidation refuses a block stored without an id while a reservation for its
+// hash is visible and the block is not stored. The reservation may be one quick validation took, or
+// one the blockchain AssignBlockID RPC took for any hash it was sent. Quick validation writes every
 // record of the block, tagged with the reserved id, before it stores the block
 // under that id, which drops the reservation. So a reservation taken by quick validation means a
 // quick validation of this block started and has not committed, and it may have stopped part way, as a shutdown or a crash
@@ -1288,7 +1288,7 @@ func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *ch
 		return nil
 	}
 
-	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] quick validation holds an id reservation for this block and has not finished it", blockHash.String())
+	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] an id reservation for this block is held and the block is not stored", blockHash.String())
 }
 
 // checkBlockIDAboveParent refuses a block whose id is not above its parent's id.

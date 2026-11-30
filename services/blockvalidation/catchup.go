@@ -682,7 +682,7 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// subtree_writes_not_landed (a StorageError) under the generic
 			// local_storage_fault label. Putting it this early shadows nothing
 			// peer-attributable: both markers are set only around this node's own
-			// .subtree writes, AddBlock, its existence probe and the UTXO unlock, after
+			// .subtree writes, AddBlock and its existence probe, after
 			// the block's subtree processing and coinbase checks have passed.
 			if isBlockCommitted(*err) {
 				errorType = "local_block_maybe_committed"

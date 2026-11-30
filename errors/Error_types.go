@@ -301,15 +301,15 @@ func NewBlockIDOrderError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOCK_ID_ORDER, message, params...)
 }
 
-// ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block with while quick
-// validation holds its id reservation. Declared on its own so the aligned block above is left as
-// it is.
-var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "quick validation of the block has started and not finished")
+// ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block stored without an id
+// with, while an id reservation for its hash is visible and the block is not stored. Declared on
+// its own so the aligned block above is left as it is.
+var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "the block's id is reserved and the block is not stored")
 
 // NewBlockQuickValidationUnfinishedError creates a new error for a block stored without an id
-// while quick validation holds an id reservation for its hash. That run may have written only part
-// of the block's records, so StoreBlock leaves the block for quick validation to finish. Callers
-// match it with Is(err, ErrBlockQuickValidationUnfinished).
+// while an id reservation for its hash is visible and the block is not stored. Quick validation
+// takes one before it writes the block's records, and the AssignBlockID RPC can take one for any
+// hash. Callers match it with Is(err, ErrBlockQuickValidationUnfinished).
 func NewBlockQuickValidationUnfinishedError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, message, params...)
 }
