@@ -88,6 +88,20 @@ func (m *movedBackMarks) stillIn(txMap interface{ Exists(chainhash.Hash) bool },
 	return joinParts(parts)
 }
 
+// notMined returns those of hashes the moved-back blocks had and no moveForward block mined, in the
+// order given.
+func (m *movedBackMarks) notMined(hashes []chainhash.Hash) []chainhash.Hash {
+	var out []chainhash.Hash
+
+	for _, hash := range hashes {
+		if pos, ok := m.set.Find(hash); ok && m.mined[pos/64].Load()&(1<<(pos%64)) == 0 {
+			out = append(out, hash)
+		}
+	}
+
+	return out
+}
+
 // joinParts concatenates the per-partition lists, in partition order, into one slice sized exactly.
 func joinParts(parts [][]chainhash.Hash) []chainhash.Hash {
 	total := 0

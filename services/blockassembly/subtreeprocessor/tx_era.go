@@ -342,6 +342,14 @@ func (stp *SubtreeProcessor) clearStrandedHeld() {
 	stp.droppedMu.Unlock()
 }
 
+// strandedHeldHashes returns a copy of the held-back transactions this reorg's move-back dropped.
+func (stp *SubtreeProcessor) strandedHeldHashes() []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	return append([]chainhash.Hash(nil), stp.strandedHeld...)
+}
+
 // strandedHeldNotMined returns the held-back transactions dropped by the reorg's move-backs that no
 // moveForward block mined, so the reorg marks them not on the longest chain like the rest of the
 // moved-back transactions it keeps out of the template.
