@@ -977,12 +977,7 @@ func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 // In mmap mode a worker that cancels a stale request when it comes to it leaves the request's pin
 // for the processor to release after the request's callback, and the subtree is closed after that.
 func TestStoreQueue_ARequestCancelledAtDequeueReleasesItsPin(t *testing.T) {
-	q := NewStoreQueue(1 << 40)
-	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
-		stp.storeQueue = q
-		stp.mmapDir = t.TempDir()
-	})
-	addStoredPrefixTxs(t, stp, 8*5)
+	stp, q := newMmapQueueProcessor(t, 1<<40)
 
 	stp.precomputedMiningData.Store(nil)
 	stp.retireChainedSubtrees() // every request of the chain is stale now
