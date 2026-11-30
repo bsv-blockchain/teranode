@@ -1026,12 +1026,15 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 		name                string
 		queuedUnstored      bool
 		stored              bool
+		storedCheckFails    bool
 		optimisticallyAdded bool
 		wantSubtreeCheck    bool
+		wantErr             bool
 	}{
 		{name: "queued unstored and now stored is left alone", queuedUnstored: true, stored: true, wantSubtreeCheck: false},
 		{name: "queued unstored and still unstored is revalidated", queuedUnstored: true, stored: false, wantSubtreeCheck: true},
 		{name: "optimistic requeue of a stored block is revalidated", queuedUnstored: false, stored: true, optimisticallyAdded: true, wantSubtreeCheck: true},
+		{name: "queued unstored and the stored check fails stops without a subtree check", queuedUnstored: true, storedCheckFails: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -1044,12 +1047,22 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 			bv, block, _ := newCorruptRevalidationHarness(ctx, t, tt.stored)
 			defer bv.StopCaches()
 
+			if tt.storedCheckFails {
+				chain, isMock := bv.blockchainClient.(*blockchain.Mock)
+				require.True(t, isMock)
+
+				chain.ExpectedCalls = filterMockCalls(chain.ExpectedCalls, "GetBlockExists")
+				chain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, errors.NewServiceError("injected stored check failure"))
+			}
+
 			err := bv.reValidateBlock(ctx, revalidateBlockData{
 				block:               block,
 				baseURL:             "test",
 				queuedUnstored:      tt.queuedUnstored,
 				optimisticallyAdded: tt.optimisticallyAdded,
 			})
+
+			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
 
 			subtreeClient, ok := bv.subtreeValidationClient.(*subtreevalidation.MockSubtreeValidation)
 			require.True(t, ok)
@@ -1060,7 +1073,12 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, err)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
 			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 		})
 	}
@@ -1096,5 +1114,6 @@ func TestReValidateBlock_WaitsForTheBlockWriteGate(t *testing.T) {
 	holder()
 
 	_ = awaitResult(t, done, "the revalidation after the gate was released")
+	require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once reValidateBlock returns")
 	subtreeClient.AssertCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
