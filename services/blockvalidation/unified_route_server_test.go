@@ -759,8 +759,15 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				sent = blockForQuickValidationRetry(block)
 			}
 
+			producer := &SafeMockKafkaProducer{}
+			us.s.blockValidation.invalidBlockKafkaProducer = producer
+
 			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", tc.headerProven, sent)
 			us.subtreeValidation.AssertExpectations(t)
+
+			producer.Lock()
+			published := producer.publishCalled
+			producer.Unlock()
 
 			if tc.freshCopy {
 				require.NoError(t, err)
@@ -774,6 +781,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				_, meta, err := us.client.GetBlockHeader(ctx, block.Hash())
 				require.NoError(t, err)
 				require.False(t, meta.Invalid, "quick validation stores the block valid")
+				require.False(t, published, "a refused invalid store announces nothing")
 
 				return
 			}
@@ -787,6 +795,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errors.ErrBlockInvalid), "expected the coinbase check to reject, got %v", err)
+			require.True(t, published, "an invalid block stored under its id is announced")
 			require.Contains(t, err.Error(), "greater than the fees + block subsidy")
 		})
 	}

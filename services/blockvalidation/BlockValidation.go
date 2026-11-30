@@ -3111,7 +3111,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// condemn a hash on evidence about the delivery rather than about the block. A bound
 				// body IS the miner's committed body, so the record is correct and keeps its full
 				// body for RevalidateBlock to reconsider. The returned error class is unchanged
-				// either way.
+				// either way, except that a store refused because quick validation has not
+				// finished the block returns that refusal instead.
 				if !opts.IsRevalidation {
 					if bodyBoundToHeader {
 						if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
@@ -3405,17 +3406,18 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 // exists in the database. Calling AddBlock (INSERT) for an existing block will
 // fail with a duplicate key constraint violation.
 //
-// The store refuses the record while quick validation holds the block's id reservation, since the
-// verdict may come from what a cut quick validation left. That refusal is returned, and no invalid
-// notification is sent, so the caller returns it in place of its verdict and the block is retried.
+// The store refuses the record when the block carries no id and quick validation still holds its
+// id reservation, since the verdict may come from what a cut quick validation left; a block that
+// carries the id is stored under it. The refusal is returned and no invalid notification is sent,
+// so the caller returns it in place of its verdict and the block is retried.
 func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
 	// Store the block marked as invalid so we have a record of it. A block that
 	// already had an id reserved (quick validation, or legacy sync handing one
 	// over) may have transactions stamped with that id in the UTXO store, so the
-	// row must be written under it. Without WithID the store would allocate a
-	// fresh id and those transactions would point at an id with no blocks row.
+	// row must be written under it. Without WithID, a hash that still holds its
+	// reservation is refused; one with none gets a fresh id.
 	storeOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithInvalid(true)}
 	if block.ID != 0 {
 		storeOpts = append(storeOpts, blockchainoptions.WithID(uint64(block.ID)))
