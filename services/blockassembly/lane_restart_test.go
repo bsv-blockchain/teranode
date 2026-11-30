@@ -658,7 +658,7 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
 				tx(10, lane.Pack(1, 34), capAt.Add(-time.Minute)), // inside the margin: missed, not capped
-				tx(8, lane.Pack(1, 33), time.UnixMilli(0)), // no creation time: missed, not capped
+				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
