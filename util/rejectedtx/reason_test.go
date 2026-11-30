@@ -64,6 +64,20 @@ func TestReason(t *testing.T) {
 			want: "TX_INVALID/TX_POLICY: transaction fee is too low",
 		},
 		{
+			// validateInternal wraps every validateTransaction verdict in its own
+			// ProcessingError, so this is the shape the validator really publishes.
+			name: "validator breadcrumb leads the code list",
+			err:  errors.NewProcessingError("[Validate][%s] error validating transaction", "txid", errors.NewTxInvalidError("bad-txns-in-belowout")),
+			want: "PROCESSING/TX_INVALID: bad-txns-in-belowout",
+		},
+		{
+			name: "validator breadcrumb over the BDK policy shape",
+			err: errors.NewProcessingError("[Validate][%s] error validating transaction", "txid",
+				errors.NewTxInvalidError(DetailGoBDKInvalidTx,
+					errors.NewTxPolicyError("transaction fee is too low", errors.New(errors.ERR_TX_POLICY, "%s", inputShaped)))),
+			want: "PROCESSING/TX_INVALID/TX_POLICY: transaction fee is too low",
+		},
+		{
 			name: "a literal that merely contains an allowlisted string does not match",
 			err:  errors.NewTxInvalidError("bad-txns-in-belowout " + inputShaped),
 			want: "TX_INVALID",
