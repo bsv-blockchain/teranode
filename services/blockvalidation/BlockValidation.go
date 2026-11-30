@@ -122,7 +122,8 @@ type validationResult struct {
 }
 
 // validationDoneHooks run after a block's validation result is published: settle with the block
-// and its validation error, then wake once the block no longer counts as validating.
+// and its validation error, then wake once the attempt has settled. A caller still waiting on the
+// block keeps it counting as validating, and wakes the queue again when the last one leaves.
 type validationDoneHooks struct {
 	settle func(*chainhash.Hash, error)
 	wake   func()
@@ -2067,7 +2068,8 @@ func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
 
 // SetValidationDoneHooks sets the hooks run, on their own goroutine, each time a block's
 // validation result is published: settle with the block and the validation error, then wake once
-// the block no longer counts as validating. Either may be nil.
+// the attempt has settled. A caller still waiting on the block keeps it counting as validating,
+// and wakes the queue again when the last one leaves. Either may be nil.
 func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, error), wake func()) {
 	u.validationDoneHooks.Store(&validationDoneHooks{settle: settle, wake: wake})
 }
@@ -2160,9 +2162,9 @@ func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainh
 		result.mu.Unlock()
 		close(result.done)
 
-		// The entry is dropped only after settle, however long it takes: without the entry the
-		// block no longer counts as validating, and its children would be released before they
-		// have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
+		// The entry is dropped only after settle, however long it takes: without the entry, and
+		// with no caller waiting on it, the block no longer counts as validating, and its children
+		// would be released before they have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
 		// releases the children.
 		go func(err error) {
 			hooks := u.validationDoneHooks.Load()

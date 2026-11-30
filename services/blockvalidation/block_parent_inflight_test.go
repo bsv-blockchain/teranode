@@ -712,10 +712,20 @@ func TestRunOncePerBlock_SlowSettleOutlastsGrace(t *testing.T) {
 }
 
 // takeoverHoldLogger holds each caller of runOncePerBlock that is about to take over an attempt
-// that ended without a verdict, until the test closes the channel it sent on held.
+// that ended without a verdict, until the test closes the channel it sent on held. With holdWait
+// set, it also holds each caller that starts waiting on another attempt until holdWait is closed.
 type takeoverHoldLogger struct {
 	*onceWaitLogger
-	held chan chan struct{}
+	held     chan chan struct{}
+	holdWait chan struct{}
+}
+
+func (l *takeoverHoldLogger) Debugf(format string, args ...interface{}) {
+	l.onceWaitLogger.Debugf(format, args...)
+
+	if l.holdWait != nil && strings.Contains(format, "waiting for concurrent validation") {
+		<-l.holdWait
+	}
 }
 
 func (l *takeoverHoldLogger) Infof(format string, args ...interface{}) {
@@ -757,17 +767,40 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 				onceWaitLogger: &onceWaitLogger{Logger: ulogger.TestLogger{}, waits: make(chan struct{}, tt.waiters)},
 				held:           make(chan chan struct{}, 4),
 			}
+
+			// A waiter whose context ended is held before it reads the result, so the first
+			// attempt settles while it is still counted.
+			if tt.waiterCtxEnded {
+				logger.holdWait = make(chan struct{})
+			}
+
 			bv := &BlockValidation{logger: logger, blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
 
-			settleHold := make(chan struct{})
+			// Attempts that end without a verdict settle in turn: the first attempt, then the
+			// first takeover. A row can hold either settle hook open.
+			firstSettleHold := make(chan struct{})
 			if !tt.holdFirstSettle {
-				close(settleHold)
+				close(firstSettleHold)
 			}
+
+			takeoverSettleHold := make(chan struct{})
+			if !tt.firstTakeoverCancelled {
+				close(takeoverSettleHold)
+			}
+
+			var cancelledSettles atomic.Int32
 
 			wakes := make(chan bool, 64)
 			bv.SetValidationDoneHooks(func(_ *chainhash.Hash, err error) {
-				if err != nil {
-					<-settleHold
+				if err == nil {
+					return
+				}
+
+				switch cancelledSettles.Add(1) {
+				case 1:
+					<-firstSettleHold
+				case 2:
+					<-takeoverSettleHold
 				}
 			}, func() { wakes <- bv.IsValidating(parent) })
 
@@ -853,6 +886,11 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 				gateAwait(t, firstEntry.settled, "the first attempt to settle")
 			}
 
+			if tt.waiterCtxEnded {
+				require.True(t, nextWake("the first attempt settled"), "the children were released while a caller still waited")
+				close(logger.holdWait)
+			}
+
 			if tt.wantRuns > 0 {
 				holds := make([]chan struct{}, 0, tt.waiters)
 				for range tt.waiters {
@@ -865,7 +903,7 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 					require.NoError(t, awaitResult(t, waiterDone, "the takeover"))
 					remaining--
 
-					close(settleHold)
+					close(firstSettleHold)
 				case tt.firstTakeoverCancelled:
 					require.True(t, nextWake("the first attempt settled"), "the children were released before the waiter took over")
 					require.True(t, bv.IsValidating(parent))
@@ -873,12 +911,20 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 					close(holds[0])
 					require.Error(t, awaitResult(t, waiterDone, "the first takeover"))
 					remaining--
-					require.True(t, nextWake("the first takeover settled"), "the children were released before the second waiter took over")
-					require.True(t, bv.IsValidating(parent))
+
+					// The first takeover's entry stays until its settle hook returns, so the second
+					// waiter finds it, waits on it and reads its result.
+					takeover, ok := bv.blocksCurrentlyValidating.Get(*parent)
+					require.True(t, ok)
 
 					close(holds[1])
-					// It finds the first takeover's entry, waits on it and reads its result.
-					close(nextHold("the second waiter reading the first takeover's result"))
+					secondHold := nextHold("the second waiter reading the first takeover's result")
+
+					close(takeoverSettleHold)
+					gateAwait(t, takeover.settled, "the first takeover to settle")
+					require.True(t, bv.IsValidating(parent), "the children were released before the second waiter took over")
+
+					close(secondHold)
 				default:
 					require.True(t, nextWake("the first attempt settled"), "the children were released before the waiter took over")
 					require.True(t, bv.IsValidating(parent))
