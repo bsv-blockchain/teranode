@@ -1656,8 +1656,8 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 	return &blockchain_api.AssignBlockIDResponse{BlockId: id}, nil
 }
 
-// maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// maxLaneHolderBytes is the longest holder name a hand-out accepts. A hand-out keeps its holder in
+// lane_handout unless a handover replaces it untaken, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
@@ -1689,11 +1689,11 @@ func (b *Blockchain) RenewLaneLease(ctx context.Context, req *blockchain_api.Ren
 	}
 
 	res, err := renewLaneLease(ctx, b.store, b.settings, lane.Renewal{
-		Lease:     id,
-		Lane:      l,
-		Rate:      req.GetRate(),
-		WantGrant: req.GetWantGrant(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Lease:       id,
+		Lane:        l,
+		Rate:        req.GetRate(),
+		WantGrant:   req.GetWantGrant(),
+		CurrentLast: req.GetCurrentLast(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1718,7 +1718,7 @@ func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.R
 		Lease:     id,
 		Lane:      l,
 		LastTaken: req.GetLastTaken(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Handover:  req.GetHandover(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1742,8 +1742,9 @@ func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.Get
 	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
 }
 
-// GetLaneCapGrants returns, for each lane with one, the first grant handed out at or above a
-// height, for block assembly's restart dry run.
+// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
+// block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),
@@ -1829,7 +1830,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		Lane:          r.Lane,
 		Rate:          r.Rate,
 		WantGrant:     r.WantGrant,
-		Settles:       r.Settles,
+		CurrentLast:   r.CurrentLast,
 		GrantMin:      tSettings.BlockChain.LaneGrantMin,
 		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
 	}
@@ -1858,7 +1859,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
 	initPrometheusMetrics()
 
-	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Settles: r.Settles})
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
 	if err != nil {
 		return false, err
 	}
