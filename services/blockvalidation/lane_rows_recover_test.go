@@ -403,12 +403,20 @@ type positionStore struct {
 	utxo.Store
 	next  atomic.Uint64
 	items atomic.Int64
+	// none, when set, is the index of the test transaction whose record holds no position.
+	none uint64
 }
 
 func (s *positionStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
 	s.items.Add(int64(len(items)))
 
 	for _, it := range items {
+		if s.none != 0 && binary.LittleEndian.Uint64(it.Hash[:8]) == s.none {
+			it.Data = &meta.Data{LanePosition: lane.None}
+
+			continue
+		}
+
 		it.Data = &meta.Data{LanePosition: lane.Pack(7, s.next.Add(1))}
 	}
 
@@ -627,6 +635,8 @@ func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
 		toCheck  bool
 		wrongKey bool
 		chain    recoverChain
+		// none is the index of the transaction whose record holds no position.
+		none uint64
 		// want is the outcomes; members the rows' members when inserted; reads the records read.
 		want     map[string]int
 		members  uint64
@@ -640,6 +650,7 @@ func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
 		{name: "an invalid block", layout: []int{3, 3}, chain: recoverChain{invalid: 1}, want: map[string]int{}},
 		{name: "a failed row read", layout: []int{3, 3}, chain: recoverChain{rowsErr: errors.NewServiceError("rows")}, want: map[string]int{laneRecoverFailed: 1}, failures: 1},
 		{name: "a failed insert", layout: []int{3, 3}, chain: recoverChain{insertErr: errors.NewServiceError("insert")}, want: map[string]int{laneRecoverFailed: 1}, reads: txs, failures: 1},
+		{name: "a failed insert of rows short of a record", layout: []int{3, 3}, none: txs, chain: recoverChain{insertErr: errors.NewServiceError("insert")}, want: map[string]int{laneRecoverFailed: 1}, reads: txs, failures: 1},
 		{name: "a failed best block read", layout: []int{3, 3}, chain: recoverChain{bestErr: errors.NewServiceError("best")}, want: map[string]int{}, failures: 1},
 		{name: "a failed header read", layout: []int{3, 3}, chain: recoverChain{headersErr: errors.NewServiceError("headers")}, want: map[string]int{}, failures: 1},
 		{name: "headers without their metas", layout: []int{3, 3}, chain: recoverChain{dropMeta: true}, want: map[string]int{}, failures: 1},
@@ -659,7 +670,7 @@ func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
 			require.NoError(t, err)
 
 			subtrees := blobmemory.New()
-			store := &positionStore{}
+			store := &positionStore{none: c.none}
 
 			block := benchChainBlock(t, tSettings.ChainCfgParams.GenesisHash, 1, txs+1)
 			next := 0
@@ -722,6 +733,7 @@ func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
 
 			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
 			mismatches := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
+			withoutPosition := laneTxsWithoutPosition(t)
 
 			require.Equal(t, c.want, bv.recoverLaneRows(context.Background()))
 			if c.chain.bestErr == nil {
@@ -729,7 +741,8 @@ func TestRecoverLaneRowsReadsTheStoredBlock(t *testing.T) {
 			}
 			require.Equal(t, c.reads, store.items.Load(), "records read")
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
-			require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""), "the rows hold every transaction but the coinbase")
+			require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""), "the rows hold every transaction but the coinbase, or went in not at all")
+			require.Equal(t, withoutPosition, laneTxsWithoutPosition(t), "records without a position are counted only once their rows go in")
 
 			if c.chain.bestErr != nil || c.chain.headersErr != nil || c.chain.dropMeta {
 				require.Zero(t, chain.rowReads, "an aborted pass reads no block's rows")
