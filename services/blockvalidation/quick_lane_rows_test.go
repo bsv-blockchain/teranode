@@ -921,9 +921,9 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	return f
 }
 
-// dropReservation clears the block's id reservation, the durable row and this process's copy.
-// bsv-blockchain/teranode#2372 makes StoreBlock refuse a block with no id while its reservation is
-// held, so full validation stores the block first only once the reservation is gone.
+// dropReservation clears the block's id reservation, the durable row and this process's copy, so
+// full validation can store the block first also where StoreBlock refuses a block with no id while
+// quick validation holds its reservation (refuseUnfinishedQuickValidation, bsv-blockchain/teranode#2372).
 func (f quickLaneCommitFixture) dropReservation(t *testing.T) {
 	t.Helper()
 

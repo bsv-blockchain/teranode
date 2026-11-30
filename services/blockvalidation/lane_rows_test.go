@@ -283,9 +283,9 @@ func hungLaneRowsBlock(t *testing.T, count int) (*BlockValidation, *model.Block,
 	return u, block, store
 }
 
-// A hung subtree store holds up storing the block for at most the read deadline, even with more
+// A hung subtree store holds up the mined step for at most the read deadline, even with more
 // subtrees than reads run at once: every subtree not read by then is counted as timed out, not as an
-// unreadable file, and the block goes without rows.
+// unreadable file, and the step fails, so the block is left not yet mined for the retry.
 func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 	const subtrees = laneBitmapReadConcurrency + 4
 
@@ -302,7 +302,9 @@ func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	started := time.Now()
-	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
+	rows, err := u.laneRows(context.Background(), block)
+	require.Error(t, err, "a read not done in time fails the mined step")
+	require.Nil(t, rows)
 	require.Less(t, time.Since(started), time.Second)
 
 	require.Equal(t, timedOut+subtrees, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
@@ -339,7 +341,7 @@ func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 // Reads stuck on a hung disk keep the file store's read permits, which every file read in the
 // process shares, until the disk answers. The slots bound them across blocks, not per block: once
 // one block has left laneBitmapReadConcurrency reads stuck, the next block starts no read at all,
-// times out and goes without rows, so the stuck reads never hold more permits than that. Once they
+// times out and fails the mined step, so the stuck reads never hold more permits than that. Once they
 // return, blocks read again.
 func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 	const subtrees = laneBitmapReadConcurrency + 4
@@ -484,7 +486,9 @@ func TestLaneRowsCountOnlyTheHungSubtreesAsTimedOut(t *testing.T) {
 
 	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
 
-	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
+	rows, err := u.laneRows(context.Background(), block)
+	require.Error(t, err, "a read not done in time fails the mined step")
+	require.Nil(t, rows)
 	require.Equal(t, timedOut+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
 }
 

@@ -42,9 +42,9 @@ const (
 	quickLaneReadConcurrency = 8
 )
 
-// quickLaneReadTimeout bounds a batch's read-backs of positions together: past it the block is
-// stored without rows, whether or not the store has answered (readLanePositions). A variable so a
-// test can shorten it.
+// quickLaneReadTimeout bounds a batch's read-backs of positions together: past it the read counts
+// as failed, whether or not the store has answered (readLanePositions). A variable so a test can
+// shorten it.
 var quickLaneReadTimeout = 30 * time.Second
 
 // quickLanePositions collects the lane positions of one quick-validation attempt of one block, by
@@ -64,7 +64,7 @@ type quickLanePositions struct {
 	// as unspendable (shouldSkipUnspendableCreate) and that were not stored before. They take no
 	// position, and nothing spends them.
 	noRecord int
-	// failed is the first read of existing records that failed; the block then goes without rows.
+	// failed is the first read of existing records that failed; the collection is then incomplete.
 	failed error
 }
 
@@ -168,7 +168,7 @@ func (q *quickLanePositions) addNoRecord(n int) {
 	q.mu.Unlock()
 }
 
-// fail records a read that failed, so the block is stored without rows.
+// fail records a read that failed, which makes the collection incomplete.
 func (q *quickLanePositions) fail(err error) {
 	if q == nil {
 		return
@@ -236,7 +236,7 @@ func (q *quickLanePositions) subtreeBitmaps(n int) []lane.LaneBitmaps {
 // readExistingLanePositions reads back the lane position of each transaction in hashes, ones of the
 // subtree at subtreeIdx whose record already existed, and records it. A record not found, or one
 // without a valid position, counts as unpositioned. A read that fails, whole or for one record, is
-// recorded, and the block is stored without rows and not yet mined.
+// recorded in q (fail).
 func (u *BlockValidation) readExistingLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash) {
 	u.readLanePositions(ctx, q, subtreeIdx, hashes, false)
 }
@@ -260,10 +260,10 @@ type laneChunkRead struct {
 // quickLaneReadTimeout, or when ctx ends, whether or not every read has. It does not wait for a
 // read past the deadline, because the Aerospike client does not follow its context: such a read
 // keeps its goroutine and its slot of the pool every block shares (quickLaneReadSlots) until the
-// store answers, its answer is dropped, and the block goes without rows. notFoundIsNoRecord counts
+// store answers, its answer is dropped, and the read counts as failed. notFoundIsNoRecord counts
 // a record not found as none rather than as one without a position.
 func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash, notFoundIsNoRecord bool) {
-	// Once a read has failed the block goes without rows, so nothing more is read for it.
+	// Once a read has failed the collection is incomplete, so nothing more is read for it.
 	if q == nil || len(hashes) == 0 || q.hasFailed() {
 		return
 	}
@@ -306,7 +306,7 @@ func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePos
 
 // quickLaneReadSlots is the slot pool every block's position reads share, quickLaneReadConcurrency
 // slots, so reads stuck in the store hold at most that many: a later block finds no free slot,
-// times out and goes without rows.
+// times out, and its read counts as failed.
 func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 	u.quickLaneSlotsOnce.Do(func() { u.quickLaneSlots = make(chan struct{}, quickLaneReadConcurrency) })
 
