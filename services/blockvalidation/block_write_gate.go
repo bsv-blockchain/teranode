@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 )
 
 // blockWriteGate lets one validation at a time write the UTXO records of a block. Quick
@@ -34,6 +35,15 @@ type blockWriteGateBusyError struct{}
 
 func (*blockWriteGateBusyError) Error() string {
 	return "another validation of this block holds its write gate"
+}
+
+// newBlockWriteGateBusyError returns a ServiceError, which callers retry later, that errors.As
+// finds as a *blockWriteGateBusyError.
+func newBlockWriteGateBusyError(caller string, hash *chainhash.Hash) error {
+	err := errors.NewServiceError("[%s][%s] another validation of this block holds its write gate", caller, hash.String())
+	err.SetWrappedErr(&blockWriteGateBusyError{})
+
+	return err
 }
 
 type blockWriteGateEntry struct {
