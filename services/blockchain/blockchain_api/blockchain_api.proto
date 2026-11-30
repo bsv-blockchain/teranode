@@ -316,7 +316,7 @@ message GetLaneCapGrantsRequest {
 message LaneCapGrant {
   uint32 lane = 1;
   uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 1, the lowest position, when the lane has no cap grant, which caps nothing
-  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when the lane has no cap grant
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when the lane has no cap grant, leaving out a seed's hand-out at height 0 when the requested height is above 0
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 

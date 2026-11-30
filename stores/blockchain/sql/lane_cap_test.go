@@ -180,6 +180,38 @@ func TestLaneCapGrants(t *testing.T) {
 		}
 	})
 
+	// A seed's grant is recorded at height 0 and its records written after it, so it dates no window:
+	// a lane holding only that row is left out, and a later grant in the lane alone dates it. A live
+	// lease's grant at height 0 dates the window as any other.
+	runLaneHandoutTests(t, "a seed's row", func(t *testing.T, s *SQL) {
+		recordTestGrant(t, s, 3, 1, 1_000, 0)
+		recordTestGrant(t, s, 4, 1, 1_000, 0)
+		recordTestGrant(t, s, 4, 1_001, 2_000, 150)
+
+		open := leaseOpen("live")
+		open.Height = 0
+
+		_, live, _, err := s.OpenLaneLease(context.Background(), open)
+		require.NoError(t, err)
+
+		got, err := s.LaneCapGrants(context.Background(), 100)
+		require.NoError(t, err)
+
+		byLane := map[uint8]lane.CapGrant{}
+		for _, g := range got {
+			byLane[g.Lane] = g
+		}
+
+		require.NotContains(t, byLane, uint8(3), "lane 3 holds only the seed's row")
+		require.Equal(t, uint32(150), byLane[4].Height, "the seed's row dates nothing")
+		require.Contains(t, byLane, live.Lane, "a live lease's grant at height 0 dates the window")
+		require.Zero(t, byLane[live.Lane].Height)
+
+		got, err = s.LaneCapGrants(context.Background(), 0)
+		require.NoError(t, err)
+		require.Len(t, got, 3, "at cap height 0 the seed's row is within the cap")
+	})
+
 	// A hand-out row whose values do not fit is refused, not passed on.
 	for name, row := range map[string]struct {
 		first  int64
