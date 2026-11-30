@@ -29,7 +29,6 @@ func TestTryQuickValidation(t *testing.T) {
 		}
 
 		// Pass nil channel - not needed when quick validation is disabled
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 		shouldTryNormal, err := suite.Server.tryQuickValidation(context.Background(), block, catchupCtx, "", "http://test", nil, nil)
 
 		require.NoError(t, err)
@@ -49,7 +48,6 @@ func TestTryQuickValidation(t *testing.T) {
 		}
 
 		// Pass nil channel - not needed when block is above checkpoint
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 		shouldTryNormal, err := suite.Server.tryQuickValidation(context.Background(), block, catchupCtx, "", "http://test", nil, nil)
 
 		require.NoError(t, err)
@@ -93,7 +91,8 @@ func TestTryQuickValidation(t *testing.T) {
 		// The quick validation will fail because we didn't set up all the necessary mocks
 		// (the malformed dummy bytes above cannot be prefetched as real subtree structures),
 		// well before this attempt's own build/prefetch phase ever runs for either hash.
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		shouldTryNormal, err := suite.Server.tryQuickValidation(ctx, block, catchupCtx, "", "http://test", writeJobsChan, nil)
 
 		require.NoError(t, err, "should not return error even when quick validation fails")
@@ -130,7 +129,8 @@ func TestTryQuickValidation(t *testing.T) {
 		writeJobsChan := make(chan *SubtreeWriteJob, 10)
 
 		// This should succeed and return false (no need for normal validation)
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		shouldTryNormal, err := suite.Server.tryQuickValidation(ctx, block, catchupCtx, "", "http://test", writeJobsChan, nil)
 
 		require.NoError(t, err)
@@ -160,7 +160,8 @@ func TestTryQuickValidation(t *testing.T) {
 		writeJobsChan := make(chan *SubtreeWriteJob, 10)
 
 		// The quick validation will fail and try to delete non-existent subtrees
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		shouldTryNormal, err := suite.Server.tryQuickValidation(ctx, block, catchupCtx, "", "http://test", writeJobsChan, nil)
 
 		require.NoError(t, err, "should handle not found error gracefully")

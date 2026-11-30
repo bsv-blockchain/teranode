@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -774,6 +776,81 @@ func TestWriteGate_QuickValidationSkipsBlockStoredWhileItWaited(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, data.BlockIDs, "quick validation stamped a record of a block another route stored")
 			require.Zero(t, gateEntryCount(&validation.writeGate))
+		})
+	}
+}
+
+// TestWriteGate_FullValidationWaitsForQuickHolder: a full validation waits while another validation
+// holds the block's gate, writes nothing once the holder has stored the block, and stops waiting
+// when its context ends.
+func TestWriteGate_FullValidationWaitsForQuickHolder(t *testing.T) {
+	tests := []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "holder stores the block while the full validation waits"},
+		{name: "context ends while the full validation waits", cancel: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			harness := newMinedTagHarness(t, ctx, "write_gate_full_waits_"+strings.ReplaceAll(tt.name, " ", "_"))
+			defer harness.validation.StopCaches()
+
+			validation := harness.validation
+			require.NoError(t, harness.utxoStore.Delete(ctx, harness.spendTx.TxIDChainHash()))
+
+			pass := &subtreevalidation.MockSubtreeValidation{}
+			pass.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			validation.subtreeValidationClient = pass
+
+			validateCtx, cancelValidate := context.WithCancel(ctx)
+			defer cancelValidate()
+
+			waiting := make(chan struct{}, 1)
+			validation.writeGate.onWait = func(chainhash.Hash) {
+				if tt.cancel {
+					cancelValidate()
+				}
+
+				waiting <- struct{}{}
+			}
+
+			// The test holds the gate as a quick validation would.
+			holder, err := validation.writeGate.acquire(ctx, *harness.block.Hash())
+			require.NoError(t, err)
+
+			fullDone := make(chan error, 1)
+
+			go func() { fullDone <- validation.ValidateBlock(validateCtx, harness.block, "test") }()
+
+			gateAwait(t, waiting, "the full validation to find the gate held")
+
+			if tt.cancel {
+				err = awaitResult(t, fullDone, "the cancelled full validation")
+				require.Error(t, err)
+				require.ErrorContains(t, err, "stopped waiting for another validation of this block")
+				require.Equal(t, 1, gateEntryCount(&validation.writeGate), "only the holder's entry is left")
+
+				holder()
+			} else {
+				pass.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+
+				require.NoError(t, harness.chain.AddBlock(ctx, harness.block, "test", options.WithSubtreesSet(true), options.WithMinedSet(true)))
+				holder()
+
+				require.NoError(t, awaitResult(t, fullDone, "the full validation after the holder stored the block"))
+			}
+
+			pass.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			require.Zero(t, gateEntryCount(&validation.writeGate), "the block's gate is free")
+
+			_, getErr := harness.utxoStore.Get(ctx, harness.spendTx.TxIDChainHash())
+			require.Error(t, getErr)
+			require.True(t, isRecordMissing(getErr), "the full validation wrote a record: %v", getErr)
 		})
 	}
 }
