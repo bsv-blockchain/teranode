@@ -16,7 +16,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 )
 
-// staleHealRecordTimeout bounds the read, delete and read-back of one record. A var so a test can shorten it.
+// staleHealRecordTimeout is the deadline of one record's read, delete and read-back, for the calls that
+// honour their context: the SQL read, the row-lock delete and the read-back. Aerospike's read and delete
+// stop at their own policy timeouts instead. A var so a test can shorten it.
 var staleHealRecordTimeout = 30 * time.Second
 
 // A transaction of a stored block can have a UTXO record that is unmined, with no block id and
