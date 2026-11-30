@@ -120,7 +120,7 @@ func TestLaneRowsAreTheBlockMembersPerLane(t *testing.T) {
 	builds := laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild)
 	rowBytes := laneMetric(t, "teranode_lane_row_bytes", "", "")
 
-	rows := u.laneRows(context.Background(), block)
+	rows := laneRowsOrNil(u.laneRows(context.Background(), block))
 	require.Len(t, rows, 2)
 	require.Equal(t, lane.MapRow{Lane: 7, First: 1, Last: 4, Tag: lane.RowTagRange}, rows[0])
 	require.Equal(t, uint8(9), rows[1].Lane)
@@ -134,15 +134,15 @@ func TestLaneRowsAreTheBlockMembersPerLane(t *testing.T) {
 	require.Equal(t, builds+1, laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild), "the build stage is timed")
 	require.Equal(t, rowBytes+2, laneMetric(t, "teranode_lane_row_bytes", "", ""), "one size per lane the block took from")
 
-	// The rows go to AddBlock with the block.
+	// The rows go in at the mined step, not with the block.
 	opts := blockchainoptions.ProcessStoreBlockOptions(u.buildAddBlockOpts(context.Background(), block)...)
-	require.Equal(t, rows, opts.LaneMapRows)
+	require.Nil(t, opts.LaneMapRows)
 }
 
 func TestLaneRowsAreNotBuiltAtOff(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationOff)
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 	require.Nil(t, u.buildAddBlockOpts(context.Background(), block), "AddBlock gets the options it got without lanes")
 }
 
@@ -150,7 +150,7 @@ func TestLaneRowsAreNotBuiltWithoutASubtreeStore(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationShadow)
 	u.subtreeStore = nil
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 }
 
 func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
@@ -167,7 +167,7 @@ func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 		block.TransactionCount = tc.txs
 		before := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction)
 
-		require.Len(t, u.laneRows(context.Background(), block), 2)
+		require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block)), 2)
 		require.Equal(t, before+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction))
 	}
 
@@ -197,7 +197,7 @@ func TestLaneRowsOfABlockWhoseBitmapsHoldNoPosition(t *testing.T) {
 	fewer := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer)
 	absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-	require.Nil(t, u.laneRows(context.Background(), block), "nil, so AddBlock is given no rows at all")
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)), "nil, so AddBlock is given no rows at all")
 	require.Equal(t, fewer+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer))
 	require.Equal(t, absent, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 }
@@ -211,7 +211,7 @@ func TestLaneRowsSkipABlockWithMissingBitmaps(t *testing.T) {
 
 		before := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 		require.Equal(t, before+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 	})
 
@@ -229,7 +229,7 @@ func TestLaneRowsSkipABlockWithMissingBitmaps(t *testing.T) {
 
 		before := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsUnreadable)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 		require.Equal(t, before+2, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsUnreadable))
 
 		// The block is still stored, by the options it has without lanes.
@@ -302,7 +302,7 @@ func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 	require.Less(t, time.Since(started), time.Second)
 
 	require.Equal(t, timedOut+subtrees, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
@@ -351,7 +351,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 
 	t.Cleanup(func() { laneBitmapReadTimeout = saved })
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 	require.Equal(t, int32(laneBitmapReadConcurrency), store.gets.Load(), "the first block leaves a full pool of reads stuck")
 
 	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
@@ -359,7 +359,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 	next := &model.Block{Subtrees: block.Subtrees, TransactionCount: block.TransactionCount}
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(context.Background(), next))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), next)))
 	require.Less(t, time.Since(started), time.Second)
 	require.Equal(t, int32(laneBitmapReadConcurrency), store.gets.Load(), "the next block starts no read while the stuck ones hold every slot")
 	require.Equal(t, timedOut+subtrees, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
@@ -374,7 +374,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 
 	require.Empty(t, u.laneBitmapReadSlots(), "every slot is free once the stuck reads return")
 
-	require.Nil(t, u.laneRows(context.Background(), next), "the store now answers with an error, so still no rows")
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), next)), "the store now answers with an error, so still no rows")
 	require.Equal(t, int32(laneBitmapReadConcurrency+subtrees), store.gets.Load(), "but every subtree was read")
 }
 
@@ -393,7 +393,7 @@ func TestLaneRowsOfBlocksValidatedAtOnceShareOnePool(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			got[i] = u.laneRows(context.Background(), block)
+			got[i] = laneRowsOrNil(u.laneRows(context.Background(), block))
 		}()
 	}
 
@@ -428,7 +428,7 @@ func TestLaneRowsReadMoreSubtreesThanRunAtOnce(t *testing.T) {
 	block.TransactionCount = subtrees + 1
 
 	started := time.Now()
-	rows := u.laneRows(context.Background(), block)
+	rows := laneRowsOrNil(u.laneRows(context.Background(), block))
 	require.Less(t, time.Since(started), time.Second)
 	require.Equal(t, []lane.MapRow{{Lane: 7, First: 1, Last: subtrees, Tag: lane.RowTagRange}}, rows)
 }
@@ -441,7 +441,7 @@ func TestLaneRowsStopWhenTheCallerGivesUp(t *testing.T) {
 	defer cancel()
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(ctx, block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(ctx, block)))
 	require.Less(t, time.Since(started), time.Second, "well before the 5 s deadline")
 }
 
@@ -484,7 +484,7 @@ func TestLaneRowsCountOnlyTheHungSubtreesAsTimedOut(t *testing.T) {
 
 	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 	require.Equal(t, timedOut+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
 }
 
@@ -512,7 +512,7 @@ func TestLaneRowsEndTheReadsOfAStoreThatHonoursTheDeadline(t *testing.T) {
 
 	baseline := runtime.NumGoroutine()
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 
 	// A plain loop, not require.Eventually, which runs its condition in a goroutine of its own.
 	deadline := time.Now().Add(5 * time.Second)
@@ -536,7 +536,7 @@ func TestLaneRowsStartNoReadOnceTheCallerHasGivenUp(t *testing.T) {
 
 		baseline := runtime.NumGoroutine()
 
-		require.Nil(t, u.laneRows(ctx, block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(ctx, block)))
 
 		// laneRows returns at once; let the dispatcher and any read it started run to the end
 		// before counting. A plain loop, not require.Eventually, which runs its condition in a
@@ -720,26 +720,8 @@ func laneValidateBlock(t *testing.T, wrap func(blob.Store) blob.Store, seed func
 	return got
 }
 
-// Full validation reads a block's lane bitmaps on the caller's context, before the 30 s context
-// AddBlock gets: with the reads held for their whole deadline, AddBlock still has close to 30 s
-// to store a block that has already been validated, and the block goes without rows.
-func TestValidateBlock_LaneBitmapReadsDoNotSpendTheStoreBudget(t *testing.T) {
-	saved := laneBitmapReadTimeout
-	laneBitmapReadTimeout = time.Second
-
-	t.Cleanup(func() { laneBitmapReadTimeout = saved })
-
-	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
-
-	got := laneValidateBlock(t, func(s blob.Store) blob.Store { return &bitmapStallStore{Store: s} }, func(context.Context, blob.Store, *chainhash.Hash) {}, false)
-
-	require.Nil(t, got.rows, "the bitmap reads timed out, so the block goes without rows")
-	require.Equal(t, timedOut+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
-	require.Greater(t, got.left, 30*time.Second-laneBitmapReadTimeout/2, "the reads, held for their deadline, took none of the store's 30 s")
-}
-
-// Both store paths hand AddBlock the block's lane rows: optimistic mining, which stores the block
-// before validating it, as well as full validation.
+// Neither store path hands AddBlock the block's lane rows, which go in at the mined step: optimistic
+// mining, which stores the block before validating it, nor full validation.
 func TestValidateBlock_LaneRowsReachAddBlockOnBothStorePaths(t *testing.T) {
 	seed := func(ctx context.Context, store blob.Store, subtreeHash *chainhash.Hash) {
 		data, err := lane.EncodeSubtreeBitmaps(lane.SubtreeBitmaps{SubtreeHash: *subtreeHash, Lanes: lane.LaneBitmaps{7: lanePositions(5)}})
@@ -755,14 +737,14 @@ func TestValidateBlock_LaneRowsReachAddBlockOnBothStorePaths(t *testing.T) {
 
 		t.Run(name, func(t *testing.T) {
 			got := laneValidateBlock(t, func(s blob.Store) blob.Store { return s }, seed, optimistic)
-			require.Equal(t, []lane.MapRow{{Lane: 7, First: 5, Last: 5, Tag: lane.RowTagRange}}, got.rows)
+			require.Nil(t, got.rows)
 		})
 	}
 }
 
-// From block validation to the blockchain store, with nothing mocked between: a block whose
-// subtree's lane bitmaps hold a position is validated at shadow through a blockchain LocalClient
-// over a real sqlitememory store, and the store then holds the block's row, on both store paths.
+// From block validation to the blockchain store, with nothing mocked between: a block validated at
+// shadow through a blockchain LocalClient over a real sqlitememory store is stored without rows and
+// not yet mined, on both store paths: its rows go in at the mined step.
 func TestValidateBlock_StoresTheBlocksLaneRows(t *testing.T) {
 	for _, optimistic := range []bool{false, true} {
 		name := "full validation"
@@ -840,7 +822,8 @@ func TestValidateBlock_StoresTheBlocksLaneRows(t *testing.T) {
 
 			rows, err := blockchainStore.LaneMapRows(ctx, blockMeta.ID)
 			require.NoError(t, err)
-			require.Equal(t, []lane.MapRow{{Lane: 7, First: 5, Last: 5, Tag: lane.RowTagRange}}, rows)
+			require.Empty(t, rows)
+			require.False(t, blockMeta.MinedSet)
 		})
 	}
 }
@@ -895,7 +878,7 @@ func TestAPeersBlockRecordsNothingAsOwn(t *testing.T) {
 		own := ownLaneTotal(t)
 		builds := laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild)
 
-		require.Len(t, u.laneRows(context.Background(), block), 2)
+		require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block)), 2)
 		require.Equal(t, builds+1, laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild))
 		require.Equal(t, own, ownLaneTotal(t))
 	})
@@ -909,8 +892,17 @@ func TestAPeersBlockRecordsNothingAsOwn(t *testing.T) {
 		own := ownLaneTotal(t)
 		absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block)))
 		require.Equal(t, absent+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 		require.Equal(t, own, ownLaneTotal(t))
 	})
+}
+
+// laneRowsOrNil is laneRows's rows, nil when it failed.
+func laneRowsOrNil(rows []lane.MapRow, err error) []lane.MapRow {
+	if err != nil {
+		return nil
+	}
+
+	return rows
 }

@@ -1373,12 +1373,6 @@ func (u *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	var closeOnce sync.Once
 	defer closeOnce.Do(func() { close(readyCh) })
 
-	// Before the Kafka consumer and the gRPC server start, the two ways blocks reach this service,
-	// so no commit of this process runs beside it.
-	if u.blockValidation != nil {
-		u.blockValidation.recoverLaneRows(ctx)
-	}
-
 	g, gctx := errgroup.WithContext(ctx)
 
 	// Start Kafka consumer only after the blockchain FSM transitions from IDLE.

@@ -282,6 +282,8 @@ func newQuickTestBlockValidation(t *testing.T, tSettings *settings.Settings, sto
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
 		spendRetryBackoff:             time.Millisecond,
+		setMinedChan:                  make(chan *chainhash.Hash, 16),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 	}
 
 	t.Cleanup(func() {

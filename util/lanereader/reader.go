@@ -66,10 +66,9 @@ const (
 
 	// lateRowsReads is how many times the follower re-reads the rows of a loaded block that has
 	// none and is not yet folded, and lateRowsFirstWait the wait before the first re-read, doubling
-	// after each: 1, 2, 4 and on to 256 s, about 8.5 minutes in all. A block can get its rows after
-	// it is stored: quick validation inserts them when another route stored the block first,
-	// without rows, after its own unlock, which retries for up to 5 minutes, and with 10 s for the
-	// insert. A read that fails is not counted. A block with rows is never re-read.
+	// after each: 1, 2, 4 and on to 256 s, about 8.5 minutes in all. A block gets its rows after it
+	// is stored: the mined step inserts them before it marks the block mined, and a step that fails
+	// runs again. A read that fails is not counted. A block with rows is never re-read.
 	lateRowsReads     = 9
 	lateRowsFirstWait = time.Second
 

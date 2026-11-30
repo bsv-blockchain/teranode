@@ -42,7 +42,6 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -1262,46 +1261,6 @@ func Test_Start_FSMTransitionError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "FSM not ready")
-	mockBlockchainClient.AssertExpectations(t)
-}
-
-// At shadow the start-up lane-row pass runs before the gRPC server is ready and before the FSM wait
-// that starts the Kafka consumer, so no block reaches this service while it runs.
-func Test_Start_RecoversLaneRowsBeforeTheConsumer(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	tSettings.BlockValidation.GRPCListenAddress = "localhost:0"
-
-	var order []string
-
-	readyCh := make(chan struct{})
-
-	mockBlockchainClient := &blockchain.Mock{}
-	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Run(func(mock.Arguments) {
-		// A gRPC server started beside the pass registers within this wait.
-		select {
-		case <-readyCh:
-			order = append(order, "grpc ready")
-		case <-time.After(200 * time.Millisecond):
-		}
-
-		order = append(order, "lane rows")
-	}).
-		Return(nil, nil, errors.NewServiceError("no best block"))
-	mockBlockchainClient.On("WaitUntilFSMTransitionFromIdleState", mock.Anything).Run(func(mock.Arguments) { order = append(order, "fsm wait") }).
-		Return(errors.NewServiceError("FSM not ready"))
-	mockBlockchainClient.On("WaitForFSMtoTransitionToGivenState", mock.Anything, mock.Anything).Return(nil).Maybe()
-
-	logger := ulogger.NewErrorTestLogger(t)
-	server := &Server{
-		logger:           logger,
-		settings:         tSettings,
-		blockchainClient: mockBlockchainClient,
-		blockValidation:  &BlockValidation{logger: logger, settings: tSettings, blockchainClient: mockBlockchainClient},
-	}
-
-	require.Error(t, server.Start(context.Background(), readyCh))
-	require.Equal(t, []string{"lane rows", "fsm wait"}, order)
 	mockBlockchainClient.AssertExpectations(t)
 }
 

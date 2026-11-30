@@ -1930,6 +1930,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// mined_set here would make the worker's MinedSet guard and the mined-not-set sweep both
 	// skip the block for good, leaving its transactions tagged for a chain state that no
 	// longer holds.
+	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
+	// it, so records an earlier step finished are in them.
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0]); err != nil {
+		return err
+	}
+
 	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
@@ -2129,19 +2135,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// A block with no id (block.ID == 0) gets no WithID, so the store assigns one. The result is nil
-// only when there is no option at all: at shadow it can hold just WithLaneMapRows.
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
 func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
 	var opts []blockchainoptions.StoreBlockOption
 
 	if block.ID != 0 {
 		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
-	}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, stored in the block's own
-	// transaction; see laneRows.
-	if rows := u.laneRows(ctx, block); rows != nil {
-		opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
 	}
 
 	return opts
@@ -3150,10 +3150,6 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				}
 			} else {
 				// Normal case - add new block
-				// The options are built first, on the caller's context: at utxostore_laneMigration
-				// shadow they read the subtrees' lane bitmaps, for up to laneBitmapReadTimeout, and
-				// that time must not come out of the store's own budget below. A cancelled caller
-				// only leaves the block without lane rows.
 				addBlockOpts := u.buildAddBlockOpts(ctx, block)
 
 				// Use background context for critical database operation
