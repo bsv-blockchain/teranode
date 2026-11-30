@@ -504,7 +504,9 @@ func (v *Server) handleKafkaTxMessage(consumerCtx context.Context, msg *kafka.Ka
 	// Propagation acknowledged each message before queueing it, so the gate must
 	// judge by a height it has read, not by not knowing one yet: a validator
 	// restarted at the tip would otherwise drop its backlog. An error here leaves
-	// the message uncommitted, so it is delivered again.
+	// the message uncommitted for redelivery once the Kafka wrapper sees its own
+	// context cancelled; bsv-blockchain/teranode#2379 tracks the narrow window
+	// at shutdown where it does not yet.
 	refused, err := v.unminedTxGate.RefusesAfterCheckpointAnswer(consumerCtx, tx.TxIDChainHash())
 	if err != nil {
 		return err

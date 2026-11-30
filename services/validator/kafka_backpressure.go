@@ -860,7 +860,7 @@ func (v *Server) armFetchPauser(consumer pausableConsumer) {
 			if retention > 0 {
 				v.logger.Warnf("[Validator] pausing the Kafka transaction consumer for up to %s: the unmined transaction gate cannot read the best height to judge a message", retention)
 			} else {
-				v.logger.Warnf("[Validator] pausing the Kafka transaction consumer with no cap, because the topic retention setting does not parse: the unmined transaction gate cannot read the best height to judge a message")
+				v.logger.Warnf("[Validator] pausing the Kafka transaction consumer with no cap, because the topic retention is not a positive number of milliseconds (-1 means unlimited): the unmined transaction gate cannot read the best height to judge a message")
 			}
 			prometheusKafkaCheckpointPaused.Set(1)
 			v.fetchPauser.holdCapped(fetchPauseCheckpoint, retention, func() {
