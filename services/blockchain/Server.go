@@ -1343,24 +1343,9 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
 
-	// The block's lane map rows, at utxostore_laneMigration shadow. They are measured, never
-	// acted on, so rows that do not even parse are dropped and the block is stored without them.
-	if len(request.LaneMapRows) > 0 {
-		laneBlock := lane.BlockPeer
-		if request.LaneMapRowsOwnBlock {
-			laneBlock = lane.BlockOwn
-		}
-
-		switch laneRows, laneErr := laneMapRowsFromProto(request.LaneMapRows); {
-		case laneErr != nil:
-			lane.CountRowInsertFailure(laneBlock)
-			b.logger.Warnf("[Blockchain][AddBlock][%s] dropping its lane map rows: %v", header.Hash().String(), laneErr)
-		case request.LaneMapRowsOwnBlock:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-		default:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithLaneMapRows(laneRows))
-		}
-	}
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {

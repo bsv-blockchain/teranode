@@ -77,7 +77,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "gate_seconds",
-			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build (merging the subtrees' lane bitmaps into rows, in block validation's mined step after reading them from the subtree store, for every block, this node's own included, under peer) and insert (in the blockchain store, checking the rows in memory before the block's database transaction begins, then inserting them inside it, observed once the block is stored and only when its rows were, with the insert of the attempt that stored it); a block's gate time is the sum. The block's own INSERT and the commit are not included. block is peer or own",
+			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build (merging the subtrees' lane bitmaps into rows, in block validation's mined step after reading them from the subtree store, for every block, this node's own included, under peer) and insert (observed only when the blockchain store inserts rows inside the block's own database transaction, which no caller on this build asks for; the mined step's later insert is not observed, so for a block whose rows the mined step inserts the build stage alone is recorded). block is peer or own",
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 4, 12),
 		}, []string{"block", "stage"})
 		prometheusLaneRowBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -116,7 +116,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_insert_failures_total",
-			Help:      "Blocks whose attempted map rows were not stored, so the block's store could go on: the rows could not be built (block validation), parsed (the blockchain service) or checked (the blockchain store), the block ID does not fit the map, or their insert failed and was rolled back to its savepoint. Rows already stored for that block ID are left in place. In the blockchain store a block is counted once it is stored, from the attempt that stored it, so a retried store counts once and a store that fails counts nothing; a failure of the savepoint itself aborts the block's transaction and is not counted. Block validation's mined step also counts, under peer, each insert of a block's rows that fails: the block stays not yet mined and the step runs again, which counts again. block is peer or own",
+			Help:      "Blocks whose lane map rows were not stored, under peer unless the blockchain store says otherwise. Block validation's mined step counts each block whose rows it could not build or insert: the block stays not yet mined and the step runs again, which counts again. A quick-validation attempt counts one when it could not read every existing record's position, and then does not store the block. The blockchain store counts a block it stored whose rows, given with the block, could not be checked, did not fit the map or were rolled back to their savepoint, once per stored block. block is peer or own",
 		}, []string{"block"})
 	})
 }
@@ -185,12 +185,11 @@ func CountTxsWithoutPosition(service string, n int) {
 	prometheusLaneTxsNoPosition.WithLabelValues(service).Add(float64(n))
 }
 
-// CountRowInsertFailure counts a block whose attempted rows were not stored, so its store could go
-// on: they could not be built, parsed or checked, its block ID does not fit the map, or their
-// insert failed and was rolled back to its savepoint, which leaves rows already stored for the
-// block ID in place. The blockchain store calls it once the block is stored, once per block. Block
-// validation's mined step also calls it, under BlockPeer, for a block whose rows it could not build
-// or insert, again at each retry. block is BlockPeer or BlockOwn.
+// CountRowInsertFailure counts a block whose lane map rows were not stored. Block validation's
+// mined step calls it, under BlockPeer, for a block whose rows it could not build or insert, again
+// at each retry; quick validation for an attempt that could not read every existing record's
+// position, and then stores nothing; the blockchain store once per stored block whose rows, given
+// with the block, were not stored. block is BlockPeer or BlockOwn.
 func CountRowInsertFailure(block string) {
 	if !knownBlock(block) {
 		return
