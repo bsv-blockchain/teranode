@@ -745,8 +745,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	// each subtree's lane bitmaps file, written here first from the positions of the records this
 	// attempt wrote or found. Positions that could not all be read, or a file not written, fail the
 	// commit before the store with a ServiceError: a fault of this node, not of the block, so the
-	// legacy park keeps the block for a retry (parkCommitFailure) and catch-up falls through to
-	// normal validation.
+	// legacy park keeps the block for a retry rather than rejecting it (parkCommitFailure).
 	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
 
 	withoutRecord, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
