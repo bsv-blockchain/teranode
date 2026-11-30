@@ -47,9 +47,12 @@ skips a transaction that already exists, so a re-run would keep them. The
 seeder writes `seederImportIncomplete.dat` to the block store before a
 compressed import and clears it once every pass has read the whole set,
 checking the sidecar's checksum when there is one; while it exists, a plain
-re-run refuses. Wipe the UTXO store, then re-run with `-force`. An import that
-fails before it hands any record to the store, such as a set that changed after
-the seed read its tip, clears the record it wrote: the store is as it was. A missing or cut piece that removes
+re-run refuses. Wipe the UTXO store, then re-run with `-force`. When an import
+fails before any pass has handed a record to its workers, such as a set that
+changed after the seed read its tip, its error asks for no wipe, and the seeder
+deletes the record if this run wrote it. A `-force` run keeps a record that an
+earlier failed import left, because that import's records may still be in the
+UTXO store. A missing or cut piece that removes
 bytes from the stream fails the seed, through the footer counts or the zstd
 decoder. A changed byte inside a
 piece is caught by zstd's frame checksum when the pieces carry one (the `zstd`
@@ -71,11 +74,13 @@ the caller has already verified the same files (as a fetch script does after
 download); verification reads each file in full. A compressed UTXO set is the
 exception: see above.
 
-A plain UTXO set is checked once, before the import, and each import pass then
-reads it again and compares only its tip. A plain set replaced between the check
-and the import with one of the same tip is imported unchecked, so do not change
-the set while a seed runs. A compressed set has no such gap: each pass checks the
-bytes it reads.
+With a sidecar and without `-skipChecksum`, a plain UTXO set is hashed once,
+before the import, and each import pass then reads it again and compares only
+its tip. A plain set replaced between the check and the import with one of the
+same tip is imported unchecked. A compressed set has no such gap in that case,
+because each pass hashes the bytes it reads and compares them with the sidecar.
+With `-skipChecksum` or no sidecar, neither form is hashed and the passes compare
+only the tip. Either way, do not change the set while a seed runs.
 
 ### Tuning (UTXO import)
 

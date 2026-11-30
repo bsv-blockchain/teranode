@@ -194,11 +194,14 @@ so the seeder records in the block store that the import started
 (`seederImportIncomplete.dat`) and clears it once every pass has read the whole
 set, checking the sidecar's checksum when there is one.
 While that record exists, a plain re-run refuses: wipe the UTXO store, then
-re-run with `-force`. An import that fails before it hands any record to the store
-clears the record it wrote.
+re-run with `-force`. When an import fails before any pass has handed a record to
+its workers, its error asks for no wipe and the seeder deletes the record if this
+run wrote it; a `-force` run keeps a record an earlier failed import left.
 
-A plain set is checked once, before the import; each import pass then reads it
-again but compares only its tip. Do not replace a plain set while a seed runs.
+With a sidecar, a plain set is hashed once, before the import, and each import
+pass then compares only its tip, while each pass over a compressed set hashes the
+bytes it reads. With `-skipChecksum` or no sidecar, the passes compare only the
+tip. Do not replace the set while a seed runs.
 
 This check is a defense against transfer/storage corruption, not tampering:
 the sidecar itself is unauthenticated, so it cannot detect a snapshot and its
