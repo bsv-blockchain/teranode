@@ -120,6 +120,31 @@ func TestGetTransactionHashesDoesNotBlockProcessorAfterCallerCancellation(t *tes
 	}
 }
 
+// TestRemoveOutlivesTheCallersContext pins that a removal is still delivered when the caller's
+// context ends before the processor takes it, as a gRPC handler's does when RemoveTx returns.
+func TestRemoveOutlivesTheCallersContext(t *testing.T) {
+	stp := &SubtreeProcessor{
+		removeTxCh: make(chan chainhash.Hash),
+		removeMap:  txmap.NewSplitSwissMap(256, 16),
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	hash := chainhash.HashH([]byte("removed"))
+	require.NoError(t, stp.Remove(ctx, hash))
+
+	// Long enough for a send that gave up on the cancelled context to have done so.
+	time.Sleep(50 * time.Millisecond)
+
+	select {
+	case got := <-stp.removeTxCh:
+		require.Equal(t, hash, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the removal was dropped with the caller's context")
+	}
+}
+
 var (
 	// Fill the array with 0xFF
 	coinbaseHash, _ = chainhash.NewHashFromStr("8c14f0db3df150123e6f3dbbf30f8b955a8249b62ac1d1ff16284aefa3d06d87")

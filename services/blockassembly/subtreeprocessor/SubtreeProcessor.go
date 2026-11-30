@@ -4196,25 +4196,29 @@ func predictSubtreeIndexes(txs []*utxostore.UnminedTransaction, chained, fill, c
 // This can only take place before the delay time in the queue has passed.
 //
 // Parameters:
-//   - ctx: Context for the removal operation
+//   - ctx: Unused. The removal outlives the caller's request (see below).
 //   - hash: Hash of the transaction to remove
 //
 // Returns:
 //   - error: Any error encountered during removal
-func (stp *SubtreeProcessor) Remove(ctx context.Context, hash chainhash.Hash) error {
+func (stp *SubtreeProcessor) Remove(_ context.Context, hash chainhash.Hash) error {
 	// add to the removeMap to make sure it gets removed if processing
 	// or if it comes in later after cleaning the subtrees
 	if err := stp.removeMap.Put(hash, 1); err != nil {
 		return errors.NewProcessingError("error adding tx to remove map", err)
 	}
 
-	// send a remove request to the subtree processor, respecting context cancellation
+	// Send the remove request under the processor's own lifetime, not the caller's: a gRPC
+	// handler's context ends when RemoveTx returns, and with removeTxCh full the removal would
+	// then be dropped and the transaction left in the current subtree.
+	processorCtx := stp.processorContext()
+
 	go func() {
 		select {
 		case stp.removeTxCh <- hash:
 			// Successfully sent
-		case <-ctx.Done():
-			// Context cancelled, don't block
+		case <-processorCtx.Done():
+			// The processor stopped, don't block
 			return
 		}
 	}()
