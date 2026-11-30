@@ -689,6 +689,18 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.True(t, above)
 	require.Equal(t, f.tipH+10, height)
 
+	// A checkpoint that does not decode stops the same re-run, and stays as it was.
+	corrupt, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+	require.NoError(t, setSeededRowsWritten(ctx, corrupt, f.tip, false))
+	require.NoError(t, corrupt.SetState(ctx, blockassembly.StateKey, []byte{1, 2, 3}))
+	require.NoError(t, corrupt.Close(ctx))
+	require.ErrorContains(t, f.seed(false), "failed to read the BlockAssembler state")
+
+	stored, err := f.blockchainStore().GetState(ctx, blockassembly.StateKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3}, stored)
+
 	// Over a checkpoint below the tip, the same re-run writes the tip's.
 	below, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 	require.NoError(t, err)

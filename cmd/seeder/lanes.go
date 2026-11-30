@@ -383,7 +383,8 @@ func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSett
 // rows over an earlier checkpoint, the UTXO store must hold the file's first records at the grant's
 // positions: a grant alone proves nothing, because a seed refused after taking one leaves it
 // recorded. It then returns the tip with the lanes, and the caller writes the rows and then this
-// tip's checkpoint. A done seed returns nil.
+// tip's checkpoint, unless a BlockAssembler checkpoint is already above the tip, which it keeps. A
+// done seed returns nil.
 func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, store blockchain.Store, utxoFile string) (*utxoSetTip, error) {
 	tip, err := readUTXOSetTip(utxoFile)
 	if err != nil {

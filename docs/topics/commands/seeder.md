@@ -267,7 +267,7 @@ The Seeder uses various configuration options, which can be set through a config
 - `utxostore_laneMigration`: At `shadow` the seeder writes lane positions and rows
   (see 2.4); `rows` and `lanes` are refused.
 
-`cmd/seeder/README.md` has the same settings with more detail.
+`cmd/seeder/README.md` has the worker-count and external-store settings with more detail. Lane migration is in section 2.4.
 
 ## 8. Known Limitations
 
