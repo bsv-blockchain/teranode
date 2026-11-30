@@ -3,6 +3,7 @@ package subtreevalidation
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"sort"
 	"sync"
@@ -90,142 +91,9 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 		subtreeIdx := subtreeIdx
 
 		g.Go(func() (err error) {
-			// A subtree may be available locally under either:
-			//   - FileTypeSubtreeToCheck — fetched from a peer, pending validation
-			//   - FileTypeSubtree        — already validated (e.g. legacy catch-up's
-			//                               quickValidationMode validated txs inline
-			//                               before writing the subtree)
-			// We must consult both before falling back to an HTTP fetch. Otherwise
-			// CheckBlockSubtrees will try to HTTP-download a subtree we already have
-			// — and for baseURL="legacy" the synthetic URL has no scheme, so the
-			// request fails outright.
-			localFileType, localExists, err := u.findLocalSubtreeFile(gCtx, subtreeHash)
+			subtreeToCheck, err := u.getSubtreeToCheck(gCtx, request, subtreeHash, peerID, dah)
 			if err != nil {
-				return errors.NewStorageError("[CheckBlockSubtrees][%s] failed to check if subtree exists in store", subtreeHash.String(), err)
-			}
-
-			var subtreeToCheck *subtreepkg.Subtree
-
-			if localExists {
-				// read from whichever local file we found
-				subtreeReader, err := u.subtreeStore.GetIoReader(gCtx, subtreeHash[:], localFileType)
-				if err != nil {
-					return errors.NewStorageError("[CheckBlockSubtrees][%s] failed to get subtree from store", subtreeHash.String(), err)
-				}
-				defer subtreeReader.Close()
-
-				// Use pooled bufio.Reader to reduce allocations (eliminates 50% of GC pressure)
-				bufferedReader := bufioReaderPool.Get().(*bufio.Reader)
-				bufferedReader.Reset(subtreeReader)
-				defer func() {
-					bufferedReader.Reset(nil) // Clear reference before returning to pool
-					bufioReaderPool.Put(bufferedReader)
-				}()
-
-				subtreeToCheck, err = subtreepkg.NewSubtreeFromReader(bufferedReader)
-				if err != nil {
-					return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to deserialize subtree", subtreeHash.String(), err)
-				}
-			} else {
-				// get the subtree from the peer
-				url, joinErr := util.JoinPeerURL(request.BaseUrl, "subtree", subtreeHash.String())
-				if joinErr != nil {
-					return errors.NewServiceError("[CheckBlockSubtrees][%s] invalid peer base URL", subtreeHash.String(), joinErr)
-				}
-
-				// Bound the body at the receive-side policy cap (MaxIncomingSubtreeBytes) so a
-				// malicious peer can't OOM us by streaming oversized responses. This must be
-				// independent of local BlockAssembly.MaximumMerkleItemsPerSubtree, which only
-				// controls what *this node* assembles; peers may legitimately produce larger subtrees.
-				maxSubtreeBytes := u.settings.SubtreeValidation.MaxIncomingSubtreeBytes
-
-				subtreeNodeBytes, err := util.DoHTTPRequestBounded(gCtx, url, maxSubtreeBytes)
-				if err != nil {
-					return errors.NewServiceError("[CheckBlockSubtrees][%s] failed to get subtree from %s", subtreeHash.String(), url, err)
-				}
-
-				// Track bytes downloaded from peer
-				if u.p2pClient != nil && peerID != "" {
-					if err := u.p2pClient.RecordBytesDownloaded(gCtx, peerID, uint64(len(subtreeNodeBytes))); err != nil {
-						u.logger.Warnf("[CheckBlockSubtrees][%s] failed to record %d bytes downloaded from peer %s: %v", subtreeHash.String(), len(subtreeNodeBytes), peerID, err)
-					}
-				}
-
-				// Bound the leaf count by the receive-side cap (same rationale as the body cap above):
-				// peers may legitimately produce subtrees larger than the local assembly policy. The
-				// bounded HTTP read already enforces this, but we keep the explicit check as a guard
-				// before subtreepkg.NewIncompleteTreeByLeafCount allocates against the count.
-				leafCount := len(subtreeNodeBytes) / chainhash.HashSize
-				maxIncomingLeaves := int(maxSubtreeBytes / int64(chainhash.HashSize))
-				if err := validateSubtreeLeafCount(subtreeHash, leafCount, maxIncomingLeaves); err != nil {
-					return err
-				}
-
-				subtreeToCheck, err = subtreepkg.NewIncompleteTreeByLeafCount(leafCount)
-				if err != nil {
-					return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to create subtree structure", subtreeHash.String(), err)
-				}
-
-				var nodeHash chainhash.Hash
-				for i := 0; i < len(subtreeNodeBytes)/chainhash.HashSize; i++ {
-					copy(nodeHash[:], subtreeNodeBytes[i*chainhash.HashSize:(i+1)*chainhash.HashSize])
-
-					if nodeHash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-						if err = subtreeToCheck.AddCoinbaseNode(); err != nil {
-							return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to add coinbase node to subtree", subtreeHash.String(), err)
-						}
-					} else {
-						if err = subtreeToCheck.AddNode(nodeHash, 0, 0); err != nil {
-							return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to add node to subtree", subtreeHash.String(), err)
-						}
-					}
-				}
-
-				if !subtreeHash.Equal(*subtreeToCheck.RootHash()) {
-					return errors.NewProcessingError("[CheckBlockSubtrees][%s] subtree root hash mismatch: %s", subtreeHash.String(), subtreeToCheck.RootHash().String())
-				}
-
-				subtreeBytes, err := subtreeToCheck.Serialize()
-				if err != nil {
-					return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to serialize subtree", subtreeHash.String(), err)
-				}
-
-				// Store the subtreeToCheck marker for later processing, with a DAH of
-				// current block height + subtree-validation retention (set above).
-				if err = u.subtreeStore.Set(gCtx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, subtreeBytes, options.WithDeleteAt(dah)); err != nil {
-					// ErrBlobAlreadyExists is benign HERE: the filename is the merkle
-					// root of the nodes (verified above), so an existing file holds the
-					// same transaction list, which is all this call site needs. This
-					// happens when the same block is validated concurrently (announced by
-					// two peers) or retried after a partial attempt — racing on this
-					// write must not fail the block. Mirrors the same handling for
-					// FileTypeSubtree/FileTypeSubtreeMeta in ValidateSubtreeInternal.
-					//
-					// Do NOT generalise this to "the file is content-addressed, so the
-					// bytes are identical". The ConflictingNodes trailer sits after the
-					// merkle-committed nodes and is NOT covered by the root hash, and
-					// markConflictingTxsInSubtrees rewrites it in place afterwards. Two
-					// files under one subtree key can therefore disagree about which
-					// transactions are conflicting — which is why that trailer is treated
-					// as a candidate index and re-checked against the candidate chain,
-					// never trusted as a per-block fact.
-					if errors.Is(err, errors.ErrBlobAlreadyExists) {
-						u.logger.Warnf("[CheckBlockSubtrees][%s] subtreeToCheck already exists in store", subtreeHash.String())
-					} else {
-						return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to store subtreeToCheck", subtreeHash.String(), err)
-					}
-				}
-			}
-
-			// Reject a zero-node subtree however it was obtained (bitcoin-sv/teranode#4692). The fetch
-			// branch above already errors on a zero-leaf count before storing, but a zero-node blob
-			// already sitting on disk reaches this point through the local-read branch with no other
-			// check. A subtree always carries at least one node, so an empty one here is junk; abort
-			// this subtree's worker so the block never reaches block.Valid with an empty subtree. This
-			// keeps the model-side "emptied first subtree" case reachable only via our own concurrent
-			// node release, not via peer-supplied data.
-			if subtreeToCheck.Length() == 0 {
-				return errors.NewProcessingError("[CheckBlockSubtrees][%s] subtree has zero nodes", subtreeHash.String())
+				return err
 			}
 
 			// Adaptive-fetch gate: when optimistic, skip subtreeData entirely.
@@ -278,7 +146,16 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 					return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to check if subtree data exists in store", subtreeHash.String(), err)
 				}
 
-				if !subtreeDataExists {
+				// A peer subtree stored with conflicting txs kept aside had its other txs
+				// validated when it arrived; only the kept-aside txs need prewarming.
+				keptAside, keptAsideLoaded, err := u.keptAsideToPrewarm(gCtx, subtreeToCheck, subtreeDataExists)
+				if err != nil {
+					return err
+				}
+
+				if keptAsideLoaded {
+					subtreeTxs[subtreeIdx] = keptAside
+				} else if !subtreeDataExists {
 					// get the subtree data from the peer and process it directly
 					url, joinErr := util.JoinPeerURL(request.BaseUrl, "subtree_data", subtreeHash.String())
 					if joinErr != nil {
@@ -386,15 +263,183 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 	return allTransactions, batchArenas, nil
 }
 
+// getSubtreeToCheck returns the node list of subtreeHash: from a local subtree
+// file when one exists (FileTypeSubtreeToCheck or FileTypeSubtree), otherwise
+// fetched from the peer, checked against its root, and stored as
+// FileTypeSubtreeToCheck with the given DAH. A subtree with zero nodes is
+// refused however it was obtained.
+func (u *Server) getSubtreeToCheck(ctx context.Context, request *subtreevalidation_api.CheckBlockSubtreesRequest, subtreeHash chainhash.Hash, peerID string, dah uint32) (*subtreepkg.Subtree, error) {
+	// A subtree may be available locally under either:
+	//   - FileTypeSubtreeToCheck — fetched from a peer, pending validation
+	//   - FileTypeSubtree        — already validated (e.g. legacy catch-up's
+	//                               quickValidationMode validated txs inline
+	//                               before writing the subtree)
+	// We must consult both before falling back to an HTTP fetch. Otherwise
+	// CheckBlockSubtrees will try to HTTP-download a subtree we already have
+	// — and for baseURL="legacy" the synthetic URL has no scheme, so the
+	// request fails outright.
+	localFileType, localExists, err := u.findLocalSubtreeFile(ctx, subtreeHash)
+	if err != nil {
+		return nil, errors.NewStorageError("[CheckBlockSubtrees][%s] failed to check if subtree exists in store", subtreeHash.String(), err)
+	}
+
+	var subtreeToCheck *subtreepkg.Subtree
+
+	if localExists {
+		// read from whichever local file we found
+		subtreeReader, err := u.subtreeStore.GetIoReader(ctx, subtreeHash[:], localFileType)
+		if err != nil {
+			return nil, errors.NewStorageError("[CheckBlockSubtrees][%s] failed to get subtree from store", subtreeHash.String(), err)
+		}
+		defer subtreeReader.Close()
+
+		// Use pooled bufio.Reader to reduce allocations (eliminates 50% of GC pressure)
+		bufferedReader := bufioReaderPool.Get().(*bufio.Reader)
+		bufferedReader.Reset(subtreeReader)
+		defer func() {
+			bufferedReader.Reset(nil) // Clear reference before returning to pool
+			bufioReaderPool.Put(bufferedReader)
+		}()
+
+		subtreeToCheck, err = subtreepkg.NewSubtreeFromReader(bufferedReader)
+		if err != nil {
+			return nil, errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to deserialize subtree", subtreeHash.String(), err)
+		}
+	} else {
+		// get the subtree from the peer
+		url, joinErr := util.JoinPeerURL(request.BaseUrl, "subtree", subtreeHash.String())
+		if joinErr != nil {
+			return nil, errors.NewServiceError("[CheckBlockSubtrees][%s] invalid peer base URL", subtreeHash.String(), joinErr)
+		}
+
+		// Bound the body at the receive-side policy cap (MaxIncomingSubtreeBytes) so a
+		// malicious peer can't OOM us by streaming oversized responses. This must be
+		// independent of local BlockAssembly.MaximumMerkleItemsPerSubtree, which only
+		// controls what *this node* assembles; peers may legitimately produce larger subtrees.
+		maxSubtreeBytes := u.settings.SubtreeValidation.MaxIncomingSubtreeBytes
+
+		// Retry a 429/503 rather than failing the whole block on one rate-limited GET.
+		subtreeNodeBytes, err := util.DoHTTPRequestBoundedWithRetry(ctx, url, maxSubtreeBytes)
+		if err != nil {
+			return nil, errors.NewServiceError("[CheckBlockSubtrees][%s] failed to get subtree from %s", subtreeHash.String(), url, err)
+		}
+
+		// Track bytes downloaded from peer
+		if u.p2pClient != nil && peerID != "" {
+			if err := u.p2pClient.RecordBytesDownloaded(ctx, peerID, uint64(len(subtreeNodeBytes))); err != nil {
+				u.logger.Warnf("[CheckBlockSubtrees][%s] failed to record %d bytes downloaded from peer %s: %v", subtreeHash.String(), len(subtreeNodeBytes), peerID, err)
+			}
+		}
+
+		// Bound the leaf count by the receive-side cap (same rationale as the body cap above):
+		// peers may legitimately produce subtrees larger than the local assembly policy. The
+		// bounded HTTP read already enforces this, but we keep the explicit check as a guard
+		// before subtreepkg.NewIncompleteTreeByLeafCount allocates against the count.
+		leafCount := len(subtreeNodeBytes) / chainhash.HashSize
+		maxIncomingLeaves := int(maxSubtreeBytes / int64(chainhash.HashSize))
+		if err := validateSubtreeLeafCount(subtreeHash, leafCount, maxIncomingLeaves); err != nil {
+			return nil, err
+		}
+
+		var subtreeBytes []byte
+
+		subtreeToCheck, subtreeBytes, err = subtreeToCheckFromNodes(subtreeHash, leafCount, func(i int) (nodeHash chainhash.Hash) {
+			copy(nodeHash[:], subtreeNodeBytes[i*chainhash.HashSize:(i+1)*chainhash.HashSize])
+			return nodeHash
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		// Store the subtreeToCheck marker for later processing, with a DAH of
+		// current block height + subtree-validation retention (set above).
+		if err = u.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, subtreeBytes, options.WithDeleteAt(dah)); err != nil {
+			// ErrBlobAlreadyExists is benign HERE: the filename is the merkle
+			// root of the nodes (verified above), so an existing file holds the
+			// same transaction list, which is all this call site needs. This
+			// happens when the same block is validated concurrently (announced by
+			// two peers) or retried after a partial attempt — racing on this
+			// write must not fail the block. Mirrors the same handling for
+			// FileTypeSubtree/FileTypeSubtreeMeta in ValidateSubtreeInternal.
+			//
+			// Do NOT generalise this to "the file is content-addressed, so the
+			// bytes are identical". The ConflictingNodes trailer sits after the
+			// merkle-committed nodes and is NOT covered by the root hash, and
+			// markConflictingTxsInSubtrees rewrites it in place afterwards. Two
+			// files under one subtree key can therefore disagree about which
+			// transactions are conflicting — which is why that trailer is treated
+			// as a candidate index and re-checked against the candidate chain,
+			// never trusted as a per-block fact.
+			if errors.Is(err, errors.ErrBlobAlreadyExists) {
+				u.logger.Warnf("[CheckBlockSubtrees][%s] subtreeToCheck already exists in store", subtreeHash.String())
+			} else {
+				return nil, errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to store subtreeToCheck", subtreeHash.String(), err)
+			}
+		}
+	}
+
+	// Reject a zero-node subtree however it was obtained (bitcoin-sv/teranode#4692). The fetch
+	// branch above already errors on a zero-leaf count before storing, but a zero-node blob
+	// already sitting on disk reaches this point through the local-read branch with no other
+	// check. A subtree always carries at least one node, so an empty one here is junk; abort
+	// this subtree's worker so the block never reaches block.Valid with an empty subtree. This
+	// keeps the model-side "emptied first subtree" case reachable only via our own concurrent
+	// node release, not via peer-supplied data. Only a blob already on our disk gets here, so the
+	// error is local: it is not the serving peer's response.
+	if subtreeToCheck.Length() == 0 {
+		return nil, errors.NewProcessingError("[CheckBlockSubtrees][%s] subtree has zero nodes", subtreeHash.String())
+	}
+
+	return subtreeToCheck, nil
+}
+
+// feedsBlockAssembly reports whether a block's transactions may be added to
+// block assembly. Only when the FSM state allows it (stateFeeds: RUNNING, or a
+// short catchup from RUNNING that keeps the hand-off), and only when the block is
+// not above tip+1: a height locktime final there may not be final at tip+1.
+//
+// A block under other transaction rules than tip+1 (a side block below Genesis or
+// Chronicle) still feeds. Its txs carry the block's height, and block assembly's era
+// filter drops them and records the drop, so a descendant in a later block of the
+// same fork, under tip+1's rules, is dropped with them. Withholding them here would
+// leave block assembly unaware of them, and let such a descendant in without its
+// parent. A block that feeds even when it does not extend the tip keeps the txs of a
+// competitor that loses in the template.
+func (u *Server) feedsBlockAssembly(ctx context.Context, stateFeeds bool, blockHeight uint32) (bool, error) {
+	if !stateFeeds {
+		return false, nil
+	}
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return false, errors.NewServiceError("failed to get best block header", err)
+	}
+
+	return blockHeight <= tipMeta.Height+1, nil
+}
+
+// CheckBlockSubtrees validates every subtree a block references, fetching any it
+// does not hold, and reports whether the block's transactions are valid.
+//
+// Every error return goes through errors.WrapGRPC. teranode's *Error has no
+// GRPCStatus method and the gRPC server installs no error-converting interceptor,
+// so a bare *Error crosses the wire as codes.Unknown and the caller's
+// errors.UnwrapGRPC rebuilds only a generic ERR_ERROR. Block validation then
+// cannot tell this node's own faults from a bad block, and charges them to the
+// peer that served it (issues 1031 and 1368). WrapGRPC carries the whole chain in
+// the status details, consensus verdicts included.
 func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidation_api.CheckBlockSubtreesRequest) (*subtreevalidation_api.CheckBlockSubtreesResponse, error) {
 	block, err := model.NewBlockFromBytes(request.Block)
 	if err != nil {
-		return nil, errors.NewProcessingError("[CheckBlockSubtrees] Failed to get block from blockchain client", err)
+		// This message is the status line the caller logs, so it names the real failure.
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] failed to deserialise block from request bytes", err))
 	}
 
 	if request.BaseUrl != "" {
 		if err := util.ValidateURL(request.BaseUrl); err != nil {
-			return nil, errors.NewInvalidArgumentError("[CheckBlockSubtrees] invalid BaseUrl: %v", err)
+			// No %v verb: errors.New* takes a trailing error as the wrapped cause,
+			// so the verb would reach the caller's status line unformatted.
+			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("[CheckBlockSubtrees] invalid BaseUrl", err))
 		}
 	}
 
@@ -477,7 +522,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	if err := existsGroup.Wait(); err != nil {
-		return nil, err
+		return nil, errors.WrapGRPC(err)
 	}
 
 	missingSubtrees := make([]chainhash.Hash, 0, len(block.Subtrees))
@@ -504,6 +549,21 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		}
 	}
 
+	// The probe below costs a store read per leaf of every listed cached subtree,
+	// and the list is a peer claim until it is bound to the header. Bind it first,
+	// so a repeated or unbound list is rejected before it reaches the store.
+	bodyBound := false
+
+	if len(cachedSubtrees) > 0 {
+		dah := u.utxoStore.GetBlockHeight() + u.settings.GetSubtreeValidationBlockHeightRetention()
+
+		if err = u.checkBlockBodyBound(ctx, request, block, peerID, dah); err != nil {
+			return nil, errors.WrapGRPC(err)
+		}
+
+		bodyBound = true
+	}
+
 	if err = u.checkCachedSubtreesAgainstCandidateChain(ctx, block, cachedSubtrees); err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
@@ -514,6 +574,11 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			Blessed: true,
 		}, nil
 	}
+
+	prometheusBlockMissingSubtrees.Add(float64(len(missingSubtrees)))
+	prometheusBlockMissingSubtreesOutstanding.Add(float64(len(missingSubtrees)))
+
+	defer prometheusBlockMissingSubtreesOutstanding.Sub(float64(len(missingSubtrees)))
 
 	u.logger.Infof("[CheckBlockSubtrees] Found %d missing subtrees for block %s, proceeding with validation", len(missingSubtrees), block.Hash().String())
 
@@ -537,27 +602,46 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		// hash pointer; that nil-guard lives inside fetchCandidateParentMedianTime.
 		candidateParentMedianTime, mtpErr = u.fetchCandidateParentMedianTime(ctx, block.Header.HashPrevBlock)
 		if mtpErr != nil {
-			return nil, errors.NewProcessingError("[CheckBlockSubtrees] candidate-parent MTP", mtpErr)
+			return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] candidate-parent MTP", mtpErr))
 		}
+	}
+
+	// BIP68 coin times along the candidate's own branch, for a candidate whose parent is off
+	// the current chain (fetchCandidateForkMTPs).
+	candidateFork, forkErr := u.fetchCandidateForkMTPs(ctx, block.Header.HashPrevBlock, block.Height)
+	if forkErr != nil {
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] candidate branch coin times", forkErr))
 	}
 
 	// Capture the FSM state ONCE for the whole CheckBlockSubtrees call and reuse
 	// it for both the per-batch processTransactionsInLevels pass and the
 	// validateSubtree closure below. Querying it twice (once per pipeline) could
 	// straddle an FSM transition and give the two pipelines divergent
-	// WithAddTXToBlockAssembly settings for the same block. While catching up
-	// blocks, transactions must NOT be added to block assembly.
+	// WithAddTXToBlockAssembly settings for the same block. Bulk catch-up keeps
+	// transactions out of block assembly; a short run can explicitly keep the hand-off.
 	currentState, err := u.blockchainClient.GetFSMCurrentState(ctx)
 	if err != nil {
 		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to get FSM current state", err))
 	}
 
-	addTXToBlockAssembly := *currentState != blockchain.FSMStateCATCHINGBLOCKS
+	// Only RUNNING feeds block assembly. IDLE can follow an operator STOP while
+	// a catchup batch is still validating historical blocks. The exception is a
+	// short catchup that started from RUNNING: block validation asks to keep the
+	// hand-off on, offering unseen fork transactions to the pool through the
+	// existing RUNNING path (including its block-context queue-shed policy).
+	// Either way the block must also pass feedsBlockAssembly's height gate.
+	stateFeeds := *currentState == blockchain.FSMStateRUNNING ||
+		(*currentState == blockchain.FSMStateCATCHINGBLOCKS && request.GetKeepBlockAssemblyHandoff())
+
+	addTXToBlockAssembly, err := u.feedsBlockAssembly(ctx, stateFeeds, block.Height)
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to decide block assembly feed", err))
+	}
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
-		return nil, errors.NewProcessingError("[CheckSubtree] Failed to get block headers from blockchain client", err)
+		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to get block headers from blockchain client", err))
 	}
 
 	blockIds := make(map[uint32]bool, len(blockHeaderIDs))
@@ -566,6 +650,23 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	dah := u.utxoStore.GetBlockHeight() + u.settings.GetSubtreeValidationBlockHeightRetention()
+
+	// During catch-up above the checkpoint, with the validator in this process,
+	// each load batch is checked on all cores and written with
+	// SpendAndCreateMulti (processTransactionsBatched). That path writes before
+	// block.Valid runs, so it first proves the body is the one the header
+	// commits to. The batch path never hands transactions to block assembly, so a
+	// short catchup from RUNNING that keeps the hand-off on takes the level path.
+	checker, batched := u.batchChecker(*currentState, block.Height)
+	if addTXToBlockAssembly {
+		checker, batched = nil, false
+	}
+
+	if batched && !bodyBound {
+		if err = u.checkBlockBodyBound(ctx, request, block, peerID, dah); err != nil {
+			return nil, errors.WrapGRPC(err)
+		}
+	}
 
 	// Calculate batch size dynamically based on configured transaction batch size
 	totalSubtrees := len(missingSubtrees)
@@ -642,7 +743,14 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			u.logger.Debugf("[CheckBlockSubtrees] Batch %d/%d loaded %d transactions for block %s, now processing", batchIdx+1, numBatches, batchTxCount, block.Hash().String())
 
 			if batchTxCount > 0 {
-				if procErr := u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, blockIds, addTXToBlockAssembly); procErr != nil {
+				var procErr error
+				if batched {
+					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds)
+				} else {
+					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, candidateFork, blockIds, addTXToBlockAssembly)
+				}
+
+				if procErr != nil {
 					return errors.NewProcessingError("[CheckBlockSubtreesRequest] Failed to process transactions in batch %d", batchIdx+1, procErr)
 				}
 
@@ -654,7 +762,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		releaseArenas,
 	)
 	if err != nil {
-		return nil, err
+		return nil, errors.WrapGRPC(err)
 	}
 
 	u.logger.Infof("[CheckBlockSubtrees] Completed processing %d transactions across %d subtree batches", totalProcessedTxs, numBatches)
@@ -688,29 +796,16 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	//       state the floater block is invalidated/rolled back (including the
 	//       optimistically-added block), in CATCHINGBLOCKS it
 	//       stays incomplete and is retried (preserving #1031);
-	//   (c) block-assembly contamination — FSM-gated off in
-	//       CATCHINGBLOCKS (both this closure and
-	//       processTransactionsInLevels gate on the same addTXToBlockAssembly
-	//       captured once above);
-	//       in RUNNING the substitution is byte-identical to the everyday
-	//       mempool policy-mode path (substituteUnconfirmedHeights with the
-	//       candidate height ≈ tip+1), so no new class of transaction reaches
-	//       block assembly.
-	subtreeValidatorOptions := []validator.Option{
-		validator.WithSkipPolicyChecks(true),
-		validator.WithInBlock(true),
-		validator.WithCreateConflicting(true),
-		validator.WithIgnoreLocked(true),
-		validator.WithCandidateBlockTime(candidateBlockTime),
-		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		validator.WithUnconfirmedParentsAtCandidateHeight(true),
-	}
-
+	//   (c) block-assembly contamination — bulk catch-up keeps the hand-off off.
+	//       A short catch-up from RUNNING may explicitly keep it on; both this
+	//       closure and processTransactionsInLevels use the same
+	//       addTXToBlockAssembly captured once above. Kept catch-up uses the
+	//       existing RUNNING block-validation options; an unresolved mempool
+	//       floater still reaches block.Valid's membership check described above.
 	// Reuse the FSM state captured once at the top of CheckBlockSubtrees so this
-	// closure and processTransactionsInLevels cannot diverge across a transition.
-	if !addTXToBlockAssembly {
-		subtreeValidatorOptions = append(subtreeValidatorOptions, validator.WithAddTXToBlockAssembly(false))
-	}
+	// closure and processTransactionsInLevels cannot diverge across a transition:
+	// both build their options with blockTxValidatorOptions.
+	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
 
 	validateSubtree := func(validateCtx context.Context, subtreeHash chainhash.Hash) (*subtreepkg.Subtree, error) {
 		v := ValidateSubtree{
@@ -718,6 +813,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			BaseURL:       request.BaseUrl,
 			AllowFailFast: false,
 			PeerID:        peerID,
+			FromBlock:     true,
 		}
 
 		return u.ValidateSubtreeInternal(
@@ -757,12 +853,26 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 //
 // # COST
 //
-// Only the conflicting-node trailer is read, which go-subtree recovers by
-// seeking past the node array rather than streaming it. A block whose subtrees
-// carry no conflicting transactions — effectively all of them — costs a few
-// seeks per subtree and no blockchain or UTXO round trips at all. The ancestry
-// fetch and the counter-spend walk happen only when a conflicting transaction
-// is actually present.
+// The store is asked once per block for the transactions it currently flags
+// Conflicting, from its conflicting index, and the block's cached subtrees are
+// matched against that set. Normally the set is empty and nothing else is read.
+// No transaction of a cached subtree is read from the UTXO store: on a big block
+// that was a read per transaction, over a billion per block, for an answer that
+// was almost always "none".
+//
+// The stored ConflictingNodes trailer is still not used. It records what was true
+// at blessing time and is never rewritten for a loser that was never mined, so it
+// answers a strictly weaker question than the fresh path's and leaves identical
+// block bytes to be judged by whether a node still held the blob (issue #1742).
+// The conflicting index answers the same question as the per-transaction read
+// did, from the store's current state.
+//
+// Until the store can answer from its index (the index is still building, or
+// the server cannot hold one) the check falls back to reading every transaction's
+// Conflicting flag, which is correct but slow.
+//
+// The ancestry fetch and the counter-spend walk still happen only when a
+// conflicting transaction is actually present — effectively never.
 //
 // The ancestry window (retention*2) is deliberately wider than the subtree
 // retention window, so a cached subtree cannot outlive the range this check can
@@ -800,60 +910,181 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 		blockIds[blockID] = true
 	}
 
-	for _, txHash := range conflictingTxHashes {
-		// Same predicate the full-validation path applies via
-		// blessMissingTransaction. Note what that does and does not buy: the two
-		// paths agree on the QUESTION, but they do not start from the same facts.
-		// The fresh path asks it about every transaction the store currently
-		// flags Conflicting; this path can only ask it about the transactions the
-		// trailer names. A transaction that became conflicting after its subtree
-		// was blessed, and whose loser is never mined, never gets a trailer
-		// rewrite — so the cached path can still bless a block the fresh path
-		// would reject. That residual is divergence only: with no trailer entry
-		// there is no promotion, so no confirmed spend is reversed. Closing it
-		// needs the per-transaction conflicting flag, which is a wider change.
-		//
-		// Wrapped as a processing error
-		// rather than forced to tx-invalid: the underlying call returns
-		// ErrTxInvalid only for a genuine ancestry conflict, and errors.Is finds
-		// it through the chain. A walk-budget or store failure stays retryable
-		// instead of permanently marking the block invalid.
-		if err = u.checkCounterConflictingOnCurrentChain(ctx, txHash, blockIds); err != nil {
-			// A trailer names transactions that may have been pruned since the
-			// subtree was blessed — the trailer outlives the records it points
-			// at. The pre-existing caller of this predicate never saw that,
-			// because it had just validated the transaction and so knew the
-			// record existed; reading trailers from cached files removes that
-			// precondition.
-			//
-			// A record we cannot find is not evidence of an ancestor double
-			// spend. Rejecting on it would make one node refuse a block its
-			// peers accept purely because it pruned earlier — a node-local
-			// consensus split caused by housekeeping. Fail open, matching the
-			// same decision in filterAncestryConfirmedLosers, and leave the
-			// store-level guard to catch a real conflict at promotion time.
-			if errors.Is(err, errors.ErrTxNotFound) {
-				u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree conflict: a counter-conflicting record is no longer in the store, skipping",
-					block.Hash().String(), txHash.String())
+	// the block's candidate times, as CheckBlockSubtrees derives them for the validator, for the
+	// finality half of checkStoredTxAtHeight below
+	var candidateBlockTime, candidateParentMedianTime uint32
+	if block.Height < uint32(u.settings.ChainCfgParams.CSVHeight) {
+		candidateBlockTime = block.Header.Timestamp
+	} else if candidateParentMedianTime, err = u.fetchCandidateParentMedianTime(ctx, block.Header.HashPrevBlock); err != nil {
+		return errors.NewProcessingError("[CheckBlockSubtrees][%s] candidate-parent MTP for cached-subtree check", block.Hash().String(), err)
+	}
 
-				continue
+	atHeightOptions := validator.ProcessOptions(
+		validator.WithSkipPolicyChecks(true),
+		validator.WithCandidateBlockTime(candidateBlockTime),
+		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
+	)
+
+	for _, txHash := range conflictingTxHashes {
+		// A conflicting record may have been created by another candidate block at another
+		// height; check it at this block's height, as the full-validation path does
+		// (checkStoredConflictingAtHeight). A record pruned since the probe, the tx or a parent,
+		// fails open, as below.
+		if err = u.checkStoredTxAtHeight(ctx, txHash, nil, block.Height, atHeightOptions); err != nil {
+			if !errors.Is(err, errors.ErrTxNotFound) {
+				return err
 			}
 
-			return errors.NewProcessingError("[CheckBlockSubtrees][%s][%s] cached subtree conflicts with the candidate chain", block.Hash().String(), txHash.String(), err)
+			u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree tx at the block's height: it or a parent is no longer in the store, skipping",
+				block.Hash().String(), txHash.String())
 		}
+	}
+
+	// Same predicate the full-validation path applies via
+	// blessMissingTransaction, and now over the same facts: both paths ask it
+	// about every transaction the store currently flags Conflicting. This used
+	// to be asked only of the transactions a subtree's trailer named, which
+	// missed any transaction that became conflicting after its subtree was
+	// blessed and whose loser was never mined — the residual tracked as issue
+	// #1742, closed by sourcing the flag from the store above.
+	//
+	// Asked once for all of them, not once per transaction: the transactions
+	// share cones, and the per-transaction loop re-walked them N^2/2 times
+	// (issue 2037). Sourcing the set from the store rather than the trailer
+	// raises that N, so the batch is what keeps this path affordable.
+	//
+	// Wrapped as a processing error
+	// rather than forced to tx-invalid: the underlying call returns
+	// ErrTxInvalid only for a genuine ancestry conflict, and errors.Is finds
+	// it through the chain. A walk-budget or store failure stays retryable
+	// instead of permanently marking the block invalid, unless another
+	// member read is proven mined on the candidate chain.
+	notFound, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, conflictingTxHashes, blockIds, skipMissingRecords)
+	if err != nil {
+		return errors.NewProcessingError("[CheckBlockSubtrees][%s] cached subtree conflicts with the candidate chain", block.Hash().String(), err)
+	}
+
+	// Each of these hashes was read from the store moments ago, so a record
+	// missing now means a counter-conflicting record is gone, or the
+	// transaction itself was pruned between the probe and this walk. The
+	// pre-existing caller of this predicate never saw either, because it had
+	// just validated the transaction and so knew the record existed; probing
+	// cached subtrees removes that precondition.
+	//
+	// A record we cannot find is not evidence of an ancestor double
+	// spend. Rejecting on it would make one node refuse a block its
+	// peers accept purely because it pruned earlier — a node-local
+	// consensus split caused by housekeeping. Fail open, matching the
+	// same decision in filterAncestryConfirmedLosers, and leave the
+	// store-level guard to catch a real conflict at promotion time.
+	for _, txHash := range notFound {
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree conflict: a counter-conflicting record is no longer in the store, skipping",
+			block.Hash().String(), txHash.String())
 	}
 
 	return nil
 }
 
-// cachedSubtreeConflictingNodes collects the conflicting-node trailers of every
-// subtree referenced by the block.
+// cachedSubtreeConflictingNodes reports which transactions of the block's cached
+// subtrees the UTXO store currently flags Conflicting.
 //
-// Fails closed: the caller has just established that each file exists, so a read
-// or parse failure here is a transient fault or a corrupt file, never evidence
-// that a subtree has no conflicting transactions. Treating it as "none" would
-// turn a storage hiccup into a bypass of the check above.
+// It deliberately does NOT read each subtree's ConflictingNodes trailer. The
+// trailer records what was true when the subtree was blessed, and it is rewritten
+// only by markConflictingTxsInSubtrees, which buckets losers by txMeta.BlockIDs —
+// so a transaction demoted without ever being mined never gets its subtree
+// rewritten and never appears there. Asking the trailer therefore answered a
+// strictly weaker question than the fresh path's, which is the divergence issue
+// #1742 tracks: the same block bytes could be blessed by a node holding the blob
+// and rejected by one that had pruned it. The store holds the current fact, so
+// this asks the store.
+//
+// It asks once, for the set of transactions the store flags Conflicting, which
+// the store answers from its conflicting index; it never reads the transactions
+// of an already-validated subtree one by one. An empty set, the normal case, ends
+// the check without opening a subtree file. Otherwise each subtree's node hashes
+// are matched against the set. Only a store that cannot answer from its index
+// yet (index still building, server too old) sends the check down the
+// per-transaction fallback, cachedSubtreeConflictingNodesFor.
+//
+// Fails closed on faults: a failed index read, and a subtree file that cannot be
+// read or parsed (the caller has just established that each file exists), are
+// faults, never evidence that a subtree has no conflicting transactions. Treating
+// either as "none" would turn a storage hiccup into a bypass of the check above.
+// The one exception is a transaction absent from the store. It is not in the
+// index, and the fallback skips it rather than failing (both backends report it
+// through item.Err) — the same fail-open the caller applies to a pruned
+// counter-conflicting record. Failing would reject any block whose subtree blob
+// outlived its transaction records, against peers that cannot supply a record
+// missing from this node's store.
+//
+// The skip is NOT proof the transaction was never conflicting. A record that aged
+// out may have been. It is only as safe as the retention ordering: a conflicting
+// record gets DAH = demotion height + 1 + UtxoStore retention (set only if no DAH
+// is set yet), a subtree blob gets DAH = blessing height + SubtreeValidation
+// retention, and demotion follows blessing. That ordering flips if
+// UtxoStore.BlockHeightRetentionAdjustment is set below
+// SubtreeValidation.BlockHeightRetentionAdjustment, and blockpersister sets the
+// subtree DAH to 0 (keep forever). In those cases this path can bless what the
+// fresh path would reject.
+//
+// The fallback requests only fields.Conflicting: the narrowest question that
+// settles the verdict.
 func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtrees []chainhash.Hash) ([]chainhash.Hash, error) {
+	store, _ := u.decorateReadPath(true)
+
+	var (
+		conflicting []chainhash.Hash
+		indexed     bool
+	)
+
+	if err := u.withStoreRetry(ctx, "conflicting index read", func() error {
+		var readErr error
+
+		conflicting, indexed, readErr = store.ConflictingTxHashes(ctx)
+
+		return readErr
+	}); err != nil {
+		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes] failed to read the store's conflicting transactions", err)
+	}
+
+	if !indexed {
+		u.logger.Warnf("[cachedSubtreeConflictingNodes] the UTXO store cannot answer from its conflicting index yet, reading every transaction of %d cached subtree(s)", len(cachedSubtrees))
+
+		return u.forEachCachedSubtree(ctx, cachedSubtrees, u.cachedSubtreeConflictingNodesFor)
+	}
+
+	if len(conflicting) == 0 {
+		return nil, nil
+	}
+
+	conflictingSet := make(map[chainhash.Hash]struct{}, len(conflicting))
+	for _, hash := range conflicting {
+		conflictingSet[hash] = struct{}{}
+	}
+
+	return u.forEachCachedSubtree(ctx, cachedSubtrees, func(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error) {
+		nodeBytes, err := u.readCachedSubtreeNodes(ctx, subtreeHash)
+		if err != nil {
+			return nil, err
+		}
+
+		var inSubtree []chainhash.Hash
+
+		for offset := 0; offset+chainhash.HashSize <= len(nodeBytes); offset += chainhash.HashSize {
+			hash := chainhash.Hash(nodeBytes[offset : offset+chainhash.HashSize])
+			if _, ok := conflictingSet[hash]; ok {
+				inSubtree = append(inSubtree, hash)
+			}
+		}
+
+		return inSubtree, nil
+	})
+}
+
+// forEachCachedSubtree runs find on every cached subtree in parallel and returns
+// the hashes it found, in subtree order.
+func (u *Server) forEachCachedSubtree(ctx context.Context, cachedSubtrees []chainhash.Hash,
+	find func(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error)) ([]chainhash.Hash, error) {
 	perSubtree := make([][]chainhash.Hash, len(cachedSubtrees))
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -864,21 +1095,12 @@ func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtre
 		subtreeHash := cachedSubtrees[idx]
 
 		g.Go(func() error {
-			reader, err := u.subtreeStore.GetIoReader(gCtx, subtreeHash[:], fileformat.FileTypeSubtree)
+			found, err := find(gCtx, subtreeHash)
 			if err != nil {
-				return errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read cached subtree", subtreeHash.String(), err)
+				return err
 			}
 
-			defer func() {
-				_ = reader.Close()
-			}()
-
-			conflictingNodes, err := subtreepkg.DeserializeSubtreeConflictingFromReader(reader)
-			if err != nil {
-				return errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read conflicting nodes from cached subtree", subtreeHash.String(), err)
-			}
-
-			perSubtree[idx] = conflictingNodes
+			perSubtree[idx] = found
 
 			return nil
 		})
@@ -889,11 +1111,173 @@ func (u *Server) cachedSubtreeConflictingNodes(ctx context.Context, cachedSubtre
 	}
 
 	var all []chainhash.Hash
-	for _, conflictingNodes := range perSubtree {
-		all = append(all, conflictingNodes...)
+	for _, found := range perSubtree {
+		all = append(all, found...)
 	}
 
 	return all, nil
+}
+
+// readCachedSubtreeNodes reads a cached subtree's node hashes, 32 bytes each.
+// Stopping before the trailer keeps this immune to what the trailer says (or
+// whether it is there at all) and skips building Node structs for leaves that are
+// only ever used as lookup keys.
+func (u *Server) readCachedSubtreeNodes(ctx context.Context, subtreeHash chainhash.Hash) ([]byte, error) {
+	reader, err := u.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+	if err != nil {
+		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read cached subtree", subtreeHash.String(), err)
+	}
+
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	nodeBytes, err := subtreepkg.DeserializeNodesFromReader(reader)
+	if err != nil {
+		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read nodes from cached subtree", subtreeHash.String(), err)
+	}
+
+	return nodeBytes, nil
+}
+
+// cachedSubtreeConflictingNodesFor reads one cached subtree's transaction hashes
+// and returns those the store currently flags Conflicting, reading each
+// transaction's record. It is the fallback for a store that cannot answer from
+// its conflicting index.
+func (u *Server) cachedSubtreeConflictingNodesFor(ctx context.Context, subtreeHash chainhash.Hash) ([]chainhash.Hash, error) {
+	nodeBytes, err := u.readCachedSubtreeNodes(ctx, subtreeHash)
+	if err != nil {
+		return nil, err
+	}
+
+	numNodes := len(nodeBytes) / chainhash.HashSize
+	if numNodes == 0 {
+		return nil, nil
+	}
+
+	batchSize := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize
+	if batchSize <= 0 {
+		batchSize = numNodes
+	}
+
+	numBatches := (numNodes + batchSize - 1) / batchSize
+	perBatch := make([][]chainhash.Hash, numBatches)
+
+	// Batches go to the store in parallel, as in processTxMetaUsingStore:
+	// parallelism across subtrees alone leaves a block of a few large subtrees
+	// doing its round trips one at a time.
+	g, gCtx := errgroup.WithContext(ctx)
+	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
+
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		batchIdx := batchIdx
+		start := batchIdx * batchSize
+		end := subtreepkg.Min(start+batchSize, numNodes)
+
+		g.Go(func() error {
+			conflicting, err := u.conflictingInBatch(gCtx, subtreeHash, nodeBytes[start*chainhash.HashSize:end*chainhash.HashSize])
+			if err != nil {
+				return err
+			}
+
+			perBatch[batchIdx] = conflicting
+
+			return nil
+		})
+	}
+
+	if err = g.Wait(); err != nil {
+		return nil, err
+	}
+
+	var conflicting []chainhash.Hash
+	for _, batch := range perBatch {
+		conflicting = append(conflicting, batch...)
+	}
+
+	return conflicting, nil
+}
+
+// conflictingInBatch decorates one run of 32-byte transaction hashes with
+// fields.Conflicting and returns the flagged ones.
+func (u *Server) conflictingInBatch(ctx context.Context, subtreeHash chainhash.Hash, nodeBytes []byte) ([]chainhash.Hash, error) {
+	numNodes := len(nodeBytes) / chainhash.HashSize
+
+	itemsPtr := getUnresolvedMetaDataSlice(numNodes)
+	items := *itemsPtr
+
+	defer func() {
+		*itemsPtr = items
+		putUnresolvedMetaDataSlice(itemsPtr)
+	}()
+
+	for idx := 0; idx < numNodes; idx++ {
+		var hash chainhash.Hash
+		copy(hash[:], nodeBytes[idx*chainhash.HashSize:(idx+1)*chainhash.HashSize])
+
+		if hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			// Not a transaction, and not in the store.
+			continue
+		}
+
+		items = append(items, &utxostore.UnresolvedMetaData{Hash: hash, Idx: idx})
+	}
+
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	// Straight to the origin store: a one-field read must not populate the txmeta
+	// cache (see decorateReadPath).
+	store, _ := u.decorateReadPath(true)
+
+	// withStoreRetry reports a cancelled context as cancellation, not as a storage
+	// fault blockvalidation would redeliver the block for.
+	if err := u.withStoreRetry(ctx, fmt.Sprintf("conflicting probe of %d txs", len(items)), func() error {
+		for _, item := range items {
+			item.Data, item.Err = nil, nil
+		}
+
+		if err := store.BatchDecorate(ctx, items, fields.Conflicting); err != nil {
+			return err
+		}
+
+		// Aerospike reports a per-record timeout on the item, not from the call,
+		// and as the client's own error, which IsRetryableError does not know.
+		// Any per-record failure other than not-found therefore fails the attempt
+		// as a storage error, so the bounded retry covers it.
+		for _, item := range items {
+			if item.Err != nil && !errors.Is(item.Err, errors.ErrTxNotFound) {
+				return errors.NewStorageError("[cachedSubtreeConflictingNodes][%s] failed to read record %s", subtreeHash.String(), item.Hash.String(), item.Err)
+			}
+		}
+
+		return nil
+	}); err != nil {
+		return nil, errors.NewProcessingError("[cachedSubtreeConflictingNodes][%s] failed to read conflicting flags", subtreeHash.String(), err)
+	}
+
+	prometheusSubtreeValidationCachedConflictProbes.Add(float64(len(items)))
+
+	var out []chainhash.Hash
+
+	for _, item := range items {
+		if item.Err != nil {
+			// Absent from the store (the only item error the retry above lets
+			// through): skipped, see cachedSubtreeConflictingNodes. Failing here
+			// would reject any block whose subtree blob outlived its transaction
+			// records, and block validation maps ErrTxNotFound to a
+			// transient-incomplete retry against peers that cannot supply a record
+			// missing from OUR store.
+			continue
+		}
+
+		if item.Data != nil && item.Data.Conflicting {
+			out = append(out, item.Hash)
+		}
+	}
+
+	return out, nil
 }
 
 // findLocalSubtreeFile reports whether this node already has a copy of the given
@@ -1073,8 +1457,11 @@ func (u *Server) processSubtreeDataStream(ctx context.Context, subtree *subtreep
 		}
 	}()
 
-	// Use TeeReader to split network stream to storage and parser simultaneously
-	teeReader := io.TeeReader(body, pw)
+	// Use TeeReader to split network stream to storage and parser simultaneously.
+	// storeSide records whether a write into the store failed, which tells a parse
+	// error caused by the store from one caused by the peer's bytes.
+	storeSide := &pipeWriteRecorder{w: pw}
+	teeReader := io.TeeReader(body, storeSide)
 
 	// Use pooled bufio.Reader for parsing
 	bufferedReader := bufioReaderPool.Get().(*bufio.Reader)
@@ -1098,24 +1485,73 @@ func (u *Server) processSubtreeDataStream(ctx context.Context, subtree *subtreep
 	// Wait for storage operation to complete
 	storeErr := <-storeDone
 
-	// Check for errors from both operations
-	if storeErr != nil {
-		return errors.NewProcessingError("[processSubtreeDataStream] failed to store subtree data", storeErr)
+	// The parser failed on the peer's bytes while every write into the store had
+	// succeeded, so the store's error, if any, is only the abort above echoed
+	// back. Reporting it would make the peer's fault look like a local storage
+	// fault, which catch-up neither charges to the peer nor retries elsewhere, so
+	// it carries a peer code: a bare ProcessingError is a local fault. A cancelled
+	// context also fails the read with no store-side failure, and that is ours.
+	// If the store failed on its own in the same instant, before any write saw
+	// it, that failure is not reported here; nothing was stored, and the next
+	// attempt meets it again.
+	if parseErr != nil && !storeSide.failed {
+		if ctx.Err() != nil {
+			return errors.NewProcessingError("[processSubtreeDataStream] failed to parse transactions", parseErr)
+		}
+
+		return errors.NewNetworkInvalidResponseError("[processSubtreeDataStream] failed to parse transactions", parseErr)
 	}
 
+	// Check for errors from both operations
+	if storeErr != nil {
+		// ErrBlobAlreadyExists is benign HERE, as it is for the subtreeToCheck write above,
+		// when the store refused at the end of the body: a store with an exclusive publish
+		// (options.WithExclusivePublish on the file store, which this writer does not pass)
+		// refuses only a complete body there, so this writer's whole body has streamed through
+		// the tee and every transaction is parsed, which is what this call is for, and the
+		// file on disk is another writer's complete subtreeData for the same root hash. Only
+		// the count check below still decides the call. When the key was taken before this
+		// write began, the store refuses before reading, the tee fails, and the parse check
+		// below fails the call as a local fault. On the file store without that option a
+		// writer that races past the pre-write check publishes by rename and replaces the file.
+		if errors.Is(storeErr, errors.ErrBlobAlreadyExists) {
+			u.logger.Warnf("[processSubtreeDataStream][%s] subtreeData was published by another writer while this one streamed; keeping theirs", subtree.RootHash().String())
+		} else {
+			return errors.NewProcessingError("[processSubtreeDataStream] failed to store subtree data", storeErr)
+		}
+	}
+
+	// Only a store-side failure reaches here with a parse error: a write into the store
+	// failed, so the parse failed with it. That is ours.
 	if parseErr != nil {
 		return errors.NewProcessingError("[processSubtreeDataStream] failed to parse transactions", parseErr)
 	}
 
 	// Verify transaction count
 	if txCount != subtree.Length() {
-		return errors.NewProcessingError("[processSubtreeDataStream] transaction count mismatch: expected %d, got %d", subtree.Length(), txCount)
+		return errors.NewNetworkInvalidResponseError("[processSubtreeDataStream] transaction count mismatch: expected %d, got %d", subtree.Length(), txCount)
 	}
 
 	u.logger.Debugf("[processSubtreeDataStream] Processed %d transactions from subtree %s (single-pass streaming)",
 		txCount, subtree.RootHash().String())
 
 	return nil
+}
+
+// pipeWriteRecorder forwards writes and records whether any failed. It is written
+// only from the parsing goroutine, through the TeeReader.
+type pipeWriteRecorder struct {
+	w      io.Writer
+	failed bool
+}
+
+func (p *pipeWriteRecorder) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	if err != nil {
+		p.failed = true
+	}
+
+	return n, err
 }
 
 // readTransactionsFromSubtreeDataStream reads transactions directly from subtreeData stream.
@@ -1191,7 +1627,7 @@ func (u *Server) readTransactionsFromSubtreeDataStream(subtree *subtreepkg.Subtr
 // the candidate block height before BDK/BIP68 consume the heights. See the
 // consensus-safety discussion on the validateSubtree closure in
 // CheckBlockSubtrees — the same three contract conditions apply here.
-func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
+func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsInLevels",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[processTransactionsInLevels] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -1215,7 +1651,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	// Pre-check: identify transactions that are already validated in cache or UTXO store
 	txMetaSlice := make([]metaSliceItem, len(txHashes))
 
-	missed, err := u.processTxMetaUsingCache(ctx, txHashes, txMetaSlice, false)
+	missed, err := u.processBlockTxMetaUsingCache(ctx, txHashes, txMetaSlice)
 	if err != nil {
 		return errors.NewProcessingError("[processTransactionsInLevels] Failed to check txMeta cache", err)
 	}
@@ -1228,6 +1664,16 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		if err != nil {
 			return errors.NewProcessingError("[processTransactionsInLevels] Failed to check txMeta store", err)
 		}
+	}
+
+	storedConflictingOptions := validator.ProcessOptions(
+		validator.WithSkipPolicyChecks(true),
+		validator.WithCandidateBlockTime(candidateBlockTime),
+		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
+	)
+
+	if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, storedConflictingOptions); err != nil {
+		return err
 	}
 
 	alreadyValidated := len(txHashes) - missed
@@ -1278,41 +1724,64 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	// consensus-safety rationale) — both routes validate txs of the same
 	// PoW-checked candidate block, and divergence would make accept/reject
 	// branch-dependent.
-	validatorOptions := []validator.Option{
-		validator.WithSkipPolicyChecks(true),
-		validator.WithInBlock(true),
-		validator.WithCreateConflicting(true),
-		validator.WithIgnoreLocked(true),
-		validator.WithCandidateBlockTime(candidateBlockTime),
-		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		validator.WithUnconfirmedParentsAtCandidateHeight(true),
-	}
-
 	// addTXToBlockAssembly is captured once by the caller (CheckBlockSubtrees)
 	// from a single FSM read, so this pass and the validateSubtree closure cannot
-	// diverge across an FSM transition. While catching up blocks it is false,
-	// disabling adding transactions to block assembly.
-	if !addTXToBlockAssembly {
-		validatorOptions = append(validatorOptions, validator.WithAddTXToBlockAssembly(false))
-	}
+	// diverge across an FSM transition. Bulk catch-up disables the hand-off; a
+	// short catch-up from RUNNING can explicitly keep it on.
+	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
 
 	// Pre-process validation options
 	processedValidatorOptions := validator.ProcessOptions(validatorOptions...)
 
 	// Pre-warm the MTP store once before spawning per-transaction goroutines, so each goroutine
-	// can read mtpStore[h] without locking and without making gRPC calls.
+	// reads mtpStore[h] under a read lock without gRPC calls, unless the store does not hold
+	// the candidate's base, when the first to see it reloads the store.
 	if err = u.validatorClient.EnsureMTPLoaded(ctx, blockHeight); err != nil {
 		return errors.NewProcessingError("[processTransactionsInLevels] failed to pre-load MTP store: %v", err)
 	}
 
 	// Track validation results. firstErr keeps the first swallowed per-tx error so
 	// the summary error below can chain a cause instead of only reporting counts.
+	// failures tallies every swallowed error by cause, so the summary names each
+	// cause with a count and an example txid instead of one ERROR line per tx.
 	var (
 		errorsFound         atomic.Uint64
 		missingParentErrors atomic.Uint64
+		failures            txFailureTally
 		firstErrMu          sync.Mutex
 		firstErr            error
 	)
+
+	// One summary line per call, however the call ends. This function runs once per
+	// load batch of the block, or on the batch path's fallback transactions, so the
+	// denominator is this call's input, not the block. A store-side cause (circuit
+	// breaker open, context canceled) is this node's problem and still needs to be
+	// seen, so it stays at ERROR, once, with the counts per cause and an example
+	// txid each. The caller's all-missing-parent deferral logs at Info and does not
+	// use this.
+	logFailureSummary := func() {
+		if failures.count() == 0 {
+			return
+		}
+
+		u.logger.Errorf("[processTransactionsInLevels][%s] %d of %d txs in this batch failed (%d missing-parent): %s", blockHash.String(), errorsFound.Load(), totalTxCount, missingParentErrors.Load(), failures.String())
+	}
+
+	// Transactions accepted whose two-phase-commit unlock failed. This path validates with
+	// WithIgnoreLocked(true), so a locked parent never answers a child in the next level
+	// TX_LOCKED and the unlock need not happen between levels. It runs once on return, covering
+	// the error returns too, so a level wait does not carry up to the unlock timeout per level.
+	var (
+		lockedHashes []chainhash.Hash
+		lockedMu     sync.Mutex
+	)
+
+	defer func() {
+		lockedMu.Lock()
+		defer lockedMu.Unlock()
+
+		u.unlockAcceptedTransactions(ctx, subtreeHash, lockedHashes)
+	}()
 
 	// Process each level in series, but all transactions within a level in parallel
 	for level := uint32(0); level <= maxLevel; level++ {
@@ -1357,6 +1826,8 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		// and the existing missing-parent handling is preserved.
 		prefetchedParents, prefetchErr := u.prefetchLevelParents(ctx, levelTxs)
 		if prefetchErr != nil {
+			logFailureSummary()
+
 			return prefetchErr
 		}
 
@@ -1370,6 +1841,8 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		for _, mTx := range levelTxs {
 			tx := mTx.tx
 			if tx == nil {
+				logFailureSummary()
+
 				return errors.NewProcessingError("[processTransactionsInLevels] transaction is nil at level %d", level)
 			}
 
@@ -1386,8 +1859,21 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			}
 
 			g.Go(func() error {
-				// Use existing blessMissingTransaction logic for validation
-				txMeta, err := u.blessMissingTransaction(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, &levelValidatorOptions)
+				// Use existing blessMissing logic for validation. The wrapper drops the
+				// accepted-but-unlock-failed signal this path needs, so call blessMissing direct.
+				txMeta, unlockFailed, err := u.blessMissing(gCtx, blockHash, subtreeHash, tx, blockHeight, blockIds, &levelValidatorOptions)
+
+				// Queue an accepted-but-locked parent for this level's unlock retry before handling
+				// err: the record is spent, created and delivered either way, and children in the next
+				// level spend its outputs. This path counted these transactions in bless_unlock_failed
+				// and, calling the blessMissingTransaction wrapper, had no unlockFailed to act on, so
+				// they stayed locked until mined.
+				if unlockFailed {
+					lockedMu.Lock()
+					lockedHashes = append(lockedHashes, *tx.TxIDChainHash())
+					lockedMu.Unlock()
+				}
+
 				if err != nil {
 					u.logger.Debugf("[processTransactionsInLevels] Failed to validate transaction %s: %v", tx.TxIDChainHash().String(), err)
 
@@ -1399,6 +1885,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 
 					// Count all other errors
 					errorsFound.Add(1)
+					failures.add(*tx.TxIDChainHash(), err)
 
 					if errors.Is(err, errors.ErrTxMissingParent) {
 						// missingParentErrors drives the all-missing-parent deferral below;
@@ -1417,8 +1904,8 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 						u.logger.Errorf("[processTransactionsInLevels] Conflicting-walk limit exceeded for transaction %s: %v", tx.TxIDChainHash().String(), err)
 						return err
 					} else {
-						u.logger.Errorf("[processTransactionsInLevels] Processing error for transaction %s: %v", tx.TxIDChainHash().String(), err)
-
+						// Already logged at Debug above; the cause is tallied and reported once
+						// per call below, with counts and an example per cause (issue 2108).
 						firstErrMu.Lock()
 						if firstErr == nil {
 							firstErr = err
@@ -1439,8 +1926,12 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			})
 		}
 
-		// Fail early if we get an actual tx error thrown
+		// Fail early if we get an actual tx error thrown. The failures tallied before
+		// it (a store fault on a sibling, say) had their own ERROR lines before the
+		// tally and still need to be seen.
 		if err = g.Wait(); err != nil {
+			logFailureSummary()
+
 			return errors.NewProcessingError("[processTransactionsInLevels] Failed to process level %d", level+1, err)
 		}
 
@@ -1469,11 +1960,14 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			u.logger.Infof("[processTransactionsInLevels] %d missing-parent errors (deferred to sequential revalidation)", errorsFound.Load())
 			return nil
 		}
+
+		logFailureSummary()
+
 		if firstErr != nil {
-			return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent)", errorsFound.Load(), missingParentErrors.Load(), firstErr)
+			return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent): %s", errorsFound.Load(), missingParentErrors.Load(), failures.String(), firstErr)
 		}
 
-		return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent)", errorsFound.Load(), missingParentErrors.Load())
+		return errors.NewProcessingError("[processTransactionsInLevels] Completed processing with %d errors (%d missing-parent): %s", errorsFound.Load(), missingParentErrors.Load(), failures.String())
 	}
 
 	u.logger.Debugf("[processTransactionsInLevels] Successfully processed all %d transactions", totalTxCount)
@@ -1535,6 +2029,13 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	}
 
 	prefetchFields := append(append([]fields.FieldName(nil), prefetchParentBaseFields...), fields.Outputs)
+
+	// With lane positions on, the same read also gives each parent's own lane position, which the
+	// validator copies onto the child (validator.Options.PrefetchedParents), and whether it is a
+	// coinbase, which the validator's lanes shadow counts apart.
+	if u.settings.UtxoStore.LaneMigration.Stamps() {
+		prefetchFields = append(prefetchFields, fields.LanePosition, fields.IsCoinbase)
+	}
 
 	items := make([]*utxostore.UnresolvedMetaData, 0, len(distinct))
 	for parentHash := range distinct {
@@ -1664,11 +2165,11 @@ func validateSubtreeLeafCount(subtreeHash chainhash.Hash, leafCount, policyMax i
 	// guarantee local and stable if that constructor ever changes. A subtree always carries at
 	// least one node.
 	if leafCount == 0 {
-		return errors.NewProcessingError("[CheckBlockSubtrees][%s] subtree has zero nodes", subtreeHash.String())
+		return errors.NewNetworkInvalidResponseError("[CheckBlockSubtrees][%s] subtree has zero nodes", subtreeHash.String())
 	}
 
 	if leafCount > policyMax {
-		return errors.NewProcessingError("[CheckBlockSubtrees][%s] subtree response exceeds policy max %d nodes (got %d)",
+		return errors.NewNetworkInvalidResponseError("[CheckBlockSubtrees][%s] subtree response exceeds policy max %d nodes (got %d)",
 			subtreeHash.String(), policyMax, leafCount)
 	}
 
@@ -1708,6 +2209,244 @@ func (u *Server) fetchCandidateParentMedianTime(ctx context.Context, parentHash 
 	}
 
 	return mtp, nil
+}
+
+// candidateForkMTPs is what fetchCandidateForkMTPs returns, carried to the validator as
+// Options.CandidateForkStartHeight, Options.CandidateForkMTPs and Options.CandidateBaseID. The
+// branch times are empty for a candidate whose parent is on the current chain; the base is then
+// the parent. Outside the BIP68 range it is all empty.
+type candidateForkMTPs struct {
+	start   uint32
+	mtps    []uint32
+	baseID  uint32
+	baseSet bool
+}
+
+// options returns the validator options that carry c.
+func (c candidateForkMTPs) options() []validator.Option {
+	opts := []validator.Option{validator.WithCandidateForkMTPs(c.start, c.mtps)}
+	if c.baseSet {
+		opts = append(opts, validator.WithCandidateBase(c.baseID))
+	}
+
+	return opts
+}
+
+// blockTxValidatorOptions are the options CheckBlockSubtrees validates a candidate block's
+// transactions with, on the level path (processTransactionsInLevels) and in its validateSubtree
+// closure, so the two cannot drift apart.
+func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, addTXToBlockAssembly bool) []validator.Option {
+	opts := []validator.Option{
+		validator.WithSkipPolicyChecks(true),
+		validator.WithInBlock(true),
+		validator.WithCreateConflicting(true),
+		validator.WithIgnoreLocked(true),
+		validator.WithCandidateBlockTime(candidateBlockTime),
+		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
+		validator.WithUnconfirmedParentsAtCandidateHeight(true),
+	}
+
+	opts = append(opts, candidateFork.options()...)
+
+	if !addTXToBlockAssembly {
+		opts = append(opts, validator.WithAddTXToBlockAssembly(false))
+	}
+
+	return opts
+}
+
+// candidateForkWalkDepth is how many headers fetchCandidateForkMTPs asks for in one page when
+// the candidate's parent is off the current chain, unless blockchain_maxBlockHeadersPerRequest
+// is lower.
+const candidateForkWalkDepth = 64
+
+// fetchCandidateForkMTPs returns the BIP68 coin times of the candidate's own branch, for a
+// candidate at blockHeight whose parent is parentHash: one entry for each block from the first
+// one above the point where the branch leaves the current chain up to the parent, starting at
+// the returned height. Entry i is the median of the 11 timestamps before the branch block at
+// start+i, the value bitcoin-sv reads as GetAncestor(nCoinHeight-1)->GetMedianTimePast() for a
+// coin created in that block. The validator's MTP store holds the current chain's value at
+// that height instead, so the validator reads these heights from here (Options.CandidateForkMTPs).
+//
+// It also names the base block, the fork point, or the parent when the parent is on the current
+// chain, whose chain the validator's MTP store must hold for the remaining coins. It returns no
+// branch times when the parent is on the current chain, and nothing at all outside the heights
+// where BIP68 is enforced (CSVHeight up to GenesisActivationHeight), where no coin times are read.
+func (u *Server) fetchCandidateForkMTPs(ctx context.Context, parentHash *chainhash.Hash, blockHeight uint32) (candidateForkMTPs, error) {
+	params := u.settings.ChainCfgParams
+	if blockHeight < params.CSVHeight || blockHeight >= params.GenesisActivationHeight {
+		return candidateForkMTPs{}, nil
+	}
+
+	if parentHash == nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("nil parent hash")
+	}
+
+	_, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, parentHash)
+	if err != nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to fetch parent header", parentHash.String(), err)
+	}
+
+	if parentMeta == nil || parentMeta.Height+1 != blockHeight {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: parent header is not at height %d", parentHash.String(), blockHeight-1)
+	}
+
+	onChain, err := u.blockchainClient.CheckBlockIsInCurrentChain(ctx, []uint32{parentMeta.ID})
+	if err != nil {
+		return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to check whether the parent is on the current chain", parentHash.String(), err)
+	}
+
+	if onChain {
+		return candidateForkMTPs{baseID: parentMeta.ID, baseSet: true}, nil
+	}
+
+	// Find the fork point: the newest ancestor on the current chain. Index i of the run is the
+	// block at height blockHeight-1-i, and index 0, the parent, is already known to be off it.
+	// The run is read in pages no larger than the blockchain service accepts, each starting
+	// where the last one ended.
+	pageSize := uint64(candidateForkWalkDepth)
+	if limit := u.settings.BlockChain.MaxBlockHeadersPerRequest; limit > 0 && uint64(limit) < pageSize {
+		pageSize = uint64(limit)
+	}
+
+	var (
+		headers []*model.BlockHeader
+		metas   []*model.BlockHeaderMeta
+	)
+
+	forkIdx := -1
+	cursor, cursorHeight := parentHash, blockHeight-1
+
+	for {
+		pageHeaders, pageMetas, err := u.candidateBranchRun(ctx, cursor, cursorHeight, pageSize)
+		if err != nil {
+			return candidateForkMTPs{}, err
+		}
+
+		headers = append(headers, pageHeaders...)
+		metas = append(metas, pageMetas...)
+
+		if forkIdx < 0 {
+			// index 0, the parent, is already known to be off the current chain
+			if forkIdx, err = u.firstOnCurrentChain(ctx, metas, max(len(metas)-len(pageMetas), 1)); err != nil {
+				return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: failed to find where the candidate branch leaves the current chain", parentHash.String(), err)
+			}
+		}
+
+		last := headers[len(headers)-1]
+		atGenesis := metas[len(metas)-1].Height == 0
+
+		// Each branch block's coin time needs the 11 headers below it, so the run must reach
+		// 10 below the fork point, or end at genesis.
+		if forkIdx >= 0 && (atGenesis || uint64(len(headers)) >= uint64(forkIdx)+blockchain.MedianTimeBlocks) {
+			break
+		}
+
+		if atGenesis {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: no ancestor of the candidate is on the current chain", parentHash.String())
+		}
+
+		if uint64(len(pageHeaders)) < pageSize {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: the candidate branch run ends early at height %d", parentHash.String(), metas[len(metas)-1].Height)
+		}
+
+		cursor, cursorHeight = last.HashPrevBlock, metas[len(metas)-1].Height-1
+	}
+
+	// The branch blocks sit at indexes forkIdx-1 (the first above the fork point) down to 0
+	// (the parent). The coin time of the block at height h is the median below it, anchored
+	// at the block at h-1, which is index blockHeight-h.
+	start := blockHeight - uint32(forkIdx)
+	mtps := make([]uint32, forkIdx)
+
+	for k := range mtps {
+		anchor := forkIdx - k
+		end := min(anchor+int(blockchain.MedianTimeBlocks), len(headers))
+
+		if mtps[k], err = candidateParentMedianTimeFromHeaders(headers[anchor].Hash(), headers[anchor:end]); err != nil {
+			return candidateForkMTPs{}, errors.NewProcessingError("parent hash %s: coin time at height %d", parentHash.String(), start+uint32(k), err)
+		}
+	}
+
+	return candidateForkMTPs{start: start, mtps: mtps, baseID: metas[forkIdx].ID, baseSet: true}, nil
+}
+
+// firstOnCurrentChain returns the first index from 'from' on whose block is on the current chain,
+// or -1 if none is. Every ancestor of a block on the current chain is on it too, so the blocks of
+// a run that are on it form a suffix. One any-of check tells whether the suffix starts in
+// metas[from:], and a binary search with any-of checks over prefixes finds where.
+func (u *Server) firstOnCurrentChain(ctx context.Context, metas []*model.BlockHeaderMeta, from int) (int, error) {
+	if from >= len(metas) {
+		return -1, nil
+	}
+
+	anyOnChain := func(lo, hi int) (bool, error) {
+		ids := make([]uint32, 0, hi-lo+1)
+		for _, m := range metas[lo : hi+1] {
+			ids = append(ids, m.ID)
+		}
+
+		return u.blockchainClient.CheckBlockIsInCurrentChain(ctx, ids)
+	}
+
+	found, err := anyOnChain(from, len(metas)-1)
+	if err != nil || !found {
+		return -1, err
+	}
+
+	lo, hi := from, len(metas)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+
+		if found, err = anyOnChain(lo, mid); err != nil {
+			return -1, err
+		}
+
+		if found {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+
+	return lo, nil
+}
+
+// candidateBranchRun fetches up to depth headers starting at startHash, newest first, and checks
+// that they form one linked run from that block at startHeight downwards, with metas whose
+// heights match their place in the run.
+func (u *Server) candidateBranchRun(ctx context.Context, startHash *chainhash.Hash, startHeight uint32, depth uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	// By parent links, never by the main-chain flag or through a cache: below the fork point the
+	// run is on the main chain, where a reorg racing GetBlockHeaders' flag probe could return,
+	// and cache, another chain's headers.
+	headers, metas, err := u.blockchainClient.GetBlockHeadersByParentLinks(ctx, startHash, depth)
+	if err != nil {
+		return nil, nil, errors.NewProcessingError("parent hash %s: failed to fetch the candidate branch headers", startHash.String(), err)
+	}
+
+	if len(headers) == 0 || len(headers) != len(metas) {
+		return nil, nil, errors.NewProcessingError("parent hash %s: got %d headers and %d metas for the candidate branch", startHash.String(), len(headers), len(metas))
+	}
+
+	for i := range headers {
+		if headers[i] == nil || metas[i] == nil || uint64(metas[i].Height)+uint64(i) != uint64(startHeight) {
+			return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch header %d is missing or at the wrong height", startHash.String(), i)
+		}
+
+		if i == 0 {
+			if !headers[0].Hash().IsEqual(startHash) {
+				return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch run does not start at the requested block", startHash.String())
+			}
+
+			continue
+		}
+
+		if prev := headers[i-1].HashPrevBlock; prev == nil || !prev.IsEqual(headers[i].Hash()) {
+			return nil, nil, errors.NewProcessingError("parent hash %s: candidate branch link broken at depth %d", startHash.String(), i)
+		}
+	}
+
+	return headers, metas, nil
 }
 
 // walkParentChain fetches exactly depth block headers starting at startHash and
@@ -1804,8 +2543,9 @@ func candidateParentMedianTimeFromHeaders(parentHash *chainhash.Hash, headers []
 	// A run LONGER than the window is as wrong as one shorter than it, and just as invisible to
 	// the anchor and linkage checks: an over-long run is still anchored at the parent and still
 	// correctly linked, but its median covers blocks the consensus rule excludes. Unreachable
-	// while the only caller requests exactly MedianTimeBlocks, which the store cannot exceed;
-	// enforced so that all three copies of this helper — here, netsync, and block assembly's
+	// while its callers pass at most MedianTimeBlocks headers: fetchCandidateParentMedianTime
+	// requests exactly that many, and fetchCandidateForkMTPs slices windows no longer; enforced
+	// so that all three copies of this helper — here, netsync, and block assembly's
 	// verifyParentChainRun — agree, and a later change to the request size fails loudly rather
 	// than silently widening the window in some of them.
 	if uint64(len(headers)) > blockchain.MedianTimeBlocks {

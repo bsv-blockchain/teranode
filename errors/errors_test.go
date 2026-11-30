@@ -404,7 +404,7 @@ func Test_UtxoSpentError(t *testing.T) {
 		assert.Equal(t, txID, *spendingData2.TxID)
 		assert.Equal(t, 1, spendingData2.Vin)
 
-		contains := "70: UTXO_SPENT (70): 0000000000000000000000000000000000000000000000313233343536373839:1 utxo already spent by tx 0000000000000000000000000000000000000000000000313233343536373839[1] \"utxo 0000000000000000000000000000000000000000000000313233343536373839 already spent by 0000000000000000000000000000000000000000000000313233343536373839[1]\""
+		contains := "70: 0000000000000000000000000000000000000000000000313233343536373839:1 utxo already spent by tx 0000000000000000000000000000000000000000000000313233343536373839[1] \"utxo 0000000000000000000000000000000000000000000000313233343536373839 already spent by 0000000000000000000000000000000000000000000000313233343536373839[1]\""
 
 		assert.Contains(t, unwrappedErr.Error(), contains)
 	})
@@ -1507,6 +1507,17 @@ func TestErrorCodeToGRPCCode(t *testing.T) {
 			expected: codes.FailedPrecondition,
 		},
 		{
+			// ERR_TX_UNLOCK_FAILED means the transaction was accepted and only its
+			// post-acceptance unlock failed, so it must not join the
+			// FailedPrecondition family (that family means "not accepted yet"), and it
+			// must not answer codes.Internal ("this node broke") for a submission that
+			// took effect. The validator's HTTP /tx handler answers 200 OK for this
+			// same outcome; this row is the gRPC side of that decision.
+			name:     "maps ERR_TX_UNLOCK_FAILED to codes.Aborted, not FailedPrecondition or Internal",
+			errCode:  ERR_TX_UNLOCK_FAILED,
+			expected: codes.Aborted,
+		},
+		{
 			name:     "unmapped code BLOCK_NOT_FOUND defaults to codes.Internal",
 			errCode:  ERR_BLOCK_NOT_FOUND,
 			expected: codes.Internal,
@@ -2541,6 +2552,67 @@ func TestPublicCauseSurfacing(t *testing.T) {
 		require.Nil(t, detail.Data)
 		require.Nil(t, detail.WrappedError)
 	})
+}
+
+// TestWrapGRPC_PlainWrappedErrorDoesNotHang is the regression for #2007: when a
+// teranode *Error wraps a plain Go error (neither an *Error nor a gRPC status),
+// WrapGRPC's chain walk used to never advance past the plain link and spun
+// forever at 100% CPU, hanging the gRPC handler. It must return, reconstruct the
+// outer code, and keep the plain error's message as a detail.
+func TestWrapGRPC_PlainWrappedErrorDoesNotHang(t *testing.T) {
+	e := NewProcessingError("outer")
+	e.SetWrappedErr(errors.New("raw plain error")) // stdlib: a plain, non-*Error, non-status error
+
+	done := make(chan error, 1)
+	go func() { done <- WrapGRPC(e) }()
+
+	var result error
+	select {
+	case result = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WrapGRPC did not return within 5s on an *Error wrapping a plain error (issue #2007 regression)")
+	}
+
+	require.NotNil(t, result)
+
+	// The outer code is still reconstructable through the gRPC round-trip.
+	unwrapped := UnwrapGRPC(result)
+	require.NotNil(t, unwrapped)
+	require.Equal(t, ERR_PROCESSING, unwrapped.code)
+
+	// Two details survive: the outer *Error, and the plain error carried as an
+	// ERR_ERROR detail so its message stays visible to the caller.
+	st, ok := status.FromError(result)
+	require.True(t, ok, "WrapGRPC result should be a gRPC status error")
+	require.Len(t, st.Details(), 2)
+
+	// The plain error is the last detail: generic ERR_ERROR code, original message.
+	plainAny, ok := st.Details()[1].(*anypb.Any)
+	require.True(t, ok, "plain detail should be *anypb.Any, got %T", st.Details()[1])
+
+	plain := &TError{}
+	require.NoError(t, plainAny.UnmarshalTo(plain))
+	require.Equal(t, ERR_ERROR, plain.Code)
+	require.Equal(t, "raw plain error", plain.Message)
+}
+
+// TestWrapGRPC_PlainWrappedErrorInvalidUTF8DoesNotHang covers a plain wrapped
+// error whose message is not valid UTF-8, which protobuf refuses to serialize.
+// It asserts only that WrapGRPC returns an error instead of hanging; what that
+// error carries is deliberately left open.
+func TestWrapGRPC_PlainWrappedErrorInvalidUTF8DoesNotHang(t *testing.T) {
+	e := NewProcessingError("outer")
+	e.SetWrappedErr(errors.New("raw\xffplain")) // invalid UTF-8 in a plain, non-*Error error
+
+	done := make(chan error, 1)
+	go func() { done <- WrapGRPC(e) }()
+
+	select {
+	case result := <-done:
+		require.Error(t, result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("WrapGRPC did not return within 5s on an *Error wrapping a plain error with invalid UTF-8")
+	}
 }
 
 // TestWrapGRPCPublic tests the WrapGRPCPublic function for proper gRPC wrapping without internal details.

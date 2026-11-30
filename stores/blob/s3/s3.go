@@ -26,7 +26,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +35,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -56,6 +57,26 @@ import (
 //
 // The implementation handles proper file formatting with headers and provides efficient
 // streaming operations for large blobs.
+//
+// Two deployment preconditions, neither enforced in code, both silent when unmet:
+//
+//   - The IAM principal needs s3:ListBucket on the bucket, not only s3:GetObject.
+//     Without it S3 answers a GET for a key that does not exist with 403
+//     AccessDenied instead of 404 NoSuchKey, to avoid disclosing existence. That is
+//     indistinguishable from a genuine permission fault, so isMissingObject
+//     deliberately reports it as a failure rather than a miss — which is correct in
+//     isolation but means callers that branch on not-found never see it. A node
+//     whose externalStore points here and relies on that branch (stores/utxo/aerospike
+//     falls back to the .outputs blob on a miss) loses the fallback for every object
+//     under such a policy.
+//   - The bucket itself is never verified. S3 answers a HEAD against a missing or
+//     misconfigured bucket with a bodyless 404, indistinguishable from a missing key
+//     once the SDK has derived the error code (see isMissingObject). Exists issues
+//     that HEAD directly and Get reaches it through transfermanager, which sends a
+//     HeadObject before reading and returns its error unwrapped, so Exists and Get
+//     report "not stored" for every key rather than failing loudly. A one-time
+//     HeadBucket at construction would turn that into a startup error; it is not
+//     done here.
 type S3 struct {
 	// client is the S3 client interface for interacting with the S3 service
 	client S3Client
@@ -238,7 +259,10 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return err
+	}
 
 	if !merged.AllowOverwrite {
 		// Check if the object already exists
@@ -246,7 +270,7 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 			Bucket: aws.String(g.bucket),
 			Key:    objectKey,
 		}); err == nil {
-			return errors.NewBlobAlreadyExistsError("[S3][SetFromReader] [%s] already exists in store", objectKey)
+			return errors.NewBlobAlreadyExistsError("[S3][SetFromReader] [%s] already exists in store", aws.ToString(objectKey))
 		}
 	}
 
@@ -274,7 +298,7 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 	// DAH are stored on local file-based blob stores where the pruner manages their lifecycle.
 
 	if err := g.client.Upload(ctx, uploadInput); err != nil {
-		return errors.NewStorageError("[S3] [%s/%s] failed to set data from reader", g.bucket, objectKey, err)
+		return errors.NewStorageError("[S3] [%s/%s] failed to set data from reader", g.bucket, aws.ToString(objectKey), err)
 	}
 
 	return nil
@@ -286,16 +310,9 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
-
-	if !merged.AllowOverwrite {
-		// Check if the object already exists
-		if _, err := g.client.HeadObject(ctx, &s3.HeadObjectInput{
-			Bucket: aws.String(g.bucket),
-			Key:    objectKey,
-		}); err == nil {
-			return errors.NewBlobAlreadyExistsError("[S3][Set] [%s] already exists in store", objectKey)
-		}
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return err
 	}
 
 	if !merged.AllowOverwrite {
@@ -304,7 +321,7 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 			Bucket: aws.String(g.bucket),
 			Key:    objectKey,
 		}); err == nil {
-			return errors.NewBlobAlreadyExistsError("[S3][Set] [%s] already exists in store", objectKey)
+			return errors.NewBlobAlreadyExistsError("[S3][Set] [%s] already exists in store", aws.ToString(objectKey))
 		}
 	}
 
@@ -326,7 +343,7 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 	// DAH is intentionally not implemented for S3. See package doc and SetFromReader for rationale.
 
 	if err := g.client.Upload(ctx, uploadInput); err != nil {
-		return errors.NewStorageError("[S3] [%s/%s] failed to set data", g.bucket, objectKey, err)
+		return errors.NewStorageError("[S3] [%s/%s] failed to set data", g.bucket, aws.ToString(objectKey), err)
 	}
 
 	cache.Set(*objectKey, value) // We store the value without header
@@ -356,18 +373,21 @@ func (g *S3) GetIoReader(ctx context.Context, key []byte, fileType fileformat.Fi
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return nil, err
+	}
 
 	result, err := g.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(g.bucket),
 		Key:    objectKey,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "NoSuchKey") {
+		if isMissingObject(err) {
 			return nil, errors.ErrNotFound
 		}
 
-		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] failed to get s3 data", g.bucket, objectKey, err)
+		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] failed to get s3 data", g.bucket, aws.ToString(objectKey), err)
 	}
 
 	// Consume the fileformat.Header before returning the rest of the stream.
@@ -377,15 +397,26 @@ func (g *S3) GetIoReader(ctx context.Context, key []byte, fileType fileformat.Fi
 	// the process. Mirrors the file store's pattern at
 	// stores/blob/file/file.go:996-1002 (validateFileHeader closes the
 	// underlying *os.File on mismatch).
+	//
+	// Unknown magic or a wrong file type is a corrupt object: an S3 put is all or nothing, so a
+	// retry reads the same bytes, and the error carries a BlobCorrupt cause. A short header here
+	// is not marked, because on a stream it can also be a connection dropped mid-body.
 	header := &fileformat.Header{}
 	if err := header.Read(result.Body); err != nil {
 		_ = result.Body.Close()
-		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] missing or invalid header: %v", g.bucket, objectKey, err)
+
+		if errors.Is(err, fileformat.ErrUnknownMagic) {
+			return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] missing or invalid header", g.bucket, aws.ToString(objectKey),
+				errors.NewBlobCorruptError("header unreadable", err))
+		}
+
+		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] missing or invalid header", g.bucket, aws.ToString(objectKey), err)
 	}
 	// Optionally, verify the header matches the expected fileType
 	if header.FileType() != fileType {
 		_ = result.Body.Close()
-		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] header filetype mismatch: got %s, want %s", g.bucket, objectKey, header.FileType(), fileType)
+		return nil, errors.NewStorageError("[S3][GetIoReader] [%s/%s] header filetype mismatch", g.bucket, aws.ToString(objectKey),
+			errors.NewBlobCorruptError("got %s, want %s", header.FileType(), fileType))
 	}
 
 	return result.Body, nil
@@ -397,7 +428,10 @@ func (g *S3) Get(ctx context.Context, key []byte, fileType fileformat.FileType, 
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return nil, err
+	}
 
 	// We log this, since this should not happen in a healthy system. Subtrees should be retrieved from the local ttl cache
 	// g.logger.Warnf("[S3][%s] Getting object from S3: %s", util.ReverseAndHexEncodeSlice(key), *objectKey)
@@ -414,21 +448,30 @@ func (g *S3) Get(ctx context.Context, key []byte, fileType fileformat.FileType, 
 		Key:    objectKey,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "NoSuchKey") {
+		if isMissingObject(err) {
 			span.RecordError(errors.ErrNotFound)
 			return nil, errors.ErrNotFound
 		}
 
-		err = errors.NewStorageError("[S3] [%s/%s] failed to get data", g.bucket, objectKey, err)
+		err = errors.NewStorageError("[S3] [%s/%s] failed to get data", g.bucket, aws.ToString(objectKey), err)
 		span.RecordError(err)
 
 		return nil, err
 	}
 
-	// Skip the header bytes
+	// Skip the header bytes. The whole object is in content, so a header that is too short or
+	// has unknown magic is a corrupt object, not a failed read, and a retry would get the same.
 	header, err := fileformat.ReadHeaderFromBytes(content)
 	if err != nil {
-		err = errors.NewStorageError("[S3] [%s/%s] failed to read header", g.bucket, objectKey, err)
+		err = errors.NewStorageError("[S3] [%s/%s] failed to read header", g.bucket, aws.ToString(objectKey), errors.NewBlobCorruptError("header unreadable", err))
+		span.RecordError(err)
+
+		return nil, err
+	}
+
+	if header.FileType() != fileType {
+		err = errors.NewStorageError("[S3] [%s/%s] header filetype mismatch", g.bucket, aws.ToString(objectKey),
+			errors.NewBlobCorruptError("got %s, want %s", header.FileType(), fileType))
 		span.RecordError(err)
 
 		return nil, err
@@ -441,13 +484,74 @@ func (g *S3) Get(ctx context.Context, key []byte, fileType fileformat.FileType, 
 	return content, err
 }
 
+// isMissingObject reports whether err means "this object is not in the bucket",
+// as opposed to a store failure.
+//
+// S3 surfaces a missing object three ways: a typed *types.NoSuchKey, a typed
+// *types.NotFound, and — in the configurations affected by
+// aws/aws-sdk-go-v2#2084 — a generic API error whose code is NotFound and whose
+// message never mentions NoSuchKey. All three must map to ErrNotFound, because
+// callers use that distinction to decide control flow: stores/utxo/aerospike
+// falls back to the UTXO-set .outputs blob only on a genuine miss, so an
+// unrecognised miss reads as a store failure and aborts an operation that should
+// have succeeded. Equally, a real failure must not be reported as a miss, or
+// that same fallback silently masks an outage.
+func isMissingObject(err error) bool {
+	// The two typed errors are matched first for explicitness, not because the code
+	// check below would miss them: both implement smithy.APIError and report the same
+	// codes, so this is the documented shape rather than an independent path.
+	var (
+		noSuchKey *types.NoSuchKey
+		notFound  *types.NotFound
+	)
+
+	if errors.As(err, &noSuchKey) || errors.As(err, &notFound) {
+		return true
+	}
+
+	// The SDK bug above returns neither typed error, so fall back to the error
+	// code the SDK parsed — not a scan of the message, which would mistake an
+	// unrelated error that merely mentions NotFound in its body for a miss.
+	//
+	// Matching on the code covers the bodyless-404 case too, so no status-code
+	// check is needed: the S3 deserializers pass UseStatusCode, so s3shared
+	// derives the code "NotFound" from the status text when the response carries
+	// no error body. Widening to "any 404" would gain nothing and lose the one
+	// distinction there is to keep on a direct GetObject (GetIoReader):
+	// NoSuchBucket is also a 404, arrives with a body naming it, and must stay a
+	// failure rather than read as a miss.
+	//
+	// That distinction does NOT survive on a HEAD. A HEAD response carries no body
+	// at all, so a wrong or missing bucket reaches us as the same derived
+	// "NotFound" as a missing key. Exists issues that HEAD itself, and Get reaches
+	// it through transfermanager, which sends a HeadObject before reading and
+	// returns its error unwrapped; both report a miss for every key in a
+	// misconfigured bucket. Exists had this before (the strings.Contains match
+	// caught "NotFound" too); Get did not, because the derived NotFound message
+	// never contained "NoSuchKey", so on Get it is new. This helper cannot resolve
+	// it, since by then the distinguishing information is gone. Catching it needs a
+	// bucket-level check at construction; see the note on the S3 type.
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		}
+	}
+
+	return false
+}
+
 func (g *S3) Exists(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (bool, error) {
 	ctx, span, endSpan := tracing.Tracer("s3").Start(ctx, "s3:Exists")
 	defer endSpan()
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return false, err
+	}
 
 	// check cache
 	_, ok := cache.Get(*objectKey)
@@ -455,23 +559,16 @@ func (g *S3) Exists(ctx context.Context, key []byte, fileType fileformat.FileTyp
 		return true, nil
 	}
 
-	_, err := g.client.HeadObject(ctx, &s3.HeadObjectInput{
+	_, err = g.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(g.bucket),
 		Key:    objectKey,
 	})
 	if err != nil {
-		// there was a bug in the s3 library
-		// https://github.com/aws/aws-sdk-go-v2-v2/issues/2084
-		if strings.Contains(err.Error(), "NotFound") {
+		if isMissingObject(err) {
 			return false, nil
 		}
 
-		var noSuchKey *types.NoSuchKey
-		if errors.As(err, &noSuchKey) {
-			return false, nil
-		}
-
-		err = errors.NewStorageError("[S3] [%s/%s] failed to check whether object exists", g.bucket, objectKey, err)
+		err = errors.NewStorageError("[S3] [%s/%s] failed to check whether object exists", g.bucket, aws.ToString(objectKey), err)
 		span.RecordError(err)
 
 		return false, err
@@ -486,16 +583,19 @@ func (g *S3) Del(ctx context.Context, key []byte, fileType fileformat.FileType, 
 
 	merged := options.MergeOptions(g.options, opts)
 
-	objectKey := g.getObjectKey(key, fileType, merged)
+	objectKey, err := g.getObjectKey(key, fileType, merged)
+	if err != nil {
+		return err
+	}
 
 	cache.Delete(*objectKey)
 
-	_, err := g.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	_, err = g.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(g.bucket),
 		Key:    objectKey,
 	})
 	if err != nil {
-		err = errors.NewStorageError("[S3] [%s/%s] unable to del data", g.bucket, objectKey, err)
+		err = errors.NewStorageError("[S3] [%s/%s] unable to del data", g.bucket, aws.ToString(objectKey), err)
 		span.RecordError(err)
 
 		return err
@@ -524,6 +624,12 @@ func (g *S3) SetCurrentBlockHeight(_ uint32) {
 // The object key includes any configured subdirectory and uses the hash and file type to create
 // a unique and consistent path within the S3 bucket.
 //
+// S3 object keys are slash-separated strings, not host paths, so the key is assembled with
+// path.Join (always "/") rather than filepath.Join. A caller-supplied Filename must be a single
+// portable basename (options.ValidateFilename), and the final key is checked to still sit under
+// the configured SubDirectory, so a filename received over the unauthenticated HTTP blob server
+// can never address an object outside this store's prefix.
+//
 // Parameters:
 //   - hash: The blob hash/key
 //   - fileType: The type of the file
@@ -531,16 +637,38 @@ func (g *S3) SetCurrentBlockHeight(_ uint32) {
 //
 // Returns:
 //   - *string: The fully constructed S3 object key
-func (g *S3) getObjectKey(hash []byte, fileType fileformat.FileType, o *options.Options) *string {
+//   - error: An invalid-argument error if the filename or subdirectory would escape the prefix
+func (g *S3) getObjectKey(hash []byte, fileType fileformat.FileType, o *options.Options) (*string, error) {
 	var (
 		key    string
 		prefix string
 		ext    string
 	)
 
+	for _, segment := range strings.Split(o.SubDirectory, "/") {
+		if segment == ".." {
+			return nil, errors.NewInvalidArgumentError("[S3] subdirectory contains path traversal sequence")
+		}
+	}
+
+	// Normalise the configured prefix the same way path.Join will, so the prefix assertion
+	// below compares like with like. A leading slash is preserved: S3 keys may legitimately
+	// start with "/", and changing that would silently re-key every existing object.
+	subDir := ""
+	if o.SubDirectory != "" {
+		subDir = path.Clean(o.SubDirectory)
+		if subDir == "." {
+			subDir = ""
+		}
+	}
+
 	ext = "." + fileType.String()
 
 	if o.Filename != "" {
+		if err := options.ValidateFilename(o.Filename); err != nil {
+			return nil, err
+		}
+
 		key = o.Filename
 	} else {
 		key = fmt.Sprintf("%s%s", util.ReverseAndHexEncodeSlice(hash), ext)
@@ -548,7 +676,22 @@ func (g *S3) getObjectKey(hash []byte, fileType fileformat.FileType, o *options.
 		prefix = o.CalculatePrefix(key)
 	}
 
-	return aws.String(filepath.Join(o.SubDirectory, prefix, key))
+	objectKey := path.Join(subDir, prefix, key)
+
+	// Defence in depth, unreachable with today's inputs: subDir is cleaned and has no ".."
+	// segment, key is a validated basename or a hex hash plus extension, and prefix is hex or
+	// empty, so the joined key always starts with subDir. It guards against a later change to
+	// any of those three, which is why no test can reach it through getObjectKey.
+	requiredPrefix := subDir
+	if requiredPrefix != "" && !strings.HasSuffix(requiredPrefix, "/") {
+		requiredPrefix += "/"
+	}
+
+	if subDir != "" && !strings.HasPrefix(objectKey, requiredPrefix) {
+		return nil, errors.NewInvalidArgumentError("[S3] object key %q escapes configured subdirectory %q", objectKey, subDir)
+	}
+
+	return aws.String(objectKey), nil
 }
 
 // getQueryParamInt extracts an integer parameter from a URL's query string.

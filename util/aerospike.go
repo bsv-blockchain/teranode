@@ -11,6 +11,7 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/safemap"
@@ -22,6 +23,10 @@ import (
 const aerospikeInvalidValueMsg = "[Aerospike] Invalid value %s=%v"
 
 var aerospikeConnectionMutex sync.Mutex
+
+// aerospikePoliciesMu guards the policy values below: getAerospikeClient writes them while
+// GetAerospike*Policy may be reading them for stores that are already running.
+var aerospikePoliciesMu sync.RWMutex
 var aerospikeConnections map[string]*uaerospike.Client
 
 var readMaxRetries int
@@ -52,6 +57,9 @@ var queryTotalTimeout time.Duration
 var querySocketTimeout time.Duration
 var querySleepBetweenRetries time.Duration
 var querySleepMultiplier float64
+
+// aerospikeStatsMu serialises processAerospikeStats.
+var aerospikeStatsMu sync.Mutex
 
 var aerospikePrometheusMetrics = *safemap.New[string, prometheus.Counter]()
 var aerospikePrometheusHistograms = *safemap.New[string, prometheus.Histogram]()
@@ -145,12 +153,16 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 	if tSettings.Aerospike.UseDefaultBasePolicies {
 		logger.Warnf("Using default aerospike connection (base) policies")
 	} else {
+		aerospikePoliciesMu.Lock()
+		unlockPolicies := sync.OnceFunc(aerospikePoliciesMu.Unlock)
+		defer unlockPolicies()
+
 		readPolicyURL := tSettings.Aerospike.ReadPolicyURL
 		if readPolicyURL == nil {
 			return nil, errors.NewConfigurationError("no aerospike_readPolicy found")
 		}
 
-		logger.Infof("[Aerospike] readPolicy url %s", redactURL(readPolicyURL))
+		logger.Infof("[Aerospike] readPolicy url %s", urlutil.Redact(readPolicyURL))
 
 		var err error
 
@@ -189,7 +201,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 			return nil, errors.NewConfigurationError("no aerospike_writePolicy setting found")
 		}
 
-		logger.Infof("[Aerospike] writePolicy url %s", redactURL(writePolicyURL))
+		logger.Infof("[Aerospike] writePolicy url %s", urlutil.Redact(writePolicyURL))
 
 		writeMaxRetries, err = getQueryInt(writePolicyURL, "MaxRetries", aerospike.NewWritePolicy(0, 0).MaxRetries, logger)
 		if err != nil {
@@ -227,7 +239,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 			return nil, errors.NewConfigurationError("no aerospike_batchPolicy setting found")
 		}
 
-		logger.Infof("[Aerospike] batchPolicy url %s", redactURL(batchPolicyURL))
+		logger.Infof("[Aerospike] batchPolicy url %s", urlutil.Redact(batchPolicyURL))
 
 		batchTotalTimeout, err = getQueryDuration(batchPolicyURL, "TotalTimeout", aerospike.NewBatchPolicy().TotalTimeout, logger)
 		if err != nil {
@@ -274,7 +286,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 			querySleepBetweenRetries = aerospike.NewQueryPolicy().SleepBetweenRetries
 			querySleepMultiplier = aerospike.NewQueryPolicy().SleepMultiplier
 		} else {
-			logger.Infof("[Aerospike] queryPolicy url %s", redactURL(queryPolicyURL))
+			logger.Infof("[Aerospike] queryPolicy url %s", urlutil.Redact(queryPolicyURL))
 
 			queryMaxRetries, err = getQueryInt(queryPolicyURL, "MaxRetries", aerospike.NewQueryPolicy().MaxRetries, logger)
 			if err != nil {
@@ -302,10 +314,12 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 			}
 		}
 
+		unlockPolicies() // parsed; connecting below can take a while
+
 		// todo optimize these https://github.com/aerospike/aerospike-client-go/issues/256#issuecomment-479964112
 		// todo optimize read policies
 		// todo optimize write policies
-		logger.Infof("[Aerospike] base/connection policy url %s", redactURL(url))
+		logger.Infof("[Aerospike] base/connection policy url %s", urlutil.Redact(url))
 
 		policy.LimitConnectionsToQueueSize, err = getQueryBool(url, "LimitConnectionsToQueueSize", policy.LimitConnectionsToQueueSize, logger)
 		if err != nil {
@@ -399,7 +413,7 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		}
 	}
 
-	logger.Debugf("url %s policy %s\n", redactURL(url), aerospikePolicySummary(policy))
+	logger.Debugf("url %s policy %s\n", urlutil.Redact(url), aerospikePolicySummary(policy))
 
 	// Apply the aerospike_semaphore_multiplier setting to the in-process
 	// uaerospike connection-semaphore. 1.0 (default) preserves prior
@@ -439,31 +453,6 @@ func getAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 	initStats(logger, client, tSettings)
 
 	return client, nil
-}
-
-// redactURL returns the URL string with the userinfo password component
-// masked. It does not mutate the input. A nil input returns "<nil>".
-//
-// The placeholder "REDACTED" is intentionally URL-safe; "***" would be
-// percent-encoded as %2A%2A%2A by url.UserPassword because '*' is a
-// reserved character in the userinfo subcomponent (RFC 3986).
-func redactURL(u *url.URL) string {
-	if u == nil {
-		return "<nil>"
-	}
-
-	if u.User == nil {
-		return u.String()
-	}
-
-	if _, hasPwd := u.User.Password(); !hasPwd {
-		return u.String()
-	}
-
-	clone := *u
-	clone.User = url.UserPassword(u.User.Username(), "REDACTED")
-
-	return clone.String()
 }
 
 // aerospikePolicySummary returns a log-safe summary of an aerospike.ClientPolicy.
@@ -571,6 +560,11 @@ func processAerospikeStats(
 	latencyBuckets []float64,
 	nonAlphanumericRegex *regexp.Regexp,
 ) {
+	// Every client runs its own stats loop, and the loops share the delta state and the metrics
+	// they create; two clients in one process raced on both.
+	aerospikeStatsMu.Lock()
+	defer aerospikeStatsMu.Unlock()
+
 	// stats are: map[string]interface {} of
 	// "server" -> map[string]interface{}
 	// "cluster-aggregated-stats" -> map[string]interface{}
@@ -841,6 +835,9 @@ func GetAerospikeReadPolicy(tSettings *settings.Settings, options ...AerospikeRe
 		return readPolicy
 	}
 
+	aerospikePoliciesMu.RLock()
+	defer aerospikePoliciesMu.RUnlock()
+
 	readPolicy.MaxRetries = readMaxRetries
 	readPolicy.TotalTimeout = readTimeout
 	readPolicy.SocketTimeout = readSocketTimeout
@@ -907,6 +904,9 @@ func GetAerospikeWritePolicy(tSettings *settings.Settings, generation uint32, op
 		return writePolicy
 	}
 
+	aerospikePoliciesMu.RLock()
+	defer aerospikePoliciesMu.RUnlock()
+
 	writePolicy.MaxRetries = writeMaxRetries
 	writePolicy.TotalTimeout = writeTimeout
 	writePolicy.SocketTimeout = writeSocketTimeout
@@ -931,6 +931,9 @@ func GetAerospikeBatchPolicy(tSettings *settings.Settings) *aerospike.BatchPolic
 	if tSettings.Aerospike.UseDefaultPolicies {
 		return batchPolicy
 	}
+
+	aerospikePoliciesMu.RLock()
+	defer aerospikePoliciesMu.RUnlock()
 
 	batchPolicy.TotalTimeout = batchTotalTimeout
 	batchPolicy.SocketTimeout = batchSocketTimeout
@@ -978,6 +981,9 @@ func GetAerospikeQueryPolicy(tSettings *settings.Settings) *aerospike.QueryPolic
 	if tSettings.Aerospike.UseDefaultPolicies {
 		return queryPolicy
 	}
+
+	aerospikePoliciesMu.RLock()
+	defer aerospikePoliciesMu.RUnlock()
 
 	queryPolicy.MaxRetries = queryMaxRetries
 	queryPolicy.TotalTimeout = queryTotalTimeout

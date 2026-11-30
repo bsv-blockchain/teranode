@@ -17,14 +17,107 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/status"
 )
+
+type miningSubmissionGateStore struct {
+	blob.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *miningSubmissionGateStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	close(s.entered)
+	<-s.release
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+// miningSubmissionGateClient pauses a submission inside AddBlock.
+type miningSubmissionGateClient struct {
+	blockchain.ClientI
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *miningSubmissionGateClient) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) error {
+	close(c.entered)
+	<-c.release
+	return c.ClientI.AddBlock(ctx, block, peerID, opts...)
+}
+
+// A halt that begins while a solution is being prepared refuses it. One that begins while its
+// block is being added does not wait for AddBlock, which has no deadline, and the block is added.
+func TestSubmitMiningSolution_DeepReorgHaltBeforeAddBlock(t *testing.T) {
+	for _, inAddBlock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inAddBlock=%t", inAddBlock), func(t *testing.T) {
+			initPrometheusMetrics()
+			h := newCandidateCoinbaseHarness(t)
+			h.server.blockAssembler.blockchainClient = h.store
+			issued := h.issue(t)
+			version := uint32(0x20000004)
+			nonce := mine(t, issued, version)
+
+			entered, release := make(chan struct{}), make(chan struct{})
+			if inAddBlock {
+				h.server.blockchainClient = &miningSubmissionGateClient{ClientI: h.server.blockchainClient, entered: entered, release: release}
+			} else {
+				h.server.txStore = &miningSubmissionGateStore{Store: memory.New(), entered: entered, release: release}
+			}
+
+			result := make(chan error, 1)
+			go func() {
+				_, err := h.server.submitMiningSolution(t.Context(), &BlockSubmissionRequest{
+					SubmitMiningSolutionRequest: &blockassembly_api.SubmitMiningSolutionRequest{Id: issued.Id, Nonce: nonce, Version: &version},
+				})
+				result <- err
+			}()
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("mining solution did not reach the gate")
+			}
+
+			halted := make(chan error, 1)
+			go func() {
+				halted <- h.server.blockAssembler.haltForDeepReorg(t.Context(), h.tip, h.candidate.Height, 20, 0)
+			}()
+			select {
+			case err := <-halted:
+				require.Error(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the halt waited for the submission")
+			}
+			close(release)
+
+			select {
+			case err := <-result:
+				if inAddBlock {
+					require.NoError(t, err)
+				} else {
+					require.True(t, errors.Is(err, errors.ErrServiceUnavailable), "submission after halt: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("mining solution did not finish")
+			}
+
+			best, _, err := h.store.GetBestBlockHeader(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, inAddBlock, *h.tip.Hash() != *best.Hash(), "the block is added only when the halt began inside AddBlock")
+		})
+	}
+}
 
 func Test_storeSubtreeData(t *testing.T) {
 	t.Run("Test storeSubtreeData", func(t *testing.T) {
@@ -178,7 +271,7 @@ func TestGetBlockAssemblyBlockCandidate(t *testing.T) {
 		require.NotNil(t, block.Header)
 
 		assert.Equal(t, uint32(1), block.Height)
-		assert.Equal(t, uint64(0), block.TransactionCount)
+		require.Equal(t, uint64(1), block.TransactionCount, "the coinbase alone")
 		assert.Equal(t, uint64(5000000000), block.CoinbaseTx.Outputs[0].Satoshis)
 	})
 
@@ -231,7 +324,7 @@ func TestGetBlockAssemblyBlockCandidate(t *testing.T) {
 		require.NotNil(t, block)
 		require.NotNil(t, block.Header)
 		assert.Equal(t, uint32(251), block.Height)
-		assert.Equal(t, uint64(0), block.TransactionCount)
+		require.Equal(t, uint64(1), block.TransactionCount, "the coinbase alone")
 		assert.Equal(t, uint64(2500000000), block.CoinbaseTx.Outputs[0].Satoshis)
 	})
 
@@ -244,11 +337,11 @@ func TestGetBlockAssemblyBlockCandidate(t *testing.T) {
 		genesisHash := chainhash.HashH([]byte("genesis"))
 		for i := uint64(0); i < 10; i++ {
 			// Different output index for each tx
-			require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+			require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 				Hash:        chainhash.HashH([]byte(fmt.Sprintf("%d", i))),
 				Fee:         i,
 				SizeInBytes: i,
-			}}, []*subtreepkg.TxInpoints{singleParentInpointsPtr(genesisHash, uint32(i))}))
+			}}, []*subtreepkg.TxInpoints{singleParentInpointsPtr(genesisHash, uint32(i))}, false, nil))
 		}
 
 		require.Eventually(t, func() bool {
@@ -281,7 +374,7 @@ func TestGetBlockAssemblyBlockCandidate(t *testing.T) {
 		require.NotNil(t, block.Header)
 
 		assert.Equal(t, uint32(1), block.Height)
-		assert.Equal(t, uint64(10), block.TransactionCount)
+		require.Equal(t, uint64(11), block.TransactionCount, "ten transactions plus the coinbase")
 		assert.Equal(t, uint64(5000000045), block.CoinbaseTx.Outputs[0].Satoshis)
 	})
 }
@@ -316,7 +409,13 @@ func setup(t *testing.T) (*BlockAssembly, *memory.Memory, *subtreepkg.Subtree, s
 }
 
 func setupServer(t *testing.T) (*BlockAssembly, *memory.Memory) {
+	return setupServerWithSettings(t, func(*settings.Settings) {})
+}
+
+func setupServerWithSettings(t *testing.T, configure func(*settings.Settings)) (*BlockAssembly, *memory.Memory) {
 	common := testutil.NewCommonTestSetup(t)
+	configure(common.Settings)
+
 	subtreeStore := testutil.NewMemoryBlobStore()
 
 	// Create a cancellable context for proper cleanup
@@ -554,11 +653,11 @@ func TestTxCount(t *testing.T) {
 		// to avoid TxInpoints serialization issues
 		for i := 0; i < 3; i++ {
 			txHash := chainhash.HashH([]byte(fmt.Sprintf("tx-%d", i)))
-			require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+			require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 				Hash:        txHash,
 				Fee:         uint64(100),
 				SizeInBytes: uint64(250),
-			}}, []*subtreepkg.TxInpoints{{}}))
+			}}, []*subtreepkg.TxInpoints{{}}, false, nil))
 		}
 
 		// Wait for processing - expect initial count + 3 added transactions
@@ -577,11 +676,11 @@ func TestSubmitMiningSolution_InvalidBlock_HandlesReset(t *testing.T) {
 		// Add some transactions to create a mining candidate
 		for i := 0; i < 5; i++ {
 			txHash := chainhash.HashH([]byte(fmt.Sprintf("tx%d", i)))
-			require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+			require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 				Hash:        txHash,
 				Fee:         uint64(100),
 				SizeInBytes: uint64(250),
-			}}, []*subtreepkg.TxInpoints{{}}))
+			}}, []*subtreepkg.TxInpoints{{}}, false, nil))
 		}
 
 		// Wait for transactions to be processed
@@ -645,6 +744,7 @@ func TestGetCurrentDifficultyCoverage(t *testing.T) {
 func TestResetBlockAssemblyCoverage(t *testing.T) {
 	server, _, _, _ := setup(t)
 	ctx := t.Context()
+	require.NoError(t, server.blockAssembler.Start(ctx))
 
 	t.Run("reset block assembly", func(t *testing.T) {
 		// Call reset function - testing for coverage
@@ -701,6 +801,62 @@ func TestGetBlockAssemblyTxsCoverage(t *testing.T) {
 			// Error case also provides coverage
 			assert.NotNil(t, err)
 		}
+	})
+}
+
+// TestGetBlockAssemblyTxsOmitsCoinbasePlaceholder: the subtree processor holds a
+// coinbase placeholder at the head of the first subtree, but it is not a
+// transaction, so GetBlockAssemblyTxs must not report it and TxCount must match
+// the transactions returned (#1819).
+func TestGetBlockAssemblyTxsOmitsCoinbasePlaceholder(t *testing.T) {
+	server, _, _, _ := setup(t)
+	ctx := t.Context()
+
+	require.NoError(t, server.blockAssembler.Start(ctx))
+
+	// Guard: the processor itself does hold the placeholder, so the assertions
+	// below are not vacuous.
+	require.Contains(t, server.blockAssembler.subtreeProcessor.GetTransactionHashes(ctx),
+		*subtreepkg.CoinbasePlaceholderHash)
+
+	t.Run("empty assembler returns no transactions", func(t *testing.T) {
+		resp, err := server.GetBlockAssemblyTxs(ctx, &blockassembly_api.EmptyMessage{})
+		require.NoError(t, err)
+		require.Empty(t, resp.Txs)
+		require.Equal(t, uint64(0), resp.TxCount)
+	})
+
+	t.Run("one transaction returns exactly that hash", func(t *testing.T) {
+		txHash := chainhash.HashH([]byte("placeholder-test-tx"))
+		parent := chainhash.HashH([]byte("placeholder-test-parent"))
+
+		in := &bt.Input{PreviousTxOutIndex: 0}
+		require.NoError(t, in.PreviousTxIDAdd(&parent))
+		inpoints, err := subtreepkg.NewTxInpointsFromInputs([]*bt.Input{in})
+		require.NoError(t, err)
+		inpointsBytes, err := inpoints.Serialize()
+		require.NoError(t, err)
+
+		_, err = server.AddTx(ctx, &blockassembly_api.AddTxRequest{
+			Txid:       txHash[:],
+			Fee:        100,
+			Size:       250,
+			TxInpoints: inpointsBytes,
+		})
+		require.NoError(t, err)
+
+		var resp *blockassembly_api.GetBlockAssemblyTxsResponse
+		require.Eventually(t, func() bool {
+			r, err := server.GetBlockAssemblyTxs(ctx, &blockassembly_api.EmptyMessage{})
+			if err != nil {
+				return false
+			}
+			resp = r
+			return len(r.Txs) > 0
+		}, 10*time.Second, 20*time.Millisecond)
+
+		require.Equal(t, []string{txHash.String()}, resp.Txs)
+		require.Equal(t, uint64(1), resp.TxCount)
 	})
 }
 
@@ -1400,11 +1556,11 @@ func TestRemoveTxIntensive(t *testing.T) {
 
 		// First add a transaction
 		txHash := chainhash.HashH([]byte("test-tx-to-remove"))
-		require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+		require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 			Hash:        txHash,
 			Fee:         100,
 			SizeInBytes: 250,
-		}}, []*subtreepkg.TxInpoints{{}}))
+		}}, []*subtreepkg.TxInpoints{{}}, false, nil))
 
 		// Wait for it to be added
 		time.Sleep(10 * time.Millisecond)
@@ -1548,11 +1704,11 @@ func TestGetMiningCandidateIntensive(t *testing.T) {
 		// Add some transactions to create subtrees
 		for i := 0; i < 5; i++ {
 			txHash := chainhash.HashH([]byte(fmt.Sprintf("mining-tx-%d", i)))
-			require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+			require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 				Hash:        txHash,
 				Fee:         uint64(100),
 				SizeInBytes: uint64(250),
-			}}, []*subtreepkg.TxInpoints{{}}))
+			}}, []*subtreepkg.TxInpoints{{}}, false, nil))
 		}
 
 		time.Sleep(50 * time.Millisecond) // Allow processing
@@ -1586,6 +1742,53 @@ func TestGetMiningCandidateIntensive(t *testing.T) {
 		_ = server.jobStore.Get(*id)
 		// Job may or may not exist depending on implementation, but getting candidate should work
 	})
+}
+
+// TestUnminedLoading_RefusesAsNotReady: while unmined transactions are loading,
+// every method that refuses work answers SERVICE_NOT_READY inside a gRPC status,
+// so a client gets the class back through UnwrapGRPC rather than a bare status
+// whose only content is the text.
+func TestUnminedLoading_RefusesAsNotReady(t *testing.T) {
+	server, _ := setupServer(t)
+	server.blockAssembler.unminedTransactionsLoading.Store(true)
+
+	ctx := context.Background()
+
+	for name, call := range map[string]func() error{
+		"SubmitMiningSolution": func() error {
+			_, err := server.SubmitMiningSolution(ctx, &blockassembly_api.SubmitMiningSolutionRequest{Id: make([]byte, 32)})
+			return err
+		},
+		"ResetBlockAssembly": func() error {
+			_, err := server.ResetBlockAssembly(ctx, &blockassembly_api.EmptyMessage{})
+			return err
+		},
+		"ResetBlockAssemblyFully": func() error {
+			_, err := server.ResetBlockAssemblyFully(ctx, &blockassembly_api.EmptyMessage{})
+			return err
+		},
+		"ResetBlockAssemblyValidateInputs": func() error {
+			_, err := server.ResetBlockAssemblyValidateInputs(ctx, &blockassembly_api.EmptyMessage{})
+			return err
+		},
+		"CheckBlockAssemblyValidateInputs": func() error {
+			_, err := server.CheckBlockAssemblyValidateInputs(ctx, &blockassembly_api.EmptyMessage{})
+			return err
+		},
+		"GenerateBlocks": func() error {
+			_, err := server.GenerateBlocks(ctx, &blockassembly_api.GenerateBlocksRequest{Count: 1})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+
+			_, isStatus := status.FromError(err)
+			require.True(t, isStatus, "a gRPC status, so the class crosses: %v", err)
+			require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrServiceNotReady)
+			require.Contains(t, err.Error(), "service not ready - unmined transactions are still being loaded")
+		})
+	}
 }
 
 // TestSubmitMiningSolutionIntensive tests SubmitMiningSolution comprehensively
@@ -1680,6 +1883,7 @@ func TestResetFunctionsIntensive(t *testing.T) {
 	t.Run("ResetBlockAssembly normal operation", func(t *testing.T) {
 		server, _ := setupServer(t)
 		server.blockAssembler.unminedTransactionsLoading.Store(false)
+		require.NoError(t, server.blockAssembler.Start(t.Context()))
 
 		resp, err := server.ResetBlockAssembly(context.Background(), &blockassembly_api.EmptyMessage{})
 		assert.NoError(t, err)
@@ -1699,6 +1903,7 @@ func TestResetFunctionsIntensive(t *testing.T) {
 	t.Run("ResetBlockAssemblyFully normal operation", func(t *testing.T) {
 		server, _ := setupServer(t)
 		server.blockAssembler.unminedTransactionsLoading.Store(false)
+		require.NoError(t, server.blockAssembler.Start(t.Context()))
 
 		resp, err := server.ResetBlockAssemblyFully(context.Background(), &blockassembly_api.EmptyMessage{})
 		assert.NoError(t, err)
@@ -2024,6 +2229,7 @@ func TestResetBlockAssemblyFully(t *testing.T) {
 	t.Run("reset fully successful", func(t *testing.T) {
 		server, _ := setupServer(t)
 		server.blockAssembler.unminedTransactionsLoading.Store(false)
+		require.NoError(t, server.blockAssembler.Start(t.Context()))
 
 		resp, err := server.ResetBlockAssemblyFully(context.Background(), &blockassembly_api.EmptyMessage{})
 		assert.NoError(t, err)
@@ -2057,11 +2263,11 @@ func TestRemoveTxEdgeCases(t *testing.T) {
 
 		// Add a transaction first
 		txHash := chainhash.HashH([]byte("test-tx-remove"))
-		require.True(t, server.blockAssembler.AddTxBatchIfRoom([]subtreepkg.Node{{
+		require.Equal(t, subtreeprocessor.Admitted, server.blockAssembler.AddTxBatchBounded([]subtreepkg.Node{{
 			Hash:        txHash,
 			Fee:         100,
 			SizeInBytes: 250,
-		}}, []*subtreepkg.TxInpoints{{}}))
+		}}, []*subtreepkg.TxInpoints{{}}, false, nil))
 
 		// Now remove it to cover the success path
 		req := &blockassembly_api.RemoveTxRequest{
@@ -2497,5 +2703,170 @@ func TestMoreCoveragePaths(t *testing.T) {
 
 		// Give time for background notification goroutine to complete
 		time.Sleep(50 * time.Millisecond)
+	})
+}
+
+// With blockassembly_storeTxInpointsForSubtreeMeta off, every ingest path still hands the tx's parent
+// links to the subtree processor: the descendant cascades read them to take a removed tx's children
+// out of block assembly, and nothing else supplies them in this mode.
+func TestIngestKeepsParentLinksWithSubtreeMetaOff(t *testing.T) {
+	parentHash := chainhash.Hash{0x05}
+	parentLinks := inpointsForParents(t, []chainhash.Hash{parentHash}, [][]uint32{{0}})
+
+	txid := make([]byte, 32)
+	txid[0] = 0x01
+
+	captureParents := func(t *testing.T, add func(ba *BlockAssembly) error) []chainhash.Hash {
+		t.Helper()
+
+		var handed []*subtreepkg.TxInpoints
+
+		stp := &subtreeprocessor.MockSubtreeProcessor{}
+		stp.On("AddBatchBounded", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			handed = args.Get(1).([]*subtreepkg.TxInpoints)
+		}).Return(subtreeprocessor.Admitted)
+
+		ba := baWithProcessor(t, func(s *settings.Settings) {
+			s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
+		}, stp)
+
+		require.NoError(t, add(ba))
+		require.Len(t, handed, 1)
+
+		return handed[0].ParentTxHashes
+	}
+
+	t.Run("AddTx", func(t *testing.T) {
+		parents := captureParents(t, func(ba *BlockAssembly) error {
+			_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks})
+			return err
+		})
+		require.Equal(t, []chainhash.Hash{parentHash}, parents)
+	})
+
+	t.Run("AddTxBatch", func(t *testing.T) {
+		parents := captureParents(t, func(ba *BlockAssembly) error {
+			_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{
+				TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks}},
+			})
+			return err
+		})
+		require.Equal(t, []chainhash.Hash{parentHash}, parents)
+	})
+
+	t.Run("AddTxBatchColumnar", func(t *testing.T) {
+		parents := captureParents(t, func(ba *BlockAssembly) error {
+			_, err := ba.AddTxBatchColumnar(context.Background(), &blockassembly_api.AddTxBatchColumnarRequest{
+				TxidsPacked:          txid,
+				Fees:                 []uint64{1},
+				Sizes:                []uint64{100},
+				ParentTxHashesPacked: parentHash[:],
+				ParentTxOffsets:      []uint32{0, 1},
+				VoutIdxsPacked:       []uint32{1, 0},
+				VoutIdxsTxOffsets:    []uint32{0, 2},
+			})
+			return err
+		})
+		require.Equal(t, []chainhash.Hash{parentHash}, parents)
+	})
+}
+
+// At utxostore_laneMigration shadow every ingest path hands the subtree processor each tx's own
+// lane position; at off, or for a columnar batch whose positions column does not have one per tx,
+// the batch goes as it does without lanes.
+func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
+	parentHash := chainhash.Hash{0x06}
+	parentLinks := inpointsForParents(t, []chainhash.Hash{parentHash}, [][]uint32{{0}})
+
+	txid := make([]byte, 32)
+	txid[0] = 0x02
+
+	position := lane.Pack(5, 77)
+
+	// handedPositions runs add on block assembly at shadow or off and returns the positions the
+	// subtree processor got, nil when the batch went without any.
+	handedPositions := func(t *testing.T, shadow bool, add func(ba *BlockAssembly) error) []uint64 {
+		t.Helper()
+
+		var handed []uint64
+
+		stp := &subtreeprocessor.MockSubtreeProcessor{}
+		stp.On("AddBatchBounded", mock.Anything, mock.Anything, mock.Anything).Return(subtreeprocessor.Admitted).Maybe()
+		stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			handed = args.Get(2).([]uint64)
+		}).Return(subtreeprocessor.Admitted).Maybe()
+
+		ba := baWithProcessor(t, func(s *settings.Settings) {
+			if shadow {
+				s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+		}, stp)
+
+		require.NoError(t, add(ba))
+
+		return handed
+	}
+
+	columnar := func(positions []uint64) func(ba *BlockAssembly) error {
+		return func(ba *BlockAssembly) error {
+			_, err := ba.AddTxBatchColumnar(context.Background(), &blockassembly_api.AddTxBatchColumnarRequest{
+				TxidsPacked:          txid,
+				Fees:                 []uint64{1},
+				Sizes:                []uint64{100},
+				ParentTxHashesPacked: parentHash[:],
+				ParentTxOffsets:      []uint32{0, 1},
+				VoutIdxsPacked:       []uint32{1, 0},
+				VoutIdxsTxOffsets:    []uint32{0, 2},
+				LanePositions:        positions,
+			})
+
+			return err
+		}
+	}
+
+	unary := func(ba *BlockAssembly) error {
+		_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: position})
+		return err
+	}
+
+	batch := func(ba *BlockAssembly) error {
+		_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{
+			TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: position}},
+		})
+
+		return err
+	}
+
+	for name, add := range map[string]func(ba *BlockAssembly) error{"AddTx": unary, "AddTxBatch": batch, "AddTxBatchColumnar": columnar([]uint64{position})} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, []uint64{position}, handedPositions(t, true, add), "at shadow")
+			require.Nil(t, handedPositions(t, false, add), "at off")
+		})
+	}
+
+	t.Run("AddTxBatchColumnar with a positions column of the wrong length", func(t *testing.T) {
+		require.Nil(t, handedPositions(t, true, columnar([]uint64{position, position})))
+	})
+
+	t.Run("a tx without a position", func(t *testing.T) {
+		require.Nil(t, handedPositions(t, true, columnar(nil)))
+	})
+
+	t.Run("AddTxBatch hands each tx its own position", func(t *testing.T) {
+		second, third := lane.Pack(2, 41), lane.Pack(3, 42)
+
+		several := func(ba *BlockAssembly) error {
+			requests := make([]*blockassembly_api.AddTxRequest, 3)
+			for i, p := range []uint64{0, second, third} {
+				hash := chainhash.HashH([]byte{byte(i), 0x5a})
+				requests[i] = &blockassembly_api.AddTxRequest{Txid: hash[:], Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p}
+			}
+
+			_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: requests})
+
+			return err
+		}
+
+		require.Equal(t, []uint64{0, second, third}, handedPositions(t, true, several))
 	})
 }

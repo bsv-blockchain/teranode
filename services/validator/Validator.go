@@ -11,8 +11,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-batcher/v2"
@@ -20,13 +23,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -34,10 +37,11 @@ import (
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/cespare/xxhash/v2"
 	"github.com/ordishs/gocore"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -62,6 +66,11 @@ const (
 	// transaction reaches a mining template promptly once the queue drains,
 	// while the loop selects on the request context so shutdown aborts it.
 	kafkaShedRetryBackoff = 5 * time.Millisecond
+
+	// inBlockShedWarnInterval is the shortest gap between warnings that a block transaction was
+	// left outside the template. The state lasts for as long as the queue is full, so one warning
+	// per transaction would flood the log during the very episode it reports.
+	inBlockShedWarnInterval = 10 * time.Second
 
 	// defaultBlockAssemblyShedRetryTimeout bounds the in-place handoff retry when
 	// Validator.BlockAssemblyShedRetryTimeout is unset. It mirrors the setting's
@@ -145,6 +154,14 @@ const (
 	txLockedMaxSafeRetries = 10
 )
 
+// DefaultTwoPhaseCommitTimeout is the fallback behind validator_twoPhaseCommitTimeout, the
+// budget that bounds a two-phase-commit unlock. Exported so a caller that performs the unlock
+// on the validator's behalf uses the SAME budget rather than a copy that can drift: subtree
+// validation retries the unlock for transactions the validator accepted but could not unlock
+// (see services/subtreevalidation unlockAcceptedTransactions) and has no setting of its own
+// for it. Read validator_twoPhaseCommitTimeout in preference to this when you have settings.
+const DefaultTwoPhaseCommitTimeout = defaultTwoPhaseCommitTimeout
+
 // childLockBudget returns how long a child spending a still-committing parent keeps
 // retrying before it is lost: the sum of the loop's exponential backoffs, which for
 // maxRetries retries of txLockedBaseBackoff doubling each time is
@@ -207,6 +224,20 @@ type txmetaBatchItem struct {
 	hash      *chainhash.Hash
 	metaBytes []byte
 	isDelete  bool
+	// action is the wire action of an entry that is not a delete: txmetacache.WireActionADD for
+	// MetaBytes, WireActionADDLane for the lane metadata encoding (meta.LaneMetaBytesInto), or
+	// WireActionADDOwn for MetaBytes with the own lane position (meta.CacheBytesInto).
+	action byte
+}
+
+// wireAction is the action byte the txmeta wire carries for the item.
+func (it *txmetaBatchItem) wireAction() byte {
+	switch {
+	case it.isDelete:
+		return txmetacache.WireActionDELETE
+	default:
+		return it.action
+	}
 }
 
 // Validator implements comprehensive BSV Blockchain transaction validation and manages the complete lifecycle
@@ -262,7 +293,10 @@ type Validator struct {
 	rejectedTxKafkaProducerClient kafka.KafkaAsyncProducerI
 
 	// policyRejectedTxKafkaProducerClient publishes consensus-valid transactions that were
-	// rejected by local policy (ErrTxPolicy). This is a separate topic from
+	// rejected by local policy (ErrTxPolicy). A policy script failure whose consensus
+	// re-run timed out, found no free slot or reached the policy stack memory cap is
+	// published unconfirmed (see classifyPolicyScriptError), so consumers must validate
+	// what they take from it, as subtree validation does. This is a separate topic from
 	// rejectedTxKafkaProducerClient for two reasons:
 	//   1. Different message schema: this topic carries the full raw tx bytes
 	//      (KafkaTxPolicyRejectedTopicMessage.RawTx) so that consumers can reconstruct
@@ -279,27 +313,83 @@ type Validator struct {
 	txmetaKafkaBatcher *batcher.Batcher[txmetaBatchItem]
 
 	// mtpStore is a dense in-memory array of Median Time Past values indexed by block height.
-	// mtpStore[h] = MTP for block h. Loaded from height 0 up to (blockHeight - 1) before
-	// each block's transactions are validated, then extended on demand as new heights arrive.
+	// mtpStore[h] = MTP for block h. Loaded from height 0 through blockHeight before the
+	// transactions of a block in the BIP68 range (CSVHeight <= height < GenesisActivationHeight)
+	// are validated, then extended on demand as new heights arrive; never loaded outside it.
 	//
-	// MTP values are immutable once a block is persisted, so entries never need invalidation.
-	// Memory cost: ~4 MB per million blocks (one uint32 per block), negligible for any
-	// foreseeable chain length.
+	// An entry is the median below one block, so it changes only when a reorg replaces that
+	// block; mtpIDs records which block, and loads repair entries a reorg replaced.
+	// Memory cost: ~8 MB per million blocks (a uint32 here and one in mtpIDs per block),
+	// negligible for any foreseeable chain length.
 	//
-	// mtpMu guards concurrent access to mtpStore.
-	//   - EnsureMTPLoaded acquires the write lock for the duration of the fetch + append +
-	//     in-place overlap patch. Concurrent EnsureMTPLoaded callers serialise; the second
-	//     one fast-paths out after acquiring the lock if the first already populated the
-	//     range it needs.
+	// mtpMu guards concurrent access to mtpStore and mtpLoadWindows.
+	//   - EnsureMTPLoaded serializes fetches with mtpLoadMu, leaving readers free
+	//     during RPCs. It takes mtpMu only to inspect or publish the store.
 	//   - validateTransaction acquires the read lock around its MTP lookups. This protects
 	//     against the cross-block case where block N's per-tx goroutines are still reading
 	//     while block N+1's EnsureMTPLoaded is appending or patching overlap entries (the
 	//     append re-allocates the backing array; the in-place patch mutates indices that
 	//     readers may be addressing).
 	// Same-block contention is negligible: EnsureMTPLoaded runs once per block before per-tx
-	// goroutines start, and per-tx readers only contend with each other on the read lock.
-	mtpMu    sync.RWMutex
-	mtpStore []uint32
+	// goroutines start, and per-tx readers only contend with each other on the read lock,
+	// unless the store does not hold the candidate's base (as after a reorg); then the first
+	// transaction to see it reloads the store under mtpLoadMu and the others wait for it.
+	mtpLoadMu sync.Mutex
+	mtpMu     sync.RWMutex
+	mtpStore  []uint32
+	// mtpIDs[h] is the ID of the block at height h-1, the block whose ancestry mtpStore[h] is
+	// the median of; 0 for h = 0 and for an entry above the tip, and also genesis's own ID in the
+	// SQL store, so entry 1 is 0 too. It lets a candidate check that the store holds its own
+	// chain (Options.CandidateBaseID) and lets a load tell where a reorg left the stored chain.
+	// Same length as mtpStore; guarded by mtpMu.
+	mtpIDs []uint32
+	// mtpUnheld remembers a base a reload just failed to bring into the store, and when, so
+	// the other transactions of the same block fail at once instead of each reloading again.
+	// Guarded by mtpLoadMu.
+	mtpUnheld   mtpBase
+	mtpUnheldAt time.Time
+	// mtpLoadWindows tracks the height ranges ([from, to)) that in-flight
+	// EnsureMTPLoaded calls are about to patch for reorg repair. Guarded by mtpMu.
+	// EnsureMTPLoaded's fast path (see comment there) must fall through to
+	// mtpLoadMu when the requested height falls inside a published window, even
+	// though the store already covers it, since the in-flight loader may be about
+	// to overwrite that entry. mtpLoadMu today serializes loaders one at a time,
+	// so at most one window is ever published, but this is kept as a collection
+	// so correctness does not depend on that serialization staying single-loader.
+	mtpLoadWindows []mtpLoadWindow
+
+	// inBlockShedWarnedAt is the unix nanosecond instant of the last warning about a block
+	// transaction left outside the template, and inBlockShedSuppressed counts those since. They
+	// keep a sustained shed to one warning per inBlockShedWarnInterval.
+	inBlockShedWarnedAt   atomic.Int64
+	inBlockShedSuppressed atomic.Int64
+
+	// heldShedWarnedAt and heldShedSuppressed do the same for ingest transactions dropped because
+	// block assembly holds its in-memory limit. That state lasts until a block connects and every
+	// transaction reaches it, so a warning per transaction would flood the log at ingest rate.
+	heldShedWarnedAt   atomic.Int64
+	heldShedSuppressed atomic.Int64
+
+	// heldGate is the validator's view of block assembly's in-memory transaction limit, or nil
+	// when there is no block-assembly client that reports queue stats.
+	heldGate *heldLimitGate
+
+	// txLocks serialises the create, hand-off and unwind of one transaction id between a mempool
+	// submission that can be shed and a block's InBlock validation of the same transaction.
+	txLocks txidLocks
+
+	// shedRecovery tracks the transactions an in-block shed kept Locked outside the template, and
+	// inBlockShedRecoveryDelay overrides inBlockShedRecoveryDelay for tests; zero means the default.
+	shedRecovery             shedRecovery
+	inBlockShedRecoveryDelay time.Duration
+}
+
+// mtpLoadWindow is a half-open height range [From, To) that an in-flight
+// EnsureMTPLoaded call may rewrite while repairing reorg-invalidated MTP
+// entries. See mtpLoadWindows.
+type mtpLoadWindow struct {
+	From uint32
+	To   uint32
 }
 
 // New creates a new Validator instance with the provided configuration.
@@ -328,6 +418,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		rejectedTxKafkaProducerClient:       rejectedTxKafkaProducerClient,
 		policyRejectedTxKafkaProducerClient: policyRejectedTxKafkaProducerClient,
 		blockchainClient:                    blockchainClient,
+	}
+
+	if reader, ok := ba.(queueStatsReader); ok {
+		v.heldGate = newHeldLimitGate(ctx, tSettings.Validator.KafkaBackpressure, reader)
 	}
 
 	// The ingest hand-off subtracts the per-attempt floor from the retry window, so a
@@ -370,7 +464,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// so children of a shed parent exhaust their retries many times over and are lost
 	// with no mempool to hold them. Gated on a positive cap because only then can a
 	// shed happen at all. A startup check, no behaviour change.
-	if tSettings.BlockAssembly.MaxQueueItems > 0 {
+	if tSettings.BlockAssembly.MaxQueueItems > 0 || tSettings.BlockAssembly.MaxTransactionsInMemory > 0 {
 		window := v.shedRetryTimeout() - v.handoffFloor()
 		budget := childLockBudget(tSettings.Validator.TxLockedMaxRetries)
 
@@ -430,7 +524,92 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		logger.Infof("TxMeta Kafka batching enabled: batchSize=%d, timeout=%dms", txmetaKafkaBatchSize, txmetaKafkaBatchTimeout)
 	}
 
+	// A validator creates records, so it takes its lane lease now rather than on its first create:
+	// readiness waits for the lease, and a validator that is not ready gets no traffic, so a lazy
+	// start would never happen. The lease opens in the background; a failure here is only logged,
+	// because readiness reports it.
+	if store != nil {
+		if holder, ok := utxo.As[utxo.LanePositionHolder](store); ok {
+			if err := holder.StartLanePositions(ctx); err != nil {
+				logger.Warnf("[Validator] could not start the lane lease: %v", err)
+			}
+		}
+	}
+
+	// v2 txmeta routing partitions records by a configured count; the topic has
+	// its own partition count from a different setting (kafka_txmetaConfig),
+	// and the async producer contract is "MUST set Partition" with no fallback.
+	// Reconcile the two once, loudly, at start-up instead of shipping records
+	// to non-existent partitions forever.
+	if tSettings.Validator.TxMetaWireFormat == "v2" {
+		v.checkTxMetaPartitionAgreement(ctx)
+	}
+
 	return v, nil
+}
+
+// txmetaTopicMetadataTimeout bounds the start-up topic metadata request so an
+// unreachable broker cannot stall validator construction.
+var txmetaTopicMetadataTimeout = 10 * time.Second
+
+// checkTxMetaPartitionAgreement reconciles validator_txmeta_numPartitions
+// against everything it must match for v2 txmeta routing to be sound:
+// the cache bucket count (the routing divides BucketsCount into partition
+// ranges, so an exact multiple is a correctness constraint, not a style
+// preference) and the topic's partition count. The topic count is taken from
+// the producer via metadata where the producer can answer (real clients can;
+// test doubles need not), and falls back to the partitions parameter of the
+// kafka_txmetaConfig URL - the number that topic is created with. Disagreement
+// is reported as an error, not a warning, and does not stop the service:
+// routing named partitions 8-31 on an 8-partition topic in the default
+// settings context (numPartitions 32, KAFKA_PARTITIONS_HIGH 8), a mismatch
+// that must be impossible to miss because the failure it causes - records to
+// unknown partitions from a producer with no fallback - is a data-loss path.
+func (v *Validator) checkTxMetaPartitionAgreement(ctx context.Context) {
+	numPartitions := v.settings.Validator.TxMetaNumPartitions
+	if numPartitions <= 0 {
+		numPartitions = 1
+	}
+
+	if txmetacache.BucketsCount%numPartitions != 0 {
+		v.logger.Errorf("[Validator] validator_txmeta_numPartitions=%d does not divide the txmeta cache BucketsCount=%d; v2 routing ranges would overlap - choose a divisor",
+			numPartitions, txmetacache.BucketsCount)
+	}
+
+	// Preferred source: ask the broker what the topic actually has.
+	if counter, ok := v.txmetaKafkaProducerClient.(kafka.TopicPartitionCounter); ok && counter != nil {
+		metaCtx, cancel := context.WithTimeout(ctx, txmetaTopicMetadataTimeout)
+		count, err := counter.TopicPartitionCount(metaCtx)
+		cancel()
+
+		if err != nil {
+			v.logger.Warnf("[Validator] cannot verify txmeta topic partition count against validator_txmeta_numPartitions=%d: %v", numPartitions, err)
+			return
+		}
+		if int(count) != numPartitions {
+			v.logger.Errorf("[Validator] validator_txmeta_numPartitions=%d but the txmeta topic has %d partitions: v2 routing will name partitions the topic does not have and the async producer has no fallback - align validator_txmeta_numPartitions with the topic (kafka_txmetaConfig partitions)",
+				numPartitions, count)
+		}
+		return
+	}
+
+	// Fallback source: the partitions parameter the topic is created from.
+	if v.settings.Kafka.TxMetaConfig != nil {
+		if p := v.settings.Kafka.TxMetaConfig.Query().Get("partitions"); p != "" {
+			topicPartitions, err := strconv.Atoi(p)
+			if err != nil {
+				v.logger.Warnf("[Validator] kafka_txmetaConfig partitions=%q is not a number; cannot verify against validator_txmeta_numPartitions=%d", p, numPartitions)
+				return
+			}
+			if topicPartitions != numPartitions {
+				v.logger.Errorf("[Validator] validator_txmeta_numPartitions=%d but kafka_txmetaConfig creates the topic with partitions=%d: v2 routing will name partitions the topic does not have and the async producer has no fallback",
+					numPartitions, topicPartitions)
+			}
+			return
+		}
+	}
+
+	v.logger.Infof("[Validator] txmeta v2 partition agreement not verifiable here (no broker metadata, no partitions parameter in kafka_txmetaConfig); validator_txmeta_numPartitions=%d stands unverified", numPartitions)
 }
 
 // Close releases the resources the Validator owns: the tx-meta batcher and the
@@ -451,6 +630,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 // the same bound: a wedged broker flush can't block shutdown, and the outstanding
 // Stop() finishes the flush later if it can.
 func (v *Validator) Close() error {
+	v.heldGate.stop()
+
 	if v.txmetaKafkaBatcher != nil {
 		util.DrainBatcher(v.logger, "validator_txmeta_batcher", util.DefaultBatcherDrainTimeout, v.txmetaKafkaBatcher.Close)
 	}
@@ -521,9 +702,26 @@ func (v *Validator) Health(ctx context.Context, checkLiveness bool) (int, string
 
 	if v.utxoStore != nil {
 		checks = append(checks, health.Check{Name: "UTXOStore", Check: v.utxoStore.Health})
+
+		// With lane positions on, a create fails without a lane lease, so the validator is not ready
+		// until it holds one. A grant used up for a moment does not count against it.
+		if holder, ok := utxo.As[utxo.LanePositionHolder](v.utxoStore); ok {
+			checks = append(checks, health.Check{Name: "LaneLease", Check: laneLeaseCheck(holder)})
+		}
 	}
 
 	return health.CheckAll(ctx, checkLiveness, checks)
+}
+
+// laneLeaseCheck reports the lane lease as a readiness check.
+func laneLeaseCheck(holder utxo.LanePositionHolder) func(context.Context, bool) (int, string, error) {
+	return func(context.Context, bool) (int, string, error) {
+		if err := holder.LanePositionsReady(); err != nil {
+			return http.StatusServiceUnavailable, "LaneLease: BAD: " + err.Error(), err
+		}
+
+		return http.StatusOK, "LaneLease: GOOD", nil
+	}
 }
 
 // GetBlockHeight returns the current block height from the UTXO store.
@@ -709,7 +907,16 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 
 	if err != nil {
 		if v.rejectedTxKafkaProducerClient != nil { // tests may not set this
-			// TODO should this also announce transactions with missing parents etc.?
+			// Deliberately does not cover ErrTxMissingParent. This message carries
+			// an empty peer_id, and p2p's rejectedTxHandler re-broadcasts exactly
+			// those to the whole network, so announcing a missing parent would
+			// gossip "rejected" for a transaction that is valid and will succeed
+			// once its parent lands - at a rate proportional to the out-of-order
+			// delivery the 32-partition validatortxs topic produces by design.
+			// The drop is counted instead, on the Kafka intake path in Server.go
+			// (prometheusMissingParentTransactions). The real fix - an orphan pool
+			// like services/legacy/netsync already has, so the child is retried
+			// once its parent lands - remains deferred.
 			if errors.Is(err, errors.ErrTxInvalid) {
 				if v.blockchainClient != nil {
 					var (
@@ -723,8 +930,8 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 						return
 					}
 
-					if *state == blockchain_api.FSMStateType_CATCHINGBLOCKS {
-						// ignore notifications while syncing or catching up
+					if *state != blockchain_api.FSMStateType_RUNNING {
+						// ignore notifications unless caught up (IDLE can follow a STOP mid-catchup)
 						return
 					}
 				}
@@ -753,14 +960,48 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 			}
 		}
 
-		// Publish consensus-valid but policy-rejected transactions so subtree validation
+		// Publish policy-rejected transactions so subtree validation
 		// pods can cache the raw tx bytes and avoid HTTP roundtrips to other miners.
 		if errors.Is(err, errors.ErrTxPolicy) {
 			v.publishPolicyRejectedTx(ctx, ctxLogger, tx, err)
 		}
+
+		// Publish a transaction rejected as conflicting on the same topic, flagged, so
+		// subtree validation can keep it aside when a peer subtree contains it, instead
+		// of writing it to the UTXO store before a block with proof of work references
+		// it. txMetaData is set when the block path stored it as conflicting; skip those.
+		// A tx with another input that failed for a different reason is not conflicting. The
+		// stores emit TX_CONFLICTING per input, so only the validator's own verdict counts.
+		if txMetaData == nil && errors.Is(err, errors.ErrTxRejectedConflicting) {
+			v.publishRejectedTx(ctx, ctxLogger, tx, err, true)
+		}
 	}
 
 	return txMetaData, err
+}
+
+// spendConflicts reports whether a spend failed only because its output is already spent
+// by a different tx, or is an output of a tx stored as conflicting. It reads the spend's
+// own code: the stores join the failed spends' errors into the first one's chain, so
+// errors.Is on one spend's error also matches the inputs after it.
+func spendConflicts(err error) bool {
+	var spendErr *errors.Error
+	if !errors.As(err, &spendErr) {
+		return false
+	}
+
+	return spendErr.Code() == errors.ERR_UTXO_SPENT || spendErr.Code() == errors.ERR_TX_CONFLICTING
+}
+
+// spendsImmatureCoinbase reports whether a spend failed because its output is a coinbase output not
+// yet mature at the spending height. Like spendConflicts, it reads the spend's own top-level code.
+func spendsImmatureCoinbase(err error) bool {
+	var spendErr *errors.Error
+	if !errors.As(err, &spendErr) {
+		return false
+	}
+
+	return spendErr.Code() == errors.ERR_TX_COINBASE_IMMATURE
 }
 
 // publishPolicyRejectedTx publishes the raw bytes of a policy-rejected transaction to
@@ -768,6 +1009,13 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 // to populate a local cache, avoiding expensive HTTP fetches when a subtree from another
 // miner contains transactions our node rejected on policy grounds.
 func (v *Validator) publishPolicyRejectedTx(ctx context.Context, ctxLogger ulogger.Logger, tx *bt.Tx, validationErr error) {
+	v.publishRejectedTx(ctx, ctxLogger, tx, validationErr, false)
+}
+
+// publishRejectedTx publishes a rejected transaction's raw bytes on the policy-rejected
+// topic. conflicting marks a transaction rejected because an input is already spent by
+// a different transaction, rather than one rejected on policy.
+func (v *Validator) publishRejectedTx(ctx context.Context, ctxLogger ulogger.Logger, tx *bt.Tx, validationErr error, conflicting bool) {
 	if v.policyRejectedTxKafkaProducerClient == nil {
 		return
 	}
@@ -783,7 +1031,8 @@ func (v *Validator) publishPolicyRejectedTx(ctx context.Context, ctxLogger ulogg
 			return
 		}
 
-		if *state == blockchain_api.FSMStateType_CATCHINGBLOCKS {
+		// IDLE is included: an operator STOP can land while catchup is running.
+		if *state != blockchain_api.FSMStateType_RUNNING {
 			return
 		}
 	}
@@ -801,9 +1050,10 @@ func (v *Validator) publishPolicyRejectedTx(ctx context.Context, ctxLogger ulogg
 	txHash := tx.TxIDChainHash()
 
 	m := &kafkamessage.KafkaTxPolicyRejectedTopicMessage{
-		TxHash: txHash.CloneBytes(),
-		RawTx:  tx.SerializeBytes(),
-		Reason: validationErr.Error(),
+		TxHash:      txHash.CloneBytes(),
+		RawTx:       tx.SerializeBytes(),
+		Reason:      validationErr.Error(),
+		Conflicting: conflicting,
 	}
 
 	value, marshalErr := proto.Marshal(m)
@@ -889,91 +1139,18 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		blockHeight = blockState.Height + 1
 	}
 
-	// Reject coinbase first, matching bitcoin-sv CheckRegularTransaction
-	// (src/validation.cpp:601-603) which short-circuits before any contextual
-	// (finality / MTP) check.
-	if tx.IsCoinbase() {
-		err = errors.NewProcessingError("[Validate][%s] coinbase transactions are not supported", txID)
+	if err = v.precheckTransaction(tx, txID, blockHeight, blockState, validationOptions); err != nil {
 		span.RecordError(err)
 
 		return nil, err
 	}
 
-	if validationOptions.OutpointOnlySpend && !validationOptions.SkipScriptValidation {
-		err = errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires SkipScriptValidation", txID)
-		span.RecordError(err)
-
-		return nil, err
-	}
-
-	// Defence-in-depth: OutpointOnlySpend is only ever legitimate at or below the
-	// highest hardcoded checkpoint (the callers gate on this). Reject it above the
-	// checkpoint independently of the caller so a buggy or misconfigured caller
-	// cannot spend-by-outpoint (hash check off, BIP68 skipped) on a steady-state
-	// block. Mirrors the blockvalidation I4 guard; uses the same single-source
-	// HighestCheckpointHeight so the bound cannot drift.
-	if validationOptions.OutpointOnlySpend && blockHeight > blockchain.HighestCheckpointHeight(v.settings.ChainCfgParams.Checkpoints) {
-		err = errors.NewProcessingError("[Validate][%s] OutpointOnlySpend must not be used above the highest checkpoint (height %d)", txID, blockHeight)
-		span.RecordError(err)
-
-		return nil, err
-	}
-
-	// The guard above bounds the height the CALLER asserted; an attacker simply asserts a low
-	// one. This bounds the height the NODE'S OWN CHAIN has reached. It is a TIP-derived bound,
-	// not a proof that validation has replayed through that height: GetBlockState reads the UTXO
-	// store snapshot, which production initialises from blockchainClient.GetBestHeightAndTime and
-	// refreshes on each Block notification (stores/utxo/factory/utxo.go). It holds because legacy
-	// netsync validates block H's transactions inside prepareSubtrees BEFORE the block is added,
-	// and blockHandler consumes blockQueue on a single goroutine, so the tip cannot reach H while
-	// H is validating. Same `>` boundary as above, so the block AT checkpoint height C (tip C-1)
-	// still qualifies. A lagging snapshot is fail-open (more permissive, never a false rejection);
-	// a tip genuinely past the checkpoint while below-checkpoint work is in flight is a genuine
-	// rejection whose remedy is to turn the fast path off
-	// (blockvalidation_outpoint_only_below_checkpoint=false), which is also the default.
-	// The condition is `>`, mirroring the caller-asserted guard immediately above it, so it also
-	// admits a tip exactly at the highest checkpoint — a case for which the paragraph above claims
-	// no legitimate producer.
-	// Issue 4840, finding B-022.
-	if validationOptions.OutpointOnlySpend && blockState.Height > blockchain.HighestCheckpointHeight(v.settings.ChainCfgParams.Checkpoints) {
-		err = errors.NewProcessingError("[Validate][%s] OutpointOnlySpend must not be used once the node's chain tip is past the highest checkpoint (tip height %d)", txID, blockState.Height)
-		span.RecordError(err)
-
-		return nil, err
-	}
-
-	// Fail closed on a store that does not support the fast path: OutpointOnlySpend
-	// relies on SkipUTXOHashCheck / SkipExtendedInputs, which such a store ignores —
-	// it would then derive the UTXO hash from absent parent data and hard-error on the
-	// un-decorated inputs, stalling IBD. Ask the store directly (the capability lives on
-	// the store, not a settings scheme guess) so a misconfigured caller cannot reach an
-	// unsupported store on the fast path.
-	if validationOptions.OutpointOnlySpend && !v.utxoStore.SupportsOutpointOnlySpend() {
-		err = errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires a UTXO store that supports it", txID)
-		span.RecordError(err)
-
-		return nil, err
-	}
-
-	comparisonTime, skipFinality, finalityErr := selectFinalityComparisonTime(validationOptions, blockHeight, uint32(v.settings.ChainCfgParams.CSVHeight), blockState)
-	if finalityErr != nil {
-		err = finalityErr
-		span.RecordError(err)
-
-		return nil, err
-	}
-
-	if !skipFinality {
-		// this function should be moved into go-bt
-		if err = util.IsTransactionFinal(tx, blockHeight, comparisonTime); err != nil {
-			err = errors.NewUtxoNonFinalError("[Validate][%s] transaction is not final", txID, err)
-			span.RecordError(err)
-
-			return nil, err
-		}
-	}
-
-	var utxoHeights []uint32
+	var (
+		utxoHeights []uint32
+		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
+		// read with the parents at utxostore_laneMigration shadow; nil otherwise.
+		parentLanes []uint64
+	)
 
 	// OutpointOnlySpend: skip parent reads entirely. utxoHeights stays nil.
 	// Safe because (a) SkipScriptValidation short-circuits BDK before it indexes
@@ -989,7 +1166,33 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		// len(utxoHeights) == 0` pair. Extension is now unconditional, so both
 		// gates selected the same single call and the first read as a gate while
 		// gating nothing.
-		if utxoHeights, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
+		var allParentsMissing bool
+
+		if utxoHeights, parentLanes, allParentsMissing, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
+			if allParentsMissing && !validationOptions.InBlock && ctx.Err() == nil {
+				// Ingest only: block drivers skip every tx whose record resolves before
+				// the validator runs, so a block-sourced tx never has a record to bless.
+				// Every parent must be absent: a present parent still holds outputs this
+				// tx spends, and the grace records no spends.
+				// No state is written yet, so the grace keeps the caller's deadline. A
+				// done context denies the grace and the missing-parent error surfaces.
+				txMeta, graceErr := v.dahEvictedParentGrace(ctx, tx, txID)
+				if graceErr != nil {
+					// Keep missing-parent outermost: the counters, the legacy orphan
+					// pool and the HTTP 422 mapping treat it as deferrable. The wrapped
+					// node fault still marks it as ours at the RPC boundary. The original
+					// error stays in the chain, so the 422 body and the log name the parent.
+					err = errors.NewTxMissingParentError("[Validate][%s] parent missing and DAH grace undecided", txID, errors.Join(err, graceErr))
+					span.RecordError(err)
+
+					return nil, err
+				}
+
+				if txMeta != nil {
+					return txMeta, nil
+				}
+			}
+
 			err = errors.NewProcessingError("[Validate][%s] error getting transaction input block heights", txID, err)
 			span.RecordError(err)
 
@@ -1028,8 +1231,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	// NOT bounded here, deliberately, and therefore reliant on the store's own
 	// client-level timeouts: the primary SpendAndCreate below, and the store reads and
 	// writes on the error and duplicate paths — the GetMeta after ErrTxExists, the
-	// conflicting-path CreateInUtxoStore and its GetMeta, MarkConflictingRecursively,
-	// and the GetMeta on the not-found path.
+	// conflicting-path CreateInUtxoStore and its GetMeta, and MarkConflictingRecursively.
 	//
 	// The exposure is real rather than theoretical. Before this context was detached,
 	// process shutdown could eventually interrupt those calls; now nothing outside the
@@ -1067,8 +1269,8 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	//
 	// The Kafka retry loop below still honours caller cancellation, deliberately and
 	// explicitly, through its own select on ctx.
-	decoupledCtx, _, deferFn := tracing.DecoupleTracingSpan(context.WithoutCancel(ctx), "validator", "decoupledSpan")
-	defer deferFn()
+	decoupledCtx, _, decoupledDeferFn := tracing.DecoupleTracingSpan(context.WithoutCancel(ctx), "validator", "decoupledSpan")
+	defer decoupledDeferFn()
 
 	/*
 		Scenario where store is done before adding to assembly:
@@ -1089,12 +1291,30 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	blockAssemblyEnabled := !v.settings.BlockAssembly.Disabled
 	addToBlockAssembly := blockAssemblyEnabled && validationOptions.AddTXToBlockAssembly
 
+	if v.shedAtHeldLimit(decoupledCtx, tx, txID, validationOptions) {
+		err = blockassembly.NewHeldLimitShedError(v.heldGate.held())
+		span.RecordError(err)
+
+		return nil, err
+	}
+
+	// A shed unwinds the record this call creates, and a block's InBlock validation of the same
+	// transaction must not read that record in between and take it for its own: it would return
+	// idempotent success and the unwind would then delete it. Both sides hold the per-id lock from
+	// the create to the end of the call, so the block validation waits for the unwind and then
+	// creates the record itself.
+	if addToBlockAssembly || validationOptions.InBlock {
+		defer v.txLocks.lock(tx.TxIDChainHash())()
+	}
+
 	// spend the tx's inputs and create its outputs + metadata in one store
 	// operation; the store reverses the spends if the create fails (except on
 	// ErrTxExists, which leaves the spends in place and is handled below)
-	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions); err != nil {
+	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes); err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
 			// create phase: the tx already exists in the store
+			prometheusValidatorExistingTx.Inc()
+
 			v.logger.Debugf("[Validate][%s] tx already exists in store, not sending to block assembly: %v", txID, err)
 
 			txMetaData = &meta.Data{}
@@ -1106,13 +1326,17 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 			// idempotent success and must not mutate lock state. It does not
 			// re-drive the block-assembly handoff.
 			//
-			// A queue-full shed no longer leaves a record behind (see unwindShed),
-			// so reaching here means a genuine duplicate rather than shed residue.
+			// A shed of a mempool or Kafka submission leaves no record behind (see
+			// unwindShed), but a shed of a block-context transaction does: it stays
+			// Locked and unmined outside the template. Reaching here therefore means
+			// a genuine duplicate, or a resubmit of a record left that way, which
+			// takes the locked-and-unmined branch below and is counted there.
 			// True but incomplete: reaching here DURING another submission's shed
 			// window means the success returned below can later be undone by that
 			// shed's unwind, which deletes the very record this call just read. That
-			// is the residual named in unwindShed's preconditions; it needs per-txid
-			// serialisation to close and is measured by the counter incremented below.
+			// is the residual named in unwindShed's preconditions. The per-id lock held from the
+			// create to the end of the call closes it between the callers that hold it, and the
+			// counter incremented below measures what remains.
 			// A record that IS locked and unmined here belongs to something a
 			// resubmit must not touch: an in-flight conflict resolution, which
 			// locks honest losing parents without marking them conflicting; or a
@@ -1131,24 +1355,80 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 			return txMetaData, nil
 		}
 
-		if errors.Is(err, errors.ErrUtxoError) {
-			saveAsConflicting := false
+		if known, ok := v.knownTxResubmission(decoupledCtx, tx, spentUtxos); ok {
+			return known, nil
+		}
 
+		if errors.Is(err, errors.ErrUtxoError) {
 			// Collect failed spends and attach a capped aggregate to the
 			// returned error. The failure count scales with the tx's input
 			// count; an uncapped chain makes every subsequent errors.Is on it
 			// walk the full chain (mainnet IBD stall, block 820116).
 			failedSpends := make([]error, 0, 8)
 
+			// the capped aggregate cannot tell a double spend from a tx that also spends a
+			// frozen or mismatched output, so it is decided here over every failed spend
+			everyFailedSpendConflicts := true
+
+			// a spend of a coinbase output no block at this height may make
+			var immatureSpend error
+
 			for _, spend := range spentUtxos {
 				if spend.Err != nil {
-					if validationOptions.CreateConflicting && (errors.Is(spend.Err, errors.ErrSpent) || errors.Is(spend.Err, errors.ErrTxConflicting)) {
-						saveAsConflicting = true
+					if !spendConflicts(spend.Err) {
+						everyFailedSpendConflicts = false
+					}
+
+					if immatureSpend == nil && spendsImmatureCoinbase(spend.Err) {
+						immatureSpend = spend.Err
 					}
 
 					failedSpends = append(failedSpends, spend.Err)
 				}
 			}
+
+			// a block's verdict, as below: not below a checkpoint, where the block is valid by definition
+			blockVerdict := validationOptions.CreateConflicting && !validationOptions.SkipScriptValidation && !validationOptions.OutpointOnlySpend
+
+			// A store may answer a spent output UTXO_SPENT without checking its maturity: the SQL
+			// store checks maturity only on an unspent output. Another candidate may have spent it
+			// at a height where it was mature, so a double spend is checked for maturity here,
+			// whatever else failed.
+			if blockVerdict && immatureSpend == nil {
+				read := make(map[chainhash.Hash]struct{})
+
+				for _, spend := range spentUtxos {
+					if spend.Err == nil || spend.TxID == nil || !spendConflicts(spend.Err) {
+						continue
+					}
+
+					if _, ok := read[*spend.TxID]; ok {
+						continue
+					}
+
+					read[*spend.TxID] = struct{}{}
+
+					parent, readErr := readInputParent(decoupledCtx, v.utxoStore, spend.TxID)
+					if readErr != nil {
+						err = errors.NewProcessingError("[Validate][%s] failed to read parent %s of a spent output", txID, spend.TxID.String(), readErr)
+						span.RecordError(err)
+
+						return nil, err
+					}
+
+					if immatureErr := immatureCoinbase(parent, blockHeight, v.settings); immatureErr != nil {
+						immatureSpend = errors.NewTxCoinbaseImmatureError("[Validate][%s] %s:%d", txID, spend.TxID.String(), spend.Vout, immatureErr)
+						everyFailedSpendConflicts = false
+
+						break
+					}
+				}
+			}
+
+			// A block's tx is created as conflicting only when it is a double spend and nothing
+			// else: any other failed spend (an immature coinbase, a frozen or mismatched output)
+			// makes it invalid, and creating it as conflicting would drop that failure.
+			saveAsConflicting := validationOptions.CreateConflicting && len(failedSpends) > 0 && everyFailedSpendConflicts
 
 			if len(failedSpends) > 0 {
 				if errors.As(err, &tErr) {
@@ -1163,7 +1443,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 				// fallback (reached during legacy below-checkpoint catchup on a stale/double
 				// spend — see handle_block.go PreValidateTransactions, which sets both
 				// CreateConflicting and OutpointOnlySpend) does not hard-fail the block.
-				var conflictingCreateOpts []utxo.CreateOption
+				conflictingCreateOpts := []utxo.CreateOption{utxo.WithCaller(createCaller(validationOptions))}
 				if validationOptions.OutpointOnlySpend {
 					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithSkipExtendedInputs(true))
 				}
@@ -1182,7 +1462,14 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 						// NOTE: cascaded descendants may still be in the subtree processor's in-memory template
 						// until the next reset/reload — this path has no subtreeProcessor handle to evict them.
 						if !txMetaData.Conflicting {
-							if _, _, setErr := utxo.MarkConflictingRecursively(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()}); setErr != nil {
+							_, marked, setErr := utxo.MarkConflictingRecursively(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()})
+
+							// subtree validation's txmeta cache holds these as non-conflicting.
+							// Evict on failure too: the tx is conflicting in the store by then,
+							// so a revalidation skips this branch and never evicts it.
+							v.sendTxMetaDeletesToKafka(marked)
+
+							if setErr != nil {
 								err = errors.NewProcessingError("[Validate][%s] failed to mark existing tx as conflicting", txID, setErr)
 								span.RecordError(err)
 
@@ -1209,29 +1496,23 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 
 				return txMetaData, err
 			}
-		} else if errors.Is(err, errors.ErrTxNotFound) {
-			// PHASE ASSUMPTION: this branch (and the ErrUtxoError branch above) assumes the
-			// error originated in the SPEND phase of SpendAndCreate — today no create path
-			// emits ErrTxNotFound or ErrUtxoError, and no spend path emits ErrTxExists.
-			// An atomic SpendAndCreate implementation (Postgres tx, Aerospike-native) whose
-			// create phase can surface ErrTxNotFound (e.g. an internal parent lookup) MUST
-			// NOT let it escape untagged, or a failed create gets misread here as a
-			// DAH-evicted parent and the tx is wrongly treated as blessed.
-			//
-			// The parent transaction was not found. This can legitimately happen when the parent has been DAH-evicted
-			// long after the child was mined. Only short-circuit if the stored metadata confirms prior full validation:
-			//   - tx has been included in at least one block (BlockIDs non-empty), AND
-			//   - tx is NOT marked conflicting, AND
-			//   - tx is NOT locked
-			// Otherwise, surface the original ErrTxNotFound — a "tx exists in store" alone is not proof of validation
-			// (a re-org or DAH window could expose a stale or mid-flight record).
-			txMetaData = &meta.Data{}
-			if metaErr := v.utxoStore.GetMeta(decoupledCtx, tx.TxIDChainHash(), txMetaData); metaErr == nil {
-				if len(txMetaData.BlockIDs) > 0 && !txMetaData.Conflicting && !txMetaData.Locked {
-					v.logger.Warnf("[Validate][%s] parent tx DAH-evicted, child already mined and not conflicting/locked, assuming blessed (BlockIDs=%v)", txID, txMetaData.BlockIDs)
 
-					return txMetaData, nil
-				}
+			// A double spend and nothing else: marked conflicting, so subtree validation can
+			// keep it aside without mistaking a tx with an invalid input for one.
+			if len(failedSpends) > 0 && everyFailedSpendConflicts {
+				err = errors.NewTxRejectedConflictingError("[Validate][%s] every failed spend conflicts with a spent output", txID, err)
+			}
+
+			// In a block, blockHeight is the block's own height, so an immature coinbase spend
+			// makes the tx, and with it the block, invalid. Outside a block the coinbase may yet
+			// mature. Below a checkpoint the block is valid by definition, and a failure is ours
+			// to retry. A frozen output is not a verdict: freezes and reassignment holds are this
+			// node's state, set at the height it applied the alert, and another node may differ.
+			if immatureSpend != nil && blockVerdict {
+				err = errors.NewTxInvalidError("[Validate][%s] spends a coinbase output not yet mature at height %d: %v", txID, blockHeight, immatureSpend, err)
+				span.RecordError(err)
+
+				return nil, err
 			}
 		}
 
@@ -1263,7 +1544,11 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	// function exists to prevent.
 	persistedMeta := txMetaData
 	delivered := !addToBlockAssembly
-	defer v.unlockLockedTxOnExit(decoupledCtx, tx, txID, persistedMeta, &err, &delivered)
+	shedInBlock := false
+
+	defer func() {
+		v.unlockLockedTxOnExit(decoupledCtx, tx, txID, persistedMeta, &err, &delivered, &shedInBlock)
+	}()
 
 	if validationOptions.SkipUtxoCreation {
 		// create the tx meta needed for the block assembly
@@ -1290,10 +1575,20 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		}
 
 		blockAssemblyData := &blockassembly.Data{
-			TxIDChainHash: *tx.TxIDChainHash(),
-			Fee:           txMetaData.Fee,
-			Size:          uint64(tx.Size()), // nolint:gosec
-			TxInpoints:    txInpoints,
+			TxIDChainHash:   *tx.TxIDChainHash(),
+			Fee:             txMetaData.Fee,
+			Size:            uint64(tx.Size()), // nolint:gosec
+			TxInpoints:      txInpoints,
+			ValidatedHeight: blockHeight,
+		}
+
+		// At utxostore_laneMigration shadow block assembly builds its subtrees' lane bitmaps from
+		// the LanePosition on the meta the create returned. utxoset and Aerospike, which lanes
+		// Phase 1 covers, set it to the position they wrote. The SQL UTXO store writes the column
+		// and returns 0, so on SQLite or Postgres every handoff is 0. A 0 is counted by block
+		// assembly, and the tx is still mined.
+		if v.laneShadow() {
+			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}
 
 		// On the Kafka ingest path a queue-full shed is worth waiting out rather
@@ -1303,6 +1598,11 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		// genuinely invalid transaction fails earlier with a different,
 		// non-retried error). Retry the handoff in place, then fall through to the
 		// txmeta publish and the 2PC unlock.
+		//
+		// The one shed that is not retried is the in-memory transaction limit. It
+		// clears when a block connects, so a retry for a couple of seconds cannot
+		// succeed and only parks the transaction while it holds spent inputs and a
+		// created record. See isRetryableShed.
 		//
 		// The wait is BOUNDED by BlockAssemblyShedRetryTimeout. Parking here for
 		// the whole duration of a stall relocated the growth the block-assembly
@@ -1332,10 +1632,17 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 			retryDeadline = time.Now().Add(v.shedRetryTimeout() - v.handoffFloor())
 		}
 
-		// send the tx to the block assembler
-		err = v.sendToBlockAssembler(decoupledCtx, blockAssemblyData, spentUtxos)
+		// A transaction that arrived inside a block is handed off as such, so the in-memory
+		// transaction limit does not refuse it.
+		handoffCtx := decoupledCtx
+		if validationOptions.InBlock {
+			handoffCtx = blockassembly.ContextWithInBlock(decoupledCtx)
+		}
 
-		if err != nil && validationOptions.WaitForBlockAssembly && errors.Is(err, errors.ErrThresholdExceeded) {
+		// send the tx to the block assembler
+		err = v.sendToBlockAssembler(handoffCtx, blockAssemblyData, spentUtxos)
+
+		if err != nil && validationOptions.WaitForBlockAssembly && isRetryableShed(err) {
 			// One timer for the whole retry, reset per iteration. At the 2s/5ms
 			// defaults this loop runs a few hundred times per shed, on a path that by
 			// definition runs under pressure, and time.After allocates a timer per
@@ -1343,7 +1650,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 			backoff := time.NewTimer(kafkaShedRetryBackoff)
 			defer backoff.Stop()
 
-			for err != nil && errors.Is(err, errors.ErrThresholdExceeded) && time.Now().Before(retryDeadline) {
+			for err != nil && isRetryableShed(err) && time.Now().Before(retryDeadline) {
 				select {
 				case <-ctx.Done():
 					// Deliberate asymmetry: the LOOP honours caller cancellation even
@@ -1373,7 +1680,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 					break
 				}
 
-				err = v.sendToBlockAssembler(decoupledCtx, blockAssemblyData, spentUtxos)
+				err = v.sendToBlockAssembler(handoffCtx, blockAssemblyData, spentUtxos)
 			}
 		}
 
@@ -1390,14 +1697,30 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 					// rather than unwind it. Unwinding here would delete a record whose
 					// outputs a same-block descendant may already have spent through an
 					// ignore-locked spend, and returning the shed would fail an
-					// otherwise valid block on local ingest pressure. Recovery: mined if
-					// the block is accepted; re-added by moveBackBlock from the block's
-					// own subtrees if it is later reorged out; otherwise valid, unlocked
-					// and unmined, but absent from this node's template until the next
-					// block-assembly start or reset, which nothing schedules.
+					// otherwise valid block on local ingest pressure.
+					//
+					// The in-memory transaction limit never reaches this arm: the early shed
+					// skips a block transaction, and block assembly does not refuse one for
+					// it. Only the ingest queue bound does, and that is the pre-existing
+					// behaviour.
+					//
+					// The record stays Locked while it is outside the template, so an
+					// ordinary child cannot spend it and enter the template without its
+					// parent, which peers reject as an invalid block. The lock holds
+					// until the block's setMined runs. That runs for every validated
+					// block, and on a side chain it clears the lock too, so for a block
+					// that validates and never connects the guarantee ends there. A
+					// descendant in the same block spends through IgnoreLocked and is
+					// handed off on its own. The unmined reload recovers a record that
+					// stays outside the template.
+					// prometheusValidatorShedInBlockDroppedTotal counts this. trackInBlockShed schedules
+					// a check that resets block assembly if no block has unlocked the record by
+					// then, and the reset's unmined reload restores it.
 					prometheusValidatorShedInBlockDroppedTotal.Inc()
-					v.logger.Warnf("[Validate][%s] block-assembly queue full on a block-context handoff; accepted without a template entry, not unwound", txID)
+					v.warnInBlockShed(txID)
+					v.trackInBlockShed(tx.TxIDChainHash())
 
+					shedInBlock = true
 					err = nil
 				} else {
 					// A shed leaves no trace: the transaction is either fully accepted
@@ -1426,7 +1749,12 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 					// status to its caller.
 					if validationOptions.WaitForBlockAssembly {
 						prometheusValidatorShedDroppedTotal.Inc()
-						v.logger.Warnf("[Validate][%s] dropping transaction after the bounded block-assembly handoff retry (%s); the submitter was already told it was accepted", txID, v.shedRetryTimeout())
+
+						if blockassembly.IsHeldLimitShed(err) {
+							v.warnHeldShedDropped(txID)
+						} else {
+							v.logger.Warnf("[Validate][%s] dropping transaction after the bounded block-assembly handoff retry (%s); the submitter was already told it was accepted", txID, v.shedRetryTimeout())
+						}
 					}
 				}
 			} else {
@@ -1455,16 +1783,31 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 			}
 
 			// The block-context arm above clears err deliberately: the transaction
-			// carries on through the txmeta publish and the two-phase commit, so it
-			// ends fully accepted and unlocked, only without a template entry.
+			// carries on through the txmeta publish and the two-phase commit, but it
+			// is not delivered, so it stays Locked and has no template entry.
+			//
+			// InBlock is set by block subtree validation (CheckBlockSubtrees) and legacy
+			// block sync. The peer-announced subtree path (subtreesHandler) passes no
+			// options, so its transactions meet the limit as mempool ingest does. In the
+			// steady state at the limit the early shed (shedAtHeldLimit) refuses them before
+			// any store work, so no record exists for a block's InBlock validation to find
+			// and then lose. This unwind covers only the crossing window, where the limit
+			// was reached between two polls of the gate, and there the subtree fails and
+			// the work is repeated with InBlock set when the block arrives.
+			//
+			// Residual: setMined runs for every validated block, including one on a side
+			// chain, and clears the lock whatever the chain. A block that fails validation
+			// before setMined runs never clears it, so its shed transactions stay Locked
+			// until the next unmined reload, and an ordinary child of one is refused with
+			// TX_LOCKED for that whole time.
 			if err != nil {
 				span.RecordError(err)
 
 				return nil, err
 			}
+		} else {
+			delivered = true
 		}
-
-		delivered = true
 	}
 
 	// Serialize and enqueue txmeta for the subtree validation kafka topic.
@@ -1481,7 +1824,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
-		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash()); txMetaErr != nil {
+		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
 	}
@@ -1490,6 +1833,164 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	// unlockLockedTxOnExit call registered above, on this and every other return
 	// path from this point in the function.
 	return txMetaData, nil
+}
+
+// isRetryableShed reports whether err is a block assembly shed worth retrying in place: the
+// ingest queue was full, which clears within a few drain passes. The in-memory transaction
+// limit also arrives as ErrThresholdExceeded, marked in its error data (see
+// blockassembly.IsHeldLimitShed). It clears when a block connects, so a retry cannot succeed
+// inside the retry budget and is skipped.
+func isRetryableShed(err error) bool {
+	return errors.Is(err, errors.ErrThresholdExceeded) && !blockassembly.IsHeldLimitShed(err)
+}
+
+// warnInBlockShed warns that a block transaction was accepted without a template entry. While the
+// queue stays full this fires for every transaction, so only the first in each
+// inBlockShedWarnInterval is logged, with the number held back since the last one.
+func (v *Validator) warnInBlockShed(txID string) {
+	if suppressed, ok := warnDue(&v.inBlockShedWarnedAt, &v.inBlockShedSuppressed); ok {
+		v.logger.Warnf("[Validate][%s] block-assembly queue full on a block-context handoff; accepted locked without a template entry, not unwound (%d more since the last warning)",
+			txID, suppressed)
+	}
+}
+
+// observeQueueStats feeds the held-limit gate a reading taken by the Kafka backpressure controller.
+func (v *Validator) observeQueueStats(stats blockassembly.QueueStats) {
+	v.heldGate.observe(stats)
+}
+
+// shedAtHeldLimit reports whether a transaction is shed before any UTXO-store write because block
+// assembly already holds as many transactions in memory as its limit allows. It covers the steady
+// state at the limit, where every ingest transaction would otherwise be spent, created, refused
+// and unwound. It runs after the parent reads and the script validation, so a transaction that
+// fails those keeps its invalid verdict at the limit. A verdict decided in the spend or create, such
+// as a double spend, a frozen or immature output or a conflicting create, is deferred at the limit:
+// the caller gets the retryable held shed, and the rejected-transaction topic is not published. A
+// transaction the store already holds is not shed, so a resubmit keeps its idempotent success. A
+// block transaction is never shed here, because block assembly does not refuse it for that limit.
+// The view is the heldLimitGate poll, so it can lag: a transaction that crosses the limit between
+// two polls still takes the late shed and the unwind.
+//
+// The caller counts the shed once, in the Kafka handler. Here an ingest transaction is counted as
+// dropped and warned at the bounded rate, as the late shed does.
+func (v *Validator) shedAtHeldLimit(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) bool {
+	if validationOptions.InBlock || !validationOptions.AddTXToBlockAssembly || v.settings.BlockAssembly.Disabled || !v.heldGate.atLimit() {
+		return false
+	}
+
+	// A transaction the store already holds is not shed. Its resubmit reaches the exists arm
+	// and returns idempotent success without any hand-off to block assembly, as it did before
+	// the limit existed, so a direct caller is not told to retry a transaction this node has
+	// accepted. The read costs one store lookup per ingest transaction at the limit.
+	if v.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), &meta.Data{}) == nil {
+		return false
+	}
+
+	if validationOptions.WaitForBlockAssembly {
+		prometheusValidatorShedDroppedTotal.Inc()
+		v.warnHeldShedDropped(txID)
+	}
+
+	return true
+}
+
+// warnHeldShedDropped warns that an ingest transaction was dropped, without a retry, because block
+// assembly holds its in-memory limit, which clears only when a block connects. It is logged at
+// most once per inBlockShedWarnInterval, with the number dropped since the last warning.
+func (v *Validator) warnHeldShedDropped(txID string) {
+	if suppressed, ok := warnDue(&v.heldShedWarnedAt, &v.heldShedSuppressed); ok {
+		v.logger.Warnf("[Validate][%s] dropping transaction because block assembly holds its in-memory transaction limit, which clears when a block connects or the unmined load ends, so no retry ran; the submitter was already told it was accepted (%d more since the last warning)",
+			txID, suppressed)
+	}
+}
+
+// warnDue reports whether a warning guarded by warnedAt is due, and how many calls were held back
+// since the last one. When it is not due the call is counted in suppressed.
+func warnDue(warnedAt, suppressed *atomic.Int64) (int64, bool) {
+	now := time.Now().UnixNano()
+
+	last := warnedAt.Load()
+	if now-last < int64(inBlockShedWarnInterval) || !warnedAt.CompareAndSwap(last, now) {
+		suppressed.Add(1)
+
+		return 0, false
+	}
+
+	return suppressed.Swap(0), true
+}
+
+// precheckTransaction runs the checks validateInternal makes before it reads any
+// parent: it rejects a coinbase, guards the below-checkpoint outpoint-only mode,
+// and checks finality. CheckExtendedTransaction runs the same checks, so the two
+// entry points cannot drift.
+func (v *Validator) precheckTransaction(tx *bt.Tx, txID string, blockHeight uint32, blockState utxo.BlockState, validationOptions *Options) error {
+	// Reject coinbase first, matching bitcoin-sv CheckRegularTransaction
+	// (src/validation.cpp:601-603) which short-circuits before any contextual
+	// (finality / MTP) check.
+	if tx.IsCoinbase() {
+		return errors.NewProcessingError("[Validate][%s] coinbase transactions are not supported", txID)
+	}
+
+	if validationOptions.OutpointOnlySpend && !validationOptions.SkipScriptValidation {
+		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires SkipScriptValidation", txID)
+	}
+
+	// Defence-in-depth: OutpointOnlySpend is only ever legitimate at or below the
+	// highest hardcoded checkpoint (the callers gate on this). Reject it above the
+	// checkpoint independently of the caller so a buggy or misconfigured caller
+	// cannot spend-by-outpoint (hash check off, BIP68 skipped) on a steady-state
+	// block. Mirrors the blockvalidation I4 guard; uses the same single-source
+	// HighestCheckpointHeight so the bound cannot drift.
+	if validationOptions.OutpointOnlySpend && blockHeight > blockchain.HighestCheckpointHeight(v.settings.ChainCfgParams.Checkpoints) {
+		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend must not be used above the highest checkpoint (height %d)", txID, blockHeight)
+	}
+
+	// The guard above bounds the height the CALLER asserted; an attacker simply asserts a low
+	// one. This bounds the height the NODE'S OWN CHAIN has reached. It is a TIP-derived bound,
+	// not a proof that validation has replayed through that height: GetBlockState reads the UTXO
+	// store snapshot, which production initialises from blockchainClient.GetBestHeightAndTime and
+	// refreshes on each Block notification (stores/utxo/factory/utxo.go). It holds because legacy
+	// netsync validates block H's transactions inside prepareSubtrees BEFORE the block is added,
+	// and blockHandler consumes blockQueue on a single goroutine, so the tip cannot reach H while
+	// H is validating. Same `>` boundary as above, so the block AT checkpoint height C (tip C-1)
+	// still qualifies. A lagging snapshot is fail-open (more permissive, never a false rejection);
+	// a tip genuinely past the checkpoint while below-checkpoint work is in flight is a genuine
+	// rejection whose remedy is to turn the fast path off
+	// (blockvalidation_outpoint_only_below_checkpoint=false), which is also the default. A store
+	// that nets below the checkpoint (utxoset) has no such switch: it takes those blocks only
+	// through the fast path, whatever the setting says (model.OutpointOnlyEligible), so there the
+	// rejection points at a fault to investigate, not a setting to change.
+	// The condition is `>`, mirroring the caller-asserted guard immediately above it, so it also
+	// admits a tip exactly at the highest checkpoint — a case for which the paragraph above claims
+	// no legitimate producer.
+	// Issue 4840, finding B-022.
+	if validationOptions.OutpointOnlySpend && blockState.Height > blockchain.HighestCheckpointHeight(v.settings.ChainCfgParams.Checkpoints) {
+		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend must not be used once the node's chain tip is past the highest checkpoint (tip height %d)", txID, blockState.Height)
+	}
+
+	// Fail closed on a store that does not support the fast path: OutpointOnlySpend
+	// relies on SkipUTXOHashCheck / SkipExtendedInputs, which such a store ignores —
+	// it would then derive the UTXO hash from absent parent data and hard-error on the
+	// un-decorated inputs, stalling IBD. Ask the store directly (the capability lives on
+	// the store, not a settings scheme guess) so a misconfigured caller cannot reach an
+	// unsupported store on the fast path.
+	if validationOptions.OutpointOnlySpend && !v.utxoStore.SupportsOutpointOnlySpend() {
+		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires a UTXO store that supports it", txID)
+	}
+
+	comparisonTime, skipFinality, finalityErr := selectFinalityComparisonTime(validationOptions, blockHeight, uint32(v.settings.ChainCfgParams.CSVHeight), blockState)
+	if finalityErr != nil {
+		return finalityErr
+	}
+
+	if !skipFinality {
+		// this function should be moved into go-bt
+		if err := util.IsTransactionFinal(tx, blockHeight, comparisonTime); err != nil {
+			return errors.NewUtxoNonFinalError("[Validate][%s] transaction is not final", txID, err)
+		}
+	}
+
+	return nil
 }
 
 // unlockLockedTxOnExit is the single point that releases a tx's two-phase-commit
@@ -1522,11 +2023,21 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 // and its spends must stand.
 //
 // On the success path, if the unlock itself fails, err is set to the unlock error.
-// No caller currently acts on that signal specifically - the real recovery path is
-// the same self-healing loadUnminedTransactions route described above (see
-// docs/topics/features/two_phase_commit.md), not caller-side handling of this
-// error. Setting err is mainly for observability of the failure at the point it
-// happened.
+// That error is the typed errors.ErrTxUnlockFailed, and it means ACCEPTED, STILL
+// LOCKED - the spend, the record and the delivery to block assembly all succeeded.
+// Callers do act on it, by code rather than by trusting a nil error: propagation,
+// the RPC submit path, this package's own Kafka intake, legacy sync and subtree
+// validation all branch on it (see ErrTxUnlockFailed in errors/Error_types.go), and
+// subtree validation retries the unlock (unlockAcceptedTransactions in
+// services/subtreevalidation/SubtreeValidation.go). A caller must therefore not
+// reduce a non-nil error here to "rejected" without checking the code first. If
+// every retry fails, the recovery path is the self-healing loadUnminedTransactions
+// route described above (see docs/topics/features/two_phase_commit.md); the signal
+// to watch is the teranode_validator_unlock_failed counter.
+//
+// shedInBlock is true only on the in-block shed, which chose to keep the record Locked outside
+// the template and already warned at a bounded rate. Any other exit without delivery is warned
+// about here, whatever *err holds, so a panic that a caller recovers leaves a log line too.
 //
 // The unlock decision is gated on delivered, not on *err being nil. delivered only
 // becomes true once sendToBlockAssembler has actually returned successfully, so it
@@ -1535,7 +2046,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 // *err as the proxy would unlock a tx that was never delivered to block assembly if
 // something panicked in that narrow window, which is the exact state this function
 // exists to prevent.
-func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID string, txMetaData *meta.Data, err *error, delivered *bool) {
+func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID string, txMetaData *meta.Data, err *error, delivered *bool, shedInBlock *bool) {
 	if txMetaData == nil || !txMetaData.Locked {
 		return
 	}
@@ -1543,9 +2054,12 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 	// Not delivered to block assembly - leave it locked for the unmined-transaction
 	// loader to heal. This covers both ordinary error returns and a panic unwinding
 	// through the window between entering the addToBlockAssembly block and
-	// sendToBlockAssembler returning.
+	// sendToBlockAssembler returning. The in-block shed already warned at a bounded
+	// rate, so it is not warned about again here.
 	if delivered == nil || !*delivered {
-		v.logger.Warnf("[Validate][%s] tx stays locked, it was not delivered to block assembly", txID)
+		if shedInBlock == nil || !*shedInBlock {
+			v.logger.Warnf("[Validate][%s] tx stays locked, it was not delivered to block assembly", txID)
+		}
 
 		return
 	}
@@ -1570,22 +2084,79 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 	txMetaData.Locked = false
 }
 
-// getTransactionInputBlockHeights returns the block heights for each input of the transaction
-func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, error) {
+// getTransactionInputBlockHeights returns the block heights for each input of the transaction and,
+// with lane positions on (utxostore_laneMigration shadow), the lane position of each distinct
+// parent in TxInpoints parent order, taken from the same parent reads. A parent the reads give no
+// position for is zero there.
+func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, bool, error) {
 	ctx, span, endSpan := tracing.Tracer("validator").Start(ctx, "getTransactionInputBlockHeightsAndExtendTx",
 		tracing.WithHistogram(getTransactionInputBlockHeights),
 	)
 	defer endSpan()
 
-	// get the utxo heights for each input
-	utxoHeights, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions.PrefetchedParents)
-	if err != nil {
-		span.RecordError(err)
-		return nil, err
+	var inputLanes []uint64
+	if v.laneShadow() {
+		inputLanes = make([]uint64, len(tx.Inputs))
 	}
 
-	return utxoHeights, nil
+	// get the utxo heights for each input
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedParents, inputLanes)
+	if err != nil {
+		span.RecordError(err)
+		return nil, nil, allParentsMissing, err
+	}
+
+	return utxoHeights, parentLanePositions(tx, inputLanes), false, nil
 }
+
+// laneShadow reports whether lane positions are on (utxostore_laneMigration shadow or later): the
+// validator then reads its parents' lane positions and publishes them in the transaction's
+// metadata. Nothing acts on them yet.
+func (v *Validator) laneShadow() bool {
+	return v.settings != nil && v.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// parentLanePositions turns one lane position per input into one per distinct parent, in the order
+// subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
+// returns nil for nil, and for a transaction with no inputs.
+func parentLanePositions(tx *bt.Tx, inputLanes []uint64) []uint64 {
+	if inputLanes == nil || len(tx.Inputs) == 0 {
+		return nil
+	}
+
+	positions := make([]uint64, 0, len(tx.Inputs))
+
+	// A few inputs are compared directly; a wide transaction, a consolidation of thousands of
+	// parents, uses a set so the cost stays linear in its inputs.
+	if len(tx.Inputs) <= parentLaneLinearMax {
+		parents := make([]chainhash.Hash, 0, len(tx.Inputs))
+
+		for i, input := range tx.Inputs {
+			parent := *input.PreviousTxIDChainHash()
+			if !slices.Contains(parents, parent) {
+				parents = append(parents, parent)
+				positions = append(positions, inputLanes[i])
+			}
+		}
+
+		return positions
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+
+	for i, input := range tx.Inputs {
+		parent := *input.PreviousTxIDChainHash()
+		if _, ok := seen[parent]; !ok {
+			seen[parent] = struct{}{}
+			positions = append(positions, inputLanes[i])
+		}
+	}
+
+	return positions
+}
+
+// parentLaneLinearMax is the most inputs parentLanePositions compares directly.
+const parentLaneLinearMax = 16
 
 // twoPhaseCommitTransaction marks the transaction as spendable.
 //
@@ -1610,7 +2181,9 @@ func (v *Validator) twoPhaseCommitTransaction(ctx context.Context, tx *bt.Tx, tx
 	// so we can now mark it as spendable again
 	if err := v.utxoStore.SetLocked(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, false); err != nil {
 		// this is not a fatal error, since the transaction will we marked as spendable on the next block it's mined into
-		err = errors.NewProcessingError("[Validate][%s] error marking tx as spendable", txID, err)
+		prometheusValidatorUnlockFailed.Inc()
+
+		err = errors.NewTxUnlockFailedError("[Validate][%s] error marking tx as spendable", txID, err)
 		span.RecordError(err)
 
 		return err
@@ -1619,170 +2192,321 @@ func (v *Validator) twoPhaseCommitTransaction(ctx context.Context, tx *bt.Tx, tx
 	return nil
 }
 
-// getUtxoBlockHeightsAndExtendTx returns the block heights for each input of the transaction.
-// prefetched, when non-nil, supplies parent metadata already read in bulk so per-parent
-// store Gets can be skipped (see Options.PrefetchedParents).
-func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data) ([]uint32, error) {
-	// get the block heights of the input transactions of the transaction
-	g, gCtx := errgroup.WithContext(ctx)
-	util.SafeSetLimit(v.logger, g, v.settings.UtxoStore.GetBatcherSize)
+// dahEvictedParentGrace reports whether an ingest missing-parent failure can be
+// absorbed because the transaction itself is already mined on the CURRENT chain.
+// The caller invokes it only when every parent is absent from the UTXO store,
+// which is what DAH eviction or a lost partition leaves behind.
+//
+// The grace needs all of these:
+//   - a blockchain client (without one it denies before any store read);
+//   - a stored record for this txid with a BlockID other than 0 (see
+//     nonGenesisBlockIDs);
+//   - at least one of those blocks on the current chain (a block that lost a
+//     reorg keeps its stale ID; only invalidated blocks get BlockIDs cleared);
+//   - the record is not conflicting, not locked and not creating;
+//   - the record lists exactly this tx's outpoints (see recordSpendsTxInputs),
+//     which UTXO-set snapshot records from cmd/seeder and cmd/seedimport do not.
+//
+// A bless returns the stored record and writes nothing. The txid commits to the
+// whole transaction, so the record is for these exact bytes. Scripts are not
+// re-run and spends are not recorded: every parent is absent, so there is no
+// record to spend against.
+//
+// BlockIDs do not prove that the spends were recorded, and the stores do not
+// enforce that DAH eviction leaves only fully spent parents. A quick-validate
+// wave-1 record is created before its spends and can carry BlockIDs with no
+// spends behind it, and a conflicting record can be DAH-evicted with unspent
+// outputs. The grace accepts this: with every parent absent, this node holds no
+// output the tx could double-spend, and the record claims a block on the current
+// chain.
+//
+// The stores' own not-found-parent check (resolveSpendCompletions and its SQL
+// and Pebble mirrors) needs only that the record exists. It is looser than this
+// grace, not a precedent for it; issue 2252 tracks it.
+//
+// Finality runs earlier in precheckTransaction. Coinbase maturity is not
+// rechecked, because the tx is mined at or below the tip and maturity only grows
+// with height.
+//
+// A nil record and nil error deny the grace, as does a clean not-found of the
+// child. A store or blockchain fault returns an error with a node-fault class
+// (STORAGE_ERROR, SERVICE_UNAVAILABLE). The caller wraps it in ErrTxMissingParent,
+// so consumers that defer on missing parent still do, and the RPC layer does not
+// report it as a verdict on the transaction. A done ctx is the caller giving up,
+// not a fault: it denies the grace.
+func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID string) (*meta.Data, error) {
+	if v.blockchainClient == nil {
+		return nil, nil
+	}
 
-	parentTxHashes := make(map[chainhash.Hash][]int)
-	utxoHeights := make([]uint32, len(tx.Inputs))
-
-	for inputIdx, input := range tx.Inputs {
-		parentTxHash := input.PreviousTxIDChainHash()
-
-		if _, ok := parentTxHashes[*parentTxHash]; !ok {
-			parentTxHashes[*parentTxHash] = make([]int, 0)
+	txMetaData := &meta.Data{}
+	if metaErr := v.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), txMetaData); metaErr != nil {
+		if ctx.Err() != nil || errors.Is(metaErr, errors.ErrTxNotFound) {
+			return nil, nil
 		}
 
-		parentTxHashes[*parentTxHash] = append(parentTxHashes[*parentTxHash], inputIdx)
+		prometheusValidatorDAHGraceFault.WithLabelValues("meta_read").Inc()
+
+		return nil, errors.NewStorageError("[Validate][%s] DAH-evicted-parent grace: meta read failed (degraded store?)", txID, metaErr)
 	}
 
-	for parentTxHash, idxs := range parentTxHashes {
-		parentTxHash := parentTxHash
-		inputIdxs := idxs
+	minedBlockIDs := nonGenesisBlockIDs(txMetaData.BlockIDs)
 
-		g.Go(func() error {
-			if err := v.getUtxoBlockHeightAndExtendForParentTx(gCtx, parentTxHash, inputIdxs, utxoHeights, tx, prefetched); err != nil {
-				if errors.Is(err, errors.ErrTxNotFound) {
-					return errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash, err)
-				}
-
-				return errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash, err)
-			}
-
-			return nil
-		})
+	if len(minedBlockIDs) == 0 || txMetaData.Conflicting || txMetaData.Locked || txMetaData.Creating {
+		return nil, nil
 	}
 
-	if err := g.Wait(); err != nil {
-		return nil, err
+	if !recordSpendsTxInputs(txMetaData, tx) {
+		return nil, nil
 	}
 
-	return utxoHeights, nil
+	onCurrentChain, chainErr := v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+	if chainErr != nil {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
+
+		prometheusValidatorDAHGraceFault.WithLabelValues("chain_check").Inc()
+
+		return nil, errors.NewServiceUnavailableError("[Validate][%s] DAH-evicted-parent grace: current-chain check failed", txID, chainErr)
+	}
+
+	if !onCurrentChain {
+		return nil, nil
+	}
+
+	prometheusValidatorDAHGraceBlessed.Inc()
+	v.logger.Debugf("[Validate][%s] all parents absent, tx mined on current chain and not conflicting/locked/creating, assuming blessed (BlockIDs=%v)", txID, txMetaData.BlockIDs)
+
+	return txMetaData, nil
 }
 
-// getUtxoBlockHeightAndExtendForParentTx retrieves the block height for a parent transaction
-// and extends the inputs of the transaction if it is not already extended.
+// recordSpendsTxInputs reports whether the stored record lists exactly the
+// outpoints this tx spends. A record built from a UTXO-set snapshot (cmd/seeder,
+// cmd/seedimport) stores outputs only, so it has no inpoints: it carries a block
+// id without ever having been created from these inputs.
+func recordSpendsTxInputs(record *meta.Data, tx *bt.Tx) bool {
+	stored := record.TxInpoints.GetTxInpoints()
+	if len(stored) != len(tx.Inputs) {
+		return false
+	}
+
+	remaining := make(map[subtree.Inpoint]int, len(stored))
+	for _, inpoint := range stored {
+		remaining[inpoint]++
+	}
+
+	for _, input := range tx.Inputs {
+		inpoint := subtree.Inpoint{Hash: *input.PreviousTxIDChainHash(), Index: input.PreviousTxOutIndex}
+		if remaining[inpoint] == 0 {
+			return false
+		}
+
+		remaining[inpoint]--
+	}
+
+	return true
+}
+
+// nonGenesisBlockIDs drops block id 0. Genesis holds id 0 and is on every chain,
+// and its only transaction has no inputs, so id 0 on a record with inputs is the
+// seeder's placeholder (cmd/seeder), not evidence of a block.
+func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
+	ids := make([]uint32, 0, len(blockIDs))
+
+	for _, id := range blockIDs {
+		if id != 0 {
+			ids = append(ids, id)
+		}
+	}
+
+	return ids
+}
+
+// getUtxoBlockHeightsAndExtendTx returns the block height of each input's parent
+// and extends every input from the parent's stored output. prefetched, when
+// non-nil, supplies parent metadata already read in bulk; those parents are not
+// read again (see Options.PrefetchedParents). Every other input is resolved with
+// one ParentOutputsForValidation call for the whole transaction.
 //
-// Two height-population branches exist; exactly one writes utxoHeights[idx]
-// for any given parent:
+// Heights: a parent with recorded blocks gives the lowest recorded height; a
+// parent with none gives the unconfirmedParentHeight sentinel, which is later
+// resolved by Options.UnconfirmedParentsAtCandidateHeight (block-validation paths
+// substitute the candidate height before BDK/BIP68 consume the heights) or
+// translated at the BDK boundary: MEMPOOL_HEIGHT in consensus (BDK rejects with
+// bad-txns-unconfirmed-input-in-block) or the candidate height in policy mode.
 //
-//  1. UTXO-store hit with non-empty BlockHeights (confirmed prior-block parent)
-//     — writes the real stored block height.
-//  2. UTXO-store fallback with empty BlockHeights (parent in the store but not
-//     yet mined into a block, e.g. an in-block parent of the candidate block)
-//     — writes the unconfirmedParentHeight sentinel. The sentinel is later
-//     resolved by Options.UnconfirmedParentsAtCandidateHeight (block-validation
-//     paths substitute the candidate height before BDK/BIP68 consume the
-//     heights) or translated at the BDK boundary: MEMPOOL_HEIGHT in consensus
-//     (BDK rejects with bad-txns-unconfirmed-input-in-block) or the candidate
-//     height in policy mode.
-func (v *Validator) getUtxoBlockHeightAndExtendForParentTx(gCtx context.Context, parentTxHash chainhash.Hash, idxs []int,
-	utxoHeights []uint32, tx *bt.Tx, prefetched map[chainhash.Hash]*meta.Data) error {
-	// Validate every target index up front, before any utxoHeights[idx] (the
-	// height loops below) or tx.Inputs[idx] (the extend loop) dereference. idxs
-	// are positions in tx.Inputs, and the caller sizes utxoHeights to
-	// len(tx.Inputs), so an out-of-range index would otherwise panic in the
-	// height loop before reaching the extend path. Unreachable today (idxs
-	// derive from range tx.Inputs), so this is purely defensive hardening.
-	for _, idx := range idxs {
-		if idx < 0 || idx >= len(tx.Inputs) || idx >= len(utxoHeights) {
-			return errors.NewProcessingError("[Validate][%s] input index %d out of bounds (%d inputs, %d height slots)",
-				tx.TxIDChainHash().String(), idx, len(tx.Inputs), len(utxoHeights))
+// Extension is unconditional. The UTXO commitment (util.UTXOHashInto) hashes
+// `lockingScript || VarInt(satoshis)` with no script-length prefix, so a shorter
+// script paired with a larger value reproduces the same commitment; trusting a
+// submitter's extended fields let a forged (OP_TRUE, inflated-value) pair spend a
+// genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
+// every input from the store's own outputs closes that.
+func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data) ([]uint32, error) {
+	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil)
+
+	return utxoHeights, err
+}
+
+// resolveParentOutputs is getUtxoBlockHeightsAndExtendTx that also reports
+// whether the store found none of the parents. The flag is true only with an
+// ErrTxMissingParent error, when no parent came from prefetched and every
+// store answer is ParentOutputTxNotFound.
+//
+// inputLanes, when not nil, has one entry per input and receives each input's
+// parent's lane position from the same reads: the store's answer, or the
+// prefetched parent's record. No read is added for it.
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data, inputLanes []uint64) ([]uint32, bool, error) {
+	utxoHeights := make([]uint32, len(tx.Inputs))
+
+	var (
+		storeIdxs []int
+		outpoints []utxo.Outpoint
+		// The lanes shadow of this check, at shadow only (inputLanes is set only then).
+		shadow parentShadow
+	)
+
+	if inputLanes != nil {
+		shadow.reader = lanereader.Current()
+		shadow.view = shadow.reader.MainView()
+	}
+
+	for inputIdx, input := range tx.Inputs {
+		parentTxHash := *input.PreviousTxIDChainHash()
+
+		// Use a bulk-prefetched parent if the caller supplied one that carries
+		// its outputs. A missing parent or nil Data.Tx is read from the store.
+		if pf, ok := prefetched[parentTxHash]; ok && pf != nil && pf.Tx != nil {
+			if err := extendInputFromPrefetchedParent(tx, inputIdx, pf, utxoHeights); err != nil {
+				return nil, false, err
+			}
+
+			if inputLanes != nil {
+				inputLanes[inputIdx] = pf.LanePosition
+				shadow.compareBlocks(lanereader.ReaderSubtreePrefetch, parentTxHash, pf.LanePosition, pf.IsCoinbase, pf.BlockIDs)
+			}
+
+			continue
+		}
+
+		storeIdxs = append(storeIdxs, inputIdx)
+		outpoints = append(outpoints, utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex})
+	}
+
+	if len(outpoints) == 0 {
+		return utxoHeights, false, nil
+	}
+
+	answers, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
+	if err != nil {
+		return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent outputs", txID, err)
+	}
+
+	if len(answers) != len(outpoints) {
+		return nil, false, errors.NewProcessingError("[Validate][%s] store returned %d parent outputs for %d outpoints", txID, len(answers), len(outpoints))
+	}
+
+	// A read fault outranks every verdict below. Found in input order instead, it
+	// would surface as a missing parent whenever an earlier parent is absent.
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, outpoints[i].TxID, answer.Err)
 		}
 	}
 
-	// Parent outputs are always read, so the transaction is re-extended from
-	// them whether or not the caller supplied previous-output metadata. The UTXO
-	// commitment (util.UTXOHashInto) hashes `lockingScript || VarInt(satoshis)`
-	// with no script-length prefix, so the script/value boundary is not pinned: a
-	// shorter script paired with a larger value reproduces the same commitment.
-	// Trusting a submitter's extended fields therefore let a forged
-	// (OP_TRUE, inflated-value) pair spend a genuinely unspendable output and
-	// mint coins, because the store's utxoHash comparison passes on the collision
-	// (GHSA-v76m-6vc7-g7c7). The extend loop below overwrites rather than fills,
-	// so re-reading is sufficient on its own — no supplied-vs-stored comparison
-	// is needed.
-	//
-	// Outputs only, deliberately: fields.Tx would also pull the parent's inputs —
-	// unlocking scripts, the bulk of a typical transaction — and the extend loop
-	// reads nothing but Outputs[vout]. That saving is confined to parents stored
-	// inline: Aerospike keeps a large transaction's body outside the record and
-	// writes no outputs bin for it, so fields.Outputs has to pull that body too
-	// (see the needsFullExternalTx trigger in stores/utxo/aerospike/get.go), and
-	// for those parents the cost is the same as fields.Tx.
-	//
-	// This widens the projection of a Get that already happens for block heights,
-	// but "widens" is not "free" and it is not free on every store: SQL runs an
-	// extra batchDecorateOutputs query for it (stores/utxo/sql/sql.go), and
-	// Aerospike reads the same record for an inline parent but an extra external
-	// blob for a large one. The read itself is mandatory for the fix — the
-	// supplied outputs cannot be trusted — so this is a cost to measure, not one
-	// to claim away.
-	f := []fields.FieldName{fields.BlockIDs, fields.BlockHeights, fields.Outputs}
+	for i, answer := range answers {
+		inputIdx := storeIdxs[i]
+		parentTxHash := outpoints[i].TxID
 
-	// Use a bulk-prefetched parent if the caller supplied one that carries
-	// everything we need, which now always includes the parent's outputs: the
-	// extension below is unconditional. This is a read-source swap only — the
-	// height/sentinel logic is unchanged. A missing parent or nil Data.Tx falls
-	// back to a store Get; missing outputs on a non-nil Data.Tx fail below.
-	var txMeta *meta.Data
-	if pf, ok := prefetched[parentTxHash]; ok && pf != nil && pf.Tx != nil {
-		txMeta = pf
+		switch answer.Status {
+		case utxo.ParentOutputTxNotFound:
+			allParentsMissing := len(storeIdxs) == len(tx.Inputs) && everyParentNotFound(answers)
+
+			return nil, allParentsMissing, errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
+		case utxo.ParentOutputNoSuchIndex:
+			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, outpoints[i].Vout)
+		case utxo.ParentOutputMined:
+			utxoHeights[inputIdx] = answer.Height
+		case utxo.ParentOutputNotMined:
+			utxoHeights[inputIdx] = unconfirmedParentHeight
+		default:
+			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
+		}
+
+		tx.Inputs[inputIdx].PreviousTxSatoshis = answer.Satoshis
+		tx.Inputs[inputIdx].PreviousTxScript = answer.LockingScript
+
+		if inputLanes != nil {
+			inputLanes[inputIdx] = answer.LanePosition
+			shadow.compare(lanereader.ReaderValidator, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+		}
+	}
+
+	return utxoHeights, false, nil
+}
+
+func everyParentNotFound(answers []utxo.ParentOutput) bool {
+	for _, answer := range answers {
+		if answer.Err != nil || answer.Status != utxo.ParentOutputTxNotFound {
+			return false
+		}
+	}
+
+	return true
+}
+
+// extendInputFromPrefetchedParent writes one input's height and previous output
+// from a prefetched parent. The parent's height is its lowest recorded height,
+// matching ParentOutputsForValidation.
+func extendInputFromPrefetchedParent(tx *bt.Tx, inputIdx int, parent *meta.Data, utxoHeights []uint32) error {
+	if len(parent.BlockHeights) == 0 {
+		utxoHeights[inputIdx] = unconfirmedParentHeight
 	} else {
-		var err error
-		if txMeta, err = v.utxoStore.Get(gCtx, &parentTxHash, f...); err != nil {
-			return err
-		}
-	}
-
-	if len(txMeta.BlockHeights) == 0 {
-		// Parent is in the UTXO store but has no block heights recorded — i.e.
-		// the parent UTXO is not yet confirmed. Mark each slot with the
-		// teranode-internal sentinel so the BDK adapter can translate it at
-		// the boundary: MEMPOOL_HEIGHT in consensus (BDK rejects with
-		// bad-txns-unconfirmed-input-in-block) or the candidate height in
-		// policy mode (matching svnode's GetInputScriptBlockHeight). See
-		// ScriptVerifierGoBDK.ValidateTransaction for the translation.
-		for _, idx := range idxs {
-			utxoHeights[idx] = unconfirmedParentHeight
-		}
-	} else {
-		for _, idx := range idxs {
-			utxoHeights[idx] = txMeta.BlockHeights[0]
-		}
-	}
-
-	// Extend the transaction inputs from the parent's outputs (idx bounds already
-	// validated at the top of the function). Unconditional: this overwrite is what
-	// discards any previous-output metadata the caller supplied.
-	for _, idx := range idxs {
-		// PreviousTxOutIndex comes from the (untrusted) child transaction, so
-		// bound it against the parent's output count before indexing.
-		// Otherwise a tx referencing a real parent but a non-existent vout
-		// (e.g. vout 99 on a 2-output parent) panics here with index out of
-		// range and crashes the validator. Mirrors the guard in
-		// stores/utxo/aerospike/get.go.
-		vout := tx.Inputs[idx].PreviousTxOutIndex
-		if txMeta.Tx == nil || txMeta.Tx.Outputs == nil ||
-			int(vout) >= len(txMeta.Tx.Outputs) || txMeta.Tx.Outputs[vout] == nil {
-			return errors.NewProcessingError("[Validate][%s] parent transaction %s has no output for index %d",
-				tx.TxIDChainHash().String(), parentTxHash.String(), vout)
+		lowest := parent.BlockHeights[0]
+		for _, h := range parent.BlockHeights[1:] {
+			lowest = min(lowest, h)
 		}
 
-		// extend the input with the parent tx outputs
-		tx.Inputs[idx].PreviousTxSatoshis = txMeta.Tx.Outputs[vout].Satoshis
-		tx.Inputs[idx].PreviousTxScript = txMeta.Tx.Outputs[vout].LockingScript
+		utxoHeights[inputIdx] = lowest
 	}
+
+	// PreviousTxOutIndex comes from the (untrusted) child transaction, so bound
+	// it against the parent's output count before indexing.
+	// A parent with no output at that index is the same verdict the store path
+	// gives for NoSuchIndex: the child is invalid, not the read. Reported as a
+	// processing error, a block spending a nonexistent output was retried for
+	// ever on the level path and its peer never penalised.
+	vout := tx.Inputs[inputIdx].PreviousTxOutIndex
+	if parent.Tx.Outputs == nil || int(vout) >= len(parent.Tx.Outputs) || parent.Tx.Outputs[vout] == nil {
+		return errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d",
+			tx.TxIDChainHash().String(), tx.Inputs[inputIdx].PreviousTxIDChainHash().String(), vout)
+	}
+
+	tx.Inputs[inputIdx].PreviousTxSatoshis = parent.Tx.Outputs[vout].Satoshis
+	tx.Inputs[inputIdx].PreviousTxScript = parent.Tx.Outputs[vout].LockingScript
 
 	return nil
 }
 
 func (v *Validator) TriggerBatcher() {
 	// Noop
+}
+
+// createCaller names the service a validator create is made for, for the burned lane position
+// counter. A caller the options name wins: subtree validation names itself on a peer's subtree,
+// which it validates without InBlock. Otherwise a create for a transaction that arrived in a block
+// (InBlock) is subtree validation's, since today only subtree validation sets InBlock, and every
+// other create is the validator's own, a mempool submission.
+func createCaller(validationOptions *Options) utxo.Caller {
+	if validationOptions != nil && validationOptions.Caller != utxo.CallerUnknown {
+		return validationOptions.Caller
+	}
+
+	if validationOptions != nil && validationOptions.InBlock {
+		return utxo.CallerSubtreeValidation
+	}
+
+	return utxo.CallerValidator
 }
 
 // CreateInUtxoStore stores transaction metadata in the UTXO store without
@@ -1816,10 +2540,12 @@ func (v *Validator) CreateInUtxoStore(ctx context.Context, tx *bt.Tx, blockHeigh
 	return txMetaData, nil
 }
 
-func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash) error {
+// sendTxMetaToKafka publishes data on the txmeta topic. parentLanes is the lane position of each
+// distinct parent in TxInpoints parent order, nil when the caller read none.
+func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, parentLanes []uint64) error {
 	startKafka := time.Now()
 
-	metaBytes, err := data.MetaBytes()
+	metaBytes, action, err := v.txMetaPayload(data, parentLanes)
 	if err != nil {
 		return errors.NewProcessingError("error serializing tx meta data for tx %s", txHash.String(), err)
 	}
@@ -1834,6 +2560,7 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash) e
 			hash:      txHash,
 			metaBytes: metaBytes,
 			isDelete:  false,
+			action:    action,
 		})
 	} else {
 		// Fallback: send single item as batch format for consistency.
@@ -1841,6 +2568,7 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash) e
 			hash:      txHash,
 			metaBytes: metaBytes,
 			isDelete:  false,
+			action:    action,
 		}
 		if v.settings.Validator.TxMetaWireFormat == "v2" {
 			v.sendTxMetaBatchV2([]*txmetaBatchItem{item})
@@ -1860,6 +2588,91 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash) e
 	return nil
 }
 
+// txMetaPayload is the content of data's txmeta entry and its wire action. With lane positions on
+// it is the lane metadata encoding (WireActionADDLane), carrying the transaction's own lane
+// position and its parents', when every one of them is a valid position. When only the own
+// position is valid, as for a transaction spending an output created before lane positions were
+// on, it is MetaBytes followed by the own position (WireActionADDOwn), which subtree validation
+// caches as it is and reads when it builds the subtree's lane bitmaps. Otherwise, and always with
+// lane positions off, it is MetaBytes (WireActionADD). An entry that goes without the parents'
+// positions at shadow is counted with the reason, never refused: nothing decides on a lane
+// position yet, and Phase 1 measures how many entries carry them.
+func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte, byte, error) {
+	if !v.laneShadow() {
+		b, err := data.MetaBytes()
+		return b, txmetacache.WireActionADD, err
+	}
+
+	reason := laneTxMetaMiss(data, parentLanes)
+	if reason == "" {
+		b, err := data.LaneMetaBytesInto(nil, parentLanes)
+		if err == nil {
+			txmetacache.CountLaneTxMetaSent("", false)
+			return b, txmetacache.WireActionADDLane, nil
+		}
+
+		reason = txmetacache.LaneMissEncode
+	}
+
+	if lane.Valid(data.LanePosition) {
+		txmetacache.CountLaneTxMetaSent(reason, true)
+
+		b, err := data.CacheBytesInto(nil)
+
+		return b, txmetacache.WireActionADDOwn, err
+	}
+
+	txmetacache.CountLaneTxMetaSent(reason, false)
+
+	b, err := data.MetaBytes()
+
+	return b, txmetacache.WireActionADD, err
+}
+
+// laneTxMetaMiss is why data's txmeta cannot carry lane positions, or "" when it can.
+func laneTxMetaMiss(data *meta.Data, parentLanes []uint64) string {
+	if !lane.Valid(data.LanePosition) {
+		return txmetacache.LaneMissOwn
+	}
+
+	// A record with no parents, such as a coinbase, needs none, and parentLanePositions gives none.
+	if len(parentLanes) != len(data.TxInpoints.ParentTxHashes) {
+		return txmetacache.LaneMissParentsNotRead
+	}
+
+	for _, position := range parentLanes {
+		if !lane.Valid(position) {
+			return txmetacache.LaneMissParent
+		}
+	}
+
+	return ""
+}
+
+// sendTxMetaDeletesToKafka publishes txmeta DELETEs so subtree validation evicts
+// cached entries for txs this validator has just marked conflicting. A no-op when
+// the txmeta topic is not configured.
+func (v *Validator) sendTxMetaDeletesToKafka(hashes []chainhash.Hash) {
+	if v.txmetaKafkaProducerClient == nil || len(hashes) == 0 {
+		return
+	}
+
+	items := make([]*txmetaBatchItem, len(hashes))
+	for i := range hashes {
+		items[i] = &txmetaBatchItem{hash: &hashes[i], isDelete: true}
+	}
+
+	if v.txmetaKafkaBatcher != nil {
+		for _, item := range items {
+			v.txmetaKafkaBatcher.Put(item)
+		}
+
+		return
+	}
+
+	v.sendTxMetaBatch(items)
+}
+
 // sendTxMetaBatch serializes and publishes a batch of TxMeta items to Kafka.
 //
 // The Kafka message key is set to the first item's tx hash. With franz-go's default
@@ -1877,17 +2690,78 @@ func (v *Validator) sendTxMetaBatch(batch []*txmetaBatchItem) {
 		return
 	}
 
-	if v.settings.Validator.TxMetaWireFormat == "v2" {
-		v.sendTxMetaBatchV2(batch)
-		return
+	// A batch has no size limit of its own (validator_txmeta_kafka_batchSize, or
+	// a whole demotion cascade), so it goes out as records of bounded size. In
+	// v1 every record of the batch keeps the batch's key, and so its partition.
+	key := *batch[0].hash // copied: the producer reads the key after this returns
+
+	for _, chunk := range splitTxMetaBatch(batch) {
+		if v.settings.Validator.TxMetaWireFormat == "v2" {
+			v.sendTxMetaBatchV2(chunk)
+
+			continue
+		}
+
+		v.txmetaKafkaProducerClient.Publish(&kafka.Message{
+			Key:   key[:],
+			Value: serializeTxMetaBatch(chunk),
+		})
+	}
+}
+
+// maxTxMetaRecordBytes bounds one txmeta record, leaving headroom under Kafka's
+// default 1 MiB message limit.
+const maxTxMetaRecordBytes = 768 * 1024
+
+// splitTxMetaBatch cuts batch into consecutive chunks whose serialised size, in
+// either wire format, stays under maxTxMetaRecordBytes (an item larger than that
+// goes alone), and none of which is txmetacache.V2LookalikeCount items long:
+// that v1 count encodes as the v2 header signature, and a receiver can read
+// such a record as v2 and drop every entry in it.
+func splitTxMetaBatch(batch []*txmetaBatchItem) [][]*txmetaBatchItem {
+	var chunks [][]*txmetaBatchItem
+
+	start, size := 0, txmetacache.WireV2HeaderLen
+
+	for i := 0; i < len(batch); i++ {
+		entry := txMetaEntrySize(batch[i])
+
+		if i > start && size+entry > maxTxMetaRecordBytes {
+			end := i
+			if end-start == txmetacache.V2LookalikeCount {
+				end-- // the item moved out starts the next chunk
+			}
+
+			chunks = append(chunks, batch[start:end])
+			start, size = end, txmetacache.WireV2HeaderLen
+
+			// Size the next chunk again from its first item, so an item carried
+			// out by the 767 adjustment is checked against the cap like any other.
+			i = end - 1
+
+			continue
+		}
+
+		size += entry
 	}
 
-	value := serializeTxMetaBatch(batch)
+	switch rest := batch[start:]; {
+	case len(rest) == txmetacache.V2LookalikeCount:
+		chunks = append(chunks, rest[:len(rest)-1], rest[len(rest)-1:])
+	case len(rest) > 0:
+		chunks = append(chunks, rest)
+	}
 
-	v.txmetaKafkaProducerClient.Publish(&kafka.Message{
-		Key:   batch[0].hash[:],
-		Value: value,
-	})
+	return chunks
+}
+
+// txMetaEntrySize is item's size on the v2 wire, the larger of the two formats.
+func txMetaEntrySize(item *txmetaBatchItem) int {
+	if item.isDelete {
+		return txmetacache.WireV2MinEntrySize
+	}
+
+	return txmetacache.WireV2MinEntrySize + len(item.metaBytes)
 }
 
 // serializeTxMetaBatch serializes a batch of TxMeta items to raw bytes.
@@ -1896,9 +2770,11 @@ func (v *Validator) sendTxMetaBatch(batch []*txmetaBatchItem) {
 // For each entry:
 //
 //	[32 bytes] - tx hash (raw bytes)
-//	[1 byte]   - action (0=ADD, 1=DELETE)
+//	[1 byte]   - action (0=ADD, 1=DELETE, 2=ADDLane, 3=ADDOwn)
 //	[4 bytes]  - content length (uint32, little-endian) - 0 for DELETE
-//	[N bytes]  - content (metaBytes) - only for ADD
+//	[N bytes]  - content - for every ADD form, none for DELETE: MetaBytes for ADD, the lane
+//	             encoding for ADDLane, MetaBytes and the own position for ADDOwn
+//	             (docs/references/kafkaMessageFormat.md)
 func serializeTxMetaBatch(batch []*txmetaBatchItem) []byte {
 	// Calculate total size
 	size := 4 // entry count
@@ -1923,11 +2799,7 @@ func serializeTxMetaBatch(batch []*txmetaBatchItem) []byte {
 		offset += 32
 
 		// Write action (1 byte)
-		if item.isDelete {
-			buf[offset] = txmetacache.WireActionDELETE
-		} else {
-			buf[offset] = txmetacache.WireActionADD
-		}
+		buf[offset] = item.wireAction()
 		offset++
 
 		// Write content length (4 bytes)
@@ -1953,6 +2825,14 @@ type txmetaItemWithHash struct {
 	h    uint64
 }
 
+// The v2 header carries txmetacache.BucketsCount as a uint16 that receivers
+// accept only when it is zero or a power of two. Both assertions fail the build,
+// not a running node, if a cache build tag ever selects a count outside that.
+var (
+	_ = [1]struct{}{}[txmetacache.BucketsCount>>16]
+	_ = [1]struct{}{}[txmetacache.BucketsCount&(txmetacache.BucketsCount-1)]
+)
+
 // serializeTxMetaBatchV2 writes a v2-format txmeta Kafka payload for a set of
 // items that have already been grouped into a single Kafka partition.
 //
@@ -1966,15 +2846,15 @@ type txmetaItemWithHash struct {
 //	per entry:
 //	  [8 bytes]  xxhash(tx hash) (uint64 LE)
 //	  [32 bytes] tx hash
-//	  [1 byte]   action (0=ADD, 1=DELETE)
+//	  [1 byte]   action (0=ADD, 1=DELETE, 2=ADDLane, 3=ADDOwn)
 //	  [4 bytes]  content length (uint32 LE)
-//	  [N bytes]  content (only for ADD)
+//	  [N bytes]  content, for every ADD form and none for DELETE, as in v1
 //
 // Putting the pre-computed xxhash on the wire lets the receiver skip its own
 // xxhash on every entry — a small per-entry saving that compounds at the
 // production rates this is designed for.
-func serializeTxMetaBatchV2(items []txmetaItemWithHash) []byte {
-	size := 8 // header: magic + version + 2 reserved + count
+func serializeTxMetaBatchV2(items []txmetaItemWithHash, bucketsCount int) []byte {
+	size := 8 // header: magic + version + uint16 BucketsCount + count
 	for _, it := range items {
 		size += 8 + 32 + 1 + 4
 		if !it.item.isDelete {
@@ -1985,6 +2865,12 @@ func serializeTxMetaBatchV2(items []txmetaItemWithHash) []byte {
 	buf := make([]byte, size)
 	buf[0] = txmetacache.WireV2Magic
 	buf[1] = txmetacache.WireV2Version
+	// Build-tag-selected cache geometry, on the wire: receivers compare it
+	// against their own and can name the disagreement instead of silently
+	// sharing buckets across partitions. The header holds a uint16 and receivers
+	// accept only zero or a power of two, which the compile-time assertion on
+	// txmetacache.BucketsCount below guarantees for every build tag.
+	binary.LittleEndian.PutUint16(buf[txmetacache.WireV2BucketsOffset:], uint16(bucketsCount)) //nolint:gosec // bounded by the BucketsCount assertion
 	binary.LittleEndian.PutUint32(buf[4:], uint32(len(items)))
 	off := 8
 
@@ -1999,7 +2885,7 @@ func serializeTxMetaBatchV2(items []txmetaItemWithHash) []byte {
 			binary.LittleEndian.PutUint32(buf[off:], 0)
 			off += 4
 		} else {
-			buf[off] = txmetacache.WireActionADD
+			buf[off] = it.item.wireAction()
 			off++
 			binary.LittleEndian.PutUint32(buf[off:], uint32(len(it.item.metaBytes)))
 			off += 4
@@ -2091,7 +2977,7 @@ func (v *Validator) sendTxMetaBatchV2(batch []*txmetaBatchItem) {
 		}
 		v.txmetaKafkaProducerClient.Publish(&kafka.Message{
 			Partition: int32(p), //nolint:gosec // p < numPartitions, bounded by setting
-			Value:     serializeTxMetaBatchV2(items),
+			Value:     serializeTxMetaBatchV2(items, txmetacache.BucketsCount),
 		})
 	}
 }
@@ -2113,7 +2999,7 @@ func (v *Validator) sendTxMetaBatchV2(batch []*txmetaBatchItem) {
 // SkipUTXOHashCheck must likewise be set on that path so the store resolves
 // spends via outpoint lookup without a UTXO-hash comparison.
 func (v *Validator) spendAndCreateInUtxoStore(ctx context.Context, tx *bt.Tx, blockHeight uint32,
-	addToBlockAssembly bool, validationOptions *Options) (*meta.Data, []*utxo.Spend, error) {
+	addToBlockAssembly bool, validationOptions *Options, parentLanes []uint64) (*meta.Data, []*utxo.Spend, error) {
 	// NOTE: prometheusTransactionSpendUtxos keeps its name for dashboard
 	// continuity but now measures the combined spend+create (and any rollback),
 	// not just the spend. The primary path no longer records
@@ -2126,6 +3012,7 @@ func (v *Validator) spendAndCreateInUtxoStore(ctx context.Context, tx *bt.Tx, bl
 
 	opts := []utxo.CreateOption{
 		utxo.WithIgnoreLocked(validationOptions.IgnoreLocked),
+		utxo.WithCaller(createCaller(validationOptions)),
 	}
 
 	if validationOptions.OutpointOnlySpend {
@@ -2137,6 +3024,12 @@ func (v *Validator) spendAndCreateInUtxoStore(ctx context.Context, tx *bt.Tx, bl
 	} else if addToBlockAssembly {
 		// mark the tx as locked, since we are going to add it to the block assembly
 		opts = append(opts, utxo.WithLocked(true))
+	}
+
+	// The parents' lane positions from the reads above, which a store with the column writes beside
+	// the inpoints. Only at utxostore_laneMigration shadow is the list not nil.
+	if parentLanes != nil {
+		opts = append(opts, utxo.WithParentLanePositions(parentLanes))
 	}
 
 	txMetaData, spends, err := v.utxoStore.SpendAndCreate(ctx, tx, blockHeight, opts...)
@@ -2202,7 +3095,7 @@ func (v *Validator) sendToBlockAssembler(ctx context.Context, bData *blockassemb
 	v.logger.Debugf("[Validator] sending tx %s to block assembler", bData.TxIDChainHash.String())
 	// }
 
-	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints); err != nil {
+	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints, bData.ValidatedHeight, bData.LanePosition); err != nil {
 		// A queue-full shed must keep its resource-exhausted classification so it
 		// surfaces as ResourceExhausted (retry gate skips it) rather than being
 		// masked as a generic service fault (Internal). Every other failure is a
@@ -2710,15 +3603,8 @@ func (v *Validator) extendTransaction(ctx context.Context, tx *bt.Tx) error {
 		return nil
 	}
 
-	if err := v.utxoStore.PreviousOutputsDecorate(ctx, tx); err != nil {
-		if errors.Is(err, errors.ErrTxNotFound) {
-			err = errors.NewTxMissingParentError("error extending transaction, parent tx not found", err)
-			span.RecordError(err)
-
-			return err
-		}
-
-		err = errors.NewProcessingError("can't extend transaction %s", tx.TxIDChainHash().String(), err)
+	// Every input is overwritten from the store, never trusted as supplied.
+	if _, err := v.getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxIDChainHash().String(), nil); err != nil {
 		span.RecordError(err)
 
 		return err
@@ -2728,90 +3614,423 @@ func (v *Validator) extendTransaction(ctx context.Context, tx *bt.Tx) error {
 	return nil
 }
 
-// mtpReorgOverlap is the number of already-stored MTP values that EnsureMTPLoaded
-// re-fetches on every extension call to detect and repair reorg-invalidated entries.
-//
-// A block reorg at depth D invalidates MTP values for the following 11 heights
-// (one full MTP window). Overlapping by D+11 therefore catches any reorg of depth D.
-// BSV reorgs are extremely shallow in practice (depth ≤ 1–2), so 12 is a safe,
-// cheap constant that covers the realistic worst case.
+// mtpReorgOverlap is how many already-stored MTP values a load re-fetches first. If the
+// fetched chain and the stored one name different blocks even at the lowest of them, a reorg
+// went deeper, and the load reaches further back until they agree (loadMTPsLocked).
 const mtpReorgOverlap = 12
 
-// EnsureMTPLoaded pre-warms the in-memory MTP store up to (blockHeight - 1).
+// EnsureMTPLoaded pre-warms the in-memory MTP store through blockHeight, one entry more than
+// BIP68 reads.
 // This must be called once per block, before concurrent per-transaction goroutines start,
-// so that BIP68 MTP lookups inside each goroutine are pure array reads with no gRPC calls.
+// so that BIP68 MTP lookups inside each goroutine are array reads with no gRPC calls, except
+// for the reload validateTransaction makes when the store does not hold the candidate's base.
 //
-// If BIP68 is not yet active (blockHeight < CSVHeight) or no blockchain client is
+// If BIP68 is not enforced at blockHeight (below CSVHeight, or at or above
+// GenesisActivationHeight, where BIP68 is a no-op) or no blockchain client is
 // configured, this is a no-op.
 //
 // When the store already covers the needed range this is a fast O(1) no-op.
-// When new heights extend beyond the loaded range, the fetch includes a backward
-// overlap of mtpReorgOverlap heights. Any already-stored values that differ from
-// the freshly fetched ones (reorg-invalidated) are corrected in-place before the
-// new tail is appended.
+// When new heights extend beyond the loaded range, the fetch starts mtpReorgOverlap
+// heights back and keeps reaching further back until the fetched chain and the stored
+// one agree (see loadMTPsLocked), so the store always holds one chain.
 func (v *Validator) EnsureMTPLoaded(ctx context.Context, blockHeight uint32) error {
-	csvHeight := uint32(v.settings.ChainCfgParams.CSVHeight)
-	if v.blockchainClient == nil || blockHeight == 0 || blockHeight < csvHeight {
+	return v.ensureMTPLoaded(ctx, blockHeight, nil)
+}
+
+// mtpBase names the block a candidate needs the MTP store to hold: the store entry at
+// height entry must carry block id. See Options.CandidateBaseID.
+type mtpBase struct {
+	entry uint32
+	id    uint32
+}
+
+// candidateMTPBase returns the base the candidate's options name, or nil when they name none.
+// The base block is the candidate's fork point when it carries branch coin times, or else its
+// parent; the store entry one above it is the first whose median the base's block closes.
+func candidateMTPBase(blockHeight uint32, opts *Options) *mtpBase {
+	if !opts.CandidateBaseSet {
 		return nil
 	}
 
-	// The highest MTP index we guarantee is blockHeight:
-	//   - blockMTPHeight = blockHeight: GetMedianTimePastRange computes stored_mtp(N)
-	//     on the fly for the not-yet-persisted block N from block_time values [N-11, N-1].
-	//   - utxoHeights *may* exceed blockHeight: unconfirmed parents are stamped with the
-	//     unconfirmedParentHeight sentinel (0xFFFFFFFF). In consensus mode BDK rejects
-	//     before BIP68 runs; in policy mode BIP68 is gated out — so readMTPsLocked never
-	//     actually sees the sentinel, but its `h >= storeLen` clamp still protects.
+	entry := blockHeight
+	if len(opts.CandidateForkMTPs) > 0 {
+		entry = opts.CandidateForkStartHeight
+	}
+
+	return &mtpBase{entry: entry, id: opts.CandidateBaseID}
+}
+
+// holdsBaseLocked reports whether the store holds base; the caller holds mtpMu.
+func (v *Validator) holdsBaseLocked(base *mtpBase) bool {
+	return base == nil || (uint32(len(v.mtpIDs)) > base.entry && v.mtpIDs[base.entry] == base.id)
+}
+
+// ensureMTPLoaded is EnsureMTPLoaded that, given a base, also reloads the store from the
+// current chain when the store does not hold the base, as after a reorg.
+func (v *Validator) ensureMTPLoaded(ctx context.Context, blockHeight uint32, base *mtpBase) error {
+	if v.blockchainClient == nil || blockHeight == 0 || !v.bip68Active(blockHeight) {
+		return nil
+	}
+
+	// The store is loaded through blockHeight so readMTPsLocked's guard (len > blockHeight)
+	// holds. Coins below blockHeight read mtpStore[h], except a fork candidate's coins above
+	// the fork point, which read Options.CandidateForkMTPs. The block MTP, and the MTP of any
+	// coin at or above blockHeight (a same-block parent or the unconfirmedParentHeight
+	// sentinel), come from Options.CandidateParentMedianTime, not from this array.
 
 	needed := blockHeight
 
-	v.mtpMu.Lock()
-	defer v.mtpMu.Unlock()
-
-	// Fast path: store already covers the needed height.  A concurrent EnsureMTPLoaded
-	// that won the lock may have already populated the store; re-checking here avoids a
-	// redundant gRPC fetch.
-	currentLen := uint32(len(v.mtpStore))
-	if currentLen > needed {
+	// Fast path: the store already covers `needed`, holds the base, and no in-flight loader
+	// is about to rewrite that entry. A loader publishes the [From, To) window it is about to
+	// patch (see mtpLoadWindows) before it releases mtpMu to perform the fetch, so a
+	// covered-but-in-flight height falls through to the mtpLoadMu wait below instead of
+	// racing the patch.
+	v.mtpMu.RLock()
+	covered := uint32(len(v.mtpStore)) > needed && v.holdsBaseLocked(base)
+	inFlight := false
+	if covered {
+		for _, w := range v.mtpLoadWindows {
+			if needed >= w.From && needed < w.To {
+				inFlight = true
+				break
+			}
+		}
+	}
+	v.mtpMu.RUnlock()
+	if covered && !inFlight {
 		return nil
 	}
 
-	// Compute the fetch start, extending back by mtpReorgOverlap so we re-check
-	// recently stored values. This repairs any MTP entries that were invalidated by
-	// a chain reorg: a reorg at depth D corrupts stored MTP values for the next 11
-	// heights, so overlapping by 12 catches reorgs of depth ≤ 1 (the realistic case).
-	var fromHeight uint32
-	if currentLen > mtpReorgOverlap {
-		fromHeight = currentLen - mtpReorgOverlap
+	// Serialize loaders without blocking readers of already loaded heights.
+	// Recheck after admission so concurrent callers do not duplicate RPCs.
+	v.mtpLoadMu.Lock()
+	defer v.mtpLoadMu.Unlock()
+	v.mtpMu.RLock()
+	currentLen := uint32(len(v.mtpStore))
+	holdsBase := v.holdsBaseLocked(base)
+	v.mtpMu.RUnlock()
+	if currentLen > needed && holdsBase {
+		return nil
 	}
+
+	// A reload for this base just ran and the current chain did not hold it: answer at once.
+	if base != nil && currentLen > needed && v.mtpUnheld == *base && time.Since(v.mtpUnheldAt) < mtpUnheldMemory {
+		return nil
+	}
+
+	if err := v.loadMTPsLocked(ctx, needed, currentLen); err != nil {
+		return err
+	}
+
+	if base != nil {
+		v.mtpMu.RLock()
+		held := v.holdsBaseLocked(base)
+		v.mtpMu.RUnlock()
+
+		if !held {
+			v.mtpUnheld, v.mtpUnheldAt = *base, time.Now()
+		}
+	}
+
+	return nil
+}
+
+// mtpUnheldMemory is how long a failed reload for a base answers for the same base, long
+// enough to cover one block's transactions and short enough that a retried block reloads.
+const mtpUnheldMemory = time.Second
+
+// loadMTPsLocked loads the store from the current chain through needed; the caller holds
+// mtpLoadMu. It starts mtpReorgOverlap heights below what the store already covers (or below
+// needed, when reloading a covered range) and reaches further back until the fetched chain and
+// the stored one name the same block at the lowest fetched entry, so everything below it is
+// shared and the store stays one chain. Entries the fetch changes are patched in place. When
+// any changed and the store reached past needed, it is cut back to needed, since its higher
+// entries belonged to the replaced chain.
+func (v *Validator) loadMTPsLocked(ctx context.Context, needed, currentLen uint32) error {
+	baseLen := min(currentLen, needed+1)
+
+	// A store filled without IDs (only in tests) has unknown blocks: 0.
+	v.mtpMu.Lock()
+	if missing := len(v.mtpStore) - len(v.mtpIDs); missing > 0 {
+		v.mtpIDs = append(v.mtpIDs, make([]uint32, missing)...)
+	}
+	v.mtpMu.Unlock()
+
+	var fromHeight uint32
+	if baseLen > mtpReorgOverlap {
+		fromHeight = baseLen - mtpReorgOverlap
+	}
+
+	// Publish the window this load may patch so concurrent callers whose needed height
+	// falls inside it wait instead of taking the fast path. Always removed on return,
+	// including on error, so a failed fetch cannot leave a stale window behind.
+	// When the load reaches further back, the window widens with it.
+	window := mtpLoadWindow{From: fromHeight, To: currentLen}
+	v.mtpMu.Lock()
+	v.mtpLoadWindows = append(v.mtpLoadWindows, window)
+	v.mtpMu.Unlock()
+
+	setWindow := func(next mtpLoadWindow) {
+		v.mtpMu.Lock()
+		defer v.mtpMu.Unlock()
+
+		for i, w := range v.mtpLoadWindows {
+			if w == window {
+				if next == (mtpLoadWindow{}) {
+					v.mtpLoadWindows = append(v.mtpLoadWindows[:i], v.mtpLoadWindows[i+1:]...)
+				} else {
+					v.mtpLoadWindows[i] = next
+				}
+
+				break
+			}
+		}
+
+		window = next
+	}
+	defer setWindow(mtpLoadWindow{})
 
 	isInitialLoad := currentLen == 0
 	start := time.Now()
 
-	fetched, err := v.blockchainClient.GetMedianTimePastRange(ctx, fromHeight, needed)
-	if err != nil {
-		return errors.NewProcessingError("[Validator][EnsureMTPLoaded] failed to fetch MTPs from height %d to %d", fromHeight, needed, err)
+	var fetched, fetchedIDs []uint32
+
+	for {
+		var err error
+
+		if fetched, fetchedIDs, err = v.fetchMTPRange(ctx, fromHeight, needed); err != nil {
+			return err
+		}
+
+		v.mtpMu.RLock()
+		// A 0 ID can be a placeholder for an entry above the tip, so two of them prove nothing;
+		// genesis is ID 0 too, but entry 1 then reaches back to 0, which joins.
+		joined := fromHeight == 0 || baseLen == 0 || (fetchedIDs[0] != 0 && v.mtpIDs[fromHeight] == fetchedIDs[0])
+		v.mtpMu.RUnlock()
+
+		if joined {
+			break
+		}
+
+		// The chains differ even at the lowest fetched entry: reach back twice as far.
+		fromHeight -= min(fromHeight, max(baseLen-fromHeight, mtpReorgOverlap))
+		setWindow(mtpLoadWindow{From: fromHeight, To: currentLen})
 	}
 
-	expected := needed - fromHeight + 1
-	if uint32(len(fetched)) != expected {
-		return errors.NewProcessingError("[Validator][EnsureMTPLoaded] MTP count mismatch: expected %d, got %d", expected, len(fetched))
-	}
+	v.mtpMu.Lock()
+	defer v.mtpMu.Unlock()
 
-	// Patch any overlap values that changed (reorg-invalidated entries).
-	for i := fromHeight; i < currentLen; i++ {
-		if v.mtpStore[i] != fetched[i-fromHeight] {
+	changed := false
+
+	for i := fromHeight; i < baseLen; i++ {
+		if v.mtpIDs[i] != fetchedIDs[i-fromHeight] || v.mtpStore[i] != fetched[i-fromHeight] {
+			changed = true
 			v.mtpStore[i] = fetched[i-fromHeight]
+			v.mtpIDs[i] = fetchedIDs[i-fromHeight]
 		}
 	}
 
-	// Append the new tail beyond the previously loaded range.
-	v.mtpStore = append(v.mtpStore, fetched[currentLen-fromHeight:]...)
+	if changed && currentLen > needed+1 {
+		v.mtpStore = v.mtpStore[:needed+1]
+		v.mtpIDs = v.mtpIDs[:needed+1]
+	}
+
+	if needed+1 > currentLen {
+		v.mtpStore = append(v.mtpStore, fetched[currentLen-fromHeight:]...)
+		v.mtpIDs = append(v.mtpIDs, fetchedIDs[currentLen-fromHeight:]...)
+	}
 
 	if isInitialLoad {
 		v.logger.Infof("[Validator][EnsureMTPLoaded] initial MTP store loaded: %d entries (heights 0..%d) in %s", len(v.mtpStore), needed, time.Since(start))
 	} else {
-		v.logger.Debugf("[Validator][EnsureMTPLoaded] extended MTP store to height %d (+%d entries) in %s", needed, needed-currentLen+1, time.Since(start))
+		v.logger.Debugf("[Validator][EnsureMTPLoaded] loaded MTP store heights %d to %d (changed: %t) in %s", fromHeight, needed, changed, time.Since(start))
+	}
+
+	return nil
+}
+
+// mtpRangeAttempts bounds how often mtpTop looks again when the current chain grows past
+// the height it looked for while it reads.
+const mtpRangeAttempts = 3
+
+// mtpPageSize is how many headers walkMTPChain asks for in one page, unless
+// blockchain_maxBlockHeadersPerRequest is lower.
+const mtpPageSize = 10_000
+
+// medianTimeSpan is the number of blocks a median time past covers, read from
+// blockchain.MedianTimeBlocks as subtree validation's median builder does.
+const medianTimeSpan = uint32(blockchain.MedianTimeBlocks)
+
+// fetchMTPRange returns the MTPs for heights fromHeight to needed along the current chain's
+// block at needed-1 (or its tip, when that block does not exist yet), and for each the ID of
+// the block one below it, whose median the entry is (0 for height 0, for an entry whose block
+// is above the tip, and for genesis, whose ID in the SQL store is 0). Values and IDs come from
+// one walk by parent links from that block,
+// which reads no main-chain flag and no cache, so both describe one chain however the chain
+// moves meanwhile. Each entry is the median of the 11 walked timestamps below it, or of all of
+// them for an entry nearer genesis.
+// The walk holds one page of headers at a time (mtpPageSize) besides those 11 timestamps, so a
+// first load after a restart holds the two result arrays and one page, not the whole chain.
+func (v *Validator) fetchMTPRange(ctx context.Context, fromHeight, needed uint32) ([]uint32, []uint32, error) {
+	topHash, top, err := v.mtpTop(ctx, needed)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	values := make([]uint32, needed-fromHeight+1)
+	ids := make([]uint32, len(values))
+
+	if topHash == nil || fromHeight > top+1 {
+		return values, ids, nil // every entry is above the tip
+	}
+
+	// The walk covers the 11 blocks below each entry, from fromHeight up to the entry just above
+	// top. Each median is computed from the walked chain's own timestamps, never read from the
+	// stored median_time_past column: the store saves 0 there below CSVHeight, and computes the
+	// column from a timestamp cache keyed by height, which a side block at the same height can
+	// leave holding another branch's time.
+	lowest := uint32(0)
+	if low := min(fromHeight, top+1); low > medianTimeSpan {
+		lowest = low - medianTimeSpan
+	}
+
+	// recent holds the timestamps of the last medianTimeSpan blocks walked, newest first.
+	recent := make([]uint32, 0, medianTimeSpan)
+	setMedian := func(entry uint32) {
+		if entry >= fromHeight && entry <= needed {
+			values[entry-fromHeight] = medianOf(recent)
+		}
+	}
+
+	err = v.walkMTPChain(ctx, topHash, top, lowest, func(height uint32, header *model.BlockHeader, meta *model.BlockHeaderMeta) {
+		if height+1 >= fromHeight && height+1 <= needed {
+			ids[height+1-fromHeight] = meta.ID
+		}
+
+		if uint32(len(recent)) == medianTimeSpan {
+			recent = recent[1:]
+		}
+
+		recent = append(recent, header.Timestamp)
+
+		// The entry medianTimeSpan above this block reads exactly the blocks in recent.
+		if uint32(len(recent)) == medianTimeSpan {
+			setMedian(height + medianTimeSpan)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Near genesis an entry has fewer than medianTimeSpan blocks below it and takes the median
+	// of all of them, as SV Node's GetMedianTimePast does.
+	if lowest == 0 {
+		for entry := min(uint32(len(recent)), medianTimeSpan-1); entry >= 1; entry-- {
+			recent = recent[len(recent)-int(entry):]
+			setMedian(entry)
+		}
+	}
+
+	return values, ids, nil
+}
+
+// medianOf returns the median of timestamps, the middle one after sorting (the upper middle
+// for an even count), as model.CalculateMedianTimestamp picks it. timestamps is not changed.
+func medianOf(timestamps []uint32) uint32 {
+	var scratch [medianTimeSpan]uint32
+
+	sorted := append(scratch[:0], timestamps...)
+	slices.Sort(sorted)
+
+	return sorted[len(sorted)/2]
+}
+
+// mtpTop returns the current chain's block at needed-1, or its tip when that block does not
+// exist yet, and the block's height.
+func (v *Validator) mtpTop(ctx context.Context, needed uint32) (*chainhash.Hash, uint32, error) {
+	for attempt := 0; attempt < mtpRangeAttempts; attempt++ {
+		top := needed - 1
+
+		// main chain only
+		headers, metas, err := v.blockchainClient.GetBlockHeadersByHeight(ctx, top, top)
+		if err != nil {
+			return nil, 0, errors.NewProcessingError("[Validator][EnsureMTPLoaded] failed to read the block at height %d", top, err)
+		}
+
+		if len(headers) > 0 && len(metas) > 0 && metas[0].Height == top {
+			return headers[0].Hash(), top, nil
+		}
+
+		tipHeader, tipMeta, err := v.blockchainClient.GetBestBlockHeader(ctx)
+		if err != nil {
+			return nil, 0, errors.NewProcessingError("[Validator][EnsureMTPLoaded] failed to read the best block", err)
+		}
+
+		if tipMeta.Height < top {
+			return tipHeader.Hash(), tipMeta.Height, nil
+		}
+		// the chain reached height top meanwhile: look again
+	}
+
+	return nil, 0, errors.NewProcessingError("[Validator][EnsureMTPLoaded] the current chain kept moving while the block at height %d was read", needed-1)
+}
+
+// walkMTPChain reads the headers from the block topHash at height top down to height lowest,
+// newest first, by parent links in pages no larger than the blockchain service accepts, checks
+// that each links to the next at the expected height, and hands each to visit. It keeps only
+// the last header, for the link check.
+func (v *Validator) walkMTPChain(ctx context.Context, topHash *chainhash.Hash, top, lowest uint32,
+	visit func(height uint32, header *model.BlockHeader, meta *model.BlockHeaderMeta)) error {
+	pageSize := uint64(mtpPageSize)
+	if limit := v.settings.BlockChain.MaxBlockHeadersPerRequest; limit > 0 && uint64(limit) < pageSize {
+		pageSize = uint64(limit)
+	}
+
+	want := uint64(top-lowest) + 1
+	seen := uint64(0)
+	cursor := topHash
+
+	var last *model.BlockHeader
+
+	for seen < want {
+		below := top - uint32(seen) //nolint:gosec // seen < want, a uint32 span
+
+		page, pageMetas, err := v.blockchainClient.GetBlockHeadersByParentLinks(ctx, cursor, min(pageSize, want-seen))
+		if err != nil {
+			return errors.NewProcessingError("[Validator][EnsureMTPLoaded] failed to read the chain below height %d", below, err)
+		}
+
+		if len(page) == 0 || len(page) != len(pageMetas) {
+			return errors.NewProcessingError("[Validator][EnsureMTPLoaded] got %d headers and %d metas below height %d", len(page), len(pageMetas), below)
+		}
+
+		for i, header := range page {
+			height := top - uint32(seen) //nolint:gosec // seen < want, a uint32 span
+
+			linked := header != nil && pageMetas[i] != nil && pageMetas[i].Height == height
+			if linked && i == 0 {
+				linked = header.Hash().IsEqual(cursor)
+			}
+
+			if linked && last != nil {
+				linked = last.HashPrevBlock != nil && last.HashPrevBlock.IsEqual(header.Hash())
+			}
+
+			if !linked {
+				return errors.NewProcessingError("[Validator][EnsureMTPLoaded] the chain read below height %d does not link at height %d", top, height)
+			}
+
+			visit(height, header, pageMetas[i])
+
+			last = header
+			seen++
+
+			if seen == want {
+				break
+			}
+		}
+
+		cursor = last.HashPrevBlock
 	}
 
 	return nil
@@ -2828,8 +4047,11 @@ func (v *Validator) EnsureMTPLoaded(ctx context.Context, blockHeight uint32) err
 //
 // Phase 2 is only executed when phase 1 succeeds and SkipPolicyChecks is true (block context).
 // This avoids the cost of MTP lookups when a transaction fails normal validation.
-// MTP values are read from v.mtpStore, pre-loaded by EnsureMTPLoaded before concurrent
-// goroutines start, so no gRPC calls or locking are needed here.
+// Coin MTPs below the candidate's height are read from v.mtpStore, pre-loaded by EnsureMTPLoaded
+// before concurrent goroutines start, or from Options.CandidateForkMTPs; the block MTP is
+// Options.CandidateParentMedianTime. Lookups take a read lock and read nothing over gRPC,
+// unless the store does not hold the candidate's base (Options.CandidateBaseID); then the
+// first transaction to see that reloads the store from the blockchain service under mtpLoadMu.
 func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHeight uint32, utxoHeights []uint32, validationOptions *Options) error {
 	ctx, span, deferFn := tracing.Tracer("validator").Start(ctx, "validateTransaction",
 		tracing.WithHistogram(prometheusTransactionValidate),
@@ -2871,9 +4093,9 @@ func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHei
 	// enabled in RUNNING for reorg resilience. The combination is safe: a
 	// floater child blessed at the candidate height and added to assembly is
 	// the same tx policy-mode admission would have accepted into assembly
-	// (policy substitutes tip+1 for unconfirmed parents — equal to the
-	// candidate height at the tip; era flags cannot differ post-Genesis), and
-	// accepted-block txs are mined-removed from assembly as always.
+	// (policy substitutes tip+1 for unconfirmed parents; block assembly drops
+	// a tx validated at a height under other transaction rules than tip+1),
+	// and accepted-block txs are mined-removed from assembly as always.
 	if validationOptions.UnconfirmedParentsAtCandidateHeight {
 		utxoHeights = resolveUnconfirmedParentsAtCandidateHeight(utxoHeights, blockHeight)
 	}
@@ -2885,9 +4107,10 @@ func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHei
 	}
 
 	// Phase 2: BIP68 sequence-lock validation — only for block context
-	// (SkipPolicyChecks == true) and only when BIP68 is active
-	// (blockHeight >= CSVHeight). Performed after phase 1 so that MTP lookups
-	// are skipped for invalid transactions.
+	// (SkipPolicyChecks == true) and only when BIP68 is enforced
+	// (CSVHeight <= blockHeight < GenesisActivationHeight, see bip68Active).
+	// Performed after phase 1 so that MTP lookups are skipped for invalid
+	// transactions.
 	//
 	// Policy mode (peer-received txs) deliberately does NOT run BIP68 — this
 	// is a stable design decision, not a missing check. Two reasons:
@@ -2918,27 +4141,44 @@ func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHei
 	// check already certified by the pinned hardcoded checkpoint, and validateInternal
 	// intentionally left utxoHeights empty — so skip BIP68 here (its only consumer of
 	// utxoHeights). Same basis as skipping script validation below checkpoint.
-	if validationOptions.OutpointOnlySpend || !validationOptions.SkipPolicyChecks || v.blockchainClient == nil || blockHeight < uint32(v.settings.ChainCfgParams.CSVHeight) {
+	//
+	// Post-Genesis BIP68 is a no-op (TxValidator.sequenceLocks returns early), so the MTP
+	// reads below are skipped there too, together with EnsureMTPLoaded's pre-warm.
+	if validationOptions.OutpointOnlySpend || !validationOptions.SkipPolicyChecks || v.blockchainClient == nil || !v.bip68Active(blockHeight) {
 		return nil
 	}
 
-	// Build utxoMTPs and blockMTP from the pre-loaded mtpStore (populated by EnsureMTPLoaded).
-	//
 	// Teranode stores MTP(H) = median of block timestamps [H-11, H-1].
 	// BSV's GetMedianTimePast() at block H = median of [H-11, H-1] (per BIP113, block H
 	// itself is never included), so BSV MTP(H) == Teranode stored_mtp(H).
 	//
+	// For block time: BSV uses block.GetPrev()->GetMedianTimePast(), the median along the
+	// candidate's OWN parent chain. Options.CandidateParentMedianTime is exactly that value:
+	// block-validation callers compute it by hash from the candidate's parent, so a fork
+	// candidate gets its own branch's median. mtpStore[blockHeight] would not do: it is
+	// filled by height from the main chain, so for a fork candidate it holds the median
+	// behind the main-chain block at that height instead.
+	//
 	// For UTXO coin time: BSV uses GetAncestor(nCoinHeight-1)->GetMedianTimePast()
 	//   = median of [nCoinHeight-11, nCoinHeight-1]
 	//   = Teranode stored_mtp(nCoinHeight) → use utxoHeight directly.
+	// A coin at the candidate's own height (a same-block parent) has the candidate's parent
+	// as its ancestor, so its coin time is the block time above.
 	//
-	// For block time: BSV uses block.GetPrev()->GetMedianTimePast()
-	//   = median of [blockHeight-11, blockHeight-1]
-	//   = Teranode stored_mtp(blockHeight). Block N is not yet persisted during
-	//   validation, so stored_mtp(N) is not in the DB; GetMedianTimePastRange
-	//   computes it on the fly from the block_time values of [N-11, N-1] which
-	//   ARE in the DB, and EnsureMTPLoaded stores the result at mtpStore[blockHeight].
-	blockMTPHeight := blockHeight
+	// A coin below the candidate's height reads mtpStore, which holds one chain, the one it was
+	// last loaded along. Above the point where the candidate's branch leaves the current chain,
+	// a fork candidate's caller passes its own branch's coin times in Options.CandidateForkMTPs,
+	// and those heights read from there. Below it, Options.CandidateBaseID names the block the
+	// store must hold; readMTPsLocked checks it and the store is reloaded when it does not. A coin is looked up by its
+	// lowest recorded height across every block that mined it, which for a parent also mined
+	// lower on another chain is that other height, not its height on the candidate's branch.
+	blockMTP := validationOptions.CandidateParentMedianTime
+	if blockMTP == 0 {
+		err := errors.NewProcessingError("[Validator][validateTransaction] BIP68 requires Options.CandidateParentMedianTime, got zero (block height: %d)", blockHeight)
+		span.RecordError(err)
+
+		return err
+	}
 
 	// Hold the read lock only for the MTP lookups themselves, not for the subsequent
 	// ValidateBIP68 call which works on the copied utxoMTPs / blockMTP values. This
@@ -2947,7 +4187,21 @@ func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHei
 	// goroutines read it) without holding the lock through ECDSA / sequence-lock
 	// arithmetic. RLock is uncontended in the steady-state path where EnsureMTPLoaded
 	// has already populated the range.
-	utxoMTPs, blockMTP, err := v.readMTPsLocked(blockMTPHeight, utxoHeights)
+	base := candidateMTPBase(blockHeight, validationOptions)
+
+	utxoMTPs, held, err := v.readMTPsLocked(blockHeight, blockMTP, validationOptions.CandidateForkStartHeight, validationOptions.CandidateForkMTPs, base, utxoHeights)
+	if err == nil && !held {
+		// The store does not hold the candidate's chain, as after a reorg: reload it from the
+		// current chain once, and fail rather than judge if it still does not.
+		if err = v.ensureMTPLoaded(ctx, blockHeight, base); err == nil {
+			utxoMTPs, held, err = v.readMTPsLocked(blockHeight, blockMTP, validationOptions.CandidateForkStartHeight, validationOptions.CandidateForkMTPs, base, utxoHeights)
+		}
+
+		if err == nil && !held {
+			err = errors.NewProcessingError("[Validator][validateTransaction] the MTP store does not hold block ID %d at height %d, or does not reach height %d, after a reload; the candidate's chain is not the current chain", base.id, base.entry-1, blockHeight)
+		}
+	}
+
 	if err != nil {
 		span.RecordError(err)
 		return err
@@ -2956,30 +4210,117 @@ func (v *Validator) validateTransaction(ctx context.Context, tx *bt.Tx, blockHei
 	return v.txValidator.ValidateBIP68(tx, blockHeight, utxoHeights, utxoMTPs, blockMTP)
 }
 
-// readMTPsLocked returns the per-input MTP values and the block MTP for use by
-// validateTransaction. It takes the mtpStore read lock for the duration of the
-// reads only and releases it before returning. The caller is free to use the
-// returned slice / value without further synchronisation.
-func (v *Validator) readMTPsLocked(blockMTPHeight uint32, utxoHeights []uint32) ([]uint32, uint32, error) {
+// readMTPsLocked returns the per-input MTP values for use by validateTransaction.
+// A coin at or above blockHeight (a same-block parent, or the unconfirmed-parent
+// sentinel) takes blockMTP, the candidate's parent MTP. A coin at a height covered
+// by forkMTPs (forkStart up to blockHeight-1) takes its entry there, the candidate
+// branch's own value. Any other coin reads mtpStore. It takes the mtpStore read lock
+// for the duration of the reads only and releases it before returning. The caller is
+// free to use the returned slice without further synchronisation.
+//
+// Given a base, it first checks under the same lock that the store holds the base's block,
+// so every value it reads is a median on the candidate's chain; if not, it returns held
+// false and no values.
+func (v *Validator) readMTPsLocked(blockHeight uint32, blockMTP uint32, forkStart uint32, forkMTPs []uint32, base *mtpBase, utxoHeights []uint32) ([]uint32, bool, error) {
+	if len(forkMTPs) > 0 && uint64(forkStart)+uint64(len(forkMTPs)) != uint64(blockHeight) {
+		return nil, false, errors.NewProcessingError("[Validator][validateTransaction] candidate fork MTPs cover heights %d to %d, but must end at the candidate's parent (block height %d)", forkStart, uint64(forkStart)+uint64(len(forkMTPs))-1, blockHeight)
+	}
+
 	v.mtpMu.RLock()
 	defer v.mtpMu.RUnlock()
 
-	// Guard against a missing EnsureMTPLoaded call. In normal operation this cannot
-	// happen because Server.go calls EnsureMTPLoaded before spawning goroutines.
-	if uint32(len(v.mtpStore)) <= blockMTPHeight {
-		return nil, 0, errors.NewProcessingError("[Validator][validateTransaction] MTP store not loaded up to height %d (store length %d); EnsureMTPLoaded must be called before block validation", blockMTPHeight, len(v.mtpStore))
+	// A store short of blockHeight means EnsureMTPLoaded was not called, or a reload for
+	// another candidate cut the store back after it was. With a base the caller reloads, as
+	// for a store that does not hold the base; without one it is an error.
+	if uint32(len(v.mtpStore)) <= blockHeight {
+		if base != nil {
+			return nil, false, nil
+		}
+
+		return nil, false, errors.NewProcessingError("[Validator][validateTransaction] MTP store not loaded up to height %d (store length %d); EnsureMTPLoaded must be called before block validation", blockHeight, len(v.mtpStore))
 	}
 
-	storeLen := uint32(len(v.mtpStore))
+	if !v.holdsBaseLocked(base) {
+		return nil, false, nil
+	}
+
 	utxoMTPs := make([]uint32, len(utxoHeights))
 
 	for i, h := range utxoHeights {
-		if h >= storeLen {
-			utxoMTPs[i] = v.mtpStore[blockMTPHeight]
-		} else {
+		switch {
+		case h >= blockHeight:
+			utxoMTPs[i] = blockMTP
+		case len(forkMTPs) > 0 && h >= forkStart:
+			utxoMTPs[i] = forkMTPs[h-forkStart]
+		default:
 			utxoMTPs[i] = v.mtpStore[h]
 		}
 	}
 
-	return utxoMTPs, v.mtpStore[blockMTPHeight], nil
+	return utxoMTPs, true, nil
+}
+
+// bip68Active reports whether relative lock times (BIP68) are enforced for a block at
+// blockHeight: from CSVHeight up to, but not including, GenesisActivationHeight. It is
+// the same range TxValidator.sequenceLocks enforces, and the only range that reads MTPs.
+func (v *Validator) bip68Active(blockHeight uint32) bool {
+	params := v.settings.ChainCfgParams
+
+	return blockHeight >= params.CSVHeight && blockHeight < params.GenesisActivationHeight
+}
+
+// knownTxResubmission recognises a transaction the store already holds when its spend fails
+// because every coin it asks for is gone and no other spender is known.
+//
+// That is what a resubmission looks like to a store that deletes a coin when it is spent: the
+// coins are gone because this same transaction took them. A double spend is a different
+// transaction, with a different txid, so looking this one up by its own txid tells the two
+// apart. The utxoset store keeps an unmined transaction's identity row while it waits and a
+// mined one's block on its unspent coins, so the lookup answers after the undo journal has
+// dropped the spends. It is reached only while the validator can still read every spent parent
+// output, which on utxoset is from the journal or the parent's body, about 288 blocks. After that
+// the parent-output read refuses the resubmission first, as a missing output or a missing
+// parent, and this lookup never runs.
+//
+// It answers the way the ErrTxExists path above does, because that is the answer the same
+// resubmission gets while the journal still has the spends (the store reads them as a replay
+// and the create then finds the record): a success that does not re-drive block assembly and
+// leaves lock state alone. It is narrower in one respect. A record marked conflicting is not
+// taken as a resubmission, so a transaction that lost its coins to another is still rejected.
+//
+// Any other kind of spend failure, or a spend the store attributes to a named other
+// transaction, is left to the handling below.
+func (v *Validator) knownTxResubmission(ctx context.Context, tx *bt.Tx, spends []*utxo.Spend) (*meta.Data, bool) {
+	failed := 0
+
+	for _, spend := range spends {
+		if spend == nil || spend.Err == nil {
+			continue
+		}
+
+		if !errors.Is(spend.Err, errors.ErrSpent) || spend.ConflictingTxID != nil {
+			return nil, false
+		}
+
+		failed++
+	}
+
+	if failed == 0 {
+		return nil, false
+	}
+
+	existing := &meta.Data{}
+	if err := v.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), existing); err != nil || existing.Conflicting {
+		return nil, false
+	}
+
+	v.logger.Debugf("[Validate][%s] inputs already spent by this same transaction, which the store holds; treating it as a resubmission", tx.TxIDChainHash())
+
+	if existing.Locked && len(existing.BlockIDs) == 0 {
+		prometheusValidatorExistingTxLockedUnmined.Inc()
+
+		v.logger.Warnf("[Validate][%s] resubmit of an existing transaction that is locked and unmined; returning success, recovery is the unmined reload's unlock", tx.TxIDChainHash())
+	}
+
+	return existing, true
 }

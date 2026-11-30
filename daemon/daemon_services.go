@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/legacy"
 	"github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/services/probe"
 	"github.com/bsv-blockchain/teranode/services/propagation"
 	"github.com/bsv-blockchain/teranode/services/pruner"
 	"github.com/bsv-blockchain/teranode/services/rpc"
@@ -31,11 +32,12 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/servicemanager"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/felixge/fgprof"
-	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -72,6 +74,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	startRPC := d.shouldStart(serviceRPCFormal, args)
 	startAlert := d.shouldStart(serviceAlertFormal, args)
 	startPruner := d.shouldStart(servicePrunerFormal, args)
+	startProbe := d.shouldStart(serviceProbeFormal, args)
 
 	// Create the application count based on the services that are going to be started
 	d.appCount += len(d.externalServices)
@@ -122,6 +125,14 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		{startPropagation, func() error { return d.startPropagationService(ctx, appSettings, createLogger) }},
 		{startLegacy, func() error { return d.startLegacyService(ctx, appSettings, createLogger) }},
 		{startPruner, func() error { return d.startPrunerService(ctx, appSettings, createLogger) }},
+		{startProbe, func() error { return d.startProbeService(ctx, appSettings, createLogger, startBlockPersister) }},
+	}
+
+	// At utxostore_laneMigration shadow, a process running a service that checks whether a parent
+	// is mined, block assembly, or the pruner, which judges each delete by the lane rule, keeps an
+	// index of the lane map and answers those checks from it too (util/lanereader).
+	if laneReaderWanted(args, appSettings.Validator.UseLocalValidator) {
+		d.startLaneReader(ctx, appSettings, createLogger)
 	}
 
 	// Loop through and start each service if needed
@@ -157,8 +168,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 // startProfilerAndMetrics initializes and starts the profiler if the address is set in the app settings.
 func startProfilerAndMetrics(logger ulogger.Logger, appSettings *settings.Settings) {
 	profilerAddr := appSettings.ProfilerAddr
-	if profilerAddr != "" && !pprofRegistered.Load() {
-		pprofRegistered.Store(true)
+	if profilerAddr != "" && pprofRegistered.CompareAndSwap(false, true) {
 
 		// Enable block / mutex profiling when configured. Both are disabled by
 		// default (rate/fraction == 0) and incur negligible overhead at the
@@ -174,64 +184,97 @@ func startProfilerAndMetrics(logger ulogger.Logger, appSettings *settings.Settin
 			logger.Infof("runtime.SetMutexProfileFraction(%d) enabled — /debug/pprof/mutex now collecting", frac)
 		}
 
+		// Claim the Prometheus endpoint before the goroutine so the mux builder
+		// stays free of package-level state.
+		prometheusEndpoint := appSettings.PrometheusEndpoint
+		if prometheusEndpoint != "" && !metricsRegistered.CompareAndSwap(false, true) {
+			prometheusEndpoint = ""
+		}
+
 		go func() {
-			logger.Infof("Profiler listening on http://%s/debug/pprof", profilerAddr)
-
-			prefix := appSettings.StatsPrefix
-			logger.Infof("StatsServer listening on http://%s/%s/stats", profilerAddr, prefix)
-
 			server := &http.Server{
 				Addr:         profilerAddr,
-				Handler:      nil,
+				Handler:      newProfilerMux(logger, appSettings, prometheusEndpoint),
 				ReadTimeout:  60 * time.Second,
 				WriteTimeout: 60 * time.Second,
 				IdleTimeout:  120 * time.Second,
 			}
 
-			// register pprof handlers
-			mux := http.NewServeMux()
-			mux.HandleFunc("/debug/pprof/", pprof.Index)
-			mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-			mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-			mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-			mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-
-			// fgprof support
-			mux.Handle("/debug/fgprof", fgprof.Handler())
-
-			// memory analyzer support (includes mmap, non-heap memory)
-			logger.Infof("Memory analyzer available on http://%s/debug/memory", profilerAddr)
-			mux.HandleFunc("/debug/memory", profiling.MemoryProfileHandler)
-
-			if appSettings.StatsPrefix != "" {
-				gocore.RegisterStatsHandlers(mux)
-			}
-
-			prometheusEndpoint := appSettings.PrometheusEndpoint
-			if prometheusEndpoint != "" && !metricsRegistered.Load() {
-				metricsRegistered.Store(true)
-				logger.Infof("Starting prometheus endpoint on %s", prometheusEndpoint)
-				mux.Handle(prometheusEndpoint, promhttp.Handler())
-			}
-
-			// add mux to the server
-			server.Handler = mux
-
 			logger.Fatalf("%v", server.ListenAndServe())
 		}()
 	} else {
 		if appSettings.StatsPrefix != "" {
-			gocore.RegisterStatsHandlers()
+			util.RegisterGocoreStatsHandlers(nil)
 		}
 
 		// start prometheus metrics endpoint if enabled
 		prometheusEndpoint := appSettings.PrometheusEndpoint
-		if prometheusEndpoint != "" && !metricsRegistered.Load() {
-			metricsRegistered.Store(true)
+		if prometheusEndpoint != "" && metricsRegistered.CompareAndSwap(false, true) {
 			logger.Infof("Starting prometheus endpoint on %s", prometheusEndpoint)
 			http.Handle(prometheusEndpoint, promhttp.Handler())
 		}
 	}
+}
+
+// newProfilerMux builds the handler set served on the profiler listener: pprof,
+// fgprof, the gocore stats pages, the Prometheus endpoint (when
+// prometheusEndpoint is non-empty; the caller decides that so this function
+// touches no package-level state) and, when the listener cannot be reached
+// from the network, the memory analyzer.
+//
+// The memory analyzer (/debug/memory) prints the exact virtual-address range,
+// permissions and RSS of every large mapping in the process, taken from
+// /proc/self/smaps, as plain text. That is a complete, directly readable
+// ASLR-defeating map, so it is only registered when profilerAddr is
+// loopback-bound. A wildcard or interface-bound profiler (the default outside
+// the dev context, so Prometheus can scrape /metrics) answers 404 on the
+// route. The gate is on the bind address, not the request's remote address,
+// because the remote read path this closes (a peer-triggered fetch made by
+// this process or a sibling in the same pod) arrives from loopback.
+//
+// The pprof routes stay on the listener regardless of bind. Note that Go's
+// pprof proto profiles embed the /proc/self/maps mapping table too, so this
+// gate narrows the disclosure rather than eliminating it; moving pprof off
+// network-reachable listeners is tracked separately.
+//
+// To use the analyzer against a deployed node, run cmd/memanalyzer inside the
+// container, or bind profilerAddr to loopback and port-forward (which also
+// moves /metrics and pprof to loopback for that process).
+func newProfilerMux(logger ulogger.Logger, appSettings *settings.Settings, prometheusEndpoint string) *http.ServeMux {
+	profilerAddr := appSettings.ProfilerAddr
+
+	logger.Infof("Profiler listening on http://%s/debug/pprof", profilerAddr)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+
+	// fgprof support
+	mux.Handle("/debug/fgprof", fgprof.Handler())
+
+	// memory analyzer support (includes mmap, non-heap memory) - loopback only,
+	// see the function comment.
+	if util.IsLoopbackListenAddress(profilerAddr) {
+		logger.Infof("Memory analyzer available on http://%s/debug/memory", profilerAddr)
+		mux.HandleFunc("/debug/memory", profiling.MemoryProfileHandler)
+	} else {
+		logger.Infof("Memory analyzer (/debug/memory) disabled: profilerAddr %q is not loopback-bound and the analyzer exposes process address mappings", profilerAddr)
+	}
+
+	if appSettings.StatsPrefix != "" {
+		logger.Infof("StatsServer listening on http://%s/%s/stats", profilerAddr, appSettings.StatsPrefix)
+		util.RegisterGocoreStatsHandlers(mux)
+	}
+
+	if prometheusEndpoint != "" {
+		logger.Infof("Starting prometheus endpoint on %s", prometheusEndpoint)
+		mux.Handle(prometheusEndpoint, promhttp.Handler())
+	}
+
+	return mux
 }
 
 // startBlockchainService initializes and starts the Blockchain service.
@@ -723,6 +766,13 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		return err
 	}
 
+	// Optional producer used to evict demoted (conflicting) txs from subtree
+	// validation's txmeta cache; nil when no txmeta topic is configured
+	txMetaProducer, err := getKafkaTxmetaEvictionAsyncProducer(ctx, createLogger(serviceBlockAssembly), appSettings)
+	if err != nil {
+		return err
+	}
+
 	// Add the BlockAssembly service to the ServiceManager
 	return d.ServiceManager.AddService(serviceBlockAssemblyFormal, blockassembly.New(
 		createLogger(serviceBlockAssembly),
@@ -731,7 +781,53 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		utxoStore,
 		subtreeStore,
 		blockchainClient,
+		blockassembly.WithTxMetaProducer(txMetaProducer),
 	))
+}
+
+// needsLaneReader reports whether a process keeps a lane index: one running subtree validation,
+// block validation or the validator, which check parents themselves, block assembly, whose restart
+// dry run judges records against it (services/blockassembly/lane_restart.go), a service that sends its
+// transactions to a validator (propagation, legacy, RPC) when that validator runs in-process
+// (useLocalValidator), or the pruner, which judges its deletes by the lane rule. With a remote
+// validator, such a service's parent checks are made, and counted, in the validator's process, so its
+// own index would answer nothing.
+func needsLaneReader(subtreeValidation, blockValidation, validator, blockAssembly, validatorClient, localValidator, pruner bool) bool {
+	return subtreeValidation || blockValidation || validator || blockAssembly || (validatorClient && localValidator) || pruner
+}
+
+// laneReaderWanted is needsLaneReader for the services args and the config switch on, as Start
+// reads them.
+func laneReaderWanted(args []string, localValidator bool) bool {
+	return needsLaneReader(
+		serviceEnabled(serviceSubtreeValidationFormal, args),
+		serviceEnabled(serviceBlockValidationFormal, args),
+		serviceEnabled(serviceValidatorFormal, args),
+		serviceEnabled(serviceBlockAssemblyFormal, args),
+		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceLegacyFormal, args) || serviceEnabled(serviceRPCFormal, args),
+		localValidator,
+		serviceEnabled(servicePrunerFormal, args),
+	)
+}
+
+// laneReaderConnectRetry is how long the lane index waits before connecting to the blockchain
+// service again.
+const laneReaderConnectRetry = 5 * time.Second
+
+// startLaneReader starts the process's lane index at utxostore_laneMigration shadow; at off it
+// starts nothing and opens no connection. The index's blockchain client connects in the
+// background: creating it waits for the blockchain service, which this same process may not have
+// started yet, so the index does not hold up a service's start.
+func (d *Daemon) startLaneReader(ctx context.Context, appSettings *settings.Settings, createLogger func(string) ulogger.Logger) {
+	if !appSettings.UtxoStore.LaneMigration.Stamps() {
+		lanereader.Start(ctx, nil, appSettings, nil)
+
+		return
+	}
+
+	lanereader.StartConnecting(ctx, createLogger(loggerLaneReader), appSettings, func(ctx context.Context) (lanereader.Source, error) {
+		return d.daemonStores.GetBlockchainClient(ctx, createLogger(loggerBlockchainClient), appSettings, serviceLaneReader)
+	}, laneReaderConnectRetry)
 }
 
 // startSubtreeValidationService initializes and adds the SubtreeValidation service to the ServiceManager.
@@ -990,14 +1086,14 @@ func (d *Daemon) startValidatorService(
 		return err
 	}
 
-	var policyRejectedTxKafkaProducerClient *kafka.KafkaAsyncProducer
-
-	policyRejectedTxKafkaProducerClient, err = getKafkaTxPolicyRejectedAsyncProducer(
+	policyRejectedProducer, err := getKafkaTxPolicyRejectedAsyncProducer(
 		ctx, createLogger("kafka-producer-policy-rejected-tx"), appSettings,
 	)
 	if err != nil {
 		return err
 	}
+	// Keep the interface nil when the optional producer is not configured.
+	policyRejectedTxKafkaProducerClient := nonNilAsyncProducer(policyRejectedProducer)
 
 	// Create the BlockAssembly client for the Validator service
 	var blockAssemblyClient *blockassembly.Client
@@ -1227,6 +1323,34 @@ func (d *Daemon) startPrunerService(ctx context.Context, appSettings *settings.S
 		blockchainClient,
 		blockAssemblyClient,
 	))
+}
+
+func (d *Daemon) startProbeService(ctx context.Context, appSettings *settings.Settings,
+	createLogger func(string) ulogger.Logger, blockPersisterRuns bool) error {
+	blockchainClient, err := d.daemonStores.GetBlockchainClient(
+		ctx, createLogger(loggerBlockchainClient), appSettings, serviceProbe,
+	)
+	if err != nil {
+		return err
+	}
+
+	p2pClient, err := d.daemonStores.GetP2PClient(ctx, createLogger(loggerP2P), appSettings)
+	if err != nil {
+		return err
+	}
+
+	probeServer := probe.New(
+		createLogger(loggerProbe),
+		appSettings,
+		blockchainClient,
+		p2pClient,
+	)
+
+	if !blockPersisterRuns {
+		probeServer.WithoutBlockPersister()
+	}
+
+	return d.ServiceManager.AddService(serviceProbeFormal, probeServer)
 }
 
 // createBanList creates, initializes, and starts periodic reload for a ban list.

@@ -14,7 +14,7 @@ import (
 )
 
 // RPCClient talks JSON-RPC to a single teranode's host-exposed RPC port using
-// the default bitcoin:bitcoin credentials baked into settings.conf.
+// the fixed credentials the generated rig sets in its settings_local.conf.
 //
 // It deliberately speaks raw HTTP rather than importing the teranode RPC
 // client package to keep the harness decoupled from in-process types and to
@@ -58,6 +58,21 @@ func newRPCClient(node int) *RPCClient {
 		user:      "bitcoin",
 		pass:      "bitcoin",
 	}
+}
+
+// Call issues an arbitrary JSON-RPC request and decodes its "result" into out.
+func (c *RPCClient) Call(ctx context.Context, method string, params []any, out any) error {
+	return c.call(ctx, method, params, out)
+}
+
+// SendRawTransaction submits a hex-encoded transaction via sendrawtransaction
+// and returns the txid the node reports.
+func (c *RPCClient) SendRawTransaction(ctx context.Context, txHex string) (string, error) {
+	var txid string
+	if err := c.call(ctx, "sendrawtransaction", []any{txHex}, &txid); err != nil {
+		return "", err
+	}
+	return txid, nil
 }
 
 // call issues a single JSON-RPC request and decodes its "result" field into

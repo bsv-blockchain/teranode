@@ -41,6 +41,14 @@ type Options struct {
 	HashPrefix int
 	// AllowOverwrite determines if existing blobs can be overwritten
 	AllowOverwrite bool
+	// ExclusivePublish makes a no-overwrite write in the file store exclusive (FileOption).
+	// Without it the file store refuses a key that exists with a check made before the body
+	// is written, and of two writers racing past that check the later publish replaces the
+	// earlier one. With it the blob is published by hard-linking the finished temporary file
+	// to its name, which fails if the name exists, so exactly one of the two is told it
+	// created the blob and the other gets ErrBlobAlreadyExists. Ignored when AllowOverwrite
+	// is set, and by every other store.
+	ExclusivePublish bool
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
 	// PersistSubDir is a subdirectory for persistent storage in tiered storage models
@@ -58,6 +66,12 @@ type Options struct {
 	// StoreType identifies which blob store this is (StoreOption)
 	// Used by blockchain service to identify which store this is in the deletion queue
 	StoreType storetypes.BlobStoreType
+	// HTTPAuthToken is the shared secret the HTTP blob store presents on mutating
+	// requests (StoreOption)
+	HTTPAuthToken string
+	// HTTPAuthTokenSet records that WithHTTPAuthToken was given, so an explicit empty token
+	// is distinguishable from no option at all (StoreOption)
+	HTTPAuthTokenSet bool
 }
 
 // StoreOption is a function type for configuring store-level options.
@@ -159,12 +173,52 @@ func WithStoreType(storeType storetypes.BlobStoreType) StoreOption {
 	}
 }
 
+// WithHTTPAuthToken sets the shared secret the HTTP blob store presents on mutating
+// requests. It is an option rather than a URL parameter because store URLs are logged
+// verbatim (see services/pruner/blob_deletion_worker.go).
+func WithHTTPAuthToken(token string) StoreOption {
+	return func(s *Options) {
+		s.HTTPAuthToken = token
+		s.HTTPAuthTokenSet = true
+	}
+}
+
 // Per-call options
 
 // WithDeleteAt configures the DAH for the file.
 func WithDeleteAt(dah uint32) FileOption {
 	return func(s *Options) {
 		s.DAH = dah
+	}
+}
+
+// WithExclusivePublish asks the file store to publish a no-overwrite write exclusively
+// (see Options.ExclusivePublish). The legacy sync's subtree writer passes it, because it
+// records only the subtree files it created and must never be told it created one another
+// writer published. It costs a crash-left temporary name that is a second hard link to the
+// blob, and a store on a filesystem without hard links falls back to a plain rename.
+func WithExclusivePublish() FileOption {
+	return func(s *Options) {
+		s.ExclusivePublish = true
+	}
+}
+
+// WithNoDAH turns Delete-At-Height off for one operation, whatever retention the
+// store itself was built with. It is the file-level counterpart of the
+// WithDisableDAH store option, and the counterpart of WithNoHashPrefix below:
+// something a caller can pass to undo a store-level default it does not own.
+//
+// It exists because MergeOptions copies the store's BlockHeightRetention into
+// every operation BEFORE any file option runs, and the file store then derives a
+// DAH from that retention for any blob that has none of its own. A caller that
+// owns the whole lifetime of the blobs it writes — deleting them itself, on its
+// own schedule, and needing them present until it does — otherwise has no way to
+// say so, and would silently start losing blobs the day somebody gave its store
+// a retention. Pass it on every operation for such a blob, not only the write.
+func WithNoDAH() FileOption {
+	return func(s *Options) {
+		s.DAH = 0
+		s.DisableDAH = true
 	}
 }
 
@@ -258,6 +312,12 @@ func MergeOptions(storeOpts *Options, fileOpts []FileOption) *Options {
 	return options
 }
 
+// AllowOverwriteQueryParam is the query key an HTTP blob client sets on a POST that asks to
+// replace an existing blob. Only HTTPBlobServer.handleSet reads it, and only for a caller that
+// presented the shared secret; FileOptionsToQuery never emits it and QueryToFileOptions never
+// reads it, so no other request can carry or honour it.
+const AllowOverwriteQueryParam = "allowOverwrite"
+
 // FileOptionsToQuery converts FileOptions to URL query parameters
 // FileOptionsToQuery converts FileOptions to URL query parameters.
 // This is useful for transmitting blob options over HTTP or other URL-based protocols.
@@ -288,10 +348,6 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 		query.Set("filename", options.Filename)
 	}
 
-	if options.AllowOverwrite {
-		query.Set("allowOverwrite", "true")
-	}
-
 	return query
 }
 
@@ -309,12 +365,21 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 // treated as an absolute DAH value (not a relative retention window). It is not sent in
 // normal peer-to-peer blob transfers; it exists for explicit override scenarios only.
 //
+// Overwrite is deliberately NOT reconstructed here: this runs for every method, before the
+// caller is known. HTTPBlobServer.handleSet reads AllowOverwriteQueryParam itself and honours
+// it only for a caller that passed the bearer-token check. The "filename" key is honoured
+// only after ValidateFilename accepts it.
+//
 // Parameters:
 //   - query: URL query parameters to convert
 //
 // Returns:
 //   - []FileOption: File options reconstructed from the query parameters
-func QueryToFileOptions(query url.Values) []FileOption {
+//   - error: An invalid-argument error if the query carries a filename that is not a
+//     single portable basename (see ValidateFilename). The query comes from an
+//     unauthenticated HTTP client, so the filename is validated here, before any backend
+//     sees it, rather than trusting each backend to do so.
+func QueryToFileOptions(query url.Values) ([]FileOption, error) {
 	var opts []FileOption
 
 	if blockHeightRetentionStr := query.Get("blockHeightRetention"); blockHeightRetentionStr != "" {
@@ -324,32 +389,74 @@ func QueryToFileOptions(query url.Values) []FileOption {
 	}
 
 	if filename := query.Get("filename"); filename != "" {
+		if err := ValidateFilename(filename); err != nil {
+			return nil, err
+		}
+
 		opts = append(opts, WithFilename(filename))
 	}
 
-	if allowOverwrite := query.Get("allowOverwrite"); allowOverwrite == "true" {
-		opts = append(opts, WithAllowOverwrite(true))
+	return opts, nil
+}
+
+// MaxFilenameLength bounds the length of a caller-supplied blob filename. 255 bytes is the
+// per-component limit on every mainstream filesystem and comfortably above any name Teranode
+// generates (a hex-encoded hash plus extension is under 80 bytes).
+const MaxFilenameLength = 255
+
+// ValidateFilename checks that name is a single portable basename that can be used verbatim
+// as a path component (file backend) or object-key component (S3 backend) without escaping
+// the store's configured base directory or key prefix.
+//
+// The name is rejected when it is empty, longer than MaxFilenameLength, equal to "." or "..",
+// or contains any of: a slash, a backslash, a NUL byte, a colon (Windows volume prefix such
+// as "C:"), or a percent-encoded slash, backslash or dot (a double-encoded separator that a
+// downstream decoder could turn back into a real one). The check is deliberately a fixed
+// deny-list on the raw string: it does not clean or normalise the input, so there is no
+// ambiguity between what was validated and what is used.
+//
+// The guarantee covers the name used whole. An accepted name may still start or end with "..",
+// so a caller that cuts further path components out of it must check those itself, as
+// ConstructFilename does for its hash-prefix folder.
+func ValidateFilename(name string) error {
+	if name == "" {
+		return errors.NewInvalidArgumentError("filename must not be empty")
 	}
 
-	return opts
+	if len(name) > MaxFilenameLength {
+		return errors.NewInvalidArgumentError("filename exceeds %d bytes", MaxFilenameLength)
+	}
+
+	if name == "." || name == ".." {
+		return errors.NewInvalidArgumentError("filename must not be a relative directory reference")
+	}
+
+	if strings.ContainsAny(name, "/\\\x00:") {
+		return errors.NewInvalidArgumentError("filename contains invalid path characters")
+	}
+
+	lower := strings.ToLower(name)
+	for _, enc := range []string{"%2f", "%5c", "%2e", "%00"} {
+		if strings.Contains(lower, enc) {
+			return errors.NewInvalidArgumentError("filename contains percent-encoded path characters")
+		}
+	}
+
+	return nil
 }
 
 // validatePathWithinBase ensures the resolved path stays within basePath to prevent
 // path traversal attacks. It resolves both paths to absolute form and checks that
 // the target path is a subdirectory of the base path.
 func validatePathWithinBase(basePath, targetPath string) error {
-	absBase, err := filepath.Abs(basePath)
+	absBase, err := absolutePath(basePath)
 	if err != nil {
 		return err
 	}
-	absTarget, err := filepath.Abs(targetPath)
+	absTarget, err := absolutePath(targetPath)
 	if err != nil {
 		return err
 	}
-
-	// Clean paths to remove any . or .. components
-	absBase = filepath.Clean(absBase)
-	absTarget = filepath.Clean(absTarget)
 
 	// Ensure target is within base (with proper separator handling)
 	// The target must either equal the base or start with base + separator
@@ -358,6 +465,20 @@ func validatePathWithinBase(basePath, targetPath string) error {
 	}
 
 	return nil
+}
+
+// absolutePath cleans a path that is already absolute, removing any . or .. components, and
+// resolves a relative one against the working directory. filepath.Abs behaves the same way on
+// unix, but only as an implementation detail; spelling the split out here makes the guarantee
+// local. The file store hands ConstructFilename an absolute base and joins every target onto
+// it, so on the read and write path neither call reaches os.Getwd, which stats "." and $PWD
+// each time. Only a relative base, such as the null store's empty one, still pays for that.
+func absolutePath(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+
+	return filepath.Abs(path)
 }
 
 func (o *Options) ConstructFilename(basePath string, key []byte, fileType fileformat.FileType) (string, error) {
@@ -371,12 +492,12 @@ func (o *Options) ConstructFilename(basePath string, key []byte, fileType filefo
 		return "", errors.NewInvalidArgumentError("subdirectory contains path traversal sequence")
 	}
 
-	// Validate Filename doesn't contain path traversal or separator characters
-	if strings.Contains(o.Filename, "..") || strings.ContainsAny(o.Filename, `/\`) {
-		return "", errors.NewInvalidArgumentError("filename contains invalid path characters")
-	}
-
 	if len(o.Filename) > 0 {
+		// Same rule as the S3 backend and the HTTP query parser: a single portable basename.
+		if err := ValidateFilename(o.Filename); err != nil {
+			return "", err
+		}
+
 		filename = o.Filename
 	} else {
 		filename = util.ReverseAndHexEncodeSlice(key)
@@ -385,6 +506,13 @@ func (o *Options) ConstructFilename(basePath string, key []byte, fileType filefo
 	// For negative HashPrefix, take characters from the end
 	// For positive HashPrefix, take characters from the beginning
 	prefix = o.CalculatePrefix(filename)
+
+	// A caller-supplied filename that starts or ends with ".." passes ValidateFilename, but with
+	// a HashPrefix of 2 or -2 it yields the prefix "..", and filepath.Join would resolve that
+	// folder one level above SubDirectory.
+	if prefix == ".." {
+		return "", errors.NewInvalidArgumentError("filename yields a parent-directory hash prefix")
+	}
 
 	// Build the folder to use based on the StoreOption SubDirectory and the calculated prefix
 	folder := filepath.Join(basePath, o.SubDirectory, prefix)

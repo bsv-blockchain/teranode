@@ -27,3 +27,21 @@ func WithTxMapDirs(dirs []string) Options {
 		stp.txMapDirs = dirs
 	}
 }
+
+// WithTxMetaEvictor makes the processor publish txmeta DELETEs for every tx its
+// conflict processing marks conflicting, so subtree validation evicts the stale
+// non-conflicting cache entries. A nil evictor disables publishing.
+func WithTxMetaEvictor(e *TxMetaEvictor) Options {
+	return func(stp *SubtreeProcessor) {
+		stp.txMetaEvictor = e
+	}
+}
+
+// WithLaneBitmapsKeeper makes the processor build the lane bitmaps (util/lane) of each subtree it
+// chains, at utxostore_laneMigration shadow, and hand them to k before a mining candidate can list
+// the subtree. At off it is ignored.
+func WithLaneBitmapsKeeper(k LaneBitmapsKeeper) Options {
+	return func(stp *SubtreeProcessor) {
+		stp.laneKeeper = k
+	}
+}

@@ -291,6 +291,35 @@ func TestProcessNewBlockAnnouncement_CatchupVsReorg(t *testing.T) {
 			"large reorg must return ErrBlockAssemblyReset, got: %v", err)
 	})
 
+	// A reorg whose forward side reaches the UTXO retention while it moves back less resets
+	// even at low height: the moveForward txs may already be pruned, which reorgBlocks cannot
+	// handle, but nothing moved back can have lost a parent.
+	t.Run("reorg at retention below height 1000 triggers reset", func(t *testing.T) {
+		items := setupBlockAssemblyTest(t)
+		genesis := genesisHeader(t, items)
+
+		a1 := buildChain(genesis, 1, 610)[0]
+		b := buildChain(genesis, 2, 710)
+		require.NoError(t, items.addBlock(t.Context(), a1))
+		addChain(t, items, b)
+
+		mockStp := &subtreeprocessor.MockSubtreeProcessor{}
+		mockStp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+		mockStp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(subtreeprocessor.ResetResponse{})
+		injectMockStp(t, items, mockStp)
+
+		items.blockAssembler.settings.GlobalBlockHeightRetention = 2
+		items.blockAssembler.settings.UtxoStore.BlockHeightRetentionAdjustment = 0
+		items.blockAssembler.setBestBlockHeader(a1, 1)
+
+		err := items.blockAssembler.handleReorg(t.Context(), b[1], 2)
+
+		require.True(t, errors.Is(err, errors.ErrBlockAssemblyReset),
+			"reorg at retention must reset at low height, got: %v", err)
+		mockStp.AssertNotCalled(t, "Reorg", mock.Anything, mock.Anything)
+	})
+
 	// Catch-up where Reorg returns an error (mid-loop failure rolls back inside stp):
 	// BA must remain at pre-catchup tip — no setBestBlockHeader fired on error path.
 	t.Run("catch-up mid-error stops", func(t *testing.T) {
