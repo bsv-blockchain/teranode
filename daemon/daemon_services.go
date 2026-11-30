@@ -141,7 +141,6 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		d.startLaneReader(ctx, appSettings, createLogger)
 	}
 
-
 	// Loop through and start each service if needed
 	for _, s := range starters {
 		if s.shouldStart {
