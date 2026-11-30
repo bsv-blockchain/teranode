@@ -1239,8 +1239,9 @@ RETURNING id
 }
 
 // refuseUnfinishedQuickValidation refuses a block stored without an id while quick
-// validation holds an id reservation for its hash. Only quick validation takes a reservation, and
-// it writes every record of the block, tagged with the reserved id, before it stores the block
+// validation holds an id reservation for its hash. Within teranode only quick validation takes a
+// reservation (the blockchain AssignBlockID RPC reserves any hash it is sent), and it writes every
+// record of the block, tagged with the reserved id, before it stores the block
 // under that id, which drops the reservation. So a reservation means a quick validation of this
 // block started and has not committed, and it may have stopped part way, as a shutdown or a crash
 // leaves it. Its records then look like any other existing record: full validation skips the

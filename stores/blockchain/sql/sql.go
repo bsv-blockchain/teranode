@@ -88,9 +88,8 @@ const blockIDReservationTTL = 10 * time.Minute
 // must be before reservationSweepLoop may reclaim it, and it reclaims one only when its block is
 // stored. A reservation of a block that is not stored is kept however old it is: quick validation
 // takes it before it writes any of the block's records, so it marks a run that may have stopped
-// part way. While it exists StoreBlock refuses a valid, non-genesis block stored without an id; a
-// store that passes the reserved id, a store of an invalid block, and a block already stored still
-// go through.
+// part way. While it exists StoreBlock refuses a non-genesis block stored without an id, valid or
+// invalid; a store that passes the reserved id, and a block already stored, still go through.
 const staleReservationSweepAge = 1 * time.Hour
 
 // rebuildOffChainSetTimeout bounds the duration of rebuildOffChainSet calls made with

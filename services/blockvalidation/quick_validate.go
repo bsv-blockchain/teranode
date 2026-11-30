@@ -720,9 +720,11 @@ func (u *BlockValidation) checkQuickValidationCoinbase(block *model.Block, calle
 // kept its records locked for good: catch-up and legacy skip a stored block, and setMined skips one
 // with mined_set. Unlocked first, a death before the store leaves unlocked records under a block
 // that is not stored, and its reservation holds every other route off until quick validation's
-// retry stores it. The records are spendable a moment before their block is stored. That is safe
-// only because quick validation runs only for a block proven on the checkpointed chain, which is
-// always stored in the end; it is not safe above a checkpoint.
+// retry stores it. The records are spendable before their block is stored: if the store does not
+// commit, they stay spendable until a later attempt stores the block, as they are throughout with
+// blockvalidation_quick_validate_skip_utxo_lock on. That is safe only because quick validation runs
+// only for a block proven on the checkpointed chain; it is not safe above a checkpoint. A failure
+// before the unlock leaves them locked.
 //
 // The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. The
 // unlock retries and the existence probe run on contexts detached from ctx, so a shutdown does not

@@ -94,7 +94,7 @@ func gap056QuickValidate(t *testing.T, failUnlocks int32) (*preBindHarness, *mod
 
 // gap056Config shapes one gap056QuickValidateWith run.
 type gap056Config struct {
-	// failUnlocks is how many post-commit unlocks the UTXO store fails.
+	// failUnlocks is how many unlocks the UTXO store fails.
 	failUnlocks int32
 	// panicOnUnlockFail makes each injected unlock failure a panic.
 	panicOnUnlockFail bool
@@ -107,7 +107,7 @@ type gap056Config struct {
 	wrapChain func(blockchain.ClientI, context.CancelFunc) blockchain.ClientI
 	// notCommitted skips the precondition that AddBlock stored the block.
 	notCommitted bool
-	// beforeUnlock, when set, runs at the start of every post-commit unlock with the
+	// beforeUnlock, when set, runs at the start of every unlock with the
 	// BlockValidation that is committing, while that unlock is in flight.
 	beforeUnlock func(bv *BlockValidation)
 	// beforeRun, when set, gets the spending child's hash before tryQuickValidation runs.
@@ -209,83 +209,96 @@ func TestGapBV056_PostCommitUnlockFailureKeepsCommittedBlocksSubtreeFiles(t *tes
 	require.False(t, created.Locked, "committed block's outputs must not stay locked after the unlock failure")
 }
 
-// TestGapBV056_UnlockExhaustedLeavesTheBlockUnstored covers the case the retries cannot fix: every
-// unlock fails. The unlock runs before the store, so the block is not stored and the error is a
-// transient local fault: catch-up retries quick validation, which unlocks again.
-//
-// Mutation proof: wrapping the exhausted unlock in a ProcessingError instead of a ServiceError
-// fails the transient assertion; storing before the unlock stores the block.
-func TestGapBV056_UnlockExhaustedLeavesTheBlockUnstored(t *testing.T) {
-	h, block, _, childHash, failing, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, notCommitted: true})
+// TestGapBV056_UnlockBeforeTheStore pins the unlock quick validation runs before it stores the block:
+// a failure, a panic or a timeout leaves the block unstored with an error catch-up retries, and a
+// cancelled catch-up context does not stop the retries.
+func TestGapBV056_UnlockBeforeTheStore(t *testing.T) {
+	type result struct {
+		h         *preBindHarness
+		block     *model.Block
+		childHash *chainhash.Hash
+		failing   *gap056FailingUnlockStore
+		quickErr  error
+	}
 
-	require.Error(t, quickErr)
-	require.False(t, isBlockCommitted(quickErr), "the block is not stored, so the error must not say it may be: %v", quickErr)
-	require.True(t, errors.IsTransientLocalError(quickErr), "the failure must read as transient to the legacy park: %v", quickErr)
-	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
-	require.Equal(t, int32(postCommitUnlockRetries+1), failing.unlockCalls.Load(), "every retry must have been attempted")
+	requireNotStored := func(t *testing.T, r result) {
+		stored, err := r.h.chain.GetBlockExists(r.h.ctx, r.block.Hash())
+		require.NoError(t, err)
+		require.False(t, stored, "a block whose unlock failed must not be stored")
+	}
 
-	stored, err := h.chain.GetBlockExists(h.ctx, block.Hash())
-	require.NoError(t, err)
-	require.False(t, stored, "a block whose unlock failed must not be stored")
+	for _, tc := range []struct {
+		name        string
+		cfg         gap056Config
+		zeroTimeout bool
+		check       func(t *testing.T, r result)
+	}{
+		{
+			// Mutation proof: a ProcessingError fails the transient assertion; storing first stores the block.
+			name: "every unlock fails: unstored, transient, still locked",
+			cfg:  gap056Config{failUnlocks: 1_000},
+			check: func(t *testing.T, r result) {
+				require.False(t, isBlockCommitted(r.quickErr), "the block is not stored, so the error must not say it may be: %v", r.quickErr)
+				require.True(t, errors.IsTransientLocalError(r.quickErr), "the failure must read as transient to the legacy park: %v", r.quickErr)
+				require.Equal(t, int32(postCommitUnlockRetries+1), r.failing.unlockCalls.Load(), "every retry must have been attempted")
+				requireNotStored(t, r)
 
-	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
-	require.NoError(t, err)
-	require.True(t, created.Locked, "the retry unlocks the outputs; this attempt could not")
-}
+				created, err := r.h.utxoStore.Get(r.h.ctx, r.childHash, fields.Locked)
+				require.NoError(t, err)
+				require.True(t, created.Locked, "the retry unlocks the outputs; this attempt could not")
+			},
+		},
+		{
+			name: "the unlock panics: unstored, panic marker kept",
+			cfg:  gap056Config{failUnlocks: 1_000, panicOnUnlockFail: true},
+			check: func(t *testing.T, r result) {
+				require.False(t, isBlockCommitted(r.quickErr), "the block is not stored: %v", r.quickErr)
+				require.True(t, isLocalPanic(r.quickErr), "the panic marker must survive: %v", r.quickErr)
+				requireNotStored(t, r)
+			},
+		},
+		{
+			// Mutation proof: retrying on ctx, not context.WithoutCancel(ctx), stops after one unlock.
+			name: "the catch-up context is cancelled: the retries still unlock",
+			cfg:  gap056Config{failUnlocks: 1, cancelOnUnlockFail: true},
+			check: func(t *testing.T, r result) {
+				require.GreaterOrEqual(t, r.failing.unlockCalls.Load(), int32(2), "the failed unlock must have been retried")
 
-// TestGapBV056_UnlockPanicLeavesTheBlockUnstored covers a panic in the unlock. recoverChildPanic
-// turns it into a local-panic error. The unlock runs before the store, so the block is not stored,
-// the error carries no block-committed marker, and the panic marker survives for releaseCatchupLock.
-func TestGapBV056_UnlockPanicLeavesTheBlockUnstored(t *testing.T) {
-	h, block, _, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, panicOnUnlockFail: true, notCommitted: true})
+				created, err := r.h.utxoStore.Get(r.h.ctx, r.childHash, fields.Locked)
+				require.NoError(t, err)
+				require.False(t, created.Locked, "the outputs must not stay locked when the catch-up context is cancelled")
+			},
+		},
+		{
+			name:        "postCommitTimeout stops the retries: the store error is kept",
+			cfg:         gap056Config{failUnlocks: 1_000},
+			zeroTimeout: true,
+			check: func(t *testing.T, r result) {
+				require.False(t, isBlockCommitted(r.quickErr), "the block is not stored: %v", r.quickErr)
+				require.Contains(t, r.quickErr.Error(), gap056DriverError{}.Error(), "the store error must stay in the returned error")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.zeroTimeout {
+				saved := postCommitTimeout
+				postCommitTimeout = 0
 
-	require.Error(t, quickErr)
-	require.False(t, isBlockCommitted(quickErr), "the block is not stored: %v", quickErr)
-	require.True(t, isLocalPanic(quickErr), "the panic marker must survive: %v", quickErr)
-	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
+				t.Cleanup(func() { postCommitTimeout = saved })
+			}
 
-	stored, err := h.chain.GetBlockExists(h.ctx, block.Hash())
-	require.NoError(t, err)
-	require.False(t, stored, "a block whose unlock panicked must not be stored")
-}
+			tc.cfg.notCommitted = true
 
-// TestGapBV056_UnlockRetriesSurviveCancelledCatchupContext covers a cancelled catch-up context
-// during the unlock. In catch-up, ctx is the errgroup context, which a failure elsewhere in the run
-// cancels. Here the first unlock fails and cancels ctx in the same step. The retries must still run,
-// and the block's outputs must end unlocked, whatever the store then does on the cancelled ctx.
-//
-// Mutation proof: running the retries on ctx instead of context.WithoutCancel(ctx) in
-// unlockSubtreeTransactionsWithRetry stops after one unlock, with only "context canceled", and
-// leaves the child output locked.
-func TestGapBV056_UnlockRetriesSurviveCancelledCatchupContext(t *testing.T) {
-	h, _, _, childHash, failing, tryNormal, _ := gap056QuickValidateWith(t, gap056Config{
-		failUnlocks:        1,
-		cancelOnUnlockFail: true,
-		notCommitted:       true,
-	})
+			h, block, _, childHash, failing, tryNormal, quickErr := gap056QuickValidateWith(t, tc.cfg)
+			require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
 
-	require.False(t, tryNormal, "a block quick validation started must not fall through to normal validation")
-	require.GreaterOrEqual(t, failing.unlockCalls.Load(), int32(2), "the failed unlock must have been retried")
+			if !tc.cfg.cancelOnUnlockFail {
+				require.Error(t, quickErr)
+			}
 
-	created, err := h.utxoStore.Get(h.ctx, childHash, fields.Locked)
-	require.NoError(t, err)
-	require.False(t, created.Locked, "the outputs must not stay locked when the catch-up context is cancelled")
-}
-
-// TestGapBV056_UnlockTimeoutKeepsStoreError covers retries stopped by postCommitTimeout. The
-// returned error must carry the last store error, not only the context error.
-func TestGapBV056_UnlockTimeoutKeepsStoreError(t *testing.T) {
-	saved := postCommitTimeout
-	postCommitTimeout = 0
-
-	t.Cleanup(func() { postCommitTimeout = saved })
-
-	_, _, _, _, _, tryNormal, quickErr := gap056QuickValidateWith(t, gap056Config{failUnlocks: 1_000, notCommitted: true}) //nolint:dogsled // only the results matter here
-
-	require.Error(t, quickErr)
-	require.False(t, isBlockCommitted(quickErr), "the block is not stored: %v", quickErr)
-	require.False(t, tryNormal)
-	require.Contains(t, quickErr.Error(), gap056DriverError{}.Error(), "the store error must stay in the returned error")
+			tc.check(t, result{h: h, block: block, childHash: childHash, failing: failing, quickErr: quickErr})
+		})
+	}
 }
 
 // gap056AmbiguousAddBlockChain stands in for a blockchain client whose AddBlock reply is lost. When
