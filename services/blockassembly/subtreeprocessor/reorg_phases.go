@@ -118,6 +118,12 @@ func (stp *SubtreeProcessor) startPhases(op string, errp *error) (finish func())
 	stp.phases = newPhaseTimer(op, stp.logger, stp.clock)
 
 	return func() {
+		if recovered := recover(); recovered != nil {
+			stp.phases.finish(true)
+			stp.phases = nil
+			panic(recovered)
+		}
+
 		stp.phases.finish(*errp != nil)
 		stp.phases = nil
 	}
