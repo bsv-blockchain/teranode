@@ -1255,19 +1255,19 @@ func TestServerHelpers_SanitizeAdvertisedTip_ClampsAndOverflow(t *testing.T) {
 	// (the empty string decodes to the all-zero hash with a nil error), so
 	// without an explicit length check an omitted best_block_hash would
 	// register the peer with a "known" tip of 0000...00.
-	t.Run("empty hash is rejected", func(t *testing.T) {
-		s, _ := newServerWithLocalRegistry(t)
-		_, hash, ok := s.sanitizeAdvertisedTip(pid, 100, "", 100)
-		require.False(t, ok)
-		require.Nil(t, hash)
-	})
-
-	t.Run("short hash is rejected", func(t *testing.T) {
-		s, _ := newServerWithLocalRegistry(t)
-		_, hash, ok := s.sanitizeAdvertisedTip(pid, 100, validHash[:63], 100)
-		require.False(t, ok)
-		require.Nil(t, hash)
-	})
+	// Only unscored node_status reaches the length check, so its rejection
+	// must stay below Warn or a peer gets a free per-message log line.
+	for name, advertised := range map[string]string{"empty hash is rejected": "", "short hash is rejected": validHash[:63]} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newServerWithLocalRegistry(t)
+			capture := &captureLogger{}
+			s.logger = capture
+			_, hash, ok := s.sanitizeAdvertisedTip(pid, 100, advertised, 100)
+			require.False(t, ok)
+			require.Nil(t, hash)
+			require.Empty(t, capture.warns, "an unscored tip rejection must not log at Warn")
+		})
+	}
 }
 
 // parseHash must enforce the full 64-hex-char form for the same reason as

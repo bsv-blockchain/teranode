@@ -839,9 +839,11 @@ func (s *Server) sanitizeAdvertisedTip(peerID string, advertisedHeight uint32, a
 	// Require the full 64-character form before decoding: NewHashFromStr
 	// zero-pads a short or empty string instead of failing, which would let an
 	// omitted best_block_hash register the peer with the all-zero hash and
-	// satisfy the "tip is known" gates in the sync coordinator.
+	// satisfy the "tip is known" gates in the sync coordinator. Debug, not
+	// Warn: handleBlockTopic charges a short hash before calling here, so only
+	// node_status reaches this check, and node_status never scores a tip.
 	if len(advertisedHash) != chainhash.MaxHashStringSize {
-		s.logger.Warnf("[sanitizeAdvertisedTip] rejecting advertised tip from peer %s: block hash length %d, expected %d", peerID, len(advertisedHash), chainhash.MaxHashStringSize)
+		s.logger.Debugf("[sanitizeAdvertisedTip] rejecting advertised tip from peer %s: block hash length %d, expected %d", peerID, len(advertisedHash), chainhash.MaxHashStringSize)
 		return peerHeightClaim{}, nil, false
 	}
 
