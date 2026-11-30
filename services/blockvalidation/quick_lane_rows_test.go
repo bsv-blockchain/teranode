@@ -1022,9 +1022,8 @@ func TestQuickValidationTakesARangesPositionsWithoutStalling(t *testing.T) {
 	require.NoError(t, err)
 
 	a := lane.NewAllocator(client, "quick-lane-test", lane.Timings{
-		Renew:         tSettings.BlockChain.LaneLeaseRenewInterval,
-		Stop:          tSettings.BlockChain.LaneLeaseStopAfter,
-		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
+		Renew: tSettings.BlockChain.LaneLeaseRenewInterval,
+		Stop:  tSettings.BlockChain.LaneLeaseStopAfter,
 	}, logger)
 
 	t.Cleanup(func() { _ = a.Close() })
