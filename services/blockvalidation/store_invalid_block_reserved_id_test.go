@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -13,6 +14,7 @@ import (
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,6 +115,7 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 			if tc.reserved {
 				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
 				require.True(t, isLocalCatchupFault(err), "catch-up must not charge the peer for the refusal: %v", err)
+				require.True(t, errors.IsTransientLocalError(err), "legacy's park must read the refusal as retry-later: %v", err)
 
 				exists, existsErr := blockchainClient.GetBlockExists(ctx, block.Hash())
 				require.NoError(t, existsErr)
@@ -127,6 +130,95 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, meta.Invalid)
 			require.NotZero(t, meta.ID)
+		})
+	}
+}
+
+// Each full-validation verdict that stores the block invalid must return the store's refusal while
+// an id reservation for the block is held, so the verdict is neither stored nor reported.
+func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testing.T) {
+	type reservedCase struct {
+		client   blockchain.ClientI
+		block    *model.Block
+		validate func(ctx context.Context) error
+	}
+
+	for _, tc := range []struct {
+		name  string
+		build func(ctx context.Context, t *testing.T) reservedCase
+	}{
+		{
+			name: "parent invalid, coinbase-only body bound to its header",
+			build: func(ctx context.Context, t *testing.T) reservedCase {
+				fixture := newParentInvalidFixture(ctx, t)
+
+				coinbaseTx := canaryCoinbaseAtHeight(t, 2)
+				hdr := minedHeaderWithBits(t, fixture.parent.Hash(), coinbaseTx.TxIDChainHash(), fixture.childBits, fixture.childTime)
+
+				child, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), 2, 0) //nolint:gosec
+				require.NoError(t, err)
+
+				return reservedCase{client: fixture.client, block: child, validate: func(ctx context.Context) error {
+					return fixture.bv.ValidateBlockWithOptions(ctx, child, "http://localhost", &ValidateBlockOptions{PeerID: "peer-serving"})
+				}}
+			},
+		},
+		{
+			name: "floater when caught up",
+			build: func(ctx context.Context, t *testing.T) reservedCase {
+				utxoStore, _, _, txStore, subtreeStore, deferFunc := setup(t)
+				t.Cleanup(deferFunc)
+
+				tSettings := test.CreateBaseTestSettings(t)
+				tSettings.BlockValidation.OptimisticMining = false
+
+				blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+				require.NoError(t, err)
+
+				localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
+				require.NoError(t, err)
+
+				subtreeValidationClient := &subtreevalidation.MockSubtreeValidation{}
+				subtreeValidationClient.Mock.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+				block, _ := buildFloaterBlock(t, utxoStore, subtreeStore)
+				bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, localClient, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient)
+
+				return reservedCase{client: localClient, block: block, validate: func(ctx context.Context) error {
+					return bv.ValidateBlock(ctx, block, "http://localhost")
+				}}
+			},
+		},
+		{
+			name: "fork block spending a parent mined only on the other branch",
+			build: func(ctx context.Context, t *testing.T) reservedCase {
+				fixture := newForkParentFixture(ctx, t, false, fundedInP2)
+
+				return reservedCase{client: fixture.blockchainStore, block: fixture.blockF, validate: func(ctx context.Context) error {
+					return fixture.bv.ValidateBlock(ctx, fixture.blockF, "test", true)
+				}}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initPrometheusMetrics()
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			rc := tc.build(ctx, t)
+			require.Zero(t, rc.block.ID)
+
+			_, err := rc.client.AssignBlockID(ctx, rc.block.Hash())
+			require.NoError(t, err)
+
+			err = rc.validate(ctx)
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			require.False(t, errors.Is(err, errors.ErrBlockInvalid), "the verdict must not be returned in place of the refusal: %v", err)
+
+			exists, err := rc.client.GetBlockExists(ctx, rc.block.Hash())
+			require.NoError(t, err)
+			require.False(t, exists, "a refused store writes no row")
 		})
 	}
 }

@@ -713,6 +713,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 		name         string
 		headerProven bool
 		freshCopy    bool
+		baseURL      string
 	}{
 		{name: "header proven: committed", headerProven: true},
 		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
@@ -720,6 +721,8 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
 		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not stored.
 		{name: "a fresh copy with no header proof: the invalid verdict is refused too", headerProven: false, freshCopy: true},
+		// Only legacy's copy is handed to quick validation; a peer's copy gets the refusal back.
+		{name: "a fresh copy from a peer: refused and not finished here", headerProven: true, freshCopy: true, baseURL: "http://peer:8000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_full_after_failed_quick")
@@ -741,7 +744,12 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 			// would reuse the child's stored fee of 0; the mock writes the .subtree file it would.
 			us.s.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
 
-			us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, "peer-1", "legacy").
+			baseURL := "legacy"
+			if tc.baseURL != "" {
+				baseURL = tc.baseURL
+			}
+
+			us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, "peer-1", baseURL).
 				Run(func(mock.Arguments) {
 					st, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
 					require.NoError(t, err)
@@ -762,12 +770,23 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 			producer := &SafeMockKafkaProducer{}
 			us.s.blockValidation.invalidBlockKafkaProducer = producer
 
-			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", tc.headerProven, sent)
+			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", baseURL, tc.headerProven, sent)
 			us.subtreeValidation.AssertExpectations(t)
 
 			producer.Lock()
 			published := producer.publishCalled
 			producer.Unlock()
+
+			if tc.baseURL != "" {
+				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks(), "only full validation's refused store")
+
+				exists, existsErr := us.client.GetBlockExists(ctx, block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "a peer's copy is not finished by quick validation")
+
+				return
+			}
 
 			if tc.freshCopy {
 				require.NoError(t, err)
@@ -777,6 +796,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				require.NoError(t, err)
 				require.NotZero(t, sent.SizeInBytes, "precondition: full validation measured the block")
 				require.Equal(t, sent.SizeInBytes, stored.SizeInBytes, "the hand-back keeps the size full validation measured")
+				require.Equal(t, block.TransactionCount, stored.TransactionCount, "the hand-back keeps the block's transaction count")
 
 				_, meta, err := us.client.GetBlockHeader(ctx, block.Hash())
 				require.NoError(t, err)

@@ -209,6 +209,7 @@ func TestNewBlockIDOrderError(t *testing.T) {
 
 	unfinished := NewBlockQuickValidationUnfinishedError("block %s holds reservation %d", "aa", 5)
 	require.Equal(t, ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, unfinished.Code())
+	require.Equal(t, "block aa holds reservation 5", unfinished.Message())
 	require.True(t, Is(NewStorageError("store block", unfinished), ErrBlockQuickValidationUnfinished), "the code must be found through a wrapper")
 	require.False(t, Is(err, ErrBlockQuickValidationUnfinished), "the id-order refusal must not match")
 	require.Equal(t, "block", errorCodeCategory(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED))

@@ -473,6 +473,54 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 			require.False(t, healed, "a block is healed once per process")
 		})
 	}
+
+	// Each case leaves setMined's failure and then heals the block with a second call where it says.
+	for _, tc := range []struct {
+		name string
+		// first runs the first heal, which may not finish the block.
+		first func(h *preBindHarness, f interruptedBlock, setMinedErr error)
+	}{
+		{"retention 0 prunes nothing, so the heal runs however far the chain is", func(h *preBindHarness, f interruptedBlock, setMinedErr error) {
+			h.bv.settings.GlobalBlockHeightRetention = 0
+		}},
+		{"a heal whose pass fails runs again on the next failure", func(h *preBindHarness, f interruptedBlock, setMinedErr error) {
+			store := h.bv.utxoStore
+			h.bv.utxoStore = &cutStore{Store: store, firstWave: 1, onCut: func() {}}
+			require.Error(h.t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), setMinedErr), "precondition: the pass fails")
+			h.bv.utxoStore = store
+		}},
+		{"a cancelled run does not start the heal", func(h *preBindHarness, f interruptedBlock, setMinedErr error) {
+			reads := &faultyChain{ClientI: h.bv.blockchainClient}
+			h.bv.blockchainClient = reads
+
+			ctx, cancel := context.WithCancel(h.ctx)
+			cancel()
+
+			require.Equal(h.t, setMinedErr, h.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
+			require.Zero(h.t, reads.getBlocks.Load(), "the heal must not read the block")
+			h.bv.blockchainClient = reads.ClientI
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+
+			f := h.interruptedBlock()
+			h.storedWithoutItsRecords(f, interruptionCuts[1])
+
+			err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+			require.Error(t, err)
+
+			tc.first(h, f, err)
+
+			if err = h.bv.setTxMinedStatus(h.ctx, f.block.Hash()); err != nil {
+				err = h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err)
+			}
+
+			require.NoError(t, err)
+			h.requireBlockComplete(f, want)
+		})
+	}
 }
 
 // The cut node may have spent an input of a transaction whose record it never wrote: a combined
@@ -528,11 +576,13 @@ func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 		name    string
 		before  func(h *preBindHarness)
 		prepare func(h *preBindHarness, f interruptedBlock)
+		// beforeHeal, when set, runs after setMined has failed and before the heal.
+		beforeHeal func(h *preBindHarness)
 	}{
 		{"the block is not on the main chain", func(h *preBindHarness) {
 			coinbase := preBindCoinbase(h.t, 0xca)
 			require.NoError(h.t, h.chain.AddBlock(h.ctx, h.newPreBindBlock(coinbase, nil, coinbase.TxIDChainHash(), 1), "legacy"))
-		}, func(*preBindHarness, interruptedBlock) {}},
+		}, func(*preBindHarness, interruptedBlock) {}, nil},
 		{"the chain is half the retention past the block", nil, func(h *preBindHarness, f interruptedBlock) {
 			h.bv.settings.GlobalBlockHeightRetention = 2
 
@@ -549,9 +599,19 @@ func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 			}
 
 			require.NoError(h.t, h.chain.AddBlock(h.ctx, child, "legacy"))
-		}},
+		}, nil},
 		{"the block is above every checkpoint", nil, func(h *preBindHarness, _ interruptedBlock) {
 			h.bv.settings.ChainCfgParams.Checkpoints = nil
+		}, nil},
+		{"the block is invalid", nil, func(h *preBindHarness, f interruptedBlock) {
+			_, err := h.chain.InvalidateBlock(h.ctx, f.block.Hash())
+			require.NoError(h.t, err)
+		}, nil},
+		{"the chain's height cannot be read", nil, func(*preBindHarness, interruptedBlock) {}, func(h *preBindHarness) {
+			h.bv.blockchainClient = &faultyChain{ClientI: h.bv.blockchainClient, bestHeightErr: errors.NewServiceError("best height unavailable")}
+		}},
+		{"a record cannot be read", nil, func(*preBindHarness, interruptedBlock) {}, func(h *preBindHarness) {
+			h.bv.utxoStore = &decorateErrStore{Store: h.bv.utxoStore, err: errors.NewStorageError("record unreadable")}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -570,6 +630,11 @@ func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 
 			setMinedErr := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
 			require.Error(t, setMinedErr)
+
+			if tc.beforeHeal != nil {
+				tc.beforeHeal(h)
+			}
+
 			require.Equal(t, setMinedErr, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), setMinedErr))
 
 			_, err := h.utxoStore.Get(h.ctx, f.txs[3].TxIDChainHash())
@@ -614,6 +679,11 @@ func TestSetMined_StoredWithoutItsRecords_WorkerHeals(t *testing.T) {
 
 		return err == nil && blockMeta.MinedSet
 	}, 10*time.Second, 20*time.Millisecond, "the worker must mark the block mined")
+
+	require.Never(t, func() bool {
+		_, retried := worker.setMinedRetries.Load(*f.block.Hash())
+		return retried
+	}, 300*time.Millisecond, 20*time.Millisecond, "a healed block is a success, not a failure to retry")
 
 	h.requireBlockComplete(f, want)
 }
@@ -1218,6 +1288,31 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 // setMined succeed, so only the unstored id it finds on the records can start the heal.
 func TestSetMined_CutAfterAllCreates_StoredUnderANewID_HealedAndMarked(t *testing.T) {
 	want := cleanSpenders(t)
+	h, f := storedUnderANewIDAfterACutRun(t)
+
+	// A failed lookup of the unstored id is returned, and the block stays unmarked.
+	faulty := &faultyChain{ClientI: h.bv.blockchainClient, blockByIDErr: errors.NewServiceError("lookup failed")}
+	h.bv.blockchainClient = faulty
+	require.Error(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
+	h.bv.blockchainClient = faulty.ClientI
+
+	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+	require.False(t, blockMeta.MinedSet, "a failed heal check leaves the block unmarked")
+
+	require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
+
+	_, blockMeta, err = h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+	require.False(t, blockMeta.Invalid, "the extra id must not invalidate the block")
+
+	h.requireBlockComplete(f, want)
+}
+
+// storedUnderANewIDAfterACutRun cuts a quick validation after all its creates and stores the block
+// under a new id, as an older build did, so its records name an id no stored block holds.
+func storedUnderANewIDAfterACutRun(t *testing.T) (*preBindHarness, interruptedBlock) {
+	t.Helper()
 
 	h := newPreBindHarness(t, nil)
 	h.useCheckpointAbove()
@@ -1232,13 +1327,118 @@ func TestSetMined_CutAfterAllCreates_StoredUnderANewID_HealedAndMarked(t *testin
 	h.openFileChain()
 
 	require.NoError(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), "another route stores it under a new id")
-	require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
 
-	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
-	require.NoError(t, err)
-	require.False(t, blockMeta.Invalid, "the extra id must not invalidate the block")
+	return h, f
+}
 
-	h.requireBlockComplete(f, want)
+// healIfRecordsNameAnUnstoredBlock heals only for an id no stored block holds, and returns a failed
+// lookup or a failed heal rather than reading either as done.
+func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chain func(chain blockchain.ClientI) blockchain.ClientI
+		// ids are the ids asked about: true for the stored block's own id, false for an unstored one.
+		ids        []bool
+		wantHealed bool
+		wantErr    bool
+	}{
+		{name: "an id a stored block holds starts no heal", ids: []bool{true}},
+		{name: "a stored id is passed over, and an unstored one after it heals", ids: []bool{true, false}, wantHealed: true},
+		{name: "a failed lookup is returned", chain: func(chain blockchain.ClientI) blockchain.ClientI {
+			return &faultyChain{ClientI: chain, blockByIDErr: errors.NewServiceError("lookup failed")}
+		}, ids: []bool{false}, wantErr: true},
+		{name: "a failed heal is returned", chain: func(chain blockchain.ClientI) blockchain.ClientI {
+			return &faultyChain{ClientI: chain, getBlockErr: errors.NewServiceError("block unreadable")}
+		}, ids: []bool{false}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+
+			f := h.interruptedBlock()
+			h.storedWithoutItsRecords(f, interruptionCuts[2])
+
+			_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+			require.NoError(t, err)
+
+			ids := make([]uint32, 0, len(tc.ids))
+			for _, stored := range tc.ids {
+				if stored {
+					ids = append(ids, blockMeta.ID)
+				} else {
+					ids = append(ids, blockMeta.ID+1000)
+				}
+			}
+
+			if tc.chain != nil {
+				h.bv.blockchainClient = tc.chain(h.bv.blockchainClient)
+			}
+
+			err = h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+
+			// A block is healed once per process, so a second heal runs only if the first did not.
+			again, err := h.bv.healIncompleteQuickValidation(h.ctx, f.block.Hash(), true)
+			require.NoError(t, err)
+			require.Equal(t, !tc.wantHealed, again, "whether the ids started the heal")
+		})
+	}
+}
+
+// faultyChain fails the reads a test names, and counts GetBlock calls.
+type faultyChain struct {
+	blockchain.ClientI
+	bestHeightErr, blockByIDErr, getBlockErr error
+	getBlocks                                atomic.Int64
+}
+
+func (c *faultyChain) GetBestHeightAndTime(ctx context.Context) (uint32, uint32, error) {
+	if c.bestHeightErr != nil {
+		return 0, 0, c.bestHeightErr
+	}
+
+	return c.ClientI.GetBestHeightAndTime(ctx)
+}
+
+func (c *faultyChain) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	if c.blockByIDErr != nil {
+		return nil, c.blockByIDErr
+	}
+
+	return c.ClientI.GetBlockByID(ctx, id)
+}
+
+func (c *faultyChain) GetBlock(ctx context.Context, hash *chainhash.Hash) (*model.Block, error) {
+	c.getBlocks.Add(1)
+
+	if c.getBlockErr != nil {
+		return nil, c.getBlockErr
+	}
+
+	return c.ClientI.GetBlock(ctx, hash)
+}
+
+// decorateErrStore answers the first record of every BatchDecorate with err.
+type decorateErrStore struct {
+	utxo.Store
+	err error
+}
+
+func (s *decorateErrStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	if len(items) > 0 {
+		items[0].Err = s.err
+	}
+
+	return nil
 }
 
 // A store call can land in part: on Aerospike a combined call spends each input in a batch and then

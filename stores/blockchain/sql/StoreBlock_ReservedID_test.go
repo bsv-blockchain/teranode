@@ -3,15 +3,19 @@ package sql
 import (
 	"context"
 	"net/url"
+	"regexp"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +31,20 @@ func newReservedIDTestStore(t *testing.T) *SQL {
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 	return s
+}
+
+// setReservationAge sets the durable reservation of hash to have been taken minutes ago, in the
+// engine's own clock.
+func setReservationAge(t *testing.T, ctx context.Context, s *SQL, hash *chainhash.Hash, minutes int) {
+	t.Helper()
+
+	stmt := `UPDATE block_id_reservations SET reserved_at = datetime('now', '-' || $2 || ' minutes') WHERE hash = $1`
+	if s.engine == util.Postgres {
+		stmt = `UPDATE block_id_reservations SET reserved_at = NOW() - make_interval(mins => $2) WHERE hash = $1`
+	}
+
+	_, err := s.db.ExecContext(ctx, stmt, hash[:], minutes)
+	require.NoError(t, err)
 }
 
 func requireNoBlockRow(t *testing.T, s *SQL, what string) {
@@ -217,13 +235,66 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.True(t, ok, "the refusal must keep the reservation, which is the only mark that the run is unfinished")
 			require.Equal(t, reserved, id)
 
+			heldAtHook := false
+			s.storedHook = func() { heldAtHook = s.blockIDReservations.Get(*block1.Hash()) != nil }
+
 			storedID, _, err := s.StoreBlock(ctx, block1, "", options.WithID(reserved))
 			require.NoError(t, err, "quick validation's own commit must still store the block")
 			require.Equal(t, reserved, storedID)
+			require.True(t, heldAtHook, "the stored hook must run before the commit drops the reservation")
 
 			_, ok, err = s.durableReservationID(ctx, block1.Hash())
 			require.NoError(t, err)
 			require.False(t, ok, "quick validation's commit drops the reservation")
+		}},
+		{"the in-memory reservation alone refuses the store", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, err = s.db.ExecContext(ctx, `DELETE FROM block_id_reservations`)
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store with only the in-memory reservation")
+		}},
+		{"genesis stores without an id whatever its hash reserved, and the reservation is dropped", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.db.ExecContext(ctx, `DELETE FROM blocks`)
+			require.NoError(t, err)
+
+			_, err = s.AssignBlockID(ctx, s.chainParams.GenesisHash)
+			require.NoError(t, err)
+
+			require.NoError(t, s.insertGenesisTransaction(ulogger.TestLogger{}, s.chainParams), "genesis is never refused")
+
+			_, ok, err := s.durableReservationID(ctx, s.chainParams.GenesisHash)
+			require.NoError(t, err)
+			require.False(t, ok, "a genesis store must drop the reservation of its hash")
+		}},
+		{"a reservation taken while a no-id store commits is kept until the sweep age, then reclaimed", func(t *testing.T, ctx context.Context, s *SQL) {
+			s.storedHook = func() {
+				_, err := s.db.ExecContext(ctx, `INSERT INTO block_id_reservations (hash, block_id) VALUES ($1, $2)`, block1.Hash()[:], 999)
+				require.NoError(t, err)
+			}
+
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+
+			s.storedHook = nil
+
+			setReservationAge(t, ctx, s, block1.Hash(), 1)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "a no-id store makes no reservation delete, and the sweep keeps a reservation younger than its age")
+
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err = s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "the sweep reclaims an old reservation beside a stored block")
 		}},
 		{"the durable reservation alone refuses the store, as after a restart", func(t *testing.T, ctx context.Context, s *SQL) {
 			_, err := s.AssignBlockID(ctx, block1.Hash())
@@ -239,14 +310,7 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			_, err := s.AssignBlockID(ctx, block1.Hash())
 			require.NoError(t, err)
 
-			age := `UPDATE block_id_reservations SET reserved_at = datetime('now', '-2 hours') WHERE hash = $1`
-			if s.engine == util.Postgres {
-				age = `UPDATE block_id_reservations SET reserved_at = NOW() - interval '2 hours' WHERE hash = $1`
-			}
-
-			_, err = s.db.ExecContext(ctx, age, block1.Hash()[:])
-			require.NoError(t, err)
-
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
 			s.SweepStaleReservations(ctx)
 			s.blockIDReservations.DeleteAll()
 
@@ -304,5 +368,44 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 				tc.run(t, ctx, s)
 			})
 		}
+	}
+}
+
+// A failed reservation lookup proves nothing about the block, so the check answers with a storage
+// error: it neither refuses the block as unfinished nor lets the store through.
+func TestRefuseUnfinishedQuickValidation_LookupFails(t *testing.T) {
+	injected := errors.NewProcessingError("injected failure")
+	reservationLookup := regexp.QuoteMeta(`UPDATE block_id_reservations`)
+
+	cases := []struct {
+		name   string
+		script func(mock sqlmock.Sqlmock)
+	}{
+		{"the reservation lookup fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnError(injected)
+		}},
+		{"the reservation count fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnResult(sqlmock.NewErrorResult(injected))
+		}},
+		{"the stored-block lookup fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM blocks`)).WillReturnError(injected)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, err := createMockSQL()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.db.Close() })
+
+			s.blockIDReservations = ttlcache.New[chainhash.Hash, uint64]()
+			tc.script(mock)
+
+			err = s.refuseUnfinishedQuickValidation(context.Background(), block1.Hash())
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	}
 }
