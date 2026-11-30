@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -239,6 +240,9 @@ func TestReorgScenario_WinningBlocksPutEachChainChildAfterItsParent(t *testing.T
 	for seed := uint64(1); seed <= 20; seed++ {
 		cfg.seed = seed
 		sc := newReorgScenario(t, cfg)
+		wantWinners := int(math.Round(float64(cfg.lost)*cfg.lostInWinners)) +
+			int(math.Round(float64(cfg.pending)*cfg.pendingInWinners)) + cfg.winnerOnly
+		require.Equal(t, wantWinners, len(sc.winnerIDs), "seed %d: parent ordering preserves every winner", seed)
 
 		position := make(map[scenarioID]int, len(sc.winnerIDs))
 		for i, id := range sc.winnerIDs {
