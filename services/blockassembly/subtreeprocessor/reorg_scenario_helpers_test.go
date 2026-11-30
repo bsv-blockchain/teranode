@@ -670,6 +670,13 @@ func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
 
 	waiting := make(map[scenarioID][]scenarioID)
 	out := make([]scenarioID, 0, len(ids))
+	for _, id := range ids {
+		if extra, ok := sc.extraParent[id]; ok {
+			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
+				waiting[extra.parent] = append(waiting[extra.parent], id)
+			}
+		}
+	}
 
 	var emit func(id scenarioID)
 
@@ -684,7 +691,6 @@ func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
 	for _, id := range ids {
 		if extra, ok := sc.extraParent[id]; ok {
 			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
-				waiting[extra.parent] = append(waiting[extra.parent], id)
 				continue
 			}
 		}
