@@ -705,6 +705,38 @@ func TestWriteGate_QuickValidationStopsWhenStoredCheckFails(t *testing.T) {
 	}
 }
 
+// A failed stored check must stop full validation before it can recreate a pruned record.
+func TestWriteGate_FullValidationStopsWhenStoredCheckFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	harness := newMinedTagHarness(t, ctx, "write_gate_full_exists_err")
+	defer harness.validation.StopCaches()
+
+	storeQuickValidationFiles(t, ctx, harness)
+	require.NoError(t, harness.validation.quickValidateBlock(ctx, harness.block, "test", ""))
+	require.NoError(t, harness.utxoStore.Delete(ctx, harness.spendTx.TxIDChainHash()))
+	harness.validation.blockExistsCache.Delete(*harness.block.Hash())
+
+	lookupErr := errors.NewServiceError("injected stored check failure")
+	harness.validation.blockchainClient = &quickProbeChain{ClientI: harness.chain, existsErr: lookupErr}
+	pass := &racingFullPass{
+		MockSubtreeValidation: &subtreevalidation.MockSubtreeValidation{},
+		store:                 harness.utxoStore,
+		txs:                   []*bt.Tx{harness.spendTx},
+		height:                minedTagBlockHeight,
+		snapshotted:           make(chan struct{}),
+		resume:                make(chan struct{}),
+	}
+	close(pass.resume)
+	harness.validation.subtreeValidationClient = pass
+
+	err := harness.validation.ValidateBlock(ctx, cloneBlock(t, harness.block), "test")
+	requireNoUnminedRecord(t, ctx, harness.utxoStore, harness.spendTx)
+	require.ErrorIs(t, err, lookupErr)
+	require.Zero(t, gateEntryCount(&harness.validation.writeGate), "the block's gate is free")
+}
+
 // storingFullPass is a subtree check that waits on resume and then passes, so the full validation
 // holding the gate goes on to store the block.
 type storingFullPass struct {

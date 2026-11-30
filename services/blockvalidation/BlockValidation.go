@@ -2212,8 +2212,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		if !opts.IsRevalidation {
 			blockExists, err := u.GetBlockExists(ctx, block.Header.Hash())
 			if err != nil {
-				// If there's an error checking existence, proceed with validation
-				ctxLogger.Warnf("[ValidateBlock][%s] error checking block existence: %v, proceeding with validation", block.Header.Hash().String(), err)
+				return errors.NewServiceError("[ValidateBlock][%s] failed to check whether the block is stored", block.Header.Hash().String(), err)
 			} else if blockExists {
 				// Block exists - check if it's invalid
 				_, blockMeta, err := u.blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
