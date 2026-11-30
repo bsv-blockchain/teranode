@@ -571,8 +571,8 @@ func TestGetUtxoStoreGivesTheSourceToTheStoreBeneathAWrapper(t *testing.T) {
 	require.Equal(t, lane.Pack(9, 1), md.LanePosition)
 }
 
-// The lease is open before GetUtxoStore returns, so a process that never creates records still
-// holds a lane, and a create does not open another.
+// In a process that creates records the lease is open before GetUtxoStore returns, so a create
+// does not open another.
 func TestGetUtxoStoreTakesTheLeaseBeforeItReturns(t *testing.T) {
 	ctx := context.Background()
 	source := &laneSource{}

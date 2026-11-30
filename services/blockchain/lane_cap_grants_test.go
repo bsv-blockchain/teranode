@@ -93,6 +93,7 @@ func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 	for name, g := range map[string]*blockchain_api.LaneCapGrant{
 		"lane above 255":       {Lane: lane.MaxLane + 1, First: 1},
 		"first above the lane": {Lane: 1, First: lane.MaxPosition + 1},
+		"first 0":              {Lane: 1, First: 0},
 	} {
 		raw := &Client{client: &rawCapGrants{resp: &blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{g}}}, logger: tc.logger}
 
