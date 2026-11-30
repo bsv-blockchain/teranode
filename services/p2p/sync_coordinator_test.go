@@ -234,15 +234,16 @@ func TestSyncCoordinator_HandleCatchupFailure_NoSyncPeer(t *testing.T) {
 }
 
 // A catchup failure must not hand the slot straight back to the peer that just
-// failed: another eligible peer takes it, and a sole peer is retried on the next
-// monitor tick after backoff rather than at once. A forced peer is still re-picked.
+// failed: another eligible peer takes it, and a sole peer waits for the next monitor
+// tick. A forced peer, or one the registry fails to bench, is still re-picked at once.
 func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing.T) {
 	cases := []struct {
-		name          string
-		forceSyncPeer string
-		peers         map[string][]byte // peer ID -> validated chainwork (local tip is 0x02)
-		wantAfterFail string
-		wantAfterTick string
+		name                  string
+		forceSyncPeer         string
+		failRecordSyncAttempt bool
+		peers                 map[string][]byte // peer ID -> validated chainwork (local tip is 0x02)
+		wantAfterFail         string
+		wantAfterTick         string
 	}{
 		{
 			name:          "another eligible peer takes the slot",
@@ -255,6 +256,13 @@ func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing
 			peers:         map[string][]byte{"failed": {0x09}},
 			wantAfterFail: "",
 			wantAfterTick: "failed",
+		},
+		{
+			name:                  "a registry error on the bench leaves the peer re-picked at once",
+			failRecordSyncAttempt: true,
+			peers:                 map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail:         "failed",
+			wantAfterTick:         "failed",
 		},
 		{
 			name:          "forced peer is re-picked at once",
@@ -278,6 +286,9 @@ func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing
 				},
 			}
 			sc, reg := newTestSyncCoordinatorWithSettings(t, tSettings)
+			if tc.failRecordSyncAttempt {
+				sc.registry = &failingRecordSyncAttemptRegistry{PeerRegistryClientI: sc.registry}
+			}
 			client := setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x02})
 			state := blockchain_api.FSMStateType_RUNNING
 			client.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
@@ -1557,6 +1568,16 @@ func (f *failingGetPeerRegistry) GetPeer(ctx context.Context, peerID string) (*b
 		return nil, false, errors.NewServiceError("registry unavailable")
 	}
 	return f.PeerRegistryClientI.GetPeer(ctx, peerID)
+}
+
+// failingRecordSyncAttemptRegistry wraps a real registry client and fails every
+// RecordSyncAttempt, standing in for a registry outage.
+type failingRecordSyncAttemptRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (f *failingRecordSyncAttemptRegistry) RecordSyncAttempt(context.Context, string) error {
+	return errors.NewServiceError("registry unavailable")
 }
 
 // A transient registry error during a retry must not end the deferral: the peer
