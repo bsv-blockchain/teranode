@@ -1875,6 +1875,14 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		storedTxCount := block.TransactionCount
 
 		_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+
+		// GetSubtrees counts the loaded nodes into TransactionCount. A count that differs from the
+		// stored one can mean a peer's unvalidated list with the right root and the wrong nodes.
+		// A dropped list comes back as not found and is fetched below.
+		if err == nil && u.subtreeRecovery != nil && block.TransactionCount != storedTxCount {
+			err = u.dropWrongSubtreeLists(ctx, block, storedTxCount)
+		}
+
 		if err != nil && errors.Is(err, errors.ErrNotFound) && u.subtreeRecovery != nil {
 			if recoverErr := u.recoverMissingSubtrees(ctx, block, storedTxCount); recoverErr != nil {
 				return errors.NewProcessingError("[setTxMined][%s] subtrees of the block are missing and could not be fetched from a peer", block.Hash().String(), recoverErr)

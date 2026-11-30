@@ -55,6 +55,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		name    string
 		peers   []*p2p.PeerInfo
 		failSet error
+		// stored is a same-root list with one node too many, already in the store unvalidated.
+		stored  bool
 		wantErr bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
@@ -67,6 +69,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "only a list with a zero node leaves the block unmarked", peers: []*p2p.PeerInfo{zero}, wantErr: true},
 		{name: "a peer behind a poisoned cache is asked again past the cache", peers: []*p2p.PeerInfo{poisoned}},
 		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
+		{name: "a stored list with the last node repeated is dropped and fetched again", peers: []*p2p.PeerInfo{good}, stored: true},
 	}
 
 	for _, tt := range tests {
@@ -99,6 +102,22 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			zeroNode := append(append([]byte(nil), nodes...), make([]byte, chainhash.HashSize)...)
 			requireSameRoot(t, repeated, subtreeHash)
 			requireSameRoot(t, zeroNode, subtreeHash)
+
+			if tt.stored {
+				paddedList, parseErr := subtreepkg.NewIncompleteTreeByLeafCount(len(repeated) / chainhash.HashSize)
+				require.NoError(t, parseErr)
+				require.NoError(t, paddedList.AddCoinbaseNode())
+
+				for i := 1; i < len(repeated)/chainhash.HashSize; i++ {
+					hash, hashErr := chainhash.NewHash(repeated[i*chainhash.HashSize : (i+1)*chainhash.HashSize])
+					require.NoError(t, hashErr)
+					require.NoError(t, paddedList.AddNode(*hash, 0, 0))
+				}
+
+				paddedBytes, serErr := paddedList.Serialize()
+				require.NoError(t, serErr)
+				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, paddedBytes))
+			}
 
 			httpmock.ActivateNonDefault(util.HTTPClient())
 			t.Cleanup(httpmock.DeactivateAndReset)
@@ -167,6 +186,13 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.True(t, mined)
 			require.True(t, stored, "the fetched subtree is stored as FileTypeSubtreeToCheck")
 
+			storedList, getErr := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck)
+			require.NoError(t, getErr)
+
+			loaded, parseErr := subtreepkg.NewSubtreeFromBytes(storedList)
+			require.NoError(t, parseErr)
+			require.Equal(t, len(f.subtree.Nodes), loaded.Length(), "the stored list has the block's nodes")
+
 			dataStored, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 			require.NoError(t, existsErr)
 			require.True(t, dataStored, "the subtree data, needed to judge the skipped records, is fetched too")
@@ -176,62 +202,6 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
 	}
-}
-
-// TestPeerSubtreeRecovery_ReplacesAWrongLocalList stores a list with the right root and one node
-// too many, as another writer could during recovery: recovery drops it and stores the peer's list.
-func TestPeerSubtreeRecovery_ReplacesAWrongLocalList(t *testing.T) {
-	const goodURL = "http://good-peer:8090/api/v1"
-
-	ctx := context.Background()
-	f := newSetMinedFixture(t, 10, 2)
-	subtreeHash := f.subtree.RootHash()
-
-	nodes := make([]byte, 0, len(f.subtree.Nodes)*chainhash.HashSize)
-	for _, node := range f.subtree.Nodes {
-		nodes = append(nodes, node.Hash[:]...)
-	}
-
-	padded, err := subtreepkg.NewIncompleteTreeByLeafCount(len(f.subtree.Nodes) + 1)
-	require.NoError(t, err)
-	require.NoError(t, padded.AddCoinbaseNode())
-
-	for i := 1; i < len(f.subtree.Nodes); i++ {
-		require.NoError(t, padded.AddNode(f.subtree.Nodes[i].Hash, 0, 0))
-	}
-
-	require.NoError(t, padded.AddNode(f.subtree.Nodes[len(f.subtree.Nodes)-1].Hash, 0, 0))
-	require.Equal(t, *subtreeHash, *padded.RootHash())
-
-	paddedBytes, err := padded.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
-	require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, paddedBytes))
-
-	httpmock.ActivateNonDefault(util.HTTPClient())
-	t.Cleanup(httpmock.DeactivateAndReset)
-	httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
-
-	bestHeight := &blockchain.Mock{}
-	bestHeight.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
-
-	good := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-subtree"), DataHubURL: goodURL}
-	recovery := &peerSubtreeRecovery{server: &Server{
-		logger:           f.bv.logger,
-		settings:         f.bv.settings,
-		subtreeStore:     f.subtreeStore,
-		blockchainClient: bestHeight,
-		p2pClient:        &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{good}},
-	}}
-
-	require.NoError(t, recovery.fetchSubtree(ctx, f.block, subtreeHash, uint64(len(f.subtree.Nodes))))
-
-	stored, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck)
-	require.NoError(t, err)
-
-	got, err := subtreepkg.NewSubtreeFromBytes(stored)
-	require.NoError(t, err)
-	require.Equal(t, len(f.subtree.Nodes), got.Length(), "the peer's list replaced the one with a node too many")
 }
 
 // TestSubtreeNodeCount pins the node count a recovered subtree must have: every subtree but the

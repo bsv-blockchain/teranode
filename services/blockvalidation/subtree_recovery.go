@@ -8,6 +8,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 )
 
 // subtreeRecovery fetches a stored block's subtree files from peers when setMined finds them gone.
@@ -49,6 +50,50 @@ func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *mod
 	}
 
 	return nil
+}
+
+// dropWrongSubtreeLists deletes each of block's loaded subtrees that is only a peer's unvalidated
+// list (FileTypeSubtreeToCheck) and does not have the nodes txCount gives it. A list with its last
+// node repeated, or a zero node after it, has the same root, so the load accepted it. When it
+// deletes one it releases the loaded subtrees and returns a not-found error, so the caller fetches
+// the list again as for a missing file. A list it cannot judge is left as it is.
+func (u *BlockValidation) dropWrongSubtreeLists(ctx context.Context, block *model.Block, txCount uint64) error {
+	dropped := 0
+
+	for i, subtreeHash := range block.Subtrees {
+		nodes, err := subtreeNodeCount(txCount, len(block.Subtrees), i)
+		if err != nil || i >= len(block.SubtreeSlices) || block.SubtreeSlices[i] == nil || hasNodes(block.SubtreeSlices[i], nodes) {
+			continue
+		}
+
+		validated, err := u.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+		if err != nil {
+			return errors.NewStorageError("failed to check for subtree %s", subtreeHash.String(), err)
+		}
+
+		if validated {
+			continue
+		}
+
+		if err = u.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
+			return errors.NewStorageError("failed to delete subtree %s with the wrong nodes", subtreeHash.String(), err)
+		}
+
+		u.logger.Warnf("[setTxMined][%s] subtree %s held %d nodes or a zero node, the block needs %d nodes; deleted it to fetch it again", block.Hash().String(), subtreeHash.String(), block.SubtreeSlices[i].Length(), nodes)
+		dropped++
+	}
+
+	if dropped == 0 {
+		return nil
+	}
+
+	if err := block.ReleaseSubtreeNodes(nil); err != nil {
+		u.logger.Warnf("[setTxMined][%s] failed closing subtrees before fetching %d again: %v", block.Hash().String(), dropped, err)
+	}
+
+	block.TransactionCount = txCount
+
+	return errors.NewNotFoundError("%d subtrees of block %s held the wrong nodes", dropped, block.Hash().String())
 }
 
 // subtreeNodeCount is the number of nodes subtree index of a block with txCount transactions in
