@@ -920,18 +920,21 @@ func TestStoreQueue_AFailedStoreThatSettledBeforeTheReorgLookedFailsItWithADeadl
 	q := NewStoreQueue(1 << 40)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
 
-	req := chainRequest(t, 1)
-	req.Result = make(chan StoreResult, 1)
-	it := q.Push(req)
+	st := testQueueSubtree(t, 1)
+	it := stp.sendForAwait(st, func(req NewSubtreeRequest) *storeItem {
+		it := q.Push(req)
+		taken, _, ok := q.Take(t.Context())
+		require.True(t, ok)
 
-	taken, _, ok := q.Take(t.Context())
-	require.True(t, ok)
+		failed := StoreResult{Err: errors.NewStorageError("write failed")}
+		taken.Result <- failed
+		taken.SettledFunc()(failed)
 
-	failed := StoreResult{Err: errors.NewStorageError("write failed")}
-	taken.Result <- failed
-	taken.SettledFunc()(failed)
+		return it
+	})
 
-	require.Nil(t, q.entry(req.Subtree), "the lookup misses a request that settled")
+	require.Nil(t, q.entry(st), "the lookup misses a request that settled")
+	require.NotNil(t, it, "sendForAwait must retain the request after it settles")
 
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
