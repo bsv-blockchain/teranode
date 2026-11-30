@@ -814,6 +814,10 @@ func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash)
 		return ctx.Err()
 	}
 
+	if s.readBackWaits {
+		return s.Store.DeleteComplete(context.WithoutCancel(ctx), hash)
+	}
+
 	return s.Store.DeleteComplete(ctx, hash)
 }
 
@@ -826,8 +830,11 @@ func (s *failingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...field
 		return nil, s.readBackErr
 	}
 
-	if s.readBackWaits && len(f) == 1 {
-		<-ctx.Done()
+	if s.readBackWaits {
+		// Only the read-back sees the record's deadline, so a short one cannot fail the reads before it.
+		if len(f) == 1 {
+			<-ctx.Done()
+		}
 
 		return s.Store.Get(context.WithoutCancel(ctx), hash, f...)
 	}
