@@ -57,7 +57,7 @@ func TestStoreInvalidBlock_KeepsTheReservedBlockID(t *testing.T) {
 
 	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
 
-	bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation after its id was reserved")
+	require.NoError(t, bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation after its id was reserved"))
 
 	_, meta, err := blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
 	require.NoError(t, err, "storeInvalidBlock must have written the row")
@@ -93,7 +93,7 @@ func TestStoreInvalidBlock_WithoutReservedIDStillStores(t *testing.T) {
 
 	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
 
-	bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation before any id was reserved")
+	require.NoError(t, bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation before any id was reserved"))
 
 	_, meta, err := blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
 	require.NoError(t, err)
