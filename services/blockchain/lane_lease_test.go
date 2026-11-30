@@ -146,9 +146,14 @@ func TestServerLaneLeaseRefusesBadRequests(t *testing.T) {
 	_, err := tc.server.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: strings.Repeat("h", maxLaneHolderBytes+1)})
 	require.True(t, errors.Is(errors.UnwrapGRPC(err), errors.ErrInvalidArgument), "got %v", err)
 
-	// Only the seeder, which opens its lease through the store, may hold a seed's holder.
+	// Only the seeder, which opens its lease through the store, may hold a seed's holder; the
+	// refusal comes before the store hands out any grant.
 	_, err = tc.server.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: lane.SeedHolderPrefix + "host"})
 	require.True(t, errors.Is(errors.UnwrapGRPC(err), errors.ErrInvalidArgument), "got %v", err)
+
+	_, handedOut, err := tc.server.store.LaneGrantAtOrAbove(ctx, 0)
+	require.NoError(t, err)
+	require.False(t, handedOut)
 
 	_, err = tc.server.RenewLaneLease(ctx, &blockchain_api.RenewLaneLeaseRequest{LeaseId: []byte{1, 2, 3}})
 	require.True(t, errors.Is(errors.UnwrapGRPC(err), errors.ErrInvalidArgument), "got %v", err)
