@@ -2,6 +2,7 @@ package testhelpers
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -135,9 +136,14 @@ func TestNewStack_InvalidBlocksTopicCapturesTheRealProducer(t *testing.T) {
 
 	t.Cleanup(func() { _ = producer.Stop() })
 
-	ch <- &kafka.Message{Key: []byte("hash"), Value: []byte("reason")}
+	const published = 10
+	for i := 0; i < published; i++ {
+		ch <- &kafka.Message{Key: []byte(fmt.Sprintf("hash%d", i)), Value: []byte("reason")}
+	}
 
-	msgs := s.InvalidBlocks.WaitFor(t, 1, 5*time.Second)
-	require.Equal(t, []byte("hash"), msgs[0].Key)
-	require.Equal(t, []byte("reason"), msgs[0].Value)
+	msgs := s.InvalidBlocks.WaitFor(t, published, 5*time.Second)
+	for i, msg := range msgs {
+		require.Equal(t, []byte(fmt.Sprintf("hash%d", i)), msg.Key)
+		require.Equal(t, []byte("reason"), msg.Value)
+	}
 }

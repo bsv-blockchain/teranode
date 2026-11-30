@@ -275,9 +275,12 @@ func (c *KafkaCapture) Cleanup(inmemorykafka.ConsumerGroupSession) error { retur
 
 // ConsumeClaim implements inmemorykafka.ConsumerGroupHandler.
 func (c *KafkaCapture) ConsumeClaim(session inmemorykafka.ConsumerGroupSession, claim inmemorykafka.ConsumerGroupClaim) error {
+	// Messages starts a new reader of the topic on every call, so take the channel once.
+	messages := claim.Messages()
+
 	for {
 		select {
-		case msg, ok := <-claim.Messages():
+		case msg, ok := <-messages:
 			if !ok {
 				return nil
 			}
