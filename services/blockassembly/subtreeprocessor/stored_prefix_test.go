@@ -890,9 +890,16 @@ func TestStoredPrefixWatch_ARefusedResendWithAStoreQueueLeavesNoPin(t *testing.T
 	// the build's own request for it waits in the queue, which nobody takes from
 	require.True(t, q.queued(st))
 
-	before := len(stp.storagePins.Pinned())
+	pins := func() int {
+		stp.storagePins.mu.Lock()
+		defer stp.storagePins.mu.Unlock()
+
+		return stp.storagePins.n[st]
+	}
+
+	before := pins()
 
 	set.Finish(chainRoot(stp, 1), StoreResult{Err: errors.NewStorageError("x")}, false)
 	require.False(t, stp.sendChainedSubtreeAgain(1, chainRoot(stp, 1), time.Now()))
-	require.Len(t, stp.storagePins.Pinned(), before, "the refused re-send left its subtree pinned")
+	require.Equal(t, before, pins(), "the refused re-send left its subtree pinned")
 }
