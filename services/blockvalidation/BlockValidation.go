@@ -2058,10 +2058,13 @@ func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, er
 }
 
 // runOncePerBlock ensures validation runs only once per block.
-// If another goroutine is already validating, it waits and returns that result.
-// validationResultGrace is how long a finished validation's result stays published for
-// concurrent arrivals of the same block before runOncePerBlock drops the entry. Any re-entry
-// inside this window is answered from the stored result instead of re-validating.
+// Another caller waits; if the finished attempt's result is caller-specific
+// (isCallerSpecificResult) and this caller's context is still active, this caller validates the
+// block, otherwise it returns the finished attempt's result.
+// validationResultGrace is how long a finished validation's result that is not caller-specific
+// stays published for concurrent arrivals of the same block before runOncePerBlock drops the
+// entry, and a re-entry in that window is answered from it. A caller-specific result is dropped
+// once the attempt has settled.
 const validationResultGrace = 100 * time.Millisecond
 
 // revalidateFromScratchDelay is how long a not-yet-stored block waits before being queued for
@@ -2170,8 +2173,9 @@ func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainh
 
 // isCallerSpecificResult reports whether a validation result describes the attempt that produced
 // it rather than the block: its context was cancelled or ran out, locally or across gRPC, or it
-// was turned back because another validation held the block's write gate. Such a result is never
-// handed to another caller of runOncePerBlock.
+// was turned back because another validation held the block's write gate. A caller of
+// runOncePerBlock whose context is still active is not given such a result; a caller whose own
+// context has ended still receives it.
 func isCallerSpecificResult(err error) bool {
 	if err == nil {
 		return false
@@ -2186,8 +2190,9 @@ func isCallerSpecificResult(err error) bool {
 }
 
 // takeOverValidation replaces a finished attempt's entry with next, so the caller runs the
-// validation itself. When another caller has already replaced or dropped that entry, the one now
-// present is returned with took false, and the caller waits on it instead.
+// validation itself. When another caller has replaced the entry, that entry is returned with took
+// false and the caller waits on it. When the entry is already gone, next is inserted and took is
+// true, unless a newer attempt landed first, in which case that attempt is returned with took false.
 func (u *BlockValidation) takeOverValidation(hash chainhash.Hash, finished, next *validationResult) (current *validationResult, took bool) {
 	u.validatingMu.Lock()
 	defer u.validatingMu.Unlock()
