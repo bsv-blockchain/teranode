@@ -36,8 +36,8 @@ import (
 // lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
-// to them. A sampled transaction of today's pool the window did not read, created before the cap
-// block, counts as capped.
+// to them. A sampled transaction of today's pool the window did not read counts as capped when it
+// was created more than laneRestartMargin before the cap block, and as not read otherwise.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
@@ -119,7 +119,7 @@ const (
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
 	// laneSampleTodayCapped: in today's pool and below its lane's cap grant, or not read and created
-	// before the cap block, which the window drops by design.
+	// more than laneRestartMargin before the cap block, which the window drops by design.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"
