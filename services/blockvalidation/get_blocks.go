@@ -601,7 +601,16 @@ func (u *Server) fetchAndStoreSubtreeWith(ctx context.Context, block *model.Bloc
 			return nil, errors.NewProcessingError("[catchup:fetchAndStoreSubtree] Failed to deserialize existing subtree for %s", subtreeHash.String(), err)
 		}
 
-		return subtree, nil
+		if fetch.nodes == 0 || hasNodes(subtree, fetch.nodes) {
+			return subtree, nil
+		}
+
+		// Another writer stored a list with the right root and the wrong nodes: drop it and fetch.
+		_ = subtree.Close()
+
+		if err = u.subtreeStore.Del(ctx, subtreeHash[:], localFileType); err != nil {
+			return nil, errors.NewStorageError("[catchup:fetchAndStoreSubtree] failed to delete subtree %s with the wrong nodes", subtreeHash.String(), err)
+		}
 	}
 
 	// Fetch subtree from peer
