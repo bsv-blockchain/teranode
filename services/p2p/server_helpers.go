@@ -100,13 +100,20 @@ func (s *Server) handleBlockTopic(ctx context.Context, m []byte, fromID string) 
 			return
 		}
 	} else {
+		// validateFields proved the hash is bounded hex but not that it is
+		// full length, and a block announcement without a usable hash is a
+		// malformed protocol-format field: charge it here. Every other
+		// rejection comes from sanitizeAdvertisedTip, which charges an
+		// implausible height itself, so the caller must not score again.
+		if len(blockMessage.Hash) != chainhash.MaxHashStringSize {
+			s.logger.Warnf("[handleBlockTopic] rejecting block announcement from peer %s: block hash length %d, expected %d", fromID, len(blockMessage.Hash), chainhash.MaxHashStringSize)
+			s.addProtocolViolation(fromID)
+			return
+		}
+
 		var ok bool
 		heights, hash, ok = s.sanitizeAdvertisedTip(blockMessage.PeerID, blockMessage.Height, blockMessage.Hash, s.getLocalHeight(ctx))
 		if !ok {
-			// validateFields already proved the hash is bounded hex, so the
-			// only way to get here is a missing or short hash: a malformed
-			// protocol-format field, scored like any other.
-			s.addProtocolViolation(fromID)
 			return
 		}
 	}

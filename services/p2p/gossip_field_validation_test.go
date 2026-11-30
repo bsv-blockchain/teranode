@@ -533,7 +533,8 @@ func TestHandleBlockTopic_ShortHashRejectedAndScored(t *testing.T) {
 
 	requireNoNotification(t, server, "block message with short hash must not reach WebSocket clients")
 	assertNoMessageTimeAdvance(t, reg, remotePeerID.String(), baseline, "short-hash block message must not advance LastMessageTime")
-	require.Positive(t, banScore(), "short hash must be scored as a protocol violation")
+	require.Equal(t, blockchain.DefaultBanConfig().ReasonPoints[ReasonProtocolViolation], banScore(),
+		"short hash must be scored as exactly one protocol violation")
 }
 
 // The subtree hash is mandatory: an empty one used to decode to the all-zero

@@ -1316,6 +1316,7 @@ func TestHandleBlockTopic_RejectsImplausibleAdvertisedHeight(t *testing.T) {
 		ClientName: "client/1.0",
 		Hash:       chainhash.HashH([]byte("implausible block")).String(),
 		Height:     maxPlausibleAdvertisedHeight + 1,
+		DataHubURL: "http://example.com:8090",
 	})
 	require.NoError(t, err)
 
@@ -1335,7 +1336,8 @@ func TestHandleBlockTopic_RejectsImplausibleAdvertisedHeight(t *testing.T) {
 
 	got, ok := reg.Get(remote.String())
 	require.True(t, ok)
-	require.Positive(t, got.BanScore, "the announcing peer must be charged a protocol violation")
+	require.Equal(t, blockchain.DefaultBanConfig().ReasonPoints[ReasonProtocolViolation], got.BanScore,
+		"the announcing peer must be charged exactly one protocol violation")
 	require.Zero(t, got.Height, "the implausible claim must not reach the sync height")
 	require.Zero(t, got.AdvertisedHeight, "the implausible claim must not reach the displayed height")
 }
