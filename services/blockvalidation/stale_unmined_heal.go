@@ -42,6 +42,7 @@ type staleHealReport struct {
 	subtreesNoFile int // subtrees of those blocks neither local nor served by a peer
 	failed         int // proven and eligible, but the delete or its read-back failed
 	awaitingFetch  int // not proven locally, in a block with a subtree file missing, left for a fetch
+	removeFailed   int // healed, but block assembly was not told to drop the transaction
 }
 
 // staleHealState holds what the local pass could not prove, until catch-up first has a peer to fetch
@@ -170,8 +171,8 @@ func (u *BlockValidation) logStaleHealReport(pass string, report staleHealReport
 		return
 	}
 
-	u.logger.Infof("[staleUnminedHeal] %s: old unmined records%s: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer",
-		pass, scope, report.candidates, report.heights, report.healed, report.notProven, report.kept, report.failed, report.awaitingFetch, report.subtreesNoFile)
+	u.logger.Infof("[staleUnminedHeal] %s: old unmined records%s: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer, %d deleted but not taken out of block assembly",
+		pass, scope, report.candidates, report.heights, report.healed, report.notProven, report.kept, report.failed, report.awaitingFetch, report.subtreesNoFile, report.removeFailed)
 }
 
 func sortedHeights(byHeight map[uint32][]staleCandidate) []uint32 {
@@ -519,6 +520,8 @@ func (u *BlockValidation) deleteProvenStaleRecord(ctx context.Context, hash *cha
 	}
 
 	if err = u.blockAssemblyClient.RemoveTx(ctx, hash); err != nil {
+		report.removeFailed++
+
 		u.logger.Warnf("[staleUnminedHeal] failed to take %s out of block assembly: %v", hash.String(), err)
 	}
 }

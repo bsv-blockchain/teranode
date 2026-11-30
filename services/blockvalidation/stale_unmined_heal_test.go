@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -668,7 +669,9 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 		recordTimeout time.Duration
 		wantFailed    int
 		wantHealed    int
-		wantRemovals  []string
+		// wantRemoveFailed counts healed records block assembly was not told to drop.
+		wantRemoveFailed int
+		wantRemovals     []string
 	}{
 		{
 			name: "the delete fails",
@@ -709,11 +712,12 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 			wantFailed: 1,
 		},
 		{
-			name:         "block assembly fails to remove the transaction",
-			store:        func(s utxostore.Store) utxostore.Store { return s },
-			removeTxErr:  errors.NewServiceError("down"),
-			wantHealed:   1,
-			wantRemovals: []string{"stale"},
+			name:             "block assembly fails to remove the transaction",
+			store:            func(s utxostore.Store) utxostore.Store { return s },
+			removeTxErr:      errors.NewServiceError("down"),
+			wantHealed:       1,
+			wantRemoveFailed: 1,
+			wantRemovals:     []string{"stale"},
 		},
 	}
 
@@ -744,6 +748,7 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.wantFailed, report.failed)
 			require.Equal(t, tt.wantHealed, report.healed)
+			require.Equal(t, tt.wantRemoveFailed, report.removeFailed)
 		})
 	}
 }
@@ -900,6 +905,64 @@ func TestCatchup_StartsThePendingStaleHeal(t *testing.T) {
 
 	<-bv.staleHeal.done
 	require.False(t, w.present(t, "stale"))
+}
+
+// TestServerInit_StartsTheStaleHealInTheBackground pins that Init starts the heal and does not wait
+// for it: the heal is held at its first chain read until Init has returned.
+func TestServerInit_StartsTheStaleHealInTheBackground(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := newStaleHealWorld(t, true)
+	gate := &staleHealGatedChain{ClientI: w.f.bv.blockchainClient, entered: make(chan struct{}), release: make(chan struct{})}
+	w.f.bv.blockchainClient = gate
+	w.f.bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")
+
+	server, _, _ := newProcessBlockFoundHarness(ctx, t)
+	server.blockValidation = w.f.bv
+
+	initDone := make(chan error, 1)
+	go func() { initDone <- server.Init(ctx) }()
+
+	select {
+	case err := <-initDone:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		close(gate.release)
+		t.Fatal("Init waited for the heal")
+	}
+
+	select {
+	case <-gate.entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Init did not start the heal")
+	}
+
+	close(gate.release)
+
+	require.Eventually(t, func() bool {
+		w.f.bv.staleHeal.mu.Lock()
+		defer w.f.bv.staleHeal.mu.Unlock()
+
+		return w.f.bv.staleHeal.localDone
+	}, 30*time.Second, 10*time.Millisecond)
+	require.False(t, w.present(t, "stale"))
+}
+
+// staleHealGatedChain holds GetBestHeightAndTime, the heal's first chain read, until release is closed.
+type staleHealGatedChain struct {
+	blockchain.ClientI
+
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *staleHealGatedChain) GetBestHeightAndTime(ctx context.Context) (uint32, uint32, error) {
+	c.once.Do(func() { close(c.entered) })
+	<-c.release
+
+	return c.ClientI.GetBestHeightAndTime(ctx)
 }
 
 func TestRunStaleUnminedHeal_NeverPanicsOutOfTheNode(t *testing.T) {
