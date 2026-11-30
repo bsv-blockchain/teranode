@@ -118,8 +118,8 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 
 // recoverBlockLaneRows builds the rows of the stored block hash from the positions its records
 // hold and inserts them. It reads one subtree at a time, and writes nothing unless every
-// transaction besides the coinbase has a record. A record without a position is left out and
-// counted, as quick validation leaves it out.
+// transaction besides the coinbase has a record. A record without a position is left out, and
+// counted when the rows go in; a block left without rows counts none.
 func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainhash.Hash) (string, error) {
 	block, err := u.blockchainClient.GetBlock(ctx, hash)
 	if err != nil {
