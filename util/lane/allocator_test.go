@@ -756,11 +756,9 @@ func maxTime(a, b time.Time) time.Time {
 	return b
 }
 
-// No take waits on a grant request in steady running: at 40 a second for fifteen minutes, past the
-// old two-minute age many times; at 100,000 a second; and at 1.3M a second over 13 holders sharing
-// one hand-out lock; with round trips of 1, 50 and 500 ms and a service pause shorter than half a
-// grant. A burst from idle waits only where G / (2L) says it can, for at most two round trips: one
-// when a plain renewal is in flight ahead of the grant request.
+// No take waits on a grant request in steady running, at 40/s, 100k/s and 1.3M/s, with round trips
+// of 1, 50 and 500 ms. A burst from idle waits only where G / (2L) says it can, for at most two round
+// trips.
 func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -1585,12 +1583,9 @@ func (m *allocModel) want() bool {
 	return m.leased && !m.hasSpare && (m.next == 0 || m.next > m.cur.Last || m.next-m.cur.First >= (m.cur.Len()+1)/2)
 }
 
-// TestAllocatorKeepsItsInvariants drives seeded random sequences of takes, returns, clock steps and
-// loop turns with every kind of answer from the service: a grant, a slow reply, an error, a lost
-// reply, a closed lease, a grant the allocator must refuse, a renewal without the grant asked for,
-// and takes while a request is in flight. The test turns the loop itself, so the seed fixes every
-// interleaving. It checks each answer and each request against a model kept from the rules, and
-// then the invariants, the two-grant ordering block assembly's restart relies on among them.
+// Seeded random takes, returns and service answers (lost, slow, refused, closed) keep the allocator
+// in step with a model of its rules and keep the two-grant ordering block assembly's restart relies
+// on. The test turns the loop itself, so the seed fixes every interleaving.
 func TestAllocatorKeepsItsInvariants(t *testing.T) {
 	for seed := uint64(1); seed <= 60; seed++ {
 		runAllocModel(t, seed, 400)
