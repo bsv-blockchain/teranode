@@ -2001,7 +2001,8 @@ func TestCloseStaleLaneLeasesNeverDeadlocks(t *testing.T) {
 
 			go func() { secondErr <- tc.second(ctx, s) }()
 
-			// The second sweep finds F fresh, so it locks Y and then waits for the sweep at X.
+			// Without the hand-out lock the second sweep finds F fresh, locks Y and waits for the sweep at
+			// X, closing the cycle. With it, the second waits for that lock and holds no row.
 			laneLeaseBlockedBy(ctx, t, s, sweepPid)
 			require.NoError(t, k2.Rollback())
 
