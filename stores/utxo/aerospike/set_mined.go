@@ -890,7 +890,7 @@ const (
 	maxClearRangesPerPiece = 50
 	// maxClearErrorBytes bounds the record names a clear error, or one warning
 	// line of its overflow, carries: pieces stop once the next would pass it.
-	// The message's fixed text comes on top, and a piece is at most about 1 KiB.
+	// The message's fixed text comes on top.
 	maxClearErrorBytes = 16 << 10
 )
 
