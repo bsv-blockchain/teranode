@@ -1,12 +1,15 @@
 package blockvalidation
 
 import (
+	"bufio"
 	"context"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
@@ -32,8 +35,10 @@ const (
 	// laneRecoverNoPositions: the block's first transactions hold no lane position, as records
 	// stored before shadow do, so it stays without rows.
 	laneRecoverNoPositions = "no_positions"
-	// laneRecoverMissing: a transaction of the block has no record, so its rows would leave it
-	// out, and the insert-only map would then refuse the complete rows for good.
+	// laneRecoverMissing: a transaction of the block has no record, so the block's records are not
+	// all written. Rows built then would be short, and the insert-only map would keep them short
+	// for good. A record without a position is different: it never gains one, and quick validation
+	// leaves it out of the rows too.
 	laneRecoverMissing = "missing_records"
 	// laneRecoverFailed: a read or the insert failed.
 	laneRecoverFailed = "failed"
@@ -104,37 +109,22 @@ func (u *BlockValidation) recoverLaneRows(ctx context.Context) map[string]int {
 }
 
 // recoverBlockLaneRows builds the rows of the stored block hash from the positions its records
-// hold and inserts them. It writes nothing unless every transaction besides the coinbase has a
-// record.
+// hold and inserts them. It reads one subtree at a time, and writes nothing unless every
+// transaction besides the coinbase has a record. A record without a position is left out and
+// counted, as quick validation leaves it out.
 func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainhash.Hash) (string, error) {
 	block, err := u.blockchainClient.GetBlock(ctx, hash)
 	if err != nil {
 		return laneRecoverFailed, err
 	}
 
-	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
-	if err != nil {
-		return laneRecoverFailed, err
-	}
-
-	defer func() {
-		if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
-			u.logger.Warnf("[recoverLaneRows][%s] failed closing subtrees: %v", hash.String(), releaseErr)
-		}
-	}()
-
 	q := &quickLanePositions{pending: map[uint8][]uint64{}, lanes: lane.LaneBitmaps{}}
 	read := 0
 
-	for i, st := range subtrees {
-		hashes := make([]*chainhash.Hash, 0, len(st.Nodes))
-
-		for j := range st.Nodes {
-			if i == 0 && j == 0 && st.Nodes[j].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-				continue
-			}
-
-			hashes = append(hashes, &st.Nodes[j].Hash)
+	for i, subtreeHash := range block.Subtrees {
+		hashes, err := u.subtreeTxHashes(ctx, subtreeHash, i == 0)
+		if err != nil {
+			return laneRecoverFailed, err
 		}
 
 		u.readLanePositions(ctx, q, hashes, true)
@@ -161,6 +151,7 @@ func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainh
 
 	q.mu.Lock()
 	q.flushLocked()
+	unpositioned := q.unpositioned
 	q.mu.Unlock()
 
 	rows, err := lane.BuildBlockRows([]lane.LaneBitmaps{q.lanes})
@@ -172,9 +163,48 @@ func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainh
 		return laneRecoverNoPositions, nil
 	}
 
+	lane.CountTxsWithoutPosition(laneQuickValidationService, unpositioned)
+	u.checkLaneRowCount(block, rows.Members, 0)
+
 	if err = u.blockchainClient.InsertLaneMapRows(ctx, hash, rows.Rows); err != nil {
 		return laneRecoverFailed, err
 	}
 
 	return laneRecoverInserted, nil
+}
+
+// subtreeTxHashes reads the subtree subtreeHash, the validated file first and the to-check file if
+// there is none, and returns its transaction hashes, less the coinbase placeholder when first.
+func (u *BlockValidation) subtreeTxHashes(ctx context.Context, subtreeHash *chainhash.Hash, first bool) ([]*chainhash.Hash, error) {
+	reader, err := u.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+	if errors.Is(err, errors.ErrNotFound) {
+		reader, err = u.subtreeStore.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck)
+	}
+
+	if err != nil {
+		return nil, errors.NewStorageError("reading subtree %s", subtreeHash.String(), err)
+	}
+
+	defer func() { _ = reader.Close() }()
+
+	st := &subtreepkg.Subtree{}
+	if err = st.DeserializeFromReader(bufio.NewReader(reader)); err != nil {
+		return nil, errors.NewStorageError("reading subtree %s", subtreeHash.String(), err)
+	}
+
+	if err = model.ValidateSubtreeMatchesKey(st, subtreeHash); err != nil {
+		return nil, errors.NewStorageError("subtree %s", subtreeHash.String(), err)
+	}
+
+	hashes := make([]*chainhash.Hash, 0, len(st.Nodes))
+
+	for j := range st.Nodes {
+		if first && j == 0 && st.Nodes[j].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
+		}
+
+		hashes = append(hashes, &st.Nodes[j].Hash)
+	}
+
+	return hashes, nil
 }

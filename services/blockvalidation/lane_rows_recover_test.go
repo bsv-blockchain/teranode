@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net/url"
 	"slices"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -38,19 +40,21 @@ import (
 func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 	cases := []struct {
 		name string
-		// reads is how many reads of record positions the start-up pass makes.
-		reads int32
+		// reads is how many reads of record positions the start-up pass makes, and subtreeReads how
+		// many subtree files it reads.
+		reads, subtreeReads int32
 		// kill runs quick validation of f.block up to the kill.
 		kill func(t *testing.T, f quickLaneCommitFixture)
 		// next, when set, wraps the next process's UTXO store.
-		next func(store utxo.Store) utxo.Store
+		next func(f quickLaneCommitFixture, store utxo.Store) utxo.Store
 		// after, when set, runs in the next process after the start-up pass.
 		after func(t *testing.T, f quickLaneCommitFixture, bv *BlockValidation)
 		check func(t *testing.T, f quickLaneCommitFixture, got laneRecoverResult)
 	}{
 		{
-			name:  "killed at the late insert, after a redo",
-			reads: 2,
+			name:         "killed at the late insert, after a redo",
+			reads:        2,
+			subtreeReads: 2,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, 1)
 				storeByFullValidation(t, f)
@@ -65,8 +69,9 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 			check: requireRecoveredRows,
 		},
 		{
-			name:  "killed before the commit, the block stored by another route",
-			reads: 2,
+			name:         "killed before the commit, the block stored by another route",
+			reads:        2,
+			subtreeReads: 2,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				storeByFullValidation(t, f)
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
@@ -74,8 +79,9 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 			check: requireRecoveredRows,
 		},
 		{
-			name:  "killed before the store, then redone",
-			reads: 0,
+			name:         "killed before the store, then redone",
+			reads:        0,
+			subtreeReads: 0,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, 1)
 			},
@@ -89,8 +95,9 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 			},
 		},
 		{
-			name:  "a transaction without a record leaves the block without rows",
-			reads: 2,
+			name:         "a transaction without a record leaves the block without rows",
+			reads:        2,
+			subtreeReads: 2,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				storeByFullValidation(t, f)
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
@@ -102,25 +109,43 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 			},
 		},
 		{
-			name:  "records without positions are read no further than the first subtree",
-			reads: 1,
+			name:         "records without positions are read no further than the first subtree",
+			reads:        1,
+			subtreeReads: 1,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				storeByFullValidation(t, f)
 			},
-			next: func(store utxo.Store) utxo.Store { return decorateFailingStore{Store: store} },
+			next: func(_ quickLaneCommitFixture, store utxo.Store) utxo.Store { return decorateFailingStore{Store: store} },
 			check: func(t *testing.T, _ quickLaneCommitFixture, got laneRecoverResult) {
 				require.Equal(t, map[string]int{laneRecoverNoPositions: 1}, got.outcomes)
 				require.Empty(t, got.rows)
 			},
 		},
 		{
-			name:  "a failed read leaves the block without rows",
-			reads: 1,
+			name:         "a record without a position is left out and counted",
+			reads:        2,
+			subtreeReads: 2,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				storeByFullValidation(t, f)
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 			},
-			next: func(store utxo.Store) utxo.Store {
+			next: func(f quickLaneCommitFixture, store utxo.Store) utxo.Store {
+				return &noPositionStore{Store: store, hash: *f.txs[4].TxIDChainHash()}
+			},
+			check: func(t *testing.T, f quickLaneCommitFixture, got laneRecoverResult) {
+				require.Equal(t, map[string]int{laneRecoverInserted: 1}, got.outcomes)
+				require.Equal(t, rowsOf(t, distinctPositions(t, f)[:4]), got.rows, "every record but the one without a position")
+			},
+		},
+		{
+			name:         "a failed read leaves the block without rows",
+			reads:        1,
+			subtreeReads: 1,
+			kill: func(t *testing.T, f quickLaneCommitFixture) {
+				storeByFullValidation(t, f)
+				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+			},
+			next: func(_ quickLaneCommitFixture, store utxo.Store) utxo.Store {
 				return decorateFailingStore{Store: store, whole: errors.NewStorageError("decorate failed")}
 			},
 			check: func(t *testing.T, _ quickLaneCommitFixture, got laneRecoverResult) {
@@ -129,8 +154,9 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 			},
 		},
 		{
-			name:  "a block stored with its rows is not read",
-			reads: 0,
+			name:         "a block stored with its rows is not read",
+			reads:        0,
+			subtreeReads: 0,
 			kill: func(t *testing.T, f quickLaneCommitFixture) {
 				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.commitBlock(attempt, f.block, "", "test"))
@@ -156,16 +182,26 @@ func TestRecoverLaneRowsAfterAKill(t *testing.T) {
 				// The next process: nothing in memory, the same stores.
 				var inner utxo.Store = f.store
 				if c.next != nil {
-					inner = c.next(inner)
+					inner = c.next(f, inner)
 				}
 
 				store := &decorateCountingStore{Store: inner}
+				subtrees := &subtreeReadCountingStore{Store: f.bv.subtreeStore}
 				next := newQuickTestBlockValidation(t, f.bv.settings, store)
-				next.blockchainClient, next.subtreeStore = f.client, f.bv.subtreeStore
+				next.blockchainClient, next.subtreeStore = f.client, subtrees
 
+				withoutPosition := laneTxsWithoutPosition(t)
 				outcomes := next.recoverLaneRows(context.Background())
 
 				require.Equal(t, c.reads, store.calls.Load(), "reads of record positions")
+				require.Equal(t, c.subtreeReads, subtrees.reads.Load(), "subtree files read")
+
+				wantWithout := 0.0
+				if c.name == "a record without a position is left out and counted" {
+					wantWithout = 1
+				}
+
+				require.Equal(t, withoutPosition+wantWithout, laneTxsWithoutPosition(t), "records counted without a position")
 				require.Equal(t, takes, f.source.next.Load(), "the start-up pass takes no position")
 				require.Equal(t, positions, recordPositions(t, f), "no record's position changes")
 
@@ -472,4 +508,36 @@ func BenchmarkRecoverLaneRows(b *testing.B) {
 
 		require.Equal(b, b.N, inserts.inserts)
 	})
+}
+
+// noPositionStore answers the position read of hash as a record without one.
+type noPositionStore struct {
+	utxo.Store
+	hash chainhash.Hash
+}
+
+func (s *noPositionStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	for _, it := range items {
+		if it.Data != nil && it.Hash == s.hash {
+			it.Data.LanePosition = lane.None
+		}
+	}
+
+	return nil
+}
+
+// subtreeReadCountingStore counts the subtree files read from it.
+type subtreeReadCountingStore struct {
+	blob.Store
+	reads atomic.Int32
+}
+
+func (s *subtreeReadCountingStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) (io.ReadCloser, error) {
+	s.reads.Add(1)
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }
