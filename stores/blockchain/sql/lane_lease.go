@@ -185,7 +185,8 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 		if n, err := res.RowsAffected(); err != nil {
 			return errors.NewStorageError("could not renew the lane lease", err)
 		} else if n == 0 {
-			closed = true
+			// An earlier attempt of this call that rolled back wrote nothing, so keep nothing it set.
+			grant, granted, recorded, closed = lane.Grant{}, false, false, true
 			return nil
 		}
 

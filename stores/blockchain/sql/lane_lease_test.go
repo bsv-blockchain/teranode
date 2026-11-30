@@ -289,43 +289,66 @@ func TestRenewLaneLeaseAppendsWhenNothingIsRepeated(t *testing.T) {
 }
 
 // RetryTx running a grant request again after a commit whose reply was lost returns one grant and
-// leaves one new hand-out row.
+// leaves one new hand-out row. After a commit that rolled back and a close, it returns only the close.
 func TestRenewLaneLeaseRetryAfterALostCommitReturnsOneGrant(t *testing.T) {
-	runLaneHandoutTests(t, "lost commit", func(t *testing.T, s *SQL) {
-		// Postgres retries are off unless postgres_retryEnabled is set; this is the retrying case.
-		s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
+	for _, tc := range []struct {
+		name string
+		// first ends the first attempt's transaction and does what happens before the retry.
+		first  func(t *testing.T, s *SQL, tx *sql.Tx, l uint8)
+		closed bool
+		rows   int
+	}{
+		{"lost commit", func(t *testing.T, _ *SQL, tx *sql.Tx, _ uint8) { require.NoError(t, tx.Commit()) }, false, 2},
+		{"rolled back, then closed", func(t *testing.T, s *SQL, tx *sql.Tx, l uint8) {
+			require.NoError(t, tx.Rollback())
 
-		id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
-		require.NoError(t, err)
+			_, err := s.db.ExecContext(t.Context(), `UPDATE lane_lease SET closed_at = renewed_at WHERE lane = $1`, int(l))
+			require.NoError(t, err)
+		}, true, 1},
+	} {
+		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
+			// Postgres retries are off unless postgres_retryEnabled is set; this is the retrying case.
+			s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
 
-		attempts := 0
-		renewLeaseAttemptHook = func(tx *sql.Tx) error {
-			attempts++
-			if attempts > 1 {
-				return nil
+			id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
+			require.NoError(t, err)
+
+			attempts := 0
+			renewLeaseAttemptHook = func(tx *sql.Tx) error {
+				attempts++
+				if attempts > 1 {
+					return nil
+				}
+
+				tc.first(t, s, tx, g.Lane)
+
+				return errors.NewServiceError("connection reset by peer")
 			}
 
-			require.NoError(t, tx.Commit())
+			defer func() { renewLeaseAttemptHook = nil }()
 
-			return errors.NewServiceError("connection reset by peer")
-		}
+			r := leaseRenew(id, g)
+			r.WantGrant, r.CurrentLast = true, g.Last
 
-		defer func() { renewLeaseAttemptHook = nil }()
+			got, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
+			require.NoError(t, err)
+			require.Equal(t, tc.closed, closed)
+			require.Equal(t, !tc.closed, granted)
+			require.Equal(t, !tc.closed, recorded, "the row is this call's, though the retry found it already written")
+			require.Equal(t, tc.rows, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)), "the retry added no row")
 
-		r := leaseRenew(id, g)
-		r.WantGrant, r.CurrentLast = true, g.Last
+			if tc.closed {
+				// The test closed the lease without its close row, so the invariants do not hold.
+				require.Equal(t, lane.Grant{}, got, "nothing from the attempt that rolled back")
 
-		got, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
-		require.NoError(t, err)
-		require.True(t, granted)
-		require.True(t, recorded, "the row is this call's, though the retry found it already written")
-		require.False(t, closed)
-		require.Equal(t, 2, attempts, "the lost commit must be retried")
-		require.Equal(t, g.Last+1, got.First)
-		require.Equal(t, 2, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)), "the retry added no row")
+				return
+			}
 
-		checkLaneInvariants(t, s)
-	})
+			require.Equal(t, 2, attempts, "the lost commit must be retried")
+			require.Equal(t, g.Last+1, got.First)
+			checkLaneInvariants(t, s)
+		})
+	}
 }
 
 // A repeat never returns another lease's hand-out, nor one from before the lease system, even when
