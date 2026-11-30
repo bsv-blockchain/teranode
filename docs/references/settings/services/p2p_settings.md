@@ -259,6 +259,10 @@ block/subtree fetches alike - resolves the hostname and checks each address:
   hostname that resolves to a private address is treated exactly like a private IP literal.
   Nodes that peer over a private network, such as Kubernetes clusters using
   `svc.cluster.local` DataHub URLs or multi-node compose stacks, must set it to `true`.
+- The other special-purpose ranges the static check rejects (benchmarking, documentation,
+  reserved, multicast, the IPv6 transition, site-local, ORCHID and SRv6 SID ranges) are not
+  refused at connection time. They are blocked for literal-IP URLs only: a hostname that
+  resolves into one of them is dialled.
 - With the setting `true`, a hostname that resolved to a public address within the last ten
   minutes may not resolve to a private one, and an answer mixing public and private addresses
   is refused. This stops a peer's DNS rebinding a public name onto an internal service

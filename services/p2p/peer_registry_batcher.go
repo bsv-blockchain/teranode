@@ -452,7 +452,9 @@ func (b *peerRegistryBatcher) flush(ctx context.Context, final bool) {
 		// Once the budget is spent, put every remaining update back rather
 		// than dropping it: the entries were already swapped out of b.pending,
 		// so returning here would lose them. requeue honours tombstones and
-		// the pending cap, and newer observations win on merge.
+		// the pending cap. The merge with any newer observation follows
+		// merge()'s rules, so a requeued snapshot's higher advertised tip can
+		// win over a newer, lower one (a reorg) until the peer's next message.
 		if !timedOut && ctx.Err() != nil {
 			timedOut = true
 		}
@@ -680,9 +682,9 @@ func (b *peerRegistryBatcher) requeue(peerID string, u *pendingPeerUpdate) bool 
 		existing = &pendingPeerUpdate{}
 		b.pending[peerID] = existing
 	}
-	// Merge the failed batch under the newer observations: existing wins on
-	// conflicts, which merge() achieves by folding existing into the old
-	// update last.
+	// Fold existing into the failed batch last, so its fields win where
+	// merge() takes the latest value. Heights are not one of them: merge()
+	// keeps the highest advertised tip from either side.
 	merged := &pendingPeerUpdate{}
 	merged.merge(u)
 	merged.merge(existing)

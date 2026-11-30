@@ -611,10 +611,13 @@ func isLocalhostHostname(hostname string) bool {
 // - Any other non-global-unicast or IANA special-purpose address (see isUnsafeIP)
 //
 // This is a cheap static pre-filter only: it deliberately performs no DNS resolution, since
-// that would let a peer trigger a blocking lookup per announcement. A hostname that resolves
-// to an internal address therefore passes here and is stopped at connection time instead -
-// by the peer health check probe client and by the shared
-// block/subtree fetch client (util.NewSSRFSafeDialContext).
+// that would let a peer trigger a blocking lookup per announcement, so a hostname passes here
+// whatever it resolves to. At connection time the peer health check probe client and the
+// shared block/subtree fetch client (util.NewSSRFSafeDialContext with
+// util.DefaultSSRFDialPolicy) refuse loopback, link-local and unspecified addresses, and
+// private ones (RFC1918, fc00::/7, 100.64.0.0/10) unless private IPs are allowed. The other
+// special-purpose ranges isUnsafeIP rejects are blocked here for literal IPs only: a hostname
+// that resolves into one of them is dialled.
 func (s *Server) validateDataHubURL(urlStr string) error {
 	if urlStr == "" {
 		return errors.NewInvalidArgumentError("DataHubURL is empty")
