@@ -42,7 +42,7 @@ type staleHealReport struct {
 	subtreesNoFile int // subtrees of those blocks neither local nor served by a peer
 	failed         int // proven and eligible, but the delete or its read-back failed
 	awaitingFetch  int // not proven locally, in a block with a subtree file missing, left for a fetch
-	removeFailed   int // healed, but block assembly was not told to drop the transaction
+	removeFailed   int // deleted, but RemoveTx returned an error, so the transaction may still be in block assembly
 }
 
 // staleHealState holds what the local pass could not prove, until catch-up first has a peer to fetch
@@ -171,7 +171,7 @@ func (u *BlockValidation) logStaleHealReport(pass string, report staleHealReport
 		return
 	}
 
-	u.logger.Infof("[staleUnminedHeal] %s: old unmined records%s: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer, %d deleted but not taken out of block assembly",
+	u.logger.Infof("[staleUnminedHeal] %s: old unmined records%s: %d at %d heights, %d deleted as proven stale, %d not proven in a best-chain block, %d kept, %d failed, %d wait for a subtree fetch when catch-up has a peer, %d subtrees not found locally or on a peer, %d deleted whose RemoveTx returned an error",
 		pass, scope, report.candidates, report.heights, report.healed, report.notProven, report.kept, report.failed, report.awaitingFetch, report.subtreesNoFile, report.removeFailed)
 }
 
@@ -468,14 +468,16 @@ func (u *BlockValidation) readSubtreeBoundToKey(ctx context.Context, key *chainh
 // deleteProvenStaleRecord deletes the record of a transaction proven to be in the best-chain block
 // blockID at height. It reads the record again first: the record must still be unmined at height,
 // with no block id, not conflicting and not a coinbase. After the delete it reads the record back,
-// and only then takes the transaction out of block assembly.
+// whatever the delete returned. It takes the transaction out of block assembly when the record is
+// gone, or when the delete succeeded and the read-back could not tell.
 func (u *BlockValidation) deleteProvenStaleRecord(ctx context.Context, hash *chainhash.Hash, height, blockID uint32, report *staleHealReport) {
 	// The heal runs under the service's context, which has no deadline. A delete waiting on a row lock
-	// is given up and counted as failed, and the next start tries the record again.
-	ctx, cancel := context.WithTimeout(ctx, staleHealRecordTimeout)
+	// is given up and counted as failed, and the next start tries the record again. Block assembly is
+	// told under the service's context, so an expired record deadline does not stop that call.
+	recordCtx, cancel := context.WithTimeout(ctx, staleHealRecordTimeout)
 	defer cancel()
 
-	data, err := u.utxoStore.Get(ctx, hash, fields.BlockIDs, fields.Conflicting, fields.IsCoinbase, fields.UnminedSince)
+	data, err := u.utxoStore.Get(recordCtx, hash, fields.BlockIDs, fields.Conflicting, fields.IsCoinbase, fields.UnminedSince)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) {
 			return
@@ -497,23 +499,37 @@ func (u *BlockValidation) deleteProvenStaleRecord(ctx context.Context, hash *cha
 	// Non-pruner deletes need no branch here: removeCoinbaseUtxos takes the block off the best chain or
 	// restores the records with their block ids, and a mined record unwindShed deletes turns stale only
 	// if a block pass writes it back, which the per-block write gate (bsv-blockchain/teranode#2374) stops.
-	if err = u.utxoStore.DeleteComplete(ctx, hash); err != nil {
+	deleteErr := u.utxoStore.DeleteComplete(recordCtx, hash)
+
+	// Read back either way: Aerospike's delete removes the master record first and can still fail on
+	// what follows, and then the record is gone and the next start will not list it again.
+	_, readErr := u.utxoStore.Get(recordCtx, hash, fields.UnminedSince)
+	gone := errors.Is(readErr, errors.ErrTxNotFound)
+
+	switch {
+	case deleteErr != nil && !gone:
 		report.failed++
 
-		u.logger.Warnf("[staleUnminedHeal] failed to delete %s, proven in block id %d at height %d: %v", hash.String(), blockID, height, err)
+		u.logger.Warnf("[staleUnminedHeal] failed to delete %s, proven in block id %d at height %d: %v", hash.String(), blockID, height, deleteErr)
 
 		return
-	}
+	case deleteErr != nil:
+		report.failed++
 
-	if _, err = u.utxoStore.Get(ctx, hash, fields.UnminedSince); err == nil || !errors.Is(err, errors.ErrTxNotFound) {
+		u.logger.Warnf("[staleUnminedHeal] the delete of %s, proven in block id %d at height %d, reported an error but the record is gone: %v", hash.String(), blockID, height, deleteErr)
+	case readErr == nil:
 		report.failed++
 
 		u.logger.Warnf("[staleUnminedHeal] %s is still in the store after its delete", hash.String())
 
 		return
-	}
+	case !gone:
+		report.healed++
 
-	report.healed++
+		u.logger.Warnf("[staleUnminedHeal] deleted %s but could not read it back: %v", hash.String(), readErr)
+	default:
+		report.healed++
+	}
 
 	if u.blockAssemblyClient == nil {
 		return

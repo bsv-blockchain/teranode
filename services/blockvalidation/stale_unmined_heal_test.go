@@ -669,7 +669,8 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 		recordTimeout time.Duration
 		wantFailed    int
 		wantHealed    int
-		// wantRemoveFailed counts healed records block assembly was not told to drop.
+		// wantRemoveFailed counts deleted records whose RemoveTx returned an error, so the transaction
+		// may still be in block assembly.
 		wantRemoveFailed int
 		wantRemovals     []string
 	}{
@@ -688,11 +689,20 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 			wantFailed: 1,
 		},
 		{
-			name: "a delete that removes the record but reports an error is counted as failed",
+			name: "a delete that removes the record but reports an error is counted as failed and still taken out of block assembly",
 			store: func(s utxostore.Store) utxostore.Store {
 				return &failingStore{Store: s, deleteErr: errors.NewStorageError("down"), deleteBeforeErr: true}
 			},
-			wantFailed: 1,
+			wantFailed:   1,
+			wantRemovals: []string{"stale"},
+		},
+		{
+			name: "a delete whose read-back fails is healed and taken out of block assembly",
+			store: func(s utxostore.Store) utxostore.Store {
+				return &failingStore{Store: s, readBackErr: errors.NewStorageError("down")}
+			},
+			wantHealed:   1,
+			wantRemovals: []string{"stale"},
 		},
 		{
 			name: "a record gone before the delete is neither healed nor failed",
@@ -768,6 +778,9 @@ type failingStore struct {
 
 	// deleteBeforeErr makes DeleteComplete delete the record before it returns deleteErr.
 	deleteBeforeErr bool
+
+	// readBackErr fails the read-back after the delete, the read that names one field.
+	readBackErr error
 }
 
 func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
@@ -795,6 +808,10 @@ func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash)
 func (s *failingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
 	if s.getErr != nil && len(f) > 1 {
 		return nil, s.getErr
+	}
+
+	if s.readBackErr != nil && len(f) == 1 {
+		return nil, s.readBackErr
 	}
 
 	return s.Store.Get(ctx, hash, f...)
