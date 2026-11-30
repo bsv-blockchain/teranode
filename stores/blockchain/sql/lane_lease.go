@@ -192,12 +192,15 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 			return nil
 		}
 
-		grant, recorded, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
+		var wrote bool
+
+		grant, wrote, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
 		if err != nil {
 			return err
 		}
 
-		granted = true
+		// A retry after a commit whose reply was lost repeats the row this call already wrote.
+		granted, recorded = true, recorded || wrote
 
 		if renewLeaseAttemptHook != nil {
 			return renewLeaseAttemptHook(tx)

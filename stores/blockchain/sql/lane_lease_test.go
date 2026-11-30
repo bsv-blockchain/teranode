@@ -315,9 +315,10 @@ func TestRenewLaneLeaseRetryAfterALostCommitReturnsOneGrant(t *testing.T) {
 		r := leaseRenew(id, g)
 		r.WantGrant, r.CurrentLast = true, g.Last
 
-		got, granted, _, closed, err := s.RenewLaneLease(t.Context(), r)
+		got, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, granted)
+		require.True(t, recorded, "the row is this call's, though the retry found it already written")
 		require.False(t, closed)
 		require.Equal(t, 2, attempts, "the lost commit must be retried")
 		require.Equal(t, g.Last+1, got.First)
