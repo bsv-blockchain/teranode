@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -79,6 +80,20 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 			name: "where quick validation keeps the lock a missing record fails",
 			setup: func(_ *testing.T, f *setMinedFixture) {
 				f.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = false
+			},
+			wantErr: true,
+		},
+		{
+			name: "a block off the current chain fails as before",
+			setup: func(t *testing.T, f *setMinedFixture) {
+				f.storeLongerBranch(t)
+			},
+			wantErr: true,
+		},
+		{
+			name: "a store that nets below the checkpoint fails as before",
+			setup: func(_ *testing.T, f *setMinedFixture) {
+				f.bv.utxoStore = &nettingStore{Store: f.bv.utxoStore}
 			},
 			wantErr: true,
 		},
@@ -159,6 +174,16 @@ func TestSetTxMinedStatus_SkippedUnspendableRecords(t *testing.T) {
 	}
 }
 
+// nettingStore is a UTXO store that nets below the checkpoint, to which quick validation hands
+// unspendable transactions too.
+type nettingStore struct {
+	utxo.Store
+}
+
+func (*nettingStore) NetsBelowCheckpoint() bool { return true }
+
+func (*nettingStore) SupportsOutpointOnlySpend() bool { return true }
+
 // scriptedSetMinedStore answers SetMinedMulti with answer and records every call.
 type scriptedSetMinedStore struct {
 	calls  [][]*chainhash.Hash
@@ -225,6 +250,56 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 		require.Equal(t, []uint32{7, blockID}, result[withRecord])
 		require.Equal(t, []uint32{blockID}, result[missing])
 	})
+
+	t.Run("a resend answered with no map does not panic", func(t *testing.T) {
+		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			if len(batch) == len(hashes) || (len(batch) == 1 && *batch[0] == missing) {
+				return nil, errors.NewTxNotFoundError("transaction not found")
+			}
+
+			return nil, nil
+		}}
+
+		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err)
+		require.Equal(t, []uint32{blockID}, result[missing])
+	})
+
+	t.Run("a subtree whose data cannot be read is read once per attempt", func(t *testing.T) {
+		require.NoError(t, f.subtreeStore.Del(ctx, f.subtree.RootHash()[:], fileformat.FileTypeSubtreeData))
+
+		recovery := &countingSubtreeRecovery{}
+		f.bv.subtreeRecovery = recovery
+
+		notFound := errors.NewTxNotFoundError("transaction not found")
+		store := &scriptedSetMinedStore{answer: func([]*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			return nil, notFound
+		}}
+
+		wrapper := &skippedRecordStore{store: store, bv: f.bv, block: f.block}
+
+		for range 3 {
+			_, err := wrapper.SetMinedMulti(ctx, hashes, info)
+			require.ErrorIs(t, err, notFound)
+		}
+
+		require.Equal(t, 1, recovery.dataFetches, "a failed read is not tried again within one setMined attempt")
+	})
+}
+
+// countingSubtreeRecovery serves nothing and counts the subtree data fetches asked of it.
+type countingSubtreeRecovery struct {
+	dataFetches int
+}
+
+func (*countingSubtreeRecovery) fetchSubtree(context.Context, *model.Block, *chainhash.Hash, uint64) error {
+	return errors.NewExternalError("no peer")
+}
+
+func (r *countingSubtreeRecovery) fetchSubtreeData(context.Context, *model.Block, *chainhash.Hash, *subtreepkg.Subtree) error {
+	r.dataFetches++
+
+	return errors.NewExternalError("no peer")
 }
 
 // TestUnspendableTransactions pins the subtree data read the wrapper relies on: a coinbase at the
@@ -249,4 +324,11 @@ func TestUnspendableTransactions(t *testing.T) {
 
 	_, err = unspendableTransactions(bytes.NewReader(append(f.spendable[0].Bytes(), data...)), f.subtree, skip)
 	require.ErrorIs(t, err, subtreepkg.ErrTxHashMismatch)
+
+	// A file that stops short of the subtree's last node is refused rather than read as complete.
+	longer := f.subtree.Duplicate()
+	require.NoError(t, longer.AddNode(chainhash.HashH([]byte("one node more")), 1, 0))
+
+	_, err = unspendableTransactions(bytes.NewReader(data), longer, skip)
+	require.Error(t, err)
 }

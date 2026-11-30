@@ -8,6 +8,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 )
 
 // subtreeRecovery fetches a stored block's subtree files from peers when setMined finds them gone.
@@ -15,17 +16,18 @@ import (
 // mined, and a block that came through legacy has no peer URL to fetch them from again.
 type subtreeRecovery interface {
 	// fetchSubtree writes the subtree as FileTypeSubtreeToCheck, after checking it hashes to
-	// subtreeHash.
-	fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash) error
+	// subtreeHash and has nodes nodes, none of them zero.
+	fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, nodes uint64) error
 	// fetchSubtreeData writes the subtree's transactions as FileTypeSubtreeData, after checking
 	// each one against its node in subtree.
 	fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error
 }
 
 // recoverMissingSubtrees fetches from a peer each of the block's subtrees that is in the subtree
-// store under neither FileTypeSubtree nor FileTypeSubtreeToCheck.
-func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *model.Block) error {
-	for _, subtreeHash := range block.Subtrees {
+// store under neither FileTypeSubtree nor FileTypeSubtreeToCheck. txCount is the block's stored
+// transaction count, which fixes how many nodes each subtree has.
+func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *model.Block, txCount uint64) error {
+	for i, subtreeHash := range block.Subtrees {
 		_, exists, err := findLocalSubtreeFile(ctx, u.subtreeStore, *subtreeHash)
 		if err != nil {
 			return errors.NewStorageError("[setTxMined][%s] failed to check for subtree %s", block.Hash().String(), subtreeHash.String(), err)
@@ -35,14 +37,46 @@ func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *mod
 			continue
 		}
 
+		nodes, err := subtreeNodeCount(txCount, len(block.Subtrees), i)
+		if err != nil {
+			return errors.NewProcessingError("[setTxMined][%s] cannot tell how many nodes subtree %s has", block.Hash().String(), subtreeHash.String(), err)
+		}
+
 		u.logger.Warnf("[setTxMined][%s] subtree %s is missing from the subtree store, fetching it from a peer", block.Hash().String(), subtreeHash.String())
 
-		if err = u.subtreeRecovery.fetchSubtree(ctx, block, subtreeHash); err != nil {
+		if err = u.subtreeRecovery.fetchSubtree(ctx, block, subtreeHash, nodes); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// subtreeNodeCount is the number of nodes subtree index of a block with txCount transactions in
+// subtrees subtrees has. Every subtree but the last holds the same power of two, and the last holds
+// the rest, so a single subtree holds them all.
+func subtreeNodeCount(txCount uint64, subtrees, index int) (uint64, error) {
+	if subtrees < 1 || index < 0 || index >= subtrees {
+		return 0, errors.NewProcessingError("subtree %d of %d", index, subtrees)
+	}
+
+	if subtrees == 1 {
+		return txCount, nil
+	}
+
+	full := uint64(subtrees - 1) // nolint: gosec
+
+	for size := uint64(1); full*size < txCount; size <<= 1 {
+		if txCount <= full*size+size {
+			if index < subtrees-1 {
+				return size, nil
+			}
+
+			return txCount - full*size, nil
+		}
+	}
+
+	return 0, errors.NewProcessingError("%d transactions do not fill %d subtrees of one power-of-two size", txCount, subtrees)
 }
 
 // peerSubtreeRecovery is the subtreeRecovery the Server gives its BlockValidation. It asks the peers
@@ -53,7 +87,7 @@ type peerSubtreeRecovery struct {
 	server *Server
 }
 
-func (r *peerSubtreeRecovery) fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash) error {
+func (r *peerSubtreeRecovery) fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, nodes uint64) error {
 	dah, err := r.deleteAtHeight(ctx, block)
 	if err != nil {
 		return err
@@ -61,11 +95,40 @@ func (r *peerSubtreeRecovery) fetchSubtree(ctx context.Context, block *model.Blo
 
 	freshness := newSubtreeFreshness()
 
-	return r.fromAnyPeer(ctx, "subtree", subtreeHash, func(peerID, baseURL string) error {
-		_, fetchErr := r.server.fetchAndStoreSubtreeUntil(ctx, block, subtreeHash, peerID, baseURL, false, freshness, dah)
+	return r.fromAnyPeer(ctx, "subtree", subtreeHash, func(peerID, baseURL string, bypassCache bool) error {
+		subtree, fetchErr := r.server.fetchAndStoreSubtreeWith(ctx, block, subtreeHash, peerID, baseURL, freshness, peerFetch{bypassCache: bypassCache, dah: dah})
+		if fetchErr != nil {
+			return fetchErr
+		}
 
-		return fetchErr
+		// setMined loads the block's subtrees again, so this copy is only checked.
+		defer func() {
+			_ = subtree.Close()
+		}()
+
+		return r.checkNodes(ctx, subtree, subtreeHash, nodes, peerID)
 	})
+}
+
+// checkNodes refuses a stored subtree whose node list has the right root but is not the block's:
+// a list padded with a zero hash or a repeated last node hashes to the same root as the list
+// without them. The refused file is deleted, so the next peer's copy is fetched instead.
+func (r *peerSubtreeRecovery) checkNodes(ctx context.Context, subtree *subtreepkg.Subtree, subtreeHash *chainhash.Hash, nodes uint64, peerID string) error {
+	refused := uint64(subtree.Length()) != nodes // nolint: gosec
+
+	for i := 0; !refused && i < len(subtree.Nodes); i++ {
+		refused = subtree.Nodes[i].Hash.Equal(chainhash.Hash{})
+	}
+
+	if !refused {
+		return nil
+	}
+
+	if err := r.server.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
+		return errors.NewStorageError("[setTxMined] failed to delete refused subtree %s from peer %s", subtreeHash.String(), peerID, err)
+	}
+
+	return errors.NewNetworkInvalidResponseError("[setTxMined] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), subtree.Length(), nodes)
 }
 
 func (r *peerSubtreeRecovery) fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error {
@@ -76,8 +139,8 @@ func (r *peerSubtreeRecovery) fetchSubtreeData(ctx context.Context, block *model
 
 	freshness := newSubtreeFreshness()
 
-	return r.fromAnyPeer(ctx, "subtree data", subtreeHash, func(peerID, baseURL string) error {
-		return r.server.fetchAndStoreSubtreeDataUntil(ctx, block, subtreeHash, subtree, peerID, baseURL, false, freshness, dah)
+	return r.fromAnyPeer(ctx, "subtree data", subtreeHash, func(peerID, baseURL string, bypassCache bool) error {
+		return r.server.fetchAndStoreSubtreeDataWith(ctx, block, subtreeHash, subtree, peerID, baseURL, freshness, peerFetch{bypassCache: bypassCache, dah: dah})
 	})
 }
 
@@ -93,9 +156,10 @@ func (r *peerSubtreeRecovery) deleteAtHeight(ctx context.Context, block *model.B
 	return max(bestHeight, block.Height) + r.server.settings.GetSubtreeValidationBlockHeightRetention(), nil
 }
 
-// fromAnyPeer runs fetch against each teranode peer with a data hub URL until one succeeds. A local
-// failure, which another peer cannot fix, ends the search at once.
-func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subtreeHash *chainhash.Hash, fetch func(peerID, baseURL string) error) error {
+// fromAnyPeer runs fetch against each teranode peer with a data hub URL until one succeeds. A peer
+// whose response looks like a cache replaying a failed one is asked once more with a cache-busting
+// URL, as catch-up does. A local failure, which another peer cannot fix, ends the search at once.
+func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subtreeHash *chainhash.Hash, fetch func(peerID, baseURL string, bypassCache bool) error) error {
 	u := r.server
 
 	if u.p2pClient == nil {
@@ -120,14 +184,21 @@ func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subt
 			continue
 		}
 
-		fetchErr := fetch(peerID, peer.DataHubURL)
+		fetchErr := fetch(peerID, peer.DataHubURL, false)
+		if fetchErr != nil && isCacheBypassRetryable(fetchErr) {
+			fetchErr = fetch(peerID, peer.DataHubURL, true)
+		}
+
 		if fetchErr == nil {
 			u.logger.Infof("[setTxMined] fetched %s %s from peer %s", what, subtreeHash.String(), peerID)
 
 			return nil
 		}
 
-		if errors.IsLocalError(fetchErr) || isLocalProcessingFault(fetchErr) {
+		// A request that timed out while our own context is alive is the peer's, not ours.
+		peerTimedOut := errors.IsContextError(fetchErr) && ctx.Err() == nil
+
+		if (errors.IsLocalError(fetchErr) || isLocalProcessingFault(fetchErr)) && !peerTimedOut {
 			return fetchErr
 		}
 

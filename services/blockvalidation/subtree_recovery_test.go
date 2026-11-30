@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -31,6 +33,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		badURL       = "http://bad-peer:8090/api/v1"
 		maliciousURL = "http://malicious-peer:8090/api/v1"
 		secondURL    = "http://second-good-peer:8090/api/v1"
+		paddedURL    = "http://padded-peer:8090/api/v1"
+		zeroURL      = "http://zero-node-peer:8090/api/v1"
+		poisonedURL  = "http://poisoned-cache-peer:8090/api/v1"
+		slowURL      = "http://slow-peer:8090/api/v1"
 	)
 
 	good := &p2p.PeerInfo{ID: peer.ID("peer-serving-the-subtree"), DataHubURL: goodURL}
@@ -38,6 +44,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	legacy := &p2p.PeerInfo{ID: peer.ID("legacy-peer-without-a-data-hub")}
 	malicious := &p2p.PeerInfo{ID: peer.ID("peer-recorded-as-malicious"), DataHubURL: maliciousURL}
 	second := &p2p.PeerInfo{ID: peer.ID("second-peer-serving-the-subtree"), DataHubURL: secondURL}
+	padded := &p2p.PeerInfo{ID: peer.ID("peer-repeating-the-last-node"), DataHubURL: paddedURL}
+	zero := &p2p.PeerInfo{ID: peer.ID("peer-adding-a-zero-node"), DataHubURL: zeroURL}
+	poisoned := &p2p.PeerInfo{ID: peer.ID("peer-behind-a-poisoned-cache"), DataHubURL: poisonedURL}
+	slow := &p2p.PeerInfo{ID: peer.ID("peer-that-times-out"), DataHubURL: slowURL}
 
 	storeFailure := errors.NewStorageError("injected subtree store failure")
 
@@ -53,6 +63,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "only a body with the wrong hash leaves the block unmarked", peers: []*p2p.PeerInfo{bad}, wantErr: true},
 		{name: "a peer recorded as malicious is not asked", peers: []*p2p.PeerInfo{malicious}, wantErr: true},
 		{name: "a failure of our own store asks no other peer", peers: []*p2p.PeerInfo{good, second}, failSet: storeFailure, wantErr: true},
+		{name: "a list with the last node repeated is refused and the next peer asked", peers: []*p2p.PeerInfo{padded, good}},
+		{name: "only a list with a zero node leaves the block unmarked", peers: []*p2p.PeerInfo{zero}, wantErr: true},
+		{name: "a peer behind a poisoned cache is asked again past the cache", peers: []*p2p.PeerInfo{poisoned}},
+		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
 	}
 
 	for _, tt := range tests {
@@ -79,6 +93,12 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				wrong = append(wrong, f.subtree.Nodes[i].Hash[:]...)
 			}
 
+			// Same root as the node list, more nodes: the last node repeated, or a zero node after it.
+			repeated := append(append([]byte(nil), nodes...), f.subtree.Nodes[len(f.subtree.Nodes)-1].Hash[:]...)
+			zeroNode := append(append([]byte(nil), nodes...), make([]byte, chainhash.HashSize)...)
+			requireSameRoot(t, repeated, subtreeHash)
+			requireSameRoot(t, zeroNode, subtreeHash)
+
 			httpmock.ActivateNonDefault(util.HTTPClient())
 			t.Cleanup(httpmock.DeactivateAndReset)
 
@@ -88,6 +108,19 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", secondURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", paddedURL, subtreeHash), httpmock.NewBytesResponder(200, repeated))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", zeroURL, subtreeHash), httpmock.NewBytesResponder(200, zeroNode))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", poisonedURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", slowURL, subtreeHash), httpmock.NewErrorResponder(context.DeadlineExceeded))
+
+			// The cache in front of this peer replays a truncated body until the request misses it.
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", poisonedURL, subtreeHash), func(req *http.Request) (*http.Response, error) {
+				if req.URL.Query().Has("cachebust") {
+					return httpmock.NewBytesResponse(200, nodes), nil
+				}
+
+				return httpmock.NewBytesResponse(200, nodes[:len(nodes)-1]), nil
+			})
 
 			// The best height is well past the block's, as on a node that kept syncing.
 			bestHeight := &blockchain.Mock{}
@@ -139,6 +172,25 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
 	}
+}
+
+// requireSameRoot pins that a node list hashes to root, as a peer's padded list would.
+func requireSameRoot(t *testing.T, nodes []byte, root *chainhash.Hash) {
+	t.Helper()
+
+	count := len(nodes) / chainhash.HashSize
+
+	subtree, err := subtreepkg.NewIncompleteTreeByLeafCount(count)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+
+	for i := 1; i < count; i++ {
+		hash, err := chainhash.NewHash(nodes[i*chainhash.HashSize : (i+1)*chainhash.HashSize])
+		require.NoError(t, err)
+		require.NoError(t, subtree.AddNode(*hash, 0, 0))
+	}
+
+	require.Equal(t, *root, *subtree.RootHash())
 }
 
 // maliciousPeerP2PClient reports one peer as malicious.

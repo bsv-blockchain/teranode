@@ -41,11 +41,18 @@ type setMinedStore interface {
 
 // minedStatusStore returns the store setTxMinedStatus marks block's transactions with. When quick
 // validation could have skipped records in this block, under the same conditions as
-// shouldSkipUnspendableCreate, it wraps the UTXO store so such a record does not fail the block.
-// Legacy can store the block before quick validation does, and then setMined runs over
-// transactions quick validation wrote no record for.
-func (u *BlockValidation) minedStatusStore(block *model.Block, unsetMined bool) setMinedStore {
-	if unsetMined || !u.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup || !u.quickValidateSkipsUtxoLock(block) {
+// shouldSkipUnspendableCreate and createAndSpendUTXOsForBatch, it wraps the UTXO store so such a
+// record does not fail the block. Legacy can store the block before quick validation does, and then
+// setMined runs over transactions quick validation wrote no record for. Only a block on the current
+// chain is wrapped: a block on another branch that repeats a transaction mined below it would
+// otherwise be marked without the duplicate being seen.
+func (u *BlockValidation) minedStatusStore(block *model.Block, unsetMined, onLongestChain bool) setMinedStore {
+	if unsetMined || !onLongestChain || !u.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup || !u.quickValidateSkipsUtxoLock(block) {
+		return u.utxoStore
+	}
+
+	// A store that nets below the checkpoint is handed unspendable transactions too.
+	if u.netsBelowCheckpoint(block, u.quickValidateOutpointOnly(block)) {
 		return u.utxoStore
 	}
 
@@ -62,9 +69,16 @@ type skippedRecordStore struct {
 	block *model.Block
 
 	mu sync.Mutex
-	// skippable holds, per subtree index, the transactions quick validation would have skipped.
-	// A subtree is read at most once, after its first missing record.
-	skippable map[int]map[chainhash.Hash]struct{}
+	// subtrees holds, per subtree index, the transactions quick validation would have skipped, or
+	// why they could not be read. A subtree is read at most once per setMined attempt.
+	subtrees map[int]*skippableSubtree
+}
+
+// skippableSubtree is one subtree's read, done once.
+type skippableSubtree struct {
+	once sync.Once
+	set  map[chainhash.Hash]struct{}
+	err  error
 }
 
 func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
@@ -101,8 +115,13 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 	result := make(map[chainhash.Hash][]uint32, len(hashes))
 
 	if len(rest) > 0 {
-		if result, err = s.store.SetMinedMulti(ctx, rest, info); err != nil {
-			return result, err
+		restIDs, restErr := s.store.SetMinedMulti(ctx, rest, info)
+		if restErr != nil {
+			return restIDs, restErr
+		}
+
+		for hash, ids := range restIDs {
+			result[hash] = ids
 		}
 	}
 
@@ -131,15 +150,33 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 }
 
 // skippableIn returns the transactions of the block's subtree subtreeIdx that quick validation
-// would have skipped. It reads the subtree data file, fetching it from a peer when it is gone.
+// would have skipped. It reads the subtree data file, fetching it from a peer when it is gone. Each
+// subtree is read once, and a failed read is not tried again until the next setMined attempt.
 func (s *skippedRecordStore) skippableIn(ctx context.Context, subtreeIdx int) (map[chainhash.Hash]struct{}, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	if set, ok := s.skippable[subtreeIdx]; ok {
-		return set, nil
+	entry, ok := s.subtrees[subtreeIdx]
+	if !ok {
+		if s.subtrees == nil {
+			s.subtrees = make(map[int]*skippableSubtree)
+		}
+
+		entry = &skippableSubtree{}
+		s.subtrees[subtreeIdx] = entry
 	}
 
+	s.mu.Unlock()
+
+	entry.once.Do(func() {
+		entry.set, entry.err = s.readSkippable(ctx, subtreeIdx)
+	})
+
+	return entry.set, entry.err
+}
+
+// readSkippable reads the transactions of the block's subtree subtreeIdx that quick validation
+// would have skipped.
+func (s *skippedRecordStore) readSkippable(ctx context.Context, subtreeIdx int) (map[chainhash.Hash]struct{}, error) {
 	if subtreeIdx < 0 || subtreeIdx >= len(s.block.Subtrees) || subtreeIdx >= len(s.block.SubtreeSlices) || s.block.SubtreeSlices[subtreeIdx] == nil {
 		return nil, errors.NewProcessingError("subtree %d of the block is not loaded", subtreeIdx)
 	}
@@ -171,19 +208,14 @@ func (s *skippedRecordStore) skippableIn(ctx context.Context, subtreeIdx int) (m
 		return nil, errors.NewProcessingError("failed to read subtree data %s", subtreeHash.String(), err)
 	}
 
-	if s.skippable == nil {
-		s.skippable = make(map[int]map[chainhash.Hash]struct{})
-	}
-
-	s.skippable[subtreeIdx] = set
-
 	return set, nil
 }
 
 // unspendableTransactions reads a subtree data file and returns the ids of its transactions skip
 // selects. It keeps only those ids, not the transactions, so a large subtree costs one transaction
 // at a time. Each transaction must have the id its node records, as model.ReadSubtreeData requires,
-// and a coinbase at the front of the first subtree is passed over.
+// a coinbase at the front of the first subtree is passed over, and the file must hold a transaction
+// for every node.
 func unspendableTransactions(r io.Reader, subtree *subtreepkg.Subtree, skip func(tx *bt.Tx) bool) (map[chainhash.Hash]struct{}, error) {
 	if subtree == nil || len(subtree.Nodes) == 0 {
 		return nil, subtreepkg.ErrSubtreeNodesEmpty
@@ -200,11 +232,15 @@ func unspendableTransactions(r io.Reader, subtree *subtreepkg.Subtree, skip func
 	for {
 		tx, id, _, err := txs.Next(txstream.Options{})
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return set, nil
+			if !errors.Is(err, io.EOF) {
+				return nil, err
 			}
 
-			return nil, err
+			if txIndex != len(subtree.Nodes) {
+				return nil, errors.NewProcessingError("subtree data holds %d of %d transactions", txIndex, len(subtree.Nodes))
+			}
+
+			return set, nil
 		}
 
 		if txIndex == 1 && tx.IsCoinbase() {

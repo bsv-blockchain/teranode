@@ -215,3 +215,43 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixt
 
 	return f
 }
+
+// storeLongerBranch stores two coinbase-only blocks on genesis, so the fixture's block is no longer
+// on the current chain.
+func (f *setMinedFixture) storeLongerBranch(tb testing.TB) {
+	tb.Helper()
+
+	ctx := context.Background()
+	prev := f.bv.settings.ChainCfgParams.GenesisHash
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(tb, err)
+
+	for height := uint32(1); height <= 2; height++ {
+		scriptSig := util.EncodeCoinbaseHeightPush(height)
+		scriptSig = append(scriptSig, "/other branch"...)
+
+		coinbaseTx := bt.NewTx()
+		require.NoError(tb, coinbaseTx.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+		coinbaseTx.Inputs[0].UnlockingScript = bscript.NewFromBytes(scriptSig)
+		coinbaseTx.AddOutput(&bt.Output{Satoshis: 50 * 100000000, LockingScript: bscript.NewFromBytes([]byte{0x51})})
+
+		hdr := &model.BlockHeader{
+			Version:        4,
+			HashPrevBlock:  prev,
+			HashMerkleRoot: coinbaseTx.TxIDChainHash(),
+			Timestamp:      uint32(time.Now().Unix()) + height, //nolint:gosec
+			Bits:           *nBits,
+		}
+
+		for ok, _, _ := hdr.HasMetTargetDifficulty(); !ok; ok, _, _ = hdr.HasMetTargetDifficulty() {
+			hdr.Nonce++
+		}
+
+		block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), height, 0) //nolint:gosec
+		require.NoError(tb, err)
+		require.NoError(tb, f.blockchainClient.AddBlock(ctx, block, "other-branch"))
+
+		prev = block.Hash()
+	}
+}

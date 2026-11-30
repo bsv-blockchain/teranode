@@ -1872,9 +1872,11 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	} else {
 		// All subtrees should already be available for fully processed blocks. When one is gone,
 		// it is fetched from a peer and the load is tried once more.
+		storedTxCount := block.TransactionCount
+
 		_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 		if err != nil && errors.Is(err, errors.ErrNotFound) && u.subtreeRecovery != nil {
-			if recoverErr := u.recoverMissingSubtrees(ctx, block); recoverErr != nil {
+			if recoverErr := u.recoverMissingSubtrees(ctx, block, storedTxCount); recoverErr != nil {
 				return errors.NewProcessingError("[setTxMined][%s] subtrees of the block are missing and could not be fetched from a peer", block.Hash().String(), recoverErr)
 			}
 
@@ -1904,7 +1906,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		ctx,
 		u.logger,
 		u.settings,
-		u.minedStatusStore(block, len(unsetMined) > 0 && unsetMined[0]),
+		u.minedStatusStore(block, len(unsetMined) > 0 && unsetMined[0], onLongestChain),
 		block,
 		ids[0],
 		ids[0:], // recent ancestor block IDs - older blocks checked via blockchain client
