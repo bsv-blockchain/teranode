@@ -266,7 +266,7 @@ func (b *peerRegistryBatcher) stop(ctx context.Context) {
 				return
 			}
 		}
-		b.flushOnce(ctx)
+		b.flush(ctx, true)
 	})
 }
 
@@ -397,6 +397,12 @@ func (b *peerRegistryBatcher) forget(peerID string) {
 // (they must survive parent cancellation during shutdown), the final flush in
 // stop passes the service stop budget.
 func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
+	b.flush(ctx, false)
+}
+
+// flush runs one flush cycle. final marks the shutdown flush in stop: nothing
+// flushes after it, so updates it could not deliver are reported as dropped.
+func (b *peerRegistryBatcher) flush(ctx context.Context, final bool) {
 	b.flushMu.Lock()
 	defer b.flushMu.Unlock()
 	callerCancelable := ctx.Done() != nil
@@ -439,6 +445,7 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 	now := time.Now()
 	rpcErrs := 0
 	timedOut := false
+	unflushed := 0
 	requeued := 0
 
 	for peerID, u := range pending {
@@ -450,7 +457,8 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 			timedOut = true
 		}
 		if timedOut {
-			if b.requeue(peerID, u) {
+			unflushed++
+			if !final && b.requeue(peerID, u) {
 				requeued++
 			}
 			continue
@@ -578,8 +586,11 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 		}
 	}
 
-	if timedOut {
-		b.logger.Warnf("[peerRegistryBatcher] flush cut short (%v): requeued updates for %d of %d peers", ctx.Err(), requeued, len(pending))
+	switch {
+	case timedOut && final:
+		b.logger.Warnf("[peerRegistryBatcher] final flush cut short (%v): %d of %d peers unflushed, dropped at shutdown", ctx.Err(), unflushed, len(pending))
+	case timedOut:
+		b.logger.Warnf("[peerRegistryBatcher] flush cut short (%v): %d of %d peers unflushed, %d requeued", ctx.Err(), unflushed, len(pending), requeued)
 	}
 
 	if rpcErrs > 0 {

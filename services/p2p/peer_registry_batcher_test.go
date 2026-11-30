@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1218,7 +1219,8 @@ func TestPeerRegistryBatcher_TimeoutRequeuesRemainder(t *testing.T) {
 			PeerRegistryClientI: blockchain.NewLocalPeerRegistryClient(reg),
 			cancel:              cancel,
 		}
-		b := newPeerRegistryBatcher(context.Background(), ulogger.TestLogger{}, expiring, time.Hour)
+		capture := &captureLogger{}
+		b := newPeerRegistryBatcher(context.Background(), capture, expiring, time.Hour)
 
 		peers := make([]string, 5)
 		for i := range peers {
@@ -1231,6 +1233,8 @@ func TestPeerRegistryBatcher_TimeoutRequeuesRemainder(t *testing.T) {
 		// RPCs fail and are requeued individually, every later peer is
 		// requeued wholesale by the timeout path.
 		b.flushOnce(flushCtx)
+		require.Contains(t, strings.Join(capture.warns, "\n"), "4 of 5 peers unflushed, 4 requeued",
+			"the cut-short line must count the unflushed remainder, not report delivered peers as lost")
 
 		b.flushOnce(context.Background())
 		for i, pid := range peers {
@@ -1239,6 +1243,23 @@ func TestPeerRegistryBatcher_TimeoutRequeuesRemainder(t *testing.T) {
 			require.Equal(t, uint32(i+1), got.Height)
 			require.Equal(t, uint64(100), got.BytesReceived, "accumulated bytes must survive the cut-short cycle")
 		}
+	})
+
+	t.Run("final stop flush reports the remainder as dropped", func(t *testing.T) {
+		reg := blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+		capture := &captureLogger{}
+		b := newPeerRegistryBatcher(context.Background(), capture, blockchain.NewLocalPeerRegistryClient(reg), time.Hour)
+		for range 3 {
+			b.enqueueRegister(mustNewPeerID(t).String(), "client/1.0", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "", false)
+		}
+
+		expired, cancel := context.WithCancel(context.Background())
+		cancel()
+		b.stop(expired)
+
+		warns := strings.Join(capture.warns, "\n")
+		require.Contains(t, warns, "3 of 3 peers unflushed, dropped at shutdown", "nothing flushes after stop")
+		require.NotContains(t, warns, "requeued")
 	})
 
 	t.Run("newer observation wins over the requeued snapshot", func(t *testing.T) {
