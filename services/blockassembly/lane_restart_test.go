@@ -429,6 +429,23 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{laneSampleLanesOnly: 2},
 		},
 		{
+			// A handover's first grant starts right after the released lease's last taken, 15, inside
+			// that lease's grant. As the cap grant it caps the released lease's record at 15 and keeps
+			// the next lease's at 16.
+			name: "a handover's cap grant",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 15), CreatedAt: 1},
+				{Hash: laneTestHash(3), LanePosition: lane.Pack(1, 16), CreatedAt: 1},
+			}},
+			grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
+				return []lane.CapGrant{{Lane: 1, First: 16, Height: 900, HandedAt: time.Now()}}, nil
+			},
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecKeep: 1, laneRecCapped: 1},
+			sample:  map[string]uint64{laneSampleLanesOnly: 1},
+		},
+		{
 			// Without a view of the target's chain nothing could be judged, so nothing is read.
 			name:    "no view",
 			window:  &fakeLaneWindow{records: []utxo.LaneWindowRecord{{Hash: laneTestHash(1), LanePosition: lane.Pack(1, 30), CreatedAt: 1}}},

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -14,6 +15,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/usql"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/lib/pq"
 )
 
 // laneHandoutLockID is the Postgres advisory lock that serialises lane
@@ -55,16 +59,23 @@ const (
 //
 // A lease is one process's claim on one lane. lane_lease holds one row per lane, updated in place:
 // the lane's current lease or its last one, with its times and no positions. lane_handout gets one
-// insert-only row per grant, and lane_close one insert-only row per ended lease. Each grant in a
-// lane starts one above the lane's newest hand-out, whoever held it, so two leases on one lane can
-// never hand out the same position, even when one outlives its close, and a lane's rows rise in
-// order of first by time, which LaneCapGrants relies on.
+// row per grant, and lane_close one insert-only row per ended lease. Each grant in a lane starts one
+// above the lane's newest hand-out, whoever held it, so two leases on one lane can never hand out
+// the same position, even when one outlives its close. One case starts lower, the handover: a lease
+// that closed by a release reporting its last taken position, with no lease on its lane since, is
+// continued by the lane's next lease right after that position, and its rows above it, grants it
+// never took from, are deleted in the same transaction (handover). Either way a lane's rows rise in
+// order of first by time, and a row's positions from its first to one below the next row's first
+// (its effective range) are given out, if at all, under that row's lease, which LaneCapGrants relies
+// on.
 //
 // A grant request names the last position of the holder's current grant. When the lane's newest
 // hand-out is the requesting lease's own and starts right after that position, the request is a
 // repeat of one whose reply was lost, and it gets that hand-out back instead of a new one
 // (repeatedGrant). So a lost reply leaves no hand-out nobody uses, and a holder's rows follow one
-// another with no gap. The settles columns of lane_handout and lane_close are no longer written.
+// another with no gap. lane_handout's settles columns and lane_close.settles_first are no longer
+// written; a handover writes its release's last taken position to lane_close.settles_last_taken
+// (handoverLastTaken).
 //
 // Times are on the database clock, so a sweep run from any blockchain pod judges every lease by
 // the same clock. Closing is one conditional UPDATE from open to closed, and only the caller whose
@@ -74,11 +85,15 @@ const (
 // On SQLite every lease call takes it, because one process owns the file and concurrent writers on
 // a shared cache fail with a table lock instead of waiting.
 
-// OpenLaneLease closes stale leases, then takes a free lane with a first grant targeting GrantMin
-// positions, capped by settings.MaxLaneGrant and the positions remaining in the lane. A lane with
-// no lease row and no hand-out comes first, lowest number first; after that the lane closed longest
-// ago, where a lane that has hand-outs but no lease row counts as closed at its newest hand-out.
-// With no lane free it returns a service error, and the caller retries.
+// OpenLaneLease closes stale leases, then takes a free lane. The holder's own closed lane comes
+// first, the most recently closed of them, unless that lease closed clean having taken nothing and
+// without a handover; then a lane with no lease row and no hand-out, lowest
+// number first; after that the lane closed longest ago, where a lane that has hand-outs but no lease
+// row counts as closed at its newest hand-out. Its first grant targets GrantMin positions, or the
+// size of the lane's newest hand-out when that is larger, capped by settings.MaxLaneGrant and the
+// positions remaining in the lane, and starts right after the last taken position of a lease that
+// handed the lane over (handover), or else above the lane's newest hand-out. With no lane free it
+// returns a service error, and the caller retries.
 // lapsed is how many stale leases it closed first, for the same metric the sweep feeds.
 func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lane.LeaseID, lane.Grant, int, error) {
 	if req.Holder == "" {
@@ -114,12 +129,17 @@ func (s *SQL) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (lan
 			return err
 		}
 
-		chosen, err := s.chooseLeaseLane(ctx, tx)
+		chosen, err := s.chooseLeaseLane(ctx, tx, req.Holder)
 		if err != nil {
 			return err
 		}
 
-		grant, _, err = s.recordGrant(ctx, tx, id, chosen, min(req.GrantMin, settings.MaxLaneGrant), req.Holder, req.Height, 0)
+		from, size, err := s.handover(ctx, tx, chosen, req.GrantMin)
+		if err != nil {
+			return err
+		}
+
+		grant, _, err = s.recordGrant(ctx, tx, id, chosen, size, req.Holder, req.Height, 0, from)
 		if err != nil {
 			return err
 		}
@@ -172,7 +192,7 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 			return nil
 		}
 
-		grant, recorded, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast)
+		grant, recorded, err = s.recordGrant(ctx, tx, req.Lease, req.Lane, grantSize(req.Rate, req.GrantDuration, req.GrantMin), "", req.Height, req.CurrentLast, 0)
 		if err != nil {
 			return err
 		}
@@ -192,8 +212,11 @@ func (s *SQL) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (g
 	return grant, granted, recorded, closed, nil
 }
 
-// ReleaseLaneLease closes a lease cleanly and records the highest position its holder gave out. It
-// reports alreadyClosed when the lease was closed before, and then writes nothing.
+// ReleaseLaneLease closes a lease cleanly and records the highest position its holder gave out. A
+// release with Handover also records that position in settles_last_taken, where the lane's next
+// lease reads it to start right after it (handover). It reports alreadyClosed when the lease was
+// closed before, and then writes nothing, so a release repeated after a lost reply, with any
+// LastTaken, changes nothing.
 func (s *SQL) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease) (alreadyClosed bool, err error) {
 	err = s.leaseTx(ctx, false, func(tx *sql.Tx) error {
 		res, err := s.laneExec(ctx, tx, releaseLeaseSQL,
@@ -210,7 +233,7 @@ func (s *SQL) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease
 		}
 
 		if _, err = s.laneExec(ctx, tx, cleanCloseSQL,
-			s.leaseParam(req.Lease), int(req.Lane), closeClean, lane.ToSigned(req.LastTaken),
+			s.leaseParam(req.Lease), int(req.Lane), closeClean, lane.ToSigned(req.LastTaken), handoverLastTaken(req),
 		); err != nil {
 			return errors.NewStorageError("could not record the lane lease close", err)
 		}
@@ -328,27 +351,47 @@ func (s *SQL) closeStale(ctx context.Context, tx *sql.Tx, closeAfter time.Durati
 	return len(closed), nil
 }
 
-// chooseLeaseLane applies the lane choice rule. It runs under the hand-out lock.
-func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx) (uint8, error) {
+// chooseLeaseLane applies the lane choice rule. It runs under the hand-out lock. A lane whose last
+// lease was holder's own, closed and with positions left, comes first, the most recently closed of
+// them, so a process that restarts gets its lane back and, after a clean release, continues it. A
+// clean close that took nothing and did not hand over does not count: this build releases that way
+// only a lease whose first grant it refused, and the same lane would grant just above it again.
+func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx, holder string) (uint8, error) {
 	leases := make(map[int]sql.NullTime, grantableLanes)
 
-	rows, err := tx.QueryContext(ctx, `SELECT lane, closed_at FROM lane_lease`)
+	var (
+		own      []int
+		ownSince = map[int]time.Time{}
+	)
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT l.lane, l.closed_at, l.holder, c.kind, c.last, c.settles_last_taken FROM lane_lease l LEFT JOIN lane_close c ON c.lease_id = l.lease_id`)
 	if err != nil {
 		return 0, errors.NewStorageError("could not read the lane leases", err)
 	}
 
 	for rows.Next() {
 		var (
-			l        int
-			closedAt sql.NullTime
+			l               int
+			closedAt        sql.NullTime
+			h               string
+			kind            sql.NullString
+			last, lastTaken sql.NullInt64
 		)
 
-		if err = rows.Scan(&l, &closedAt); err != nil {
+		if err = rows.Scan(&l, &closedAt, &h, &kind, &last, &lastTaken); err != nil {
 			_ = rows.Close()
 			return 0, errors.NewStorageError("could not read a lane lease", err)
 		}
 
 		leases[l] = closedAt
+
+		refused := kind.String == closeClean && !lastTaken.Valid && last.Int64 == 0
+
+		if h == holder && closedAt.Valid && !refused && l < grantableLanes {
+			own = append(own, l)
+			ownSince[l] = closedAt.Time
+		}
 	}
 
 	if err = rows.Close(); err != nil {
@@ -357,6 +400,19 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx) (uint8, error) {
 
 	if err = rows.Err(); err != nil {
 		return 0, errors.NewStorageError("could not read the lane leases", err)
+	}
+
+	sort.SliceStable(own, func(a, b int) bool { return ownSince[own[a]].After(ownSince[own[b]]) })
+
+	for _, l := range own {
+		st, err := readLaneState(ctx, tx, uint8(l)) //nolint:gosec // l is below 254
+		if err != nil {
+			return 0, err
+		}
+
+		if !st.exhausted {
+			return uint8(l), nil //nolint:gosec // l is below 254
+		}
 	}
 
 	type candidate struct {
@@ -416,10 +472,11 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx) (uint8, error) {
 }
 
 // recordGrant records the lane's next grant: size positions starting one above the lane's newest
-// hand-out. A request repeated after a lost reply gets the hand-out that reply carried instead
-// (repeatedGrant); an open passes currentLast 0, which never repeats. recorded reports whether it wrote
-// a row, which a repeat does not. It runs under the hand-out lock.
-func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast uint64) (grant lane.Grant, recorded bool, err error) {
+// hand-out, or at from when it is not 0 (a handover, which has already deleted the rows at and
+// above from). A request repeated after a lost reply gets the hand-out that reply carried instead
+// (repeatedGrant); an open passes currentLast 0, which never repeats. recorded reports whether it
+// wrote a row, which a repeat does not. It runs under the hand-out lock.
+func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l uint8, size uint64, holder string, height uint32, currentLast, from uint64) (grant lane.Grant, recorded bool, err error) {
 	st, err := readLaneState(ctx, tx, l)
 	if err != nil {
 		return lane.Grant{}, false, err
@@ -431,7 +488,10 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 
 	first := lane.FirstPosition
 
-	if st.used {
+	switch {
+	case from != 0:
+		first = from
+	case st.used:
 		if st.exhausted {
 			return lane.Grant{}, false, errors.NewServiceError("lane %d has no positions left", l)
 		}
@@ -469,6 +529,189 @@ func (s *SQL) recordGrant(ctx context.Context, tx *sql.Tx, id lane.LeaseID, l ui
 func (s *SQL) repeatedGrant(st laneState, id lane.LeaseID, currentLast uint64) bool {
 	// A lane with no hand-out has first 0, which no currentLast + 1 is, and no lease.
 	return currentLast != 0 && st.first == currentLast+1 && s.heldBy(st, id)
+}
+
+// handoverEmptyWalk bounds how many of a lease's rows handoverFrom walks down to find the first of
+// a lease that took nothing. Such a lease asked for no grant after its first, so it has one row.
+const handoverEmptyWalk = 16
+
+// handover returns where a new lease on lane l starts and the size of its first grant. The size is
+// the size of the lane's newest hand-out, the last grant of the lane's previous lease, sized from
+// that lease's rate, or grantMin when that is larger or the lane has none, capped by
+// settings.MaxLaneGrant. So a process that restarts onto its lane starts with a grant sized to its
+// own rate, not the minimum, and no create waits for the next one. The start is 0, which appends
+// above the lane's newest hand-out, unless the lane's previous lease handed over (handoverFrom).
+// Then the new lease starts right after that lease's last taken position, and the rows at and above
+// it, that lease's untaken grants, are deleted: the new lease's grant replaces them. So the lane's
+// rows still rise by first in the order they were recorded, and the newest hand-out is still the
+// row with the highest first, which the next grant appends above.
+func (s *SQL) handover(ctx context.Context, tx *sql.Tx, l uint8, grantMin uint64) (from, size uint64, err error) {
+	st, err := readLaneState(ctx, tx, l)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	size = min(grantMin, settings.MaxLaneGrant)
+	if st.used {
+		size = max(size, min(st.last-st.first+1, settings.MaxLaneGrant))
+	}
+
+	if from, err = s.handoverFrom(ctx, tx, l, st); err != nil || from == 0 {
+		return 0, size, err
+	}
+
+	if replaced, err := s.replaceUntaken(ctx, tx, l, from); err != nil || !replaced {
+		return 0, size, err
+	}
+
+	return from, size, nil
+}
+
+// replaceUntaken deletes lane l's hand-out rows at and above from. A database role granted only
+// SELECT and INSERT on lane_handout, as lane_handout needed before the handover, may not delete: on
+// Postgres the delete runs under a savepoint, and a refusal rolls back to it and reports false, so
+// the open appends as before instead of failing every start. It is logged, since every restart of
+// that node then leaves a gap.
+func (s *SQL) replaceUntaken(ctx context.Context, tx *sql.Tx, l uint8, from uint64) (bool, error) {
+	const replace = `DELETE FROM lane_handout WHERE lane = $1 AND first >= $2`
+
+	if s.engine != util.Postgres {
+		if _, err := tx.ExecContext(ctx, replace, int(l), lane.ToSigned(from)); err != nil {
+			return false, errors.NewStorageError("could not replace the untaken grants of lane %d", l, err)
+		}
+
+		return true, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT lane_handover`); err != nil {
+		return false, errors.NewStorageError("could not set the savepoint for lane %d's handover", l, err)
+	}
+
+	_, err := tx.ExecContext(ctx, replace, int(l), lane.ToSigned(from))
+
+	switch {
+	case err == nil:
+		return true, nil
+	case !isInsufficientPrivilege(err):
+		return false, errors.NewStorageError("could not replace the untaken grants of lane %d", l, err)
+	}
+
+	if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT lane_handover`); rbErr != nil {
+		return false, errors.NewStorageError("could not roll back lane %d's refused handover", l, rbErr)
+	}
+
+	s.logger.Warnf("[lane] lane %d's new lease starts above its newest grant, not at %d, because this database role may not DELETE from lane_handout; grant DELETE on lane_handout so a restart continues its lane: %v", l, from, err)
+
+	return false, nil
+}
+
+// isInsufficientPrivilege reports whether err is PostgreSQL's 42501, insufficient_privilege.
+func isInsufficientPrivilege(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == usql.PgErrInsufficientPriv
+	}
+
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return string(pqErr.Code) == usql.PgErrInsufficientPriv
+	}
+
+	return false
+}
+
+// handoverFrom returns the position a new lease on lane l starts at when the lane's previous lease
+// handed over, and 0 when it did not. It handed over when all of these hold:
+//   - its close is clean and carries a last taken position in settles_last_taken with no
+//     settles_first. A build from before the handover wrote settles_last_taken only beside
+//     settles_first, as a grant's settles pair, which is no handover; a release with no Handover
+//     writes neither; a lapsed close writes neither;
+//   - it is the lane's newest lease: lane_lease holds one row per lane, the newest;
+//   - the reported position lies in one of its own rows, at most the lane's newest row's last, so
+//     the row holding it is its own;
+//   - every row at or above the start is its own. With the check before it, that also means no
+//     row of a later lease, nor one from before the lease, lies above the reported position.
+//
+// The start is that position plus one, or, for a lease that took nothing (0), its own first
+// position: never position 1, and never a position below the lease's first, which an older lease
+// may have given out. Above the start, the lease gave out nothing, and every older lease of the lane
+// gave out nothing above the lease's first, because each lease starts above everything given out
+// before it. So no position the handover gives out again was ever given out.
+func (s *SQL) handoverFrom(ctx context.Context, tx *sql.Tx, l uint8, newest laneState) (uint64, error) {
+	var (
+		closed                  []byte
+		kind                    string
+		settlesFirst, lastTaken sql.NullInt64
+	)
+
+	err := tx.QueryRowContext(ctx,
+		`SELECT c.lease_id, c.kind, c.settles_first, c.settles_last_taken FROM lane_lease l JOIN lane_close c ON c.lease_id = l.lease_id WHERE l.lane = $1 AND l.closed_at IS NOT NULL`,
+		int(l),
+	).Scan(&closed, &kind, &settlesFirst, &lastTaken)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+
+	if err != nil {
+		return 0, errors.NewStorageError("could not read the close of lane %d's last lease", l, err)
+	}
+
+	if kind != closeClean || settlesFirst.Valid || !lastTaken.Valid || !newest.used {
+		return 0, nil
+	}
+
+	var from uint64
+
+	switch taken := lane.FromSigned(lastTaken.Int64); {
+	case taken == 0:
+		cur := newest
+
+		for range handoverEmptyWalk {
+			below, err := readHandoutBelow(ctx, tx, l, cur.first)
+			if err != nil {
+				return 0, err
+			}
+
+			if !below.used || !bytes.Equal(below.leaseID, closed) {
+				from = cur.first
+				break
+			}
+
+			cur = below
+		}
+
+		if from == 0 {
+			return 0, nil
+		}
+	case taken > newest.last || taken >= lane.MaxPosition:
+		return 0, nil
+	default:
+		row, err := readHandoutBelow(ctx, tx, l, taken+1)
+		if err != nil {
+			return 0, err
+		}
+
+		if !row.used || !bytes.Equal(row.leaseID, closed) {
+			return 0, nil
+		}
+
+		from = taken + 1
+	}
+
+	var others int
+
+	if err = tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM lane_handout WHERE lane = $1 AND first >= $2 AND (lease_id IS NULL OR lease_id <> $3)`,
+		int(l), lane.ToSigned(from), s.scannedLeaseParam(closed),
+	).Scan(&others); err != nil {
+		return 0, errors.NewStorageError("could not check the rows above lane %d's handover", l, err)
+	}
+
+	if others != 0 {
+		return 0, nil
+	}
+
+	return from, nil
 }
 
 // heldBy reports whether the hand-out went to lease id.
@@ -543,11 +786,11 @@ var (
 	}
 	cleanCloseSQL = engineSQL{
 		postgres: `
-			INSERT INTO lane_close (lease_id, lane, kind, last, closed_at)
-			VALUES ($1, $2, $3, $4, clock_timestamp())`,
+			INSERT INTO lane_close (lease_id, lane, kind, last, settles_last_taken, closed_at)
+			VALUES ($1, $2, $3, $4, $5, clock_timestamp())`,
 		sqlite: `
-			INSERT INTO lane_close (lease_id, lane, kind, last, closed_at)
-			VALUES ($1, $2, $3, $4, strftime('%Y-%m-%d %H:%M:%f', 'now'))`,
+			INSERT INTO lane_close (lease_id, lane, kind, last, settles_last_taken, closed_at)
+			VALUES ($1, $2, $3, $4, $5, strftime('%Y-%m-%d %H:%M:%f', 'now'))`,
 	}
 	// closeStaleSQL takes the close time as $1: microseconds on Postgres, an SQLite date modifier
 	// on SQLite.
@@ -583,6 +826,25 @@ var (
 	}
 )
 
+// scannedLeaseParam passes back a lease ID as a query scanned it: the UUID's text on Postgres, its
+// 16 bytes on SQLite.
+func (s *SQL) scannedLeaseParam(id []byte) any {
+	if s.engine == util.Postgres {
+		return string(id)
+	}
+
+	return id
+}
+
+// handoverLastTaken is what a clean close writes to lane_close.settles_last_taken: the release's
+// last taken position when it hands over, and NULL when it does not. The column is named for the
+// settles pairs an older build wrote there, always beside settles_first; handoverFrom tells the two
+// apart by settles_first, which a handover leaves NULL. Renaming it would take DDL on a table every
+// node has, which a current schema otherwise never runs.
+func handoverLastTaken(req options.LaneLeaseRelease) sql.NullInt64 {
+	return sql.NullInt64{Int64: lane.ToSigned(req.LastTaken), Valid: req.Handover}
+}
+
 // leaseParam is a lease ID in the form the database keeps: a UUID string on Postgres, 16 bytes on SQLite.
 func (s *SQL) leaseParam(id lane.LeaseID) any {
 	if s.engine == util.Postgres {
@@ -607,6 +869,12 @@ func leaseError(msg string, err error) error {
 
 // readLaneState reads the latest hand-out in a lane through the primary key.
 func readLaneState(ctx context.Context, tx *sql.Tx, l uint8) (laneState, error) {
+	return readHandoutBelow(ctx, tx, l, math.MaxInt64)
+}
+
+// readHandoutBelow reads the lane's hand-out with the highest first below before, through the
+// primary key.
+func readHandoutBelow(ctx context.Context, tx *sql.Tx, l uint8, before uint64) (laneState, error) {
 	var (
 		first, last int64
 		handedAt    time.Time
@@ -614,8 +882,8 @@ func readLaneState(ctx context.Context, tx *sql.Tx, l uint8) (laneState, error) 
 	)
 
 	err := tx.QueryRowContext(ctx,
-		`SELECT first, last, handed_at, lease_id FROM lane_handout WHERE lane = $1 ORDER BY first DESC LIMIT 1`,
-		int(l),
+		`SELECT first, last, handed_at, lease_id FROM lane_handout WHERE lane = $1 AND first < $2 ORDER BY first DESC LIMIT 1`,
+		int(l), lane.ToSigned(before),
 	).Scan(&first, &last, &handedAt, &leaseID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return laneState{}, nil

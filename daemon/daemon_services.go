@@ -61,6 +61,9 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	// Check all the command line arguments to determine which services to start
 	help := d.shouldStart(serviceHelp, args)
 	startBlockchain := d.shouldStart(serviceBlockchainFormal, args)
+
+	// Before any service opens the UTXO store, whose lane lease source depends on it.
+	d.daemonStores.blockchainInProcess = startBlockchain
 	startBlockAssembly := d.shouldStart(serviceBlockAssemblyFormal, args)
 	startSubtreeValidation := d.shouldStart(serviceSubtreeValidationFormal, args)
 	startBlockValidation := d.shouldStart(serviceBlockValidationFormal, args)

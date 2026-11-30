@@ -1291,6 +1291,7 @@ message ReleaseLaneLeaseRequest {
   uint64 last_taken = 3;          // Highest position this lease gave out; 0 when it gave none out
   reserved 4, 5;
   reserved "settles_first", "settles_last_taken";
+  bool handover = 6;              // The lane's next lease may start right after last_taken, or at this lease's first position when last_taken is 0. An older build sends false, and the next lease starts above the lane's newest grant
 }
 
 // ReleaseLaneLeaseResponse answers a release.

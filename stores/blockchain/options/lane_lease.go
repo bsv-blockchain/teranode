@@ -12,7 +12,8 @@ type LaneLeaseOpen struct {
 	Holder string
 	// Height is the best block height at the time, recorded for operators.
 	Height uint32
-	// GrantMin requests the first grant's size, capped by the grant limit and positions left.
+	// GrantMin requests the first grant's size, or the size of the lane's last grant when that is
+	// larger, capped by the grant limit and positions left.
 	GrantMin uint64
 	// CloseAfter is the close time of the sweep that runs, under the hand-out lock, before a lane is chosen.
 	CloseAfter time.Duration
@@ -42,6 +43,9 @@ type LaneLeaseRelease struct {
 	Lane  uint8
 	// LastTaken is the highest position the holder gave out in the lane, zero when it gave out none.
 	LastTaken uint64
+	// Handover says no record carries a position of this lease above LastTaken, so the lane's next
+	// lease may start right after it, or at this lease's first position when LastTaken is zero.
+	Handover bool
 }
 
 // WithLaneMapRows has StoreBlock insert the block's lane map rows in the block's own database

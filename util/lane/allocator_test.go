@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -510,6 +511,11 @@ type simService struct {
 	lanes  uint8
 	seq    byte
 	reqs   chan simRequest
+	// handover is each lane's release with Handover; laneOf is each holder's last lane, which an
+	// open by that holder takes back once it is released; first is each lease's first position.
+	handover map[uint8]Release
+	laneOf   map[string]uint8
+	first    map[LeaseID]uint64
 }
 
 type simRequest struct {
@@ -517,15 +523,37 @@ type simRequest struct {
 	reply chan RenewResult
 }
 
-func (s *simService) OpenLaneLease(context.Context, string) (LeaseID, Grant, error) {
+// OpenLaneLease opens on the holder's released lane, continuing it right after its last taken
+// position with a grant sized like the lane's last, as the service does; otherwise on a new lane
+// with the minimum.
+func (s *simService) OpenLaneLease(_ context.Context, holder string) (LeaseID, Grant, error) {
 	s.seq++
-	l := s.lanes
-	s.lanes++
+	id := LeaseID{s.seq}
 
-	g := Grant{Lane: l, First: s.high[l] + 1, Last: s.high[l] + s.min}
-	s.high[l], s.newest[l] = g.Last, leaseGrantStart{LeaseID{s.seq}, g.First}
+	l, ok := s.laneOf[holder]
+	h, released := s.handover[l]
 
-	return LeaseID{s.seq}, g, nil
+	var g Grant
+
+	switch {
+	case ok && released && s.newest[l].lease == h.Lease:
+		from := h.LastTaken + 1
+		if h.LastTaken == 0 {
+			from = s.first[h.Lease]
+		}
+
+		g = Grant{Lane: l, First: from, Last: from + s.high[l] - s.newest[l].first}
+		delete(s.handover, l)
+	default:
+		l = s.lanes
+		s.lanes++
+		g = Grant{Lane: l, First: s.high[l] + 1, Last: s.high[l] + s.min}
+	}
+
+	s.laneOf[holder], s.first[id] = l, g.First
+	s.high[l], s.newest[l] = g.Last, leaseGrantStart{id, g.First}
+
+	return id, g, nil
 }
 
 func (s *simService) RenewLaneLease(_ context.Context, r Renewal) (RenewResult, error) {
@@ -535,7 +563,13 @@ func (s *simService) RenewLaneLease(_ context.Context, r Renewal) (RenewResult, 
 	return <-reply, nil
 }
 
-func (s *simService) ReleaseLaneLease(context.Context, Release) (bool, error) { return false, nil }
+func (s *simService) ReleaseLaneLease(_ context.Context, r Release) (bool, error) {
+	if r.Handover {
+		s.handover[r.Lane] = r
+	}
+
+	return false, nil
+}
 
 func (s *simService) answer(r Renewal) RenewResult {
 	if !r.WantGrant {
@@ -572,13 +606,22 @@ type simCell struct {
 	// mayWait: the cell's burst outruns half a grant within a round trip (G / (2L)), so its takes
 	// may wait.
 	mayWait bool
+	// restart, when set, restarts every holder then: it releases its lease, a new allocator opens
+	// one, and takes resume startIdle later, as a daemon's services start after its first grant.
+	restart, startIdle time.Duration
+	// min is blockchain_laneGrantMin, 10,000 when 0.
+	min uint64
 }
 
 type simResult struct {
 	// waits counts takes that waited, and attempts every Next that found no position, a waiting
-	// take's retries included.
-	takes, waits, steadyWaits, attempts uint64
-	worst                               time.Duration
+	// take's retries included. restartWaits counts the waits from the restart on.
+	takes, waits, steadyWaits, attempts, restartWaits uint64
+	worst                                             time.Duration
+	// before and after are each holder's last grant before the restart and first grant after it;
+	// lastTaken is what its release reported.
+	before, after []Grant
+	lastTaken     []uint64
 }
 
 // simHolder is one process in the simulation.
@@ -605,24 +648,36 @@ func runSimCell(t *testing.T, c simCell) simResult {
 	start := clk.Now()
 	end, steady := start.Add(c.run), start.Add(c.warmUp)
 	rng := rand.New(rand.NewPCG(uint64(c.rtt), uint64(c.holders))) //nolint:gosec // test randomness
-	svc := &simService{min: 10_000, gd: c.gd, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, reqs: make(chan simRequest)}
+	minimum := c.min
+	if minimum == 0 {
+		minimum = 10_000
+	}
+
+	svc := &simService{min: minimum, gd: c.gd, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, reqs: make(chan simRequest),
+		handover: map[uint8]Release{}, laneOf: map[string]uint8{}, first: map[LeaseID]uint64{}}
 	jitter := func(d time.Duration) time.Duration { return time.Duration(float64(d) * (0.8 + 0.4*rng.Float64())) }
 	freeAt := start
 
 	noWait, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	hs := make([]*simHolder, c.holders)
-	for i := range hs {
+	open := func(i int) *Allocator {
 		a := NewAllocator(svc, fmt.Sprintf("pod-%d", i), Timings{Renew: renew, Stop: 2 * time.Minute}, nil)
 		a.now, a.started = clk.Now, true
 		close(a.done)
 		require.NoError(t, a.open(), "the lease and first grant come before any take")
 
-		hs[i] = &simHolder{a: a, nextTake: start, nextTick: start.Add(renew)}
+		return a
+	}
+
+	hs := make([]*simHolder, c.holders)
+	for i := range hs {
+		hs[i] = &simHolder{a: open(i), nextTake: start, nextTick: start.Add(renew)}
 	}
 
 	var res simResult
+
+	restartAt, restarted := start.Add(c.restart), c.restart == 0
 
 	interval := func(now time.Time) time.Duration {
 		if now.Sub(start) < c.idle {
@@ -668,6 +723,10 @@ func runSimCell(t *testing.T, c simCell) simResult {
 				if !now.Before(steady) {
 					res.steadyWaits++
 				}
+
+				if c.restart != 0 && !now.Before(restartAt) {
+					res.restartWaits++
+				}
 			}
 
 			return
@@ -705,6 +764,32 @@ func runSimCell(t *testing.T, c simCell) simResult {
 			} else {
 				consider(h, h.nextTick, "tick")
 			}
+		}
+
+		if !restarted && !at.Before(restartAt) {
+			restarted = true
+			clk.step(restartAt.Sub(clk.Now()))
+
+			for i, h := range hs {
+				if h.inflight { // the old process's request never gets its answer
+					h.req.reply <- RenewResult{}
+					_ = <-h.done
+				}
+
+				h.a.mu.Lock()
+				l := h.a.lane
+				res.before = append(res.before, Grant{Lane: l, First: svc.newest[l].first, Last: svc.high[l]})
+				res.lastTaken = append(res.lastTaken, h.a.leaseTaken)
+				h.a.mu.Unlock()
+
+				require.NoError(t, h.a.Close())
+
+				a := open(i)
+				res.after = append(res.after, a.cur)
+				hs[i] = &simHolder{a: a, nextTake: restartAt.Add(c.startIdle), nextTick: restartAt.Add(renew)}
+			}
+
+			continue
 		}
 
 		if at.After(end) {
@@ -781,12 +866,26 @@ func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 	cells = append(cells, simCell{name: "100k/s, 0.8 s pause", holders: 1, rate: 100_000, rtt: 50 * time.Millisecond, gd: 2 * time.Second,
 		run: 6 * time.Second, warmUp: time.Second, pause: [2]time.Duration{3 * time.Second, 3800 * time.Millisecond}})
 
+	// A restart: every holder releases, a new process opens on its lane five seconds before its takes
+	// resume, as the daemon takes its first grant before its services start, at a grant minimum of
+	// 500 as on mainnet-aero. Takes may wait only at the run's first, fresh open.
+	for _, rtt := range []time.Duration{time.Millisecond, 50 * time.Millisecond, 500 * time.Millisecond} {
+		cells = append(cells,
+			simCell{name: "4,000/s restart", holders: 1, rate: 4000, rtt: rtt, gd: 2 * time.Minute, min: 500, restart: 3 * time.Minute,
+				startIdle: 5 * time.Second, run: 6 * time.Minute, warmUp: 3 * time.Minute, mayWait: true},
+			simCell{name: "100k/s restart", holders: 1, rate: 100_000, rtt: rtt, gd: 2 * time.Second, min: 500, restart: 3 * time.Second,
+				startIdle: 5 * time.Second, run: 12 * time.Second, warmUp: 3 * time.Second, mayWait: true},
+			simCell{name: "1.3M/s over 13 restart", holders: 13, rate: 100_000, rtt: rtt, gd: 2 * time.Second, min: 500, restart: 2 * time.Second,
+				startIdle: 5 * time.Second, run: 10 * time.Second, warmUp: 2 * time.Second, mayWait: true},
+		)
+	}
+
 	for _, c := range cells {
 		t.Run(fmt.Sprintf("%s, %s", c.name, c.rtt), func(t *testing.T) {
 			before := readLaneMetrics()
 			res := runSimCell(t, c)
 
-			t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.worst)
+			t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running, %d after the restart), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.restartWaits, res.worst)
 			require.Equal(t, float64(res.attempts), readLaneMetrics().since(before).waits, "every wait is counted")
 			require.Zero(t, res.steadyWaits, "no take waits in steady running")
 
@@ -795,6 +894,17 @@ func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 			}
 
 			require.LessOrEqual(t, res.worst, 2*c.rtt*6/5+time.Duration(c.holders)*time.Millisecond+time.Millisecond, "a wait lasts at most two round trips")
+
+			if c.restart != 0 {
+				require.Zero(t, res.restartWaits, "no take waits after the restart")
+				require.Len(t, res.after, c.holders)
+
+				for i, g := range res.after {
+					require.Equal(t, res.before[i].Lane, g.Lane, "the holder gets its lane back")
+					require.Equal(t, res.lastTaken[i]+1, g.First, "right after its last taken")
+					require.Equal(t, res.before[i].Len(), g.Len(), "sized like the lane's last grant")
+				}
+			}
 		})
 	}
 }
@@ -1350,21 +1460,91 @@ func TestAllocatorRefusesABadGrant(t *testing.T) {
 }
 
 // The rate a renewal reports is the positions given out since the renewal before last, per second,
-// so the service can size the next grant to it.
+// so the service can size the next grant to it. It counts from 100 ms before the lease's first take,
+// or from the open when that is later, so a burst right after a long idle is not taken for a flood.
 func TestAllocatorReportsItsRateOnAGrantRequest(t *testing.T) {
-	clk := newStepClock()
-	src := newFakeLeases(1000)
-	a := newTestAllocator(t, src, Timings{Renew: time.Hour, Stop: 2 * time.Hour}, clk)
+	for _, tc := range []struct {
+		name      string
+		idle, gap time.Duration
+		rate      uint64
+	}{
+		{"500 positions in 10 seconds", 0, 10 * time.Second, 50},
+		{"500 positions in a millisecond, 5 seconds after the open", 5 * time.Second, time.Millisecond, 4950},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newStepClock()
+			src := newFakeLeases(1000)
+			a := newTestAllocator(t, src, Timings{Renew: time.Hour, Stop: 2 * time.Hour}, clk)
 
-	next(t, a)
-	clk.step(10 * time.Second)
+			require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+			clk.step(tc.idle)
+			next(t, a)
+			clk.step(tc.gap)
 
-	for i := 1; i < 500; i++ {
-		next(t, a) // the 500th is half of the grant, so a grant request goes out
+			for i := 1; i < 500; i++ {
+				next(t, a) // the 500th is half of the grant, so a grant request goes out
+			}
+
+			require.Eventually(t, func() bool { return len(src.grantRequests()) == 1 }, 5*time.Second, time.Millisecond)
+			require.Equal(t, tc.rate, src.grantRequests()[0].Rate)
+		})
+	}
+}
+
+// duringRenewal runs during while a renewal is in flight.
+type duringRenewal struct {
+	*fakeLeases
+	during func()
+}
+
+func (d *duringRenewal) RenewLaneLease(ctx context.Context, r Renewal) (RenewResult, error) {
+	if d.during != nil {
+		d.during()
 	}
 
-	require.Eventually(t, func() bool { return len(src.grantRequests()) == 1 }, 5*time.Second, time.Millisecond)
-	require.Equal(t, uint64(50), src.grantRequests()[0].Rate, "500 positions in 10 seconds")
+	return d.fakeLeases.RenewLaneLease(ctx, r)
+}
+
+// A renewal sent before the lease's first take restarted the rate, and answered after, keeps no
+// sample: it would put a sample older than the restart after it.
+func TestAllocatorDropsTheSampleOfARenewalInFlightAcrossTheFirstTake(t *testing.T) {
+	clk := newStepClock()
+	src := &duringRenewal{fakeLeases: newFakeLeases(1000)}
+	a := NewAllocator(src, "pod-3", Timings{Renew: time.Hour, Stop: 2 * time.Hour}, nil)
+	a.now, a.started = clk.Now, true
+	close(a.done)
+	require.NoError(t, a.open())
+
+	var from time.Time
+
+	src.during = func() {
+		clk.step(5 * time.Second)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		from = clk.Now().Add(-rateLeadIn)
+		_, ok, _, err := a.takeLocked()
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+
+	require.NoError(t, a.renew(false))
+
+	a.mu.Lock()
+	require.Equal(t, [2]rateSample{{from, 0}, {from, 0}}, a.samples, "the renewal sent before the take keeps no sample")
+	a.mu.Unlock()
+
+	// A renewal sent after the take keeps its sample.
+	src.during = nil
+	clk.step(time.Second)
+	sent := clk.Now()
+	require.NoError(t, a.renew(false))
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	require.Equal(t, [2]rateSample{{from, 0}, {sent, 1}}, a.samples)
 }
 
 // scriptedLeases is the lease source of the invariant test. The test sets how it answers the next
@@ -1384,9 +1564,41 @@ type scriptedLeases struct {
 	sent     []Renewal
 	releases []Release
 	closedAt int // releases sent before the first Close, -1 until then
-	// rows is every hand-out row written, with the event number it was written at.
+	// releaseAnswer is how the next release is answered: ok (or empty), lost (recorded, then an
+	// error, as a lost reply) or error (not recorded).
+	releaseAnswer string
+	// handover is each lane's release with Handover, until the lane's next open; handovers counts
+	// the opens that continued one.
+	handover  map[uint8]Release
+	handovers int
+	// rows is every hand-out row standing, with the event number it was written at; a handover
+	// deletes the released lease's rows at and above its start.
 	rows  []scriptedRow
 	event *int
+}
+
+// handoverStart is where a new lease on lane l starts after a release with Handover, 0 for none:
+// right after the released lease's last taken, or at its first row when it took nothing, as long as
+// the lane's newest row is that lease's own.
+func (f *scriptedLeases) handoverStart(l uint8) uint64 {
+	h, ok := f.handover[l]
+	if !ok || f.newest[l].lease != h.Lease {
+		return 0
+	}
+
+	if h.LastTaken != 0 {
+		return h.LastTaken + 1
+	}
+
+	first := uint64(0)
+
+	for _, r := range f.rows {
+		if r.lease == h.Lease && (first == 0 || r.g.First < first) {
+			first = r.g.First
+		}
+	}
+
+	return first
 }
 
 // scriptedRow is a hand-out row the scripted service wrote, and when.
@@ -1444,6 +1656,14 @@ func (f *scriptedLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant,
 	id := LeaseID{f.seq}
 	f.open[id] = l
 
+	if from := f.handoverStart(l); from != 0 {
+		f.handovers++
+		f.rows = slices.DeleteFunc(f.rows, func(r scriptedRow) bool { return r.g.Lane == l && r.g.First >= from })
+		f.high[l] = from - 1
+	}
+
+	delete(f.handover, l)
+
 	f.last = f.grant(id, l, 0)
 	if f.answer == "bad" {
 		f.last = f.badGrant(l)
@@ -1490,8 +1710,21 @@ func (f *scriptedLeases) RenewLaneLease(_ context.Context, r Renewal) (RenewResu
 }
 
 func (f *scriptedLeases) ReleaseLaneLease(_ context.Context, r Release) (bool, error) {
+	if f.releaseAnswer == "error" {
+		return false, errors.NewServiceUnavailableError("blockchain service down")
+	}
+
 	f.releases = append(f.releases, r)
+
+	if _, open := f.open[r.Lease]; open && r.Handover {
+		f.handover[r.Lane] = r
+	}
+
 	delete(f.open, r.Lease)
+
+	if f.releaseAnswer == "lost" {
+		return false, errors.NewServiceUnavailableError("reply lost")
+	}
 
 	return false, nil
 }
@@ -1519,7 +1752,6 @@ type allocModel struct {
 	highest  map[uint8]uint64
 	lastGood time.Time
 	released bool
-	releases []Release
 }
 
 func (m *allocModel) install(g Grant) {
@@ -1587,23 +1819,37 @@ func (m *allocModel) want() bool {
 // in step with a model of its rules and keep the two-grant ordering block assembly's restart relies
 // on. The test turns the loop itself, so the seed fixes every interleaving.
 func TestAllocatorKeepsItsInvariants(t *testing.T) {
+	handovers := 0
+
 	for seed := uint64(1); seed <= 60; seed++ {
-		runAllocModel(t, seed, 400)
+		handovers += runAllocModel(t, seed, 400)
 	}
+
+	require.Positive(t, handovers, "some restart continues its lane")
 }
 
-func runAllocModel(t *testing.T, seed uint64, steps int) {
+// runAllocModel returns how many opens continued a released lane.
+func runAllocModel(t *testing.T, seed uint64, steps int) int {
 	rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // test randomness
 	clk := newStepClock()
 	tm := Timings{Renew: time.Hour, Stop: 2 * time.Minute}
 	m := &allocModel{t: tm, highest: map[uint8]uint64{}}
 	event := 0
-	src := &scriptedLeases{clk: clk, rng: rng, highest: m.highest, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, open: map[LeaseID]uint8{}, closedAt: -1, event: &event}
+	src := &scriptedLeases{clk: clk, rng: rng, highest: m.highest, high: map[uint8]uint64{}, newest: map[uint8]leaseGrantStart{}, open: map[LeaseID]uint8{},
+		closedAt: -1, handover: map[uint8]Release{}, event: &event}
 
 	// The test turns the loop, so the loop never starts and Close has none to wait for.
-	a := NewAllocator(src, "pod-3", tm, nil)
-	a.now, a.started = clk.Now, true
-	close(a.done)
+	start := func() *Allocator {
+		a := NewAllocator(src, "pod-3", tm, nil)
+		a.now, a.started = clk.Now, true
+		close(a.done)
+
+		return a
+	}
+
+	a := start()
+
+	var releases []Release // the releases every process of the run should send, in order
 
 	type takeAt struct {
 		v     uint64
@@ -1678,7 +1924,7 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 			ops = append(ops, fmt.Sprintf("step %s", d))
 			clk.step(d)
 
-		case op < 99:
+		case op < 97:
 			// One turn of the allocator's loop, as run takes it.
 			src.answer = []string{"ok", "ok", "ok", "ok", "slow", "error", "lost", "lost", "closed", "bad", "nogrant"}[rng.IntN(11)]
 			src.during = nil
@@ -1700,7 +1946,7 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 					require.Error(t, err)
 				case !m.acceptable(src.last):
 					require.Error(t, err)
-					m.releases = append(m.releases, Release{Lease: LeaseID{src.seq}, Lane: src.last.Lane})
+					releases = append(releases, Release{Lease: LeaseID{src.seq}, Lane: src.last.Lane})
 				default:
 					require.NoError(t, err)
 
@@ -1771,26 +2017,49 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 				}
 			}
 
-		default:
+		case step == steps:
 			ops = append(ops, "close")
 
 			m.released = true
 			if m.leased {
-				m.releases = append(m.releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken})
+				releases = append(releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken, Handover: true})
 			}
 
+			src.closedAt = -1
 			require.NoError(t, a.Close())
 			require.Equal(t, len(src.releases), src.closedAt, "the release goes out before the client closes")
 			takeOne()
+
+		default:
+			// The process restarts: it stops cleanly, its release reply is lost, its release fails, or
+			// it crashes and sends none. The next process remembers nothing of what this one gave out.
+			kind := []string{"clean", "clean", "lost", "error", "crash"}[rng.IntN(5)]
+			ops = append(ops, "restart "+kind)
+
+			if kind != "crash" {
+				if m.leased && kind != "error" {
+					releases = append(releases, Release{Lease: m.lease, Lane: m.lane, LastTaken: m.taken, Handover: true})
+				}
+
+				src.releaseAnswer, src.closedAt = kind, -1
+				require.NoError(t, a.Close())
+				src.releaseAnswer = ""
+			}
+
+			m = &allocModel{t: tm, highest: map[uint8]uint64{}}
+			src.highest = m.highest
+			a = start()
 		}
 	}
 
-	require.Equal(t, m.releases, src.releases)
+	require.Equal(t, releases, src.releases)
 
-	// The invariants, from what the allocator gave out and what the service wrote alone. No position
-	// lies outside a grant its lease accepted, a position comes twice in a lane only after it was
-	// returned, no grant is accepted twice, and every position of a lane's grant k is taken before
-	// the lane's grant k+2 is written. (The model checks the stop on every take.)
+	// The invariants, from what the allocator gave out and what the service wrote alone, across every
+	// process of the run. No position lies outside a grant its lease accepted, a position comes twice
+	// in a lane only after it was returned, no grant is accepted twice, a lane's standing rows rise by
+	// first in the order they were written, and every position of a row's effective range (its first to
+	// one below the next row's first) is taken before the row two after it is written. (The model
+	// checks the stop on every take.)
 	highest, leaseTaken := map[uint8]uint64{}, map[LeaseID]uint64{}
 
 	for _, tk := range takes {
@@ -1803,8 +2072,18 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 			"position %d:%d lies in no grant its lease accepted", l, p)
 
 		rows := slices.DeleteFunc(slices.Clone(src.rows), func(r scriptedRow) bool { return r.g.Lane != l })
-		k := slices.IndexFunc(rows, func(r scriptedRow) bool { return r.g.First <= p && p <= r.g.Last })
-		require.GreaterOrEqual(t, k, 0, "position %d:%d lies in no row the service wrote", l, p)
+		slices.SortFunc(rows, func(a, b scriptedRow) int { return cmp.Compare(a.g.First, b.g.First) })
+
+		for i := 1; i < len(rows); i++ {
+			require.Greater(t, rows[i].at, rows[i-1].at, "lane %d: row %d starts above row %d but was written before it", l, i, i-1)
+		}
+
+		k := slices.IndexFunc(rows, func(r scriptedRow) bool { return r.g.First > p }) - 1
+		if k == -2 {
+			k = len(rows) - 1
+		}
+
+		require.True(t, k >= 0 && p <= rows[k].g.Last, "position %d:%d lies in no row the service wrote", l, p)
 
 		if k+2 < len(rows) {
 			require.Less(t, tk.at, rows[k+2].at, "position %d:%d of row %d is taken after row %d was written", l, p, k, k+2)
@@ -1832,11 +2111,14 @@ func runAllocModel(t *testing.T, seed uint64, steps int) {
 	for i, r := range src.releases {
 		if _, ok := grants[r.Lease]; ok {
 			require.Equal(t, leaseTaken[r.Lease], src.releases[i].LastTaken, "the release carries the highest position taken")
+			require.True(t, r.Handover, "a lease's release hands over")
 		} else {
 			// A first grant the allocator refused is released with nothing taken.
 			require.Equal(t, Release{Lease: r.Lease, Lane: r.Lane}, r)
 		}
 	}
+
+	return src.handovers
 }
 
 // BenchmarkAllocatorNextParallel measures Next with every goroutine of the run contending on the

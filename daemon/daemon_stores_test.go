@@ -110,6 +110,41 @@ func laneStoreFixture(t *testing.T, name string, lanePositions bool, source func
 	return appSettings, opened
 }
 
+// In a process that runs the blockchain service, the lane lease goes to the daemon's own blockchain
+// store, so the release at shutdown needs no gRPC server, and the next lease continues the lane.
+func TestLaneLeaseSourceInAProcessWithTheBlockchainService(t *testing.T) {
+	appSettings := settings.NewSettings()
+	appSettings.DataFolder = t.TempDir()
+
+	storeURL, err := url.Parse("sqlitememory:///lane-source-in-process")
+	require.NoError(t, err)
+
+	appSettings.BlockChain.StoreURL = storeURL
+
+	d := &Stores{blockchainInProcess: true}
+	t.Cleanup(func() {
+		if d.mainBlockchainStore != nil {
+			_ = d.mainBlockchainStore.Close(context.Background())
+		}
+	})
+
+	src, err := laneLeaseSource(t.Context(), d, ulogger.TestLogger{}, appSettings)
+	require.NoError(t, err)
+	require.NotNil(t, d.mainBlockchainStore, "the source uses the daemon's blockchain store")
+
+	id, g, err := src.OpenLaneLease(t.Context(), "lane-test@host")
+	require.NoError(t, err)
+
+	already, err := src.ReleaseLaneLease(t.Context(), lane.Release{Lease: id, Lane: g.Lane, LastTaken: g.First + 41, Handover: true})
+	require.NoError(t, err)
+	require.False(t, already)
+
+	_, next, err := src.OpenLaneLease(t.Context(), "lane-test@host")
+	require.NoError(t, err)
+	require.Equal(t, g.Lane, next.Lane)
+	require.Equal(t, g.First+42, next.First)
+}
+
 // With the flag off nothing about lane positions runs: no lease source is asked for, and a create
 // writes no position.
 func TestGetUtxoStoreWithLaneMigrationOffGivesNoSource(t *testing.T) {
