@@ -1843,12 +1843,13 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		req.Height = meta.Height
 	}
 
-	g, granted, closed, err := store.RenewLaneLease(ctx, req)
+	g, granted, recorded, closed, err := store.RenewLaneLease(ctx, req)
 	if err != nil {
 		return lane.RenewResult{}, err
 	}
 
-	if granted {
+	// A grant repeated after a lost reply writes no row, so it is not counted again.
+	if recorded {
 		prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
 	}
 
