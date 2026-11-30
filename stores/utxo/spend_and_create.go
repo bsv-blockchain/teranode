@@ -564,7 +564,7 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 		// The create of the wave found a record that was not rolling back, and its rollback has begun
 		// since. A spend takes no lease, so one made now can land after the reversal and name a txid
 		// that holds only a placeholder.
-		return nil, true, errors.NewProcessingError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
+		return nil, true, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
 	}
 
 	if !existing.Creating || len(existing.Attempt) == 0 {
@@ -645,7 +645,9 @@ const (
 //     rollback is busy, the call waits at the record and does not spend again (settle).
 //
 // A create-only call made no spend: it creates again over a hold it may clear and otherwise
-// returns existsErr.
+// returns existsErr. In block context it first finishes a rollback that its owner left open
+// (FinishRollBackCreating), which leaves a hold it then clears, so a block does not wait for the
+// pruner sweep with the create-first order on or off.
 func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext, createOnly bool, spends []*Spend, existsErr error) (bool, []*Spend, error) {
 	hash := tx.TxIDChainHash()
 
@@ -686,6 +688,22 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 	expired := !time.Now().Before(r.deadline)
 
 	if createOnly {
+		if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 {
+			// A rollback that its owner left open would otherwise wait for the pruner sweep, and the
+			// sweep waits for the chain to advance. A block that contains the transaction must not
+			// depend on that, so the call finishes the rollback when it can, as the create-first
+			// call does. The finish leaves a hold, which the call then clears. A failure changes
+			// nothing: the transient error below is returned and the sweep remains.
+			finished, finishErr := FinishRollBackCreating(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, existing.Attempt, existing.Reversed)
+			if finishErr != nil {
+				logger.Warnf("SpendAndCreate: finishing the open rollback of %s failed, left for the sweep: %v", hash.String(), finishErr)
+			}
+
+			if finished && clearHold() {
+				return true, nil, nil
+			}
+		}
+
 		if existing.Hold && !expired && clearHold() {
 			return true, nil, nil
 		}
@@ -1909,11 +1927,24 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 		// no rollback can claim the record since. The record can only be completed, so the finalize
 		// runs. What the refusal says decides how the record ends.
 		if taken := inputNotHeld(spends, err); taken || current.Conflicting {
+			if current.MarkOwed || len(current.BlockIDs) > 0 {
+				// The transaction is in a block, and this code cannot tell which chain that block is
+				// on. Marking it conflicting, with every transaction that spends its outputs, would
+				// demote a transaction of the current chain, so the record is left as it is.
+				releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+				logger.Errorf("RollForwardCreating: tx %s belongs to a block (owed the longest-chain mark %t, block IDs %d), its finalize had begun and it can no longer take an input, so it is not marked conflicting and stays creating until an operator resolves it: %v", hash.String(), current.MarkOwed, len(current.BlockIDs), err)
+
+				// The refusal is not passed on, only its text: a caller would read a verdict on the
+				// transaction in it.
+				return spends, false, errors.NewStorageError("RollForwardCreating: tx %s belongs to a block and can no longer take an input, it is not marked conflicting and is left creating (re-spend: %s)", hash.String(), err.Error())
+			}
+
 			return spends, false, endConflicting(ctx, logger, s, tx, attempt, lease, taken, err)
 		}
 
-		// The repeat of the spend was refused for what a parent is today, locked, conflicting or
-		// gone, and that does not undo the spend.
+		// The repeat of the spend was refused for what a parent is today, locked or gone, and that
+		// does not undo the spend.
 		logger.Warnf("RollForwardCreating: the re-spend of %s was refused, and its finalize had already begun, so the finalize is completed: %v", hash.String(), err)
 
 		spends, _ = GetSpends(tx)
@@ -1949,14 +1980,16 @@ func finalizeBegun(ctx context.Context, s creatingFinisher, hash *chainhash.Hash
 	return current, current.Creating && current.Finalizing && !current.RollingBack && bytes.Equal(current.Attempt, attempt)
 }
 
-// inputNotHeld reports whether the verdict of the store on a spend says that the transaction does
-// not hold one of its inputs and cannot take it: another transaction spent the output, the output
-// is frozen, or its UTXO hash does not match. A spend that the same transaction made earlier is not
-// refused with any of these: the store answers it as done, or refuses it for the state of the
-// parent before it looks at the output.
+// inputNotHeld reports whether the verdict of the store on a spend says that the transaction can no
+// longer be mined through one of its inputs: another transaction spent the output, the output is
+// frozen, its UTXO hash does not match, or the parent is conflicting. The store refuses a
+// conflicting parent before it looks at the output, so that refusal says nothing on who holds the
+// output, and a transaction that spends an output of a conflicting one is conflicting too. A spend
+// that the same transaction made earlier is not refused with the first three: the store answers it
+// as done, or refuses it for the state of the parent.
 func inputNotHeld(spends []*Spend, err error) bool {
 	notHeld := func(e error) bool {
-		return errors.Is(e, errors.ErrSpent) || errors.Is(e, errors.ErrFrozen) || errors.Is(e, errors.ErrUtxoHashMismatch)
+		return errors.Is(e, errors.ErrSpent) || errors.Is(e, errors.ErrFrozen) || errors.Is(e, errors.ErrUtxoHashMismatch) || errors.Is(e, errors.ErrTxConflicting)
 	}
 
 	if notHeld(err) {
@@ -1973,12 +2006,13 @@ func inputNotHeld(spends []*Spend, err error) bool {
 }
 
 // endConflicting completes a record whose finalize has begun and whose transaction can no longer be
-// mined: taken says that an input is not its own (inputNotHeld), and otherwise the record is
-// already marked conflicting, as conflict processing marks the loser of a double spend and its
-// descendants. No rollback can claim such a record, because a pagination child may already have
-// spendable outputs, so it is completed. It is completed as conflicting, and the returned error
-// carries the IsEndedConflicting mark, so that no caller hands the transaction to block assembly or
-// unlocks it.
+// mined: taken says that it can no longer be mined through one of its inputs (inputNotHeld), and
+// otherwise the record is already marked conflicting, as conflict processing marks the loser of a
+// double spend and its descendants. No rollback can claim such a record, because a pagination child
+// may already have spendable outputs, so it is completed. It is completed as conflicting, and the
+// returned error carries the IsEndedConflicting mark, so that no caller hands the transaction to
+// block assembly or unlocks it. The caller never calls it for a record that belongs to a block (the
+// markOwed stamp or a block ID): that block may be on the current chain.
 //
 // The record is marked first, with every transaction that spends its outputs, and finalized after.
 // The mark runs for a record that is marked already too. The walk writes a record before the
@@ -1993,7 +2027,12 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 	if err := markConflictingDetached(ctx, s, hash); err != nil {
 		releaseSpendLease(ctx, logger, s, hash, attempt, lease)
 
-		return errors.NewProcessingError("RollForwardCreating: tx %s can no longer be mined (%v) and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass", hash.String(), cause, err)
+		// The error of the mark is not passed on, only its text. The walk stops at a transaction
+		// that it cannot read, and a spender that has no record gives ErrTxNotFound, which a caller
+		// reads on a spend as a transaction that can never be completed (IsUnwinnableSpendError)
+		// and answers with a rollback. No rollback can claim this record, so the caller would do
+		// nothing and count nothing. The error is a storage error: the pass is repeated.
+		return errors.NewStorageError("RollForwardCreating: tx %s can no longer be mined (%v) and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass: %s", hash.String(), cause, err.Error())
 	}
 
 	if err := finalizeDetached(ctx, logger, s, tx, attempt, lease); err != nil {
@@ -2014,7 +2053,7 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 		return markEndedConflicting(errors.NewTxConflictingError("RollForwardCreating: tx %s is conflicting, its record is complete and is not handed off (re-spend: %s)", hash.String(), cause.Error()))
 	}
 
-	return markEndedConflicting(errors.NewTxConflictingError("RollForwardCreating: tx %s lost an input, its record is complete, conflicting and not handed off", hash.String(), cause))
+	return markEndedConflicting(errors.NewTxConflictingError("RollForwardCreating: tx %s can no longer be mined through an input, its record is complete, conflicting and not handed off", hash.String(), cause))
 }
 
 // markConflictingDetached marks the record of hash as conflicting, and every transaction that

@@ -689,7 +689,7 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 func TestBlockPathConflictingFallbackSettlesATentativeRecord(t *testing.T) {
 	ctx := t.Context()
 
-	container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage))
+	container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage), aeroTest.WithTTLSupport("test"))
 	test.SkipIfContainerUnavailable(t, err)
 
 	t.Cleanup(func() {
@@ -807,6 +807,43 @@ func TestBlockPathConflictingFallbackSettlesATentativeRecord(t *testing.T) {
 			require.False(t, stored.Hold, "and so is the hold its rollback left")
 
 			require.Nil(t, spenderOf(t, f, 0), "the rollback reversed the spend the attempt had made")
+			require.Equal(t, f.rival.TxIDChainHash(), spenderOf(t, f, 1), "the spend of the rival is untouched")
+		})
+
+		t.Run(name+": a rollback that its owner left open is finished by the block, which stores the transaction as conflicting", func(t *testing.T) {
+			f := newFixture(t, name+" open rollback", createFirst)
+			hash := f.inBlock.TxIDChainHash()
+
+			// The owner of the rollback set its marker and stopped before it reversed anything, and its
+			// hold is not busy. The record is rolling back and is not a hold.
+			require.NoError(t, f.store.ReleaseSpendLease(ctx, hash, f.attempt, f.attempt))
+
+			began, err := f.store.BeginCreateFirstRollback(ctx, hash, f.attempt)
+			require.NoError(t, err)
+			require.True(t, began)
+			require.NoError(t, f.store.ReleaseRollbackHold(ctx, hash, f.attempt))
+
+			open := &meta.Data{}
+			require.NoError(t, f.store.GetMeta(ctx, hash, open))
+			require.True(t, open.RollingBack, "precondition: the rollback has begun")
+			require.False(t, open.Hold, "precondition: and has not ended")
+			require.Equal(t, hash, spenderOf(t, f, 0), "precondition: the spend of the attempt is not reversed")
+
+			// A block validates its transactions with locks ignored (blockTxValidatorOptions), which
+			// is what lets the create-first call clear the hold that the finish leaves.
+			txMeta, err := f.v.Validate(ctx, f.inBlock, 100, WithCreateConflicting(true), WithIgnoreLocked(true))
+			require.ErrorIs(t, err, errors.ErrTxConflicting, "the block's transaction is decided, and does not wait for the sweep")
+			require.NotNil(t, txMeta)
+			require.True(t, txMeta.Conflicting)
+
+			stored := &meta.Data{}
+			require.NoError(t, f.store.GetMeta(ctx, hash, stored))
+			require.True(t, stored.Conflicting, "the transaction is stored as conflicting")
+			require.False(t, stored.Creating, "the record of the attempt is gone")
+			require.False(t, stored.RollingBack)
+			require.False(t, stored.Hold, "and so is the hold its rollback left")
+
+			require.Nil(t, spenderOf(t, f, 0), "the block finished the rollback, which reversed the spend the attempt had made")
 			require.Equal(t, f.rival.TxIDChainHash(), spenderOf(t, f, 1), "the spend of the rival is untouched")
 		})
 

@@ -843,7 +843,9 @@ func (s *Store) rollForwardCreatingBeforeSetMined(ctx context.Context, hashes []
 // is stamped with the markOwed bin before it is rolled forward (stampMarkOwed), so that no rollback
 // can claim it from then on and the sweep does not announce it to block assembly: a record that
 // this call cannot complete is left for the sweep, and a rollback of it would free outputs that a
-// mined transaction spent.
+// mined transaction spent. A stamp that fails stops the call before any roll-forward: the error of
+// the stamp is returned, or with tolerant true it is the error of every creating record. A
+// roll-forward never completes a stamped record as conflicting (utxo.RollForwardCreating).
 func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainhash.Hash, blockHeight uint32, tolerant, onLongestChain bool) (map[chainhash.Hash]error, error) {
 	failed := make(map[chainhash.Hash]error)
 
@@ -883,9 +885,20 @@ func (s *Store) rollForwardCreatingRecords(ctx context.Context, hashes []*chainh
 
 	if onLongestChain {
 		if stampErr := s.stampMarkOwed(tentative); stampErr != nil {
-			// The records are rolled forward all the same. One that is not completed is then open to
-			// a rollback, as it was before the stamp existed, so the failure is not hidden.
-			s.logger.Errorf("[setMined] create-first pre-flight: the creating records of transactions on the longest chain could not be stamped, a rollback can still claim one that is not completed: %v", stampErr)
+			// A record that is not stamped is open to a rollback, and a roll-forward that finds one
+			// of its inputs taken would complete it as conflicting. Neither may happen to a
+			// transaction of the longest chain, so no record is rolled forward without the stamp.
+			s.logger.Errorf("[setMined] create-first pre-flight: the creating records of transactions on the longest chain could not be stamped, so they are not rolled forward: %v", stampErr)
+
+			if !tolerant {
+				return failed, stampErr
+			}
+
+			for _, rec := range tentative {
+				failed[rec.hash] = stampErr
+			}
+
+			return failed, s.clearCreatingWithoutAttempt(legacy)
 		}
 	}
 
@@ -1039,7 +1052,10 @@ func (s *Store) readCreatingRecords(ctx context.Context, hashes []*chainhash.Has
 // reads the transaction and rolls it forward (re-spend and finalize). It returns nil for a record
 // that has been completed or is gone since the batch read, and for one that the roll-forward
 // completed as conflicting (utxo.IsEndedConflicting): that record is final, and the write that
-// follows applies to it as to any final record.
+// follows applies to it as to any final record. The roll-forward completes no record as conflicting
+// that carries the markOwed stamp or a block ID, so that answer comes only for a block off the
+// longest chain. For a stamped record the roll-forward returns a retryable error and the record
+// stays creating.
 func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingRecord, blockHeight uint32) error {
 	md, err := s.Get(ctx, &rec.hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.BlockIDs, fields.BlockHeights)
 	if err != nil {

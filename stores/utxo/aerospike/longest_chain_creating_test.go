@@ -148,15 +148,15 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 	})
 }
 
-// TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt covers a creating record that the
-// mark finds and cannot complete. Its transaction is in a block of the longest chain, and the record
-// is left for the sweep, which would roll back an attempt that can never spend its inputs. A
-// rollback unspends by txid, so it would free outputs that a mined transaction spent. The pre-flight
-// stamps the record before it rolls it forward, and no rollback claims a stamped record.
-// A creating record that the pre-flight completes as conflicting is complete: its finalize had
-// begun and it lost an input. The write the pre-flight runs for applies to it in the same call, as
-// to any final record, and the call does not fail.
-func TestMarkOnLongestChain_ARecordCompletedAsConflictingIsMarkedInTheSameCall(t *testing.T) {
+// TestMarkOnLongestChain_ARecordThatLostAnInputIsNotCompletedAsConflicting covers a creating record
+// whose finalize had begun and that lost an input. It is not completed as conflicting
+// by a write that marks its transaction as mined on the longest chain. The pre-flight has stamped
+// it as the record of a transaction in a best-chain block, and marking it conflicting, with every
+// transaction that spends its outputs, would demote a transaction of the current chain. The record
+// stays creating and stamped, the write is not applied to it, and the call fails with an error that
+// its caller retries. A block off the longest chain stamps nothing: its setMined completes the
+// record as conflicting and does not fail.
+func TestMarkOnLongestChain_ARecordThatLostAnInputIsNotCompletedAsConflicting(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.UtxoBatchSize = 4
@@ -185,18 +185,41 @@ func TestMarkOnLongestChain_ARecordCompletedAsConflictingIsMarkedInTheSameCall(t
 
 			require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "precondition: the tentative record carries its height")
 
-			require.NoError(t, tc.mark(hash), "a record that was completed does not fail the call")
+			err := tc.mark(hash)
+			require.Error(t, err, "a record that was not completed fails the call")
+			require.True(t, errors.IsRetryableError(err), "the caller keeps the block and retries: %v", err)
+			require.NotErrorIs(t, err, errors.ErrTxConflicting, "the call gives no verdict on a transaction of the longest chain")
 
 			got := &meta.Data{}
 			require.NoError(t, store.GetMeta(ctx, hash, got))
-			require.False(t, got.Creating, "the record is complete")
-			require.True(t, got.Conflicting, "and conflicting")
+			require.True(t, got.Creating, "the record is not completed")
+			require.False(t, got.Conflicting, "and it is not marked conflicting")
+			require.True(t, got.MarkOwed, "it keeps the stamp, so no rollback claims it")
 
-			require.Nil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "the write was applied to it in the same call")
+			require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "the write was not applied to it")
 		})
 	}
+
+	t.Run("setMined of a block off the longest chain completes the record as conflicting", func(t *testing.T) {
+		paginated, _, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, 8217, nil)
+		hash := paginated.TxIDChainHash()
+
+		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 1000, SubtreeIdx: 0, OnLongestChain: false})
+		require.NoError(t, err, "a record that was completed does not fail the call")
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.False(t, got.Creating, "the record is complete")
+		require.True(t, got.Conflicting, "and conflicting")
+		require.False(t, got.MarkOwed, "a block off the longest chain stamps nothing")
+	})
 }
 
+// TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt covers a creating record that the
+// mark finds and cannot complete. Its transaction is in a block of the longest chain, and the record
+// is left for the sweep, which would roll back an attempt that can never spend its inputs. A
+// rollback unspends by txid, so it would free outputs that a mined transaction spent. The pre-flight
+// stamps the record before it rolls it forward, and no rollback claims a stamped record.
 func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -343,6 +366,143 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
 
 		require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String())
+	})
+
+	// A record without the stamp is open to a rollback, and a roll-forward that found one of its
+	// inputs taken would complete it as conflicting. So a stamp that fails stops the roll-forward,
+	// also of a record that could be completed, and the call is repeated.
+	for _, tc := range []struct {
+		name string
+		seed int
+		mark func(hash *chainhash.Hash) error
+	}{
+		{"the mark on the longest chain", 8306, func(hash *chainhash.Hash) error {
+			return store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+		}},
+		{"setMined of a block on the longest chain", 8307, func(hash *chainhash.Hash) error {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 1000, SubtreeIdx: 0, OnLongestChain: true})
+
+			return err
+		}},
+	} {
+		t.Run("a stamp that fails stops the roll-forward: "+tc.name, func(t *testing.T) {
+			parent := conflictingIndexParent(t, ctx, store, tc.seed, 3)
+			child := conflictingIndexTx(t, parent, []uint32{0}, 1)
+			hash := child.TxIDChainHash()
+
+			_, err := store.Create(ctx, child, 900, utxo.WithCreating(true))
+			require.NoError(t, err)
+
+			stamps := 0
+
+			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, isWrite := records[0].(*aerospike.BatchWrite); isWrite {
+					stamps++
+
+					return aerospike.ErrNetwork
+				}
+
+				return client.BatchOperate(policy, records)
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			err = tc.mark(hash)
+			require.Error(t, err)
+			require.ErrorIs(t, err, errors.ErrStorageError, "a stamp that failed is a fault of the store, and the error says so")
+			require.True(t, errors.IsRetryableError(err), "the caller retries: %v", err)
+			require.Equal(t, 1, stamps, "the stamp is the only batch write the call sent")
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, hash, got))
+			require.True(t, got.Creating, "a record that could be completed is not rolled forward without the stamp")
+			require.False(t, got.MarkOwed)
+			require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "and the write is not applied to it")
+
+			store.SetBatchOperateFn(nil)
+
+			require.NoError(t, tc.mark(hash), "the repeat stamps the record and completes it")
+			require.NoError(t, store.GetMeta(ctx, hash, got))
+			require.False(t, got.Creating)
+		})
+	}
+}
+
+// TestMarkOnLongestChain_CompletesAStampedRecordWhoseParentIsPruned covers the creating record of a
+// transaction that is in a block of the longest chain, whose parent was pruned after the attempt
+// spent its output. The re-spend of the roll-forward finds no parent. A creating record is no
+// evidence of its own spend, so without the stamp the record stays creating. The stamp says that a
+// block of the longest chain holds the transaction, and no rollback can claim a stamped record, so
+// the spend is accepted and the record is completed and marked. The setMined of a valid block
+// would otherwise fail for good.
+func TestMarkOnLongestChain_CompletesAStampedRecordWhoseParentIsPruned(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	// orphaned leaves the tentative record of a transaction whose attempt spent its input and
+	// stopped, and then removes the parent, as the pruner does once every output of it is spent.
+	orphaned := func(t *testing.T, seed int) *bt.Tx {
+		t.Helper()
+
+		parent := conflictingIndexParent(t, ctx, store, seed, 1)
+		child := conflictingIndexTx(t, parent, []uint32{0}, 1)
+
+		md, err := store.Create(ctx, child, 900, utxo.WithCreating(true))
+		require.NoError(t, err)
+
+		_, err = store.Spend(ctx, child, 900, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+		require.NoError(t, err, "precondition: the attempt spent its input")
+
+		require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), md.Attempt, md.Attempt))
+		require.NoError(t, store.DeleteComplete(ctx, parent.TxIDChainHash()))
+		require.ErrorIs(t, store.GetMeta(ctx, parent.TxIDChainHash(), &meta.Data{}), errors.ErrTxNotFound, "precondition: the parent is gone")
+
+		return child
+	}
+
+	for _, tc := range []struct {
+		name string
+		seed int
+		mark func(hash *chainhash.Hash) error
+	}{
+		{"the mark on the longest chain", 8401, func(hash *chainhash.Hash) error {
+			return store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+		}},
+		{"setMined of a block on the longest chain", 8402, func(hash *chainhash.Hash) error {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 1000, SubtreeIdx: 0, OnLongestChain: true})
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := orphaned(t, tc.seed)
+			hash := child.TxIDChainHash()
+
+			require.NoError(t, tc.mark(hash), "the record of a transaction on the longest chain is completed although its parent is gone")
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, hash, got))
+			require.False(t, got.Creating, "the record is complete")
+			require.False(t, got.Conflicting)
+			require.Nil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "and it is mined on the longest chain")
+		})
+	}
+
+	t.Run("without the stamp the record is no evidence of its spend, and stays creating", func(t *testing.T) {
+		child := orphaned(t, 8403)
+		hash := child.TxIDChainHash()
+
+		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 1000, SubtreeIdx: 0, OnLongestChain: false})
+		require.ErrorIs(t, err, errors.ErrTxNotFound, "a block off the longest chain stamps nothing, and the spend of a parent that is gone is refused")
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.True(t, got.Creating)
+		require.False(t, got.MarkOwed)
 	})
 }
 

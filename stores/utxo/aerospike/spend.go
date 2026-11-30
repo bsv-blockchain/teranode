@@ -1261,12 +1261,21 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 			// rival's take is the same exposure spend-first has, and it is bounded by the
 			// conflict path. A record that is still creating or rolling back is not that
 			// evidence: it is the tentative record of a create-first attempt whose spends
-			// are not yet proven, so ErrTxNotFound stays and the sweep rolls the record back.
+			// are not yet proven, so ErrTxNotFound stays. The sweep rolls such a record back,
+			// unless its transaction is in a block.
+			//
+			// A creating record that carries the markOwed stamp is evidence of another kind:
+			// the pre-flight of a write that marks the transaction as mined on the longest
+			// chain set it, so a block of that chain holds the transaction. No rollback can
+			// claim the record, and without this it could never be completed once its parent
+			// is pruned, which would stop the setMined of a valid block. The exposure is the
+			// one a final record has: a stamp that outlived its block (README, Longest-chain
+			// stamp) completes a record whose input a rival took.
 			if !result.spenderChecked {
-				if md, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee, fields.Creating, fields.RollingBack); getErr == nil {
+				if md, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee, fields.Creating, fields.RollingBack, fields.MarkOwed); getErr == nil {
 					result.spenderChecked = true
 
-					if md != nil && (md.Creating || md.RollingBack) {
+					if md != nil && (md.RollingBack || (md.Creating && !md.MarkOwed)) {
 						s.logger.Debugf("[Validate][%s] parent tx not found and the tx record is still creating or rolling back, which is no evidence of this tx's spend", tx.TxID())
 					} else {
 						s.logger.Warnf("[Validate][%s] parent tx not found, but tx already exists in store, assuming already blessed", tx.TxID())

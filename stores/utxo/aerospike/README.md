@@ -632,24 +632,41 @@ rollback of such a record would delete a page under the spend of a descendant.
   whose answer is lost, or a caller that runs out of time leaves the master `creating` and
   `finalizing`. Every recovery path still selects the record by its `creating` bin, and a repeat
   of the finalize completes it.
-- **Recovery does not depend on a new spend.** The Lua spend refuses a locked or conflicting
-  parent before it sees that an output is already spent by the same transaction, and a parent can
-  be gone. `utxo.RollForwardCreating` sets the failure of its re-spend aside for a record that
-  carries the mark under the attempt, and runs the finalize. A re-spend whose outcome is unknown
-  is not set aside: its lease stays, and a later roll-forward completes the record.
+- **Recovery does not depend on a new spend.** The Lua spend refuses a locked parent before it
+  sees that an output is already spent by the same transaction, and a parent can be gone.
+  `utxo.RollForwardCreating` sets that failure of its re-spend aside for a record that carries
+  the mark under the attempt, and runs the finalize. A re-spend whose outcome is unknown is not
+  set aside: its lease stays, and a later roll-forward completes the record. A parent that is
+  conflicting is not set aside: see the next point.
 - **A record that can no longer be mined ends as conflicting.** The mark stops the rollback, not
   every unspend: the conflict processing of a block takes back the spend of an input that the
-  winner of a double spend needs, and marks the loser conflicting. When the re-spend says that an
-  input is not the transaction's own (another transaction spent it, it is frozen, or its UTXO hash
-  does not match), or the record is already conflicting, the roll-forward still completes the
-  record, because nothing can roll it back. It marks the record conflicting first, with every
+  winner of a double spend needs, and marks the loser conflicting. When the re-spend says that the
+  transaction can no longer be mined through an input (another transaction spent it, it is frozen,
+  its UTXO hash does not match, or its parent is conflicting), or the record is already
+  conflicting, the roll-forward still completes the record, because nothing can roll it back. It
+  marks the record conflicting first, with every
   transaction that spends its outputs. It does that for a record that is marked already too: the
   mark writes a record before its descendants, so a mark that failed part way left the record
   marked and a descendant not, and only a repeat reaches that descendant. It returns an error for
   which `utxo.IsEndedConflicting` is true, so no caller announces the transaction to block assembly
-  or unlocks it. A block that finds the record in its way (`SettleTentativeInTheWay`), setMined and
-  the mark on the longest chain take that result as a completed record and go on. It reverses
-  nothing: the transaction keeps its other inputs, as a demoted loser does.
+  or unlocks it. A block that finds the record in its way (`SettleTentativeInTheWay`) and the
+  setMined of a block off the longest chain take that result as a completed record and go on. It
+  reverses nothing: the transaction keeps its other inputs, as a demoted loser does.
+- **A mark that fails.** The mark stops at a transaction that it cannot read or write, and a
+  spender that has no record is one. The record then stays creating, and the roll-forward returns
+  a retryable error that carries the text of the failure and no verdict on a spend. The sweep
+  counts a failure and the next pass repeats the mark. A record that the mark did reach is
+  conflicting and carries a delete-at-height, and the pruner removes a conflicting record at that
+  height although it is still creating.
+- **A record that belongs to a block never ends as conflicting.** A record that carries the
+  `markOwed` stamp or a block ID is the record of a transaction in a block, and the roll-forward
+  cannot tell which chain that block is on. Marking it conflicting, with every transaction that
+  spends its outputs, would demote a transaction of the current chain. So the roll-forward marks
+  nothing, releases its lease, logs an error and returns a retryable error with no verdict in it.
+  The record stays creating. **This state has no automatic exit:** the sweep fails on the record
+  on every block, and the setMined of its block fails until an operator resolves the conflict
+  between the store and the chain. Both automatic exits, a rollback and a conflicting mark, would
+  change the state of a transaction that a block holds.
 - **Scope.** Only a record with an `attempt` token and at least one pagination child is marked. A
   single-record transaction clears in one write, and a record with no token is never rolled back.
 - **Limit.** A record whose children were cleared by a binary that did not write the mark is not
@@ -674,8 +691,19 @@ or an unwind, and a later attempt wrote a tentative record at the same txid.
   template. It applies the same rule to a creating record that carries block IDs.
 - **What it does not do.** It does not complete the record, and it does not apply the mark. A
   stamped record that the pre-flight could not complete keeps its `unminedSince`, and the call
-  that asked for the mark returns an error. A later mark, or the setMined of its block, finds the
-  record complete and marks it.
+  that asked for the mark returns an error. A later mark, or the setMined of its block, marks the
+  record only when a later roll-forward completed it.
+- **A stamp that fails.** The pre-flight rolls no record forward without the stamp. A stamp write
+  that fails returns its error, which the caller retries.
+- **A parent that is gone.** A spend whose parent is pruned is accepted when the record of the
+  spender exists and is final. A creating record is no such evidence, except when it carries the
+  stamp: a block of the longest chain holds its transaction, so its roll-forward is completed.
+  Without this a stamped record whose parent was pruned could never be completed.
+- **A stamped record that cannot be completed has no exit.** When another transaction holds an
+  input of a stamped record, the store and the chain disagree. No rollback can claim the record
+  and it is never marked conflicting, so it stays creating. The sweep logs an error and counts a
+  failure on every block, and the setMined of its block fails until an operator resolves it. Only
+  a mark off the longest chain removes the stamp.
 - **Clearing.** The bin is inert on a record that is no longer creating. A mark off the longest
   chain removes it. The native sub-op does not know the bin, so a mark off the longest chain always
   uses the expression write path, also on a server that serves the native mark. A stamp that

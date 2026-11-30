@@ -74,9 +74,11 @@ type fakeSweepStore struct {
 	spends         []chainhash.Hash
 	finalized      []chainhash.Hash
 	setConflicting []chainhash.Hash
-	unlocked       []chainhash.Hash
-	lastLimit      int
-	onUnlock       func()
+	// setConflictingErr is the error SetConflicting returns after it recorded the hashes.
+	setConflictingErr error
+	unlocked          []chainhash.Hash
+	lastLimit         int
+	onUnlock          func()
 	// unlockErrs is popped once per SetLocked(false) call; a nil entry or an empty list succeeds.
 	unlockErrs   []error
 	unlockCalls  int
@@ -315,7 +317,7 @@ func (f *fakeSweepStore) ClearCreateFirstHold(_ context.Context, hash *chainhash
 
 func (f *fakeSweepStore) SetConflicting(_ context.Context, txHashes []chainhash.Hash, _ bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	f.setConflicting = append(f.setConflicting, txHashes...)
-	return nil, nil, nil
+	return nil, nil, f.setConflictingErr
 }
 
 func newSweepServer(t *testing.T, store utxo.Store) *Server {
@@ -2291,7 +2293,7 @@ func newSweepAerospikeStore(t *testing.T) *teranode_aerospike.Store {
 
 	ctx := t.Context()
 
-	container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage))
+	container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage), aeroTest.WithTTLSupport("test"))
 	test.SkipIfContainerUnavailable(t, err)
 
 	t.Cleanup(func() {
@@ -2517,42 +2519,131 @@ func TestSweepCreatingTxsTakesARecordEndedAsConflictingAsSettled(t *testing.T) {
 	txA := oneOutputTx(1)
 	hashA := *txA.TxIDChainHash()
 
+	md := meta.Data{Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA}
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	store := &fakeSweepStore{
+		NullStore:   ns,
+		stale:       []chainhash.Hash{hashA},
+		getResp:     map[chainhash.Hash]*meta.Data{hashA: &md},
+		spendErr:    errors.ErrSpent,
+		spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
+	}
+
+	ba := blockassembly.NewMock()
+
+	s := newSweepServer(t, store)
+	s.blockAssemblyClient = ba
+
+	failures := testutil.ToFloat64(prunerCreatingSweepFailures)
+
+	s.sweepCreatingTxs(context.Background(), 100)
+
+	require.Equal(t, []chainhash.Hash{hashA}, store.setConflicting, "the roll-forward marks the record conflicting")
+	require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "and completes it")
+	require.Empty(t, store.began, "the sweep asks for no rollback of a record that is complete")
+	require.Empty(t, store.unspent)
+	require.Zero(t, store.liveReads, "and reads no lease for it")
+	require.Equal(t, failures, testutil.ToFloat64(prunerCreatingSweepFailures), "a record that is settled is not a failure of the pass")
+	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	require.Empty(t, store.unlocked)
+	require.Empty(t, s.handOffs)
+}
+
+// TestSweepCreatingTxsCountsARecordWhoseConflictingMarkFailed covers a record whose finalize had
+// begun, that lost an input, and whose conflicting mark stopped at a spender with no record. The
+// error of that walk is ErrTxNotFound, which on a spend sends the sweep to its rollback. No
+// rollback can claim a record whose finalize has begun, so the sweep would do nothing and count
+// nothing. The record is a failure of the pass, and the next pass repeats the mark. The store of
+// this test would grant a rollback, so a sweep that asked for one would unspend.
+func TestSweepCreatingTxsCountsARecordWhoseConflictingMarkFailed(t *testing.T) {
+	txA := oneOutputTx(1)
+	hashA := *txA.TxIDChainHash()
+
+	md := meta.Data{Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA}
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	store := &fakeSweepStore{
+		NullStore:         ns,
+		stale:             []chainhash.Hash{hashA},
+		getResp:           map[chainhash.Hash]*meta.Data{hashA: &md},
+		spendErr:          errors.ErrSpent,
+		spendSpends:       []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
+		setConflictingErr: errors.NewTxNotFoundError("spender record is gone"),
+	}
+
+	ba := blockassembly.NewMock()
+
+	s := newSweepServer(t, store)
+	s.blockAssemblyClient = ba
+
+	failures := testutil.ToFloat64(prunerCreatingSweepFailures)
+
+	s.sweepCreatingTxs(context.Background(), 100)
+
+	require.Equal(t, []chainhash.Hash{hashA}, store.setConflicting, "the roll-forward tried the mark")
+	require.Empty(t, store.finalized, "a record that is not marked is not completed")
+	require.Empty(t, store.began, "the sweep asks for no rollback of a record that no rollback can claim")
+	require.Empty(t, store.unspent)
+	require.Equal(t, failures+1, testutil.ToFloat64(prunerCreatingSweepFailures), "the pass counts the record that it could not complete")
+	ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	require.Empty(t, store.unlocked)
+	require.Empty(t, s.handOffs)
+}
+
+// TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting covers a record that belongs to a block,
+// whose finalize had begun and whose re-spend says that it can no longer take an input. The sweep
+// cannot tell which chain the block is on, and a transaction of the current chain must not be
+// marked conflicting with the transactions that spend its outputs. So the record is left as it is:
+// nothing is marked, finalized, rolled back or announced, and the pass counts a failure.
+func TestSweepCreatingTxsNeverEndsARecordOfABlockAsConflicting(t *testing.T) {
+	txA := oneOutputTx(1)
+	hashA := *txA.TxIDChainHash()
+
 	for name, record := range map[string]meta.Data{
-		"an ordinary tentative record":     {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA},
-		"a record that belongs to a block": {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, MarkOwed: true},
+		"owed the longest-chain mark": {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, MarkOwed: true},
+		"carries a block ID":          {Creating: true, Finalizing: true, Attempt: sweepToken, Tx: txA, BlockIDs: []uint32{7}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			ns, err := nullstore.NewNullStore()
-			require.NoError(t, err)
+		for refusal, spendErr := range map[string]error{
+			"another transaction spent an input": errors.ErrSpent,
+			"a parent is conflicting":            errors.ErrTxConflicting,
+		} {
+			t.Run(name+", "+refusal, func(t *testing.T) {
+				ns, err := nullstore.NewNullStore()
+				require.NoError(t, err)
 
-			md := record
+				md := record
 
-			store := &fakeSweepStore{
-				NullStore:   ns,
-				stale:       []chainhash.Hash{hashA},
-				getResp:     map[chainhash.Hash]*meta.Data{hashA: &md},
-				spendErr:    errors.ErrSpent,
-				spendSpends: []*utxo.Spend{{Vout: 1, Err: errors.ErrSpent}},
-			}
+				store := &fakeSweepStore{
+					NullStore:   ns,
+					stale:       []chainhash.Hash{hashA},
+					getResp:     map[chainhash.Hash]*meta.Data{hashA: &md},
+					spendErr:    spendErr,
+					spendSpends: []*utxo.Spend{{Vout: 1, Err: spendErr}},
+				}
 
-			ba := blockassembly.NewMock()
+				ba := blockassembly.NewMock()
 
-			s := newSweepServer(t, store)
-			s.blockAssemblyClient = ba
+				s := newSweepServer(t, store)
+				s.blockAssemblyClient = ba
 
-			failures := testutil.ToFloat64(prunerCreatingSweepFailures)
+				failures := testutil.ToFloat64(prunerCreatingSweepFailures)
 
-			s.sweepCreatingTxs(context.Background(), 100)
+				s.sweepCreatingTxs(context.Background(), 100)
 
-			require.Equal(t, []chainhash.Hash{hashA}, store.setConflicting, "the roll-forward marks the record conflicting")
-			require.Equal(t, []chainhash.Hash{hashA}, store.finalized, "and completes it")
-			require.Empty(t, store.began, "the sweep asks for no rollback of a record that is complete")
-			require.Empty(t, store.unspent)
-			require.Zero(t, store.liveReads, "and reads no lease for it")
-			require.Equal(t, failures, testutil.ToFloat64(prunerCreatingSweepFailures), "a record that is settled is not a failure of the pass")
-			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-			require.Empty(t, store.unlocked)
-			require.Empty(t, s.handOffs)
-		})
+				require.Empty(t, store.setConflicting, "a transaction that is in a block is not marked conflicting")
+				require.Empty(t, store.finalized, "and its record is not completed")
+				require.Empty(t, store.began, "and never rolled back")
+				require.Empty(t, store.unspent)
+				require.Equal(t, failures+1, testutil.ToFloat64(prunerCreatingSweepFailures), "the pass counts the record that it could not complete")
+				ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				require.Empty(t, store.unlocked)
+				require.Empty(t, s.handOffs)
+			})
+		}
 	}
 }

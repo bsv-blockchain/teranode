@@ -1431,14 +1431,95 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 	t.Run("a create-only call over a record whose rollback is still open returns a transient error, not ErrTxExists", func(t *testing.T) {
 		f := &fakeSequentialStore{
 			createErr: errors.NewTxExistsError("rolling back"),
-			existing:  meta.Data{Creating: true, RollingBack: true},
+			existing:  meta.Data{Creating: true, RollingBack: true, Attempt: []byte{7}},
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, WithCreateOnly())
 		require.ErrorIs(t, err, errors.ErrProcessing)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Nil(t, spends)
-		require.Equal(t, []string{"create", "getmeta"}, f.callSeq, "no clear, no unspend: a create-only call made no spend")
+		require.Equal(t, []string{"create", "getmeta"}, f.callSeq, "no clear, no unspend: a create-only call made no spend, and outside a block it finishes no rollback")
+	})
+
+	t.Run("a create-only call in block context finishes a rollback that its owner left open, and creates again", func(t *testing.T) {
+		inBlock := []CreateOption{WithCreateOnly(), WithMinedBlockInfo(MinedBlockInfo{BlockID: 1, BlockHeight: 99})}
+
+		// The finish reverses the inputs of the transaction, so it has some.
+		rolledBack := scriptedTwoInputTx(t)
+
+		for name, tc := range map[string]struct {
+			existing meta.Data
+			seq      []string
+		}{
+			"the inputs are not reversed yet": {
+				meta.Data{Creating: true, RollingBack: true, Attempt: []byte{7}},
+				[]string{"create", "getmeta", "take", "leases", "unspend", "release", "delete", "clear", "create"},
+			},
+			"the inputs are reversed, only the end is left": {
+				meta.Data{Creating: true, RollingBack: true, Reversed: true, Attempt: []byte{7}},
+				[]string{"create", "getmeta", "delete", "clear", "create"},
+			},
+		} {
+			f := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				createMeta:  &meta.Data{},
+				existing:    tc.existing,
+				clearResult: true,
+			}
+
+			md, spends, err := SequentialSpendAndCreate(ctx, logger, f, rolledBack, 100, false, inBlock...)
+			require.NoError(t, err, name)
+			require.Same(t, f.createMeta, md, name)
+			require.Nil(t, spends, name)
+			require.Equal(t, tc.seq, f.callSeq, "%s: the rollback is finished under its hold, the hold it leaves is cleared, and the create runs again", name)
+			require.Equal(t, []bool{true}, f.clearAdopt, "%s: a block clears the hold at once", name)
+		}
+	})
+
+	t.Run("a create-only call in block context that cannot finish the open rollback returns a transient error, not ErrTxExists", func(t *testing.T) {
+		inBlock := []CreateOption{WithCreateOnly(), WithMinedBlockInfo(MinedBlockInfo{BlockID: 1, BlockHeight: 99})}
+		rolledBack := scriptedTwoInputTx(t)
+
+		for name, tc := range map[string]struct {
+			store *fakeSequentialStore
+			seq   []string
+		}{
+			"the hold of the attempt is refused": {
+				&fakeSequentialStore{takeDeclined: true},
+				[]string{"create", "getmeta", "take"},
+			},
+			"a spender still holds a lease": {
+				&fakeSequentialStore{leasesLive: -1},
+				[]string{"create", "getmeta", "take", "leases", "release"},
+			},
+			"the finish fails": {
+				&fakeSequentialStore{takeErr: errors.NewStorageError("take boom")},
+				[]string{"create", "getmeta", "take"},
+			},
+			"the hold that the finish left is not cleared": {
+				&fakeSequentialStore{},
+				[]string{"create", "getmeta", "take", "leases", "unspend", "release", "delete", "clear"},
+			},
+			"the record carries no attempt token": {
+				&fakeSequentialStore{},
+				[]string{"create", "getmeta"},
+			},
+		} {
+			f := tc.store
+			f.createErr = errors.NewTxExistsError("rolling back")
+			f.existing = meta.Data{Creating: true, RollingBack: true, Attempt: []byte{7}}
+
+			if name == "the record carries no attempt token" {
+				f.existing.Attempt = nil
+			}
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, rolledBack, 100, false, inBlock...)
+			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a record that is rolling back is not a stored transaction", name)
+			require.Nil(t, spends, name)
+			require.Equal(t, tc.seq, f.callSeq, name)
+			require.Equal(t, 1, f.createCalls, "%s: the create is not repeated over a record that is still there", name)
+		}
 	})
 
 	t.Run("a create-only duplicate returns ErrTxExists unchanged", func(t *testing.T) {
@@ -1937,7 +2018,6 @@ func TestRollForwardCreating(t *testing.T) {
 			spendErr error
 		}{
 			"a parent is locked":      {[]*Spend{{}, {Err: errors.ErrTxLocked}}, errors.NewUtxoError("spend failed")},
-			"a parent is conflicting": {[]*Spend{{}, {Err: errors.ErrTxConflicting}}, errors.NewUtxoError("spend failed")},
 			"a parent is gone":        {[]*Spend{{}, {Err: errors.ErrTxNotFound}}, errors.NewUtxoError("spend failed")},
 			"an input is not covered": {[]*Spend{{}}, nil},
 		} {
@@ -1970,6 +2050,7 @@ func TestRollForwardCreating(t *testing.T) {
 			"the UTXO hash of an input does not match": {[]*Spend{{}, {Err: errors.ErrUtxoHashMismatch}}, refused},
 			"the failure names no input":               {[]*Spend{{}, {}}, errors.NewUtxoError("spend failed", errors.ErrSpent)},
 			"a locked parent beside a lost input":      {[]*Spend{{Err: errors.ErrTxLocked}, {Err: errors.ErrSpent}}, refused},
+			"a parent is conflicting":                  {[]*Spend{{}, {Err: errors.ErrTxConflicting}}, refused},
 		} {
 			f := &fakeRollForwarder{spends: tc.spends, spendErr: tc.spendErr, existing: meta.Data{Creating: true, Finalizing: true, Attempt: attempt}}
 
@@ -2013,6 +2094,45 @@ func TestRollForwardCreating(t *testing.T) {
 			require.Contains(t, err.Error(), "spend failed", name)
 			require.False(t, completed, name)
 			require.Equal(t, tc.seq, f.callSeq, "%s: the mark is repeated for a record that is marked already, and then it is finalized", name)
+		}
+	})
+
+	t.Run("a record that belongs to a block is never marked conflicting, and stays creating", func(t *testing.T) {
+		attempt := []byte{1}
+
+		owners := map[string]meta.Data{
+			"owed the longest-chain mark": {Creating: true, Finalizing: true, MarkOwed: true, Attempt: attempt},
+			"carries a block ID":          {Creating: true, Finalizing: true, BlockIDs: []uint32{7}, Attempt: attempt},
+		}
+
+		refusals := map[string]struct {
+			refusal     error
+			conflicting bool
+		}{
+			"another transaction spent an input":         {errors.ErrSpent, false},
+			"a parent is conflicting":                    {errors.ErrTxConflicting, false},
+			"the record is conflicting, a parent locked": {errors.ErrTxLocked, true},
+		}
+
+		for owner, existing := range owners {
+			for refusal, tc := range refusals {
+				name := owner + ", " + refusal
+
+				existing.Conflicting = tc.conflicting
+
+				f := &fakeRollForwarder{spends: []*Spend{{}, {Err: tc.refusal}}, spendErr: errors.NewUtxoError("spend failed", tc.refusal), existing: existing}
+
+				_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
+				require.Error(t, err, name)
+				require.False(t, completed, name)
+				require.False(t, IsEndedConflicting(err), "%s: the record is not complete", name)
+				require.NotErrorIs(t, err, errors.ErrTxConflicting, "%s: a caller must not read a verdict on the transaction in it", name)
+				require.NotErrorIs(t, err, tc.refusal, "%s: the refusal is not passed on, only its text", name)
+				require.Contains(t, err.Error(), "spend failed", name)
+				require.True(t, errors.IsRetryableError(err), "%s: the caller keeps the block and retries: %v", name, err)
+				require.Equal(t, []string{"lease", "spend", "getmeta", "unlease"}, f.callSeq, "%s: nothing is marked and nothing is finalized", name)
+				require.Empty(t, f.conflictingMarked, name)
+			}
 		}
 	})
 
@@ -2084,19 +2204,30 @@ func TestRollForwardCreating(t *testing.T) {
 
 	t.Run("a record that lost an input and cannot be marked conflicting stays creating", func(t *testing.T) {
 		attempt := []byte{1}
-		f := &fakeRollForwarder{
-			spends:         []*Spend{{}, {Err: errors.ErrSpent}},
-			spendErr:       errors.NewUtxoError("spend failed"),
-			existing:       meta.Data{Creating: true, Finalizing: true, Attempt: attempt},
-			conflictingErr: errors.NewStorageError("write failed"),
-		}
 
-		_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
-		require.ErrorIs(t, err, errors.ErrStorageError)
-		require.False(t, IsEndedConflicting(err), "the record is not complete")
-		require.False(t, IsUnwinnableSpendError(err), "and the caller does not try to roll back a record that no rollback can claim")
-		require.False(t, completed)
-		require.Equal(t, []string{"lease", "spend", "getmeta", "conflicting", "unlease"}, f.callSeq, "a later roll-forward marks it and finalizes it")
+		// A walk stops at a transaction it cannot read, and a spender that has no record is one. Its
+		// error is ErrTxNotFound, which on a spend says that the transaction can never be completed.
+		// A failed mark says no such thing, so the caller must not read it in the error.
+		for name, markErr := range map[string]error{
+			"a write of the walk fails":    errors.NewStorageError("write failed"),
+			"a spender that has no record": errors.NewTxNotFoundError("spender record is gone"),
+		} {
+			f := &fakeRollForwarder{
+				spends:         []*Spend{{}, {Err: errors.ErrSpent}},
+				spendErr:       errors.NewUtxoError("spend failed"),
+				existing:       meta.Data{Creating: true, Finalizing: true, Attempt: attempt},
+				conflictingErr: markErr,
+			}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.True(t, errors.IsRetryableError(err), "%s: the pass is repeated: %v", name, err)
+			require.False(t, IsEndedConflicting(err), "%s: the record is not complete", name)
+			require.False(t, IsUnwinnableSpendError(err), "%s: and the caller does not try to roll back a record that no rollback can claim", name)
+			require.Contains(t, err.Error(), markErr.Error(), "%s: the error names what stopped the mark", name)
+			require.False(t, completed, name)
+			require.Equal(t, []string{"lease", "spend", "getmeta", "conflicting", "unlease"}, f.callSeq, "%s: a later roll-forward marks it and finalizes it", name)
+		}
 	})
 
 	t.Run("a record that lost an input and cannot be finalized stays creating", func(t *testing.T) {
@@ -3795,7 +3926,8 @@ func TestSpendOnlyCompletesATentativeRecordWhenAsked(t *testing.T) {
 			f := &fakeSequentialStore{spends: []*Spend{{}, {}}, existing: existing}
 
 			_, err := call(f, withRequireParentOutputs(), withCompleteCreating())
-			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.Error(t, err)
+			require.True(t, errors.IsRetryableError(err), "the caller retries: %v", err)
 			require.False(t, errors.Is(err, errors.ErrTxExists), "the record is not reported as a stored transaction")
 			require.Equal(t, []string{"getmeta"}, f.callSeq, "a spend with no lease could land after the reversal of the rollback")
 		})
