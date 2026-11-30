@@ -627,9 +627,9 @@ func TestLaneRestartWindowStartsAtTheLowestOverTheLanes(t *testing.T) {
 	require.Equal(t, uint32(950), res.window.FromHeight)
 }
 
-// A seed's height-0 grant is left out of the cap grants: its records count as capped and the window
-// starts at a later validator's grant, after every seeded record was written. A genesis-started
-// node's height-0 grant is a real one, and the window reads its records.
+// A seed's height-0 grant, alone in its lane, is left out of the cap grants: its records count as
+// capped, and the window starts at a later validator's grant, after every seeded record was written.
+// A genesis-started node's height-0 grant is a real one, and the window reads its records.
 func TestLaneRestartWindowLeavesOutASeedsGrant(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs a Postgres container")

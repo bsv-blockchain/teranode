@@ -90,8 +90,9 @@ At `off` the seeder writes no lane positions. At `shadow` it also:
    position again. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
-   grants, so the seed's records count as capped and never set where its
-   window starts.
+   grants, so it never sets where the restart window starts. Its records
+   count as capped while their lane holds no other grant, or once the lane's
+   cap grant is above them.
 3. Gives each record the next position of its height; coinbases take the
    positions after every height.
 4. After the import and the header pass, and before the BlockAssembler
