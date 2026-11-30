@@ -125,9 +125,9 @@ enum ERR {
   // taken only after its parent is stored, so a child always sits above its parent; the ancestry
   // queries bound their walk by that. StoreBlock refuses a block that would break it.
   BLOCK_ID_ORDER=123;
-  // A block stored without an id while quick validation holds an id reservation for its hash.
-  // Quick validation writes the block's records before it stores the block, so a reservation means
-  // that run started and has not committed, and its records may be partial. Only quick validation
-  // may finish the block; StoreBlock refuses every other route until it has.
+  // A non-genesis block stored without an id while a reservation of an id for its hash is visible
+  // and the block is not yet stored. Within teranode only quick validation reserves, before it writes
+  // the block's records, so they may be partial; the AssignBlockID RPC can reserve any hash. A store
+  // that carries the reserved id goes through.
   BLOCK_QUICK_VALIDATION_UNFINISHED=124;
 }
