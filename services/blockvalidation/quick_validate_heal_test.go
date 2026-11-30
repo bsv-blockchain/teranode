@@ -130,6 +130,12 @@ func (h *preBindHarness) interruptedBlock() interruptedBlock {
 // interruptedBlockWidening is interruptedBlock with four more outputs on txs[wide], so on an
 // Aerospike store with two outputs a record that transaction takes three records.
 func (h *preBindHarness) interruptedBlockWidening(wide int) interruptedBlock {
+	return h.interruptedBlockBuilt(wide, false)
+}
+
+// interruptedBlockBuilt is interruptedBlockWidening, with an eighth transaction when unspendable: one
+// spending a fourth stored parent into a single OP_FALSE OP_RETURN output, so it has no spendable output.
+func (h *preBindHarness) interruptedBlockBuilt(wide int, unspendable bool) interruptedBlock {
 	h.t.Helper()
 
 	p1, p2, p3 := h.storeExtendedParent(0xc1), h.storeExtendedParent(0xc2), h.storeExtendedParent(0xc3)
@@ -157,8 +163,27 @@ func (h *preBindHarness) interruptedBlockWidening(wide int) interruptedBlock {
 	c2 := spend(c1, 8_000)
 
 	txs := []*bt.Tx{a1, a2, a3, b1, b2, c1, c2}
+	parents := []*bt.Tx{p1, p2, p3}
+
+	if unspendable {
+		p4 := h.storeExtendedParent(0xc4)
+		data := preBindSpendOf(h.t, p4, 0)
+		data.Outputs[0].LockingScript = bscript.NewFromBytes([]byte{0x00, 0x6a, 0x04, 'd', 'a', 't', 'a'})
+		require.True(h.t, utxo.HasNoSpendableOutputs(data, false, preBindHeight+1, h.bv.settings.ChainCfgParams.GenesisActivationHeight), "precondition: the transaction has no spendable output")
+
+		txs = append(txs, data)
+		parents = append(parents, p4)
+	}
+
+	// The first subtree holds the coinbase and seven transactions, a power of two; the unspendable
+	// transaction goes in a second.
+	bodies := [][]*bt.Tx{txs[:7]}
+	if unspendable {
+		bodies = append(bodies, txs[7:])
+	}
+
 	coinbase := preBindCoinbase(h.t, 0xc0)
-	_, roots, merkleRoot := h.multiSubtreeBody(coinbase, [][]*bt.Tx{txs})
+	_, roots, merkleRoot := h.multiSubtreeBody(coinbase, bodies)
 
 	block := h.newPreBindBlock(coinbase, roots, merkleRoot, uint64(len(txs)+1))
 
@@ -167,7 +192,46 @@ func (h *preBindHarness) interruptedBlockWidening(wide int) interruptedBlock {
 		block.SizeInBytes += uint64(tx.Size())
 	}
 
-	return interruptedBlock{block: block, txs: txs, parents: []*bt.Tx{p1, p2, p3}}
+	return interruptedBlock{block: block, txs: txs, parents: parents}
+}
+
+// fullValidationCreates writes a record for every transaction of f, with no block id, as legacy's
+// full validation does before its store: subtree validation creates each transaction, unspendable
+// ones included. A record a cut quick validation already wrote is left as it is.
+func (h *preBindHarness) fullValidationCreates(f interruptedBlock) {
+	h.t.Helper()
+
+	byID := map[chainhash.Hash]*bt.Tx{}
+	for _, tx := range append(append([]*bt.Tx{}, f.parents...), f.txs...) {
+		byID[*tx.TxIDChainHash()] = tx
+	}
+
+	for _, tx := range f.txs {
+		extended := tx.Clone()
+		for _, in := range extended.Inputs {
+			out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+			in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
+		}
+
+		_, _, err := h.utxoStore.SpendAndCreate(h.ctx, extended, f.block.Height, utxo.WithIgnoreLocked(true))
+		if err != nil && !errors.Is(err, errors.ErrTxExists) {
+			require.NoError(h.t, err, "full validation's create of %s", tx.TxID())
+		}
+	}
+}
+
+// requireEveryRecordTagged asserts every transaction of f has a record carrying the block's stored id.
+func (h *preBindHarness) requireEveryRecordTagged(f interruptedBlock) {
+	h.t.Helper()
+
+	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(h.t, err)
+
+	for _, tx := range f.txs {
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash())
+		require.NoError(h.t, err, "record of %s", tx.TxID())
+		require.Contains(h.t, record.BlockIDs, blockMeta.ID, "the record of %s must carry the stored block's id", tx.TxID())
+	}
 }
 
 // cutQuickValidation runs quick validation of f.block on a store cut as cut says, and then leaves
@@ -313,10 +377,32 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 			h.requireNotStored(f.block)
 
 			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""), "quick validation must finish the block")
+			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block), "the block found its records written, so the setMined worker marks it")
 			h.requireBlockComplete(f, want)
-			require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
 		})
 	}
+}
+
+// mainnet-aero's order: catch-up's quick validation stops after its creates, legacy's full validation
+// writes a record for every transaction, unspendable ones included, and its store is refused, then
+// legacy's hand-back finishes the block. Every record must end tagged with the block.
+func TestQuickValidate_FinishAfterFullValidation_TagsEveryRecord(t *testing.T) {
+	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
+		h := newCrashHarness(t, mode)
+		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+		f := h.interruptedBlockBuilt(-1, true)
+		h.cutQuickValidation(f, interruptionCuts[2])
+		h.fullValidationCreates(f)
+
+		require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), errors.ErrBlockQuickValidationUnfinished)
+
+		server, _ := h.newAbortServer()
+		require.NoError(t, server.quickValidateLegacyBlock(h.ctx, blockForQuickValidationRetry(f.block), "peer", "legacy"))
+		require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
+
+		h.requireEveryRecordTagged(f)
+	})
 }
 
 // A catch-up quick validation that fails after it reserved the block's id must not fall through to
@@ -358,6 +444,7 @@ func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing
 			h.bv.utxoStore = store
 
 			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 			h.requireBlockComplete(f, want)
 		})
 	}
@@ -419,6 +506,7 @@ func TestQuickValidate_CutAfterAllCreates_SweepKeepsTheBlockForQuickValidation(t
 	h.requireNotStored(f.block)
 
 	require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+	require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 	h.requireBlockComplete(f, want)
 }
 
@@ -936,6 +1024,7 @@ func (h *preBindHarness) restart(utxoStore utxo.Store, subtreeStore blob.Store) 
 		utxoStore:                     utxoStore,
 		subtreeStore:                  subtreeStore,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
@@ -1006,11 +1095,18 @@ func (h *preBindHarness) childOf(f interruptedBlock) *model.Block {
 // write numbered at, then the next process recovering by recover. It returns the killed run's
 // write names and the recovery's error, or the first broken property.
 func crashRun(t *testing.T, mode crashMode, at int, lostReply bool, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
+	return crashRunOf(t, mode, false, at, lostReply, recoverBlock)
+}
+
+// crashRunOf is crashRun, on a block with an unspendable transaction when unspendable, with quick
+// validation skipping such a transaction's record as blockvalidation_skipUnspendableTxStorageDuringCatchup does.
+func crashRunOf(t *testing.T, mode crashMode, unspendable bool, at int, lostReply bool, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
 	h := newCrashHarness(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
+	h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = unspendable
 	h.openFileChain()
 
-	return h.crashAndRecover(h.interruptedBlock(), &killSwitch{at: at, lostReply: lostReply}, recoverBlock)
+	return h.crashAndRecover(h.interruptedBlockBuilt(-1, unspendable), &killSwitch{at: at, lostReply: lostReply}, recoverBlock)
 }
 
 // crashAndRecover is crashRun on h's stores for block f, killed by k.
@@ -1067,6 +1163,10 @@ func (h *preBindHarness) blockCompleteFailure(f interruptedBlock, child *model.B
 
 	for _, tx := range f.txs {
 		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash())
+		if errors.Is(err, errors.ErrTxNotFound) && shouldSkipUnspendableCreate(!h.bv.quickValidateSkipsUtxoLock(f.block), h.bv.settings, tx, f.block.Height) {
+			continue // quick validation writes no record for it, and no other route wrote one
+		}
+
 		if err != nil {
 			return "record missing: " + tx.TxID()
 		}
@@ -1172,17 +1272,19 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 }
 
 // Kill quick validation at every write, then recover with legacy alone and the unified route off,
-// as on Aerospike: full validation's store, which carries no id, and on its refusal quick
-// validation as processBlockFound runs it; then the setMined worker's step.
+// as on Aerospike: full validation writes every record, unspendable ones included, and stores the
+// block without an id; on its refusal quick validation finishes it as processBlockFound runs it.
 func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		names, _ := crashRun(t, mode, 0, false, func(h *preBindHarness, f interruptedBlock) error { return nil })
+		names, _ := crashRunOf(t, mode, true, 0, false, func(h *preBindHarness, f interruptedBlock) error { return nil })
 
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
-					_, failure := crashRun(t, mode, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
+					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
 						if stored, _ := h.chain.GetBlockExists(h.ctx, f.block.Hash()); !stored {
+							h.fullValidationCreates(f)
+
 							err := h.chain.AddBlock(h.ctx, blockForQuickValidationRetry(f.block), "legacy")
 							if errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
 								server, _ := h.newAbortServer()

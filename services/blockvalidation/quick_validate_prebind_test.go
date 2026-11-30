@@ -147,6 +147,7 @@ func newPreBindHarness(t *testing.T, subtreeStore blob.Store) *preBindHarness {
 		utxoStore:                     utxoStore,
 		subtreeStore:                  subtreeStore,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
