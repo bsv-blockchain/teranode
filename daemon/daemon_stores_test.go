@@ -160,6 +160,41 @@ func laneStoreFixture(t *testing.T, name string, lanePositions bool, source func
 	return appSettings, opened
 }
 
+// In a process that runs the blockchain service, the lane lease goes to the daemon's own blockchain
+// store, so the release at shutdown needs no gRPC server, and the next lease continues the lane.
+func TestLaneLeaseSourceInAProcessWithTheBlockchainService(t *testing.T) {
+	appSettings := settings.NewSettings()
+	appSettings.DataFolder = t.TempDir()
+
+	storeURL, err := url.Parse("sqlitememory:///lane-source-in-process")
+	require.NoError(t, err)
+
+	appSettings.BlockChain.StoreURL = storeURL
+
+	d := &Stores{blockchainInProcess: true}
+	t.Cleanup(func() {
+		if d.mainBlockchainStore != nil {
+			_ = d.mainBlockchainStore.Close(context.Background())
+		}
+	})
+
+	src, err := laneLeaseSource(t.Context(), d, ulogger.TestLogger{}, appSettings)
+	require.NoError(t, err)
+	require.NotNil(t, d.mainBlockchainStore, "the source uses the daemon's blockchain store")
+
+	id, g, err := src.OpenLaneLease(t.Context(), "lane-test@host")
+	require.NoError(t, err)
+
+	already, err := src.ReleaseLaneLease(t.Context(), lane.Release{Lease: id, Lane: g.Lane, LastTaken: g.First + 41, Handover: true})
+	require.NoError(t, err)
+	require.False(t, already)
+
+	_, next, err := src.OpenLaneLease(t.Context(), "lane-test@host")
+	require.NoError(t, err)
+	require.Equal(t, g.Lane, next.Lane)
+	require.Equal(t, g.First+42, next.First)
+}
+
 // With the flag off nothing about lane positions runs: no lease source is asked for, and a create
 // writes no position.
 func TestGetUtxoStoreWithLaneMigrationOffGivesNoSource(t *testing.T) {
@@ -357,6 +392,106 @@ func TestGetUtxoStoreClosesTheStoreWhenTheSourceFails(t *testing.T) {
 	require.NotNil(t, store)
 }
 
+// gatedLaneSource opens no lease until its gate closes, as a blockchain service that has not come up
+// yet. It counts its opens and its closes.
+type gatedLaneSource struct {
+	laneSource
+	gate   chan struct{}
+	closes atomic.Int64
+}
+
+func (s *gatedLaneSource) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	select {
+	case <-s.gate:
+		return s.laneSource.OpenLaneLease(ctx, holder)
+	case <-ctx.Done():
+		return lane.LeaseID{}, lane.Grant{}, ctx.Err()
+	}
+}
+
+func (s *gatedLaneSource) Close() error {
+	s.closes.Add(1)
+
+	return nil
+}
+
+// shortenLaneFirstGrantWait sets how long the start waits for its first grant, until the test ends.
+func shortenLaneFirstGrantWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+
+	orig := laneFirstGrantWait
+	laneFirstGrantWait = wait
+
+	t.Cleanup(func() { laneFirstGrantWait = orig })
+}
+
+// GetUtxoStore at shadow returns only once the allocator holds a lease and a grant, so the first
+// create waits for nothing.
+func TestGetUtxoStoreWaitsForTheFirstLaneGrant(t *testing.T) {
+	ctx := context.Background()
+
+	source := &gatedLaneSource{gate: make(chan struct{})}
+
+	appSettings, _ := laneStoreFixture(t, "lane_first_grant", true, func() (lane.LeaseSource, error) {
+		return source, nil
+	})
+
+	var opened atomic.Bool
+
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		opened.Store(true)
+		close(source.gate)
+	}()
+
+	d := &Stores{}
+
+	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
+	require.NoError(t, err)
+	require.True(t, opened.Load(), "the store was published before the lease opened")
+	require.Same(t, store, d.mainUtxoStore)
+	require.Equal(t, int64(1), source.opens.Load())
+
+	closeLaneStore(t, d, store)
+
+	require.Len(t, d.constructedClients, 1)
+
+	allocator, ok := d.constructedClients[0].(*lane.Allocator)
+	require.True(t, ok)
+	require.NoError(t, allocator.Ready(), "the allocator holds a lease")
+
+	takeCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+
+	position, err := allocator.Next(takeCtx)
+	require.NoError(t, err, "a position is there at once, from the first grant")
+	require.Equal(t, lane.Pack(9, 1), position)
+}
+
+// A lease source that gives no grant within laneFirstGrantWait fails the start: no store is
+// published, the store just opened is closed, and the allocator closes the source.
+func TestGetUtxoStoreFailsWhenTheLaneSourceGivesNoGrantInTime(t *testing.T) {
+	ctx := context.Background()
+
+	shortenLaneFirstGrantWait(t, 100*time.Millisecond)
+
+	source := &gatedLaneSource{gate: make(chan struct{})}
+
+	appSettings, opened := laneStoreFixture(t, "lane_no_grant", true, func() (lane.LeaseSource, error) {
+		return source, nil
+	})
+
+	d := &Stores{}
+
+	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
+	require.ErrorContains(t, err, "no lane grant within")
+	require.Nil(t, store)
+	require.Nil(t, d.mainUtxoStore, "a failure leaves the singleton unset")
+	require.Equal(t, int64(1), opened.closes.Load(), "the store just opened is closed")
+	require.Equal(t, int64(1), source.closes.Load(), "the allocator closed the lease source")
+	require.Empty(t, d.constructedClients, "a failed allocator is not retained")
+}
+
 // A step this build does not implement fails before the store opens, so a node configured for a
 // later step never runs a step it only half has, and utxoset never gains its column for it.
 func TestGetUtxoStoreRefusesLaneMigrationRows(t *testing.T) {
@@ -446,13 +581,13 @@ func TestGetUtxoStoreGivesTheSourceToTheStoreBeneathAWrapper(t *testing.T) {
 	require.Equal(t, lane.Pack(9, 1), md.LanePosition)
 }
 
-// The allocator takes its lease on the first create, so a process that never creates records
-// never takes a lane.
-func TestGetUtxoStoreTakesNoLeaseUntilTheFirstCreate(t *testing.T) {
+// The lease is open before GetUtxoStore returns, so a process that never creates records still
+// holds a lane, and a create does not open another.
+func TestGetUtxoStoreTakesTheLeaseBeforeItReturns(t *testing.T) {
 	ctx := context.Background()
 	source := &laneSource{}
 
-	appSettings, _ := laneStoreFixture(t, "lane_lazy", true, func() (lane.LeaseSource, error) {
+	appSettings, _ := laneStoreFixture(t, "lane_eager", true, func() (lane.LeaseSource, error) {
 		return source, nil
 	})
 
@@ -461,53 +596,19 @@ func TestGetUtxoStoreTakesNoLeaseUntilTheFirstCreate(t *testing.T) {
 	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
 	require.NoError(t, err)
 	closeLaneStore(t, d, store)
-
-	// Give an eager start time to reach the source.
-	time.Sleep(200 * time.Millisecond)
-	require.Zero(t, source.opens.Load(), "no create yet, so no lease")
+	require.Equal(t, int64(1), source.opens.Load(), "no create yet, and the lease is open")
 
 	root := tests.BuildMultiWorkload(t, 0xe8, 1, 1).Roots[0]
 
 	_, _, err = store.SpendAndCreate(ctx, root, 900, utxostore.WithCreateOnly())
 	require.NoError(t, err)
-	require.Equal(t, int64(1), source.opens.Load(), "the first create opens the lease")
+	require.Equal(t, int64(1), source.opens.Load(), "the first create opens no second lease")
 
 	// The holder names the process and its host, so two pods with one client name stay apart in
 	// lane_lease and lane_handout.
 	hostname, err := os.Hostname()
 	require.NoError(t, err)
 	require.Equal(t, appSettings.ClientName+"@"+hostname, source.holder.Load())
-}
-
-// The allocator is built with the grant duration setting. A grant must serve many creates inside
-// that duration: a duration of zero would age the first grant out at its first position.
-func TestGetUtxoStoreBuildsTheAllocatorWithTheGrantDuration(t *testing.T) {
-	ctx := context.Background()
-
-	appSettings, opened := laneStoreFixture(t, "lane_grant_duration", true, func() (lane.LeaseSource, error) {
-		return &laneSource{}, nil
-	})
-	appSettings.BlockChain.LaneGrantDuration = time.Hour
-
-	d := &Stores{}
-
-	store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
-	require.NoError(t, err)
-	closeLaneStore(t, d, store)
-
-	for index, seed := range []byte{0xe9, 0xea} {
-		root := tests.BuildMultiWorkload(t, seed, 1, 1).Roots[0]
-
-		createCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, _, err = store.SpendAndCreate(createCtx, root, 900, utxostore.WithCreateOnly())
-
-		cancel()
-		require.NoError(t, err)
-
-		md, err := opened.Get(ctx, root.TxIDChainHash(), fields.LanePosition)
-		require.NoError(t, err)
-		require.Equal(t, lane.Pack(9, uint64(index)+1), md.LanePosition)
-	}
 }
 
 // closingLaneSource is a lease source with a Close, as the real blockchain client has, so the daemon
@@ -518,7 +619,7 @@ type closingLaneSource struct {
 
 func (s *closingLaneSource) Close() error { return nil }
 
-// The allocator runs on its three timings, each from its own setting, and is the only client the
+// The allocator runs on its lease timings, each from its own setting, and is the only client the
 // daemon retains for it: the allocator closes its own lease client after the release, so a daemon
 // that also closed that client would close it before the release could go out.
 func TestGetUtxoStoreBuildsTheAllocatorFromItsLeaseSettings(t *testing.T) {
@@ -528,7 +629,6 @@ func TestGetUtxoStoreBuildsTheAllocatorFromItsLeaseSettings(t *testing.T) {
 	appSettings.BlockChain.LaneLeaseRenewInterval = 7 * time.Second
 	appSettings.BlockChain.LaneLeaseStopAfter = 11 * time.Second
 	appSettings.BlockChain.LaneLeaseCloseAfter = 13 * time.Second
-	appSettings.BlockChain.LaneGrantDuration = 17 * time.Second
 
 	d := &Stores{}
 
@@ -540,7 +640,7 @@ func TestGetUtxoStoreBuildsTheAllocatorFromItsLeaseSettings(t *testing.T) {
 
 	allocator, ok := d.constructedClients[0].(*lane.Allocator)
 	require.True(t, ok)
-	require.Equal(t, lane.Timings{Renew: 7 * time.Second, Stop: 11 * time.Second, GrantDuration: 17 * time.Second}, allocator.Timings())
+	require.Equal(t, lane.Timings{Renew: 7 * time.Second, Stop: 11 * time.Second}, allocator.Timings())
 }
 
 // refusingReleaseSource is laneSource whose release always fails, as one sent to a blockchain

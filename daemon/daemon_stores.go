@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
@@ -59,6 +60,10 @@ type Stores struct {
 	rawUtxoStore             utxostore.Store
 	creatingConflictProducer kafka.KafkaAsyncProducerI
 	rawBlockchainStore       blockchainstore.Store
+
+	// blockchainInProcess is set when this process runs the blockchain service, so its lane lease
+	// goes to the blockchain store directly (laneLeaseSource).
+	blockchainInProcess bool
 
 	// constructedClients retains every gRPC client the daemon constructs
 	// (both daemonStores singletons and the fresh-per-construction clients
@@ -142,28 +147,50 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 	return d.mainUtxoStore, nil
 }
 
+// laneFirstGrantWait bounds how long a process at utxostore_laneMigration shadow waits at start for
+// its lane lease and first grant. A var so a test can shorten it.
+var laneFirstGrantWait = time.Minute
+
 // newMainUtxoStore opens the process's UTXO store. A var so a test can open one without a
 // blockchain service, which the factory's block height listener needs.
 var newMainUtxoStore = func(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (utxostore.Store, error) {
 	return utxofactory.NewStore(ctx, logger, appSettings, "main")
 }
 
-// laneLeaseSource returns what the allocator takes its lease from: a blockchain client of its own,
-// which the allocator closes after it releases its lease. The daemon closes the clients it retains
-// in the order it built them, so a retained client would close before the release could go out,
-// and the daemon's context ends before that, so the client is built on one shutdown does not
-// cancel (see blockchain.NewLaneClient). A var so a test can answer without a blockchain service.
-var laneLeaseSource = func(ctx context.Context, _ *Stores, logger ulogger.Logger, appSettings *settings.Settings) (lane.LeaseSource, error) {
+// laneLeaseSource returns what the allocator takes its lease from.
+//
+// In a process that runs the blockchain service, that is the blockchain store itself, through a
+// local client with nothing to close. The daemon releases the lease when it closes its clients,
+// after every service has stopped, so no create runs any more, and before it closes the stores. By
+// then this process's blockchain service has stopped and its gRPC server with it, so a release sent
+// over gRPC failed and the lease lapsed, and the next start took another lane at its first position.
+// The store is still open, so this release goes out, and the next start continues the lane.
+//
+// Otherwise it is a blockchain client of its own, which the allocator closes after it releases its
+// lease. The daemon closes the clients it retains in the order it built them, so a retained client
+// would close before the release could go out, and the daemon's context ends before that, so the
+// client is built on one shutdown does not cancel (see blockchain.NewLaneClient). A var so a test can
+// answer without a blockchain service.
+var laneLeaseSource = func(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings) (lane.LeaseSource, error) {
+	if d.blockchainInProcess {
+		store, err := d.GetBlockchainStore(ctx, logger, appSettings)
+		if err != nil {
+			return nil, err
+		}
+
+		return blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
+	}
+
 	return blockchain.NewLaneClient(ctx, logger, appSettings)
 }
 
 // giveLanePositions hands the process's one UTXO store its lane position source. Every service in
 // the process creates records through that store, so that is one allocator and one lane lease per
-// process, with no change at any call site. The allocator starts on the first create unless
-// something starts it sooner. A validator starts it when it is built, so a process holding a local
-// validator takes a lane at start whether or not it ever creates a record; any other process that
-// never creates records never takes one. A store that cannot write lane positions, such as null or
-// pebble, makes startup fail at shadow.
+// process, with no change at any call site. It waits for the lease and the first grant before the
+// store goes to any service, so no create waits for them, and fails the start if they do not come
+// within laneFirstGrantWait. So every process that opens the store at shadow holds a lane, whether or
+// not it ever creates a record. A store that cannot write lane positions, such as null or pebble,
+// makes startup fail at shadow.
 func (d *Stores) giveLanePositions(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings,
 	store utxostore.Store) error {
 	taker, ok := utxostore.As[utxostore.LanePositionTaker](store)
@@ -190,13 +217,21 @@ func (d *Stores) giveLanePositions(ctx context.Context, logger ulogger.Logger, a
 	logger.Infof("[lane] lane migration at %s: holder %s takes a lane lease", appSettings.UtxoStore.LaneMigration, holder)
 
 	allocator := lane.NewAllocator(source, holder, lane.Timings{
-		Renew:         appSettings.BlockChain.LaneLeaseRenewInterval,
-		Stop:          appSettings.BlockChain.LaneLeaseStopAfter,
-		GrantDuration: appSettings.BlockChain.LaneGrantDuration,
+		Renew: appSettings.BlockChain.LaneLeaseRenewInterval,
+		Stop:  appSettings.BlockChain.LaneLeaseStopAfter,
 	}, logger)
-	// Retained so the daemon closes it, which releases the lease and then closes its client. In a
-	// process that also runs the blockchain service, that service has stopped by then, so the
-	// release fails, is logged, and the lease lapses after blockchain_laneLeaseCloseAfter.
+
+	if err = allocator.AwaitGrant(ctx, laneFirstGrantWait); err != nil {
+		// Closing releases a lease the open took, and closes source.
+		if closeErr := allocator.Close(); closeErr != nil {
+			logger.Warnf("[lane] could not close the lane allocator after it got no first grant: %v", closeErr)
+		}
+
+		return err
+	}
+
+	// Retained so the daemon closes it, which releases the lease and then closes its client, if it
+	// has one (laneLeaseSource).
 	d.retainClient(allocator)
 	taker.SetLanePositionSource(allocator)
 

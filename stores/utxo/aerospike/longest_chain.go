@@ -93,7 +93,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 
 	// The height is the least the roll-forward of a record runs at: a record that carries the height
 	// of its own block runs at that height when it is the higher of the two.
-	failed, err := s.rollForwardCreatingRecords(ctx, ptrs, s.GetBlockHeight(), true, true)
+	failed, err := s.rollForwardCreatingRecords(ctx, ptrs, s.GetBlockHeight(), true, true, nil)
 	if err != nil {
 		return errors.NewProcessingError("[MarkTransactionsOnLongestChain] the creating records could not be settled before the mark, nothing was marked", err)
 	}

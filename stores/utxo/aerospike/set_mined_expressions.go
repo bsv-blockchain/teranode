@@ -709,6 +709,20 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 	return setExp, clearExp
 }
 
+// blockIDNotListed selects a master whose blockIDs list does not hold blockID. It is the filter of
+// the expression mined write, and the setMined pre-flight uses it to leave a master that this write
+// skips (rollForwardCreatingBeforeSetMined).
+func blockIDNotListed(blockID uint32) *aerospike.Expression {
+	return aerospike.ExpEq(
+		aerospike.ExpListGetByValue(
+			aerospike.ListReturnTypeCount,
+			aerospike.ExpIntVal(int64(blockID)),
+			aerospike.ExpListBin(fields.BlockIDs.String()),
+		),
+		aerospike.ExpIntVal(0),
+	)
+}
+
 // SetMinedMultiWithExpressions is the batch version of SetMinedWithExpressions.
 // It processes multiple transactions in a single batch operation to Aerospike.
 // This replaces the Lua UDF-based SetMinedMulti with expression-based operations.
@@ -719,19 +733,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 
 	thisBlockHeight := s.GetBlockHeight() + 1
 
-	// Build filter expression: only proceed if blockID doesn't exist in blockIDs list
-	blockIDNotExists := aerospike.ExpEq(
-		aerospike.ExpListGetByValue(
-			aerospike.ListReturnTypeCount,
-			aerospike.ExpIntVal(int64(minedBlockInfo.BlockID)),
-			aerospike.ExpListBin(fields.BlockIDs.String()),
-		),
-		aerospike.ExpIntVal(0),
-	)
-
-	// Create batch write policy with filter expression
+	// Create batch write policy with filter expression: only proceed if blockID doesn't exist in blockIDs list
 	batchWritePolicy := aerospike.NewBatchWritePolicy()
-	batchWritePolicy.FilterExpression = blockIDNotExists
+	batchWritePolicy.FilterExpression = blockIDNotListed(minedBlockInfo.BlockID)
 	batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	listPolicy := aerospike.DefaultListPolicy()
 
@@ -813,7 +817,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		if err == nil {
 			err = clearErr
 		} else {
-			err = errors.Join(err, clearErr)
+			// The cleanup error goes first: Error() prints at most 20 links, and the
+			// mined batch's own errors are not capped.
+			err = errors.Join(clearErr, err)
 		}
 	}
 
@@ -871,9 +877,10 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					// batch write — including the Locked=false op — is skipped, and the
 					// reads (totalExtraRecs etc.) return nothing, so we know neither the
 					// master's lock state nor the child count. The tx is mined (its
-					// blockID is present) and therefore must be spendable: fully unlock
-					// it (master + all pagination records) via SetLocked, which reads the
-					// child count from the master itself.
+					// blockID is present) and therefore must be spendable: delete
+					// `creating` on every pagination record, then on the master only
+					// if every pagination record was cleared, and fully unlock it via
+					// SetLocked.
 					work.fullUnlock = append(work.fullUnlock, *hash)
 					continue
 				}
