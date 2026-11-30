@@ -503,7 +503,7 @@ func TestRunOncePerBlock_WakesQueueAfterRelease(t *testing.T) {
 	calls := make(chan hookCall, 1)
 	bv.SetValidationDoneHooks(nil, func() { calls <- hookCall{stillValidating: bv.IsValidating(parent)} })
 
-	require.NoError(t, bv.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error {
+	require.NoError(t, bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error {
 		require.True(t, bv.IsValidating(parent))
 		return nil
 	}))
@@ -529,7 +529,7 @@ func TestWireValidationInFlight_ReleasesHeldChild(t *testing.T) {
 	validated := make(chan error, 1)
 
 	go func() {
-		validated <- server.blockValidation.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error {
+		validated <- server.blockValidation.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error {
 			<-release
 			return nil
 		})
@@ -619,7 +619,7 @@ func TestRunOncePerBlock_NotValidatingOnceDone(t *testing.T) {
 	bv.SetValidationDoneHooks(nil, func() { wakes <- wake{at: time.Now(), validating: bv.IsValidating(parent)} })
 
 	start := time.Now()
-	require.NoError(t, bv.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error { return nil }))
+	require.NoError(t, bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error { return nil }))
 
 	select {
 	case w := <-wakes:
@@ -647,7 +647,7 @@ func TestRunOncePerBlock_HoldsChildrenUntilSettled(t *testing.T) {
 		<-release
 	}, func() { close(woken) })
 
-	require.NoError(t, bv.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error { return nil }))
+	require.NoError(t, bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error { return nil }))
 
 	<-settling
 	require.True(t, bv.IsValidating(parent), "the parent must hold its children while they are being classified")
@@ -679,7 +679,7 @@ func TestRunOncePerBlock_SettlePanicReleasesChildren(t *testing.T) {
 	woken := make(chan struct{})
 	bv.SetValidationDoneHooks(func(*chainhash.Hash, error) { panic("settle failed") }, func() { close(woken) })
 
-	require.NoError(t, bv.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error { return nil }))
+	require.NoError(t, bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error { return nil }))
 
 	select {
 	case <-woken:
@@ -699,7 +699,7 @@ func TestRunOncePerBlock_SlowSettleOutlastsGrace(t *testing.T) {
 	release := make(chan struct{})
 	bv.SetValidationDoneHooks(func(*chainhash.Hash, error) { <-release }, nil)
 
-	require.NoError(t, bv.runOncePerBlock(parent, nil, func(*ValidateBlockOptions) error { return nil }))
+	require.NoError(t, bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error { return nil }))
 
 	time.Sleep(3 * validationResultGrace)
 	require.True(t, bv.IsValidating(parent), "the parent must hold its children until the settle hook is done")
@@ -850,7 +850,7 @@ func TestWireValidationInFlight_SuccessClearsDuplicateFetchMark(t *testing.T) {
 	require.True(t, server.blockPriorityQueue.MarkFetching(parent.Hash()), "the duplicate fetch holds the mark")
 	server.blockPriorityQueue.Add(processBlockFound{hash: child, parentHash: parent.Hash()}, PriorityChainExtending, 3)
 
-	require.NoError(t, server.blockValidation.runOncePerBlock(parent.Hash(), nil, func(*ValidateBlockOptions) error {
+	require.NoError(t, server.blockValidation.runOncePerBlock(context.Background(), parent.Hash(), nil, func(*ValidateBlockOptions) error {
 		return server.blockchainClient.AddBlock(context.Background(), parent, "test-peer")
 	}))
 

@@ -328,6 +328,10 @@ type BlockValidation struct {
 	// blocksCurrentlyValidating tracks blocks being validated to prevent concurrent validation
 	blocksCurrentlyValidating *txmap.SyncedMap[chainhash.Hash, *validationResult]
 
+	// validatingMu orders a waiter taking over a finished attempt's blocksCurrentlyValidating
+	// entry against that attempt dropping it (takeOverValidation, dropValidationIfCurrent).
+	validatingMu sync.Mutex
+
 	// writeGate lets one validation at a time, quick or full, write a block's UTXO records.
 	writeGate blockWriteGate
 
@@ -2072,7 +2076,7 @@ const revalidateFromScratchDelay = 2 * validationResultGrace
 // unreachable.
 const prepareBlockAssemblyTimeout = 2 * time.Second
 
-func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *ValidateBlockOptions, validate func(opts *ValidateBlockOptions) error) (err error) {
+func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainhash.Hash, opts *ValidateBlockOptions, validate func(opts *ValidateBlockOptions) error) (err error) {
 	result := &validationResult{
 		done:    make(chan struct{}),
 		settled: make(chan struct{}),
@@ -2080,20 +2084,31 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 
 	existingResult, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(*blockHash, result)
 
-	// The revalidation worker's retry does not wait for another attempt, which can itself wait
-	// minutes on the block's write gate. processRevalidation queues it again once that attempt is
-	// done and the gate is free.
-	if !wasFirst && opts != nil && opts.IsRequeuedRetry {
-		return newBlockWriteGateBusyError("ValidateBlock", blockHash)
-	}
+	for !wasFirst {
+		// The revalidation worker's retry does not wait for another attempt, which can itself wait
+		// minutes on the block's write gate. processRevalidation queues it again once that attempt
+		// is done and the gate is free.
+		if opts != nil && opts.IsRequeuedRetry {
+			return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+		}
 
-	if !wasFirst {
 		// Another thread is validating, wait for result
 		u.logger.Debugf("[ValidateBlock][%s] waiting for concurrent validation", blockHash.String())
 		<-existingResult.done
+
 		existingResult.mu.RLock()
-		defer existingResult.mu.RUnlock()
-		return existingResult.err
+		existingErr := existingResult.err
+		existingResult.mu.RUnlock()
+
+		// A cancelled or turned-back attempt says nothing about the block, so a caller whose own
+		// context is alive validates it here instead of taking that attempt's error as its own.
+		if !isCallerSpecificResult(existingErr) || ctx.Err() != nil {
+			return existingErr
+		}
+
+		u.logger.Infof("[ValidateBlock][%s] another attempt ended without a verdict (%v), validating the block here", blockHash.String(), existingErr)
+
+		existingResult, wasFirst = u.takeOverValidation(*blockHash, existingResult, result)
 	}
 
 	// Store and broadcast the result, and remove the entry after the grace window. This is a
@@ -2130,8 +2145,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 					hooks.wake()
 				}
 
-				time.Sleep(validationResultGrace)
-				u.blocksCurrentlyValidating.Delete(*blockHash)
+				// A cancelled or turned-back attempt is not published for the grace window, so a
+				// later arrival validates the block instead of reading that attempt's error.
+				if !isCallerSpecificResult(err) {
+					time.Sleep(validationResultGrace)
+				}
+
+				u.dropValidationIfCurrent(*blockHash, result)
 			}()
 
 			if hooks != nil && hooks.settle != nil {
@@ -2146,6 +2166,55 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 
 	// We're first - run validation
 	return validate(opts)
+}
+
+// isCallerSpecificResult reports whether a validation result describes the attempt that produced
+// it rather than the block: its context was cancelled or ran out, locally or across gRPC, or it
+// was turned back because another validation held the block's write gate. Such a result is never
+// handed to another caller of runOncePerBlock.
+func isCallerSpecificResult(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var gateBusy *blockWriteGateBusyError
+
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errors.ErrContextCanceled) ||
+		errors.As(err, &gateBusy)
+}
+
+// takeOverValidation replaces a finished attempt's entry with next, so the caller runs the
+// validation itself. When another caller has already replaced or dropped that entry, the one now
+// present is returned with took false, and the caller waits on it instead.
+func (u *BlockValidation) takeOverValidation(hash chainhash.Hash, finished, next *validationResult) (current *validationResult, took bool) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	current, ok := u.blocksCurrentlyValidating.Get(hash)
+	if !ok {
+		return u.blocksCurrentlyValidating.SetIfNotExists(hash, next)
+	}
+
+	if current != finished {
+		return current, false
+	}
+
+	u.blocksCurrentlyValidating.Set(hash, next)
+
+	return next, true
+}
+
+// dropValidationIfCurrent removes hash's entry only while it is still result, so an attempt that
+// took over the entry keeps it.
+func (u *BlockValidation) dropValidationIfCurrent(hash chainhash.Hash, result *validationResult) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	if current, ok := u.blocksCurrentlyValidating.Get(hash); ok && current == result {
+		u.blocksCurrentlyValidating.Delete(hash)
+	}
 }
 
 // ValidateBlock performs comprehensive validation of a Bitcoin block.
@@ -2240,7 +2309,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 	// Use helper to ensure block is validated only once
 	blockHash := block.Hash()
-	return u.runOncePerBlock(blockHash, opts, func(opts *ValidateBlockOptions) error {
+	return u.runOncePerBlock(ctx, blockHash, opts, func(opts *ValidateBlockOptions) error {
 		var err error
 
 		// Use context-aware logger for trace correlation
