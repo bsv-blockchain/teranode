@@ -657,12 +657,13 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
+				tx(10, lane.Pack(1, 34), capAt.Add(-time.Minute)), // inside the margin: missed, not capped
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)), // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 2},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 3},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

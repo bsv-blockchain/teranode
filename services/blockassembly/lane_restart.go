@@ -590,7 +590,8 @@ type laneJudge struct {
 	t    *laneRestartToday
 	view *lane.ChainView
 	caps map[uint8]lane.CapGrant
-	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0.
+	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0. A
+	// transaction created within laneRestartMargin before it was inside the read, so it is not capped.
 	floor time.Time
 	// laneSample holds sampled transactions the window would keep that today's sample does not
 	// have, up to laneRestartLaneSampleMax.
@@ -677,7 +678,7 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
-		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
+		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.Add(-laneRestartMargin).UnixMilli():
 			return laneSampleTodayCapped
 		}
 
