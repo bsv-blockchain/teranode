@@ -1008,12 +1008,7 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		require.False(t, releaseWith(t, s, id, 0, 400, false))
 
 		_, h := openFor(t, s, "pod")
-		require.Equal(t, uint8(1), h.Lane, "not the holder's own lane")
-
-		useUpLanesFrom(t, s, 2)
-
-		_, other := openFor(t, s, "other")
-		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, other, "an older build reports no handover")
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "an older build reports no handover")
 	})
 
 	runLaneHandoutTests(t, "a close row with a settles pair appends", func(t *testing.T, s *SQL) {
@@ -1025,15 +1020,10 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 		require.NoError(t, err)
 
 		_, h := openFor(t, s, "pod")
-		require.Equal(t, uint8(1), h.Lane, "not the holder's own lane")
-
-		useUpLanesFrom(t, s, 2)
-
-		_, other := openFor(t, s, "other")
-		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, other)
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h)
 	})
 
-	runLaneHandoutTests(t, "a release without handover does not bring its holder back", func(t *testing.T, s *SQL) {
+	runLaneHandoutTests(t, "a release with nothing taken and no handover does not bring its holder back", func(t *testing.T, s *SQL) {
 		// The allocator releases a lease whose first grant it refused this way, so each retry
 		// takes another lane rather than a grant above the refused one on the same lane.
 		for want := range uint8(3) {
@@ -1262,7 +1252,8 @@ type modelLease struct {
 	holder string
 	closed bool
 	// lapsed is set when the lease closed as lapsed, and handover by a clean release with Handover,
-	// which reported lastTaken. An open prefers its holder's own lane only after one of them.
+	// which reported lastTaken. An open skips its holder's own lane only after a clean release with
+	// neither a handover nor a position taken.
 	lapsed    bool
 	handover  bool
 	lastTaken uint64
@@ -1405,8 +1396,8 @@ func (m *leaseModel) lapse(swept []*modelLease) {
 	}
 }
 
-// choose is the lanes an open may take: the holder's own lane closed most recently, lapsed or with a
-// handover, else the lowest never-used lane, else the lane closed longest ago, skipping exhausted
+// choose is the lanes an open may take: the holder's own lane closed most recently, unless clean
+// with nothing taken and no handover, else the lowest never-used lane, else the lane closed longest ago, skipping exhausted
 // lanes. Leases the open's own sweep closes share one close time, so any of them may come first;
 // closedAt is the close time the store recorded for each earlier close.
 func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time, holder string) []uint8 {
@@ -1427,7 +1418,7 @@ func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time, h
 		case ls.holder != holder || m.exhausted(l):
 		case justClosed[l]:
 			own = append(own, candidate{l, time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)})
-		case ls.closed && (ls.lapsed || ls.handover):
+		case ls.closed && (ls.lapsed || ls.handover || ls.lastTaken != 0):
 			own = append(own, candidate{l, closedAt[l]})
 		}
 	}

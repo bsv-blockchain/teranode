@@ -86,7 +86,8 @@ const (
 // a shared cache fail with a table lock instead of waiting.
 
 // OpenLaneLease closes stale leases, then takes a free lane. The holder's own closed lane comes
-// first, the most recently closed of them; then a lane with no lease row and no hand-out, lowest
+// first, the most recently closed of them, unless that lease closed clean having taken nothing and
+// without a handover; then a lane with no lease row and no hand-out, lowest
 // number first; after that the lane closed longest ago, where a lane that has hand-outs but no lease
 // row counts as closed at its newest hand-out. Its first grant targets GrantMin positions, or the
 // size of the lane's newest hand-out when that is larger, capped by settings.MaxLaneGrant and the
@@ -353,8 +354,8 @@ func (s *SQL) closeStale(ctx context.Context, tx *sql.Tx, closeAfter time.Durati
 // chooseLeaseLane applies the lane choice rule. It runs under the hand-out lock. A lane whose last
 // lease was holder's own, closed and with positions left, comes first, the most recently closed of
 // them, so a process that restarts gets its lane back and, after a clean release, continues it. A
-// clean close without a handover does not count: this build releases that way only a lease whose
-// first grant it refused, and the same lane would grant above the refused start again.
+// clean close that took nothing and did not hand over does not count: this build releases that way
+// only a lease whose first grant it refused, and the same lane would grant just above it again.
 func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx, holder string) (uint8, error) {
 	leases := make(map[int]sql.NullTime, grantableLanes)
 
@@ -364,30 +365,30 @@ func (s *SQL) chooseLeaseLane(ctx context.Context, tx *sql.Tx, holder string) (u
 	)
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT l.lane, l.closed_at, l.holder, c.kind, c.settles_first, c.settles_last_taken FROM lane_lease l LEFT JOIN lane_close c ON c.lease_id = l.lease_id`)
+		`SELECT l.lane, l.closed_at, l.holder, c.kind, c.last, c.settles_last_taken FROM lane_lease l LEFT JOIN lane_close c ON c.lease_id = l.lease_id`)
 	if err != nil {
 		return 0, errors.NewStorageError("could not read the lane leases", err)
 	}
 
 	for rows.Next() {
 		var (
-			l                       int
-			closedAt                sql.NullTime
-			h                       string
-			kind                    sql.NullString
-			settlesFirst, lastTaken sql.NullInt64
+			l               int
+			closedAt        sql.NullTime
+			h               string
+			kind            sql.NullString
+			last, lastTaken sql.NullInt64
 		)
 
-		if err = rows.Scan(&l, &closedAt, &h, &kind, &settlesFirst, &lastTaken); err != nil {
+		if err = rows.Scan(&l, &closedAt, &h, &kind, &last, &lastTaken); err != nil {
 			_ = rows.Close()
 			return 0, errors.NewStorageError("could not read a lane lease", err)
 		}
 
 		leases[l] = closedAt
 
-		withoutHandover := kind.String == closeClean && (settlesFirst.Valid || !lastTaken.Valid)
+		refused := kind.String == closeClean && !lastTaken.Valid && last.Int64 == 0
 
-		if h == holder && closedAt.Valid && !withoutHandover && l < grantableLanes {
+		if h == holder && closedAt.Valid && !refused && l < grantableLanes {
 			own = append(own, l)
 			ownSince[l] = closedAt.Time
 		}

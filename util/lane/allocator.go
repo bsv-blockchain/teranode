@@ -75,7 +75,7 @@ type Timings struct {
 // lease before the row two after it is recorded.
 //
 // Close releases the lease with the highest position given out and Handover, so the lane's next
-// lease, usually this process's own after a restart, starts right after it, with no gap.
+// lease, usually this process's own after a restart, can continue right after it.
 //
 // It renews the lease every Renew. Once Stop has passed since the last renewal that succeeded was
 // sent, it gives out no position, because the service closes a silent lease after its close time
@@ -255,12 +255,10 @@ func (a *Allocator) canTakeLocked() bool {
 }
 
 // Close stops the allocator, releases its lease with the highest position it gave out and Handover,
-// and then closes src if src is an io.Closer. When the release succeeds, the lane's next lease starts
-// right after that position and gives out the rest of this lease's grants. A release that fails,
-// such as one sent to a blockchain service that has already stopped, is logged and the lease lapses
-// at the service's close time; the next lease then starts above the lane's newest grant, and this
-// lease's untaken positions stay unused. Returned positions not yet given out again stay unused
-// either way.
+// and then closes src if src is an io.Closer. A release that returns an error is only logged. If it
+// never reached the store, such as one sent to a blockchain service that has already stopped, the
+// lease lapses at the service's close time and its untaken positions stay unused. Returned positions
+// not yet given out again stay unused either way.
 func (a *Allocator) Close() error {
 	a.mu.Lock()
 	a.released = true
@@ -286,7 +284,7 @@ func (a *Allocator) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 
 		if _, err := a.src.ReleaseLaneLease(ctx, release); err != nil {
-			a.logger.Warnf("[lane] could not release the lease on lane %d for %s; it closes as lapsed: %v", release.Lane, a.holder, err)
+			a.logger.Warnf("[lane] could not release the lease on lane %d for %s; unless the release reached the store, it closes as lapsed: %v", release.Lane, a.holder, err)
 		}
 
 		cancel()
@@ -626,8 +624,8 @@ func (a *Allocator) open() error {
 
 // releaseRefused closes a lease whose first grant this process refused, with no position taken.
 // Left open, it would hold its lane until it lapsed, and every retry of open would hold another
-// lane the same way. It does not hand over, and the service does not give a holder back a lane
-// whose last lease closed that way, so the retry takes another lane. The release is best effort: if
+// lane the same way. It reports nothing taken and no handover, and the service does not give a
+// holder back a lane whose last lease closed that way, so the retry takes another lane. The release is best effort: if
 // it fails, the lease lapses as before.
 func (a *Allocator) releaseRefused(id LeaseID, l uint8) {
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)

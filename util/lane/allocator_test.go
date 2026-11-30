@@ -1534,9 +1534,19 @@ func TestAllocatorDropsTheSampleOfARenewalInFlightAcrossTheFirstTake(t *testing.
 	require.NoError(t, a.renew(false))
 
 	a.mu.Lock()
+	require.Equal(t, [2]rateSample{{from, 0}, {from, 0}}, a.samples, "the renewal sent before the take keeps no sample")
+	a.mu.Unlock()
+
+	// A renewal sent after the take keeps its sample.
+	src.during = nil
+	clk.step(time.Second)
+	sent := clk.Now()
+	require.NoError(t, a.renew(false))
+
+	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	require.Equal(t, [2]rateSample{{from, 0}, {from, 0}}, a.samples)
+	require.Equal(t, [2]rateSample{{from, 0}, {sent, 1}}, a.samples)
 }
 
 // scriptedLeases is the lease source of the invariant test. The test sets how it answers the next
