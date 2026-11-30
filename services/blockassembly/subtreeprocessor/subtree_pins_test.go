@@ -85,6 +85,18 @@ func TestRebuiltSubtreesStayMappedUntilTheirStoreEnds(t *testing.T) {
 
 			require.NoError(t, stp.storeAndAnnounceChainedSubtrees(t.Context(), "test", 0, false, 0))
 		},
+		// a fork reorg whose wait for the stores times out (blockassembly_reorgStoreDeadline), then resets
+		"storeAndAnnounceChainedSubtrees with a deadline that expires": func(t *testing.T, stp *SubtreeProcessor) {
+			for range 2 {
+				st, err := stp.newSubtree(4)
+				require.NoError(t, err)
+
+				stp.chainedSubtrees = append(stp.chainedSubtrees, st)
+			}
+
+			err := stp.storeAndAnnounceChainedSubtrees(t.Context(), "test", 2, true, 20*time.Millisecond)
+			require.ErrorContains(t, err, "did not finish storing")
+		},
 		"parallelBuildRemainderSubtrees": func(t *testing.T, stp *SubtreeProcessor) {
 			current, err := stp.newSubtree(4)
 			require.NoError(t, err)
@@ -141,6 +153,7 @@ func TestRebuiltSubtreesStayMappedUntilTheirStoreEnds(t *testing.T) {
 
 			stp.closeRetiredSubtrees()
 			require.Zero(t, len(stp.retiredSubtrees), "a subtree stayed mapped after its store ended")
+			require.Empty(t, stp.storagePins.Pinned(), "a pin outlived its request")
 		})
 	}
 }
