@@ -316,9 +316,9 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// transaction grows with the fork's depth but not with the size of the blocks: it
 	// touches block rows only, never transactions or coins.
 	//
-	// The common extend without lane map rows keeps its single auto-committed INSERT,
-	// which already writes the correct flag and needs no repair. With rows, at
-	// utxostore_laneMigration shadow, it is one transaction holding the INSERT and the rows.
+	// The common extend keeps its single auto-committed INSERT, which already writes the
+	// correct flag and needs no repair. A block's lane map rows are not written here: block
+	// validation's mined step inserts them after the block is stored.
 	var (
 		newBlockID    uint64
 		parentID      uint64
@@ -898,8 +898,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		// attempt landed treat that as success, so a late caller still holding a
 		// refused id must not get the id-order refusal, nor drop a reservation.
 		//
-		// Checked before the INSERT, because the extend path without lane map rows
-		// auto-commits it. This runs for a block stored invalid too, unlike the BIP34
+		// Checked before the INSERT, because the extend path auto-commits it. This runs for a block stored invalid too, unlike the BIP34
 		// guard above: the rule is about the row's place in the parent_id graph, which
 		// the ancestry walks follow whatever the invalid flag says, not about the
 		// block's validity.
