@@ -7376,7 +7376,7 @@
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
-<li><code>-inputDir</code>: Specifies the input directory containing UTXO set and headers files.</li>
+<li><code>-inputDir</code>: Specifies the input directory containing UTXO set and headers files. The UTXO set is <code>&lt;hash&gt;.utxo-set</code>, or <code>&lt;hash&gt;.utxo-set.zst</code> compressed with zstd: one file, or a directory of <code>*.zst</code> pieces read in name order, whose names must all have the same length (<code>piece_000000.zst</code>, <code>piece_000001.zst</code>, ...). A zstd frame whose window is at most 512 MiB is accepted, which every <code>zstd</code> level and <code>--long</code> up to 29 stay within; a frame with a larger window is refused.</li>
 <li><code>-hash</code>: Hash of the UTXO set / headers to process.</li>
 <li><code>-skipHeaders</code>: (Optional) Skip processing of headers.</li>
 <li><code>-skipUTXOs</code>: (Optional) Skip processing of UTXOs.</li>
@@ -7407,10 +7407,24 @@ itself runs.</p>
 <p>Verification reads each file in full (7m38s for a 569 GB mainnet UTXO set).
 A caller that has already verified the same files, such as a fetch script
 that checks the sidecars after download, can pass <code>-skipChecksum</code> to avoid
-reading them twice; the seeder logs a warning when it does. Checking during
-the import instead is not offered: a mismatch found partway through would
-leave corrupt records in the UTXO store that a re-run keeps as already
-present.</p>
+reading them twice; the seeder logs a warning when it does.</p>
+<p>A compressed UTXO set (<code>&lt;hash&gt;.utxo-set.zst</code>) is the exception. Its sidecar is
+still <code>&lt;hash&gt;.utxo-set.sha256</code> and covers the uncompressed bytes, but it is
+checked during the import rather than first, so the set is not decompressed an
+extra time before the import. Each import pass still decompresses it, which is
+twice at the default <code>utxostore_utxoBatchSize</code> of 128. A mismatch fails the seed before <code>lastProcessed.dat</code> is written. Records
+stored by then may be corrupt, and a re-run keeps a record that already exists,
+so the seeder records in the block store that the import started
+(<code>seederImportIncomplete.dat</code>) and clears it once every pass has read the whole
+set, checking the sidecar's checksum when there is one.
+While that record exists, a plain re-run refuses: wipe the UTXO store, then
+re-run with <code>-force</code>. When an import fails before any pass has handed a record to
+its workers, its error asks for no wipe and the seeder deletes the record if this
+run wrote it; a <code>-force</code> run keeps a record an earlier failed import left.</p>
+<p>With a sidecar and without <code>-skipChecksum</code>, a plain set is hashed once, before the
+import, and each import pass then compares only its tip, while each pass over a
+compressed set hashes the bytes it reads and compares them with the sidecar. With <code>-skipChecksum</code> or no sidecar, the passes compare only the
+tip. Do not replace the set while a seed runs.</p>
 <p>This check is a defense against transfer/storage corruption, not tampering:
 the sidecar itself is unauthenticated, so it cannot detect a snapshot and its
 sidecar being modified together. There is no flag to make the sidecar
