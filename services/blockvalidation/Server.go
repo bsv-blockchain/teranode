@@ -911,6 +911,10 @@ func (u *Server) Init(ctx context.Context) (err error) {
 	// Start the priority-based block processing system
 	u.startBlockProcessingSystem(ctx)
 
+	// Delete the unmined records a race left behind for transactions of stored blocks. It runs once, in
+	// the background, and does not delay start-up (see stale_unmined_heal.go).
+	go u.blockValidation.runStaleUnminedHeal(ctx)
+
 	// Process blocks from the legacy channel (for backward compatibility) with worker pool
 	numLegacyWorkers := 10
 	for i := 0; i < numLegacyWorkers; i++ {

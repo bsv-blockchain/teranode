@@ -1,0 +1,761 @@
+package blockvalidation
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+// staleHealWorld is a chain of three blocks over setMinedFixture's block at height 1. Block "stale"
+// at height 2 and block "window" at height 3 are on the best chain, so with a tip of 3 and an
+// unmined retention of 1 the cutoff is 2 and only the first one's records are old enough.
+type staleHealWorld struct {
+	f *setMinedFixture
+
+	// stale is the block at height 2 and staleSubtree its only subtree.
+	stale        *model.Block
+	staleID      uint32
+	staleSubtree *subtreepkg.Subtree
+	staleBytes   []byte
+
+	// window is the block at height 3, inside the retention window.
+	window *model.Block
+
+	// fork is a sibling of stale at height 2, not on the best chain.
+	fork *model.Block
+
+	txs map[string]*bt.Tx
+}
+
+func healTx(seed int, tag string) *bt.Tx {
+	parent := chainhash.HashH([]byte(fmt.Sprintf("%s-%d", tag, seed)))
+
+	tx := bt.NewTx()
+	if err := tx.From(parent.String(), 0, "76a914000000000000000000000000000000000000000088ac", 1000); err != nil {
+		panic(err)
+	}
+
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+
+	if err := tx.AddOpReturnOutput([]byte(tag)); err != nil {
+		panic(err)
+	}
+
+	return tx
+}
+
+// addHealBlock stores a child of parent whose single subtree holds txs, writes the subtree file,
+// and returns the block with the subtree.
+func addHealBlock(t *testing.T, f *setMinedFixture, parent *chainhash.Hash, height uint32, tag string, txs []*bt.Tx, minedSet bool) (*model.Block, *subtreepkg.Subtree) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	leaves := 2
+	for leaves < len(txs)+1 {
+		leaves *= 2
+	}
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+
+	for _, tx := range txs {
+		require.NoError(t, subtree.AddNode(*tx.TxIDChainHash(), uint64(tx.Size()), 0)) //nolint:gosec
+	}
+
+	subtreeBytes, err := subtree.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, f.subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+	scriptSig := append(util.EncodeCoinbaseHeightPush(height), tag...)
+
+	coinbaseTx := bt.NewTx()
+	require.NoError(t, coinbaseTx.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+	coinbaseTx.Inputs[0].UnlockingScript = bscript.NewFromBytes(scriptSig)
+	require.NoError(t, coinbaseTx.AddOpReturnOutput([]byte(tag)))
+
+	replicated := subtree.Duplicate()
+	replicated.ReplaceRootNode(coinbaseTx.TxIDChainHash(), 0, uint64(coinbaseTx.Size())) //nolint:gosec
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	hdr := &model.BlockHeader{
+		Version:        4,
+		HashPrevBlock:  parent,
+		HashMerkleRoot: replicated.RootHash(),
+		Timestamp:      uint32(time.Now().Unix()) + height, //nolint:gosec
+		Bits:           *nBits,
+	}
+
+	for ok, _, _ := hdr.HasMetTargetDifficulty(); !ok; ok, _, _ = hdr.HasMetTargetDifficulty() {
+		hdr.Nonce++
+	}
+
+	block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{subtree.RootHash()},
+		uint64(subtree.Length()), uint64(coinbaseTx.Size()), height, 0) //nolint:gosec
+	require.NoError(t, err)
+
+	require.NoError(t, f.blockchainClient.AddBlock(ctx, block, "test"))
+	require.NoError(t, f.blockchainClient.SetBlockSubtreesSet(ctx, block.Hash()))
+
+	if minedSet {
+		require.NoError(t, f.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0))
+	}
+
+	return block, subtree
+}
+
+// newStaleHealWorld seeds the damaged state: the records of the transactions of "stale" have no
+// block id and UnminedSince 2, as a late write after the pruner leaves them.
+func newStaleHealWorld(t *testing.T, staleMinedSet bool) *staleHealWorld {
+	t.Helper()
+
+	ctx := context.Background()
+
+	f := newSetMinedFixture(t, 0, 0)
+	f.bv.settings.UtxoStore.UnminedTxRetention = 1
+
+	w := &staleHealWorld{f: f, txs: map[string]*bt.Tx{}}
+
+	for i, name := range []string{"stale", "withBlockID", "conflicting", "coinbase"} {
+		w.txs[name] = healTx(i, name)
+	}
+
+	// The conflicting record needs a parent record to be marked against.
+	parent := bt.NewTx()
+	require.NoError(t, parent.From(chainhash.HashH([]byte("parent")).String(), 0, "76a914000000000000000000000000000000000000000088ac", 1000))
+	parent.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	require.NoError(t, parent.AddP2PKHOutputFromScript(bscript.NewFromBytes([]byte{0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac}), 900))
+	_, err := f.utxoStore.Create(ctx, parent, 1, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 0, BlockHeight: 1}))
+	require.NoError(t, err)
+
+	conflicting := bt.NewTx()
+	require.NoError(t, conflicting.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), 900))
+	conflicting.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	require.NoError(t, conflicting.AddOpReturnOutput([]byte("conflicting")))
+	w.txs["conflicting"] = conflicting
+
+	w.txs["notInBlock"] = healTx(10, "notInBlock")
+	w.txs["inWindowBlock"] = healTx(11, "inWindowBlock")
+	w.txs["live"] = healTx(12, "live")
+	w.txs["inFork"] = healTx(13, "inFork")
+	w.txs["stampedElsewhere"] = healTx(14, "stampedElsewhere")
+
+	inStale := []*bt.Tx{w.txs["stale"], w.txs["withBlockID"], w.txs["conflicting"], w.txs["coinbase"], w.txs["stampedElsewhere"]}
+
+	w.stale, w.staleSubtree = addHealBlock(t, f, f.block.Hash(), 2, "/stale", inStale, staleMinedSet)
+	w.window, _ = addHealBlock(t, f, w.stale.Hash(), 3, "/window", []*bt.Tx{w.txs["inWindowBlock"]}, true)
+	w.fork, _ = addHealBlock(t, f, f.block.Hash(), 2, "/fork", []*bt.Tx{w.txs["inFork"]}, true)
+
+	w.staleBytes, err = f.subtreeStore.Get(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+
+	_, staleMeta, err := f.blockchainClient.GetBlockHeader(ctx, w.stale.Hash())
+	require.NoError(t, err)
+
+	w.staleID = staleMeta.ID
+
+	create := func(name string, height uint32, opts ...utxostore.CreateOption) {
+		_, createErr := f.utxoStore.Create(ctx, w.txs[name], height, opts...)
+		require.NoError(t, createErr, name)
+	}
+
+	create("stale", 2)
+	create("withBlockID", 2)
+	create("conflicting", 2)
+	create("coinbase", 2, utxostore.WithSetCoinbase(true))
+	create("notInBlock", 2)
+	create("inWindowBlock", 3)
+	create("inFork", 2)
+	create("stampedElsewhere", 1)
+	create("live", 4)
+
+	_, _, err = f.utxoStore.SetConflicting(ctx, []chainhash.Hash{*w.txs["conflicting"].TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	// A record that carries the block's id and is still stamped unmined: the block was mined on a
+	// side chain first.
+	_, err = f.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{w.txs["withBlockID"].TxIDChainHash()},
+		utxostore.MinedBlockInfo{BlockID: w.staleID, BlockHeight: 2, SubtreeIdx: 0, OnLongestChain: false})
+	require.NoError(t, err)
+
+	return w
+}
+
+func (w *staleHealWorld) present(t *testing.T, name string) bool {
+	t.Helper()
+
+	_, err := w.f.utxoStore.Get(context.Background(), w.txs[name].TxIDChainHash(), fields.UnminedSince)
+	if err == nil {
+		return true
+	}
+
+	require.ErrorIs(t, err, errors.ErrTxNotFound, name)
+
+	return false
+}
+
+// blockAssemblyExpecting returns a block assembly mock that must be told to remove exactly names.
+func (w *staleHealWorld) blockAssemblyExpecting(t *testing.T, names ...string) *blockassembly.Mock {
+	t.Helper()
+
+	mockBlockAssembly := blockassembly.NewMock()
+
+	for _, name := range names {
+		mockBlockAssembly.On("RemoveTx", mock.Anything, w.txs[name].TxIDChainHash()).Return(nil).Once()
+	}
+
+	t.Cleanup(func() { mockBlockAssembly.AssertExpectations(t) })
+
+	return mockBlockAssembly
+}
+
+// healSubtreeOf returns a subtree that lists tx, and its serialisation.
+func healSubtreeOf(t *testing.T, tx *bt.Tx) (*subtreepkg.Subtree, []byte) {
+	t.Helper()
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+	require.NoError(t, subtree.AddNode(*tx.TxIDChainHash(), uint64(tx.Size()), 0)) //nolint:gosec
+
+	serialized, err := subtree.Serialize()
+	require.NoError(t, err)
+
+	return subtree, serialized
+}
+
+// subtreeServingRecovery is a subtreeRecovery that serves the subtrees it holds into the store and
+// counts the fetches it is asked for.
+type subtreeServingRecovery struct {
+	store blob.Store
+	serve map[chainhash.Hash][]byte
+	calls int
+}
+
+func (r *subtreeServingRecovery) fetchSubtree(ctx context.Context, _ *model.Block, subtreeHash *chainhash.Hash) error {
+	r.calls++
+
+	body, ok := r.serve[*subtreeHash]
+	if !ok {
+		return errors.NewExternalError("none of 0 peers served subtree %s", subtreeHash.String())
+	}
+
+	return r.store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, body)
+}
+
+func (r *subtreeServingRecovery) fetchSubtreeData(context.Context, *model.Block, *chainhash.Hash, *subtreepkg.Subtree) error {
+	return nil
+}
+
+// staleHealBestChainLookup answers GetBlockByHeight for one height with a block that is not on the
+// best chain, as the blockchain store's response cache can after a reorganisation.
+type staleHealBestChainLookup struct {
+	blockchain.ClientI
+
+	height uint32
+	block  *model.Block
+}
+
+func (c *staleHealBestChainLookup) GetBlockByHeight(ctx context.Context, height uint32) (*model.Block, error) {
+	if height == c.height {
+		return c.block, nil
+	}
+
+	return c.ClientI.GetBlockByHeight(ctx, height)
+}
+
+// blockIDBlankingStore lists old unmined records the way Aerospike's pruner iterator does: with no
+// block ids, and without the filters on conflicting and coinbase records. extra are listed as well.
+type blockIDBlankingStore struct {
+	utxostore.Store
+
+	extra []listedRecord
+}
+
+// listedRecord is a record the wrapper lists whatever the store holds, with the UnminedSince it is
+// listed at.
+type listedRecord struct {
+	hash  chainhash.Hash
+	since int
+}
+
+func (s *blockIDBlankingStore) GetPrunableUnminedTxIterator(cutoff uint32) (utxostore.UnminedTxIterator, error) {
+	inner, err := s.Store.GetPrunableUnminedTxIterator(cutoff)
+	if err != nil {
+		return nil, err
+	}
+
+	return &blockIDBlankingIterator{UnminedTxIterator: inner, store: s}, nil
+}
+
+type blockIDBlankingIterator struct {
+	utxostore.UnminedTxIterator
+
+	store *blockIDBlankingStore
+	done  bool
+}
+
+func (it *blockIDBlankingIterator) Next(ctx context.Context) ([]*utxostore.UnminedTransaction, error) {
+	batch, err := it.UnminedTxIterator.Next(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, tx := range batch {
+		tx.BlockIDs = nil
+	}
+
+	if len(batch) == 0 && !it.done {
+		it.done = true
+
+		for i := range it.store.extra {
+			batch = append(batch, &utxostore.UnminedTransaction{
+				Node:         &subtreepkg.Node{Hash: it.store.extra[i].hash},
+				UnminedSince: it.store.extra[i].since,
+			})
+		}
+	}
+
+	return batch, nil
+}
+
+func TestHealStaleUnminedRecords(t *testing.T) {
+	tests := []struct {
+		name string
+		// staleNotMinedSet leaves the stale block's mined_set false.
+		staleNotMinedSet bool
+		// dropLocalSubtree deletes the stale block's subtree file, as the pruner does.
+		dropLocalSubtree bool
+		// servePeer makes the fake recovery hold the subtree.
+		servePeer bool
+		// corruptLocalSubtree replaces the local subtree file with another subtree's bytes, one that
+		// lists a transaction the block does not hold.
+		corruptLocalSubtree bool
+		// forkLookup makes the height 2 lookup return the fork block, not on the best chain.
+		forkLookup bool
+		// listLikeAerospike lists records with no block ids and with the conflicting and coinbase
+		// records and a live record among them.
+		listLikeAerospike bool
+		// onlyBlockIDCandidate leaves the stale block's height with one old record, the one that
+		// carries the block's id.
+		onlyBlockIDCandidate bool
+		retention            uint32
+		wantHealed           []string
+		wantFetches          int
+	}{
+		{
+			name:        "the subtree is local",
+			retention:   1,
+			wantHealed:  []string{"stale"},
+			wantFetches: 0,
+		},
+		{
+			name:             "the subtree is missing locally and a peer serves it",
+			dropLocalSubtree: true,
+			servePeer:        true,
+			retention:        1,
+			wantHealed:       []string{"stale"},
+			wantFetches:      1,
+		},
+		{
+			name:             "the subtree is missing locally and no peer serves it",
+			dropLocalSubtree: true,
+			retention:        1,
+			wantFetches:      1,
+		},
+		{
+			name:                 "a height whose only old record carries the block id fetches nothing",
+			dropLocalSubtree:     true,
+			onlyBlockIDCandidate: true,
+			retention:            1,
+		},
+		{
+			name:                "a local subtree file that does not hash to its key",
+			corruptLocalSubtree: true,
+			retention:           1,
+		},
+		{
+			name:             "the block is not marked mined",
+			staleNotMinedSet: true,
+			retention:        1,
+		},
+		{
+			name:       "the block at that height is not on the best chain",
+			forkLookup: true,
+			retention:  1,
+		},
+		{
+			name:              "an iterator that shows no block ids, conflicting records, coinbases and a live record",
+			listLikeAerospike: true,
+			retention:         1,
+			wantHealed:        []string{"stale"},
+		},
+		{
+			name:      "the tip is within the retention",
+			retention: 4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newStaleHealWorld(t, !tt.staleNotMinedSet)
+			bv := w.f.bv
+			bv.settings.UtxoStore.UnminedTxRetention = tt.retention
+
+			recovery := &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{}}
+			bv.subtreeRecovery = recovery
+
+			if tt.dropLocalSubtree {
+				require.NoError(t, w.f.subtreeStore.Del(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree))
+			}
+
+			if tt.corruptLocalSubtree {
+				other, otherBytes := healSubtreeOf(t, w.txs["notInBlock"])
+				require.NotEqual(t, other.RootHash(), w.staleSubtree.RootHash())
+				require.NoError(t, w.f.subtreeStore.Set(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree, otherBytes, options.WithAllowOverwrite(true)))
+			}
+
+			removedByTest := map[string]bool{}
+
+			if tt.onlyBlockIDCandidate {
+				for _, name := range []string{"stale", "coinbase", "notInBlock", "inFork"} {
+					require.NoError(t, w.f.utxoStore.DeleteComplete(ctx, w.txs[name].TxIDChainHash()))
+
+					removedByTest[name] = true
+				}
+			}
+
+			if tt.servePeer {
+				recovery.serve[*w.staleSubtree.RootHash()] = w.staleBytes
+			}
+
+			if tt.forkLookup {
+				bv.blockchainClient = &staleHealBestChainLookup{ClientI: bv.blockchainClient, height: 2, block: w.fork}
+			}
+
+			if tt.listLikeAerospike {
+				// The records the store changed after it listed them: one now stamped at another height, one
+				// stamped above the cutoff and listed anyway.
+				bv.utxoStore = &blockIDBlankingStore{
+					Store: bv.utxoStore,
+					extra: []listedRecord{
+						{*w.txs["conflicting"].TxIDChainHash(), 2},
+						{*w.txs["coinbase"].TxIDChainHash(), 2},
+						{*w.txs["live"].TxIDChainHash(), 2},
+						{*w.txs["stampedElsewhere"].TxIDChainHash(), 2},
+						{*w.txs["inWindowBlock"].TxIDChainHash(), 3},
+					},
+				}
+			}
+
+			bv.blockAssemblyClient = w.blockAssemblyExpecting(t, tt.wantHealed...)
+
+			report, err := bv.healStaleUnminedRecords(ctx)
+			require.NoError(t, err)
+
+			for name := range w.txs {
+				healed := false
+
+				for _, want := range tt.wantHealed {
+					healed = healed || want == name
+				}
+
+				require.Equal(t, !healed && !removedByTest[name], w.present(t, name), "record of %s", name)
+			}
+
+			require.Equal(t, tt.wantFetches, recovery.calls)
+			require.Equal(t, len(tt.wantHealed), report.healed)
+
+			// The tip is 3: the cutoff is the tip less the retention, and none when the retention covers it.
+			wantCutoff := uint32(0)
+			if tt.retention == 1 {
+				wantCutoff = 2
+			}
+
+			require.Equal(t, wantCutoff, report.cutoff)
+		})
+	}
+}
+
+func TestHealStaleUnminedRecords_Failures(t *testing.T) {
+	tests := []struct {
+		name         string
+		store        func(utxostore.Store) utxostore.Store
+		removeTxErr  error
+		wantFailed   int
+		wantHealed   int
+		wantRemovals []string
+	}{
+		{
+			name: "the delete fails",
+			store: func(s utxostore.Store) utxostore.Store {
+				return &failingStore{Store: s, deleteErr: errors.NewStorageError("down")}
+			},
+			wantFailed: 1,
+		},
+		{
+			name: "the record cannot be read before the delete",
+			store: func(s utxostore.Store) utxostore.Store {
+				return &failingStore{Store: s, getErr: errors.NewStorageError("down")}
+			},
+			wantFailed: 1,
+		},
+		{
+			name:       "a delete that leaves the record is not counted and block assembly keeps the transaction",
+			store:      func(s utxostore.Store) utxostore.Store { return &failingStore{Store: s, deleteLeavesRecord: true} },
+			wantFailed: 1,
+		},
+		{
+			name:         "block assembly fails to remove the transaction",
+			store:        func(s utxostore.Store) utxostore.Store { return s },
+			removeTxErr:  errors.NewServiceError("down"),
+			wantHealed:   1,
+			wantRemovals: []string{"stale"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newStaleHealWorld(t, true)
+			bv := w.f.bv
+			bv.utxoStore = tt.store(bv.utxoStore)
+
+			mockBlockAssembly := blockassembly.NewMock()
+			for _, name := range tt.wantRemovals {
+				mockBlockAssembly.On("RemoveTx", mock.Anything, w.txs[name].TxIDChainHash()).Return(tt.removeTxErr).Once()
+			}
+
+			t.Cleanup(func() { mockBlockAssembly.AssertExpectations(t) })
+
+			bv.blockAssemblyClient = mockBlockAssembly
+
+			report, err := bv.healStaleUnminedRecords(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantFailed, report.failed)
+			require.Equal(t, tt.wantHealed, report.healed)
+		})
+	}
+}
+
+// failingStore fails the delete, or every read that names the fields the heal reads, or lies about the delete.
+type failingStore struct {
+	utxostore.Store
+
+	deleteErr error
+	getErr    error
+
+	// deleteLeavesRecord makes DeleteComplete report success and delete nothing.
+	deleteLeavesRecord bool
+}
+
+func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+
+	if s.deleteLeavesRecord {
+		return nil
+	}
+
+	return s.Store.DeleteComplete(ctx, hash)
+}
+
+func (s *failingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	if s.getErr != nil && len(f) > 1 {
+		return nil, s.getErr
+	}
+
+	return s.Store.Get(ctx, hash, f...)
+}
+
+// TestStaleUnminedHeal_FetchWaitsForCatchup pins that the start-up pass fetches nothing, and that the
+// fetch part runs once, when catch-up first has a peer, whichever comes first.
+func TestStaleUnminedHeal_FetchWaitsForCatchup(t *testing.T) {
+	tests := []struct {
+		name         string
+		peerFirst    bool
+		triggers     int
+		dropSubtree  bool
+		wantFetches  int
+		wantHealed   bool
+		wantFinished bool
+	}{
+		{name: "a peer after the local pass", triggers: 1, dropSubtree: true, wantFetches: 1, wantHealed: true, wantFinished: true},
+		{name: "a peer before the local pass", peerFirst: true, triggers: 1, dropSubtree: true, wantFetches: 1, wantHealed: true, wantFinished: true},
+		{name: "a second peer starts nothing more", triggers: 3, dropSubtree: true, wantFetches: 1, wantHealed: true, wantFinished: true},
+		{name: "no peer, no fetch", dropSubtree: true},
+		{name: "nothing pending, nothing starts", triggers: 1, wantHealed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newStaleHealWorld(t, true)
+			bv := w.f.bv
+
+			recovery := &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{*w.staleSubtree.RootHash(): w.staleBytes}}
+			bv.subtreeRecovery = recovery
+
+			if tt.dropSubtree {
+				require.NoError(t, w.f.subtreeStore.Del(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree))
+			}
+
+			if tt.wantHealed {
+				bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")
+			} else {
+				bv.blockAssemblyClient = w.blockAssemblyExpecting(t)
+			}
+
+			if tt.peerFirst {
+				bv.triggerPendingStaleHeal()
+			}
+
+			bv.runStaleUnminedHeal(ctx)
+
+			if !tt.peerFirst {
+				require.Zero(t, recovery.calls, "the start-up pass fetches nothing")
+			}
+
+			if !tt.peerFirst {
+				for i := 0; i < tt.triggers; i++ {
+					bv.triggerPendingStaleHeal()
+				}
+			}
+
+			bv.staleHeal.mu.Lock()
+			started := bv.staleHeal.started
+			bv.staleHeal.mu.Unlock()
+
+			require.Equal(t, tt.wantFinished, started, "the fetch part starts only with pending work and a peer")
+
+			if tt.wantFinished {
+				<-bv.staleHeal.done
+			} else if bv.staleHeal.done != nil {
+				select {
+				case <-bv.staleHeal.done:
+					t.Fatal("the fetch part ran")
+				default:
+				}
+			}
+
+			require.Equal(t, tt.wantFetches, recovery.calls)
+			require.Equal(t, !tt.wantHealed, w.present(t, "stale"))
+		})
+	}
+}
+
+// TestCatchup_StartsThePendingStaleHeal pins that a catch-up run is the trigger.
+func TestCatchup_StartsThePendingStaleHeal(t *testing.T) {
+	ctx := context.Background()
+	w := newStaleHealWorld(t, true)
+	bv := w.f.bv
+
+	require.NoError(t, w.f.subtreeStore.Del(ctx, w.staleSubtree.RootHash()[:], fileformat.FileTypeSubtree))
+
+	bv.subtreeRecovery = &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{*w.staleSubtree.RootHash(): w.staleBytes}}
+	bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")
+	bv.runStaleUnminedHeal(ctx)
+	require.True(t, w.present(t, "stale"), "waits for a peer")
+
+	server, mockBlockchain, mockUTXO, cleanup := setupTestCatchupServerWithConfig(t, nil)
+	defer cleanup()
+
+	server.blockValidation = bv
+
+	mockUTXO.On("GetBlockHeight").Return(uint32(1000)).Maybe()
+	mockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(w.stale.Header, &model.BlockHeaderMeta{Height: 2}, nil).Maybe()
+	mockBlockchain.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).Return([]*chainhash.Hash{w.stale.Hash()}, nil).Maybe()
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_ = server.catchup(cancelled, w.window, "", "http://test-peer")
+
+	<-bv.staleHeal.done
+	require.False(t, w.present(t, "stale"))
+}
+
+func TestRunStaleUnminedHeal_NeverPanicsOutOfTheNode(t *testing.T) {
+	w := newStaleHealWorld(t, true)
+	// A blockchain client that has no expectation set panics on the first call.
+	w.f.bv.blockchainClient = &blockchain.Mock{}
+
+	require.NotPanics(t, func() { w.f.bv.runStaleUnminedHeal(context.Background()) })
+}
+
+func TestRunStaleUnminedHeal_LogsASummary(t *testing.T) {
+	ctx := context.Background()
+	w := newStaleHealWorld(t, true)
+	w.f.bv.blockAssemblyClient = w.blockAssemblyExpecting(t, "stale")
+
+	w.f.bv.runStaleUnminedHeal(ctx)
+
+	require.False(t, w.present(t, "stale"))
+}
+
+func TestHealStaleUnminedRecords_WithoutStores(t *testing.T) {
+	report, err := (&BlockValidation{}).healStaleUnminedRecords(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, report.candidates)
+}
+
+// BenchmarkStaleUnminedCandidates measures listing the old unmined records on a store that holds a
+// thousand live ones, with no stale record and with a thousand.
+func BenchmarkStaleUnminedCandidates(b *testing.B) {
+	for _, stale := range []int{0, 1000} {
+		b.Run(fmt.Sprintf("stale=%d", stale), func(b *testing.B) {
+			ctx := context.Background()
+			f := newSetMinedFixture(b, 0, 0)
+
+			for i := 0; i < 1000; i++ {
+				_, err := f.utxoStore.Create(ctx, healTx(i, "live"), 100)
+				require.NoError(b, err)
+			}
+
+			for i := 0; i < stale; i++ {
+				_, err := f.utxoStore.Create(ctx, healTx(i, "stale"), 2)
+				require.NoError(b, err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				var report staleHealReport
+
+				byHeight, err := f.bv.collectStaleUnminedCandidates(ctx, 50, &report)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				if report.candidates != stale || len(byHeight[2]) != stale {
+					b.Fatalf("listed %d candidates, want %d", report.candidates, stale)
+				}
+			}
+		})
+	}
+}

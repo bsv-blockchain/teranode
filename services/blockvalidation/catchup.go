@@ -275,6 +275,9 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 	}
 	defer u.releaseCatchupLock(catchupCtx, &err)
 
+	// A catch-up run has a peer, so the heal's pending subtree fetches can start. It returns at once.
+	u.blockValidation.triggerPendingStaleHeal()
+
 	// BV-STARTUP-007: this defer runs before releaseCatchupLock (LIFO). Without it a panic
 	// unwinds with err still nil, and releaseCatchupLock records the cycle as a success: the
 	// health check reads lastCatchupResult true, catchupSuccesses goes up and the duration is

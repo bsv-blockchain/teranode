@@ -301,6 +301,9 @@ type BlockValidation struct {
 	// NewBlockValidation's variadic opts like p2pClient.
 	subtreeRecovery subtreeRecovery
 
+	// staleHeal holds what the start-up heal of stale unmined records leaves for a fetch (stale_unmined_heal.go).
+	staleHeal staleHealState
+
 	// setMinedDisabled leaves the mined status of blocks to another BlockValidation
 	// on the same stores (see NoSetMined): nothing is queued for this instance's
 	// setMined worker. Set from NewBlockValidation's variadic opts.
