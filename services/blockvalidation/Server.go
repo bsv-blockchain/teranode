@@ -2202,13 +2202,13 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	u.accountCorruptAttempt(hash, peerID, baseURL, err)
 
 	if err != nil && baseURL == "legacy" && errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
-		// Quick validation started this block and did not finish it, so the store refused full
-		// validation, which would trust the records it left. No route in this service but quick
-		// validation takes a reservation, and it takes one only for a block proven on the
-		// checkpointed chain, so finish it the same way here: catch-up, the other route that can,
-		// may not come back. The blockchain AssignBlockID RPC can also reserve a hash; the header
-		// proof is not checked again here.
-		u.logger.Warnf("[processBlockFound][%s] quick validation of this block did not finish; finishing it with quick validation", hash.String())
+		// An id reservation for this block is held and it is not stored, so the store refused full
+		// validation, which would trust the records a cut quick validation left. No route in this
+		// service but quick validation takes a reservation, and it takes one only for a block proven
+		// on the checkpointed chain, so finish it the same way here: catch-up, the other route that
+		// can, may not come back. The blockchain AssignBlockID RPC can also reserve a hash; the
+		// header proof is not checked again here.
+		u.logger.Warnf("[processBlockFound][%s] an id reservation for this block is held; finishing it with quick validation", hash.String())
 
 		return u.quickValidateLegacyBlock(ctx, blockForQuickValidationRetry(block), peerID, baseURL)
 	}

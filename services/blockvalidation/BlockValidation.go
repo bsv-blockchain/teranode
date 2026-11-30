@@ -3083,8 +3083,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// depends on FSM state:
 				//   - caught up (RUNNING): a floater that will never confirm
 				//     (SetMinedMulti->MinedSet invariant) — consensus-invalid, persist
-				//     invalid so we never retry it, unless the store refuses because quick
-				//     validation has not finished the block; that refusal is returned.
+				//     invalid so we never retry it, unless the store refuses because an id
+				//     reservation for the block is held; that refusal is returned.
 				//   - sync (CATCHINGBLOCKS): a #1031 catchup-ordering
 				//     parent we have not absorbed yet — stay incomplete so catchup
 				//     retries another peer; never poison the DB.
@@ -3112,8 +3112,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				// condemn a hash on evidence about the delivery rather than about the block. A bound
 				// body IS the miner's committed body, so the record is correct and keeps its full
 				// body for RevalidateBlock to reconsider. The returned error class is unchanged
-				// either way, except that a store refused because quick validation has not
-				// finished the block returns that refusal instead.
+				// either way, except that a store refused because an id reservation for the
+				// block is held returns that refusal instead.
 				if !opts.IsRevalidation {
 					if bodyBoundToHeader {
 						if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, reason); refused != nil {
@@ -3407,8 +3407,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 // exists in the database. Calling AddBlock (INSERT) for an existing block will
 // fail with a duplicate key constraint violation.
 //
-// The store refuses the record when the block carries no id and quick validation still holds its
-// id reservation, since the verdict may come from what a cut quick validation left; a block that
+// The store refuses the record when the block carries no id and an id reservation for it is held,
+// since the verdict may come from what a cut quick validation left; a block that
 // carries the id is stored under it. The refusal is returned and no invalid notification is sent,
 // so the caller returns it in place of its verdict and the block is retried.
 func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
@@ -3425,10 +3425,10 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	}
 
 	if storeErr := u.blockchainClient.AddBlock(ctx, block, peerID, storeOpts...); errors.Is(storeErr, errors.ErrBlockQuickValidationUnfinished) {
-		u.logger.Warnf("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished: %v", block.Hash().String(), storeErr)
+		u.logger.Warnf("[ValidateBlock][%s] not storing the invalid verdict: an id reservation for this block is held: %v", block.Hash().String(), storeErr)
 
 		// A ServiceError, as the valid store's refusal is, so catch-up reads it as a local fault.
-		return errors.NewServiceError("[ValidateBlock][%s] not storing the invalid verdict: quick validation of this block has not finished", block.Hash().String(), storeErr)
+		return errors.NewServiceError("[ValidateBlock][%s] not storing the invalid verdict: an id reservation for this block is held", block.Hash().String(), storeErr)
 	} else if storeErr != nil {
 		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
 	} else {
