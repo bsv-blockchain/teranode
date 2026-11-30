@@ -169,12 +169,12 @@ func (u *BlockValidation) recoverBlockLaneRows(ctx context.Context, hash *chainh
 		return laneRecoverNoPositions, nil
 	}
 
-	lane.CountTxsWithoutPosition(laneQuickValidationService, unpositioned)
-	u.checkLaneRowCount(block, rows.Members, 0)
-
 	if err = u.blockchainClient.InsertLaneMapRows(ctx, hash, rows.Rows); err != nil {
 		return laneRecoverFailed, err
 	}
+
+	lane.CountTxsWithoutPosition(laneQuickValidationService, unpositioned)
+	u.checkLaneRowCount(block, rows.Members, 0)
 
 	return laneRecoverInserted, nil
 }
