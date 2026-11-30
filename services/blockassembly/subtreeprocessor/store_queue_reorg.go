@@ -96,6 +96,7 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree) *storeItem {
 		SkipNotification:  true,
 		ErrChan:           make(chan error, 1),
 		OnStorageComplete: func() { stp.cleanupDeletedTxs(st) },
+		Release:           stp.pinForStorage(st),
 	})
 }
 
@@ -166,10 +167,13 @@ func (stp *SubtreeProcessor) announceChainedSubtrees(ctx context.Context, caller
 				DeletedTxs:        stp.deletedTxs,
 				ErrChan:           make(chan error, 1),
 				OnStorageComplete: func() { stp.cleanupDeletedTxs(st) },
+				Release:           stp.pinForStorage(st),
 			}
 		}
 
 		if err := stp.sendNewSubtree(ctx, req); err != nil {
+			req.Done()
+
 			return errors.NewProcessingError("[%s] context cancelled while announcing subtrees", caller, err)
 		}
 	}
@@ -213,6 +217,7 @@ func (stp *SubtreeProcessor) wantRestored(chained []*subtreepkg.Subtree) {
 			SkipNotification:  !lost,
 			ErrChan:           make(chan error, 1),
 			OnStorageComplete: func() { stp.cleanupDeletedTxs(st) },
+			Release:           stp.pinForStorage(st),
 		})
 	}
 }
