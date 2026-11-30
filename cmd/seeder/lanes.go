@@ -420,7 +420,7 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 		return nil, err
 	}
 
-	logger.Warnf("[seeder lanes] the seed of %s is imported but its rows are not all written; writing them and its checkpoint", tip.hash.String())
+	logger.Warnf("[seeder lanes] the seed of %s is imported but its rows are not all written; writing them, and its checkpoint unless the stored one is above the tip", tip.hash.String())
 
 	tip.rowsOnly = true
 

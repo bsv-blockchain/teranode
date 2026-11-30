@@ -387,12 +387,9 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		// Over an earlier checkpoint, a plain re-run writes the rows and then this tip's
 		// checkpoint while the rows-done record is unset; a run that stopped after setting it and
 		// before the checkpoint leaves the earlier checkpoint. A retry with the same rows writes
-		// nothing.
-		if utxoTip.lanes != nil {
-			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
-				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
-			}
-		}
+		// nothing. A re-run that only writes the rows reads the stored checkpoint first, so one it
+		// cannot read stops the run before the rows are recorded as written.
+		keep := false
 
 		if utxoTip.rowsOnly {
 			above, height, err := checkpointAbove(ctx, blockchainStore, utxoTip.height)
@@ -402,9 +399,19 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 
 			if above {
 				logger.Warnf("the BlockAssembler checkpoint is at height %d, above the snapshot's tip at %d, so it is kept", height, utxoTip.height)
-
-				return nil
 			}
+
+			keep = above
+		}
+
+		if utxoTip.lanes != nil {
+			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
+				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
+			}
+		}
+
+		if keep {
+			return nil
 		}
 
 		if err := writeBlockAssemblerState(ctx, logger, blockchainStore, utxoTip); err != nil {

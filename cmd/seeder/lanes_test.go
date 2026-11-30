@@ -701,6 +701,35 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.Equal(t, []byte{1, 2, 3}, stored)
 
+	// The run stopped before it recorded its rows as written, so the next one stops there too.
+	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.False(t, written)
+	require.ErrorContains(t, f.seed(false), "failed to read the BlockAssembler state")
+
+	// A checkpoint that cannot be read stops the run the same way, and stays as it was.
+	unread, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+	require.NoError(t, unread.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(tipHeader, f.tipH-1)))
+	require.NoError(t, unread.Close(ctx))
+
+	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+		store, err := newBlockchainStore(logger, s)
+		return &failCheckpointReadStore{Store: store, failAt: 2}, err
+	}
+	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+	require.ErrorContains(t, f.seed(false), "failed to read the BlockAssembler state")
+	openBlockchainStore = newBlockchainStore
+
+	stored, err = f.blockchainStore().GetState(ctx, blockassembly.StateKey)
+	require.NoError(t, err)
+	require.Equal(t, blockassembly.EncodeState(tipHeader, f.tipH-1), stored)
+
+	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.False(t, written)
+
 	// Over a checkpoint below the tip, the same re-run writes the tip's.
 	below, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 	require.NoError(t, err)
@@ -1113,6 +1142,22 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 
 	_, _, err = readSeederGrant(ctx, errStateStore{Store: store}, tip)
 	require.ErrorContains(t, err, "refused")
+}
+
+// failCheckpointReadStore is a blockchain store whose failAt-th read of the BlockAssembler
+// checkpoint fails: the skip check reads it first, a rows-only re-run second.
+type failCheckpointReadStore struct {
+	blockchain_store.Store
+	reads  atomic.Int64
+	failAt int64
+}
+
+func (s *failCheckpointReadStore) GetState(ctx context.Context, key string) ([]byte, error) {
+	if key == blockassembly.StateKey && s.reads.Add(1) == s.failAt {
+		return nil, errors.NewStorageError("refused")
+	}
+
+	return s.Store.GetState(ctx, key)
 }
 
 // headerOrderStore records whether the seeder cleared a seed's done records while its header pass

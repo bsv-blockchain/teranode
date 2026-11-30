@@ -30,7 +30,7 @@ type CapGrant struct {
 	// taken to be below the cap.
 	First uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
-	// newer ones, or on all of the lane's grants when First is 0.
+	// newer ones, or on all of the lane's grants when First is 0, a seed's grant never among them.
 	Height uint32
 	// HandedAt is the earliest time the blockchain service recorded on the same grants, on the
 	// database's clock.
