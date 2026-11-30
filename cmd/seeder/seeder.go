@@ -82,6 +82,9 @@ type utxoSetTip struct {
 	// lanes is set at utxostore_laneMigration shadow: the positions the seed gave its records,
 	// whose rows the seeder writes once the header pass has stored the blocks.
 	lanes *seededLanes
+	// rowsOnly is set when a plain re-run finishes an imported seed's rows without importing: it
+	// keeps a checkpoint above the tip, which a node that ran since wrote.
+	rowsOnly bool
 }
 
 // usage prints the usage message and exits the program with an error code.
@@ -255,6 +258,23 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}()
 	}
 
+	// At shadow the UTXO pass writes lane state to the blockchain store, and at off it clears the
+	// done records a shadow seed of the same snapshot left. On SQLite, whose shared cache fails a
+	// second writer with a table lock instead of making it wait, the header pass then finishes first.
+	headersFirst := false
+
+	if !skipUTXOs && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
+		headersFirst = appSettings.UtxoStore.LaneMigration.Stamps()
+
+		if !headersFirst {
+			var err error
+
+			if headersFirst, err = holdsSeedRecords(ctx, blockchainStore, utxoFile); err != nil {
+				return err
+			}
+		}
+	}
+
 	if !skipHeaders {
 		wg.Add(1)
 
@@ -276,10 +296,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}()
 	}
 
-	// At shadow the UTXO pass writes lane state to the blockchain store. On SQLite, whose shared
-	// cache fails a second writer with a table lock instead of making it wait, the header pass
-	// finishes first.
-	if !skipUTXOs && appSettings.UtxoStore.LaneMigration.Stamps() && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
+	if headersFirst {
 		wg.Wait()
 
 		if headerErr != nil {
@@ -329,7 +346,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	// existing checkpoint is left untouched, except at utxostore_laneMigration
 	// shadow when the seed's rows are not all written: then the tip comes back
 	// with its lanes, the rows are written and the checkpoint is rewritten at the
-	// snapshot's tip. A failure here must be fatal: the
+	// snapshot's tip, unless one is already above it. A failure here must be fatal: the
 	// UTXO set is imported but the node would otherwise start with no checkpoint
 	// and a plain re-run skips the (now-complete) UTXO pass, never retrying it.
 	if !skipUTXOs && utxoTip != nil {
@@ -342,6 +359,19 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		if utxoTip.lanes != nil {
 			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
 				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
+			}
+		}
+
+		if utxoTip.rowsOnly {
+			above, height, err := checkpointAbove(ctx, blockchainStore, utxoTip.height)
+			if err != nil {
+				return errors.NewProcessingError("seeder failed to read the BlockAssembler state", err)
+			}
+
+			if above {
+				logger.Warnf("the BlockAssembler checkpoint is at height %d, above the snapshot's tip at %d, so it is kept", height, utxoTip.height)
+
+				return nil
 			}
 		}
 
@@ -535,7 +565,8 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		// An import made at off with no grant recorded for its tip has no positions: its
 		// checkpoint is recovered without rows, as before shadow stamped seeds. One that a
 		// refused forced seed at shadow left a grant for is refused below; recover it at off.
-		if _, granted, grantErr := readSeederGrant(ctx, blockchainStore, tip.hash); grantErr != nil || !granted {
+		recorded, granted, grantErr := readSeederGrant(ctx, blockchainStore, tip.hash)
+		if grantErr != nil || !granted {
 			if grantErr == nil {
 				logger.Warnf("no lane grant is recorded for the seed of %s: recovering its checkpoint without lane rows; an import made at off gave its records no lane position", tip.hash.String())
 			}
@@ -545,7 +576,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 
 		// The earlier run imported with these positions but stopped before its rows, which go
 		// with the checkpoint, so they are written now.
-		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash); err != nil {
+		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
 			return nil, err
 		}
 
@@ -568,7 +599,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			// leaves any existing BlockAssembler checkpoint untouched. At shadow
 			// with the seed's rows not all written, the tip comes back with its
 			// lanes: the caller writes the rows and then this tip's checkpoint,
-			// replacing the existing one. A seed made at off left records no row
+			// replacing an existing one at or below the tip. A seed made at off left records no row
 			// can name, so at shadow it is refused.
 			var rowsOnly *utxoSetTip
 
@@ -677,10 +708,6 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
 			return nil, err
 		}
-	} else if err = forgetSeededRows(ctx, blockchainStore, hash); err != nil {
-		// An import at off makes records without positions, so a shadow seed of this snapshot
-		// recorded as done is done no longer.
-		return nil, err
 	}
 
 	// Multi-record txs go through a much slower create path, so they get their
@@ -728,9 +755,9 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		return nil, errors.NewStorageError("failed to clear lastProcessed.dat before re-import", err)
 	}
 
+	// Only now can the import change the records the old rows describe, so a run that stops in
+	// preparation or marker deletion leaves the seed's lane completion records unchanged.
 	if lanes != nil {
-		// Only now can the import change the records the old rows describe, so a run that
-		// stops in preparation or marker deletion leaves the seed's lane completion records unchanged.
 		if err = setSeededRowsWritten(ctx, blockchainStore, hash, false); err != nil {
 			return nil, err
 		}
@@ -738,6 +765,10 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		if err = setSeedImported(ctx, blockchainStore, hash, false); err != nil {
 			return nil, err
 		}
+	} else if err = forgetSeededRows(ctx, blockchainStore, hash); err != nil {
+		// An import at off makes records without positions, so a shadow seed of this snapshot
+		// recorded as done is done no longer.
+		return nil, err
 	}
 
 	if err = runImport(ctx, logger, utxoStore, utxoFile, opts); err != nil {
@@ -1616,6 +1647,30 @@ func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (boo
 	}
 
 	return len(data) > 0, nil
+}
+
+// checkpointAbove reports whether a BlockAssembler checkpoint is persisted above height, and its
+// height.
+func checkpointAbove(ctx context.Context, store blockchain.Store, height uint32) (bool, uint32, error) {
+	data, err := store.GetState(ctx, blockassembly.StateKey)
+	if err != nil {
+		if isNoState(err) {
+			return false, 0, nil
+		}
+
+		return false, 0, err
+	}
+
+	if len(data) == 0 {
+		return false, 0, nil
+	}
+
+	_, at, err := blockassembly.DecodeState(data)
+	if err != nil {
+		return false, 0, err
+	}
+
+	return at > height, at, nil
 }
 
 // isNoState reports whether a GetState error means the key holds nothing.

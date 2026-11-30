@@ -398,7 +398,7 @@ type LaneMapRow struct {
 	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                          // Lowest position taken
 	Last          uint64                 `protobuf:"varint,3,opt,name=last,proto3" json:"last,omitempty"`                            // Highest position taken
 	FirstHole     uint64                 `protobuf:"varint,4,opt,name=first_hole,json=firstHole,proto3" json:"first_hole,omitempty"` // Lowest position between first and last not taken, 0 when none
-	Tag           uint32                 `protobuf:"varint,5,opt,name=tag,proto3" json:"tag,omitempty"`                              // Row tag: 0 a range with no holes, 1 a 64-bit Roaring bitmap of the positions taken
+	Tag           uint32                 `protobuf:"varint,5,opt,name=tag,proto3" json:"tag,omitempty"`                              // Row tag: 0 a range with no holes, 1 a 64-bit Roaring bitmap of the positions taken, 2 a seeder's range with no holes
 	HoleData      []byte                 `protobuf:"bytes,6,opt,name=hole_data,json=holeData,proto3" json:"hole_data,omitempty"`     // The bitmap, for tag 1
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -496,6 +496,10 @@ type Store interface {
 	// by lane: where block assembly's restart window starts.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 
+	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
+	// when there is none, reading at most one hand-out.
+	LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error)
+
 	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
 	// segment appends: its ID and first position are above every recorded segment's.
 	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error

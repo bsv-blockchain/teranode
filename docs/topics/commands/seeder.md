@@ -99,9 +99,12 @@ At `off` the seeder writes no lane positions. At `shadow` it also:
 Taking a new grant needs a blockchain database that has never handed out a
 lane position. A re-run of the same snapshot reuses its recorded grant, and
 one that follows an attempt stopped before it recorded its grant may take a
-new one while every earlier grant is at height 0, where seeds record theirs. A seed
+new one while every earlier grant is at height 0, where seeds record theirs, and
+no other snapshot's seed has opened a lease since. A seed
 at `shadow` also refuses a named pipe as its snapshot, because it reads the
-file more than once. On utxoset, run `teranode-cli prepare-lane-schema`
+file more than once, and a snapshot whose tip height is above 2^24.
+A plain re-run that finishes an imported seed's rows keeps a BlockAssembler
+checkpoint already above the snapshot's tip. On utxoset, run `teranode-cli prepare-lane-schema`
 first.
 
 ## 3. Data Model

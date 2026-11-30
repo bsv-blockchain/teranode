@@ -51,6 +51,10 @@ const (
 	seederKeyHashBytes      = 14
 )
 
+// seederLastLeaseKey holds the tip hash of the last seed to open a lane lease in this database,
+// one key for every snapshot.
+const seederLastLeaseKey = "seeder:last-lease"
+
 func seederStateKey(prefix string, tip chainhash.Hash) string {
 	return prefix + hex.EncodeToString(tip[:seederKeyHashBytes])
 }
@@ -399,7 +403,7 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 		return nil, checkRecordsHavePositions(ctx, logger, tSettings, utxoFile, recorded.grant)
 	}
 
-	if tip.lanes, err = recordedSeedLanes(ctx, store, utxoFile, tip.hash); err != nil {
+	if tip.lanes, err = recordedSeedLanes(ctx, store, utxoFile, tip.hash, recorded); err != nil {
 		return nil, err
 	}
 
@@ -409,7 +413,76 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 
 	logger.Warnf("[seeder lanes] the seed of %s is imported but its rows are not all written; writing them and its checkpoint", tip.hash.String())
 
+	tip.rowsOnly = true
+
 	return tip, nil
+}
+
+// laneGrantAtOrAbove returns one grant handed out at or above height, or false when there is none.
+func laneGrantAtOrAbove(ctx context.Context, store blockchain.Store, height uint32) (lane.CapGrant, bool, error) {
+	var (
+		g  lane.CapGrant
+		ok bool
+	)
+
+	if err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var readErr error
+
+		g, ok, readErr = store.LaneGrantAtOrAbove(ctx, height)
+
+		return readErr
+	}); err != nil {
+		return lane.CapGrant{}, false, errors.NewStorageError("could not read the lane grants already handed out", err)
+	}
+
+	return g, ok, nil
+}
+
+// checkOwnAbandonedGrants refuses a new grant over the grants already handed out unless they come
+// from runs that opened a lease and stopped before recording a grant: this seed left its pending
+// record, no grant is at a later height, and no other snapshot's seed opened the last lease. Such
+// grants, at height 0 like every seed's, hold no row. A grant at a later height came from something
+// else, such as a node run since, whose blocks may hold rows.
+func checkOwnAbandonedGrants(ctx context.Context, store blockchain.Store, tip chainhash.Hash, earlier lane.CapGrant) error {
+	refuse := func() error {
+		return errors.NewProcessingError("the blockchain store has handed out lane positions before (lane %d from position %d), so its blocks may already hold lane rows this seed cannot replace: seed at shadow into a blockchain database and UTXO store that are both empty", earlier.Lane, earlier.First)
+	}
+
+	pending, err := readState(ctx, store, seederStateKey(seederPendingKeyPrefix, tip))
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(pending, tip[:]) {
+		return refuse()
+	}
+
+	later, laterOK, err := laneGrantAtOrAbove(ctx, store, 1)
+	if err != nil {
+		return err
+	}
+
+	if laterOK {
+		earlier = later
+
+		return refuse()
+	}
+
+	// Another snapshot's seed that opened its lease after this one stopped owns a grant here.
+	owner, err := readState(ctx, store, seederLastLeaseKey)
+	if err != nil {
+		return err
+	}
+
+	if len(owner) > 0 && !bytes.Equal(owner, tip[:]) {
+		var other chainhash.Hash
+
+		copy(other[:], owner)
+
+		return errors.NewProcessingError("the blockchain store holds the lane grant of the seed of %s, which opened its lease after this seed of %s stopped: seed this snapshot into a blockchain database and UTXO store that are both empty", other.String(), tip.String())
+	}
+
+	return nil
 }
 
 // seederHolder names the seeder's lane lease.
@@ -450,48 +523,15 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 	// Rows are insert-only, so a block that already has rows, from another seed or from live
 	// blocks, could never take this seed's. A database that ever handed out a position may hold
 	// such rows, so a new grant needs one that never did.
-	var earlier []lane.CapGrant
-
-	if err = withDBTimeout(ctx, func(ctx context.Context) error {
-		var readErr error
-
-		earlier, readErr = store.LaneCapGrants(ctx, 0)
-
-		return readErr
-	}); err != nil {
-		return lane.Grant{}, errors.NewStorageError("could not read the lane grants already handed out", err)
-	}
-
-	// A pending record says an earlier run of this seed found no grant and then opened a lease, and
-	// maybe a later run did the same. The grants those leases took, recorded at height 0 like every
-	// seed's, hold no row. A grant at a later height came from something else, such as a node run
-	// since, whose blocks may hold rows.
-	pending, err := readState(ctx, store, seederStateKey(seederPendingKeyPrefix, tip))
+	earlier, handedOut, err := laneGrantAtOrAbove(ctx, store, 0)
 	if err != nil {
 		return lane.Grant{}, err
 	}
 
-	abandoned := bytes.Equal(pending, tip[:])
-
-	if abandoned {
-		// Any grant at height 1 or above, in any lane, newer than a seed's grant there included.
-		var later []lane.CapGrant
-
-		if err = withDBTimeout(ctx, func(ctx context.Context) error {
-			var readErr error
-
-			later, readErr = store.LaneCapGrants(ctx, 1)
-
-			return readErr
-		}); err != nil {
-			return lane.Grant{}, errors.NewStorageError("could not read the lane grants already handed out", err)
+	if handedOut {
+		if err = checkOwnAbandonedGrants(ctx, store, tip, earlier); err != nil {
+			return lane.Grant{}, err
 		}
-
-		abandoned = len(later) == 0
-	}
-
-	if len(earlier) > 0 && !abandoned {
-		return lane.Grant{}, errors.NewProcessingError("the blockchain store has handed out lane positions before (lane %d from position %d), so its blocks may already hold lane rows this seed cannot replace: seed at shadow into a blockchain database and UTXO store that are both empty", earlier[0].Lane, earlier[0].First)
 	}
 
 	if err = withDBTimeout(ctx, func(ctx context.Context) error {
@@ -527,6 +567,14 @@ func takeSeederGrant(ctx context.Context, logger ulogger.Logger, store blockchai
 		}); relErr != nil {
 			logger.Warnf("[seeder lanes] could not release the seeder's lane lease on lane %d, it closes as lapsed: %v", g.Lane, relErr)
 		}
+	}
+
+	// Names this tip as the last seed to open a lease, so a retry of another snapshot's seed
+	// that stopped before opening its own does not take a grant over this one.
+	if err = setSeederState(ctx, store, seederLastLeaseKey, tip[:]); err != nil {
+		release(0)
+
+		return lane.Grant{}, err
 	}
 
 	if g.Len() < records {
@@ -662,6 +710,33 @@ func forgetSeededRows(ctx context.Context, store blockchain.Store, tip chainhash
 	return nil
 }
 
+// holdsSeedRecords reports whether the blockchain store holds the done records of a shadow seed of
+// the snapshot in utxoFile, which an import at off clears. Only a regular file is read here: a
+// pipe can be read once, and a file that cannot be read is reported by the import.
+func holdsSeedRecords(ctx context.Context, store blockchain.Store, utxoFile string) (bool, error) {
+	if info, err := os.Stat(utxoFile); err != nil || !info.Mode().IsRegular() {
+		return false, nil
+	}
+
+	tip, err := readUTXOSetTip(utxoFile)
+	if err != nil {
+		return false, nil //nolint:nilerr // the import reads the file again and reports it
+	}
+
+	for _, prefix := range []string{seederRowsKeyPrefix, seederImportedKeyPrefix} {
+		b, err := readState(ctx, store, seederStateKey(prefix, tip.hash))
+		if err != nil {
+			return false, err
+		}
+
+		if len(b) > 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // setSeederState writes a seeder state key, an empty value for unset.
 func setSeederState(ctx context.Context, store blockchain.Store, key string, data []byte) error {
 	if data == nil {
@@ -715,26 +790,16 @@ func setSeededRowsWritten(ctx context.Context, store blockchain.Store, tip chain
 }
 
 // recordedSeedLanes rebuilds what a completed seed of the snapshot at tip used, for a run that does
-// not import: it needs the grant an earlier run recorded and counts the file again.
-func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile string, tip chainhash.Hash) (*seededLanes, error) {
-	recorded, ok, err := readSeederGrant(ctx, store, tip)
+// not import: from the grant an earlier run recorded, once an import with it ran to its end, and
+// the file counted again.
+func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile string, tip chainhash.Hash, recorded seederGrant) (*seededLanes, error) {
+	imported, err := seedImported(ctx, store, tip)
 	if err != nil {
 		return nil, err
 	}
 
-	if ok {
-		imported, impErr := seedImported(ctx, store, tip)
-		if impErr != nil {
-			return nil, impErr
-		}
-
-		if !imported {
-			return nil, errors.NewProcessingError("the blockchain store records a lane grant for the seed of %s but no import with it that ran to its end, so its records may lack positions: re-run with -force", tip.String())
-		}
-	}
-
-	if !ok {
-		return nil, errors.NewProcessingError("utxostore_laneMigration is shadow but the blockchain store records no lane grant for the seed of %s, so that seed was imported at off and its records have no lane position: wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", tip.String())
+	if !imported {
+		return nil, errors.NewProcessingError("the blockchain store records a lane grant for the seed of %s but no import with it that ran to its end, so its records may lack positions: re-run with -force", tip.String())
 	}
 
 	layout, err := countSeedLayout(ctx, utxoFile)
@@ -794,7 +859,7 @@ func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile stri
 		if getErr != nil {
 			if errors.Is(getErr, errors.ErrTxNotFound) {
 				if requirePresent {
-					return errors.NewProcessingError("the UTXO store does not hold %s, which a completed import of this seed wrote: it was wiped or is another store. Re-run with -force", txid.String())
+					return errors.NewProcessingError("the UTXO store does not hold %s, which a completed import of this seed wrote: it was spent and pruned since, or the store was wiped or is another one. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", txid.String())
 				}
 
 				continue
@@ -864,8 +929,8 @@ const seededRowsConcurrency = 16
 // seededHeadersBatch is how many heights of headers one read fetches.
 const seededHeadersBatch = 10_000
 
-// recentSeededBlocks is how far below the tip writeSeededRows reports blocks with no row: the lane
-// index loads that many blocks when a process starts (util/lanereader).
+// recentSeededBlocks is how many blocks, up to and including the tip, writeSeededRows reports when
+// they have no row: the lane index loads that many blocks when a process starts (util/lanereader).
 const recentSeededBlocks = 288
 
 // writeSeededRows writes one RowTagSeededRange row for each block of the snapshot's main chain that
@@ -970,7 +1035,7 @@ func writeSeededRows(ctx context.Context, logger ulogger.Logger, store blockchai
 	logger.Infof("[seeder lanes] wrote %d seeded lane rows in lane %d", rows, lanes.grant.Lane)
 
 	if emptyRecent > 0 {
-		logger.Warnf("[seeder lanes] %d of the %d blocks below the tip hold transactions besides their coinbase but no unspent record, so they have no row; while the lane index holds them it answers no_rows for positions no row takes", emptyRecent, recentSeededBlocks)
+		logger.Warnf("[seeder lanes] %d of the last %d blocks, the tip included, hold transactions besides their coinbase but no unspent record, so they have no row; while the lane index holds them it answers no_rows for positions no row takes", emptyRecent, recentSeededBlocks)
 	}
 
 	return nil

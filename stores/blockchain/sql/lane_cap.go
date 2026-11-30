@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"time"
 
@@ -18,6 +19,30 @@ const capGrantPage = 256
 // most one page of capGrantPage rows past them. A grant older than that row with a height at or
 // above the height, recorded before the tip fell, is not found.
 const laneCapGrantSQL = `SELECT first, height, handed_at FROM lane_handout WHERE lane = $1 AND first < $2 ORDER BY first DESC LIMIT $3`
+
+// laneGrantAtOrAboveSQL finds any one hand-out row at or above a height.
+const laneGrantAtOrAboveSQL = `SELECT lane, first, height FROM lane_handout WHERE height >= $1 LIMIT 1`
+
+// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false when
+// there is none. It reads at most one row, so it answers whether any exists without walking them.
+func (s *SQL) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
+	var l, first, h int64
+
+	err := s.db.QueryRowContext(ctx, laneGrantAtOrAboveSQL, int64(height)).Scan(&l, &first, &h)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lane.CapGrant{}, false, nil
+	}
+
+	if err != nil {
+		return lane.CapGrant{}, false, errors.NewStorageError("read a lane hand-out at or above height %d", height, err)
+	}
+
+	if l < 0 || l > lane.MaxLane || first <= 0 || first > int64(lane.MaxPosition) || h > math.MaxUint32 {
+		return lane.CapGrant{}, false, errors.NewProcessingError("lane %d hand-out at %d holds out-of-range values", l, first)
+	}
+
+	return lane.CapGrant{Lane: uint8(l), First: uint64(first), Height: uint32(h)}, true, nil
+}
 
 // LaneCapGrants returns, for each lane with one, the first grant handed out at or above height,
 // by lane.

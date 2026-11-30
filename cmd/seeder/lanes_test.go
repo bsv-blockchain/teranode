@@ -420,6 +420,10 @@ func TestSeederStampsLanePositionsAndRows(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			// A hang fails by the case's name.
+			hang := time.AfterFunc(5*time.Minute, func() { panic(t.Name() + " did not finish in 5 minutes") })
+			t.Cleanup(func() { hang.Stop() })
+
 			seedStampsPositionsAndRows(t, c.heights, c.postgres)
 		})
 	}
@@ -567,6 +571,17 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	require.ErrorContains(t, err, "failed to clear lastProcessed.dat")
 	requireSeedRecords(t, other, f.tip, true)
 
+	// At off too: the records still describe what the stopped run left in the UTXO store.
+	f.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
+	f.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	require.ErrorContains(t, err, "failed to clear lastProcessed.dat")
+	requireSeedRecords(t, other, f.tip, true)
+
+	held, err := holdsSeedRecords(ctx, other, f.utxoFile())
+	require.NoError(t, err)
+	require.True(t, held)
+
 	restore()
 
 	// A forced run whose import starts and stops clears both records first, so neither
@@ -574,6 +589,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	runImport = func(context.Context, ulogger.Logger, utxo.Store, string, importOptions) error {
 		return errors.NewProcessingError("import stopped")
 	}
+	t.Cleanup(func() { runImport = importUTXOSet })
 	_, err = processUTXOs(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoFile(), "", true, false)
 	runImport = importUTXOSet
 	require.ErrorContains(t, err, "import stopped")
@@ -587,15 +603,25 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	written, err = seededRowsWritten(ctx, other, f.tip)
 	require.NoError(t, err)
 	require.False(t, written)
+	// A node ran since and moved the checkpoint above the snapshot's tip.
+	tipHeader, _, err := other.GetBlockHeader(ctx, &f.tip)
+	require.NoError(t, err)
+	require.NoError(t, other.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(tipHeader, f.tipH+10)))
 	require.NoError(t, other.Close(ctx))
 	require.Equal(t, grant, f.recordedGrant())
 
+	// A plain re-run writes the rows and keeps that checkpoint.
 	require.NoError(t, f.seed(false))
 
 	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
 	require.NoError(t, err)
 	require.True(t, written)
 	f.requireStamped(grant)
+
+	above, height, err := checkpointAbove(ctx, f.blockchainStore(), f.tipH)
+	require.NoError(t, err)
+	require.True(t, above)
+	require.Equal(t, f.tipH+10, height)
 }
 
 // requireSeedRecords checks the seed's imported and rows-done records are both set, or both not.
@@ -683,9 +709,10 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			if importedAt == settings.LaneMigrationShadow {
 				require.NotNil(t, tip.lanes)
 
-				// The recorded grant is this snapshot's; one recorded for another tip is not used.
-				_, err = recordedSeedLanes(ctx, bc, f.utxoFile(), chainhash.HashH([]byte("another tip")))
-				require.ErrorContains(t, err, "records no lane grant for the seed")
+				// The recorded grant is this snapshot's; another tip has none.
+				_, ok, grantErr := readSeederGrant(ctx, bc, chainhash.HashH([]byte("another tip")))
+				require.NoError(t, grantErr)
+				require.False(t, ok)
 			}
 
 			require.NoError(t, bc.Close(ctx))
@@ -909,6 +936,18 @@ func TestSeederGrantAfterAnUnrecordedOne(t *testing.T) {
 
 	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, chainhash.HashH([]byte("another seed")), 5)
 	require.ErrorContains(t, err, "has handed out lane positions before")
+
+	// A seed that recorded its pending record and stopped before its lease opened takes no grant
+	// once another snapshot's seed has taken one in the same database.
+	shared := newTestBlockchainStore(t)
+	stopped := chainhash.HashH([]byte("stopped before its lease"))
+	require.NoError(t, shared.SetState(ctx, seederStateKey(seederPendingKeyPrefix, stopped), stopped[:]))
+
+	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, shared, s, chainhash.HashH([]byte("finished seed")), 5)
+	require.NoError(t, err)
+
+	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, shared, s, stopped, 5)
+	require.ErrorContains(t, err, "opened its lease after this seed")
 }
 
 // failGrantRecordStore is a blockchain store whose write of a seeder grant record fails.
@@ -1013,12 +1052,12 @@ func (s *blockingStore) SetState(ctx context.Context, key string, data []byte) e
 	return s.Store.SetState(ctx, key, data)
 }
 
-func (s *blockingStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	if err := s.wait(ctx, "LaneCapGrants"); err != nil {
-		return nil, err
+func (s *blockingStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
+	if err := s.wait(ctx, "LaneGrantAtOrAbove"); err != nil {
+		return lane.CapGrant{}, false, err
 	}
 
-	return s.Store.LaneCapGrants(ctx, height)
+	return s.Store.LaneGrantAtOrAbove(ctx, height)
 }
 
 func (s *blockingStore) OpenLaneLease(ctx context.Context, req blockchainoptions.LaneLeaseOpen) (lane.LeaseID, lane.Grant, int, error) {
@@ -1064,8 +1103,10 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 
 	t.Cleanup(func() { seederDBTimeout = saved })
 
-	// A grant reads its record, then the pending record, and writes the pending record, the grant
-	// record and the pending record's clear, in that order.
+	// A grant reads its record and whether any grant was handed out; after a stopped attempt, also
+	// its pending record, whether any later grant was, and the last seed to open a lease. It then
+	// writes the pending record, the last-lease record, the grant record and the pending record's
+	// clear, in that order.
 	cases := []struct {
 		block   string
 		nth     int64
@@ -1074,13 +1115,15 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 		// pending sets up a stopped earlier attempt, so the grant looks up later grants again.
 		pending bool
 	}{
-		{"LaneCapGrants", 2, false, true, true},
+		{"LaneGrantAtOrAbove", 2, false, true, true},
 		{"GetState", 1, false, true, false},
-		{"GetState", 2, false, true, false},
-		{"LaneCapGrants", 1, false, true, false},
+		{"GetState", 2, false, true, true},
+		{"GetState", 3, false, true, true},
+		{"LaneGrantAtOrAbove", 1, false, true, false},
 		{"SetState", 1, false, true, false},
 		{"SetState", 2, false, true, false},
 		{"SetState", 3, false, true, false},
+		{"SetState", 4, false, true, false},
 		{"OpenLaneLease", 1, false, true, false},
 		{"ReleaseLaneLease", 1, false, false, false},
 		{"GetBlockHeadersByHeight", 1, true, true, false},
@@ -1293,6 +1336,11 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 		f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
 		require.NoError(t, f.seed(false))
 
+		// The records the import at off clears are there, so on SQLite its header pass runs first.
+		held, err := holdsSeedRecords(context.Background(), f.blockchainStore(), f.utxoFile())
+		require.NoError(t, err)
+		require.True(t, held)
+
 		f.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "rebuilt"))
 		require.NoError(t, f.seed(true))
@@ -1300,6 +1348,10 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 		written, err := seededRowsWritten(context.Background(), f.blockchainStore(), f.tip)
 		require.NoError(t, err)
 		require.False(t, written, "the import at off cleared the rows-done record")
+
+		held, err = holdsSeedRecords(context.Background(), f.blockchainStore(), f.utxoFile())
+		require.NoError(t, err)
+		require.False(t, held)
 
 		f.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 		require.ErrorContains(t, f.seed(false), "no import with it that ran to its end")

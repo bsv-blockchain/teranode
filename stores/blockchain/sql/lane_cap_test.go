@@ -73,10 +73,25 @@ func TestLaneCapGrants(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, none)
 
+		// One row answers whether any grant is at or above a height, in any lane.
+		one, ok, err := s.LaneGrantAtOrAbove(context.Background(), 600)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint8(3), one.Lane, "only lane 3 reaches height 600")
+		require.Equal(t, uint64(5_991), one.First)
+		require.Equal(t, uint32(600), one.Height)
+
+		_, ok, err = s.LaneGrantAtOrAbove(context.Background(), 601)
+		require.NoError(t, err)
+		require.False(t, ok)
+
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
 		_, err = s.LaneCapGrants(ctx, 100)
+		require.Error(t, err, "a read that cannot run")
+
+		_, _, err = s.LaneGrantAtOrAbove(ctx, 100)
 		require.Error(t, err, "a read that cannot run")
 	})
 
@@ -100,6 +115,9 @@ func TestLaneCapGrants(t *testing.T) {
 			require.NoError(t, tx.Commit())
 
 			_, err = s.LaneCapGrants(ctx, 100)
+			require.Error(t, err)
+
+			_, _, err = s.LaneGrantAtOrAbove(ctx, 100)
 			require.Error(t, err)
 		})
 	}

@@ -725,6 +725,10 @@ func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.Ca
 	panic(implementMe)
 }
 
+func (m *MockStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
+	panic(implementMe)
+}
+
 func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
 	panic(implementMe)
 }
