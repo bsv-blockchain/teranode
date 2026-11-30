@@ -46,7 +46,7 @@ func (s *SQL) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGr
 	return lane.CapGrant{Lane: uint8(l), First: uint64(first), Height: uint32(h)}, true, nil
 }
 
-// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 // lane's positions are older than height while the chain tip does not fall, by lane (laneCapGrant).
 func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	var out []lane.CapGrant
@@ -74,8 +74,8 @@ func (s *SQL) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant
 // tip stood above it and then fell back, which no row records. The cap grant is G_{j-2}, with First
 // 0, capping nothing, when the lane has no G_{j-2}. Its Height and HandedAt are the
 // lowest of every row the walk read, from G_{j-2}, or the lane's first grant when there is none, up
-// to the newest, so a window from them holds every position at or above First. It returns false
-// only for a lane with no hand-out.
+// to the newest, so a window from them holds every position at or above First. The walk never reads
+// a seed's grant (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, height uint32) (lane.CapGrant, bool, error) {
 	var (
 		g = lane.CapGrant{Lane: l, Height: math.MaxUint32}
