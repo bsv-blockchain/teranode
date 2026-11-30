@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -32,9 +33,11 @@ import (
 // it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
 // with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
 // capped. The window starts, less a margin, at the earliest CapGrant.HandedAt (Aerospike) or the
-// lowest CapGrant.Height (utxoset) over the lanes returned. Those are the earliest time and lowest
-// height on a lane's cap grant and its newer grants, or on all its grants when it caps nothing, so a
-// lane that caps nothing can pull the window back too.
+// lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
+// blockchain database recorded the cap block, or the cap height. A grant is used until it is used
+// up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
+// to them. A sampled transaction of today's pool the window did not read, created before the cap
+// block, counts as capped.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
@@ -115,8 +118,8 @@ const (
 	// laneSampleTodayMined: in today's pool, and the window read it as mined on the target's
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
-	// laneSampleTodayCapped: in today's pool and from a grant before the cap, which the window
-	// drops by design.
+	// laneSampleTodayCapped: in today's pool and below its lane's cap grant, or not read and created
+	// before the cap block, which the window drops by design.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"
@@ -254,6 +257,8 @@ type laneRestartDeps struct {
 	// lastUpdate, when the store has it, gives the log lines each record's last-update time.
 	lastUpdate utxo.LaneLastUpdateReader
 	grants     func(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+	// capTime returns when the blockchain database recorded the block at height on target's chain.
+	capTime func(ctx context.Context, target *chainhash.Hash, targetHeight, height uint32) (time.Time, error)
 	// view returns the view of the target's chain, nil when the index cannot give one in time.
 	view      func(ctx context.Context, targetHeight uint32, ids map[uint32]bool) *lane.ChainView
 	retention uint32
@@ -349,6 +354,7 @@ func (b *BlockAssembler) laneRestartDeps() laneRestartDeps {
 		logger:    b.logger,
 		retention: b.settings.UtxoStore.UnminedTxRetention,
 		grants:    b.blockchainClient.LaneCapGrants,
+		capTime:   b.laneCapTime,
 		view:      laneRestartReaderView,
 	}
 
@@ -356,6 +362,22 @@ func (b *BlockAssembler) laneRestartDeps() laneRestartDeps {
 	deps.lastUpdate, _ = utxo.As[utxo.LaneLastUpdateReader](b.utxoStore)
 
 	return deps
+}
+
+// laneCapTime returns when the blockchain database recorded the block at height on target's chain.
+func (b *BlockAssembler) laneCapTime(ctx context.Context, target *chainhash.Hash, targetHeight, height uint32) (time.Time, error) {
+	_, metas, err := b.blockchainClient.GetBlockHeaders(ctx, target, uint64(targetHeight-height)+1)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	for _, m := range metas {
+		if m.Height == height {
+			return time.Unix(int64(m.Timestamp), 0), nil
+		}
+	}
+
+	return time.Time{}, errors.NewProcessingError("no block at height %d on the chain of %s", height, target.String())
 }
 
 // stopLaneRestartDryRun cancels a run still going and waits for it to end. No run starts after it.
@@ -476,6 +498,23 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		return res
 	}
 
+	if capHeight > 0 {
+		capTime, err := deps.capTime(ctx, &t.target, t.targetHeight, capHeight)
+		if err != nil {
+			res.outcome = runOutcome(ctx, laneRunError)
+			deps.logger.Warnf("[laneRestart] reading the time of the cap block at height %d: %v", capHeight, err)
+
+			return res
+		}
+
+		j.floor = capTime
+		res.window.FromHeight = max(res.window.FromHeight, capHeight)
+
+		if res.window.From.Before(capTime) {
+			res.window.From = capTime
+		}
+	}
+
 	j.view = deps.view(ctx, t.targetHeight, t.ids)
 	if j.view == nil {
 		// Without a view every positioned record would read not_ready: the read would measure
@@ -551,6 +590,8 @@ type laneJudge struct {
 	t    *laneRestartToday
 	view *lane.ChainView
 	caps map[uint8]lane.CapGrant
+	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0.
+	floor time.Time
 	// laneSample holds sampled transactions the window would keep that today's sample does not
 	// have, up to laneRestartLaneSampleMax.
 	laneSample map[chainhash.Hash]laneTodayEntry
@@ -636,7 +677,7 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
-		case j.capped(e.pos):
+		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
 			return laneSampleTodayCapped
 		}
 

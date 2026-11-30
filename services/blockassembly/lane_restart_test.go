@@ -248,6 +248,9 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 						{Lane: 1, First: 15, Height: 996, HandedAt: handedAt},
 					}, nil
 				},
+				capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
+					return handedAt.Add(-time.Hour), nil
+				},
 				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 					return idx.Snapshot().ViewOfIDs(ids)
 				},
@@ -384,10 +387,12 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 		name   string
 		window *fakeLaneWindow
 		grants func(context.Context, uint32) ([]lane.CapGrant, error)
-		view   func(context.Context, uint32, map[uint32]bool) *lane.ChainView
-		pool   []*utxo.UnminedTransaction
-		rate   int // today's expected pool size, which sets the sample rate; 0 for the pool's size
-		cancel bool
+		// capTime is the cap block's time; nil for a zero time, which floors nothing.
+		capTime func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error)
+		view    func(context.Context, uint32, map[uint32]bool) *lane.ChainView
+		pool    []*utxo.UnminedTransaction
+		rate    int // today's expected pool size, which sets the sample rate; 0 for the pool's size
+		cancel  bool
 		// sampleMax lowers laneRestartLaneSampleMax when set, and overflow is the count expected past it.
 		sampleMax int
 		overflow  uint64
@@ -407,7 +412,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{laneSampleTodayCapped: 1, laneSampleTodayNoPosition: 1},
 		},
 		{
-			// A lane whose cap grant has First 0 caps nothing, as it has too few grants; a lane with no
+			// A lane with too few grants has First lane.FirstPosition and caps nothing; a lane with no
 			// grant while others have one caps every record. The window is read either way.
 			name: "a lane with no cap grant caps nothing and an absent lane caps all",
 			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
@@ -416,7 +421,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
 			}},
 			grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
-				return []lane.CapGrant{{Lane: 1, Height: 900, HandedAt: time.Now()}}, nil
+				return []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 900, HandedAt: time.Now()}}, nil
 			},
 			view:    view,
 			outcome: laneRunDone,
@@ -489,6 +494,18 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{},
 		},
 		{
+			name:   "the cap block's time cannot be read",
+			window: &fakeLaneWindow{},
+			grants: grants,
+			capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
+				return time.Time{}, context.DeadlineExceeded
+			},
+			view:    view,
+			outcome: laneRunError,
+			records: map[string]uint64{},
+			sample:  map[string]uint64{},
+		},
+		{
 			name:    "a store that cannot read the window",
 			outcome: laneRunUnsupported,
 			records: map[string]uint64{},
@@ -540,7 +557,11 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			today.expect(max(tc.rate, len(tc.pool)))
 			today.keep(tc.pool)
 
-			deps := laneRestartDeps{logger: ulogger.TestLogger{}, retention: 144, grants: tc.grants, view: tc.view}
+			deps := laneRestartDeps{logger: ulogger.TestLogger{}, retention: 144, grants: tc.grants, capTime: tc.capTime, view: tc.view}
+			if deps.capTime == nil {
+				deps.capTime = func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) { return time.Time{}, nil }
+			}
+
 			if tc.window != nil {
 				deps.window = tc.window
 			}
@@ -575,36 +596,85 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
-// The window starts at the earliest time and the lowest height over every lane's cap grant, which
-// need not be one grant, and a lane whose First is 0 counts as much as any.
-func TestLaneRestartWindowStartsAtTheLowestOverTheLanes(t *testing.T) {
+// The window starts at the earliest time and lowest height over the lanes' cap grants, but no
+// earlier than the cap block; today's transactions it did not read count as capped if created before.
+func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
+	capAt := now.Add(-24 * time.Hour)
 
-	deps := laneRestartDeps{
-		logger:    ulogger.TestLogger{},
-		retention: 144,
-		window:    &fakeLaneWindow{},
-		grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
-			return []lane.CapGrant{
-				{Lane: 1, First: 0, Height: 950, HandedAt: now.Add(time.Hour)},
-				{Lane: 2, First: 30, Height: 990, HandedAt: now},
-				{Lane: 3, First: 40, Height: 970, HandedAt: now.Add(2 * time.Hour)},
-			}, nil
-		},
-		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
-			return idx.Snapshot().ViewOfIDs(ids)
-		},
+	tx := func(id uint32, pos uint64, created time.Time) *utxo.UnminedTransaction {
+		return &utxo.UnminedTransaction{Node: &subtree.Node{Hash: laneTestHash(id)}, LanePosition: pos, CreatedAt: int(created.UnixMilli())}
 	}
 
-	today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: time.Now()}
-	today.expect(0)
+	for _, tc := range []struct {
+		name       string
+		grants     []lane.CapGrant
+		read       []utxo.LaneWindowRecord
+		pool       []*utxo.UnminedTransaction
+		from       time.Time
+		fromHeight uint32
+		records    map[string]uint64
+		sample     map[string]uint64
+	}{
+		{
+			name: "the lowest over the lanes, from different grants",
+			grants: []lane.CapGrant{
+				{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: now.Add(time.Hour)},
+				{Lane: 2, First: 30, Height: 990, HandedAt: now},
+				{Lane: 3, First: 40, Height: 970, HandedAt: now.Add(2 * time.Hour)},
+			},
+			from:       now,
+			fromHeight: 950,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{},
+		},
+		{
+			// A lane with one grant handed out 30 days ago caps nothing, and can still be taking from it.
+			name:   "no earlier than the cap block",
+			grants: []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 100, HandedAt: now.Add(-30 * 24 * time.Hour)}},
+			read:   []utxo.LaneWindowRecord{{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: now.Add(-time.Hour).UnixMilli()}},
+			pool: []*utxo.UnminedTransaction{
+				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
+				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
+				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
+			},
+			from:       capAt,
+			fromHeight: 1010 - 144,
+			records:    map[string]uint64{laneRecKeep: 1},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := laneRestartDeps{
+				logger:    ulogger.TestLogger{},
+				retention: 144,
+				window:    &fakeLaneWindow{records: tc.read},
+				grants:    func(context.Context, uint32) ([]lane.CapGrant, error) { return tc.grants, nil },
+				capTime: func(_ context.Context, _ *chainhash.Hash, targetHeight, height uint32) (time.Time, error) {
+					require.Equal(t, uint32(1010), targetHeight)
+					require.Equal(t, uint32(1010-144), height)
 
-	res := runLaneRestartDryRun(context.Background(), deps, today)
+					return capAt, nil
+				},
+				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+					return idx.Snapshot().ViewOfIDs(ids)
+				},
+			}
 
-	require.Equal(t, laneRunDone, res.outcome)
-	require.Equal(t, now, res.window.From)
-	require.Equal(t, uint32(950), res.window.FromHeight)
+			today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: now}
+			today.expect(len(tc.pool))
+			today.keep(tc.pool)
+
+			res := runLaneRestartDryRun(context.Background(), deps, today)
+
+			require.Equal(t, laneRunDone, res.outcome)
+			require.True(t, tc.from.Equal(res.window.From), "window from %s, want %s", res.window.From, tc.from)
+			require.Equal(t, tc.fromHeight, res.window.FromHeight)
+			require.Equal(t, tc.records, res.records)
+			require.Equal(t, tc.sample, res.sample)
+		})
+	}
 }
 
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
@@ -714,14 +784,24 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, grant.Lane, got[0].Lane)
-	require.Zero(t, got[0].First, "a lane with one grant has none two before it, so it caps nothing")
+	require.Equal(t, lane.FirstPosition, got[0].First, "a lane with one grant has none two before it, so it caps nothing")
 	require.Zero(t, got[0].Height)
 
 	got, err = deps.grants(context.Background(), 1)
 	require.NoError(t, err)
 	require.Len(t, got, 1, "a lane with a grant is present at any height, though that grant was handed out at height 0")
 	require.Equal(t, grant.Lane, got[0].Lane)
-	require.Zero(t, got[0].First)
+	require.Equal(t, lane.FirstPosition, got[0].First)
+
+	header, meta, err := ba.blockchainClient.GetBestBlockHeader(context.Background())
+	require.NoError(t, err)
+
+	at, err := deps.capTime(context.Background(), header.Hash(), meta.Height, meta.Height)
+	require.NoError(t, err)
+	require.Equal(t, time.Unix(int64(meta.Timestamp), 0), at, "the cap block's insert time")
+
+	_, err = deps.capTime(context.Background(), header.Hash(), meta.Height+1, meta.Height+1)
+	require.Error(t, err, "no block at that height on the target's chain")
 
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")
