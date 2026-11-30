@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // Simple tests focused on achieving code coverage
@@ -76,6 +77,95 @@ func TestPreserveParentsOfOldUnminedTransactions_Coverage(t *testing.T) {
 		assert.Equal(t, 1, count)
 		mockStore.AssertExpectations(t)
 		mockIter.AssertExpectations(t)
+	})
+
+	// The parents go to the store in calls of at most pruner_utxoChunkSize, each parent exactly once,
+	// so no store is handed every parent of every old unmined transaction in one call.
+	t.Run("hands parents to the store in bounded chunks", func(t *testing.T) {
+		parent := func(i int) chainhash.Hash { return chainhash.HashH([]byte{byte(i)}) }
+		unmined := func(parents ...int) *UnminedTransaction {
+			hashes := make([]chainhash.Hash, 0, len(parents))
+			for _, p := range parents {
+				hashes = append(hashes, parent(p))
+			}
+
+			return &UnminedTransaction{
+				Node:         &subtree.Node{Hash: chainhash.HashH(append([]byte("child"), byte(parents[0])))},
+				TxInpoints:   &subtree.TxInpoints{ParentTxHashes: hashes},
+				UnminedSince: 4,
+			}
+		}
+
+		cases := []struct {
+			name      string
+			failCall  int // 1-based PreserveTransactions call that fails; 0 for none
+			wantSizes []int
+			wantErr   bool
+		}{
+			{name: "every chunk succeeds", wantSizes: []int{2, 2, 1}},
+			{name: "a failed chunk stops the rest", failCall: 2, wantSizes: []int{2, 2}, wantErr: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				chunkSettings := test.CreateBaseTestSettings(t)
+				chunkSettings.UtxoStore.UnminedTxRetention = 5
+				chunkSettings.Pruner.UTXOChunkSize = 2
+
+				mockIter := new(MockUnminedTxIterator)
+				// five unique parents, parent 2 shared by two children
+				mockIter.On("Next", mock.Anything).Return([]*UnminedTransaction{unmined(1, 2), unmined(2, 3, 4)}, nil).Once()
+				mockIter.On("Next", mock.Anything).Return([]*UnminedTransaction{unmined(5)}, nil).Once()
+				mockIter.On("Next", mock.Anything).Return(([]*UnminedTransaction)(nil), nil).Once()
+				mockIter.On("Close").Return(nil)
+
+				mockStore := new(MockUtxostore)
+				mockStore.On("GetPrunableUnminedTxIterator", uint32(5)).Return(mockIter, nil)
+
+				var (
+					sizes []int
+					seen  = map[chainhash.Hash]int{}
+				)
+
+				capture := func(args mock.Arguments) {
+					txIDs := args.Get(1).([]chainhash.Hash)
+					sizes = append(sizes, len(txIDs))
+
+					for _, h := range txIDs {
+						seen[h]++
+					}
+				}
+
+				preserveUntil := uint32(10) + chunkSettings.UtxoStore.ParentPreservationBlocks
+
+				if tc.failCall == 0 {
+					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil)
+				} else {
+					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(nil).Times(tc.failCall - 1)
+					mockStore.On("PreserveTransactions", mock.Anything, mock.Anything, preserveUntil).Run(capture).Return(errors.NewStorageError("chunk failed")).Once()
+				}
+
+				count, err := PreserveParentsOfOldUnminedTransactions(ctx, mockStore, 10, "<test-hash>", chunkSettings, logger)
+
+				require.Equal(t, tc.wantSizes, sizes)
+
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, 3, count)
+				require.Len(t, seen, 5)
+
+				for i := 1; i <= 5; i++ {
+					require.Equal(t, 1, seen[parent(i)], "parent %d", i)
+				}
+
+				mockStore.AssertExpectations(t)
+				mockIter.AssertExpectations(t)
+			})
+		}
 	})
 }
 
@@ -166,6 +256,22 @@ func TestPreserveSingleUnminedTransactionParents_Coverage_Removed(t *testing.T) 
 			mockStore.AssertNotCalled(t, "PreserveTransactions")
 		})
 	*/
+}
+
+// A chunk size below 1 must still bound the batch, and no setting may lift it past the cap the
+// Aerospike request limit allows.
+func TestPreserveChunkSize(t *testing.T) {
+	for _, tc := range []struct{ setting, want int }{
+		{setting: 0, want: 1024},
+		{setting: -5, want: 1024},
+		{setting: 3, want: 3},
+		{setting: 100_000, want: 100_000},
+		{setting: 100_001, want: 100_000},
+	} {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.Pruner.UTXOChunkSize = tc.setting
+		require.Equal(t, tc.want, PreserveChunkSize(tSettings), "pruner_utxoChunkSize=%d", tc.setting)
+	}
 }
 
 // BackdatedUnminedSince must hand a mined->unmined transaction straight to the phase-1

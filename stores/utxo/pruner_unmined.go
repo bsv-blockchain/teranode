@@ -133,23 +133,75 @@ func PreserveParentsOfOldUnminedTransactions(ctx context.Context, s Store, block
 	logger.Debugf("[pruner][%s:%d] phase 1: scanned %d unmined transactions, found %d unique parents",
 		blockHashStr, blockHeight, processedCount, len(allParents))
 
-	// Preserve all parents in single batch operation
-	if len(allParents) > 0 {
-		parentSlice := make([]chainhash.Hash, 0, len(allParents))
-		for hash := range allParents {
-			parentSlice = append(parentSlice, hash)
-		}
-
-		preserveUntilHeight := blockHeight + settings.UtxoStore.ParentPreservationBlocks
-		if err := s.PreserveTransactions(ctx, parentSlice, preserveUntilHeight); err != nil {
-			return 0, errors.NewStorageError("failed to preserve parent transactions", err)
-		}
-
-		logger.Infof("[pruner][%s:%d] phase 1: preserved %d unique parents for %d old unmined transactions",
-			blockHashStr, blockHeight, len(parentSlice), processedCount)
-	} else {
+	if len(allParents) == 0 {
 		logger.Infof("[pruner][%s:%d] phase 1: no parents to preserve", blockHashStr, blockHeight)
+		return processedCount, nil
 	}
 
+	// The parents go to the store in bounded calls straight from the map, never as one slice of
+	// all of them: a store has a request limit of its own (Aerospike refuses a request over
+	// 120 MiB, a postgres message stops at 1 GiB), and the map already holds the only copy we
+	// need. The map keeps each parent to one write per cycle, and a failed call stops the rest:
+	// the caller skips the deletion phase on any error and the next cycle preserves them all again.
+	preserveUntilHeight := blockHeight + settings.UtxoStore.ParentPreservationBlocks
+	chunkSize := PreserveChunkSize(settings)
+	chunk := make([]chainhash.Hash, 0, min(chunkSize, len(allParents)))
+	preserved := 0
+
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if err := s.PreserveTransactions(ctx, chunk, preserveUntilHeight); err != nil {
+			return err
+		}
+
+		preserved += len(chunk)
+		chunk = make([]chainhash.Hash, 0, min(chunkSize, len(allParents)-preserved))
+
+		return nil
+	}
+
+	for hash := range allParents {
+		chunk = append(chunk, hash)
+
+		if len(chunk) == chunkSize {
+			if err := flush(); err != nil {
+				return 0, errors.NewStorageError("failed to preserve parent transactions (%d of %d preserved before the failure)", preserved, len(allParents), err)
+			}
+		}
+	}
+
+	if len(chunk) > 0 {
+		if err := flush(); err != nil {
+			return 0, errors.NewStorageError("failed to preserve parent transactions (%d of %d preserved before the failure)", preserved, len(allParents), err)
+		}
+	}
+
+	logger.Infof("[pruner][%s:%d] phase 1: preserved %d unique parents for %d old unmined transactions",
+		blockHashStr, blockHeight, preserved, processedCount)
+
 	return processedCount, nil
+}
+
+// defaultPreserveChunkSize is the chunk used when pruner_utxoChunkSize is below 1. A value below 1
+// must not mean "no chunking": that is the unbounded batch.
+const defaultPreserveChunkSize = 1024
+
+// maxPreserveChunkSize caps the chunk however large pruner_utxoChunkSize is set. The Aerospike
+// client refuses any request over 120 MiB before sending it. A preserve record is about 132 bytes
+// on the Lua path (648,158,330 bytes for ~4.9M records on one node) and a few hundred on the
+// expressions path, so even a whole chunk on one node stays well under a quarter of the limit.
+const maxPreserveChunkSize = 100_000
+
+// PreserveChunkSize is how many transactions one PreserveTransactions call from the pruner, and one
+// Aerospike preserve batch, carries: pruner_utxoChunkSize, defaulted below 1 and capped above.
+func PreserveChunkSize(tSettings *settings.Settings) int {
+	n := tSettings.Pruner.UTXOChunkSize
+	if n < 1 {
+		return defaultPreserveChunkSize
+	}
+
+	return min(n, maxPreserveChunkSize)
 }
