@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -254,10 +255,17 @@ type subtreeServingRecovery struct {
 	store blob.Store
 	serve map[chainhash.Hash][]byte
 	calls int
+
+	// storeNothing reports every fetch done and writes nothing.
+	storeNothing bool
 }
 
 func (r *subtreeServingRecovery) fetchSubtree(ctx context.Context, _ *model.Block, subtreeHash *chainhash.Hash) error {
 	r.calls++
+
+	if r.storeNothing {
+		return nil
+	}
 
 	body, ok := r.serve[*subtreeHash]
 	if !ok {
@@ -301,6 +309,9 @@ type blockIDBlankingStore struct {
 type listedRecord struct {
 	hash  chainhash.Hash
 	since int
+	// skip lists the record with Skip set, and noNode lists it with no node.
+	skip   bool
+	noNode bool
 }
 
 func (s *blockIDBlankingStore) GetPrunableUnminedTxIterator(cutoff uint32) (utxostore.UnminedTxIterator, error) {
@@ -310,6 +321,63 @@ func (s *blockIDBlankingStore) GetPrunableUnminedTxIterator(cutoff uint32) (utxo
 	}
 
 	return &blockIDBlankingIterator{UnminedTxIterator: inner, store: s}, nil
+}
+
+// Get returns only the fields asked for, as Aerospike does, so a read that leaves out a field the
+// heal decides on sees its zero value.
+func (s *blockIDBlankingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, f...)
+	if err != nil || data == nil {
+		return data, err
+	}
+
+	if !slices.Contains(f, fields.Conflicting) {
+		data.Conflicting = false
+	}
+
+	if !slices.Contains(f, fields.IsCoinbase) {
+		data.IsCoinbase = false
+	}
+
+	if !slices.Contains(f, fields.BlockIDs) {
+		data.BlockIDs = nil
+	}
+
+	return data, nil
+}
+
+// staleHealErroringChain returns the real answer of the call named failAt together with an error.
+type staleHealErroringChain struct {
+	blockchain.ClientI
+
+	failAt string
+}
+
+func (c *staleHealErroringChain) GetBlockByHeight(ctx context.Context, height uint32) (*model.Block, error) {
+	block, err := c.ClientI.GetBlockByHeight(ctx, height)
+	if c.failAt == "GetBlockByHeight" {
+		return block, errors.NewServiceError("down")
+	}
+
+	return block, err
+}
+
+func (c *staleHealErroringChain) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	header, headerMeta, err := c.ClientI.GetBlockHeader(ctx, hash)
+	if c.failAt == "GetBlockHeader" {
+		return header, headerMeta, errors.NewServiceError("down")
+	}
+
+	return header, headerMeta, err
+}
+
+func (c *staleHealErroringChain) CheckBlockIsInCurrentChain(ctx context.Context, blockIDs []uint32) (bool, error) {
+	onChain, err := c.ClientI.CheckBlockIsInCurrentChain(ctx, blockIDs)
+	if c.failAt == "CheckBlockIsInCurrentChain" {
+		return onChain, errors.NewServiceError("down")
+	}
+
+	return onChain, err
 }
 
 type blockIDBlankingIterator struct {
@@ -333,10 +401,17 @@ func (it *blockIDBlankingIterator) Next(ctx context.Context) ([]*utxostore.Unmin
 		it.done = true
 
 		for i := range it.store.extra {
-			batch = append(batch, &utxostore.UnminedTransaction{
+			listed := &utxostore.UnminedTransaction{
 				Node:         &subtreepkg.Node{Hash: it.store.extra[i].hash},
 				UnminedSince: it.store.extra[i].since,
-			})
+				Skip:         it.store.extra[i].skip,
+			}
+
+			if it.store.extra[i].noNode {
+				listed.Node = nil
+			}
+
+			batch = append(batch, listed)
 		}
 	}
 
@@ -368,9 +443,16 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 		onlyBlockIDCandidate bool
 		// coinbaseMaturity sets the chain's coinbase maturity, which the cutoff depth must pass.
 		coinbaseMaturity uint16
-		retention        uint32
-		wantHealed       []string
-		wantFetches      int
+		// chainErrAt makes that blockchain client call return its answer together with an error.
+		chainErrAt string
+		// peerStoresNothing makes the fake recovery report a fetch done without writing the file.
+		peerStoresNothing bool
+		retention         uint32
+		wantHealed        []string
+		wantFetches       int
+		// wantCandidates, when set, is the number of records listed as candidates.
+		wantCandidates     int
+		wantSubtreesNoFile int
 	}{
 		{
 			name:        "the subtree is local",
@@ -387,10 +469,19 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			wantFetches:      1,
 		},
 		{
-			name:             "the subtree is missing locally and no peer serves it",
-			dropLocalSubtree: true,
-			retention:        1,
-			wantFetches:      1,
+			name:               "the subtree is missing locally and no peer serves it",
+			dropLocalSubtree:   true,
+			retention:          1,
+			wantFetches:        1,
+			wantSubtreesNoFile: 1,
+		},
+		{
+			name:               "a peer that reports the subtree served but stored no file",
+			dropLocalSubtree:   true,
+			peerStoresNothing:  true,
+			retention:          1,
+			wantFetches:        1,
+			wantSubtreesNoFile: 1,
 		},
 		{
 			name:                 "a height whose only old record carries the block id fetches nothing",
@@ -429,6 +520,24 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			listLikeAerospike: true,
 			retention:         1,
 			wantHealed:        []string{"stale"},
+			// The store lists stale, withBlockID, notInBlock, inFork and stampedElsewhere, the wrapper adds
+			// four more; its skipped, node-less, height 0 and above-cutoff listings are not candidates.
+			wantCandidates: 9,
+		},
+		{
+			name:       "the block lookup by height fails",
+			chainErrAt: "GetBlockByHeight",
+			retention:  1,
+		},
+		{
+			name:       "the block header read fails",
+			chainErrAt: "GetBlockHeader",
+			retention:  1,
+		},
+		{
+			name:       "the best-chain check fails",
+			chainErrAt: "CheckBlockIsInCurrentChain",
+			retention:  1,
 		},
 		{
 			name:             "a retention below coinbase maturity keeps the depth past the deepest accepted fork",
@@ -449,7 +558,7 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 			bv.settings.UtxoStore.UnminedTxRetention = tt.retention
 			bv.settings.ChainCfgParams.CoinbaseMaturity = tt.coinbaseMaturity
 
-			recovery := &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{}}
+			recovery := &subtreeServingRecovery{store: w.f.subtreeStore, serve: map[chainhash.Hash][]byte{}, storeNothing: tt.peerStoresNothing}
 			bv.subtreeRecovery = recovery
 
 			if tt.dropLocalSubtree {
@@ -483,6 +592,10 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 				recovery.serve[*w.staleSubtree.RootHash()] = w.staleBytes
 			}
 
+			if tt.chainErrAt != "" {
+				bv.blockchainClient = &staleHealErroringChain{ClientI: bv.blockchainClient, failAt: tt.chainErrAt}
+			}
+
 			if tt.forkLookup {
 				bv.blockchainClient = &staleHealBestChainLookup{ClientI: bv.blockchainClient, height: 2, block: w.fork}
 			}
@@ -493,11 +606,14 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 				bv.utxoStore = &blockIDBlankingStore{
 					Store: bv.utxoStore,
 					extra: []listedRecord{
-						{*w.txs["conflicting"].TxIDChainHash(), 2},
-						{*w.txs["coinbase"].TxIDChainHash(), 2},
-						{*w.txs["live"].TxIDChainHash(), 2},
-						{*w.txs["stampedElsewhere"].TxIDChainHash(), 2},
-						{*w.txs["inWindowBlock"].TxIDChainHash(), 3},
+						{hash: *w.txs["conflicting"].TxIDChainHash(), since: 2},
+						{hash: *w.txs["coinbase"].TxIDChainHash(), since: 2},
+						{hash: *w.txs["live"].TxIDChainHash(), since: 2},
+						{hash: *w.txs["stampedElsewhere"].TxIDChainHash(), since: 2},
+						{hash: *w.txs["inWindowBlock"].TxIDChainHash(), since: 3},
+						{hash: *w.txs["stale"].TxIDChainHash(), since: 0},
+						{hash: *w.txs["stale"].TxIDChainHash(), since: 2, skip: true},
+						{hash: *w.txs["stale"].TxIDChainHash(), since: 2, noNode: true},
 					},
 				}
 			}
@@ -519,6 +635,13 @@ func TestHealStaleUnminedRecords(t *testing.T) {
 
 			require.Equal(t, tt.wantFetches, recovery.calls)
 			require.Equal(t, len(tt.wantHealed), report.healed)
+			require.Equal(t, tt.wantSubtreesNoFile, report.subtreesNoFile)
+			// Each candidate is counted once, as healed, not proven, kept or failed.
+			require.Equal(t, report.candidates, report.healed+report.notProven+report.kept+report.failed)
+
+			if tt.wantCandidates > 0 {
+				require.Equal(t, tt.wantCandidates, report.candidates)
+			}
 
 			// The tip is 3: the cutoff is the tip less the retention or one past coinbase maturity, whichever
 			// is larger, and none when that covers it.
@@ -560,6 +683,19 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 				return &failingStore{Store: s, getErr: errors.NewStorageError("down")}
 			},
 			wantFailed: 1,
+		},
+		{
+			name: "a delete that removes the record but reports an error is counted as failed",
+			store: func(s utxostore.Store) utxostore.Store {
+				return &failingStore{Store: s, deleteErr: errors.NewStorageError("down"), deleteBeforeErr: true}
+			},
+			wantFailed: 1,
+		},
+		{
+			name: "a record gone before the delete is neither healed nor failed",
+			store: func(s utxostore.Store) utxostore.Store {
+				return &failingStore{Store: s, getErr: errors.NewTxNotFoundError("gone")}
+			},
 		},
 		{
 			name:          "a delete that waits past its deadline is counted as failed",
@@ -624,10 +760,17 @@ type failingStore struct {
 
 	// deleteWaits makes DeleteComplete wait for its context to end, as on a held row lock.
 	deleteWaits bool
+
+	// deleteBeforeErr makes DeleteComplete delete the record before it returns deleteErr.
+	deleteBeforeErr bool
 }
 
 func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
 	if s.deleteErr != nil {
+		if s.deleteBeforeErr {
+			_ = s.Store.DeleteComplete(ctx, hash)
+		}
+
 		return s.deleteErr
 	}
 
