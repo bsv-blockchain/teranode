@@ -5185,6 +5185,20 @@ func (stp *SubtreeProcessor) closeRetiredSubtrees() {
 		}
 	}
 
+	// the queued store requests of a retired subtree nothing holds go first, with their callbacks,
+	// which read its nodes, and their pins
+	if stp.storeQueue != nil {
+		for _, st := range stp.retiredSubtrees {
+			if _, ok := held[st]; !ok {
+				stp.storeQueue.removeQueued(st)
+			}
+		}
+
+		stp.runDroppedCleanups()
+	}
+
+	// what is still pinned is read after the queue gave up its pins: a request a worker took, a
+	// reader, a cached job
 	for _, st := range stp.storagePins.Pinned() {
 		held[st] = struct{}{}
 	}
@@ -5201,12 +5215,6 @@ func (stp *SubtreeProcessor) closeRetiredSubtrees() {
 		if _, ok := held[st]; ok {
 			kept = append(kept, st)
 			continue
-		}
-
-		// its queued store requests go first, with their callbacks, which read its nodes
-		if stp.storeQueue != nil {
-			stp.storeQueue.removeQueued(st)
-			stp.runDroppedCleanups()
 		}
 
 		st.Close()
