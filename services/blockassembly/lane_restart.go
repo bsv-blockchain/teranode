@@ -37,8 +37,9 @@ import (
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
 // to them. A sampled transaction of today's pool the window did not read counts as no position when
-// it has none; as capped when its lane has no grant, its position is below the lane's cap grant, or
-// it was created more than laneRestartMargin before the cap block; and as not read otherwise.
+// it has none; as capped when its lane has no grant, its position is below the lane's cap grant, or,
+// with a cap height above 0, it was created more than laneRestartMargin before the cap block; and as
+// not read otherwise.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
@@ -119,8 +120,8 @@ const (
 	// laneSampleTodayMined: in today's pool, and the window read it as mined on the target's
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
-	// laneSampleTodayCapped: in today's pool, in a lane with no grant or below its lane's cap grant, or
-	// not read and created more than laneRestartMargin before the cap block: dropped by design.
+	// laneSampleTodayCapped: in today's pool, judged capped, or not read with a position in a lane with
+	// no grant, below its cap grant, or created more than laneRestartMargin before the cap block.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"

@@ -629,6 +629,7 @@ func TestLaneRestartWindowStart(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		target     uint32 // 1010 when 0
 		grants     []lane.CapGrant
 		read       []utxo.LaneWindowRecord
 		pool       []*utxo.UnminedTransaction
@@ -659,12 +660,24 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
 				tx(10, lane.Pack(1, 34), capAt.Add(-time.Minute)), // inside the margin: missed, not capped
+				tx(12, lane.None, capAt.Add(-time.Hour)),          // no position, however old
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
 			from:       capAt,
 			fromHeight: 1010 - 144,
 			records:    map[string]uint64{laneRecKeep: 1},
-			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 3},
+			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 1, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
+		},
+		{
+			// A target within the retention has cap height 0: no floor, so age caps nothing.
+			name:       "no time rule at cap height 0",
+			target:     100,
+			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 50, HandedAt: now.Add(-2 * time.Hour)}},
+			pool:       []*utxo.UnminedTransaction{tx(14, lane.Pack(1, 35), now.Add(-3*time.Hour))},
+			from:       now.Add(-2 * time.Hour),
+			fromHeight: 50,
+			records:    map[string]uint64{},
+			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -684,7 +697,12 @@ func TestLaneRestartWindowStart(t *testing.T) {
 				},
 			}
 
-			today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: now}
+			target := tc.target
+			if target == 0 {
+				target = 1010
+			}
+
+			today := &laneRestartToday{target: laneTestHash(target), targetHeight: target, ids: laneTestIDs(900, 1010), started: now}
 			today.expect(len(tc.pool))
 			today.keep(tc.pool)
 
