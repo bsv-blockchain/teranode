@@ -36,8 +36,9 @@ import (
 // lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
-// to them. A sampled transaction of today's pool the window did not read counts as capped when it
-// was created more than laneRestartMargin before the cap block, and as not read otherwise.
+// to them. A sampled transaction of today's pool the window did not read counts as no position when
+// it has none; as capped when its lane has no grant, its position is below the lane's cap grant, or
+// it was created more than laneRestartMargin before the cap block; and as not read otherwise.
 
 const (
 	// laneRestartMargin and laneRestartMarginBlocks are how far before the window's start the read
@@ -112,14 +113,14 @@ const (
 	laneSampleBoth = "both"
 	// laneSampleLanesOnly: the window would keep it, today's reload did not. A disagreement.
 	laneSampleLanesOnly = "lanes_only"
-	// laneSampleTodayNotRead: in today's pool, from a grant inside the cap, and not in the window.
-	// A disagreement: the window missed it.
+	// laneSampleTodayNotRead: in today's pool with a position the cap and the time rule keep, and not
+	// in the window. A disagreement: the window missed it.
 	laneSampleTodayNotRead = "today_only_not_read"
 	// laneSampleTodayMined: in today's pool, and the window read it as mined on the target's
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
-	// laneSampleTodayCapped: in today's pool and below its lane's cap grant, or not read and created
-	// more than laneRestartMargin before the cap block, which the window drops by design.
+	// laneSampleTodayCapped: in today's pool, in a lane with no grant or below its lane's cap grant, or
+	// not read and created more than laneRestartMargin before the cap block: dropped by design.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"
@@ -591,7 +592,8 @@ type laneJudge struct {
 	view *lane.ChainView
 	caps map[uint8]lane.CapGrant
 	// floor is when the blockchain database recorded the cap block, zero when the cap height is 0. A
-	// transaction created within laneRestartMargin before it was inside the read, so it is not capped.
+	// transaction created within laneRestartMargin before it was inside the read, so the time rule does
+	// not cap it.
 	floor time.Time
 	// laneSample holds sampled transactions the window would keep that today's sample does not
 	// have, up to laneRestartLaneSampleMax.

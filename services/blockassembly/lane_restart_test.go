@@ -616,7 +616,8 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 }
 
 // The window starts at the earliest time and lowest height over the lanes' cap grants, but no
-// earlier than the cap block. Unread transactions count as capped only if created before its margin.
+// earlier than the cap block. Unread transactions in a lane that caps nothing count as capped only
+// if created more than the margin before it.
 func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
