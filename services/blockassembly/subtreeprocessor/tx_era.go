@@ -331,5 +331,31 @@ func (stp *SubtreeProcessor) dropStrandedHeld(block *model.Block, hashes []chain
 		stp.currentTxMap.Delete(hash)
 	}
 
+	stp.strandedHeld = append(stp.strandedHeld, hashes...)
+
 	stp.logger.Warnf("[moveBackBlock:BulkBuild][%s] dropped %d held-back transactions whose parent is not in the template", block.String(), len(hashes))
+}
+
+func (stp *SubtreeProcessor) clearStrandedHeld() {
+	stp.droppedMu.Lock()
+	stp.strandedHeld = nil
+	stp.droppedMu.Unlock()
+}
+
+// strandedHeldNotMined returns the held-back transactions dropped by the reorg's move-backs that no
+// moveForward block mined, so the reorg marks them not on the longest chain like the rest of the
+// moved-back transactions it keeps out of the template.
+func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]bool) []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	var out []chainhash.Hash
+
+	for _, hash := range stp.strandedHeld {
+		if minedForward, ok := movedBack[hash]; ok && !minedForward {
+			out = append(out, hash)
+		}
+	}
+
+	return out
 }
