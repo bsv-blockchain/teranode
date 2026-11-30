@@ -434,8 +434,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 }
 
 // The mined step marks a block that can have no rows mined without them, and one whose files hold a
-// position fewer than its transactions mined with its rows, the mismatch counted. A block with
-// transactions and no subtree list is marked mined without rows, as today's step marks it.
+// position fewer mined with its rows, the mismatch counted; a refused insert leaves the block not
+// yet mined. A block with transactions and no subtree list is marked mined, as today's step marks it.
 func TestMinedStepRowsRule(t *testing.T) {
 	cases := []struct {
 		name string
@@ -466,7 +466,6 @@ func TestMinedStepRowsRule(t *testing.T) {
 				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true),
 					blockchainoptions.WithLaneMapRows(rowsOf(t, []uint64{lane.Pack(9, 1)}))))
 			},
-			mined:    true,
 			rows:     true,
 			failures: 1,
 		},

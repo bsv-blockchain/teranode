@@ -464,8 +464,8 @@ func (c *countingRows) of(id uint32) int {
 	return c.reads[id]
 }
 
-// Block assembly's own block commits its rows with it and the mined write lands seconds later:
-// until that write has finished, a lanes_only answer from the best block's row is counted mined_pending.
+// A best block can have rows before its mined write lands: until that write has finished, a
+// lanes_only answer from the best block's row is counted mined_pending.
 func TestReaderCountsTheMinedWriteWindowApart(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()

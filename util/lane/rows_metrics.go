@@ -23,8 +23,8 @@ const (
 
 // Why a block's rows were not built.
 const (
-	// MissingBitmapsAbsent: a subtree of a peer's block has no lane bitmaps file, or a subtree of a
-	// block this node mined has no bitmaps kept.
+	// MissingBitmapsAbsent: a subtree of a block has no lane bitmaps file when the mined step reads
+	// it.
 	MissingBitmapsAbsent = "absent"
 	// MissingBitmapsUnreadable: a subtree's lane bitmaps file could not be read or decoded (peers'
 	// blocks only).
@@ -38,8 +38,9 @@ const (
 	MissingBitmapsWriteFailed = "write_failed"
 )
 
-// Whose block the measurement is of, the block label of every series here: a peer's block, whose
-// rows block validation builds, or a block this node mined, whose rows block assembly builds.
+// Whose block the measurement is of, the block label of every series here. Block validation's mined
+// step builds and inserts the rows of every block, this node's own included, under peer; block
+// assembly counts only its lane bitmaps file writes, under own.
 const (
 	BlockPeer = "peer"
 	BlockOwn  = "own"
@@ -76,7 +77,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "gate_seconds",
-			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build (merging the subtrees' lane bitmaps into rows, in block validation for a peer's block, after reading them from the subtree store, and in block assembly for its own, from the bitmaps it kept when it sealed each subtree, before the subtree was listed or stored) and insert (in the blockchain store, checking the rows in memory before the block's database transaction begins, then inserting them inside it, observed once the block is stored and only when its rows were, with the insert of the attempt that stored it); a block's gate time is the sum. The block's own INSERT and the commit are not included. block is peer or own",
+			Help:      "Time per block of the lane gate at utxostore_laneMigration shadow, by stage: build (merging the subtrees' lane bitmaps into rows, in block validation's mined step after reading them from the subtree store, for every block, this node's own included, under peer) and insert (in the blockchain store, checking the rows in memory before the block's database transaction begins, then inserting them inside it, observed once the block is stored and only when its rows were, with the insert of the attempt that stored it); a block's gate time is the sum. The block's own INSERT and the commit are not included. block is peer or own",
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 4, 12),
 		}, []string{"block", "stage"})
 		prometheusLaneRowBytes = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -97,13 +98,13 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_count_mismatches_total",
-			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less its coinbase and less the transactions stored without a record; counted and logged, and the rows still go in. A block whose bitmaps hold no position has no rows and, with transactions besides its coinbase, counts as fewer. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. For a peer's block the bitmaps are its subtrees' lane bitmaps files; for a block this node mined they are the ones block assembly kept. block is peer or own",
+			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less its coinbase and less the transactions stored without a record; counted and logged, and the rows still go in. A block whose bitmaps hold no position has no rows and, with transactions besides its coinbase, counts as fewer. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. The bitmaps are the block's subtrees' lane bitmaps files, for a block this node mined too, which counts under peer. block is peer or own",
 		}, []string{"block", "direction"})
 		prometheusLaneMissingBitmaps = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "missing_bitmaps_total",
-			Help:      "Subtrees without usable lane bitmaps, by reason; block is peer or own. For a peer's block (block peer) the bitmaps are its subtrees' lane bitmaps files, read by block validation's mined step: absent or unreadable, after which the file is rewritten from the subtree's records, or timed_out when not read by the deadline, which leaves the block not yet mined for the retry. For a block this node mined (block own) they are the bitmaps block assembly kept in memory when it sealed the subtree, not read from a file: absent when none were kept. write_failed is counted when a subtree's lane bitmaps file could not be encoded or written, by subtree validation (block peer) or by block assembly (block own), or block assembly had no bitmaps kept to write",
+			Help:      "Subtrees without usable lane bitmaps, by reason; block is peer or own. The bitmaps are a block's subtrees' lane bitmaps files, read by block validation's mined step for every block, this node's own included, under peer: absent or unreadable, after which the file is rewritten from the subtree's records, or timed_out when not read by the deadline, which leaves the block not yet mined for the retry. write_failed is counted when a subtree's lane bitmaps file could not be encoded or written, by subtree validation (block peer) or by block assembly (block own), or block assembly had no bitmaps kept to write",
 		}, []string{"block", "reason"})
 		prometheusLaneTxsNoPosition = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -115,7 +116,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_insert_failures_total",
-			Help:      "Blocks whose attempted map rows were not stored, so the block's store could go on: the rows could not be built (block validation or block assembly), parsed (the blockchain service) or checked (the blockchain store), the block ID does not fit the map, or their insert failed and was rolled back to its savepoint. Rows already stored for that block ID are left in place. In the blockchain store a block is counted once it is stored, from the attempt that stored it, so a retried store counts once and a store that fails counts nothing; a failure of the savepoint itself aborts the block's transaction and is not counted. Block validation's mined step also counts, under peer, each insert of a block's rows that fails: while the block has no rows it stays not yet mined and the step runs again, which counts again; when it already has rows they are kept and the block is marked mined. block is peer or own",
+			Help:      "Blocks whose attempted map rows were not stored, so the block's store could go on: the rows could not be built (block validation), parsed (the blockchain service) or checked (the blockchain store), the block ID does not fit the map, or their insert failed and was rolled back to its savepoint. Rows already stored for that block ID are left in place. In the blockchain store a block is counted once it is stored, from the attempt that stored it, so a retried store counts once and a store that fails counts nothing; a failure of the savepoint itself aborts the block's transaction and is not counted. Block validation's mined step also counts, under peer, each insert of a block's rows that fails: the block stays not yet mined and the step runs again, which counts again. block is peer or own",
 		}, []string{"block"})
 	})
 }
