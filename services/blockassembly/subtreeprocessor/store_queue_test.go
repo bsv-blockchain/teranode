@@ -921,6 +921,33 @@ func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 	}
 }
 
+// In mmap mode a worker that cancels a stale request when it comes to it leaves the request's pin
+// for the processor to release after the request's callback, and the subtree is closed after that.
+func TestStoreQueue_ARequestCancelledAtDequeueReleasesItsPin(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+		stp.mmapDir = t.TempDir()
+	})
+	addStoredPrefixTxs(t, stp, 8*5)
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees() // every request of the chain is stale now
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, _, ok := q.Take(ctx) // cancels them all, finds nothing to take
+	require.False(t, ok)
+	require.Zero(t, q.Len())
+	require.NotEmpty(t, stp.storagePins.Pinned(), "the pins wait for the callbacks of the cancelled requests")
+
+	stp.closeRetiredSubtrees()
+
+	require.Empty(t, stp.storagePins.Pinned(), "a cancelled request left its subtree pinned")
+	require.Empty(t, stp.retiredSubtrees)
+}
+
 // handleMoveForwardRequest's rollback puts its chain back after the block's rechain retired it.
 func TestStoreQueue_AFailedMoveForwardLeavesItsRestoredChainWanted(t *testing.T) {
 	stp, block := newMoveForwardCommitBoundaryProcessor(t)
