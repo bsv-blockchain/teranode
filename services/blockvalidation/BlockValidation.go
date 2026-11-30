@@ -84,9 +84,10 @@ type ValidateBlockOptions struct {
 	IsRevalidation bool
 
 	// IsRequeuedRetry marks an attempt that the revalidation worker started for a block that
-	// failed BEFORE it was stored. It exists solely to stop that retry from enqueuing itself
-	// again — it must NOT be confused with IsRevalidation, which asserts the block is already
-	// on the chain and marked invalid, a precondition this path does not meet.
+	// failed BEFORE it was stored. It stops that retry from enqueuing itself again, and it makes
+	// the retry return at once, without waiting, when another validation of the block is in
+	// flight or holds its write gate. It must NOT be confused with IsRevalidation, which asserts
+	// the block is already on the chain and marked invalid, a precondition this path does not meet.
 	IsRequeuedRetry bool
 
 	// PeerID is the P2P peer identifier used for reputation tracking.
@@ -1143,10 +1144,23 @@ func (u *BlockValidation) requeueRevalidationAfter(ctx context.Context, blockDat
 	}
 }
 
-// requeueRevalidationWhenGateFree puts blockData back on revalidateBlockChan once no validation
-// holds the block's write gate, and delay has passed after that. It runs in its own goroutine,
-// never on the worker, and stops at shutdown.
+// requeueRevalidationWhenGateFree puts blockData back on revalidateBlockChan once no other
+// attempt is validating the block and no validation holds its write gate, and delay has passed
+// after that. It runs in its own goroutine, never on the worker, and stops at shutdown.
 func (u *BlockValidation) requeueRevalidationWhenGateFree(ctx context.Context, blockData revalidateBlockData, delay time.Duration) {
+	if inFlight, ok := u.blocksCurrentlyValidating.Get(*blockData.block.Hash()); ok {
+		finished := inFlight.settled
+		if finished == nil {
+			finished = inFlight.done
+		}
+
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			return
+		}
+	}
+
 	if err := u.writeGate.waitFree(ctx, *blockData.block.Hash()); err != nil {
 		return
 	}
@@ -2065,6 +2079,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 
 	existingResult, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(*blockHash, result)
 
+	// The revalidation worker's retry does not wait for another attempt, which can itself wait
+	// minutes on the block's write gate. processRevalidation queues it again once that attempt is
+	// done and the gate is free.
+	if !wasFirst && opts != nil && opts.IsRequeuedRetry {
+		return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+	}
+
 	if !wasFirst {
 		// Another thread is validating, wait for result
 		u.logger.Debugf("[ValidateBlock][%s] waiting for concurrent validation", blockHash.String())
@@ -2225,10 +2246,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		ctxLogger := u.logger.WithTraceContext(ctx)
 
 		// Wait for a quick validation of this block to finish before checking whether it is
-		// stored, so this validation never writes records beside one (blockWriteGate).
-		// The revalidation worker's retry does not wait: another validation can hold the gate for
-		// minutes, and the worker is its queue's only consumer. processRevalidation queues the block
-		// again once the gate is free.
+		// stored, so this validation never writes records beside one (blockWriteGate). The
+		// revalidation worker's retry takes the gate only if it is free: another validation can
+		// hold it for minutes, and the worker is its queue's only consumer.
 		var acquired func()
 
 		if opts.IsRequeuedRetry {

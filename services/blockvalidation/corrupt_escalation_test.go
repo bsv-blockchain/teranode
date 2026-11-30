@@ -1085,27 +1085,26 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 }
 
 // TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker: while another validation holds the
-// block's write gate, the worker writes nothing and returns at once, on both of its routes, and
-// the block is queued again with its flags and no retry spent, only once the gate is free.
+// block's write gate or owns its validation, the worker writes nothing and returns at once, and the
+// block is queued again with its flags and no retry spent, only once that validation is done.
 func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
 	initPrometheusMetrics()
 
+	queuedBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", optimisticallyAdded: true, queuedUnstored: true}
+	}
+	retryBlock := func(block *model.Block) revalidateBlockData {
+		return revalidateBlockData{block: block, baseURL: "test", useFullValidation: true}
+	}
+
 	tests := []struct {
-		name string
-		item func(block *model.Block) revalidateBlockData
+		name     string
+		item     func(block *model.Block) revalidateBlockData
+		inFlight bool
 	}{
-		{
-			name: "revalidation of a queued block",
-			item: func(block *model.Block) revalidateBlockData {
-				return revalidateBlockData{block: block, baseURL: "test", optimisticallyAdded: true, queuedUnstored: true}
-			},
-		},
-		{
-			name: "full validation retry of a block never stored",
-			item: func(block *model.Block) revalidateBlockData {
-				return revalidateBlockData{block: block, baseURL: "test", useFullValidation: true}
-			},
-		},
+		{name: "revalidation of a queued block", item: queuedBlock},
+		{name: "full validation retry of a block never stored", item: retryBlock},
+		{name: "full validation retry while another attempt validates the block", item: retryBlock, inFlight: true},
 	}
 
 	for _, tt := range tests {
@@ -1119,8 +1118,21 @@ func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
 			waiting := make(chan struct{}, 1)
 			bv.writeGate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
 
-			holder, err := bv.writeGate.acquire(ctx, *block.Hash())
-			require.NoError(t, err)
+			var finish func()
+
+			if tt.inFlight {
+				attempt := &validationResult{done: make(chan struct{})}
+				bv.blocksCurrentlyValidating.Set(*block.Hash(), attempt)
+				finish = func() {
+					close(attempt.done)
+					bv.blocksCurrentlyValidating.Delete(*block.Hash())
+				}
+			} else {
+				holder, err := bv.writeGate.acquire(ctx, *block.Hash())
+				require.NoError(t, err)
+
+				finish = holder
+			}
 
 			item := tt.item(block)
 			bv.processRevalidation(ctx, item)
@@ -1129,23 +1141,40 @@ func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
 			require.True(t, ok)
 			subtreeClient.AssertNotCalled(t, "CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 
-			gateAwait(t, waiting, "the re-queue to wait for the gate off the worker")
-			require.Empty(t, bv.revalidateBlockChan, "the block was queued again while the gate was still held")
+			if !tt.inFlight {
+				gateAwait(t, waiting, "the re-queue to wait for the gate off the worker")
+			}
 
-			holder()
+			require.Empty(t, bv.revalidateBlockChan, "the block was queued again before the other validation was done")
+
+			if tt.inFlight {
+				// The gate is free, so only the in-flight attempt holds the re-queue back.
+				select {
+				case early := <-bv.revalidateBlockChan:
+					t.Fatalf("the block was queued again while another attempt still validated it (retries=%d)", early.retries)
+				case <-time.After(2 * revalidateFromScratchDelay):
+				}
+			}
+
+			finish()
 
 			var requeued revalidateBlockData
 			select {
 			case requeued = <-bv.revalidateBlockChan:
 			case <-time.After(5 * time.Second):
-				t.Fatal("the block was never queued again after the gate was released")
+				t.Fatal("the block was never queued again after the other validation was done")
 			}
 
-			require.Zero(t, requeued.retries, "a held gate must not spend the retry budget")
+			require.Zero(t, requeued.retries, "a busy block must not spend the retry budget")
 			require.Equal(t, item, requeued, "the re-queue must keep the block's flags")
 			require.Zero(t, gateEntryCount(&bv.writeGate), "the block's gate is free once the re-queue has run")
 
 			if item.useFullValidation {
+				// The re-queued retry validates for real: its own busy result has expired.
+				err := bv.ValidateBlockWithOptions(ctx, requeued.block, requeued.baseURL, requeued.retryOptions())
+				var gateBusy *blockWriteGateBusyError
+				require.False(t, errors.As(err, &gateBusy), "the re-queued retry read a busy result: %v", err)
+
 				return
 			}
 
