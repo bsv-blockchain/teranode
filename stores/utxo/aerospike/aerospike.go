@@ -203,6 +203,17 @@ func safeBatcherPutBatchCtx[T any](b batcherIfc[T], ctx context.Context, items [
 // Store implements the UTXO store interface using Aerospike.
 // It is thread-safe for concurrent access.
 type Store struct {
+	utxo.LanePositions
+
+	// laneSlotWrites is whether the server records a spend's lane position in the parent's slot,
+	// which the start-up probe checks with lane positions on. It only decides how spends are
+	// counted; a spend carries its position either way.
+	laneSlotWrites atomic.Bool
+
+	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
+	// metric does for every store.
+	conflictWALScans atomic.Int64
+
 	ctx                 context.Context // store the global context for things that run in the background
 	url                 *url.URL
 	client              *uaerospike.Client
@@ -252,6 +263,16 @@ type Store struct {
 	// runtime PARAMETER_ERROR demotes it back to false while batch goroutines
 	// read it concurrently (see demoteNativeOnUnsupported in native_op.go).
 	useNativeTeranodeOps atomic.Bool
+	// nativeReplayProtection records whether the native dispatcher proved the
+	// replay-protection semantics (probeNativeReplayProtection). When false the
+	// sub-ops that carry them stay on the UDF path; see useNativeForSubOp.
+	nativeReplayProtection atomic.Bool
+
+	// useNativeMarkLongestChain is whether the server also serves native sub-op 14, markLongestChain,
+	// which MarkTransactionsOnLongestChain uses in place of its expression write. Set by its own
+	// start-up probe (detectNativeMarkLongestChainSupport) and cleared on a runtime PARAMETER_ERROR
+	// from that sub-op only, so an older server keeps every other native op.
+	useNativeMarkLongestChain atomic.Bool
 
 	// conflictingIndexState is whether this process trusts the conflicting index
 	// (conflictingIndexUnchecked/Usable/Unusable); see conflicting_index.go.
@@ -284,8 +305,19 @@ type Store struct {
 	// namespace/setName never crosses Store instances.
 	batchKeysPool sync.Pool
 
+	// nativeProbes is a test-only override for the start-up probes initNativeTeranodeOps runs; nil
+	// means the store's own.
+	nativeProbes *nativeSupportProbes
+
 	// batchOperateFn is a test-only override for s.client.BatchOperate; nil means use the real client.
 	batchOperateFn func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
+
+	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
+	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
+	rollbackBeforeProbe func()
+
+	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
+	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
@@ -337,7 +369,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, err
 	}
 
-	placeholderKey, err = aerospike.NewKey(namespace, "placeholderKey", "placeHolderKey")
+	// Set once: every New used to rewrite it while other stores' batchers read it.
+	placeholderKeyOnce.Do(func() {
+		placeholderKey, err = aerospike.NewKey(namespace, "placeholderKey", "placeHolderKey")
+	})
 	if err != nil {
 		log.Fatal("Failed to init placeholder key")
 	}
@@ -409,6 +444,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		batcherWait:            batcherWaitTimeout(tSettings),
 	}
 
+	s.NameLaneBurns(laneStoreName)
+	s.NameLaneReturns(laneStoreName)
+
 	// Initialize spendLuaPackages array with configurable count
 	if s.settings.Aerospike.SeparateSpendUDFModuleCount > 0 {
 		s.spendLuaPackages = make([]string, s.settings.Aerospike.SeparateSpendUDFModuleCount)
@@ -421,6 +459,13 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// invocations. Falls back to UDF transparently if the setting is off
 	// or the cluster doesn't support the new opcode. See native_op.go.
 	s.initNativeTeranodeOps(ctx)
+
+	// Record utxostore_utxoBatchSize in the namespace on first open and
+	// refuse any later open that disagrees - the value is part of every
+	// coin's stored address. See layout_marker.go.
+	if err := s.enforceLayoutMarker(ctx); err != nil {
+		return nil, err
+	}
 
 	// Ensure index creation/wait is only done once per process
 	if pruner.IndexName != "" {
@@ -473,8 +518,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 					}
 				}
 
-				// Read by ConflictingTxHashes. A server that cannot hold an
-				// expression index (before 8.1) leaves block validation on its
+				// Read by ConflictingTxHashes. Without it (no right to create
+				// indexes, or a failed create) block validation stays on its
 				// per-transaction fallback, which is correct but slow.
 				exists, err = s.indexExists(conflictingIndexName)
 				if err != nil {
@@ -484,12 +529,16 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 				if !exists {
 					if err := s.createExpressionIndexIfNotExists(conflictingIndexName, conflictingIndexExpression()); err != nil {
-						s.logger.Warnf("Failed to create %s (expression indexes need Aerospike 8.1 or later); block validation will read every transaction of an already-validated subtree: %v", conflictingIndexName, err)
+						s.logger.Warnf("Failed to create %s (expression indexes need Aerospike 8.1, the minimum Teranode supports); block validation will read every transaction of an already-validated subtree: %v", conflictingIndexName, err)
 					}
 				}
 			}
 		})
 	}
+
+	// Read by PendingConflictIntents at Block Assembly startup. Not gated on the pruner index:
+	// without it that read walks the whole namespace.
+	s.ensureConflictWALIndex()
 
 	storeBatchSize := tSettings.UtxoStore.StoreBatcherSize
 	storeBatchDuration, deprecatedDuration := storeBatcherDuration(tSettings)
@@ -544,6 +593,13 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// update the version of the lua script when a new version is launched, do not re-use the old one
 	if err = registerLuaIfNecessary(logger, client, LuaPackageMined, teranodeLUA); err != nil {
 		return nil, errors.NewStorageError("Failed to register udfLUA mined", err)
+	}
+
+	// With lane positions on, check that the server records a spender's lane position in the
+	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
+	// positions off it does not run.
+	if s.laneShadow() {
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
 
 	spendBatchSize := s.settings.UtxoStore.SpendBatcherSize
@@ -678,6 +734,17 @@ func (s *Store) GetClient() *uaerospike.Client {
 	return s.client
 }
 
+// CloseClient closes the Aerospike client and evicts it from the per-host
+// connection cache, without draining the store's batchers or closing its
+// external blob store. The test daemon uses it to emulate a crash. Evicting
+// matters: a later store for the same host, such as a restarted daemon, would
+// otherwise reuse the closed client and fail with INVALID_NODE_ERROR.
+func (s *Store) CloseClient() {
+	if s.client != nil {
+		util.CloseAerospikeClient(s.url.Host)
+	}
+}
+
 // GetNamespace returns the Aerospike namespace used by this store.
 // This method is safe to call concurrently.
 func (s *Store) GetNamespace() string {
@@ -729,7 +796,7 @@ func (s *Store) effectiveBlockHeight(blockHeight uint32) uint32 {
 // setDeleteAtHeight UDF compute the same blockHeight + retention and MUST be kept
 // in sync with this function.
 func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return 0, false
 	}
@@ -1125,6 +1192,11 @@ func (s *Store) waitForIndexReady(ctx context.Context, indexName string) error {
 
 // indexExists checks if an index with the given name exists in the namespace
 func (s *Store) indexExists(indexName string) (bool, error) {
+	return s.indexExistsInSet(indexName, s.setName)
+}
+
+// indexExistsInSet is indexExists for an index over setName.
+func (s *Store) indexExistsInSet(indexName, setName string) (bool, error) {
 	// Get a random node from the cluster
 	node, err := s.client.Client.Cluster().GetRandomNode()
 	if err != nil {
@@ -1142,7 +1214,7 @@ func (s *Store) indexExists(indexName string) (bool, error) {
 
 	// Parse the response to check for the index
 	for _, v := range infoMap {
-		if strings.Contains(v, fmt.Sprintf("ns=%s:indexname=%s:set=%s", s.namespace, indexName, s.setName)) {
+		if strings.Contains(v, fmt.Sprintf("ns=%s:indexname=%s:set=%s", s.namespace, indexName, setName)) {
 			return true, nil
 		}
 	}
@@ -1567,7 +1639,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		// follow the master (see processBatchExpiredPreservations).
 		ops := []*aerospike.Operation{}
 
-		blockHeightRetention := s.settings.GetUtxoStoreBlockHeightRetention()
+		blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		if blockHeightRetention > 0 {
 			ops = append(ops,
 				aerospike.GetBinOp(fields.DeleteAtHeight.String()),

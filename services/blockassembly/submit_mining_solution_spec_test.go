@@ -146,10 +146,11 @@ func fillOneSubtree(t *testing.T, s *BlockAssembly, salt string) {
 	parentHash := chainhash.HashH([]byte("spec-parent-" + salt))
 	for i := range subtreeSize - 1 {
 		txHash := chainhash.HashH(fmt.Appendf(nil, "spec-tx-%s-%d", salt, i))
-		require.True(t, s.blockAssembler.AddTxBatchIfRoom(
+		require.Equal(t, subtreeprocessor.Admitted, s.blockAssembler.AddTxBatchBounded(
 			[]subtreepkg.Node{{Hash: txHash, Fee: uint64(1000 + i), SizeInBytes: 250}},
 			[]*subtreepkg.TxInpoints{singleParentInpointsPtr(parentHash, uint32(i))},
-		), "block assembly queue refused the transaction")
+			false, nil,
+		), "block assembly refused the transaction")
 	}
 }
 

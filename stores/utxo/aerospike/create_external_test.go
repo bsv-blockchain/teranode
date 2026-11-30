@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -19,6 +20,8 @@ import (
 // TestStoreExternallySuccessScenarios tests that storeExternallyWithLock returns
 // success in the correct scenarios according to the "finish off previous attempt" pattern
 func TestStoreExternallySuccessScenarios(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -27,11 +30,10 @@ func TestStoreExternallySuccessScenarios(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	settings := test.CreateBaseTestSettings(t)
 
-	client, store, _, cleanup := initAerospike(t, settings, logger)
+	_, store, _, cleanup := initAerospike(t, settings, logger)
 	defer cleanup()
 
 	t.Run("Scenario A: 100% success - all records created fresh", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Create a transaction that requires multiple records
 		tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1) // 2 records needed
@@ -49,7 +51,6 @@ func TestStoreExternallySuccessScenarios(t *testing.T) {
 	})
 
 	t.Run("Scenario B: Partial success - some records already exist (KEY_EXISTS_ERROR)", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Simulate a partial creation by manually creating some records with creating=true
 		tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1) // 2 records needed
@@ -76,7 +77,6 @@ func TestStoreExternallySuccessScenarios(t *testing.T) {
 	})
 
 	t.Run("Scenario C: Recovery - complete partial transaction from previous failed attempt", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// This test simulates the core "finish off" behavior
 		// We'll use the raw StoreTransactionExternally to have more control
@@ -103,7 +103,6 @@ func TestStoreExternallySuccessScenarios(t *testing.T) {
 	})
 
 	t.Run("Scenario D: Multiple concurrent attempts - only first complete wins", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Multiple processes try to create the same transaction
 		// Only the first one to COMPLETE all records should succeed
@@ -162,6 +161,8 @@ func TestStoreExternallySuccessScenarios(t *testing.T) {
 // as unmined. Before the fix the second attempt returned success here, because it had
 // written *a* record.
 func TestStoreExternallyMasterRecordDecidesCreation(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -172,8 +173,6 @@ func TestStoreExternallyMasterRecordDecidesCreation(t *testing.T) {
 
 	client, store, _, cleanup := initAerospike(t, settings, logger)
 	defer cleanup()
-
-	cleanDB(t, client)
 
 	tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1) // master + one child
 	txHash := tx.TxIDChainHash()
@@ -210,6 +209,8 @@ func TestStoreExternallyMasterRecordDecidesCreation(t *testing.T) {
 
 // TestCreatingBinRemoval verifies that the creating bin is properly removed after transaction creation
 func TestCreatingBinRemoval(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -222,7 +223,6 @@ func TestCreatingBinRemoval(t *testing.T) {
 	defer cleanup()
 
 	t.Run("Unlocked transaction - creating bin removed", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Create a transaction that requires multiple records (external storage)
 		tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1)
@@ -255,7 +255,6 @@ func TestCreatingBinRemoval(t *testing.T) {
 	})
 
 	t.Run("Locked transaction - creating bin still removed", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Create a transaction that requires multiple records (external storage)
 		tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1)
@@ -296,7 +295,6 @@ func TestCreatingBinRemoval(t *testing.T) {
 	})
 
 	t.Run("Small transaction - no creating bin needed", func(t *testing.T) {
-		cleanDB(t, client)
 
 		// Create a small transaction that fits in a single record (not external)
 		tx := createTransactionWithOutputs(10) // Small transaction
@@ -325,6 +323,8 @@ func TestCreatingBinRemoval(t *testing.T) {
 // from BatchOperate (e.g. connection lost, all-nodes timeout) is surfaced through
 // bItem.done rather than silently treated as success.
 func TestStoreExternallyWithLock_BatchOperateFails(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}
@@ -333,10 +333,8 @@ func TestStoreExternallyWithLock_BatchOperateFails(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	settings := test.CreateBaseTestSettings(t)
 
-	client, store, _, cleanup := initAerospike(t, settings, logger)
+	_, store, _, cleanup := initAerospike(t, settings, logger)
 	defer cleanup()
-
-	cleanDB(t, client)
 
 	tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1)
 
@@ -355,4 +353,86 @@ func TestStoreExternallyWithLock_BatchOperateFails(t *testing.T) {
 	require.True(t, errors.As(err, &teranodeErr), "error should be a teranode errors.Error: %v", err)
 	require.True(t, teranodeErr.Is(errors.ErrProcessing), "error should be a ProcessingError: %v", err)
 	require.Contains(t, err.Error(), tx.TxIDChainHash().String(), "error should mention the tx hash")
+}
+
+// TestStoreExternallyWithLock_MasterMayExistLeavesOutcomeUnknown checks that a
+// multi-record create whose master record may exist reaches the caller marked
+// outcome-unknown. utxo.SequentialSpendAndCreate unspends the inputs of a
+// create that failed for certain, and doing that while the master record
+// stands leaves a stored transaction with live inputs. A batch the server
+// rejected before writing anything stays a plain failure.
+func TestStoreExternallyWithLock_MasterMayExistLeavesOutcomeUnknown(t *testing.T) {
+	t.Parallel()
+
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	cases := []struct {
+		name        string
+		batchFn     func(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
+		wantUnknown bool
+	}{
+		{
+			// The records are written, and the client reports the call in doubt,
+			// as a timeout after sending does.
+			name: "write lands, call in doubt",
+			batchFn: func(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+				return func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					_ = client.BatchOperate(policy, records)
+
+					return &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}
+				}
+			},
+			wantUnknown: true,
+		},
+		{
+			// The master record is written and a child record fails.
+			name: "master written, child failed",
+			batchFn: func(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+				return func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					if err := client.BatchOperate(policy, records); err != nil {
+						return err
+					}
+
+					records[1].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.PARAMETER_ERROR}
+					records[1].BatchRec().ResultCode = types.PARAMETER_ERROR
+
+					return nil
+				}
+			},
+			wantUnknown: true,
+		},
+		{
+			name: "server rejected the batch, nothing written",
+			batchFn: func(_ *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+				return func(_ *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) aerospike.Error {
+					return &aerospike.AerospikeError{ResultCode: types.PARAMETER_ERROR}
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger := ulogger.NewErrorTestLogger(t)
+			settings := test.CreateBaseTestSettings(t)
+
+			client, store, _, cleanup := initAerospike(t, settings, logger)
+			defer cleanup()
+
+			tx := createTransactionWithOutputs(settings.UtxoStore.UtxoBatchSize + 1)
+
+			store.SetBatchOperateFn(tc.batchFn(client))
+			defer store.SetBatchOperateFn(nil)
+
+			bItem, binsToStore := prepareBatchStoreItem(t, store, tx, 100, []uint32{}, []uint32{}, []int{})
+			go store.StoreTransactionExternally(ctx, bItem, binsToStore)
+
+			err := bItem.RecvDone()
+			require.Error(t, err)
+			require.Equal(t, tc.wantUnknown, utxo.IsCreateOutcomeUnknown(err), "result: %v", err)
+		})
+	}
 }

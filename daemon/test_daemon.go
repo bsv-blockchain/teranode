@@ -41,6 +41,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation"
 	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/services/probe"
 	"github.com/bsv-blockchain/teranode/services/propagation"
 	"github.com/bsv-blockchain/teranode/services/pruner"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -94,6 +95,7 @@ type TestDaemon struct {
 	skipContainerCleanup  bool
 	prunerObserver        *testPrunerObserver
 	blobDeletionObserver  *testBlobDeletionObserver
+	crashed               bool
 	t                     *testing.T // Reference to testing.T for unified logging
 }
 
@@ -107,6 +109,7 @@ type TestOptions struct {
 	EnableValidator         bool
 	EnableBlockPersister    bool
 	EnablePruner            bool
+	EnableProbe             bool
 	SettingsOverrideFunc    func(*settings.Settings)
 	SkipRemoveDataDir       bool
 	StartDaemonDependencies bool
@@ -136,6 +139,12 @@ type TestOptions struct {
 	// By default tests only wait for liveness because some narrow daemon configurations
 	// intentionally start without every readiness dependency.
 	WaitForHealthReadiness bool
+	// StoreWrappers wraps the UTXO, blockchain, subtree, tx and block stores the
+	// daemon builds, before any service receives them. Other blob stores, such as
+	// the temp and block-persister stores, are not wrapped, and services that open
+	// blob stores of their own get unwrapped ones. Use it to inject faults in
+	// front of the real stores.
+	StoreWrappers StoreWrappers
 }
 
 // JSONError represents a JSON error response from the RPC server.
@@ -446,6 +455,11 @@ func NewTestDaemon(t *testing.T, opts TestOptions) *TestDaemon {
 	// Tests that need a specific key still override it below via SettingsOverrideFunc.
 	appSettings.GRPCAdminAPIKey = "teranode-testdaemon-admin-key"
 
+	if opts.EnableProbe {
+		appSettings.Probe.HTTPListenAddress = "127.0.0.1:0"
+		appSettings.Probe.StatePath = filepath.Join(path, "probe_state.json")
+	}
+
 	// Override with test settings...
 	if opts.SettingsOverrideFunc != nil {
 		opts.SettingsOverrideFunc(appSettings)
@@ -530,7 +544,7 @@ func NewTestDaemon(t *testing.T, opts TestOptions) *TestDaemon {
 	startErr := attemptP2PPort(maxP2PPortAttempts, func(p2pPort int) error {
 		appSettings.P2P.Port = p2pPort
 
-		d = New(loggerFactory, WithContext(ctx))
+		d = New(loggerFactory, WithContext(ctx), WithStoreWrappers(opts.StoreWrappers))
 
 		services := []string{
 			"-all=0",
@@ -566,9 +580,15 @@ func NewTestDaemon(t *testing.T, opts TestOptions) *TestDaemon {
 			services = append(services, "-pruner=1")
 		}
 
+		if opts.EnableProbe {
+			services = append(services, "-probe=1")
+		}
+
 		readyCh := make(chan struct{})
 
-		go d.Start(logger, services, appSettings, readyCh)
+		// The select below learns of a start failure from stopCh and reads it
+		// from startError(), so Start's return value is not needed here.
+		go func() { _ = d.Start(logger, services, appSettings, readyCh) }()
 
 		select {
 		case <-readyCh:
@@ -736,14 +756,17 @@ func NewTestDaemon(t *testing.T, opts TestOptions) *TestDaemon {
 		prunerObserver := newTestPrunerObserver(t)
 		td.prunerObserver = prunerObserver
 
-		// Register the observer with the pruner service
-		prunerProvider, ok := utxo.As[utxopruner.PrunerServiceProvider](utxoStore)
-		if !ok {
-			t.Fatalf("UtxoStore does not provide a pruner service, cannot register pruner observer")
-		}
+		// Register the observer with the pruner service. Aerospike and SQL stores both provide one; a store that does
+		// not just leaves WaitForPruner without notifications.
+		var (
+			prunerService utxopruner.Service
+			err           error
+		)
 
-		prunerService, err := prunerProvider.GetPrunerService()
-		if err != nil {
+		provider, ok := utxo.As[utxopruner.PrunerServiceProvider](utxoStore)
+		if !ok {
+			t.Logf("Warning: UtxoStore %T does not provide a pruner service, cannot register pruner observer", utxoStore)
+		} else if prunerService, err = provider.GetPrunerService(); err != nil {
 			t.Logf("Warning: Failed to get pruner service: %v", err)
 		} else if prunerService != nil {
 			prunerService.AddObserver(prunerObserver)
@@ -770,8 +793,26 @@ func NewTestDaemon(t *testing.T, opts TestOptions) *TestDaemon {
 	return td
 }
 
-// Stop stops the TestDaemon instance and cleans up resources.
+func (td *TestDaemon) ProbeAddress(t *testing.T) string {
+	service, err := td.d.ServiceManager.GetService("Probe")
+	require.NoError(t, err)
+
+	server, ok := service.(*probe.Server)
+	require.True(t, ok)
+
+	addr := server.Addr()
+	require.NotEmpty(t, addr)
+
+	return addr
+}
+
+// Stop stops the TestDaemon instance and cleans up resources. It does nothing
+// after Crash.
 func (td *TestDaemon) Stop(t *testing.T, skipTracerShutdown ...bool) {
+	if td.crashed {
+		return
+	}
+
 	if err := td.d.Stop(skipTracerShutdown...); err != nil {
 		t.Errorf("Failed to stop daemon %s: %v", td.Settings.ClientName, err)
 	}
@@ -786,13 +827,7 @@ func (td *TestDaemon) Stop(t *testing.T, skipTracerShutdown ...bool) {
 
 	// Shutdown the logger to prevent race conditions on testing.T access
 	// Background goroutines may still be running and trying to log errors
-	if errorTestLogger, ok := td.Logger.(*ulogger.ErrorTestLogger); ok {
-		errorTestLogger.Shutdown()
-	}
-
-	if unifiedTestLogger, ok := td.Logger.(*ulogger.UnifiedTestLogger); ok {
-		unifiedTestLogger.Shutdown()
-	}
+	td.shutdownLogger()
 
 	// Cleanup daemon stores to reset singletons
 	td.d.daemonStores.Cleanup()
@@ -813,6 +848,75 @@ func (td *TestDaemon) Stop(t *testing.T, skipTracerShutdown ...bool) {
 	}
 
 	t.Logf("Daemon %s stopped successfully", td.Settings.ClientName)
+}
+
+// Crash stops the TestDaemon the way a killed process stops, so a test can
+// restart a node on the same data directory and check what survived. Unlike
+// Stop, it runs no graceful shutdown: no service Stop(), no Kafka flush, no
+// batcher drain. The UTXO and blockchain database connections are closed first,
+// so writes still queued in a batcher are lost, and the libp2p host is closed so
+// peers see the node drop.
+//
+// To restart, create a new TestDaemon with SkipRemoveDataDir set (and DataDir
+// set to td.Settings.DataFolder when the first daemon used a custom one). An
+// in-process crash cannot stop goroutines that ignore the context; they keep
+// running until they next touch a closed connection. Stop does nothing after
+// Crash.
+func (td *TestDaemon) Crash(t *testing.T) {
+	t.Helper()
+
+	if td.crashed {
+		return
+	}
+
+	td.crashed = true
+
+	// Services left running hit the closed connections and log errors; the
+	// error test logger would fail the test on them.
+	td.shutdownLogger()
+
+	// The daemon's logger is shut down, so the crash's own warnings, such as a
+	// UTXO store it could not close, go to the test log through a logger of
+	// their own.
+	crashLogger := ulogger.NewUnifiedTestLogger(t, t.Name(), "crash")
+	td.d.crash(crashLogger)
+	crashLogger.Shutdown()
+
+	td.ctxCancel()
+
+	select {
+	case <-td.d.stopCh:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("daemon %s did not exit within 30s of the crash", td.Settings.ClientName)
+	}
+
+	td.d.daemonStores.Cleanup()
+
+	if td.containerManager != nil && !td.skipContainerCleanup {
+		if err := td.containerManager.Cleanup(); err != nil {
+			t.Logf("Warning: Failed to cleanup container manager: %v", err)
+		}
+	}
+
+	// A killed process releases its sockets. Closing the listeners releases
+	// their ports at once and stops the gRPC and HTTP servers serving on them.
+	// There is no wait for the ports: once released, another process may bind
+	// one, so a dial-based check would report it still bound.
+	util.CleanupListeners(td.Settings.Context)
+
+	t.Logf("Daemon %s crashed", td.Settings.ClientName)
+}
+
+// shutdownLogger stops the test loggers from writing to testing.T, so
+// goroutines still running after the daemon stops cannot log into it.
+func (td *TestDaemon) shutdownLogger() {
+	if errorTestLogger, ok := td.Logger.(*ulogger.ErrorTestLogger); ok {
+		errorTestLogger.Shutdown()
+	}
+
+	if unifiedTestLogger, ok := td.Logger.(*ulogger.UnifiedTestLogger); ok {
+		unifiedTestLogger.Shutdown()
+	}
 }
 
 // Log logs a message with the test name prefix for consistent test output.

@@ -5,11 +5,13 @@ import (
 	"testing"
 	"time"
 
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -22,12 +24,18 @@ import (
 
 // batchReq builds a valid row-format AddTxBatchRequest with n distinct txids.
 func batchReq(n int) *blockassembly_api.AddTxBatchRequest {
+	// every tx carries serialized inpoints, as the validator sends them: the handler always reads them
+	noParents, err := (&subtreepkg.TxInpoints{}).Serialize()
+	if err != nil {
+		panic(err)
+	}
+
 	reqs := make([]*blockassembly_api.AddTxRequest, n)
 	for i := range reqs {
 		txid := make([]byte, 32)
 		txid[0] = byte(i)
 		txid[1] = byte(i >> 8)
-		reqs[i] = &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100}
+		reqs[i] = &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: noParents}
 	}
 
 	return &blockassembly_api.AddTxBatchRequest{TxRequests: reqs}
@@ -80,7 +88,6 @@ func TestAddTxBatch_ShedsWhenQueueFull(t *testing.T) {
 	ba := baWithProcessor(t, func(s *settings.Settings) {
 		s.BlockAssembly.MaxQueueItems = 100
 		s.BlockAssembly.QueueFullWaitTimeout = 0
-		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 	}, stp)
 
 	_, err := ba.AddTxBatch(context.Background(), batchReq(1))
@@ -102,7 +109,6 @@ func TestAddTxBatch_DisabledShortCircuits(t *testing.T) {
 		s.BlockAssembly.Disabled = true
 		s.BlockAssembly.MaxQueueItems = 1
 		s.BlockAssembly.QueueFullWaitTimeout = 0
-		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 	}, stp)
 
 	shedBefore := promtestutil.ToFloat64(prometheusBlockAssemblyQueueShed)
@@ -131,7 +137,6 @@ func TestAddTxBatch_WaitThenSucceeds(t *testing.T) {
 	ba := baWithProcessor(t, func(s *settings.Settings) {
 		s.BlockAssembly.MaxQueueItems = 100
 		s.BlockAssembly.QueueFullWaitTimeout = 500 * time.Millisecond
-		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 	}, stp)
 
 	resp, err := ba.AddTxBatch(context.Background(), batchReq(1))
@@ -151,7 +156,6 @@ func TestAddTxBatch_ReturnsOnContextDone(t *testing.T) {
 	ba := baWithProcessor(t, func(s *settings.Settings) {
 		s.BlockAssembly.MaxQueueItems = 100
 		s.BlockAssembly.QueueFullWaitTimeout = 10 * time.Second
-		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 	}, stp)
 
 	shedBefore := promtestutil.ToFloat64(prometheusBlockAssemblyQueueShed)
@@ -198,7 +202,6 @@ func newBoundedRealServer(t *testing.T, maxItems int64, wait time.Duration, send
 	common := testutil.NewCommonTestSetup(t)
 	common.Settings.BlockAssembly.MaxQueueItems = maxItems
 	common.Settings.BlockAssembly.QueueFullWaitTimeout = wait
-	common.Settings.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
 
 	// The queue clamps a cap below one full drain pass (maxBatchesPerIteration x
 	// sendBatchSize) upward, so a test wanting a small enforced cap has to shrink the
@@ -273,7 +276,10 @@ func TestIngest_ShedIsNotCountedAsAdded(t *testing.T) {
 			txid := make([]byte, 32)
 			txid[0] = 0xAA
 
-			_, err := s.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100})
+			noParents, err := (&subtreepkg.TxInpoints{}).Serialize()
+			require.NoError(t, err)
+
+			_, err = s.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: noParents})
 
 			return err
 		})
@@ -639,4 +645,32 @@ func TestNewHeldLimitShedError(t *testing.T) {
 	require.Contains(t, shed.Error(), "holds 65 transactions in memory, limit 64")
 	require.True(t, IsHeldLimitShed(errors.UnwrapGRPC(errors.WrapGRPC(shed))), "and it survives the gRPC hop")
 	require.False(t, errors.Is(shed, errors.ErrServiceUnavailable), "a retry layer must not take it for a transient fault")
+}
+
+// A batch the queue admits only on a retry keeps its lane positions: each attempt offers the same
+// positions, at utxostore_laneMigration shadow.
+func TestAddTxBatch_RetryKeepsLanePositions(t *testing.T) {
+	positions := []uint64{lane.Pack(1, 5), lane.Pack(1, 6)}
+
+	stp := &subtreeprocessor.MockSubtreeProcessor{}
+	stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, positions, false).Return(subtreeprocessor.RefusedQueue).Once()
+	stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, positions, false).Return(subtreeprocessor.Admitted).Once()
+	stp.On("QueueLength").Return(int64(150)).Maybe()
+	stp.On("QueueMaxItems").Return(int64(100)).Maybe()
+
+	ba := baWithProcessor(t, func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		s.BlockAssembly.MaxQueueItems = 100
+		s.BlockAssembly.QueueFullWaitTimeout = 500 * time.Millisecond
+	}, stp)
+
+	req := columnarReq(2)
+	req.LanePositions = positions
+
+	resp, err := ba.AddTxBatchColumnar(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, resp.Ok)
+
+	stp.AssertNumberOfCalls(t, "AddPositionedBatchBounded", 2)
+	stp.AssertNotCalled(t, "AddBatchBounded", mock.Anything, mock.Anything, mock.Anything)
 }

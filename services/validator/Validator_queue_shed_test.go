@@ -425,7 +425,7 @@ func (f *recoveryBAStore) ResetBlockAssembly(_ context.Context) error {
 
 var _ blockassembly.Store = (*recoveryBAStore)(nil)
 
-func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints) (bool, error) {
+func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, _ uint64) (bool, error) {
 	if f.onStore != nil {
 		f.onStoreOnce.Do(f.onStore)
 	}
@@ -1077,9 +1077,12 @@ func TestValidate_ExistingTxHandling(t *testing.T) {
 		initPrometheusMetrics()
 
 		observedBefore := testutil.ToFloat64(prometheusValidatorExistingTxLockedUnmined)
+		existingBefore := testutil.ToFloat64(prometheusValidatorExistingTx)
 
 		_, err = v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true))
 		require.NoError(t, err, "the contract is unchanged: the resubmit still returns success")
+		require.Equal(t, existingBefore+1, testutil.ToFloat64(prometheusValidatorExistingTx),
+			"a transaction the store already holds is counted as skipped")
 		require.Equal(t, 0, baStore.calls, "the resubmit must not re-drive the handoff")
 		require.Equal(t, 0, spy.unlockCalls, "the resubmit must not mutate lock state")
 
@@ -2662,6 +2665,10 @@ func TestValidate_FailedRecoveryResetIsRetried(t *testing.T) {
 		"a failed reset puts the ids back and the check runs again")
 }
 
+// atLimitGate returns a gate that reports block assembly at its in-memory limit for the whole test.
+// Its clock is frozen and no background poller runs. On the real clock the reading would go stale
+// 25 ms after observe (5 polls of 5 ms), and a test that builds a server or a Kafka message first
+// can take longer than that under load, so the gate would stop shedding.
 func atLimitGate(t *testing.T) *heldLimitGate {
 	t.Helper()
 
@@ -2670,6 +2677,11 @@ func atLimitGate(t *testing.T) *heldLimitGate {
 
 	gate := newHeldLimitGate(t.Context(), testBackpressureConfig(), reader)
 	t.Cleanup(gate.stop)
+
+	gate.once.Do(func() {}) // the clock is frozen, so a poller has nothing to add
+
+	frozen := time.Now()
+	gate.now = func() time.Time { return frozen }
 
 	stats, err := reader.GetBlockAssemblyQueueStats(t.Context())
 	require.NoError(t, err)
