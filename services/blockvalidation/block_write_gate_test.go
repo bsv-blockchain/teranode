@@ -202,6 +202,77 @@ func TestBlockWriteGate(t *testing.T) {
 			},
 		},
 		{
+			name: "tryAcquire takes a free gate and refuses a held one without waiting",
+			run: func(t *testing.T, gate *blockWriteGate) {
+				var waits atomic.Int32
+				gate.onWait = func(chainhash.Hash) { waits.Add(1) }
+
+				first, ok := gate.tryAcquire(hashA)
+				require.True(t, ok)
+				require.NotNil(t, first)
+
+				second, ok := gate.tryAcquire(hashA)
+				require.False(t, ok, "a held gate was taken twice")
+				require.Nil(t, second)
+				require.Zero(t, waits.Load(), "tryAcquire never waits")
+
+				gate.mu.Lock()
+				require.Equal(t, 1, gate.entries[hashA].refs, "a refused caller keeps no reference")
+				gate.mu.Unlock()
+
+				first()
+				require.Zero(t, gateEntryCount(gate))
+
+				again, ok := gate.tryAcquire(hashA)
+				require.True(t, ok, "the gate is free after the release")
+				again()
+				require.Zero(t, gateEntryCount(gate))
+			},
+		},
+		{
+			name: "waitFree returns once the holder releases, leaves the gate free, and stops on cancel",
+			run: func(t *testing.T, gate *blockWriteGate) {
+				waiting := make(chan struct{}, 2)
+				gate.onWait = func(chainhash.Hash) { waiting <- struct{}{} }
+
+				holder, err := gate.acquire(context.Background(), hashA)
+				require.NoError(t, err)
+
+				freed := make(chan error, 1)
+				go func() { freed <- gate.waitFree(context.Background(), hashA) }()
+
+				gateAwait(t, waiting, "waitFree to find the gate held")
+
+				select {
+				case err = <-freed:
+					require.FailNow(t, "waitFree returned while the gate was held", "error: %v", err)
+				case <-time.After(gateNoEventWindow):
+				}
+
+				holder()
+
+				select {
+				case err = <-freed:
+				case <-time.After(gateHangGuard):
+					require.FailNow(t, "waitFree never returned after the release")
+				}
+
+				require.NoError(t, err)
+				require.Zero(t, gateEntryCount(gate), "waitFree leaves the gate free")
+
+				holder, err = gate.acquire(context.Background(), hashA)
+				require.NoError(t, err)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				gate.onWait = func(chainhash.Hash) { cancel() }
+
+				require.ErrorIs(t, gate.waitFree(ctx, hashA), context.Canceled)
+
+				holder()
+				require.Zero(t, gateEntryCount(gate))
+			},
+		},
+		{
 			name: "onWait fires only on contention",
 			run: func(t *testing.T, gate *blockWriteGate) {
 				var waits atomic.Int32

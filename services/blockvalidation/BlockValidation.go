@@ -1069,6 +1069,17 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 	default:
 	}
 
+	// Another validation of the block holds its write gate, so reValidateBlock wrote nothing. Wait
+	// for the gate off the worker and queue the block again, without spending a retry.
+	var gateBusy *blockWriteGateBusyError
+	if !blockData.useFullValidation && errors.As(err, &gateBusy) {
+		u.logger.Infof("[BlockValidation:start][%s] another validation of this block holds its write gate, revalidating once it is free", blockData.block.String())
+
+		go u.requeueRevalidationWhenGateFree(ctx, blockData)
+
+		return
+	}
+
 	// reValidateBlock found the parent not mined yet, so it read nothing and has no verdict. Check
 	// again after a delay, from a goroutine, so the worker goes straight back to the channel. This
 	// does not spend the ordinary retry budget below, which re-queues at once.
@@ -1124,6 +1135,17 @@ func (u *BlockValidation) requeueRevalidationAfter(ctx context.Context, blockDat
 	case u.revalidateBlockChan <- blockData:
 	case <-ctx.Done():
 	}
+}
+
+// requeueRevalidationWhenGateFree puts blockData back on revalidateBlockChan once no validation
+// holds the block's write gate. It runs in its own goroutine, never on the worker, and stops at
+// shutdown.
+func (u *BlockValidation) requeueRevalidationWhenGateFree(ctx context.Context, blockData revalidateBlockData) {
+	if err := u.writeGate.waitFree(ctx, *blockData.block.Hash()); err != nil {
+		return
+	}
+
+	u.requeueRevalidationAfter(ctx, blockData, 0)
 }
 
 // processBlockMinedNotSet enqueues every block the blockchain reports as still needing
@@ -4260,10 +4282,12 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 	}
 
 	// The subtree pass writes the block's records, so it takes the block's write gate like quick
-	// and full validation do (blockWriteGate).
-	release, err := u.writeGate.acquire(ctx, *blockData.block.Hash())
-	if err != nil {
-		return errors.NewServiceError("[reValidateBlock][%s] stopped waiting for another validation of this block", blockData.block.Hash().String(), err)
+	// and full validation do (blockWriteGate). It does not wait for it: another validation can hold
+	// it for minutes, and this is the single revalidation worker. processRevalidation queues the
+	// block again once the gate is free.
+	release, acquired := u.writeGate.tryAcquire(*blockData.block.Hash())
+	if !acquired {
+		return &blockWriteGateBusyError{}
 	}
 
 	defer release()

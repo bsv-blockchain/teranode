@@ -28,6 +28,14 @@ type blockWriteGate struct {
 	onWait func(hash chainhash.Hash)
 }
 
+// blockWriteGateBusyError is returned by a caller that does not wait for the gate, such as the
+// revalidation worker, when another validation of the block holds it.
+type blockWriteGateBusyError struct{}
+
+func (*blockWriteGateBusyError) Error() string {
+	return "another validation of this block holds its write gate"
+}
+
 type blockWriteGateEntry struct {
 	held chan struct{}
 	refs int
@@ -36,19 +44,9 @@ type blockWriteGateEntry struct {
 // acquire waits until no other caller holds the gate for hash, or ctx ends. The release it
 // returns must be called exactly once.
 func (g *blockWriteGate) acquire(ctx context.Context, hash chainhash.Hash) (release func(), err error) {
+	entry := g.ref(hash)
+
 	g.mu.Lock()
-
-	if g.entries == nil {
-		g.entries = make(map[chainhash.Hash]*blockWriteGateEntry)
-	}
-
-	entry := g.entries[hash]
-	if entry == nil {
-		entry = &blockWriteGateEntry{held: make(chan struct{}, 1)}
-		g.entries[hash] = entry
-	}
-
-	entry.refs++
 	onWait := g.onWait
 	g.mu.Unlock()
 
@@ -72,6 +70,57 @@ func (g *blockWriteGate) acquire(ctx context.Context, hash chainhash.Hash) (rele
 		<-entry.held
 		g.drop(hash, entry)
 	}, nil
+}
+
+// tryAcquire takes the gate for hash only if no other caller holds it. ok is false when another
+// caller holds it, and then release is nil.
+func (g *blockWriteGate) tryAcquire(hash chainhash.Hash) (release func(), ok bool) {
+	entry := g.ref(hash)
+
+	select {
+	case entry.held <- struct{}{}:
+		return func() {
+			<-entry.held
+			g.drop(hash, entry)
+		}, true
+	default:
+		g.drop(hash, entry)
+
+		return nil, false
+	}
+}
+
+// waitFree waits until no caller holds the gate for hash, or ctx ends. It leaves the gate free,
+// so another caller can take it before the waiter acts.
+func (g *blockWriteGate) waitFree(ctx context.Context, hash chainhash.Hash) error {
+	release, err := g.acquire(ctx, hash)
+	if err != nil {
+		return err
+	}
+
+	release()
+
+	return nil
+}
+
+// ref returns hash's entry, created if needed, with one more reference that drop gives back.
+func (g *blockWriteGate) ref(hash chainhash.Hash) *blockWriteGateEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.entries == nil {
+		g.entries = make(map[chainhash.Hash]*blockWriteGateEntry)
+	}
+
+	entry := g.entries[hash]
+	if entry == nil {
+		entry = &blockWriteGateEntry{held: make(chan struct{}, 1)}
+		g.entries[hash] = entry
+	}
+
+	entry.refs++
+
+	return entry
 }
 
 func (g *blockWriteGate) drop(hash chainhash.Hash, entry *blockWriteGateEntry) {
