@@ -84,17 +84,27 @@ func TestLaneServicesWanted(t *testing.T) {
 }
 
 // startServices sets whether the process's UTXO store takes a lane lease before it starts anything:
-// a validator process takes one and an asset process does not.
+// a validator process takes one, legacy only with a local validator, and asset or the pruner none.
 func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 	for _, c := range []struct {
 		service   string
+		local     bool
 		wantLease bool
-	}{{serviceValidatorFormal, true}, {serviceAssetFormal, false}} {
+	}{
+		{serviceValidatorFormal, false, true},
+		{serviceAssetFormal, true, false},
+		{servicePrunerFormal, true, false},
+		{serviceLegacyFormal, true, true},
+		{serviceLegacyFormal, false, false},
+	} {
 		d := &Daemon{daemonStores: &Stores{skipLaneLease: c.wantLease}, loggerFactory: func(string) ulogger.Logger { return ulogger.TestLogger{} }}
 
+		appSettings := settings.NewSettings()
+		appSettings.Validator.UseLocalValidator = c.local
+
 		args := []string{"-all=0", "-help=1", "-" + strings.ToLower(c.service) + "=1"}
-		require.NoError(t, d.startServices(context.Background(), ulogger.TestLogger{}, settings.NewSettings(), nil, args, nil))
-		require.Equal(t, !c.wantLease, d.daemonStores.skipLaneLease, c.service)
+		require.NoError(t, d.startServices(context.Background(), ulogger.TestLogger{}, appSettings, nil, args, nil))
+		require.Equal(t, !c.wantLease, d.daemonStores.skipLaneLease, "%s, local validator %t", c.service, c.local)
 	}
 }
 
