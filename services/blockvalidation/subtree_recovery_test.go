@@ -60,7 +60,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		stored        bool
 		replaced      bool
 		alwaysReplace bool
-		wantErr       bool
+		// validatedPadded keeps the subtree data and stores the padded list as the validated
+		// FileTypeSubtree, on a block whose every transaction has a record.
+		validatedPadded bool
+		wantErr         bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
 		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
@@ -74,21 +77,29 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
 		{name: "a stored list with the last node repeated is dropped and fetched again", peers: []*p2p.PeerInfo{good}, stored: true},
 		{name: "a list replaced after recovery stores it is dropped and fetched again", peers: []*p2p.PeerInfo{good}, replaced: true},
+		{name: "a validated list with the wrong nodes is left in place and used", peers: []*p2p.PeerInfo{good}, validatedPadded: true},
 		{name: "a list replaced after every fetch stops after the last fetch", peers: []*p2p.PeerInfo{good}, replaced: true, alwaysReplace: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newSetMinedFixture(t, 10, 2)
+			unspendable := 2
+			if tt.validatedPadded {
+				unspendable = 0
+			}
+
+			f := newSetMinedFixture(t, 10, unspendable)
 			subtreeHash := f.subtree.RootHash()
 
 			subtreeData, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 			require.NoError(t, err)
 
 			// The pruner took both files by height.
-			require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
-			require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData))
+			if !tt.validatedPadded {
+				require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
+				require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData))
+			}
 
 			nodes := make([]byte, 0, len(f.subtree.Nodes)*chainhash.HashSize)
 			for _, node := range f.subtree.Nodes {
@@ -110,7 +121,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			var paddedBytes []byte
 
-			if tt.stored || tt.replaced {
+			if tt.stored || tt.replaced || tt.validatedPadded {
 				paddedList, parseErr := subtreepkg.NewIncompleteTreeByLeafCount(len(repeated) / chainhash.HashSize)
 				require.NoError(t, parseErr)
 				require.NoError(t, paddedList.AddCoinbaseNode())
@@ -128,6 +139,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			if tt.stored {
 				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, paddedBytes))
+			}
+
+			if tt.validatedPadded {
+				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtree, paddedBytes, options.WithAllowOverwrite(true)))
 			}
 
 			httpmock.ActivateNonDefault(util.HTTPClient())
@@ -194,6 +209,18 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				require.False(t, mined)
 				require.LessOrEqual(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", goodURL, subtreeHash)], maxSubtreeRecoveries, "one attempt fetches at most maxSubtreeRecoveries times")
 				require.False(t, stored, "a list with the wrong root or nodes is not left behind")
+
+				return
+			}
+
+			if tt.validatedPadded {
+				require.NoError(t, err)
+				require.True(t, mined)
+
+				validated, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+				require.NoError(t, existsErr)
+				require.True(t, validated, "a validated subtree file is never deleted")
+				require.Zero(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", goodURL, subtreeHash)], "no peer is asked for a validated subtree")
 
 				return
 			}

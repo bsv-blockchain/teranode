@@ -125,28 +125,51 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 		}
 	}
 
-	// Each candidate is tried alone, so one whose record does exist is tagged and reports its real
-	// block ids to the double-spend check. Only a record that is really missing is accepted, and it
-	// reports this block, as quick validation's own path would have left it.
-	accepted := 0
-
-	for _, hash := range candidates {
-		ids, oneErr := s.store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, info)
-
-		switch {
-		case oneErr == nil:
-			result[*hash] = ids[*hash]
-		case errors.Is(oneErr, errors.ErrTxNotFound):
-			result[*hash] = []uint32{info.BlockID}
-			accepted++
-		default:
-			return result, oneErr
-		}
+	accepted, err := s.markCandidates(ctx, candidates, info, result)
+	if err != nil {
+		return result, err
 	}
 
 	s.bv.logger.Infof("[setTxMined][%s] subtree %d: accepted %d missing records of transactions with no spendable output, which quick validation does not store", s.block.Hash().String(), info.SubtreeIdx, accepted)
 
 	return result, nil
+}
+
+// markCandidates sends candidates as one batch and, while a batch fails with a missing record,
+// halves it, so a candidate whose record exists is tagged and reports its real block ids to the
+// double-spend check. A single candidate whose record is missing is accepted and reports this
+// block, as quick validation's own path would have left it. It returns how many it accepted. With m
+// of n candidates missing it makes about 2m·log2(n) calls, and at most 2n-1 when all are missing.
+func (s *skippedRecordStore) markCandidates(ctx context.Context, candidates []*chainhash.Hash, info utxo.MinedBlockInfo, result map[chainhash.Hash][]uint32) (int, error) {
+	ids, err := s.store.SetMinedMulti(ctx, candidates, info)
+	if err == nil {
+		for _, hash := range candidates {
+			result[*hash] = ids[*hash]
+		}
+
+		return 0, nil
+	}
+
+	if !errors.Is(err, errors.ErrTxNotFound) {
+		return 0, err
+	}
+
+	if len(candidates) == 1 {
+		result[*candidates[0]] = []uint32{info.BlockID}
+
+		return 1, nil
+	}
+
+	half := len(candidates) / 2
+
+	first, err := s.markCandidates(ctx, candidates[:half], info, result)
+	if err != nil {
+		return first, err
+	}
+
+	second, err := s.markCandidates(ctx, candidates[half:], info, result)
+
+	return first + second, err
 }
 
 // skippableIn returns the transactions of the block's subtree subtreeIdx that quick validation

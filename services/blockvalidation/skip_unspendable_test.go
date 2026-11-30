@@ -253,8 +253,10 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 
 	t.Run("a resend answered with no map does not panic", func(t *testing.T) {
 		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
-			if len(batch) == len(hashes) || (len(batch) == 1 && *batch[0] == missing) {
-				return nil, errors.NewTxNotFoundError("transaction not found")
+			for _, h := range batch {
+				if *h == missing {
+					return nil, errors.NewTxNotFoundError("transaction not found")
+				}
 			}
 
 			return nil, nil
@@ -263,6 +265,40 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
 		require.NoError(t, err)
 		require.Equal(t, []uint32{blockID}, result[missing])
+	})
+
+	t.Run("candidates with records are marked in halving batches, not one call each", func(t *testing.T) {
+		many := newSetMinedFixture(t, 4, 32)
+		many.block.SubtreeSlices = []*subtreepkg.Subtree{many.subtree}
+
+		all := make([]*chainhash.Hash, 0, len(many.subtree.Nodes)-1)
+		for i := 1; i < len(many.subtree.Nodes); i++ {
+			all = append(all, &many.subtree.Nodes[i].Hash)
+		}
+
+		gone := *many.unspendable[5].TxIDChainHash()
+		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			out := make(map[chainhash.Hash][]uint32, len(batch))
+
+			for _, h := range batch {
+				if *h == gone {
+					return nil, errors.NewTxNotFoundError("transaction not found: %s", h)
+				}
+
+				out[*h] = []uint32{7}
+			}
+
+			return out, nil
+		}}
+
+		result, err := (&skippedRecordStore{store: store, bv: many.bv, block: many.block}).SetMinedMulti(ctx, all, info)
+		require.NoError(t, err)
+		require.Len(t, result, len(all))
+		require.Equal(t, []uint32{blockID}, result[gone])
+		require.Equal(t, []uint32{7}, result[*many.unspendable[6].TxIDChainHash()])
+
+		// The first batch, the resend without candidates, then one halving path of 32 candidates.
+		require.LessOrEqual(t, len(store.calls), 2+1+2*5, "one missing record of 32 costs a halving path, not 32 calls")
 	})
 
 	t.Run("a subtree whose data cannot be read is read once per attempt", func(t *testing.T) {
