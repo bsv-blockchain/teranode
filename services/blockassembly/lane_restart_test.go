@@ -758,6 +758,77 @@ func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 	require.Zero(t, res.stats.Records, "no seeded record is read")
 }
 
+// A chain started at genesis gives its first lease a grant at height 0, used until it is used up. After
+// that lease closes, a record it took above the cap is read and kept, not capped.
+func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
+	ctx := context.Background()
+
+	bcURL, err := url.Parse("sqlitememory://")
+	require.NoError(t, err)
+
+	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, bcURL, laneShadowSettings(t))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = bc.Close(context.Background()) })
+
+	id, g, _, err := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: "validator@test", Height: 0, GrantMin: 100, CloseAfter: time.Minute})
+	require.NoError(t, err)
+
+	_, err = bc.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First})
+	require.NoError(t, err)
+
+	_, err = bc.GetDB().ExecContext(ctx, `UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, time.Now().Add(-24*time.Hour).UTC(), int(g.Lane))
+	require.NoError(t, err)
+
+	capAt := time.Now().Add(-time.Hour)
+	taken := time.Now().Add(-30 * time.Minute)
+
+	window := &timedLaneWindow{}
+	window.add(taken, utxo.LaneWindowRecord{Hash: laneTestHash(2), LanePosition: lane.Pack(g.Lane, g.First), CreatedAt: taken.UnixMilli()})
+
+	idx := laneTestIndex(t)
+	deps := laneRestartDeps{
+		logger:    ulogger.TestLogger{},
+		window:    window,
+		retention: 144,
+		grants:    bc.LaneCapGrants,
+		capTime:   func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) { return capAt, nil },
+		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+			return idx.Snapshot().ViewOfIDs(ids)
+		},
+	}
+
+	today := &laneRestartToday{target: laneTestHash(1010), targetHeight: 1010, ids: laneTestIDs(900, 1010), started: time.Now()}
+	today.expect(0)
+
+	res := runLaneRestartDryRun(ctx, deps, today)
+	require.Equal(t, laneRunDone, res.outcome)
+	require.Equal(t, map[string]uint64{laneRecKeep: 1}, res.records, "the record is read and kept, not capped")
+}
+
+// timedLaneWindow is a window reader that keeps, as Aerospike does, every record last updated at or
+// after the window's start less its margin.
+type timedLaneWindow struct {
+	records []utxo.LaneWindowRecord
+	updated []time.Time
+}
+
+func (w *timedLaneWindow) add(updated time.Time, rec utxo.LaneWindowRecord) {
+	w.records, w.updated = append(w.records, rec), append(w.updated, updated)
+}
+
+func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	var read []utxo.LaneWindowRecord
+
+	for i, rec := range w.records {
+		if !w.updated[i].Before(win.From.Add(-win.Margin)) {
+			read = append(read, rec)
+		}
+	}
+
+	return utxo.LaneWindowStats{Records: uint64(len(read))}, fn(read)
+}
+
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
 type laneRestartViewSource struct{ header *model.BlockHeader }
 

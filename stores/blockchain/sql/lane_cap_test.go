@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -178,6 +179,26 @@ func TestLaneCapGrants(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	// A chain started at genesis gives its first lease a grant at height 0. Once that lease closes, the
+	// lane is still returned and caps nothing, so its records are read rather than capped.
+	runLaneHandoutTests(t, "a closed lease's grant at height 0", func(t *testing.T, s *SQL) {
+		open := leaseOpen("validator")
+		open.Height = 0
+
+		id, g, _, err := s.OpenLaneLease(context.Background(), open)
+		require.NoError(t, err)
+
+		_, err = s.ReleaseLaneLease(context.Background(), options.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First + 10})
+		require.NoError(t, err)
+
+		got, err := s.LaneCapGrants(context.Background(), 100)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, g.Lane, got[0].Lane)
+		require.Equal(t, lane.FirstPosition, got[0].First, "one grant caps nothing")
+		require.Zero(t, got[0].Height)
 	})
 
 	// A hand-out row whose values do not fit is refused, not passed on.
