@@ -9158,6 +9158,11 @@
 <td>1 while the backpressure controller has the tx Kafka consumer paused, 0 otherwise</td>
 </tr>
 <tr>
+<td><code>teranode_validator_kafka_checkpoint_paused</code></td>
+<td>Gauge</td>
+<td>1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise</td>
+</tr>
+<tr>
 <td><code>teranode_validator_kafka_backpressure_pause_total</code></td>
 <td>Counter</td>
 <td>Number of pause transitions made by the backpressure controller</td>
