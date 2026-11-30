@@ -711,6 +711,13 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 			},
 		},
 		{
+			name:          "a record whose read-back outlasts its deadline is still taken out of block assembly",
+			store:         func(s utxostore.Store) utxostore.Store { return &failingStore{Store: s, readBackWaits: true} },
+			recordTimeout: 10 * time.Millisecond,
+			wantHealed:    1,
+			wantRemovals:  []string{"stale"},
+		},
+		{
 			name:          "a delete that waits past its deadline is counted as failed",
 			store:         func(s utxostore.Store) utxostore.Store { return &failingStore{Store: s, deleteWaits: true} },
 			recordTimeout: 10 * time.Millisecond,
@@ -747,7 +754,9 @@ func TestHealStaleUnminedRecords_Failures(t *testing.T) {
 
 			mockBlockAssembly := blockassembly.NewMock()
 			for _, name := range tt.wantRemovals {
-				mockBlockAssembly.On("RemoveTx", mock.Anything, w.txs[name].TxIDChainHash()).Return(tt.removeTxErr).Once()
+				// Block assembly is told under a live context, even once the record's deadline has passed.
+				liveCtx := mock.MatchedBy(func(ctx context.Context) bool { return ctx.Err() == nil })
+				mockBlockAssembly.On("RemoveTx", liveCtx, w.txs[name].TxIDChainHash()).Return(tt.removeTxErr).Once()
 			}
 
 			t.Cleanup(func() { mockBlockAssembly.AssertExpectations(t) })
@@ -781,6 +790,9 @@ type failingStore struct {
 
 	// readBackErr fails the read-back after the delete, the read that names one field.
 	readBackErr error
+
+	// readBackWaits makes the read-back answer only once its context has ended.
+	readBackWaits bool
 }
 
 func (s *failingStore) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error {
@@ -812,6 +824,12 @@ func (s *failingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...field
 
 	if s.readBackErr != nil && len(f) == 1 {
 		return nil, s.readBackErr
+	}
+
+	if s.readBackWaits && len(f) == 1 {
+		<-ctx.Done()
+
+		return s.Store.Get(context.WithoutCancel(ctx), hash, f...)
 	}
 
 	return s.Store.Get(ctx, hash, f...)
