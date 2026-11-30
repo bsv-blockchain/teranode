@@ -366,28 +366,36 @@ func TestForkLostDelta_NotProbedWhenTheMemoryGateFails(t *testing.T) {
 	require.Nil(t, competitor.lostDelta(f.block, competitor.txMap, 2))
 }
 
-// The gate charges the probe's peak, not its kept result: computeReorgDelta holds the per-subtree D1 slices
-// and the combined one at once, so a room for the kept delta alone is not enough.
+// The gate charges append capacity and both copies of D2 while the probe runs, not only the
+// exact-sized D1 copies or the kept result.
 func TestReorgScenario_ForkLostDeltaMemoryGateChargesThePeakOfTheDelta(t *testing.T) {
-	f := newForkFixture(t)
-	lost := f.child(t, model.GenesisBlockHeader.Hash())
-	f.serveTip(lost)
+	for _, tc := range []struct {
+		name   string
+		budget func(uint64) uint64
+	}{
+		{"kept result", func(n uint64) uint64 { return n*56 + 8*32 }},
+		{"D1 append capacity", func(n uint64) uint64 { return 2*n*56 + 4*8*32 }},
+		{"D2 append and flat copies", func(n uint64) uint64 { return 3*n*56 + 8*32 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			lost := f.child(t, model.GenesisBlockHeader.Hash())
+			f.serveTip(lost)
 
-	// the budget holds the delta once and not twice
-	kept := lost.TransactionCount*forkLostNodeBytes + 8*32 + f.stp.TxCount()*fastPathBytesPerPending
+			budget := tc.budget(lost.TransactionCount) + f.stp.TxCount()*fastPathBytesPerPending
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return 0, int64(budget/3*4 + 8) }
+			t.Cleanup(func() { reorgMemoryStats = old })
 
-	old := reorgMemoryStats
-	reorgMemoryStats = func() (uint64, int64) { return 0, int64(kept/3*4 + 8) }
+			f.stp.PrepareBlock(f.block)
 
-	defer func() { reorgMemoryStats = old }()
-
-	f.stp.PrepareBlock(f.block)
-
-	competitor := waitForkDone(t, f.stp, 1)[0]
-	require.NoError(t, competitor.err)
-	waitLostDelta(t, competitor.lost)
-	require.False(t, competitor.lost.ready())
-	require.ErrorContains(t, competitor.lost.err, "not enough memory")
+			competitor := waitForkDone(t, f.stp, 1)[0]
+			require.NoError(t, competitor.err)
+			waitLostDelta(t, competitor.lost)
+			require.False(t, competitor.lost.ready())
+			require.ErrorContains(t, competitor.lost.err, "not enough memory")
+		})
+	}
 }
 
 // debugLogger records Debugf lines; everything else is dropped as by TestLogger.

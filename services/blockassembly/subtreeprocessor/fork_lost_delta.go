@@ -127,10 +127,10 @@ const forkLostNodeBytes = 32 + 3*8
 func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkPrepared, lost *model.Block) error {
 	l := e.lost
 
-	// worst case: every node of the lost block is D1 (a node with its position), and every hash of the
-	// competitor is D2. D1 is charged twice: computeReorgDelta holds the per-subtree slices, with the spare
-	// capacity of their appends, while it allocates the combined one.
-	if !stp.forkSetFits(2*lost.TransactionCount*forkLostNodeBytes + e.txCount*32) {
+	// Worst case: every lost node is D1 and every competitor hash is D2. The per-subtree D1
+	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
+	// partition appends and their flat copy can each hold nearly twice their length.
+	if !stp.forkSetFits(3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
 		return errors.NewProcessingError("not enough memory to keep the lost block's delta")
 	}
 
