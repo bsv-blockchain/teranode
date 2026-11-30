@@ -535,6 +535,9 @@ type blockingRegistryClient struct {
 	blockchain.PeerRegistryClientI
 	enteredRegister chan string
 	releaseRegister chan struct{}
+	// failAfterApply names a peer whose RegisterPeer is applied but then
+	// reported as failed, as a client deadline can after the server applied it.
+	failAfterApply string
 }
 
 type stopBudgetCompensationRegistry struct {
@@ -566,7 +569,13 @@ func (c *stopBudgetCompensationRegistry) RemovePeer(ctx context.Context, peerID 
 func (c *blockingRegistryClient) RegisterPeer(ctx context.Context, info *blockchain.PeerInfo) error {
 	c.enteredRegister <- info.ID
 	<-c.releaseRegister
-	return c.PeerRegistryClientI.RegisterPeer(ctx, info)
+	if err := c.PeerRegistryClientI.RegisterPeer(ctx, info); err != nil {
+		return err
+	}
+	if info.ID == c.failAfterApply {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // TestPeerRegistryBatcher_ForgetDuringFlushDoesNotStickAssertState reproduces
@@ -1324,25 +1333,36 @@ func finishBlockedFlush(t *testing.T, blocking *blockingRegistryClient, flushDon
 // would reconcile it. The flush must notice the tombstone after its RPCs
 // return and issue a compensating RemovePeer.
 func TestPeerRegistryBatcher_RemovalDuringInFlightRegisterIsCompensated(t *testing.T) {
-	b, reg, local, blocking, victim, bystander, flushDone := startBlockedFlushPair(t)
+	// The gRPC handler ignores the request ctx, so a RegisterPeer that reports
+	// an error may still have been applied and needs the same compensation.
+	for name, registerErrs := range map[string]bool{"register succeeds": false, "register applied then errors": true} {
+		t.Run(name, func(t *testing.T) {
+			b, reg, local, blocking, victim, bystander, flushDone := startBlockedFlushPair(t)
+			if registerErrs {
+				blocking.failAfterApply = victim
+			}
 
-	// removePeer's sequence, racing the in-flight RegisterPeer.
-	b.forget(victim)
-	require.NoError(t, local.UpdateConnectionState(context.Background(), victim, false))
-	require.NoError(t, local.RemovePeer(context.Background(), victim))
+			// removePeer's sequence, racing the in-flight RegisterPeer.
+			b.forget(victim)
+			require.NoError(t, local.UpdateConnectionState(context.Background(), victim, false))
+			require.NoError(t, local.RemovePeer(context.Background(), victim))
 
-	finishBlockedFlush(t, blocking, flushDone)
+			finishBlockedFlush(t, blocking, flushDone)
 
-	_, ok := reg.Get(victim)
-	require.False(t, ok, "peer removed while its RegisterPeer was in flight must not be resurrected")
-	got, ok := reg.Get(bystander)
-	require.True(t, ok, "compensating removal must be scoped to the removed peer")
-	require.True(t, got.IsConnected)
+			_, ok := reg.Get(victim)
+			require.False(t, ok, "peer removed while its RegisterPeer was in flight must not be resurrected")
+			got, ok := reg.Get(bystander)
+			require.True(t, ok, "compensating removal must be scoped to the removed peer")
+			require.True(t, got.IsConnected)
 
-	b.mu.Lock()
-	_, asserted := b.lastAsserted[victim]
-	b.mu.Unlock()
-	require.False(t, asserted, "removed peer must not be recorded as asserted")
+			b.mu.Lock()
+			_, asserted := b.lastAsserted[victim]
+			_, pending := b.pending[victim]
+			b.mu.Unlock()
+			require.False(t, asserted, "removed peer must not be recorded as asserted")
+			require.False(t, pending, "removed peer must not be requeued")
+		})
+	}
 }
 
 // A peer that is forgotten and then re-enqueued inside the same cycle has a

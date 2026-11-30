@@ -484,6 +484,17 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 			if err := b.registry.RegisterPeer(ctx, info); err != nil {
 				rpcErrs++
 				b.requeue(peerID, u)
+				// An error does not prove the write was skipped: the registry's
+				// gRPC handler ignores the request ctx, so a deadline or
+				// transport error can follow an applied RegisterPeer. A
+				// removal that raced it needs the same compensation.
+				b.mu.Lock()
+				removedMidFlight := b.isRemovedLocked(peerID)
+				_, reenqueued := b.reenqueuedDuringFlush[peerID]
+				b.mu.Unlock()
+				if removedMidFlight && !reenqueued && !b.compensateRacedRemoval(ctx, peerID, callerCancelable) {
+					rpcErrs++
+				}
 				continue // registry ignores updates for unknown peers, retry next flush
 			}
 			st.registeredAt = now
@@ -562,16 +573,8 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 		// during the cycle: it re-registers next cycle anyway, and removing
 		// it now would also wipe any registry write another path (catchup
 		// penalties, sync coordinator peer info) made in the meantime.
-		if removedMidFlight && sendRegister && !reenqueued {
-			if err := b.compensateRemove(ctx, peerID, callerCancelable); err != nil {
-				rpcErrs++
-				b.logger.Warnf("[peerRegistryBatcher] compensating RemovePeer %s after mid-flush removal failed: %v", peerID, err)
-				if callerCancelable && ctx.Err() != nil {
-					go b.retryCompensatingRemove(ctx, peerID)
-				}
-			} else {
-				b.logger.Infof("[peerRegistryBatcher] removed peer %s again: its removal raced this cycle's RegisterPeer", peerID)
-			}
+		if removedMidFlight && sendRegister && !reenqueued && !b.compensateRacedRemoval(ctx, peerID, callerCancelable) {
+			rpcErrs++
 		}
 	}
 
@@ -586,12 +589,30 @@ func (b *peerRegistryBatcher) flushOnce(ctx context.Context) {
 	b.pruneAssertState()
 }
 
+// compensateRacedRemoval issues the compensating RemovePeer for a peer whose
+// forget() raced this cycle's RegisterPeer, logging the outcome and, when the
+// stop budget ran out, handing the removal to one bounded async retry.
+// Returns false when the RemovePeer failed.
+func (b *peerRegistryBatcher) compensateRacedRemoval(ctx context.Context, peerID string, callerCancelable bool) bool {
+	if err := b.compensateRemove(ctx, peerID, callerCancelable); err != nil {
+		b.logger.Warnf("[peerRegistryBatcher] compensating RemovePeer %s after mid-flush removal failed: %v", peerID, err)
+		if callerCancelable && ctx.Err() != nil {
+			go b.retryCompensatingRemove(ctx, peerID)
+		}
+		return false
+	}
+	b.logger.Infof("[peerRegistryBatcher] removed peer %s again: its removal raced this cycle's RegisterPeer", peerID)
+	return true
+}
+
 // compensateRemove re-issues RemovePeer for a peer whose forget() raced this
-// cycle's RegisterPeer. Ordering is what makes it correct: the RegisterPeer
-// has returned, so the registry has applied it, and this RemovePeer is
-// therefore ordered after it regardless of how removePeer's own RemovePeer
-// interleaved. A final stop flush honors its caller's budget. A periodic flush
-// can use a detached budget to avoid leaving the peer registered.
+// cycle's RegisterPeer. Ordering is what makes it correct when RegisterPeer
+// succeeded: the registry has applied it, so this RemovePeer is ordered after
+// it regardless of how removePeer's own RemovePeer interleaved. After a failed
+// RegisterPeer it is best effort: a write the server applies only after the
+// client gave up can still land after this removal. A final stop flush honors
+// its caller's budget. A periodic flush can use a detached budget to avoid
+// leaving the peer registered.
 func (b *peerRegistryBatcher) compensateRemove(ctx context.Context, peerID string, callerCancelable bool) error {
 	if dl, ok := ctx.Deadline(); !callerCancelable && (!ok || time.Until(dl) < registryCompensateTimeout) {
 		var cancel context.CancelFunc
