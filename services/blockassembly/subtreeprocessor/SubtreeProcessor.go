@@ -242,6 +242,10 @@ type SubtreeProcessor struct {
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
 	strandedHeld []chainhash.Hash
 
+	// txEraDropHook runs when the dequeue keeps a transaction out for its validated height.
+	// See SetTxEraDropHook.
+	txEraDropHook atomic.Pointer[func()]
+
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
 	// of them mined stays out. See recent_mined_sets.go.

@@ -189,6 +189,10 @@ type BlockAssembly struct {
 	// subtree validation evicts them from its txmeta cache. Nil when the txmeta
 	// topic is not configured. Started in Start, stopped in Stop.
 	txMetaProducer kafka.KafkaAsyncProducerI
+
+	// txRechecker rechecks transactions kept out for the height they were validated at; nil
+	// leaves them out. See WithTxRechecker.
+	txRechecker TxRechecker
 }
 
 // Option configures optional dependencies of the BlockAssembly service.
@@ -409,7 +413,7 @@ func (ba *BlockAssembly) Init(ctx context.Context) (err error) {
 	// nil when no txmeta producer is configured, which disables eviction publishing
 	txMetaEvictor := subtreeprocessor.NewTxMetaEvictor(ba.logger, ba.txMetaProducer)
 
-	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees)}
+	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees), withTxRechecker(ba.txRechecker)}
 
 	// one set, written by the store workers and read by the subtree processor
 	if ba.settings.BlockAssembly.StoredPrefixTemplate {

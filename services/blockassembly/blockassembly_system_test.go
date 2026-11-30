@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -857,11 +858,17 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 		sequential      bool
 		diskSort        bool
 		rulesMovedFirst bool
+		// recheck wires a TxRechecker: nil leaves block assembly without one.
+		recheck error
+		wired   bool
 	}{
 		{name: "batched reload"},
 		{name: "sequential reload", sequential: true},
 		{name: "disk-sort reload", diskSort: true},
 		{name: "rules moved before the block", rulesMovedFirst: true},
+		{name: "rechecked, valid under the new rules", wired: true},
+		{name: "rechecked on the disk-sort reload", diskSort: true, wired: true},
+		{name: "rechecked, invalid under the new rules", wired: true, recheck: errors.NewTxInvalidError("invalid under the new rules")},
 	}
 
 	for _, tt := range tests {
@@ -876,6 +883,22 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 
 			if tt.sequential {
 				ba.settings.BlockAssembly.UnminedLoadingBatchSize = 0
+			}
+
+			var (
+				recheckedMu sync.Mutex
+				rechecked   = map[chainhash.Hash]uint32{}
+			)
+
+			if tt.wired {
+				ba.blockAssembler.txRechecker = func(_ context.Context, hash chainhash.Hash, blockHeight uint32) error {
+					recheckedMu.Lock()
+					defer recheckedMu.Unlock()
+
+					rechecked[hash] = blockHeight
+
+					return tt.recheck
+				}
 			}
 
 			if tt.diskSort {
@@ -944,7 +967,21 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 			require.Eventually(t, func() bool { return inCandidate(newRules) }, 5*time.Second, 50*time.Millisecond)
 			require.Eventually(t, func() bool { return inCandidate(ahead) }, 5*time.Second, 50*time.Millisecond,
 				"the reload admits a transaction validated under the new rules")
-			require.False(t, inCandidate(oldRules), "a transaction validated before the rules changed must leave the template")
+			if tt.wired && tt.recheck == nil {
+				require.Eventually(t, func() bool { return inCandidate(oldRules) }, 5*time.Second, 50*time.Millisecond,
+					"a transaction validated before the rules changed comes back once it passes under the new ones")
+			} else {
+				require.False(t, inCandidate(oldRules), "a transaction validated before the rules changed must leave the template")
+			}
+
+			if tt.wired {
+				recheckedMu.Lock()
+				height, ok := rechecked[*oldRules]
+				recheckedMu.Unlock()
+
+				require.True(t, ok, "the reload rechecks the transaction it would keep out")
+				require.Equal(t, uint32(100), height, "under the next block's rules")
+			}
 
 			child := chainhash.HashH([]byte("child-of-dropped-then-mined"))
 			require.Equal(t, subtreeprocessor.Admitted, ba.blockAssembler.AddTxBatchBounded(

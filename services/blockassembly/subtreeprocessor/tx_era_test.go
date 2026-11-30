@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,13 +75,17 @@ func (f txEraFixture) requireOnlyAdmitted(t *testing.T, stp *SubtreeProcessor) {
 
 // TestTxEra_DequeueDropsOtherRulesAndDescendants pins the queue path: a tx tagged
 // with a height under other consensus rules than the next block's is dropped at dequeue,
-// and so is every queued descendant of it, even when the descendant is in a later batch.
+// and so is every queued descendant of it, and the drop hook asks for the reload that rechecks it.
 func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stp := newTestSubtreeProcessorForDequeueStaleness(t, ctx)
 	stp.SetTxEra(150)
+
+	var eraDrops atomic.Int32
+
+	stp.SetTxEraDropHook(func() { eraDrops.Add(1) })
 
 	f := newTxEraFixture()
 
@@ -106,6 +111,7 @@ func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 
 	f.requireOnlyAdmitted(t, stp)
+	require.Equal(t, int32(1), eraDrops.Load(), "one batch held a tx validated under other rules; its descendants do not count")
 }
 
 // TestTxEra_ReloadDropsOtherRulesAndDescendants pins the reload path: an unmined tx is

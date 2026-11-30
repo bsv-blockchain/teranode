@@ -90,8 +90,19 @@ func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 // filterTxEra removes from the dequeued batches, in queue order, every transaction
 // admitTxLocked refuses. It runs before any of them is added to the tx map.
 func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
+	// Registered before the unlock, so it runs after it: the hook must not run under droppedMu.
+	eraDropped := false
+
+	defer func() {
+		if eraDropped {
+			stp.notifyTxEraDrop()
+		}
+	}()
+
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
+
+	era := stp.txEra.Load()
 
 	for _, b := range batches {
 		// One height per node, or none: anything else is untagged.
@@ -112,6 +123,10 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			}
 
 			if !stp.admitTxLocked(b.nodes[i].Hash, b.txInpoints[i], height) {
+				if era != nil && height != 0 && (height < era.lo || height > era.hi) {
+					eraDropped = true
+				}
+
 				continue
 			}
 
@@ -366,4 +381,23 @@ func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]b
 	}
 
 	return out
+}
+
+// SetTxEraDropHook sets fn to run when the dequeue keeps a transaction out for the height it
+// was validated at. No reload follows a dequeue, so without one such a transaction would never
+// be checked under the new rules; block assembly answers with a reload, which rechecks it. fn
+// runs on the dequeue path and must not block.
+func (stp *SubtreeProcessor) SetTxEraDropHook(fn func()) {
+	if fn == nil {
+		stp.txEraDropHook.Store(nil)
+		return
+	}
+
+	stp.txEraDropHook.Store(&fn)
+}
+
+func (stp *SubtreeProcessor) notifyTxEraDrop() {
+	if fn := stp.txEraDropHook.Load(); fn != nil {
+		(*fn)()
+	}
 }
