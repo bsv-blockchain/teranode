@@ -1652,7 +1652,15 @@ func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (boo
 // checkpointAbove reports whether a BlockAssembler checkpoint is persisted above height, and its
 // height.
 func checkpointAbove(ctx context.Context, store blockchain.Store, height uint32) (bool, uint32, error) {
-	data, err := store.GetState(ctx, blockassembly.StateKey)
+	var data []byte
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		data, getErr = store.GetState(ctx, blockassembly.StateKey)
+
+		return getErr
+	})
 	if err != nil {
 		if isNoState(err) {
 			return false, 0, nil

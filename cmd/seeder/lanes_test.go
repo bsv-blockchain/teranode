@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -468,16 +469,20 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	ctx := context.Background()
 	bc := f.blockchainStore()
 
-	// The grant is the only one, recorded at height 0, so block assembly's restart skips it once
-	// the tip is more than utxostore_unminedTxRetention above genesis and its cap height is above 0.
+	// The grant is the only one, recorded at height 0.
+	first, ok, err := bc.LaneGrantAtOrAbove(ctx, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, grant.Lane, first.Lane)
+	require.Equal(t, grant.First, first.First)
+
+	_, ok, err = bc.LaneGrantAtOrAbove(ctx, 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+
 	grants, err := bc.LaneCapGrants(ctx, 0)
 	require.NoError(t, err)
 	require.Len(t, grants, 1)
-	require.Equal(t, grant.First, grants[0].First)
-
-	grants, err = bc.LaneCapGrants(ctx, 1)
-	require.NoError(t, err)
-	require.Empty(t, grants)
 
 	exists, err := blockAssemblerStateExists(ctx, bc)
 	require.NoError(t, err)
@@ -528,7 +533,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	// A tip that shares the state key's hash prefix is another seed, not this one.
 	colliding := f.tip
 	colliding[31] ^= 0xff
-	_, ok, err := readSeederGrant(ctx, other, colliding)
+	_, ok, err = readSeederGrant(ctx, other, colliding)
 	require.NoError(t, err)
 	require.False(t, ok)
 
@@ -622,6 +627,29 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres bool) {
 	require.NoError(t, err)
 	require.True(t, above)
 	require.Equal(t, f.tipH+10, height)
+
+	// Over a checkpoint below the tip, the same re-run writes the tip's.
+	below, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+	require.NoError(t, setSeededRowsWritten(ctx, below, f.tip, false))
+	require.NoError(t, below.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(tipHeader, f.tipH-1)))
+	require.NoError(t, below.Close(ctx))
+	require.NoError(t, f.seed(false))
+
+	_, height, err = checkpointAbove(ctx, f.blockchainStore(), 0)
+	require.NoError(t, err)
+	require.Equal(t, f.tipH, height)
+
+	// A forced re-run imports again and writes the tip's checkpoint over a later one.
+	later, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+	require.NoError(t, later.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(tipHeader, f.tipH+10)))
+	require.NoError(t, later.Close(ctx))
+	require.NoError(t, f.seed(true))
+
+	_, height, err = checkpointAbove(ctx, f.blockchainStore(), 0)
+	require.NoError(t, err)
+	require.Equal(t, f.tipH, height)
 }
 
 // requireSeedRecords checks the seed's imported and rows-done records are both set, or both not.
@@ -890,6 +918,11 @@ func TestSeederWritesNoCheckpointWhenItsRowsFail(t *testing.T) {
 	exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
 	require.NoError(t, err)
 	require.False(t, exists, "no checkpoint without the rows")
+
+	// The import record alone, with no rows-done record, is a seed an import at off must clear.
+	held, err := holdsSeedRecords(ctx, f.blockchainStore(), f.utxoFile())
+	require.NoError(t, err)
+	require.True(t, held)
 }
 
 // A lease whose grant committed but was never recorded, as when a run stops between the two, does
@@ -1009,6 +1042,45 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 
 	_, _, err = readSeederGrant(ctx, errStateStore{Store: store}, tip)
 	require.ErrorContains(t, err, "refused")
+}
+
+// headerOrderStore records whether the seeder cleared a seed's done records while its header pass
+// was still storing blocks. Its first StoreBlock waits for that clear, or a few seconds, so a run
+// that does not finish the header pass first is caught.
+type headerOrderStore struct {
+	blockchain_store.Store
+	tip     chainhash.Hash
+	first   atomic.Bool
+	storing atomic.Bool
+	overlap atomic.Bool
+	once    sync.Once
+	cleared chan struct{}
+}
+
+func (s *headerOrderStore) StoreBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (uint64, uint32, error) {
+	s.storing.Store(true)
+	defer s.storing.Store(false)
+
+	if s.first.CompareAndSwap(false, true) {
+		select {
+		case <-s.cleared:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	return s.Store.StoreBlock(ctx, block, peerID, opts...)
+}
+
+func (s *headerOrderStore) SetState(ctx context.Context, key string, data []byte) error {
+	if len(data) == 0 && (key == seederStateKey(seederRowsKeyPrefix, s.tip) || key == seederStateKey(seederImportedKeyPrefix, s.tip)) {
+		if s.storing.Load() {
+			s.overlap.Store(true)
+		}
+
+		s.once.Do(func() { close(s.cleared) })
+	}
+
+	return s.Store.SetState(ctx, key, data)
 }
 
 // blockingStore is a blockchain store whose nth call named block, the first when nth is 0, waits
@@ -1343,7 +1415,20 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 
 		f.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "rebuilt"))
+
+		var order *headerOrderStore
+
+		openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+			store, err := newBlockchainStore(logger, s)
+			order = &headerOrderStore{Store: store, tip: f.tip, cleared: make(chan struct{})}
+
+			return order, err
+		}
+		t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
 		require.NoError(t, f.seed(true))
+		openBlockchainStore = newBlockchainStore
+		require.False(t, order.overlap.Load(), "the header pass finished before the import cleared the seed's records")
 
 		written, err := seededRowsWritten(context.Background(), f.blockchainStore(), f.tip)
 		require.NoError(t, err)
