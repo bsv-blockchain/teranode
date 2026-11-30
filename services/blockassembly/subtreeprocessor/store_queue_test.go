@@ -747,6 +747,40 @@ func TestStoreQueue_ASubtreeStillBeingStoredIsNotSentAgain(t *testing.T) {
 	require.Equal(t, before, q.Len(), "a worker has had the first for as long as the watch waited: it is sent again")
 }
 
+// A post-mark announcement remains due when the first silent store fails and the stored-prefix
+// watch sends the chained subtree again. The first successful store claims that duty once.
+func TestStoreQueue_AFailedStoreRecoveredByTheWatchAnnouncesOnce(t *testing.T) {
+	q := NewStoreQueue(1 << 20)
+	set := NewStoredSet()
+	st := testQueueSubtree(t, 78)
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+	require.NoError(t, stp.announceChainedSubtrees(context.Background(), "test"))
+
+	first, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.True(t, first.SkipNotification)
+	answerFromQueue(first, set, StoreResult{Err: errors.NewStorageError("retries exhausted")})
+	require.True(t, set.HasFailed(*st.RootHash()))
+
+	stp.maintainStoredPrefix(time.Now())
+	recovered, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.True(t, recovered.SkipNotification)
+	require.True(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"the recovered store still owes the post-mark announcement")
+	require.False(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"the announcement is claimed only once")
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true})
+	again, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.False(t, again.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"a later store has no outstanding announcement duty")
+}
+
 // A request dropped while the reorg waits for it is sent again, once. With no deadline a store never
 // fails the reorg; with one, the deadline still applies.
 func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {

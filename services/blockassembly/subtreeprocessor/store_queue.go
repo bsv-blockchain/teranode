@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 )
@@ -77,6 +78,7 @@ type StoreQueue struct {
 	ready     []*storeItem // admitted and charged, not yet taken
 	waiting   []*storeItem // not admitted: no room
 	byTree    map[*subtreepkg.Subtree][]*storeItem
+	announces map[chainhash.Hash]*announceState // post-mark duties survive failed requests until a store succeeds
 
 	// staleHint is set when a request was marked stale and cleared when a scan dropped every stale
 	// request that was not taken, so a Push at the limit with none marked skips the scan. It can be
@@ -117,7 +119,10 @@ type storeItem struct {
 
 // NewStoreQueue returns a queue that holds at most maxBytes of requests.
 func NewStoreQueue(maxBytes uint64) *StoreQueue {
-	return &StoreQueue{limit: maxBytes, wake: make(chan struct{}), byTree: make(map[*subtreepkg.Subtree][]*storeItem)}
+	return &StoreQueue{
+		limit: maxBytes, wake: make(chan struct{}),
+		byTree: make(map[*subtreepkg.Subtree][]*storeItem), announces: make(map[chainhash.Hash]*announceState),
+	}
 }
 
 // Push hands a request to the queue and returns its item, for a caller that waits for this request
@@ -143,6 +148,7 @@ func (q *StoreQueue) Push(req NewSubtreeRequest) *storeItem {
 	} else {
 		if !req.AnnounceOnly {
 			q.byTree[req.Subtree] = append(q.byTree[req.Subtree], it)
+			it.ann = q.announces[*req.Subtree.RootHash()]
 		}
 
 		if it.bytes == 0 {
@@ -419,9 +425,8 @@ func (q *StoreQueue) queued(st *subtreepkg.Subtree) bool {
 // whatever its SkipNotification says, and reports whether there was one. A fork reorg's forward steps
 // send silently and the reorg announces after its marks, which a subtree still being written, or
 // retried, would otherwise miss. When it reports false the request has settled, and the caller
-// announces a stored subtree itself. Only the requests outstanding at this call are tagged: if they
-// all exhaust their retries they settle without announcing, and a later store of the subtree, by the
-// stored-prefix watcher's silent re-send, is not announced.
+// announces a stored subtree itself. The duty stays with the root if all outstanding requests fail,
+// so a later silent resend by the stored-prefix watcher announces on success.
 func (q *StoreQueue) AnnounceOnSuccess(st *subtreepkg.Subtree) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -431,12 +436,30 @@ func (q *StoreQueue) AnnounceOnSuccess(st *subtreepkg.Subtree) bool {
 		return false
 	}
 
-	ann := &announceState{}
+	root := *st.RootHash()
+	ann := q.announces[root]
+	if ann == nil {
+		ann = &announceState{}
+		q.announces[root] = ann
+	}
 	for _, it := range items {
 		it.ann = ann
 	}
 
 	return true
+}
+
+// retainAnnouncements forgets duties for roots that have left the chain. The stored-prefix watch
+// calls it with the same roots it keeps in the stored set.
+func (q *StoreQueue) retainAnnouncements(keep map[chainhash.Hash]struct{}) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for root := range q.announces {
+		if _, ok := keep[root]; !ok {
+			delete(q.announces, root)
+		}
+	}
 }
 
 func (q *StoreQueue) unregisterLocked(it *storeItem) {
@@ -491,6 +514,10 @@ func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 
 	if res.OK() && it.ann != nil && !it.ann.claimed {
 		it.ann.claimed = true
+		root := *it.req.Subtree.RootHash()
+		if q.announces[root] == it.ann {
+			delete(q.announces, root)
+		}
 		announce = true
 	}
 

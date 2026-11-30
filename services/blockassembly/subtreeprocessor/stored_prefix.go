@@ -67,6 +67,7 @@ func (stp *SubtreeProcessor) maintainStoredPrefix(now time.Time) {
 	set.Retain(keep)
 
 	if stp.storeQueue != nil {
+		stp.storeQueue.retainAnnouncements(keep)
 		stp.runDroppedCleanups()
 	}
 
