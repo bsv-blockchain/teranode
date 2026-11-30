@@ -699,8 +699,9 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 							//   ValidateBlock() → updateSubtreesDAH() → SetBlockSubtreesSet() → notification
 							//
 							// Quick Validation (Catchup) sends no BlockSubtreesSet: its commitBlock inserts
-							// the block with subtrees_set and mined_set already true, so this worker would
-							// skip the block on its MinedSet guard anyway.
+							// the block with subtrees_set true, and with mined_set true when lanes are off, so
+							// this worker would skip the block on its MinedSet guard anyway. At shadow its
+							// commit runs the mined step itself, or queues the block here when that fails.
 							//
 							// TIMING GUARANTEES:
 							// BlockSubtreesSet is sent AFTER:

@@ -777,8 +777,9 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 			// in bsv-blockchain/teranode#2015, reached here only once the probe retries run out.
 			return markBlockCommitted(errors.NewServiceError("[%s][%s] AddBlock failed and the block may be stored (probe failed: %v)", caller, block.Hash().String(), probeErr, err))
 		case stored:
-			// Usually this insert committed, with subtrees_set and mined_set. The block can also have
-			// been stored by another route first, so the insert failed as a duplicate: that route then
+			// Usually this insert committed, with subtrees_set, and mined_set when lanes are off. The
+			// block can also have been stored by another route first, so the insert failed as a
+			// duplicate: that route then
 			// owns the block's flags. Either way the block is stored, so a sweep is wrong and the
 			// unlock is safe. Finish the commit tail.
 			u.logger.Warnf("[%s][%s] AddBlock returned an error but the block is stored, continuing the commit: %v", caller, block.Hash().String(), err)
@@ -798,8 +799,8 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 
 	// Unlock all UTXOs - final commit point (no-op when the lock was never taken; #1103).
 	//
-	// AddBlock has committed the block with subtrees_set and mined_set, so from here on a failure
-	// is post-commit (bitcoin-sv/teranode#4987). The unlock is retried rather than rolled back, on
+	// AddBlock has committed the block with subtrees_set (and mined_set when lanes are off), so from
+	// here on a failure is post-commit (bitcoin-sv/teranode#4987). The unlock is retried rather than rolled back, on
 	// a context detached from ctx, so a cancelled catch-up run does not skip the retries. A failure
 	// that survives the retries is marked so no caller treats it as a local fault: that
 	// would delete the .subtree files of a block now recorded as having them, and fall through to
@@ -817,11 +818,11 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 
 	start = time.Now()
 
-	// No updateSubtreesDAH here. The AddBlock above writes subtrees_set and mined_set in the
-	// insert itself, so a SetBlockSubtreesSet call would re-UPDATE a row that is already true,
-	// commit on its own, clear the blockchain response cache and notify every subscriber. The
-	// one subscriber that acts on BlockSubtreesSet, the setMined worker, skips a block whose
-	// mined_set is already true. The full-validation paths insert with subtrees_set false and
+	// No updateSubtreesDAH here. The AddBlock above writes subtrees_set, and mined_set when lanes
+	// are off, in the insert itself, so a SetBlockSubtreesSet call would re-UPDATE a row that is
+	// already true, commit on its own, clear the blockchain response cache and notify every
+	// subscriber. The one subscriber that acts on BlockSubtreesSet is the setMined worker; at
+	// shadow, the mined step above sets mined_set, or queues the block for the worker itself. The full-validation paths insert with subtrees_set false and
 	// still make the call. The quick_commit_subtrees_set_seconds histogram that timed the
 	// removed call went with it.
 

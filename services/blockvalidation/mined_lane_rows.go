@@ -37,6 +37,14 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows); err != nil {
 		lane.CountRowInsertFailure(lane.BlockPeer)
 
+		// Rows already stored for the block, which the insert-only map keeps when these differ, as
+		// block assembly's own rows can, are the block's rows: a retry would be refused the same way.
+		if stored, readErr := u.blockchainClient.LaneMapRows(ctx, meta.ID); readErr == nil && len(stored) > 0 {
+			u.logger.Warnf("[setTxMined][%s] keeping the block's lane map rows stored before, which differ from its lane bitmaps files': %v", block.Hash().String(), err)
+
+			return nil
+		}
+
 		return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
 	}
 

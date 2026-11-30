@@ -287,6 +287,24 @@ func withSubtreeFiles(t *testing.T, f quickLaneCommitFixture) {
 
 		writeSubtree(t, store, st)
 		f.block.Subtrees[i] = st.RootHash()
+
+		// The subtree's transactions, as quick validation keeps them beside the subtree file.
+		data := subtreepkg.NewSubtreeData(st)
+
+		offset := 0
+		if i == 0 {
+			require.NoError(t, data.AddTx(f.block.CoinbaseTx, 0))
+
+			offset = 1
+		}
+
+		for j, tx := range txs {
+			require.NoError(t, data.AddTx(tx, j+offset))
+		}
+
+		dataBytes, err := data.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeData, dataBytes))
 	}
 }
 
@@ -426,6 +444,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 		mined     bool
 		rows      bool
 		absentInc float64
+		failures  float64
 	}{
 		{
 			name: "a block whose lane bitmaps files hold no position",
@@ -435,6 +454,21 @@ func TestMinedStepRowsRule(t *testing.T) {
 				storeByFullValidation(t, f)
 			},
 			mined: true,
+		},
+		{
+			name: "a block stored with other rows than its lane bitmaps files hold",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				f.dropReservation(t)
+
+				full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true),
+					blockchainoptions.WithLaneMapRows(rowsOf(t, []uint64{lane.Pack(9, 1)}))))
+			},
+			mined:    true,
+			rows:     true,
+			failures: 1,
 		},
 		{
 			name: "a block of only its coinbase",
@@ -462,12 +496,14 @@ func TestMinedStepRowsRule(t *testing.T) {
 			c.prepare(t, f)
 
 			absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
+			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
 
 			require.Equal(t, c.mined, err == nil, "%v", err)
 			require.Equal(t, c.mined, blockMined(t, f))
 			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
 			require.Equal(t, absent+c.absentInc, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
+			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
 		})
 	}
 }
