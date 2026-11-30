@@ -17,10 +17,9 @@ import (
 // The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
 // (only when the request carries when the announcement pass started), pending, tx_map, queue;
 // then for each forward step: remainder, hits, last_hit_position (-1 when none of the nodes the
-// block mined is among them) and drain_queue (unless the step skips the drain), all four only when
-// the step's block mined a transaction block assembly holds, then d2, recorded on every step; then
-// mark_true and mark_false. A step whose block mined none logs d2 alone, so match d2 to steps by
-// position, not the other counts.
+// block mined is among them) and drain_queue (unless the step skips the drain), then d2; then
+// mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
+// last_hit_position, so every d2 has a preceding count group in the same order.
 //
 // While such an operation runs, the processor holds its timer in stp.phases, so the steps it calls
 // (moveForwardBlock, the remainder pass) report their sub-phases without new parameters. Outside one
@@ -60,6 +59,13 @@ func (p *phaseTimer) count(name string, value int) {
 	}
 
 	p.counts = append(p.counts, phaseCount{name, value})
+}
+
+// skipRemainderCounts keeps forward-step count groups aligned when there is no remainder pass.
+func (p *phaseTimer) skipRemainderCounts() {
+	p.count("remainder", -1)
+	p.count("hits", -1)
+	p.count("last_hit_position", -1)
 }
 
 // done ends the phase that started when the previous phase ended (or the timer started).
