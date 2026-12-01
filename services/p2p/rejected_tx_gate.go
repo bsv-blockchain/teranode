@@ -84,8 +84,11 @@ const (
 //     the previous one by less than a window.
 //
 // The window is a package constant shared with the block and subtree
-// announcement dedup; of the values passed to setLimits only the TTL changes
-// the period.
+// announcement dedup; of the values passed to setLimits the TTL sets the
+// period, and the cache size can only shorten it. Only granted txids take a
+// slot, so a txid is evicted early only once more than seenMaxSize others are
+// granted within its period: at the defaults (10/s, 10000 entries) about 1000s,
+// far past the 2m TTL.
 //
 // Like the other bounds in this package there is no unbounded mode: an
 // unconfigured gate falls back to the defaults above on first use.
@@ -213,24 +216,34 @@ func (g *rejectedTxEgressGate) now() time.Time {
 // allow reports whether the rejected transaction txID may be re-broadcast now.
 // On approval it returns the grant to hand back should the publish not reach
 // the network; otherwise the grant is nil and reason is one of the
-// rejectedTxSuppressed* labels. The dedup check runs first so a repeated txid
-// never spends a rate-limit token; a txid refused by the rate limiter has its
-// dedup grant returned so it is not also treated as already announced.
+// rejectedTxSuppressed* labels. The dedup decision comes first, so a repeated
+// txid never spends a rate-limit token. The token is taken inside the dedup
+// cache's commit (seenHashCache.CheckAdmit), so a txid the rate limiter
+// refuses leaves no dedup entry: it is not treated as already announced, and a
+// flood of refused txids cannot evict a txid that was announced.
 func (g *rejectedTxEgressGate) allow(txID, selfID string) (grant *rejectedTxGrant, reason string) {
 	g.mu.Lock()
 	bucket := g.bucketLocked()
 	g.mu.Unlock()
 
 	now := g.now()
+	rateLimited := false
 
-	if publish, _ := g.seen.Check(txID, selfID, now); !publish {
-		return nil, rejectedTxSuppressedDuplicate
-	}
+	publish, _ := g.seen.CheckAdmit(txID, selfID, now, func() bool {
+		if bucket.take(now) {
+			return true
+		}
 
-	if !bucket.take(now) {
-		g.seen.PublishFailed(txID, selfID)
+		rateLimited = true
 
+		return false
+	})
+
+	switch {
+	case rateLimited:
 		return nil, rejectedTxSuppressedRateLimited
+	case !publish:
+		return nil, rejectedTxSuppressedDuplicate
 	}
 
 	return &rejectedTxGrant{gate: g, bucket: bucket, txID: txID, selfID: selfID}, ""

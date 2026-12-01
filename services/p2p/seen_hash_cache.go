@@ -243,10 +243,26 @@ func (c *seenHashCache) initLocked() {
 // peer on every announcement and treating it as new would let one identity
 // drain the budget every window unscored.
 func (c *seenHashCache) Check(hash, peerID string, now time.Time) (publish bool, peerRepeats int) {
+	return c.CheckAdmit(hash, peerID, now, nil)
+}
+
+// CheckAdmit is Check with a second gate on every grant: admit is called, under
+// the cache lock, once Check would grant and before anything commits that
+// grant. When admit refuses, the announcement is not published and the grant
+// leaves no trace: a new hash is not inserted and evicts nothing, an expired
+// entry is not reset, and a live entry's budget is not spent. Without this, a
+// caller that rate-limits after Check (the rejected-tx egress gate) lets every
+// refused hash rotate the cache and evict hashes that were published. The
+// bookkeeping Check does before deciding (window rollover, announcer counts)
+// still runs, as it does for any suppressed repeat. admit must not call back
+// into the cache. A nil admit always admits.
+func (c *seenHashCache) CheckAdmit(hash, peerID string, now time.Time, admit func() bool) (publish bool, peerRepeats int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.initLocked()
+
+	admitted := func() bool { return admit == nil || admit() }
 
 	if element, ok := c.entries[hash]; ok {
 		node := element.Value.(*seenHashNode)
@@ -271,8 +287,8 @@ func (c *seenHashCache) Check(hash, peerID string, now time.Time) (publish bool,
 
 			_, heldLastWindow := node.prevGrantees[peerID]
 
-			publish = (tracked && prev == 0 && node.published < c.publishersLocked()) ||
-				(node.published == 0 && !heldLastWindow)
+			publish = ((tracked && prev == 0 && node.published < c.publishersLocked()) ||
+				(node.published == 0 && !heldLastWindow)) && admitted()
 			if publish {
 				node.published++
 				node.recordGranteeLocked(peerID, c.announcersLocked())
@@ -282,6 +298,10 @@ func (c *seenHashCache) Check(hash, peerID string, now time.Time) (publish bool,
 		}
 
 		// Accounting window expired: treat as a fresh announcement, reusing the entry.
+		if !admitted() {
+			return false, 0
+		}
+
 		node.firstSeen = now
 		node.publishWindowStart = now
 		node.published = 1
@@ -291,6 +311,12 @@ func (c *seenHashCache) Check(hash, peerID string, now time.Time) (publish bool,
 		c.order.MoveToBack(element)
 
 		return true, 0
+	}
+
+	// Admit before evicting: a refused hash must not displace one that was
+	// published.
+	if !admitted() {
+		return false, 0
 	}
 
 	// Loop rather than evict once, for the same reason as cappedPeerMap: a cap

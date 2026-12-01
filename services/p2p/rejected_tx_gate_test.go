@@ -293,14 +293,20 @@ func TestRejectedTxEgressGate_Reasons(t *testing.T) {
 	require.NotNil(t, grant, why)
 }
 
-// A refused reservation must not debit the bucket: refusing txids while the
-// bucket is empty does not push the refill further out.
+// A rate-refused txid neither debits the bucket nor takes a dedup slot: with
+// the cache full of announced txids, a flood of refusals must not evict "a",
+// which stays a duplicate once the bucket refills.
 func TestRejectedTxEgressGate_RefusalDoesNotDebitBucket(t *testing.T) {
 	g, clock := gateWithClock()
-	g.setLimits(1, 1, 0, 0)
+	g.setLimits(1, 4, 4, 0)
 
 	grant, _ := g.allow("a", "self")
 	require.NotNil(t, grant)
+
+	for i := 0; i < 3; i++ {
+		grant, _ := g.allow(distinctTxID(1000+i), "self")
+		require.NotNil(t, grant, "the burst fills the cache to its cap")
+	}
 
 	for i := 0; i < 100; i++ {
 		grant, why := g.allow(distinctTxID(i), "self")
@@ -308,8 +314,15 @@ func TestRejectedTxEgressGate_RefusalDoesNotDebitBucket(t *testing.T) {
 		require.Equal(t, rejectedTxSuppressedRateLimited, why)
 	}
 
+	require.Equal(t, 4, g.size(), "refused txids must not occupy dedup slots")
+
 	clock.advance(time.Second)
-	grant, why := g.allow("b", "self")
+
+	grant, why := g.allow("a", "self")
+	require.Nil(t, grant, "the announced txid must not be re-granted after a refusal flood")
+	require.Equal(t, rejectedTxSuppressedDuplicate, why)
+
+	grant, why = g.allow("b", "self")
 	require.NotNil(t, grant, "one refill later exactly one token must be back: %s", why)
 }
 
@@ -590,7 +603,7 @@ func TestApplyPeerMapLimits_ConfiguresRejectedTxEgress(t *testing.T) {
 	s := &Server{logger: ulogger.TestLogger{}}
 	s.applyPeerMapLimits(&settings.Settings{P2P: settings.P2PSettings{
 		RejectedTxPublishRate:  1,
-		RejectedTxPublishBurst: 2,
+		RejectedTxPublishBurst: 7,
 		SeenHashMaxSize:        5,
 		SeenHashTTL:            time.Minute,
 	}})
@@ -598,13 +611,15 @@ func TestApplyPeerMapLimits_ConfiguresRejectedTxEgress(t *testing.T) {
 	clock := newFakeClock()
 	s.rejectedTxEgress.clock = clock.read
 
+	// Only granted txids take dedup slots, so the burst must exceed the cap
+	// for the cap to show.
 	granted := 0
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 10; i++ {
 		if grant, _ := s.rejectedTxEgress.allow(distinctTxID(i), "self"); grant != nil {
 			granted++
 		}
 	}
-	require.Equal(t, 2, granted, "the configured burst must be in force")
+	require.Equal(t, 7, granted, "the configured burst must be in force")
 	require.Equal(t, 5, s.rejectedTxEgress.size(), "the configured seen-hash size cap must be in force on the dedup")
 
 	clock.advance(time.Second)
