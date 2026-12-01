@@ -303,6 +303,34 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 		require.Equal(t, []uint32{blockID}, result[missing])
 	})
 
+	t.Run("an entry the failed batch did not tag is sent again", func(t *testing.T) {
+		// A store that reports a record's ids without tagging it: only an entry holding this block
+		// shows the record was tagged.
+		ancestor := *f.spendable[0].TxIDChainHash()
+		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			out := make(map[chainhash.Hash][]uint32, len(batch))
+
+			for _, h := range batch {
+				if *h == missing {
+					out[ancestor] = []uint32{7}
+
+					return out, errors.NewTxNotFoundError("transaction not found: %s", h)
+				}
+
+				out[*h] = []uint32{blockID}
+				if *h == ancestor {
+					out[*h] = []uint32{7, blockID}
+				}
+			}
+
+			return out, nil
+		}}
+
+		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err)
+		require.Equal(t, []uint32{7, blockID}, result[ancestor], "an untagged record is tagged by the resend")
+	})
+
 	t.Run("candidates with records are marked in halving batches, not one call each", func(t *testing.T) {
 		many := newSetMinedFixture(t, 4, 32)
 		many.block.SubtreeSlices = []*subtreepkg.Subtree{many.subtree}

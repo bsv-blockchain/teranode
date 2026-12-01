@@ -870,17 +870,17 @@ func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockID uint32, block
 		switch {
 		case br.Err != nil && isKeyNotFound(br.Err):
 			delete(blockIDs, txID)
-			errs = errors.Join(errs, errors.NewTxNotFoundError("[readStoredBlockIDs] record gone after its mined write", txID.String()))
+			errs = joinRecordErr(errs, errors.NewTxNotFoundError("[readStoredBlockIDs][%s] record gone after its mined write", txID.String()))
 
 			continue
 		case br.Err != nil:
 			delete(blockIDs, txID)
-			errs = errors.Join(errs, errors.NewStorageError("[readStoredBlockIDs][%s] failed to read the block ids", txID.String(), br.Err))
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] failed to read the block ids", txID.String(), br.Err))
 
 			continue
 		case br.Record == nil:
 			delete(blockIDs, txID)
-			errs = errors.Join(errs, errors.NewStorageError("[readStoredBlockIDs][%s] no record and no error returned", txID.String()))
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] no record and no error returned", txID.String()))
 
 			continue
 		}
