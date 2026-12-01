@@ -91,10 +91,15 @@ func (s *SQL) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType s
 	return nil
 }
 
-// RescheduleBlobDeletion moves the scheduled deletion with this id to deleteAtHeight. It never
+// RescheduleBlobDeletion moves the scheduled deletion with this id to deleteAtHeight, or leaves it
+// where it is when it is already due later, so a later schedule that lands first is kept. It never
 // inserts, so it reports false when no deletion has that id, for example after a cancel.
 func (s *SQL) RescheduleBlobDeletion(ctx context.Context, id int64, deleteAtHeight uint32) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE scheduled_blob_deletions SET delete_at_height = $2 WHERE id = $1`, id, deleteAtHeight)
+	result, err := s.db.ExecContext(ctx, `
+        UPDATE scheduled_blob_deletions
+        SET delete_at_height = CASE WHEN delete_at_height < $2 THEN $2 ELSE delete_at_height END
+        WHERE id = $1
+    `, id, deleteAtHeight)
 	if err != nil {
 		return false, errors.NewStorageError("failed to reschedule blob deletion %d", id, err)
 	}

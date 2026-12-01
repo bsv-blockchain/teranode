@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -92,34 +94,82 @@ func TestScheduleBlobDeletionUpsert(t *testing.T) {
 	assert.Equal(t, 0, list[0].RetryCount, "retry_count should be reset to 0")
 }
 
+// TestRescheduleBlobDeletion pins that a reschedule only moves a deletion later and never re-creates a
+// cancelled one, on SQLite and PostgreSQL. A later height scheduled after the pruner acquired the row
+// must not be pulled back to the pruner's hold height.
 func TestRescheduleBlobDeletion(t *testing.T) {
-	s := newBlobDeletionTestStore(t)
-	ctx := context.Background()
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			storeURL := "sqlitememory:///"
 
-	req := &ScheduleRequest{BlobKey: []byte("held"), FileType: "subtree", StoreType: 1, DeleteAtHeight: 100}
-	id, err := s.ScheduleBlobDeletion(ctx, req)
-	require.NoError(t, err)
+			if backend == "postgres" {
+				if testing.Short() {
+					t.Skip("skipping postgres-backed test in -short mode")
+				}
 
-	moved, err := s.RescheduleBlobDeletion(ctx, id, 500)
-	require.NoError(t, err)
-	require.True(t, moved)
+				connStr, teardown, pgErr := postgres.SetupTestPostgresContainer()
+				if pgErr != nil {
+					t.Skipf("PostgreSQL container not available: %v", pgErr)
+				}
+
+				t.Cleanup(func() { _ = teardown() })
+
+				storeURL = connStr
+			}
+
+			parsed, err := url.Parse(storeURL)
+			require.NoError(t, err)
+
+			s, err := New(ulogger.TestLogger{}, parsed, test.CreateBaseTestSettings(t))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			req := &ScheduleRequest{BlobKey: []byte("held"), FileType: "subtree", StoreType: 1, DeleteAtHeight: 100}
+			id, err := s.ScheduleBlobDeletion(ctx, req)
+			require.NoError(t, err)
+
+			moved, err := s.RescheduleBlobDeletion(ctx, id, 500)
+			require.NoError(t, err)
+			require.True(t, moved)
+			requireDeleteAtHeight(t, ctx, s, id, 500)
+
+			// Another writer schedules the same blob later; a hold computed before that keeps the row
+			// and reports it, but leaves the later height.
+			req.DeleteAtHeight = 800
+			_, err = s.ScheduleBlobDeletion(ctx, req)
+			require.NoError(t, err)
+
+			moved, err = s.RescheduleBlobDeletion(ctx, id, 600)
+			require.NoError(t, err)
+			require.True(t, moved)
+			requireDeleteAtHeight(t, ctx, s, id, 800)
+
+			// A cancelled deletion stays cancelled: moving it by id inserts nothing.
+			require.NoError(t, s.CancelBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType))
+
+			moved, err = s.RescheduleBlobDeletion(ctx, id, 900)
+			require.NoError(t, err)
+			require.False(t, moved)
+
+			_, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
+			require.NoError(t, err)
+			require.Zero(t, total)
+		})
+	}
+}
+
+// requireDeleteAtHeight asserts the only scheduled deletion is id, due at height.
+func requireDeleteAtHeight(t *testing.T, ctx context.Context, s *SQL, id int64, height uint32) {
+	t.Helper()
 
 	list, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
 	require.Equal(t, id, list[0].ID)
-	require.Equal(t, uint32(500), list[0].DeleteAtHeight)
-
-	// A cancelled deletion stays cancelled: moving it by id inserts nothing.
-	require.NoError(t, s.CancelBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType))
-
-	moved, err = s.RescheduleBlobDeletion(ctx, id, 600)
-	require.NoError(t, err)
-	require.False(t, moved)
-
-	_, total, err = s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
-	require.NoError(t, err)
-	require.Zero(t, total)
+	require.Equal(t, height, list[0].DeleteAtHeight)
 }
 
 func TestCancelBlobDeletion(t *testing.T) {

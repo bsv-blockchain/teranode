@@ -557,6 +557,9 @@ type blobDeletionServiceClient struct {
 	// rescheduleErr, when set, fails every RescheduleBlobDeletion; reschedules counts the calls.
 	rescheduleErr error
 	reschedules   int
+
+	// minedNotSetErr, when set, fails the next GetBlocksMinedNotSet only.
+	minedNotSetErr error
 }
 
 // RescheduleBlobDeletion goes through the blockchain service's own handler.
@@ -596,6 +599,12 @@ func requireKeepDeadline(ctx context.Context) error {
 // GetBlocksMinedNotSet goes to the store behind the service, which is what the service itself
 // does for it.
 func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
+	if err := c.minedNotSetErr; err != nil {
+		c.minedNotSetErr = nil
+
+		return nil, err
+	}
+
 	return c.store.GetBlocksMinedNotSet(ctx)
 }
 
@@ -1044,11 +1053,13 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 		raised                       bool
 		moveFails                    bool
 		becomesUnmarkedAfterSnapshot bool
+		listFails                    bool
 	}{
 		{name: "after a timeout the unmarked blocks' files are kept", raised: true},
 		{name: "with no timeout files go by height as before", raised: false},
 		{name: "a failed move keeps the files and stops moving the rest", raised: true, moveFails: true},
 		{name: "a block that becomes unmarked after the snapshot keeps its files", raised: true, becomesUnmarkedAfterSnapshot: true},
+		{name: "a failed listing skips the pass and deletes nothing", raised: true, listFails: true},
 	}
 
 	for _, tt := range tests {
@@ -1107,6 +1118,21 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			}
 
 			const passHeight = uint32(20)
+
+			if tt.listFails {
+				client.minedNotSetErr = errors.NewServiceUnavailableError("blockchain service unavailable")
+				server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
+
+				requireSubtreeFiles(t, store, markedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
+				requireSubtreeFiles(t, store, waitedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
+				requireSubtreeFiles(t, store, notWaitedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
+
+				due, dueErr := sqlStore.GetPendingBlobDeletions(ctx, passHeight, 100)
+				require.NoError(t, dueErr)
+				require.NotEmpty(t, due, "the skipped pass leaves its deletions due")
+
+				return
+			}
 
 			server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
 			_, err = observer.waitFor(5 * time.Second)
