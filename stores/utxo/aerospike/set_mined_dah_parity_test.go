@@ -562,14 +562,17 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 
 				store.SetBatchOperateFn(nil)
 
+				laterVersion := 0
+
 				if c.laterPageWrite {
 					master, gErr := client.Get(nil, k0)
 					require.NoError(t, gErr)
 
 					version, _ := master.Bins[fields.DAHVersion.String()].(int)
+					laterVersion = version + 1
 					require.NoError(t, client.PutBins(nil, k1,
 						aerospike.NewBin(fields.DeleteAtHeight.String(), laterDAH),
-						aerospike.NewBin(fields.DAHVersion.String(), version+1),
+						aerospike.NewBin(fields.DAHVersion.String(), laterVersion),
 						aerospike.NewBin(fields.Locked.String(), true),
 					))
 				}
@@ -597,6 +600,10 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 				require.Equal(t, false, page.Bins[fields.Locked.String()], "the page is unlocked whatever its DAH version")
 
 				require.Equal(t, dahParityShow(dahParityResolve(c.wantChildDAH, retentionDAH)), dahParityShow(childDAH()), "page DAH after the repeat of the block")
+
+				if c.laterPageWrite {
+					require.Equal(t, laterVersion, page.Bins[fields.DAHVersion.String()], "the later write's version is kept")
+				}
 
 				if c.repaired {
 					master, gErr := client.Get(nil, k0)
