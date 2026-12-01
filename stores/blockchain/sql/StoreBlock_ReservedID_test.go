@@ -344,6 +344,8 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			_, err = holder.ExecContext(ctx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, block1.Hash()[:])
 			require.NoError(t, err)
 
+			require.Equal(t, 2*time.Second, reservationCheckLockWait, "the bound StoreBlock's comments and the PR state")
+
 			start := time.Now()
 			_, _, err = s.StoreBlock(ctx, block1, "")
 			require.Error(t, err)

@@ -105,12 +105,17 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		}
 	}()
 
-	existing, missing, total, err := u.countMissingRecords(ctx, block)
+	existing, carried, missing, total, err := u.countMissingRecords(ctx, block)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
 		return false, err
 	}
 
-	if err = u.setHealMarker(ctx, block, existing, false); err != nil {
+	markerID, err := u.healMarkerID(ctx, block.Hash())
+	if err != nil {
+		return false, err
+	}
+
+	if err = u.setBlockIDOn(ctx, block, markerID, existing, false); err != nil {
 		return false, err
 	}
 
@@ -126,7 +131,7 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
-	if err = u.setHealMarker(ctx, block, existing, true); err != nil {
+	if err = u.dropUnstoredIDs(ctx, block, meta.ID, markerID, existing, carried); err != nil {
 		return false, err
 	}
 
@@ -176,11 +181,12 @@ func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.B
 }
 
 // countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
-// have no record in the UTXO store. It returns those that have one by subtree index.
-func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, missing, total int, err error) {
+// have no record in the UTXO store. It returns those that have one by subtree index, and by each
+// block id their records carry.
+func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash, missing, total int, err error) {
 	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, nil, 0, 0, err
 	}
 
 	var (
@@ -200,23 +206,37 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 	}
 
 	if err = u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
-		return nil, 0, 0, err
+		return nil, nil, 0, 0, err
 	}
 
 	existing = make(map[int][]*chainhash.Hash)
+	carried = make(map[uint32]map[int][]*chainhash.Hash)
 
 	for _, item := range unresolved {
 		switch {
 		case item.Err == nil:
-			existing[subtreeIdxs[item.Idx]] = append(existing[subtreeIdxs[item.Idx]], &item.Hash)
+			subtreeIdx := subtreeIdxs[item.Idx]
+			existing[subtreeIdx] = append(existing[subtreeIdx], &item.Hash)
+
+			if item.Data == nil {
+				continue
+			}
+
+			for _, id := range item.Data.BlockIDs {
+				if carried[id] == nil {
+					carried[id] = make(map[int][]*chainhash.Hash)
+				}
+
+				carried[id][subtreeIdx] = append(carried[id][subtreeIdx], &item.Hash)
+			}
 		case errors.Is(item.Err, errors.ErrTxNotFound):
 			missing++
 		default:
-			return nil, 0, 0, item.Err
+			return nil, nil, 0, 0, item.Err
 		}
 	}
 
-	return existing, missing, len(unresolved), nil
+	return existing, carried, missing, len(unresolved), nil
 }
 
 // healMarkerHash is the hash the heal of blockHash reserves its marker id under. No block has it, and
@@ -225,32 +245,59 @@ func healMarkerHash(blockHash *chainhash.Hash) chainhash.Hash {
 	return chainhash.DoubleHashH(append([]byte("teranode heal in progress "), blockHash[:]...))
 }
 
-// setHealMarker tags existing, the records of block that exist, with an id no stored block holds
-// before the heal's pass, or takes it off them once the pass is done when unset. A kill part way
-// through the pass can leave every record present and some inputs unspent, which no missing record
-// shows; the id left on the records makes setMined's unstored-id trigger run the heal again.
-func (u *BlockValidation) setHealMarker(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash, unset bool) error {
-	if len(existing) == 0 {
-		return nil
-	}
-
-	marker := healMarkerHash(block.Hash())
+// healMarkerID is the id the heal of blockHash tags the block's existing records with before its pass.
+// A kill part way through the pass can leave every record present and some inputs unspent, which no
+// missing record shows; the id left on the records makes setMined's unstored-id trigger run the heal
+// again. It is reserved under healMarkerHash, so it comes from the block id sequence and no block
+// ever holds it.
+func (u *BlockValidation) healMarkerID(ctx context.Context, blockHash *chainhash.Hash) (uint32, error) {
+	marker := healMarkerHash(blockHash)
 
 	id, err := u.blockchainClient.AssignBlockID(ctx, &marker)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	markerID, err := safeconversion.Uint64ToUint32(id)
-	if err != nil {
-		return err
-	}
+	return safeconversion.Uint64ToUint32(id)
+}
 
-	for subtreeIdx, hashes := range existing {
-		info := utxo.MinedBlockInfo{BlockID: markerID, BlockHeight: block.Height, SubtreeIdx: subtreeIdx, UnsetMined: unset}
+// setBlockIDOn tags records, by subtree index, with id, or takes id off them when unset.
+func (u *BlockValidation) setBlockIDOn(ctx context.Context, block *model.Block, id uint32, records map[int][]*chainhash.Hash, unset bool) error {
+	for subtreeIdx, hashes := range records {
+		info := utxo.MinedBlockInfo{BlockID: id, BlockHeight: block.Height, SubtreeIdx: subtreeIdx, UnsetMined: unset}
 
 		if err := utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, info,
 			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// dropUnstoredIDs takes off the block's records, once the heal's pass is done, the marker and every
+// other id they carried that no stored block holds: the mark of an earlier heal that stopped part way,
+// under another marker id if a rewind cleared its reservation, and the id an older quick validation
+// reserved and never stored. A record left naming such an id would make a later setMined past half
+// the retention leave the block unmarked.
+func (u *BlockValidation) dropUnstoredIDs(ctx context.Context, block *model.Block, blockID, markerID uint32,
+	existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash) error {
+	if err := u.setBlockIDOn(ctx, block, markerID, existing, true); err != nil {
+		return err
+	}
+
+	for id, records := range carried {
+		if id == blockID || id == markerID {
+			continue
+		}
+
+		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
+			continue
+		} else if !errors.Is(err, errors.ErrBlockNotFound) {
+			return err
+		}
+
+		if err := u.setBlockIDOn(ctx, block, id, records, true); err != nil {
 			return err
 		}
 	}

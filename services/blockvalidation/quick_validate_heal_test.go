@@ -214,6 +214,32 @@ func (h *preBindHarness) fullValidationCreatesOf(f interruptedBlock, txs []*bt.T
 	}
 }
 
+// unstoredIDsOn returns the ids f's records carry that no stored block holds.
+func (h *preBindHarness) unstoredIDsOn(f interruptedBlock) []uint32 {
+	h.t.Helper()
+
+	var unstored []uint32
+
+	for _, tx := range f.txs {
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		if errors.Is(err, errors.ErrTxNotFound) {
+			continue
+		}
+
+		require.NoError(h.t, err)
+
+		for _, id := range record.BlockIDs {
+			if _, err := h.chain.GetBlockByID(h.ctx, uint64(id)); errors.Is(err, errors.ErrBlockNotFound) {
+				unstored = append(unstored, id)
+			} else {
+				require.NoError(h.t, err)
+			}
+		}
+	}
+
+	return unstored
+}
+
 // extendedIn returns tx with each input extended from its parent among f's transactions and parents.
 func extendedIn(f interruptedBlock, tx *bt.Tx) *bt.Tx {
 	byID := map[chainhash.Hash]*bt.Tx{}
@@ -802,9 +828,12 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 			stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
 			require.NoError(t, err)
 
-			existing, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+			existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
 			require.NoError(t, err)
-			require.NoError(t, h.bv.setHealMarker(h.ctx, stored, existing, false))
+
+			markerID, err := h.bv.healMarkerID(h.ctx, f.block.Hash())
+			require.NoError(t, err)
+			require.NoError(t, h.bv.setBlockIDOn(h.ctx, stored, markerID, existing, false))
 			h.fullValidationCreatesOf(f, f.txs[:1])
 
 			if rewind { // the rewind tool clears every reservation before it deletes blocks
@@ -823,16 +852,13 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 			h.bv.settings.GlobalBlockHeightRetention = 288
 			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 			h.requireBlockComplete(f, want)
+			require.Empty(t, h.unstoredIDsOn(f), "a finished heal takes every id no stored block holds off the records, the first mark included")
 
-			marker := healMarkerHash(f.block.Hash())
-			markerID, err := h.bv.blockchainClient.AssignBlockID(h.ctx, &marker)
-			require.NoError(t, err)
-
-			for _, tx := range f.txs {
-				record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
-				require.NoError(t, err)
-				require.NotContains(t, record.BlockIDs, uint32(markerID), "a finished heal takes its mark off %s", tx.TxID()) //nolint:gosec
-			}
+			// So a later run of setMined past half the retention, as after an operator clears mined_set,
+			// finds nothing to refuse.
+			require.NoError(t, h.chain.ClearBlockMinedSet(h.ctx, f.block.Hash()))
+			h.bv.settings.GlobalBlockHeightRetention = 1
+			require.NoError(t, h.bv.setTxMinedStatus(h.ctx, f.block.Hash()))
 		})
 	}
 }
@@ -1430,6 +1456,10 @@ func crashHealRun(t *testing.T, mode crashMode, leave func(h *preBindHarness, f 
 
 	if err := h.setMinedAsTheWorkerDoes(f.block); err != nil {
 		return names, "recovery failed: " + err.Error()
+	}
+
+	if unstored := h.unstoredIDsOn(f); len(unstored) > 0 {
+		return names, fmt.Sprintf("records still name ids no stored block holds: %v", unstored)
 	}
 
 	return names, h.blockCompleteFailure(f, child)
