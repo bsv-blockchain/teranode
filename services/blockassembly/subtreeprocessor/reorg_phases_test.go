@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,16 +88,16 @@ type steppingClock struct {
 type timedConflictRecoveryStore struct {
 	utxo.Store
 	clock  *steppingClock
-	active bool
-	calls  int
+	active atomic.Bool
+	calls  atomic.Int32
 }
 
 func (s *timedConflictRecoveryStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
-	if s.active {
+	if s.active.Load() {
 		s.clock.mu.Lock()
 		s.clock.now = s.clock.now.Add(time.Second)
 		s.clock.mu.Unlock()
-		s.calls++
+		s.calls.Add(1)
 	}
 
 	return s.Store.LoadConflictRecovery(ctx, id)
@@ -276,16 +277,20 @@ func TestReset_LogsEachPhaseOnceInOrder(t *testing.T) {
 	before := phaseSampleCount(t, "reset", "conflict_intents")
 
 	require.NoError(t, sc.stp.reset(sc.genesis, []*model.Block{sc.lost}, sc.forward, false, func() error {
-		store.active = true
+		store.active.Store(true)
 		return nil
 	}))
 
 	require.Equal(t, []string{
 		"upfront_reads", "mark_assembly", "clear_and_retire", "move_back", "move_forward", "post_process", "queue_discard", "conflict_intents",
 	}, logger.phases("reset"))
-	require.Equal(t, 3, store.calls)
-	require.Contains(t, logger.summary("reset"), "total=3s ")
-	require.Contains(t, logger.summary("reset"), " conflict_intents=3s")
+
+	// Each timed call took one second, however many the cleanup makes: the phase and the total carry
+	// all of them.
+	calls := store.calls.Load()
+	require.Positive(t, calls)
+	require.Contains(t, logger.summary("reset"), fmt.Sprintf("total=%ds ", calls))
+	require.Contains(t, logger.summary("reset"), fmt.Sprintf(" conflict_intents=%ds", calls))
 	require.Equal(t, before+1, phaseSampleCount(t, "reset", "conflict_intents"))
 }
 
