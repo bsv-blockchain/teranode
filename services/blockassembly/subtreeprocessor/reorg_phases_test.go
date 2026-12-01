@@ -1,6 +1,7 @@
 package subtreeprocessor
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -77,6 +79,24 @@ type steppingClock struct {
 	mu   sync.Mutex
 	now  time.Time
 	step time.Duration
+}
+
+type timedConflictRecoveryStore struct {
+	utxo.Store
+	clock  *steppingClock
+	active bool
+	calls  int
+}
+
+func (s *timedConflictRecoveryStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
+	if s.active {
+		s.clock.mu.Lock()
+		s.clock.now = s.clock.now.Add(time.Second)
+		s.clock.mu.Unlock()
+		s.calls++
+	}
+
+	return s.Store.LoadConflictRecovery(ctx, id)
 }
 
 func (c *steppingClock) Now() time.Time {
@@ -205,12 +225,24 @@ func TestReset_LogsEachPhaseOnceInOrder(t *testing.T) {
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
+	clock := &steppingClock{now: time.Now()}
+	sc.stp.clock = clock
+	store := &timedConflictRecoveryStore{Store: sc.stp.utxoStore, clock: clock}
+	sc.stp.utxoStore = store
+	before := phaseSampleCount(t, "reset", "conflict_intents")
 
-	require.NoError(t, sc.stp.reset(sc.genesis, []*model.Block{sc.lost}, sc.forward, false, func() error { return nil }))
+	require.NoError(t, sc.stp.reset(sc.genesis, []*model.Block{sc.lost}, sc.forward, false, func() error {
+		store.active = true
+		return nil
+	}))
 
 	require.Equal(t, []string{
-		"upfront_reads", "mark_assembly", "clear_and_retire", "move_back", "move_forward", "post_process", "queue_discard",
+		"upfront_reads", "mark_assembly", "clear_and_retire", "move_back", "move_forward", "post_process", "queue_discard", "conflict_intents",
 	}, logger.phases("reset"))
+	require.Equal(t, 3, store.calls)
+	require.Contains(t, logger.summary("reset"), "total=3s ")
+	require.Contains(t, logger.summary("reset"), " conflict_intents=3s")
+	require.Equal(t, before+1, phaseSampleCount(t, "reset", "conflict_intents"))
 }
 
 func TestMoveForwardBlock_OutsideAReorgLogsNoPhases(t *testing.T) {
