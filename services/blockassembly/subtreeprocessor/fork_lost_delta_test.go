@@ -207,7 +207,13 @@ func TestReorgScenario_ForkLostDeltaIgnoredForOtherWinners(t *testing.T) {
 		l.lost, l.first = *sc.lost.Hash(), chainhash.Hash{2}
 		require.Nil(t, e.lostDelta(sc.lost, e.txMap, 2), "another first winner")
 
-		l.first, e.firstMask = e.blocks[0], nil
+		// the same lost block under another subtree list: the probe read other subtrees
+		l.first = e.blocks[0]
+		other, err := model.NewBlock(sc.lost.Header, sc.lost.CoinbaseTx, sc.lost.Subtrees[:len(sc.lost.Subtrees)-1], sc.lost.TransactionCount, sc.lost.SizeInBytes, sc.lost.Height, 0)
+		require.NoError(t, err)
+		require.Nil(t, e.lostDelta(other, e.txMap, 2), "another subtree list for the lost block")
+
+		e.firstMask = nil
 		require.Nil(t, e.lostDelta(sc.lost, e.txMap, 2), "a second winner without the mask")
 
 		return fastReorgPath(t, sc)
