@@ -343,18 +343,12 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 
 	var aggErr error
 
-	skippedMissing := 0
-
-	var missingTxIDs []string // txids with a missing page, capped
+	var skipped missingPages
 
 	for i, br := range batchRecords {
 		if recErr := br.BatchRec().Err; recErr != nil {
 			if errors.Is(recErr, aerospike.ErrKeyNotFound) {
-				skippedMissing++ // a page that is gone needs no DAH
-
-				if id := recordTxIDs[i].String(); len(missingTxIDs) < maxLoggedChildDAHTxIDs && (len(missingTxIDs) == 0 || missingTxIDs[len(missingTxIDs)-1] != id) {
-					missingTxIDs = append(missingTxIDs, id)
-				}
+				skipped.add(recordTxIDs[i]) // a page that is gone needs no DAH
 
 				continue
 			}
@@ -375,9 +369,31 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 		}
 	}
 
-	s.warnMissingPages("SetDAHForChildRecordsMulti", skippedMissing, missingTxIDs)
+	s.warnMissingPages("SetDAHForChildRecordsMulti", skipped)
 
 	return aggErr
+}
+
+// missingPages counts the pagination records a DAH write found missing and names their masters, up
+// to maxLoggedChildDAHTxIDs, each once when its pages come together.
+type missingPages struct {
+	count   int
+	masters []string
+}
+
+// addCarried counts a missing extra record of a lock-clear item that carries a DAH, and skips the rest.
+func (p *missingPages) addCarried(item lockClearItem) {
+	if item.dah.carry {
+		p.add(item.txID)
+	}
+}
+
+func (p *missingPages) add(txID *chainhash.Hash) {
+	p.count++
+
+	if id := txID.String(); len(p.masters) < maxLoggedChildDAHTxIDs && (len(p.masters) == 0 || p.masters[len(p.masters)-1] != id) {
+		p.masters = append(p.masters, id)
+	}
 }
 
 // warnMissingPages counts the pagination records a DAH write skipped because they no longer exist.
@@ -385,16 +401,16 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 // page missing under a live master was deleted early. The writes are UPDATE_ONLY, so such a page is
 // skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs masters;
 // the rest are counted into the next line.
-func (s *Store) warnMissingPages(caller string, skipped int, masters []string) {
-	if skipped == 0 {
+func (s *Store) warnMissingPages(caller string, skipped missingPages) {
+	if skipped.count == 0 {
 		return
 	}
 
-	total := missingPagesSkipped.Add(int64(skipped))
+	total := missingPagesSkipped.Add(int64(skipped.count))
 	now := time.Now().UnixNano()
 
 	if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
-		s.logger.Warnf("[%s] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", caller, skipped, total, len(masters), strings.Join(masters, ","))
+		s.logger.Warnf("[%s] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", caller, skipped.count, total, len(skipped.masters), strings.Join(skipped.masters, ","))
 	}
 }
 

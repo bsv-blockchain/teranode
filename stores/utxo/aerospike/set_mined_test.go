@@ -1092,3 +1092,38 @@ func TestSetMinedReplyWithoutVersionWritesPagesSeparately(t *testing.T) {
 		})
 	}
 }
+
+// TestQueueSeparateChildDAH pins which setMined DAH signals go to the separate page write: an unmine's,
+// and a reply's with no version, while a mine whose reply carries a version copies in the lock clear.
+func TestQueueSeparateChildDAH(t *testing.T) {
+	hash := &chainhash.Hash{0xAB}
+	versioned := dahVersion{value: 3, known: true}
+
+	for _, tc := range []struct {
+		name       string
+		res        LuaMapResponse
+		unsetMined bool
+		dahEnabled bool
+		want       []childDAHItem
+	}{
+		{name: "mine with a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, ChildCount: 1, DeleteAtHeight: 1154, HasDeleteAtHeight: true, DAHVersion: 3, HasDAHVersion: true}, dahEnabled: true},
+		{name: "mine set without a version takes the reported stamp", res: LuaMapResponse{Signal: LuaSignalDAHSet, ChildCount: 1, DeleteAtHeight: 1154, HasDeleteAtHeight: true}, dahEnabled: true,
+			want: []childDAHItem{{TxID: hash, ChildCount: 1, DeleteAtHeight: 1154}}},
+		{name: "mine set without a version or a stamp takes dahHeight", res: LuaMapResponse{Signal: LuaSignalDAHSet, ChildCount: 1}, dahEnabled: true,
+			want: []childDAHItem{{TxID: hash, ChildCount: 1, DeleteAtHeight: 900}}},
+		{name: "mine set without a version, retention off", res: LuaMapResponse{Signal: LuaSignalDAHSet, ChildCount: 1}},
+		{name: "mine clear without a version", res: LuaMapResponse{Signal: LuaSignalDAHUnset, ChildCount: 1}, dahEnabled: true,
+			want: []childDAHItem{{TxID: hash, ChildCount: 1}}},
+		{name: "unmine clear with a version", res: LuaMapResponse{Signal: LuaSignalDAHUnset, ChildCount: 1, DAHVersion: 3, HasDAHVersion: true}, unsetMined: true, dahEnabled: true,
+			want: []childDAHItem{{TxID: hash, ChildCount: 1, Version: versioned}}},
+		{name: "unmine set with a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, ChildCount: 1, DeleteAtHeight: 1154, HasDeleteAtHeight: true, DAHVersion: 3, HasDAHVersion: true}, unsetMined: true, dahEnabled: true,
+			want: []childDAHItem{{TxID: hash, ChildCount: 1, DeleteAtHeight: 1154, Version: versioned}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f childDAHFollowUps
+
+			queueSeparateChildDAH(&f, hash, &tc.res, tc.unsetMined, tc.dahEnabled, 900)
+			require.Equal(t, tc.want, append(f.unsets(), f.sets()...))
+		})
+	}
+}

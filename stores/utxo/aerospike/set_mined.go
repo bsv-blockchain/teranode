@@ -379,12 +379,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			//
 			// The same write copies the master's DAH to the extra records (see pageDAH).
 			if res != nil && hashes[idx] != nil && !minedBlockInfo.UnsetMined && res.ChildCount > 0 {
-				item := lockClearItem{txID: hashes[idx], childCount: res.ChildCount}
-				if dahEnabled {
-					item.dah = luaPageDAH(res)
-				}
-
-				work.items = append(work.items, item)
+				work.items = append(work.items, mineLockClearItem(hashes[idx], res, dahEnabled))
 			}
 		}
 
@@ -418,27 +413,9 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			switch res.Signal {
 			case LuaSignalAllSpent:
 				extraRecords = append(extraRecords, hashes[idx])
-			case LuaSignalDAHSet:
-				// A mine whose reply carries the master's version copies the DAH in the lock-clear
-				// write above. An unmine, which makes no such write, and a reply with no version (a
-				// native-op server that reports none) queue the separate write, with its retry.
-				// Only set DAH if retention is configured.
-				if dahEnabled && (minedBlockInfo.UnsetMined || !res.HasDAHVersion) {
-					childDAHHeight := dahHeight
-					if reported, ok := reportedDeleteAtHeight(res); ok {
-						childDAHHeight = reported
-					}
-
-					childDAH.addSet(hashes[idx], res.ChildCount, childDAHHeight, reportedDAHVersion(res))
-					// External store DAH is disabled - lifecycle managed by pruner service
-				}
-			case LuaSignalDAHUnset:
-				if !minedBlockInfo.UnsetMined && res.HasDAHVersion {
-					break
-				}
-
-				childDAH.addUnset(hashes[idx], res.ChildCount, reportedDAHVersion(res))
+			case LuaSignalDAHSet, LuaSignalDAHUnset:
 				// External store DAH is disabled - lifecycle managed by pruner service
+				queueSeparateChildDAH(&childDAH, hashes[idx], res, minedBlockInfo.UnsetMined, dahEnabled, dahHeight)
 			}
 		}
 	}
@@ -592,6 +569,43 @@ func masterPageDAH(external bool, dah *uint32, version dahVersion) pageDAH {
 	}
 
 	return pageDAH{carry: true, height: *dah, version: version.value}
+}
+
+// mineLockClearItem builds the lock-clear item of a mined transaction from its setMined reply, with
+// the reply's page DAH when retention is on.
+func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, dahEnabled bool) lockClearItem {
+	item := lockClearItem{txID: txID, childCount: res.ChildCount}
+	if dahEnabled {
+		item.dah = luaPageDAH(res)
+	}
+
+	return item
+}
+
+// queueSeparateChildDAH queues the separate page write for a setMined reply's DAH signal. A mine whose
+// reply carries the master's version copies the DAH in its lock-clear write instead (see pageDAH). An
+// unmine, which makes no lock-clear write, and a reply with no version (a native-op server that
+// reports none) use the separate write, with its retry. A DAH set needs retention on, and takes the
+// master's reported stamp, else dahHeight.
+func queueSeparateChildDAH(f *childDAHFollowUps, txID *chainhash.Hash, res *LuaMapResponse, unsetMined, dahEnabled bool, dahHeight uint32) {
+	if !unsetMined && res.HasDAHVersion {
+		return
+	}
+
+	if res.Signal == LuaSignalDAHUnset {
+		f.addUnset(txID, res.ChildCount, reportedDAHVersion(res))
+		return
+	}
+
+	if !dahEnabled {
+		return
+	}
+
+	if reported, ok := reportedDeleteAtHeight(res); ok {
+		dahHeight = reported
+	}
+
+	f.addSet(txID, res.ChildCount, dahHeight, reportedDAHVersion(res))
 }
 
 // luaPageDAH builds the pageDAH of a setMined reply. The Lua package reports the master's DAH and
@@ -889,10 +903,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	missing := make(map[int][]uint32)
 
 	// Extra records missing under an item that carries a DAH, counted and warned as the DAH write does.
-	var (
-		skippedPages   int
-		skippedMasters []string
-	)
+	var skipped missingPages
 
 	if len(childRecords) > 0 {
 		// A top-level error leaves the outcome of some records unknown, so no master
@@ -921,13 +932,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 					missing[ref.item] = append(missing[ref.item], ref.idx)
 				}
 
-				if items[ref.item].dah.carry {
-					skippedPages++
-
-					if id := items[ref.item].txID.String(); len(skippedMasters) < maxLoggedChildDAHTxIDs && (len(skippedMasters) == 0 || skippedMasters[len(skippedMasters)-1] != id) {
-						skippedMasters = append(skippedMasters, id)
-					}
-				}
+				skipped.addCarried(items[ref.item])
 
 				continue
 			}
@@ -937,7 +942,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	}
 
 	s.warnMissingExtraRecords(items, missing)
-	s.warnMissingPages("clearLockedOnRecordsMulti", skippedPages, skippedMasters)
+	s.warnMissingPages("clearLockedOnRecordsMulti", skipped)
 
 	// The master write deletes only `creating`, and only when the bin is there, so
 	// a master without it is not rewritten and comes back FILTERED_OUT.
