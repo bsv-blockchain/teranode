@@ -2078,7 +2078,7 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 // ParentOutputsForValidation gives the validator's per-input path. A data
 // carrier's OP_FALSE OP_RETURN payload is then garbage once decoded, instead of
 // being held whole by the prefetch for the rest of the level. Any other field set
-// gets the full transaction.
+// takes the full-transaction read, GetTxFromExternalStore.
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
 	if slices.Contains(requested, fields.Tx) || slices.Contains(requested, fields.Inputs) {
 		return s.GetTxFromExternalStore(ctx, hash)

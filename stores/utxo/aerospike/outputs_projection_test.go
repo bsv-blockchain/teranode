@@ -57,7 +57,7 @@ func TestGetOutputsProjection(t *testing.T) {
 
 // TestGetOutputsProjection_ExternalParent: an external parent's fields.Outputs read keeps every
 // spendable output but drops the inputs and an OP_FALSE OP_RETURN payload, which the level prefetch
-// would otherwise hold whole (mainnet block 706,729: 54 GB); fields.Tx still returns the full body.
+// would otherwise hold whole (mainnet block 706,729: 54 GB); fields.Tx takes the full-transaction read.
 func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 	t.Parallel()
 
