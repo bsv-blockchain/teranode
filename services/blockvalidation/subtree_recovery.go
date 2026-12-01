@@ -252,7 +252,7 @@ func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subt
 const keepSubtreeFilesTimeout = time.Minute
 
 // setMinedSubtreeFileTypes are the subtree store files setMined reads for a block.
-var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData}
+var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps}
 
 // keepSubtreeFiles runs after a setMined attempt for block failed. It extends the delete-at height
 // of the block's subtree files to the retention counted from the best height, so the retry still

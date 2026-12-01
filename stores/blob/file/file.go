@@ -1181,7 +1181,7 @@ func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) b
 	}
 
 	switch fileType {
-	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData:
+	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps:
 		return true
 	default:
 		return false

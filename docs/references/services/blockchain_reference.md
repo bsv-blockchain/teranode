@@ -649,7 +649,7 @@ These gRPC methods manage scheduled blob deletions as part of the pruning workfl
 func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_api.ScheduleBlobDeletionRequest) (*blockchain_api.ScheduleBlobDeletionResponse, error)
 ```
 
-Schedules a blob for deletion at a specific block height.
+Schedules a blob for deletion at a specific block height. With `keep_later`, a deletion already due later is kept, in the same statement; that mode is bounded at 30 s. A service that predates `keep_later` ignores it and replaces the height.
 
 ### CancelBlobDeletion
 

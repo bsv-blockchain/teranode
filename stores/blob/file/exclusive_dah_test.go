@@ -200,6 +200,7 @@ func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
 		{name: string(fileformat.FileTypeSubtree), fileType: fileformat.FileTypeSubtree, allowOverwrite: true},
 		{name: string(fileformat.FileTypeSubtreeToCheck), fileType: fileformat.FileTypeSubtreeToCheck, allowOverwrite: true},
 		{name: string(fileformat.FileTypeSubtreeData), fileType: fileformat.FileTypeSubtreeData, allowOverwrite: true},
+		{name: string(fileformat.FileTypeSubtreeLaneBitmaps), fileType: fileformat.FileTypeSubtreeLaneBitmaps, allowOverwrite: true},
 		{name: "duplicate subtree to check without overwrite", fileType: fileformat.FileTypeSubtreeToCheck},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

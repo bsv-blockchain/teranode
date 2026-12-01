@@ -4972,16 +4972,17 @@ type deadlineRecordingStore struct {
 	*blockchainstore.MockStore
 
 	scheduleDeadline, extendDeadline bool
+	scheduleBy, extendBy             time.Time
 }
 
 func (s *deadlineRecordingStore) ScheduleBlobDeletion(ctx context.Context, _ *blockchainsql.ScheduleRequest) (int64, error) {
-	_, s.scheduleDeadline = ctx.Deadline()
+	s.scheduleBy, s.scheduleDeadline = ctx.Deadline()
 
 	return 1, nil
 }
 
 func (s *deadlineRecordingStore) ExtendBlobDeletion(ctx context.Context, _ []byte, _ string, _ int32, _ uint32) (bool, error) {
-	_, s.extendDeadline = ctx.Deadline()
+	s.extendBy, s.extendDeadline = ctx.Deadline()
 
 	return true, nil
 }
@@ -4998,11 +4999,18 @@ func TestBlobDeletionKeepLaterCallsAreBounded(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, store.scheduleDeadline, "a plain schedule is unchanged")
 
+	before := time.Now()
+
 	_, err = server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10, KeepLater: true})
 	require.NoError(t, err)
 	require.True(t, store.scheduleDeadline, "a keep-later schedule is bounded")
+	require.WithinRange(t, store.scheduleBy, before.Add(extendBlobDeletionTimeout), time.Now().Add(extendBlobDeletionTimeout), "bounded at extendBlobDeletionTimeout")
+
+	before = time.Now()
 
 	_, err = server.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10})
 	require.NoError(t, err)
 	require.True(t, store.extendDeadline, "an extension is bounded")
+	require.WithinRange(t, store.extendBy, before.Add(extendBlobDeletionTimeout), time.Now().Add(extendBlobDeletionTimeout), "bounded at extendBlobDeletionTimeout")
+	require.Equal(t, 30*time.Second, extendBlobDeletionTimeout)
 }

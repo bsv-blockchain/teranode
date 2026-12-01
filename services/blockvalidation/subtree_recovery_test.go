@@ -353,6 +353,7 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeData, dah: want, extendOnly: true},
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: want, extendOnly: true},
 			}, recording.calls)
 		})
 	}
