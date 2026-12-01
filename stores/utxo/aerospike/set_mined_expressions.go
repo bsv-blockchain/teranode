@@ -524,13 +524,14 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //   - expired preservation (ProcessExpiredPreservations): RESTORES the master through
 //     restoreDAHBatch, so the next run redoes the transition. The longest-chain path
 //     (MarkTransactionsOnLongestChain) does the same with the same helper.
-//   - a setMined mine on the expressions path, or on the Lua path with a reply that carries the
-//     master's version, does not use this follow-up. With retention on, it copies the master's DAH
-//     in the lock-clear write the mine makes to the pages (see pageDAH), so a failed copy fails
-//     setMined and the next such mine with retention on, a retry of the same block included,
-//     repairs the page it left at an older version.
-//   - a setMined unmine (Lua), a Lua-path mine whose reply has no version (a native-op server) and
-//     spend (expressions): only LOG at Error, COUNT and RETURN
+//   - a setMined mine on a store whose lock gives pages a version (see lockVersionsPages), on the
+//     expressions path or on the Lua path with a reply that carries the master's version, does not
+//     use this follow-up. With retention on, it copies the master's DAH in the lock-clear write the
+//     mine makes to the pages (see pageDAH), so a failed copy fails setMined and the next such mine,
+//     a retry of the same block included, repairs the page it left at an older version.
+//   - a setMined mine on a store whose lock runs as the native sub-op, a setMined unmine (Lua), a
+//     Lua-path mine whose reply has no version (a native-op server) and spend (expressions): only
+//     LOG at Error, COUNT and RETURN
 //     the error (setMined returns it, spend increments prometheusUtxoMapErrors as its spends are
 //     already completed). They do NOT restore, so a failed unset or raise leaves the pages stale
 //     (or lower) under a master that no longer has that DAH and nothing revisits them. Known
@@ -846,6 +847,12 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// child count and may have skipped the master's Locked=false too.
 	var work lockClearWork
 
+	// Where the lock gives pages no version, the DAH goes through the separate signal-driven write
+	// instead of the lock clear (see lockVersionsPages). Last state per txid wins.
+	copyInLockClear := s.lockVersionsPages()
+
+	var childDAH childDAHFollowUps
+
 	// Process each batch record result
 	for i, batchRecord := range batchRecords {
 		batchRec := batchRecord.BatchRec()
@@ -916,14 +923,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		//
 		// The same write copies the master's DAH to the extra records (see pageDAH). The version is
 		// read only when retention is on, so with retention off the extra records' DAH is left alone.
-		if state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0 {
-			item := lockClearItem{txID: hash, childCount: *state.TotalExtraRecs}
-			if state.DAHVersion.known {
-				item.dah = masterPageDAH(state.External, state.NewDeleteAtHeight, state.DAHVersion)
-			}
-
-			work.items = append(work.items, item)
-		}
+		collectExpressionsExtraRecords(&work, &childDAH, hash, state, copyInLockClear)
 
 		okUpdates++
 	}
@@ -961,6 +961,12 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 	prometheusTxMetaAerospikeMapSetMinedBatchN.Add(float64(okUpdates))
 
+	// The separate write runs before the sibling-error return below: the records that did succeed
+	// are already mined, and a retry finds them FILTERED_OUT and queues nothing. Empty when the DAH
+	// rides the lock clear.
+	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
+	postErr := errors.JoinCapped(10, applied.unsetErr, applied.setErr)
+
 	// Mirror the Lua path's single guard (set_mined.go) instead of the nested
 	// `if nrErrors > 0 { if errs != nil }`: every nrErrors++ is paired with an
 	// errs join, so the two conditions move together — keeping them as one
@@ -968,11 +974,40 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// caller unlocks successfully-mined (and FILTERED_OUT) records despite a
 	// sibling failure in this batch.
 	if errs != nil || nrErrors > 0 {
+		if postErr != nil {
+			errs = errors.Join(errs, postErr)
+		}
+
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
 		return blockIDs, work, errors.NewError("aerospike batch record errors", errs)
 	}
 
+	if postErr != nil {
+		return blockIDs, work, errors.NewError("aerospike setMined follow-up batch errors", postErr)
+	}
+
 	return blockIDs, work, nil
+}
+
+// collectExpressionsExtraRecords queues the extra-record follow-ups of one mined transaction from its
+// expression write: the lock-clear item when it has extra records, carrying the master's DAH when
+// copyInLockClear is set and the version was read (retention on), and otherwise the signal-driven
+// DAH write.
+func collectExpressionsExtraRecords(work *lockClearWork, childDAH *childDAHFollowUps, hash *chainhash.Hash, state SetMinedState, copyInLockClear bool) {
+	if !copyInLockClear {
+		childDAH.collect(hash, state)
+	}
+
+	if state.TotalExtraRecs == nil || *state.TotalExtraRecs <= 0 {
+		return
+	}
+
+	item := lockClearItem{txID: hash, childCount: *state.TotalExtraRecs}
+	if copyInLockClear && state.DAHVersion.known {
+		item.dah = masterPageDAH(state.External, state.NewDeleteAtHeight, state.DAHVersion)
+	}
+
+	work.items = append(work.items, item)
 }
 
 // debugBareDAH logs when the DAH bin comes back as a bare value on a path that always issues two

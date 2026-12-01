@@ -352,6 +352,10 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	// highest mined height, so the master's reported DAH is used when present.
 	dahHeight, dahEnabled := s.deleteAtHeightFor(minedBlockInfo.BlockHeight)
 
+	// The DAH rides the lock-clear write only with retention on and where the lock gives pages a
+	// version (see lockVersionsPages); otherwise the signal-driven write carries it.
+	copyInLockClear := dahEnabled && s.lockVersionsPages()
+
 	// Reuse a single LuaMapResponse across all per-record parses in this batch.
 	// The struct's fields (status, signal, BlockIDs cap, Errors map buckets) are
 	// preserved across iterations via Reset, eliminating per-record allocation.
@@ -379,7 +383,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			//
 			// The same write copies the master's DAH to the extra records (see pageDAH).
 			if res != nil && hashes[idx] != nil && !minedBlockInfo.UnsetMined && res.ChildCount > 0 {
-				work.items = append(work.items, mineLockClearItem(hashes[idx], res, dahEnabled))
+				work.items = append(work.items, mineLockClearItem(hashes[idx], res, copyInLockClear))
 			}
 		}
 
@@ -415,7 +419,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 				extraRecords = append(extraRecords, hashes[idx])
 			case LuaSignalDAHSet, LuaSignalDAHUnset:
 				// External store DAH is disabled - lifecycle managed by pruner service
-				queueSeparateChildDAH(&childDAH, hashes[idx], res, minedBlockInfo.UnsetMined, dahEnabled, dahHeight)
+				queueSeparateChildDAH(&childDAH, hashes[idx], res, minedBlockInfo.UnsetMined || !copyInLockClear, dahEnabled, dahHeight)
 			}
 		}
 	}
@@ -573,23 +577,33 @@ func masterPageDAH(external bool, dah *uint32, version dahVersion) pageDAH {
 }
 
 // mineLockClearItem builds the lock-clear item of a mined transaction from its setMined reply, with
-// the reply's page DAH when retention is on.
-func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, dahEnabled bool) lockClearItem {
+// the reply's page DAH when copyInLockClear is set.
+func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, copyInLockClear bool) lockClearItem {
 	item := lockClearItem{txID: txID, childCount: res.ChildCount}
-	if dahEnabled {
+	if copyInLockClear {
 		item.dah = luaPageDAH(res)
 	}
 
 	return item
 }
 
+// lockVersionsPages reports whether SetLocked(true) gives each pagination record its master's
+// version in the same write as the DAH clear, which the Lua setLocked does and the native sub-op does
+// not yet. Only then may a mine copy the DAH in its lock-clear write: without it a copy computed
+// before a concurrent lock, and delayed past it, could restore a DAH the lock cleared, and nothing
+// would clear it again. Elsewhere the DAH takes the signal-driven write, as before.
+func (s *Store) lockVersionsPages() bool {
+	return !s.useNativeForSubOp(subOpSetLocked)
+}
+
 // queueSeparateChildDAH queues the separate page write for a setMined reply's DAH signal. A mine whose
-// reply carries the master's version copies the DAH in its lock-clear write instead (see pageDAH). An
-// unmine, which makes no lock-clear write, and a reply with no version (a native-op server that
-// reports none) use the separate write, with its retry. A DAH set needs retention on, and takes the
-// master's reported stamp, else dahHeight.
-func queueSeparateChildDAH(f *childDAHFollowUps, txID *chainhash.Hash, res *LuaMapResponse, unsetMined, dahEnabled bool, dahHeight uint32) {
-	if !unsetMined && res.HasDAHVersion {
+// reply carries the master's version copies the DAH in its lock-clear write instead (see pageDAH),
+// unless separate is set: an unmine, which makes no lock-clear write, or a store whose lock gives
+// pages no version (see lockVersionsPages). Those, and a reply with no version (a native-op server
+// that reports none), use the separate write, with its retry. A DAH set needs retention on, and
+// takes the master's reported stamp, else dahHeight.
+func queueSeparateChildDAH(f *childDAHFollowUps, txID *chainhash.Hash, res *LuaMapResponse, separate, dahEnabled bool, dahHeight uint32) {
+	if !separate && res.HasDAHVersion {
 		return
 	}
 
@@ -745,7 +759,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 		return nil, errors.NewStorageError("[readExtraRecordCounts] failed to read the extra record count of %d txs", len(ids), err)
 	}
 
-	return extraRecordItems(records, ids, s.settings.GetUtxoStoreSpentDeleteRetention() > 0)
+	return extraRecordItems(records, ids, s.settings.GetUtxoStoreSpentDeleteRetention() > 0 && s.lockVersionsPages())
 }
 
 // extraRecordItems turns the batch read of readExtraRecordCounts into one

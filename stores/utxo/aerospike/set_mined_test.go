@@ -993,11 +993,14 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		want        pageDAH
 		separate    bool // the DAH goes through the separate page write instead
 		unset       bool // an unmine, which makes no lock-clear item
+		native      bool // setLocked runs as the native sub-op, which gives pages no version
 	}{
 		{name: "lua, retention on", retention: 10, record: luaRecord, want: carried},
 		{name: "lua, signal without a version (native ops)", retention: 10, record: luaReply(false), separate: true},
 		{name: "lua, clear signal with a version", retention: 10, record: luaClear, want: pageDAH{carry: true, version: 4}},
 		{name: "lua unmine, clear signal with a version", retention: 10, record: luaClear, unset: true, separate: true},
+		{name: "lua, native setLocked", retention: 10, record: luaRecord, native: true, separate: true},
+		{name: "expressions, native setLocked", expressions: true, retention: 10, record: expressionsRecord(true), native: true, separate: true},
 		{name: "lua, retention off", record: luaRecord, want: pageDAH{}},
 		{name: "expressions, version read", expressions: true, retention: 10, record: expressionsRecord(true), want: carried},
 		{name: "expressions, no version read (retention off)", expressions: true, record: expressionsRecord(false), want: pageDAH{}},
@@ -1005,6 +1008,7 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestStoreForSetMinedExpressions(t)
 			s.settings.GlobalBlockHeightRetention = tc.retention
+			s.useNativeTeranodeOps.Store(tc.native)
 			pageWrites := 0
 			s.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
 				pageWrites++
@@ -1105,6 +1109,44 @@ func TestSetMinedReplyWithoutVersionWritesPagesSeparately(t *testing.T) {
 			}
 
 			require.Equal(t, tc.want, dah)
+		})
+	}
+}
+
+// TestReadExtraRecordCountsCarriesDAHWhereTheLockVersionsPages pins that the FILTERED_OUT repeat read
+// copies the master's DAH only with retention on and where setLocked gives pages a version.
+func TestReadExtraRecordCountsCarriesDAHWhereTheLockVersionsPages(t *testing.T) {
+	hash := chainhash.Hash{0xEF}
+
+	for _, tc := range []struct {
+		name      string
+		retention uint32
+		native    bool
+		want      pageDAH
+	}{
+		{name: "retention on, Lua setLocked", retention: 10, want: pageDAH{carry: true, height: 1154, version: 3}},
+		{name: "retention off", want: pageDAH{}},
+		{name: "native setLocked", retention: 10, native: true, want: pageDAH{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForGet(t)
+			s.settings.GlobalBlockHeightRetention = tc.retention
+			s.useNativeTeranodeOps.Store(tc.native)
+			s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				for _, r := range records {
+					r.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+						fields.TotalExtraRecs.String(): 2, fields.External.String(): true,
+						fields.DeleteAtHeight.String(): 1154, fields.DAHVersion.String(): 3,
+					}}
+				}
+
+				return nil
+			}
+
+			items, err := s.readExtraRecordCounts([]chainhash.Hash{hash})
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			require.Equal(t, tc.want, items[0].dah)
 		})
 	}
 }
