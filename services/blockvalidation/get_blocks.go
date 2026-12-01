@@ -724,7 +724,7 @@ func (u *Server) fetchAndStoreSubtreeWith(ctx context.Context, block *model.Bloc
 	}
 
 	if fetch.nodes != 0 && !hasNodes(subtree, fetch.nodes) {
-		return nil, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), numberOfNodes, fetch.nodes)
+		return nil, markCacheBypassRetryable(errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtree] peer %s served subtree %s with %d nodes or a zero node, the block needs %d nodes", peerID, subtreeHash.String(), numberOfNodes, fetch.nodes))
 	}
 
 	subtreeBytes, err := subtree.Serialize()

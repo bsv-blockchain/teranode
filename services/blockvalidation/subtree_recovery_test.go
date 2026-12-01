@@ -63,6 +63,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		// validatedPadded keeps the subtree data and stores the padded list as the validated
 		// FileTypeSubtree, on a block whose every transaction has a record.
 		validatedPadded bool
+		cachedRepeated  bool
 		wantErr         bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
@@ -74,6 +75,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a list with the last node repeated is refused and the next peer asked", peers: []*p2p.PeerInfo{padded, good}},
 		{name: "only a list with a zero node leaves the block unmarked", peers: []*p2p.PeerInfo{zero}, wantErr: true},
 		{name: "a peer behind a poisoned cache is asked again past the cache", peers: []*p2p.PeerInfo{poisoned}},
+		{name: "a same-root wrong-node cache response is retried past the cache", peers: []*p2p.PeerInfo{poisoned}, cachedRepeated: true},
 		{name: "a peer that times out is passed over", peers: []*p2p.PeerInfo{slow, good}},
 		{name: "a stored list with the last node repeated is dropped and fetched again", peers: []*p2p.PeerInfo{good}, stored: true},
 		{name: "a list replaced after recovery stores it is dropped and fetched again", peers: []*p2p.PeerInfo{good}, replaced: true},
@@ -160,9 +162,15 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", slowURL, subtreeHash), httpmock.NewErrorResponder(context.DeadlineExceeded))
 
 			// The cache in front of this peer replays a truncated body until the request misses it.
+			var cacheBypassRequests int
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", poisonedURL, subtreeHash), func(req *http.Request) (*http.Response, error) {
 				if req.URL.Query().Has("cachebust") {
+					cacheBypassRequests++
 					return httpmock.NewBytesResponse(200, nodes), nil
+				}
+
+				if tt.cachedRepeated {
+					return httpmock.NewBytesResponse(200, repeated), nil
 				}
 
 				return httpmock.NewBytesResponse(200, nodes[:len(nodes)-1]), nil
@@ -228,6 +236,9 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, mined)
 			require.True(t, stored, "the fetched subtree is stored as FileTypeSubtreeToCheck")
+			if tt.cachedRepeated {
+				require.Equal(t, 1, cacheBypassRequests, "the only peer is retried past the cache")
+			}
 
 			storedList, getErr := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck)
 			require.NoError(t, getErr)
