@@ -1324,7 +1324,6 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		return s.PreserveTransactionsWithExpressions(ctx, txIDs, preserveUntilHeight)
 	}
 
-	// Use batch operations for efficiency
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 	batchUDFPolicy := aerospike.NewBatchUDFPolicy()
 
@@ -1339,6 +1338,74 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		aerospike.ExpBinExists(fields.PreserveUntil.String()),
 	)
 
+	var (
+		tally    luaPreserveTally
+		pagesErr error
+	)
+
+	err := forEachPreserveChunk(ctx, txIDs, utxo.PreserveChunkSize(s.settings), func(chunk []chainhash.Hash) error {
+		chunkPagesErr, chunkErr := s.preserveChunkLua(ctx, chunk, preserveUntilHeight, batchPolicy, batchUDFPolicy, &tally)
+		pagesErr = errors.JoinCapped(10, pagesErr, chunkPagesErr)
+
+		return chunkErr
+	})
+
+	tally.log(s.logger, len(txIDs))
+
+	if err != nil {
+		return err
+	}
+
+	if pagesErr != nil {
+		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
+	}
+
+	return nil
+}
+
+// forEachPreserveChunk calls fn on consecutive sub-slices of txIDs of at most chunkSize, in order.
+// It stops at the first chunk that fails: the pruner skips its deletion phase on any error and
+// re-runs every preservation next cycle, so later chunks would protect nothing extra, and on a
+// cluster that is failing they would only add a timeout each. It also stops when ctx is done,
+// since BatchOperate does not watch the context.
+func forEachPreserveChunk(ctx context.Context, txIDs []chainhash.Hash, chunkSize int, fn func(chunk []chainhash.Hash) error) error {
+	for start := 0; start < len(txIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return errors.NewStorageError("[PreserveTransactions] stopped after %d of %d transactions", start, len(txIDs), err)
+		}
+
+		end := min(start+chunkSize, len(txIDs))
+
+		if err := fn(txIDs[start:end]); err != nil {
+			return errors.NewStorageError("[PreserveTransactions] failed to preserve transactions %d-%d of %d", start, end-1, len(txIDs), err)
+		}
+	}
+
+	return nil
+}
+
+// luaPreserveTally adds up the Lua path's per-record outcomes across chunks, so the summary lines
+// describe the whole call.
+type luaPreserveTally struct {
+	preserved, skipped, keyErrors, parseErrors, luaErrors, noResponse int
+}
+
+func (t *luaPreserveTally) log(logger ulogger.Logger, total int) {
+	if t.keyErrors > 0 {
+		logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", t.keyErrors, total)
+	}
+
+	if t.parseErrors > 0 || t.luaErrors > 0 || t.noResponse > 0 {
+		logger.Errorf("[PreserveTransactions] Errors processing %d transactions: %d parse failures, %d lua errors, %d missing responses", total, t.parseErrors, t.luaErrors, t.noResponse)
+	}
+
+	logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", t.preserved, total, t.skipped)
+}
+
+// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure;
+// pagesErr is a failed page follow-up for masters the chunk did preserve.
+func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32,
+	batchPolicy *aerospike.BatchPolicy, batchUDFPolicy *aerospike.BatchUDFPolicy, tally *luaPreserveTally) (pagesErr, err error) {
 	// Build batchRecords via append so a failed NewKey doesn't leave a nil
 	// entry in the slice — client.BatchOperate can nil-deref on nil entries.
 	// recordTxIDs tracks the original txID for each surviving batch record so
@@ -1346,11 +1413,10 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
 	recordTxIDs := make([]chainhash.Hash, 0, len(txIDs))
 
-	var keyErrors int
 	for _, txID := range txIDs {
-		key, err := aerospike.NewKey(s.namespace, s.setName, txID[:])
-		if err != nil {
-			keyErrors++
+		key, keyErr := aerospike.NewKey(s.namespace, s.setName, txID[:])
+		if keyErr != nil {
+			tally.keyErrors++
 			continue
 		}
 
@@ -1361,39 +1427,27 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		recordTxIDs = append(recordTxIDs, txID)
 	}
 
-	if keyErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", keyErrors, len(txIDs))
-	}
-
 	if len(batchRecords) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// Execute batch operation
-	err := s.client.BatchOperate(batchPolicy, batchRecords)
-	if err != nil {
-		return errors.NewStorageError("failed to preserve %d transactions: %s", len(txIDs), err.Error(), err)
+	if batchErr := s.batchOperate(batchPolicy, batchRecords); batchErr != nil {
+		return nil, errors.NewStorageError("failed to preserve %d transactions: %s", len(txIDs), batchErr.Error(), batchErr)
 	}
-
-	// Check results and handle external transactions
-	preservedCount := 0
-	var parseErrors, luaErrors, noResponseErrors int
-
-	var skippedCount int
 
 	// external masters that were preserved: their pagination records need their DAH cleared too
 	var preservedExternal []preservedMaster
 
 	for i, record := range batchRecords {
 		if record == nil {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing batch record; %s", recordTxIDs[i].String(), describeAerospikeBatchRecord(record))
 			continue
 		}
 
 		batchRecord := record.BatchRec()
 		if batchRecord == nil {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing batch record; %s", recordTxIDs[i].String(), describeAerospikeBatchRecord(record))
 			continue
 		}
@@ -1414,7 +1468,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 			// a deliberate skip by the eligibility gate, not an error.
 			var aErr *aerospike.AerospikeError
 			if errors.As(batchRecord.Err, &aErr) && aErr.ResultCode == types.FILTERED_OUT {
-				skippedCount++
+				tally.skipped++
 				continue
 			}
 
@@ -1425,45 +1479,33 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		response := batchRecord.Record
 		if response != nil && response.Bins != nil && response.Bins[LuaSuccess.String()] != nil {
 			rawResponse := response.Bins[LuaSuccess.String()]
-			res, err := s.ParseLuaMapResponse(rawResponse)
-			if err != nil {
-				parseErrors++
-				s.logger.Warnf("[PreserveTransactions][%s] failed to parse response bin %q (value %s); %s: %v", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeValue(rawResponse), describeAerospikeBatchRecord(record), err)
+			res, parseErr := s.ParseLuaMapResponse(rawResponse)
+			if parseErr != nil {
+				tally.parseErrors++
+				s.logger.Warnf("[PreserveTransactions][%s] failed to parse response bin %q (value %s); %s: %v", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeValue(rawResponse), describeAerospikeBatchRecord(record), parseErr)
 				continue
 			}
 
 			switch res.Status {
 			case LuaStatusOK:
-				preservedCount++
+				tally.preserved++
 
 				// Not gated on LuaSignalPreserve: the follow-up reads External itself, so this does
 				// not depend on the native op emitting the same signal as the UDF.
 				preservedExternal = append(preservedExternal, preservedMaster{txID: recordTxIDs[i], version: reportedDAHVersion(res)})
 			case LuaStatusError:
 				if res.ErrorCode != LuaErrorCodeTxNotFound {
-					luaErrors++
+					tally.luaErrors++
 					s.logger.Warnf("[PreserveTransactions][%s] preserveUntil returned error: %s", recordTxIDs[i].String(), res.Message)
 				}
 			}
 		} else {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing expected response bin %q; %s", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeBatchRecord(record))
 		}
 	}
 
-	pagesErr := s.clearPreservedPagesDAH(ctx, preservedExternal)
-
-	if parseErrors > 0 || luaErrors > 0 || noResponseErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] Errors processing %d transactions: %d parse failures, %d lua errors, %d missing responses", len(txIDs), parseErrors, luaErrors, noResponseErrors)
-	}
-
-	s.logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", preservedCount, len(txIDs), skippedCount)
-
-	if pagesErr != nil {
-		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
-	}
-
-	return nil
+	return s.clearPreservedPagesDAH(ctx, preservedExternal), nil
 }
 
 // preservedMaster is a master PreserveTransactions preserved on the Lua path, with the dahVer its

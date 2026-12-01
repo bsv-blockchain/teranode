@@ -32,6 +32,7 @@ type phaseTimer struct {
 	start, last time.Time
 	counts      []phaseCount
 	timings     []phaseTiming
+	failed      bool
 }
 
 type phaseCount struct {
@@ -84,6 +85,18 @@ func (p *phaseTimer) done(phase string) {
 	prometheusSubtreeProcessorReorgPhase.WithLabelValues(p.op, phase).Observe(d.Seconds())
 }
 
+// fail records the time since the last phase as after_last_phase, once. A failed operation calls
+// it before cleanup that runs inside the timed span, so the cleanup does not count as the phase
+// that failed.
+func (p *phaseTimer) fail() {
+	if p == nil || p.failed {
+		return
+	}
+
+	p.failed = true
+	p.done("after_last_phase")
+}
+
 // finish logs the summary line: the total, the counts, and every phase in order. When the operation
 // failed it first records the time since the last phase as after_last_phase, which is the phase
 // that failed. A success records no such phase: the tail to the deferred call is not a phase, and
@@ -94,7 +107,7 @@ func (p *phaseTimer) finish(failed bool) {
 	}
 
 	if failed {
-		p.done("after_last_phase")
+		p.fail()
 	}
 
 	var b strings.Builder
