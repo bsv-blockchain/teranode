@@ -277,12 +277,9 @@ func TestLanePositionMigrationPostgres(t *testing.T) {
 	require.NoError(t, oldDB.Close())
 }
 
-// On a database from before lane_position, an open transaction on transactions
-// keeps the ADD COLUMN from getting its lock. The store retries within
-// laneColumnMigrationLimit and then refuses to open, rather than waiting with
-// no deadline while every query on transactions queues behind it; a reader on
-// another connection is never held for long. Once the transaction ends, the
-// next attempt adds the column.
+// On a database from before lane_position, an open transaction on transactions keeps the ADD
+// COLUMN from its lock. The open fails at laneColumnMigrationLimit instead of waiting forever, and
+// an open still retrying when the transaction ends adds the column.
 func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
@@ -298,18 +295,27 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	_, err = oldDB.Exec(oldPostgresTransactionsTable)
 	require.NoError(t, err)
 
+	requireColumnMigrationBoundsTheLockWait(t, dbURL, oldDB, sqlLaneColumns[0], "bigint")
+}
+
+// requireColumnMigrationBoundsTheLockWait opens the store on a database missing column c while a
+// transaction holds a read lock on c's table. With a one-second migration limit the open fails within
+// a few seconds and a reader is never queued for long; an open still retrying when the holder ends
+// adds the column with type wantType.
+func requireColumnMigrationBoundsTheLockWait(t *testing.T, dbURL *url.URL, db *sql.DB, c sqlLaneColumn, wantType string) {
+	t.Helper()
+
 	saved := laneColumnMigrationLimit
 	t.Cleanup(func() { laneColumnMigrationLimit = saved })
 
-	holder, err := oldDB.Begin()
+	holder, err := db.Begin()
 	require.NoError(t, err)
 
-	_, err = holder.Exec(`SELECT count(*) FROM transactions`)
+	_, err = holder.Exec(`SELECT count(*) FROM ` + c.table)
 	require.NoError(t, err)
 
-	// A reader on its own connection, polling while the store retries. Each
-	// read may queue behind one ALTER attempt, so at most about the 200ms
-	// lock_timeout.
+	// A reader on its own connection, polling while the store retries. Each read may queue behind
+	// one ALTER attempt, so at most about the 200ms lock_timeout.
 	readerDone := make(chan time.Duration)
 
 	go func() {
@@ -319,7 +325,7 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 			started := time.Now()
 
 			var n int
-			if err := oldDB.QueryRow(`SELECT count(*) FROM transactions`).Scan(&n); err != nil {
+			if err := db.QueryRow(`SELECT count(*) FROM ` + c.table).Scan(&n); err != nil {
 				worst = time.Hour
 				break
 			}
@@ -334,12 +340,15 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	started := time.Now()
 
 	_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	elapsed := time.Since(started)
+
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "could not add lane_position column")
-	require.Less(t, time.Since(started), 30*time.Second)
+	require.Contains(t, err.Error(), "could not add "+c.column+" column")
+	// The limit, plus at most one 2s backoff and one last 200ms attempt.
+	require.GreaterOrEqual(t, elapsed, time.Second)
+	require.Less(t, elapsed, 5*time.Second)
 	require.Less(t, <-readerDone, time.Second)
 
-	// The holder ends while the store is retrying: the column goes in.
 	laneColumnMigrationLimit = time.Minute
 
 	go func() {
@@ -349,11 +358,11 @@ func TestLanePositionMigrationPostgresBoundsTheLockWait(t *testing.T) {
 
 	store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
+	require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
 
-	var columns int
-	require.NoError(t, oldDB.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'transactions' AND column_name = 'lane_position'`).Scan(&columns))
-	require.Equal(t, 1, columns)
-	require.NotNil(t, store)
+	var dataType string
+	require.NoError(t, db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`, c.table, c.column).Scan(&dataType))
+	require.Equal(t, wantType, dataType)
 }
 
 // A conflicting create on the single-CTE path commits its record, then writes the parent links in a
@@ -502,9 +511,8 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 	require.NoError(t, store.PrepareLaneSchema(context.Background()))
 }
 
-// On a database missing conflict_owner or recovery, an open transaction on the table keeps the
-// ADD COLUMN from its lock: the open fails at laneColumnMigrationLimit instead of waiting forever,
-// and an open that is still retrying when the holder ends adds the column.
+// On a current schema with conflict_owner or recovery dropped, opening the store bounds its wait for
+// the table lock the same way as for the lane columns.
 func TestConflictColumnsMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
@@ -521,42 +529,12 @@ func TestConflictColumnsMigrationPostgresBoundsTheLockWait(t *testing.T) {
 
 	defer func() { require.NoError(t, admin.Close()) }()
 
-	saved := laneColumnMigrationLimit
-	t.Cleanup(func() { laneColumnMigrationLimit = saved })
-
 	for _, c := range []sqlLaneColumn{conflictOwnerColumn, conflictRecoveryColumn} {
 		t.Run(c.column, func(t *testing.T) {
 			_, err := admin.Exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
 			require.NoError(t, err)
 
-			holder, err := admin.Begin()
-			require.NoError(t, err)
-
-			_, err = holder.Exec(`SELECT count(*) FROM ` + c.table)
-			require.NoError(t, err)
-
-			laneColumnMigrationLimit = time.Second
-			started := time.Now()
-
-			_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "could not add "+c.column+" column")
-			require.Less(t, time.Since(started), 30*time.Second)
-
-			laneColumnMigrationLimit = time.Minute
-
-			go func() {
-				time.Sleep(500 * time.Millisecond)
-				_ = holder.Rollback()
-			}()
-
-			store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
-			require.NoError(t, err)
-			require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
-
-			var columns int
-			require.NoError(t, admin.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`, c.table, c.column).Scan(&columns))
-			require.Equal(t, 1, columns)
+			requireColumnMigrationBoundsTheLockWait(t, dbURL, admin, c, "bytea")
 		})
 	}
 }
