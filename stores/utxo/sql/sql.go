@@ -6696,9 +6696,9 @@ func addLaneColumnSQL(c sqlLaneColumn) string {
 }
 
 // laneColumnMigrationLimit is how long addLanePositionColumn retries, across all the lane
-// columns together, before the store refuses to open. At open, outputs.spending_height shares the
-// same deadline. It only matters on the first start of a
-// build against a database from before the columns, beside a process that keeps a transaction open
+// columns together, before the store refuses to open. At open, the transactions indexes and
+// outputs.spending_height share the same deadline. It only matters when an index or column is
+// missing, beside a process that keeps a transaction open
 // on transactions or outputs for all of this time. Other processes opening the store wait on the
 // schema lock for at most this long too, plus one last attempt.
 var laneColumnMigrationLimit = 5 * time.Minute
@@ -6721,6 +6721,10 @@ func addLanePositionColumn(db DBExecutor, limit time.Duration) error {
 }
 
 func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
+	return execWithLockRetry(db, addLaneColumnSQL(c), deadline)
+}
+
+func execWithLockRetry(db DBExecutor, stmt string, deadline time.Time) error {
 	ctx := context.Background()
 
 	switch e := db.(type) {
@@ -6731,7 +6735,6 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 	}
 
 	backoff := 50 * time.Millisecond
-	stmt := addLaneColumnSQL(c)
 
 	for {
 		_, err := db.Exec(stmt)
@@ -6747,6 +6750,20 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 
 		backoff = min(2*backoff, 2*time.Second)
 	}
+}
+
+// createPostgresIndex skips an existing index without taking a lock on its table. A missing
+// index retries short lock requests so a writer cannot hold the open or queue later writers.
+func createPostgresIndex(db DBExecutor, name, statement string, deadline time.Time) error {
+	return execWithLockRetry(db, `
+		DO $$
+		BEGIN
+			IF to_regclass('`+name+`') IS NULL THEN
+				PERFORM set_config('lock_timeout', '200ms', true);
+				`+statement+`
+			END IF;
+		END $$;
+	`, deadline)
 }
 
 // addSqliteLaneColumns is addLanePositionColumn for SQLite, which has no lock to wait for.
@@ -6809,6 +6826,8 @@ func isLockNotAvailable(err error) bool {
 
 // createPostgresSchemaImpl contains the actual implementation, now testable
 func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
+	migrationDeadline := time.Now().Add(laneColumnMigrationLimit)
+
 	if _, err := db.Exec(`
       CREATE TABLE IF NOT EXISTS transactions (
          id               BIGSERIAL PRIMARY KEY
@@ -6832,17 +6851,17 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create transactions table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_hash", `CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`, migrationDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_hash index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "px_unmined_since_transactions", `CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`, migrationDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create px_unmined_since_transactions index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_delete_at_height", `CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`, migrationDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_delete_at_height index - [%+v]", err)
 	}
@@ -6975,9 +6994,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not add preserve_until column to transactions table - [%+v]", err)
 	}
 
-	// One deadline bounds every column migration of this open, the lane columns
-	// and spending_height together.
-	migrationDeadline := time.Now().Add(laneColumnMigrationLimit)
+	// One deadline bounds the transactions indexes and every column migration of this open.
 
 	if err := addLanePositionColumn(db, time.Until(migrationDeadline)); err != nil {
 		_ = db.Close()

@@ -506,19 +506,71 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 		_, err = holder.Exec(`SELECT count(*) FROM ` + table)
 		require.NoError(t, err)
 	}
+	_, err = holder.Exec(`INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100)`)
+	require.NoError(t, err)
 
 	saved := laneColumnMigrationLimit
 	t.Cleanup(func() { laneColumnMigrationLimit = saved })
 
 	laneColumnMigrationLimit = time.Second
 
-	// An open that waits on the held locks fails here at the deadline, rather than hanging the run.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// A lock wait on the current schema would exhaust this context.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	store, err := New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
 	require.NoError(t, store.PrepareLaneSchema(ctx))
+}
+
+func TestTransactionsIndexMigrationPostgresBoundsTheLockWait(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	for _, index := range []string{"ux_transactions_hash", "px_unmined_since_transactions", "ux_transactions_delete_at_height"} {
+		t.Run(index, func(t *testing.T) {
+			dbURL := startLanePositionPostgres(t)
+			first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.NoError(t, err)
+			require.Eventually(t, first.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+			admin, err := sql.Open("pgx", dbURL.String())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, admin.Close()) }()
+
+			_, err = admin.Exec(`DROP INDEX ` + index)
+			require.NoError(t, err)
+
+			holder, err := admin.Begin()
+			require.NoError(t, err)
+			defer func() { _ = holder.Rollback() }()
+			_, err = holder.Exec(`INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100)`)
+			require.NoError(t, err)
+
+			saved := laneColumnMigrationLimit
+			t.Cleanup(func() { laneColumnMigrationLimit = saved })
+			laneColumnMigrationLimit = time.Second
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			elapsed := time.Since(started)
+			require.ErrorContains(t, err, "could not create "+index+" index")
+			require.GreaterOrEqual(t, elapsed, time.Second)
+			require.Less(t, elapsed, 5*time.Second)
+
+			require.NoError(t, holder.Rollback())
+			laneColumnMigrationLimit = time.Minute
+			_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.NoError(t, err)
+
+			var exists bool
+			require.NoError(t, admin.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, index).Scan(&exists))
+			require.True(t, exists)
+		})
+	}
 }
 
 // On a current schema with conflict_owner or recovery dropped, opening the store bounds its wait for
