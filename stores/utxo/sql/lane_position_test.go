@@ -311,6 +311,8 @@ func requireColumnMigrationBoundsTheLockWait(t *testing.T, dbURL *url.URL, db *s
 	holder, err := db.Begin()
 	require.NoError(t, err)
 
+	t.Cleanup(func() { _ = holder.Rollback() })
+
 	_, err = holder.Exec(`SELECT count(*) FROM ` + c.table)
 	require.NoError(t, err)
 
@@ -339,7 +341,11 @@ func requireColumnMigrationBoundsTheLockWait(t *testing.T, dbURL *url.URL, db *s
 	laneColumnMigrationLimit = time.Second
 	started := time.Now()
 
-	_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	// An open that waits on the holder fails here at the deadline, rather than hanging the run.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err = New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	elapsed := time.Since(started)
 
 	require.Error(t, err)
