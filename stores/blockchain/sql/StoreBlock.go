@@ -316,10 +316,12 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// transaction grows with the fork's depth but not with the size of the blocks: it
 	// touches block rows only, never transactions or coins.
 	//
-	// The common extend keeps its single auto-committed INSERT, which already writes
-	// the correct flag and needs no repair.
+	// The common extend keeps its single auto-committed INSERT, which already writes the
+	// correct flag and needs no repair. A block's lane map rows are not written here: block
+	// validation's mined step inserts them after the block is stored.
 	var (
 		newBlockID    uint64
+		parentID      uint64
 		height        uint32
 		storedInvalid bool
 		reconcileErr  error
@@ -327,11 +329,27 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	)
 
 	if onMainChain {
-		newBlockID, height, _, storedInvalid, err = s.storeBlock(ctx, s.db, block, peerID, storeBlockOptions, onMainChain)
+		newBlockID, height, _, storedInvalid, parentID, err = s.storeBlock(ctx, s.db, block, peerID, storeBlockOptions, onMainChain)
 		if err != nil {
 			return 0, height, s.typedStoreBlockError(err, block)
 		}
 	} else {
+		// Read the best block before the insert, so the new row cannot be its own best.
+		// slowPathMu, held for the whole call, keeps this process from moving it before
+		// the insert; reading inside the transaction while storeBlock reads its parent on
+		// another connection deadlocks SQLite. Under chain write locking it is read again
+		// in the transaction, for the other processes.
+		var bestHeight uint32
+		if !storeBlockOptions.Invalid {
+			if bestErr := s.readBestValidHeight(ctx, s.db, &bestHeight); bestErr != nil {
+				return 0, 0, errors.NewStorageError("[%s] failed to read the best block height for the checkpoint fork rule", block.Hash().String(), bestErr)
+			}
+		}
+
+		if s.forkBestReadHook != nil {
+			s.forkBestReadHook()
+		}
+
 		// RetryTx keeps the pool's retry and circuit-breaker behaviour, but retries
 		// the whole transaction rather than one statement: a statement that fails
 		// inside a PostgreSQL transaction aborts it, so only a fresh BEGIN can retry.
@@ -363,9 +381,18 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 				if storeErr = s.lockChainWrites(ctx, tx); storeErr != nil {
 					return storeErr
 				}
+
+				// slowPathMu keeps this process's writes off the best block, but another
+				// process can move it until this transaction holds the chain write lock. With
+				// the lock, read it again here, under the lock and before the insert.
+				if s.chainWriteLocking() {
+					if storeErr = s.readBestValidHeight(ctx, tx, &bestHeight); storeErr != nil {
+						return storeErr
+					}
+				}
 			}
 
-			newBlockID, height, _, storedInvalid, storeErr = s.storeBlock(ctx, tx, block, peerID, storeBlockOptions, onMainChain)
+			newBlockID, height, _, storedInvalid, parentID, storeErr = s.storeBlock(ctx, tx, block, peerID, storeBlockOptions, onMainChain)
 			if storeErr != nil {
 				return storeErr
 			}
@@ -376,6 +403,15 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 			// statement that could only fail it.
 			if storedInvalid {
 				return nil
+			}
+
+			// Only a block that does not extend the best block can fork below a
+			// checkpoint the best chain has passed; one that extends it sits above
+			// every such checkpoint. Checked here, in the insert's transaction, so a
+			// tip that passed the checkpoint while the block was being validated is
+			// still seen.
+			if forkErr := s.rejectForkBelowPassedCheckpoint(block.Hash(), height, bestHeight); forkErr != nil {
+				return forkErr
 			}
 
 			reconcile := func() (bool, int64, error) {
@@ -461,7 +497,7 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// let a rolled-back fork attempt leave an entry with no row behind it, which the
 	// next block's median-time-past would then read.
 	if !storedInvalid {
-		s.blockTimestampCache.Add(height, block.Header.Timestamp)
+		s.blockTimestampCache.Add(newBlockID, parentID, block.Header.Timestamp)
 	}
 
 	// Reset response cache to invalidate cached best block ID and headers
@@ -553,7 +589,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 		s.updateMaxBlockID(newBlockID)
 
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.resetChainWalkCache()
 
 			rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
@@ -614,7 +649,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 			}
 		}
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.updateMaxBlockID(newBlockID)
 			rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
 			defer rebuildCancel()
@@ -632,7 +666,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 		rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
 		defer rebuildCancel()
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.updateMaxBlockID(newBlockID)
 			s.resetChainWalkCache()
 		}
@@ -699,6 +732,44 @@ func (s *SQL) getPreviousBlockInfo(ctx context.Context, prevBlockHash chainhash.
 	return id, chainWork, height, invalid, nil
 }
 
+// bestValidHeightQuery reads the height of the best valid block, ordered as getBestBlockID orders.
+const bestValidHeightQuery = `
+	SELECT height
+	FROM blocks
+	WHERE invalid = false
+	ORDER BY chain_work DESC, id ASC
+	LIMIT 1
+`
+
+// readBestValidHeight sets bestHeight to the height of the best valid block, or leaves it
+// at 0 on an empty store. It reads nothing when no checkpoints are configured, since the
+// checkpoint fork rule is its only user.
+func (s *SQL) readBestValidHeight(ctx context.Context, exec execQuerier, bestHeight *uint32) error {
+	if s.chainParams == nil || len(s.chainParams.Checkpoints) == 0 {
+		return nil
+	}
+
+	if err := exec.QueryRowContext(ctx, bestValidHeightQuery).Scan(bestHeight); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	return nil
+}
+
+// rejectForkBelowPassedCheckpoint returns a BlockInvalid error when a block at height
+// is below a checkpoint the best valid block (at bestHeight) has reached: bitcoin-sv's
+// bad-fork-prior-to-checkpoint. Callers read bestHeight under slowPathMu, and again under the
+// chain write lock where other processes write the chain, so no writer that takes that lock can
+// move the best block between the read and their write. A main-chain extend inserts without it;
+// a single block-validation instance, the documented deployment, holds slowPathMu for both.
+func (s *SQL) rejectForkBelowPassedCheckpoint(hash *chainhash.Hash, height, bestHeight uint32) error {
+	if s.chainParams == nil || !model.ForkBelowCheckpoint(s.chainParams.Checkpoints, height, bestHeight) {
+		return nil
+	}
+
+	return errors.NewBlockInvalidError("[%s] bad-fork-prior-to-checkpoint: block height %d is below a checkpoint the best block (height %d) has passed", hash.String(), height, bestHeight)
+}
+
 // execQuerier is the subset of database calls storeBlock needs. Both *usql.DB and
 // *sql.Tx satisfy it, so the INSERT can run on the pool (fast path) or inside a
 // transaction that also carries the on_main_chain reconciliation (fork path).
@@ -758,9 +829,11 @@ type execQuerier interface {
 //   - uint32: The height of the block in the blockchain
 //   - []byte: The calculated cumulative chain work for this block as a byte array
 //   - bool: Whether the row was written invalid, by request or inherited from an invalid parent
+//   - uint64: The parent block's database ID, which StoreBlock records with the new block in the
+//     median-time cache once the row is committed
 //   - error: Any error encountered during the operation, including validation failures. A
 //     failed INSERT returns the driver's error unwrapped; StoreBlock types it
-func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool) (uint64, uint32, []byte, bool, error) {
+func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool) (uint64, uint32, []byte, bool, uint64, error) {
 	var (
 		coinbaseTxID string
 		q            string
@@ -773,7 +846,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	genesis, height, previousBlockID, previousChainWork, previousBlockInvalid, err := s.getPreviousBlockData(ctx, coinbaseTxID, block)
 	if err != nil {
 		s.logger.Errorf("[StoreBlock] Failed to get previous block data for block %s: %v", block.Hash().String(), err)
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	storeAsInvalid := previousBlockInvalid || storeBlockOptions.Invalid
@@ -792,7 +865,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	// branch of getPreviousBlockData does not start enforcing anything on genesis.
 	if !storeAsInvalid {
 		if err := s.validateCoinbaseHeight(block, height); err != nil {
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
 		}
 	}
 
@@ -808,7 +881,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 
 	// Genesis blocks cannot have custom IDs (except during initialization with ID=0)
 	if genesis && storeBlockOptions.ID > 0 {
-		return 0, 0, nil, false, errors.NewInvalidArgumentError("genesis block cannot have custom ID")
+		return 0, 0, nil, false, 0, errors.NewInvalidArgumentError("genesis block cannot have custom ID")
 	}
 
 	// A caller-chosen id must be the one reserved for this hash, because the
@@ -817,7 +890,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	if useCustomID && !genesis {
 		alreadyStored, err := s.checkCallerSuppliedBlockID(ctx, block.Hash(), storeBlockOptions.ID)
 		if err != nil {
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
 		}
 
 		// A hash that is already stored goes on to the INSERT, which returns
@@ -825,10 +898,10 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		// attempt landed treat that as success, so a late caller still holding a
 		// refused id must not get the id-order refusal, nor drop a reservation.
 		//
-		// Checked before the INSERT, because the extend path auto-commits it. This
-		// runs for a block stored invalid too, unlike the BIP34 guard above: the
-		// rule is about the row's place in the parent_id graph, which the ancestry
-		// walks follow whatever the invalid flag says, not about the block's validity.
+		// Checked before the INSERT, because the extend path auto-commits it. This runs for a block stored invalid too, unlike the BIP34
+		// guard above: the rule is about the row's place in the parent_id graph, which
+		// the ancestry walks follow whatever the invalid flag says, not about the
+		// block's validity.
 		if err := checkBlockIDAboveParent(block, storeBlockOptions.ID, previousBlockID); err != nil && !alreadyStored {
 			// The reservation is stale. Drop it so the caller's next AssignBlockID
 			// takes a fresh id above the parent, rather than being refused with the
@@ -838,7 +911,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 			// legacy park's retry.
 			s.dropBlockIDReservation(ctx, block.Hash(), storeBlockOptions.ID)
 
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
 		}
 	}
 
@@ -974,19 +1047,19 @@ RETURNING id
 
 	cumulativeChainWorkBytes, err := calculateAndPrepareChainWork(previousChainWork, block)
 	if err != nil {
-		return 0, 0, nil, false, err // Return error from calculation
+		return 0, 0, nil, false, 0, err // Return error from calculation
 	}
 
 	// Calculate Median Time Past (MTP) for this block
 	medianTimePast, err := s.calculateMedianTimePastForHeight(ctx, height, previousBlockID)
 	if err != nil {
 		s.logger.Errorf("[StoreBlock] Failed to calculate MTP for height %d (CSVHeight=%d): %v", height, s.chainParams.CSVHeight, err)
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	subtreeBytes, err := block.SubTreeBytes()
 	if err != nil {
-		return 0, 0, nil, false, errors.NewStorageError("failed to get subtree bytes", err)
+		return 0, 0, nil, false, 0, errors.NewStorageError("failed to get subtree bytes", err)
 	}
 
 	coinbaseBytes := []byte{}
@@ -1076,26 +1149,26 @@ RETURNING id
 		// Returned raw: the fork path runs this inside RetryTx, which classifies a
 		// driver error by its concrete type. StoreBlock types it afterwards through
 		// typedStoreBlockError.
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	defer rows.Close()
 
 	rowFound := rows.Next()
 	if !rowFound {
-		return 0, 0, nil, false, errors.NewBlockExistsError("block already exists: %s", block.Hash())
+		return 0, 0, nil, false, 0, errors.NewBlockExistsError("block already exists: %s", block.Hash())
 	}
 
 	var newBlockID uint64
 	if err = rows.Scan(&newBlockID); err != nil {
-		return 0, 0, nil, false, errors.NewStorageError("failed to scan new block id", err)
+		return 0, 0, nil, false, 0, errors.NewStorageError("failed to scan new block id", err)
 	}
 
 	// The MTP timestamp cache is updated by StoreBlock once the row has committed,
 	// never here: on the fork path this runs inside a transaction that may still
 	// roll back.
 
-	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, nil
+	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
 }
 
 // checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
@@ -1421,18 +1494,14 @@ func (s *SQL) calculateMedianTimePastForHeight(ctx context.Context, height uint3
 		return 0, nil
 	}
 
-	// Calculate the range: [height-11, height-1] (previous 11 blocks)
-	startHeight := height - medianTimeBlocks
-	endHeight := height - 1
-
-	// Fast path: check in-memory cache before hitting the database.
-	if cached := s.blockTimestampCache.GetRange(startHeight, endHeight); cached != nil {
+	// Fast path: follow the parent block's own parent links through the in-memory cache.
+	if cached := s.blockTimestampCache.Ancestors(parentBlockID, medianTimeBlocks); cached != nil {
 		return calculateMTPFromTimestamps(cached)
 	}
 
-	// Slow path: walk back through the parent chain from the parent block.
-	// This ensures we only get timestamps from the actual chain being extended,
-	// not from fork blocks that happen to share the same height range.
+	// Slow path: walk back through the parent chain from the parent block in SQL, which also
+	// fills the cache. Like the fast path, it only reads the chain being extended, never fork
+	// blocks that happen to share the same heights.
 	timestamps, err := s.fetchBlockTimestampsByParentChain(ctx, parentBlockID, medianTimeBlocks)
 	if err != nil {
 		return 0, err
@@ -1448,16 +1517,18 @@ func (s *SQL) calculateMedianTimePastForHeight(ctx context.Context, height uint3
 func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockID uint64, count int) ([]uint32, error) {
 	q := `
 		WITH RECURSIVE chain AS (
-			SELECT block_time, parent_id, 1 AS depth
+			SELECT id, block_time, parent_id, 1 AS depth
 			FROM blocks WHERE id = $1
 			UNION ALL
-			SELECT b.block_time, b.parent_id, c.depth + 1
+			SELECT b.id, b.block_time, b.parent_id, c.depth + 1
 			FROM blocks b
 			JOIN chain c ON b.id = c.parent_id
 			WHERE c.depth < $2
 		)
-		SELECT block_time FROM chain ORDER BY depth DESC
+		SELECT id, COALESCE(parent_id, 0), block_time FROM chain ORDER BY depth DESC
 	`
+	s.parentWalkQueries.Add(1)
+
 	rows, err := s.db.QueryContext(ctx, q, startBlockID, count)
 	if err != nil {
 		return nil, errors.NewStorageError("failed to walk parent chain from block ID %d for %d blocks", startBlockID, count, err)
@@ -1466,10 +1537,18 @@ func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockI
 
 	timestamps := make([]uint32, 0, count)
 	for rows.Next() {
-		var blockTime uint32
-		if err := rows.Scan(&blockTime); err != nil {
+		var (
+			id, parentID uint64
+			blockTime    uint32
+		)
+
+		if err := rows.Scan(&id, &parentID, &blockTime); err != nil {
 			return nil, errors.NewStorageError("failed to scan block timestamp", err)
 		}
+
+		// These rows are committed ancestors of the block being stored, so caching them is safe
+		// whether or not that block's own write commits.
+		s.blockTimestampCache.Add(id, parentID, blockTime)
 		timestamps = append(timestamps, blockTime)
 	}
 

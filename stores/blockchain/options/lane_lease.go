@@ -12,7 +12,8 @@ type LaneLeaseOpen struct {
 	Holder string
 	// Height is the best block height at the time, recorded for operators.
 	Height uint32
-	// GrantMin requests the first grant's size, capped by the grant limit and positions left.
+	// GrantMin requests the first grant's size, or the size of the lane's last grant when that is
+	// larger, capped by the grant limit and positions left.
 	GrantMin uint64
 	// CloseAfter is the close time of the sweep that runs, under the hand-out lock, before a lane is chosen.
 	CloseAfter time.Duration
@@ -26,9 +27,8 @@ type LaneLeaseRenew struct {
 	Rate uint64
 	// WantGrant asks for the next grant.
 	WantGrant bool
-	// Settles finishes the oldest grant the holder has left and not yet reported; recorded only
-	// with WantGrant, on the new grant's hand-out row.
-	Settles lane.Settles
+	// CurrentLast is the last position of the holder's current grant; see lane.Renewal.
+	CurrentLast uint64
 	// Height is the best block height at the time, recorded with a grant.
 	Height uint32
 	// GrantMin requests a minimum grant size, capped by the grant limit and positions left.
@@ -41,11 +41,9 @@ type LaneLeaseRenew struct {
 type LaneLeaseRelease struct {
 	Lease lane.LeaseID
 	Lane  uint8
-	// LastTaken is the highest position the holder gave out in the lane that may carry a record;
-	// positions at the top that came back unwritten are left out, so it is zero when none was given
-	// out or every one came back.
+	// LastTaken is the highest position the holder gave out in the lane, zero when it gave out none.
 	LastTaken uint64
-	// Settles finishes the oldest grant left and not yet reported, as on a renewal; a newer one
-	// left after it is settled by LastTaken.
-	Settles lane.Settles
+	// Handover says no record carries a position of this lease above LastTaken, so the lane's next
+	// lease may start right after it, or at this lease's first position when LastTaken is zero.
+	Handover bool
 }

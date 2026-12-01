@@ -16,6 +16,8 @@ package blockvalidation
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -397,6 +399,7 @@ type Server struct {
 
 	// cacheBustCounter produces the unique token appended to a peer request URL when
 	// a previous response from that peer looked poisoned. See peer_cache_bypass.go.
+	// New seeds it randomly so tokens are not reused across restarts.
 	cacheBustCounter atomic.Uint64
 
 	// previousCatchupAttempt stores details about the last failed catchup attempt.
@@ -573,6 +576,13 @@ func New(
 
 	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
 	bVal.catchupFunc = bVal.catchup
+
+	// Seed the cache-bust token randomly so a restarted node does not request
+	// "?cachebust=1" again and get back an entry the peer cached under that URL
+	// before the restart (#1373). crypto/rand.Read never returns an error.
+	var cacheBustSeed [8]byte
+	_, _ = rand.Read(cacheBustSeed[:])
+	bVal.cacheBustCounter.Store(binary.LittleEndian.Uint64(cacheBustSeed[:]))
 
 	// 0 disables rather than falling back to a default: an explicit operator opt-out that
 	// turns off the byte budget AND the oversized-block subtree-concurrency rule
@@ -1831,8 +1841,8 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 
 	// Create meta regenerator for potential meta file recovery (no peer URL for gRPC, local store only)
 	metaRegenerator := u.blockValidation.createMetaRegenerator(nil)
-	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block))
-	if ok, err := block.Valid(ctx, u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block, false))
+	if ok, err := block.Valid(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		// Transient catchup-state (e.g. parent tx not yet in our store) must not be
 		// reported as a consensus failure to the caller. See issue #1031.
 		if errors.Is(err, errors.ErrBlockIncomplete) {
@@ -2224,6 +2234,7 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 		DisableOptimisticMining: optimisticMiningDisabledForPeerPath(u.settings, baseURL),
 		IsRevalidation:          false, // processBlockFound is for new blocks, not revalidation
 		PeerID:                  peerID,
+		HeaderProven:            headerProven,
 	}
 
 	err = u.blockValidation.ValidateBlockWithOptions(ctx, block, baseURL, opts)
@@ -2269,8 +2280,10 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 // An eligible block without the proof falls to ValidateBlockWithOptions. That is
 // correct for a legacy record because netsync writes its structure files as
 // FileTypeSubtreeToCheck, which full validation treats as unvalidated: subtree
-// validation creates the transactions and rebuilds the fees before the reward
-// check reads them. It is also slow, which is why netsync refuses to commit an
+// validation creates any transaction not yet stored and computes its fee. A
+// transaction an earlier outpoint-only quick attempt already stored keeps the fee 0
+// it was written with, so such a block can fail the reward check without the proof
+// (see checkpointConfirmedAncestor). It is also slow, which is why netsync refuses to commit an
 // unproven eligible record before it makes this RPC and re-offers it once the
 // header walk has proven it.
 func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerProven bool) bool {
@@ -3056,8 +3069,10 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			//      catchup PeerFailures to a dedicated worker that never runs the FSM skip
 			//      check, so neither a parked block announcement nor the CATCHINGBLOCKS
 			//      filter holds them back)
-			//   -> SyncCoordinator clears currentSyncPeer and calls triggerSyncLocked, i.e.
-			//      immediate re-selection of a different sync peer.
+			//   -> SyncCoordinator benches the failed peer, clears currentSyncPeer and calls
+			//      triggerSyncLocked: a different peer is picked at once when one is eligible,
+			//      and a sole peer waits for the coordinator's backoff before it is retried.
+			//      A peer forced with p2p_force_sync_peer skips the bench and is re-picked.
 			//
 			// A marker gate here is dead code in production: fetchAndStoreSubtreeAndSubtreeData
 			// applies markCatchupFailureReported unconditionally to every all-peers-failed

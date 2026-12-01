@@ -471,9 +471,11 @@ type Store interface {
 	// rule an implementation must follow.
 	OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (id lane.LeaseID, grant lane.Grant, lapsed int, err error)
 
-	// RenewLaneLease renews a lease and, if asked, records its next grant. closed reports a lease
-	// that is closed or no longer the lane's current one; nothing is written for it.
-	RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, closed bool, err error)
+	// RenewLaneLease renews a lease and, if asked, records its next grant. recorded is true when this
+	// call wrote the grant, and false when it repeats one an earlier call wrote and whose reply was
+	// lost. closed reports a lease that is closed or no longer the lane's current one; nothing is
+	// written for it.
+	RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, recorded, closed bool, err error)
 
 	// ReleaseLaneLease closes a lease cleanly. alreadyClosed reports a lease closed before.
 	ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease) (alreadyClosed bool, err error)
@@ -491,6 +493,11 @@ type Store interface {
 
 	// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
+
+	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane: where block assembly's restart
+	// window starts.
+	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 
 	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
 	// segment appends: its ID and first position are above every recorded segment's.

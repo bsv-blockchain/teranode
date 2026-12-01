@@ -84,14 +84,23 @@ type ValidateBlockOptions struct {
 	IsRevalidation bool
 
 	// IsRequeuedRetry marks an attempt that the revalidation worker started for a block that
-	// failed BEFORE it was stored. It exists solely to stop that retry from enqueuing itself
-	// again — it must NOT be confused with IsRevalidation, which asserts the block is already
-	// on the chain and marked invalid, a precondition this path does not meet.
+	// failed BEFORE it was stored. It stops that retry from enqueuing itself again, and it makes
+	// the retry return at once, without waiting, when another validation still owns the
+	// block's validation slot or holds its write gate. It must NOT be confused with IsRevalidation, which asserts
+	// the block is already on the chain and marked invalid, a precondition this path does not meet.
 	IsRequeuedRetry bool
 
 	// PeerID is the P2P peer identifier used for reputation tracking.
 	// This is used to track peer behavior during subtree validation.
 	PeerID string
+
+	// HeaderProven is legacy netsync's proof that the block's hash sits in a header run that a
+	// matched hardcoded checkpoint commits (headerCache.Proven). It is the same proof the unified
+	// below-checkpoint route rests on, and it counts as checkpoint ancestry
+	// (checkpointConfirmedAncestor). That gates the coinbase no-inflation skip and, with
+	// OutpointOnlyBelowCheckpoint on, the validOrderAndBlessed skip, for every proven legacy block
+	// that takes full validation. Every caller other than netsync leaves it false.
+	HeaderProven bool
 
 	// KeepBlockAssemblyHandoff asks subtree validation to hand the block's unseen transactions
 	// to block assembly even though the FSM is in CATCHINGBLOCKS. Catchup sets it for a short
@@ -113,7 +122,9 @@ type validationResult struct {
 }
 
 // validationDoneHooks run after a block's validation result is published: settle with the block
-// and its validation error, then wake once the block no longer counts as validating.
+// and its validation error, then wake once the attempt has settled. A caller still waiting on the
+// block keeps it counting as validating. The last one to leave also calls wake, from its own
+// goroutine, which can be before the attempt has settled.
 type validationDoneHooks struct {
 	settle func(*chainhash.Hash, error)
 	wake   func()
@@ -179,6 +190,11 @@ type revalidateBlockData struct {
 	// baseURL is the source URL from which the block was originally retrieved
 	baseURL string
 
+	// queuedUnstored marks a block queued before any route stored it. If another route has
+	// stored it by the time the worker runs, the worker leaves it: writing its records again
+	// would bring back any the pruner has deleted (blockWriteGate).
+	queuedUnstored bool
+
 	// retries tracks the number of revalidation attempts
 	retries int
 
@@ -192,6 +208,10 @@ type revalidateBlockData struct {
 	// perform: AddBlock for a block that failed before it was stored, and the invalid-flag
 	// clearing that only runs under IsRevalidation.
 	useFullValidation bool
+
+	// headerProven carries legacy netsync's header proof (ValidateBlockOptions.HeaderProven) into
+	// the from-scratch retry, so the retry keeps the checkpoint ancestry the first attempt had.
+	headerProven bool
 
 	// isRevalidation preserves an operator reconsider request across the re-queue. Without it
 	// the retry re-enters with the flag false, trips the existence check, and is rejected with
@@ -242,11 +262,25 @@ type BlockValidation struct {
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
+	// oldBlockIDsPrefetchWindow is how many ancestors' block IDs the prefetch
+	// route of checkOldBlockIDs loads. Zero means defaultOldBlockIDsPrefetchWindow;
+	// tests shrink it so a chain past the window stays short.
+	oldBlockIDsPrefetchWindow uint64
+
 	// blockchainClient interfaces with the blockchain for operations
 	blockchainClient blockchain.ClientI
 
 	// subtreeStore provides persistent storage for block subtrees
 	subtreeStore blob.Store
+
+	// laneBitmapSlots bounds the lane bitmap reads in flight across every block, those a block
+	// stopped waiting for included (lane_rows.go); laneBitmapReadSlots makes it.
+	laneBitmapSlots     chan struct{}
+	laneBitmapSlotsOnce sync.Once
+	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
+	// see quickLaneReadSlots.
+	quickLaneSlots     chan struct{}
+	quickLaneSlotsOnce sync.Once
 
 	// subtreeBlockHeightRetention specifies how long subtrees should be retained
 	subtreeBlockHeightRetention uint32
@@ -299,6 +333,20 @@ type BlockValidation struct {
 
 	// blocksCurrentlyValidating tracks blocks being validated to prevent concurrent validation
 	blocksCurrentlyValidating *txmap.SyncedMap[chainhash.Hash, *validationResult]
+
+	// validatingMu orders a waiter taking over a finished attempt's blocksCurrentlyValidating
+	// entry against that attempt dropping it (takeOverValidation, dropValidationIfCurrent), and
+	// guards validationWaiters.
+	validatingMu sync.Mutex
+
+	// validationWaiters counts, per block, the callers of runOncePerBlock waiting on another
+	// attempt of it. While it is above zero the block still counts as validating: an attempt that
+	// ended without a verdict is about to be taken over by one of them, and the block's children
+	// must not be released before the takeover publishes. Nil until the first waiter.
+	validationWaiters map[chainhash.Hash]int
+
+	// writeGate lets one validation at a time, quick or full, write a block's UTXO records.
+	writeGate blockWriteGate
 
 	// validationDoneHooks, when set, run once a block's validation result is published. They
 	// classify the children held behind a block validated outside the queue and wake the priority
@@ -673,8 +721,9 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 							//   ValidateBlock() → updateSubtreesDAH() → SetBlockSubtreesSet() → notification
 							//
 							// Quick Validation (Catchup) sends no BlockSubtreesSet: its commitBlock inserts
-							// the block with subtrees_set and mined_set already true, so this worker would
-							// skip the block on its MinedSet guard anyway.
+							// the block with subtrees_set true, and with mined_set true when lanes are off, so
+							// this worker would skip the block on its MinedSet guard anyway. At shadow its
+							// commit runs the mined step itself, or queues the block here when that fails.
 							//
 							// TIMING GUARANTEES:
 							// BlockSubtreesSet is sent AFTER:
@@ -989,6 +1038,18 @@ const (
 	revalidateParentNotMinedMaxRetries = 32
 )
 
+// retryOptions rebuilds the options of the full-validation retry from the carried fields.
+func (d revalidateBlockData) retryOptions() *ValidateBlockOptions {
+	return &ValidateBlockOptions{
+		PeerID:                  d.peerID,
+		IsRequeuedRetry:         true,
+		IsRevalidation:          d.isRevalidation,
+		DisableOptimisticMining: d.disableOptimisticMining,
+		IsCatchupMode:           d.isCatchupMode,
+		HeaderProven:            d.headerProven,
+	}
+}
+
 // processRevalidation runs one revalidateBlockChan item on the revalidation worker and schedules
 // its re-queue on failure. It must not block on anything slow: the worker is the channel's only
 // consumer, the channel holds 2, and once it is full enqueueRevalidation blocks its callers inside
@@ -1005,13 +1066,7 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 	// worker's retry counter below stays the only retry budget.
 	var err error
 	if blockData.useFullValidation {
-		err = u.ValidateBlockWithOptions(ctx, blockData.block, blockData.baseURL, &ValidateBlockOptions{
-			PeerID:                  blockData.peerID,
-			IsRequeuedRetry:         true,
-			IsRevalidation:          blockData.isRevalidation,
-			DisableOptimisticMining: blockData.disableOptimisticMining,
-			IsCatchupMode:           blockData.isCatchupMode,
-		})
+		err = u.ValidateBlockWithOptions(ctx, blockData.block, blockData.baseURL, blockData.retryOptions())
 	} else {
 		err = u.reValidateBlock(ctx, blockData)
 	}
@@ -1031,6 +1086,24 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 	case <-ctx.Done():
 		return
 	default:
+	}
+
+	// This attempt wrote nothing because the block's validation slot is taken or its write gate is
+	// held. Wait off the worker until that attempt has finished and the gate is free, then queue the
+	// block again without spending a retry. A not-yet-added
+	// retry also waits out the grace window, as below, so it does not read its own busy result.
+	var gateBusy *blockWriteGateBusyError
+	if errors.As(err, &gateBusy) {
+		u.logger.Infof("[BlockValidation:start][%s] another validation of this block still owns its validation slot or holds its write gate, revalidating once that attempt has finished and the gate is free", blockData.block.String())
+
+		var delay time.Duration
+		if blockData.useFullValidation {
+			delay = revalidateFromScratchDelay
+		}
+
+		go u.requeueRevalidationWhenGateFree(ctx, blockData, delay)
+
+		return
 	}
 
 	// reValidateBlock found the parent not mined yet, so it read nothing and has no verdict. Check
@@ -1088,6 +1161,30 @@ func (u *BlockValidation) requeueRevalidationAfter(ctx context.Context, blockDat
 	case u.revalidateBlockChan <- blockData:
 	case <-ctx.Done():
 	}
+}
+
+// requeueRevalidationWhenGateFree puts blockData back on revalidateBlockChan once no other
+// attempt is validating the block and no validation holds its write gate, and delay has passed
+// after that. It runs in its own goroutine, never on the worker, and stops at shutdown.
+func (u *BlockValidation) requeueRevalidationWhenGateFree(ctx context.Context, blockData revalidateBlockData, delay time.Duration) {
+	if inFlight, ok := u.blocksCurrentlyValidating.Get(*blockData.block.Hash()); ok {
+		finished := inFlight.settled
+		if finished == nil {
+			finished = inFlight.done
+		}
+
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	if err := u.writeGate.waitFree(ctx, *blockData.block.Hash()); err != nil {
+		return
+	}
+
+	u.requeueRevalidationAfter(ctx, blockData, delay)
 }
 
 // processBlockMinedNotSet enqueues every block the blockchain reports as still needing
@@ -1854,7 +1951,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	}
 
 	// add the transactions in this block to the block IDs in the utxo store
-	if err = model.UpdateTxMinedStatus(
+	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		ctx,
 		u.logger,
 		u.settings,
@@ -1865,7 +1962,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		onLongestChain,
 		u.blockchainClient, // blockchain client for slow-path checks of older block IDs
 		unsetMined...,
-	); err != nil {
+	)); err != nil {
 		// check whether we got already mined errors and mark the block as invalid
 		if errors.Is(err, errors.ErrBlockInvalid) {
 			// mark the block as invalid in the blockchain
@@ -1898,6 +1995,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// mined_set here would make the worker's MinedSet guard and the mined-not-set sweep both
 	// skip the block for good, leaving its transactions tagged for a chain state that no
 	// longer holds.
+	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
+	// it, so records an earlier step finished are in them.
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
+		return err
+	}
+
 	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
@@ -1944,11 +2047,20 @@ func (u *BlockValidation) isParentMined(ctx context.Context, blockHeader *model.
 	return parentBlockMined, nil
 }
 
-// IsValidating reports whether the block is being validated, on any path, or its settle hook has
-// not finished yet. A settled validation whose entry is still kept for the validationResultGrace
-// window does not count: its outcome is already in the store, and the window serves only
-// duplicate arrivals.
+// IsValidating reports whether the block is being validated, on any path, its settle hook has
+// not finished yet, or a caller still waits on one of its attempts and may take it over. A settled
+// validation whose entry is still kept for the validationResultGrace window does not count: its
+// outcome is already in the store, and the window serves only duplicate arrivals.
 func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	waiting := u.validationWaiters[*blockHash] > 0
+
+	if waiting {
+		return true
+	}
+
 	result, ok := u.blocksCurrentlyValidating.Get(*blockHash)
 	if !ok {
 		return false
@@ -1969,16 +2081,24 @@ func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
 
 // SetValidationDoneHooks sets the hooks run, on their own goroutine, each time a block's
 // validation result is published: settle with the block and the validation error, then wake once
-// the block no longer counts as validating. Either may be nil.
+// the attempt has settled. A caller still waiting on the block keeps it counting as validating.
+// The last one to leave also calls wake, from its own goroutine, which can be before the attempt
+// has settled. Either may be nil.
 func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, error), wake func()) {
 	u.validationDoneHooks.Store(&validationDoneHooks{settle: settle, wake: wake})
 }
 
 // runOncePerBlock ensures validation runs only once per block.
-// If another goroutine is already validating, it waits and returns that result.
-// validationResultGrace is how long a finished validation's result stays published for
-// concurrent arrivals of the same block before runOncePerBlock drops the entry. Any re-entry
-// inside this window is answered from the stored result instead of re-validating.
+// Another caller waits; if the finished attempt's result is caller-specific
+// (isCallerSpecificResult) and this caller's context is still active, this caller validates the
+// block unless another caller has already taken the entry over, in which case it waits for that
+// attempt; otherwise it returns the finished attempt's result. A waiting caller keeps the block
+// counting as validating until it returns or its takeover is published, so the block's children
+// are not released in between.
+// validationResultGrace is how long a finished validation's result that is not caller-specific
+// stays published for concurrent arrivals of the same block before runOncePerBlock drops the
+// entry, and a re-entry in that window is answered from it. A caller-specific result is dropped
+// once the attempt has settled.
 const validationResultGrace = 100 * time.Millisecond
 
 // revalidateFromScratchDelay is how long a not-yet-stored block waits before being queued for
@@ -1993,21 +2113,51 @@ const revalidateFromScratchDelay = 2 * validationResultGrace
 // unreachable.
 const prepareBlockAssemblyTimeout = 2 * time.Second
 
-func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *ValidateBlockOptions, validate func(opts *ValidateBlockOptions) error) (err error) {
+func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainhash.Hash, opts *ValidateBlockOptions, validate func(opts *ValidateBlockOptions) error) (err error) {
 	result := &validationResult{
 		done:    make(chan struct{}),
 		settled: make(chan struct{}),
 	}
 
-	existingResult, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(*blockHash, result)
+	existingResult, wasFirst := u.claimValidation(*blockHash, result)
 
-	if !wasFirst {
+	waiting := !wasFirst
+	if waiting {
+		// A waiter that returns, or panics, stops holding the block's children. One that takes
+		// over is uncounted by takeOverValidation as its own attempt is published.
+		defer func() {
+			if waiting {
+				u.stopWaiting(*blockHash)
+			}
+		}()
+	}
+
+	for !wasFirst {
+		// The revalidation worker's retry does not wait for another attempt, which can itself wait
+		// minutes on the block's write gate. processRevalidation queues it again once that attempt
+		// is done and the gate is free.
+		if opts != nil && opts.IsRequeuedRetry {
+			return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+		}
+
 		// Another thread is validating, wait for result
 		u.logger.Debugf("[ValidateBlock][%s] waiting for concurrent validation", blockHash.String())
 		<-existingResult.done
+
 		existingResult.mu.RLock()
-		defer existingResult.mu.RUnlock()
-		return existingResult.err
+		existingErr := existingResult.err
+		existingResult.mu.RUnlock()
+
+		// A cancelled or turned-back attempt says nothing about the block, so a caller whose own
+		// context is alive validates it here instead of taking that attempt's error as its own.
+		if !isCallerSpecificResult(existingErr) || ctx.Err() != nil {
+			return existingErr
+		}
+
+		u.logger.Infof("[ValidateBlock][%s] another attempt ended without a verdict (%v), validating the block here", blockHash.String(), existingErr)
+
+		existingResult, wasFirst = u.takeOverValidation(*blockHash, existingResult, result)
+		waiting = !wasFirst
 	}
 
 	// Store and broadcast the result, and remove the entry after the grace window. This is a
@@ -2026,9 +2176,9 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 		result.mu.Unlock()
 		close(result.done)
 
-		// The entry is dropped only after settle, however long it takes: without the entry the
-		// block no longer counts as validating, and its children would be released before they
-		// have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
+		// The entry is dropped only after settle, however long it takes: without the entry, and
+		// with no caller waiting on it, the block no longer counts as validating, and its children
+		// would be released before they have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
 		// releases the children.
 		go func(err error) {
 			hooks := u.validationDoneHooks.Load()
@@ -2044,8 +2194,13 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 					hooks.wake()
 				}
 
-				time.Sleep(validationResultGrace)
-				u.blocksCurrentlyValidating.Delete(*blockHash)
+				// A cancelled or turned-back attempt is not published for the grace window, so a
+				// later arrival validates the block instead of reading that attempt's error.
+				if !isCallerSpecificResult(err) {
+					time.Sleep(validationResultGrace)
+				}
+
+				u.dropValidationIfCurrent(*blockHash, result)
 			}()
 
 			if hooks != nil && hooks.settle != nil {
@@ -2060,6 +2215,112 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 
 	// We're first - run validation
 	return validate(opts)
+}
+
+// isCallerSpecificResult reports whether a validation result describes the attempt that produced
+// it rather than the block: its context was cancelled or ran out, locally or across gRPC, or it
+// was turned back because another validation held the block's write gate. A caller of
+// runOncePerBlock whose context is still active is not given such a result; a caller whose own
+// context has ended still receives it.
+func isCallerSpecificResult(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var gateBusy *blockWriteGateBusyError
+
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errors.ErrContextCanceled) ||
+		errors.As(err, &gateBusy)
+}
+
+// claimValidation inserts result as hash's attempt, or returns the attempt already there and
+// counts the caller as waiting on hash. Both happen under validatingMu, so the caller is counted
+// before that attempt can drop its entry.
+func (u *BlockValidation) claimValidation(hash chainhash.Hash, result *validationResult) (*validationResult, bool) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	existing, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(hash, result)
+	if !wasFirst {
+		if u.validationWaiters == nil {
+			u.validationWaiters = make(map[chainhash.Hash]int)
+		}
+
+		u.validationWaiters[hash]++
+	}
+
+	return existing, wasFirst
+}
+
+// stopWaiting uncounts a waiter on hash that returns without taking the validation over. The
+// last one wakes the queue: a wake while it still waited found the block validating.
+func (u *BlockValidation) stopWaiting(hash chainhash.Hash) {
+	u.validatingMu.Lock()
+	last := u.uncountWaiterLocked(hash)
+	u.validatingMu.Unlock()
+
+	if !last {
+		return
+	}
+
+	if hooks := u.validationDoneHooks.Load(); hooks != nil && hooks.wake != nil {
+		hooks.wake()
+	}
+}
+
+// uncountWaiterLocked drops one waiter on hash and reports whether it was the last. The caller
+// holds validatingMu.
+func (u *BlockValidation) uncountWaiterLocked(hash chainhash.Hash) bool {
+	u.validationWaiters[hash]--
+	if u.validationWaiters[hash] > 0 {
+		return false
+	}
+
+	delete(u.validationWaiters, hash)
+
+	return true
+}
+
+// takeOverValidation replaces a finished attempt's entry with next, so the caller runs the
+// validation itself. When another caller has replaced the entry, that entry is returned with took
+// false and the caller waits on it. When the entry is already gone, next is inserted and took is
+// true, unless a newer attempt landed first, in which case that attempt is returned with took false.
+// A caller that takes over stops counting as a waiter in the same step, so the block counts as
+// validating throughout.
+func (u *BlockValidation) takeOverValidation(hash chainhash.Hash, finished, next *validationResult) (current *validationResult, took bool) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	current, ok := u.blocksCurrentlyValidating.Get(hash)
+
+	switch {
+	case !ok:
+		current, took = u.blocksCurrentlyValidating.SetIfNotExists(hash, next)
+	case current != finished:
+		return current, false
+	default:
+		u.blocksCurrentlyValidating.Set(hash, next)
+		current, took = next, true
+	}
+
+	if took {
+		u.uncountWaiterLocked(hash)
+	}
+
+	return current, took
+}
+
+// dropValidationIfCurrent removes hash's entry only while it is still result, so an attempt that
+// took over the entry keeps it.
+func (u *BlockValidation) dropValidationIfCurrent(hash chainhash.Hash, result *validationResult) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	if current, ok := u.blocksCurrentlyValidating.Get(hash); ok && current == result {
+		u.blocksCurrentlyValidating.Delete(hash)
+	}
 }
 
 // ValidateBlock performs comprehensive validation of a Bitcoin block.
@@ -2078,7 +2339,8 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 //
 // Returns an error if validation fails or nil on success.
 
-// buildAddBlockOpts returns AddBlock options for a block stored by full validation.
+// buildAddBlockOpts returns AddBlock options for a peer block, stored by full validation or by
+// optimistic mining.
 //
 // A block can reach full validation already holding an id: catch-up's quick validation
 // reserves one through AssignBlockID before it can fail locally and fall through here, and a
@@ -2096,15 +2358,16 @@ func (u *BlockValidation) runOncePerBlock(blockHash *chainhash.Hash, opts *Valid
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// For a block with no id (block.ID == 0) this returns nil and the store assigns one.
-func (u *BlockValidation) buildAddBlockOpts(block *model.Block) []blockchainoptions.StoreBlockOption {
-	if block.ID == 0 {
-		return nil
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
+func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
+	var opts []blockchainoptions.StoreBlockOption
+
+	if block.ID != 0 {
+		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
 	}
 
-	return []blockchainoptions.StoreBlockOption{
-		blockchainoptions.WithID(uint64(block.ID)),
-	}
+	return opts
 }
 
 func (u *BlockValidation) ValidateBlock(ctx context.Context, block *model.Block, baseURL string, disableOptimisticMining ...bool) error {
@@ -2146,18 +2409,40 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 	// Use helper to ensure block is validated only once
 	blockHash := block.Hash()
-	return u.runOncePerBlock(blockHash, opts, func(opts *ValidateBlockOptions) error {
+	return u.runOncePerBlock(ctx, blockHash, opts, func(opts *ValidateBlockOptions) error {
 		var err error
 
 		// Use context-aware logger for trace correlation
 		ctxLogger := u.logger.WithTraceContext(ctx)
 
+		// Wait for a quick validation of this block to finish before checking whether it is
+		// stored, so this validation never writes records beside one (blockWriteGate). The
+		// revalidation worker's retry takes the gate only if it is free: another validation can
+		// hold it for minutes, and the worker is its queue's only consumer.
+		var acquired func()
+
+		if opts.IsRequeuedRetry {
+			var free bool
+			if acquired, free = u.writeGate.tryAcquire(*blockHash); !free {
+				return newBlockWriteGateBusyError("ValidateBlock", blockHash)
+			}
+		} else {
+			var gateErr error
+			if acquired, gateErr = u.writeGate.acquire(ctx, *blockHash); gateErr != nil {
+				return errors.NewServiceError("[ValidateBlock][%s] stopped waiting for another validation of this block", blockHash.String(), gateErr)
+			}
+		}
+
+		// Released early before a revalidation is queued: the queue can block, and the queued
+		// attempt takes the gate itself.
+		release := sync.OnceFunc(acquired)
+		defer release()
+
 		// Check if block already exists to prevent duplicate validation (unless revalidating)
 		if !opts.IsRevalidation {
 			blockExists, err := u.GetBlockExists(ctx, block.Header.Hash())
 			if err != nil {
-				// If there's an error checking existence, proceed with validation
-				ctxLogger.Warnf("[ValidateBlock][%s] error checking block existence: %v, proceeding with validation", block.Header.Hash().String(), err)
+				return errors.NewServiceError("[ValidateBlock][%s] failed to check whether the block is stored", block.Header.Hash().String(), err)
 			} else if blockExists {
 				// Block exists - check if it's invalid
 				_, blockMeta, err := u.blockchainClient.GetBlockHeader(ctx, block.Header.Hash())
@@ -2168,6 +2453,14 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				if blockMeta != nil && blockMeta.Invalid {
 					ctxLogger.Warnf("[ValidateBlock][%s] block already exists and is marked as invalid", block.Header.Hash().String())
 					return errors.NewBlockInvalidError("[ValidateBlock][%s] block already exists as invalid", block.Header.Hash().String())
+				}
+
+				// A stored valid block can be a fork accepted before the tip passed a
+				// checkpoint above it. It is not validated again, but it is no longer valid.
+				if blockMeta != nil {
+					if err = u.rejectStoredForkBelowCheckpoint(ctx, block.Header, blockMeta.Height); err != nil {
+						return err
+					}
 				}
 
 				ctxLogger.Warnf("[ValidateBlock][%s] tried to validate existing valid block", block.Header.Hash().String())
@@ -2307,14 +2600,21 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		// and the operator revalidation endpoint carry authoritative heights), so this reads a
 		// trusted height. Run before the (expensive) header/subtree work so a checkpoint-
 		// conflicting block costs nothing. On the catchup path the header was already checked,
-		// so this is a cheap, harmless re-assertion. (Rejecting sub-checkpoint forks at
-		// non-checkpoint heights — the fork-depth rule — is a separate, broader change.)
+		// so this is a cheap, harmless re-assertion. Forks below a checkpoint at non-checkpoint
+		// heights are rejected by rejectForkBelowCheckpoint, right below.
 		if err = catchup.ValidateHeaderAgainstCheckpoints(block.Header, block.Height, u.settings.ChainCfgParams.Checkpoints); err != nil {
 			if !opts.IsRevalidation {
 				u.rejectFinalHeaderVerdict(block, opts.PeerID, baseURL, err.Error())
 			}
 
 			return errors.NewBlockInvalidError("[ValidateBlock][%s] block conflicts with hardcoded checkpoint", block.Hash().String(), err)
+		}
+
+		// Fork-below-checkpoint rule, before any subtree work. The non-optimistic path runs it
+		// again just before the block is stored, in case the tip passes a checkpoint while the
+		// subtrees validate.
+		if err = u.rejectForkBelowCheckpoint(ctx, block, opts, baseURL); err != nil {
+			return err
 		}
 
 		// Use cached headers if available (during catchup), otherwise fetch from blockchain.
@@ -2370,7 +2670,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, parentBlockHeadersMeta, err = u.parentHeaderRun(ctx, block, previousBlockHeaderCount)
 			if err != nil {
 				ctxLogger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -2756,9 +3057,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				ctxLogger.Warnf("[ValidateBlock][%s] failed to compute coinbase BUMP: %v", block.Hash().String(), err)
 			}
 
-			addBlockOpts := u.buildAddBlockOpts(block)
+			addBlockOpts := u.buildAddBlockOpts(ctx, block)
 			if err = u.blockchainClient.AddBlock(ctx, block, opts.PeerID, addBlockOpts...); err != nil {
-				return errors.NewServiceError("[ValidateBlock][%s] failed to store block", block.Hash().String(), err)
+				return u.storeBlockError(block, opts, baseURL, err)
 			}
 
 			ctxLogger.Infof("[ValidateBlock][%s] adding block optimistically to blockchain DONE", block.Hash().String())
@@ -2791,8 +3092,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 				// Create meta regenerator with peer URL for potential meta file recovery
 				metaRegenerator := u.createMetaRegenerator([]string{baseURL})
-				block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(decoupledCtx, block))
-				if ok, err := block.Valid(decoupledCtx, u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+				block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(decoupledCtx, block, opts.HeaderProven))
+				if ok, err := block.Valid(laneParentsContext(decoupledCtx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 					u.logger.Errorf("[ValidateBlock][%s] InvalidateBlock block is not valid in background: %v", block.String(), err)
 
 					// Block will not be cached on the optimistic-mining failure path —
@@ -2927,7 +3228,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 			blockHeaders, blockHeadersMeta, err := u.parentHeaderRun(ctx, block, u.settings.BlockValidation.PreviousBlockHeaderCount)
 			if err != nil {
 				u.logger.Errorf("[ValidateBlock][%s] failed to get block headers: %s", block.String(), err)
-				u.ReValidateBlock(block, baseURL)
+				release()
+				u.reValidateUnstoredBlock(block, baseURL)
 
 				return errors.NewServiceError("[ValidateBlock][%s] failed to get block headers", block.String(), err)
 			}
@@ -2944,8 +3246,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 			// Create meta regenerator with peer URL for potential meta file recovery
 			metaRegenerator := u.createMetaRegenerator([]string{baseURL})
-			block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, block))
-			if ok, bodyBoundToHeader, err := block.ValidWithBinding(ctx, u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+			block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, block, opts.HeaderProven))
+			if ok, bodyBoundToHeader, err := block.ValidWithBinding(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 				reason := "unknown"
 				if err != nil {
 					reason = err.Error()
@@ -3063,6 +3365,18 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 
 			u.logger.Infof("[ValidateBlock][%s] validating block DONE", block.Hash().String())
 
+			// Re-check the checkpoint fork rule: the tip can pass a checkpoint while the
+			// subtrees validate. Like the store below, it must not fail on a cancelled
+			// parent context after the subtree work is done.
+			recheckCtx, recheckCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err = u.rejectForkBelowCheckpoint(recheckCtx, block, opts, baseURL)
+			recheckCancel()
+
+			if err != nil {
+				releaseBlockNodes(block)
+				return err
+			}
+
 			// if valid, store the block (or update it if revalidating)
 			u.logger.Infof("[ValidateBlock][%s] adding block to blockchain", block.Hash().String())
 
@@ -3083,6 +3397,8 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				}
 			} else {
 				// Normal case - add new block
+				addBlockOpts := u.buildAddBlockOpts(ctx, block)
+
 				// Use background context for critical database operation
 				// This prevents cascading cancellation from parent operations (e.g., fetch timeouts)
 				// ensuring data consistency by completing the write even if catchup is canceled
@@ -3093,10 +3409,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 					u.logger.Warnf("[ValidateBlock][%s] failed to compute coinbase BUMP: %v", block.Hash().String(), err)
 				}
 
-				addBlockOpts := u.buildAddBlockOpts(block)
 				if err = u.blockchainClient.AddBlock(storeCtx, block, opts.PeerID, addBlockOpts...); err != nil {
 					releaseBlockNodes(block)
-					return errors.NewServiceError("[ValidateBlock][%s] failed to store block", block.Hash().String(), err)
+					return u.storeBlockError(block, opts, baseURL, err)
 				}
 			}
 
@@ -3332,6 +3647,94 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	}
 
 	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
+}
+
+// rejectForkBelowCheckpoint applies bitcoin-sv's bad-fork-prior-to-checkpoint rule
+// (gap-analysis 4697): a block below a checkpoint the tip has already passed is invalid.
+// Such a block is validated at its own height, so below Genesis or Chronicle its txs get
+// the older script rules. Only blocks at or below the highest checkpoint can
+// trip it, so the tip lookup is skipped for every block above it. ValidateBlock runs it
+// before subtree work and, on the non-optimistic path, again just before storing the
+// block, since the tip can pass a checkpoint in between during initial sync. The
+// optimistic path stores the block before any subtree work, right after the first check.
+func (u *BlockValidation) rejectForkBelowCheckpoint(ctx context.Context, block *model.Block, opts *ValidateBlockOptions, baseURL string) error {
+	checkpoints := u.settings.ChainCfgParams.Checkpoints
+	if !model.BelowCheckpoint(checkpoints, block.Height) {
+		return nil
+	}
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return errors.NewServiceError("[ValidateBlock][%s] failed to get best block header for the checkpoint fork rule", block.Hash().String(), err)
+	}
+
+	if !model.ForkBelowCheckpoint(checkpoints, block.Height, tipMeta.Height) {
+		return nil
+	}
+
+	reason := fmt.Sprintf("bad-fork-prior-to-checkpoint: block height %d is below a checkpoint the tip (height %d) has passed", block.Height, tipMeta.Height)
+
+	if !opts.IsRevalidation {
+		u.rejectFinalHeaderVerdict(block, opts.PeerID, baseURL, reason)
+	}
+
+	return errors.NewBlockInvalidError("[ValidateBlock][%s] %s", block.Hash().String(), reason)
+}
+
+// storeBlockError returns the error for a failed AddBlock. The store rejects a fork below a
+// checkpoint the best block has passed as BlockInvalid, under its own lock, so it catches a tip
+// that passes the checkpoint after rejectForkBelowCheckpoint ran. That is a verdict on the block:
+// it is sent to p2p like rejectForkBelowCheckpoint's and returned as BlockInvalid. Any other
+// failure is this node's own.
+func (u *BlockValidation) storeBlockError(block *model.Block, opts *ValidateBlockOptions, baseURL string, err error) error {
+	if errors.Is(err, errors.ErrBlockInvalid) {
+		if !opts.IsRevalidation {
+			u.rejectFinalHeaderVerdict(block, opts.PeerID, baseURL, err.Error())
+		}
+
+		return errors.NewBlockInvalidError("[ValidateBlock][%s] the store rejected the block", block.Hash().String(), err)
+	}
+
+	return errors.NewServiceError("[ValidateBlock][%s] failed to store block", block.Hash().String(), err)
+}
+
+// rejectStoredForkBelowCheckpoint applies the checkpoint fork rule to a block already stored as
+// valid at height: one below a checkpoint the tip has passed that is not the main-chain block
+// at its height is a fork, and is refused. A main-chain block there is an ancestor of the
+// checkpoint and passes. Nothing is persisted and no peer is struck: the block was valid when
+// it was stored.
+func (u *BlockValidation) rejectStoredForkBelowCheckpoint(ctx context.Context, header *model.BlockHeader, height uint32) error {
+	checkpoints := u.settings.ChainCfgParams.Checkpoints
+	if !model.BelowCheckpoint(checkpoints, height) {
+		return nil
+	}
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return errors.NewServiceError("[ValidateBlock][%s] failed to get best block header for the checkpoint fork rule", header.Hash().String(), err)
+	}
+
+	if !model.ForkBelowCheckpoint(checkpoints, height, tipMeta.Height) {
+		return nil
+	}
+
+	// The block's own id, then whether that id is on the main chain. Height alone does not
+	// say: the store keeps fork blocks at the same heights.
+	ids, err := u.blockchainClient.GetBlockHeaderIDs(ctx, header.Hash(), 1)
+	if err != nil || len(ids) == 0 {
+		return errors.NewServiceError("[ValidateBlock][%s] failed to get the block id for the checkpoint fork rule", header.Hash().String(), err)
+	}
+
+	onMainChain, err := u.blockchainClient.CheckBlockIsInCurrentChain(ctx, ids[:1])
+	if err != nil {
+		return errors.NewServiceError("[ValidateBlock][%s] failed to check the block is on the main chain for the checkpoint fork rule", header.Hash().String(), err)
+	}
+
+	if onMainChain {
+		return nil
+	}
+
+	return errors.NewBlockInvalidError("[ValidateBlock][%s] bad-fork-prior-to-checkpoint: stored block at height %d is below a checkpoint the tip (height %d) has passed and is not on the main chain", header.Hash().String(), height, tipMeta.Height)
 }
 
 // rejectFinalHeaderVerdict handles a FINAL verdict reached before the body is bound to the
@@ -3804,6 +4207,7 @@ func (u *BlockValidation) ReValidateBlockFromScratch(block *model.Block, baseURL
 		// opted out of, and flipping its per-block logging from debug to info.
 		disableOptimisticMining: opts.DisableOptimisticMining,
 		isCatchupMode:           opts.IsCatchupMode,
+		headerProven:            opts.HeaderProven,
 		// CachedHeaders is deliberately NOT carried: the run it holds is what failed, and the
 		// retry should re-fetch a fresh one from the store.
 	}
@@ -3828,6 +4232,11 @@ func (u *BlockValidation) ReValidateBlock(block *model.Block, baseURL string) {
 	// optimisticallyAdded stays false and a corrupt verdict here can never invalidate the
 	// block (bitcoin-sv/teranode#4692).
 	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL})
+}
+
+// reValidateUnstoredBlock is ReValidateBlock for a block no route had stored when it was queued.
+func (u *BlockValidation) reValidateUnstoredBlock(block *model.Block, baseURL string) {
+	u.enqueueRevalidation(revalidateBlockData{block: block, baseURL: baseURL, queuedUnstored: true})
 }
 
 // reValidateOptimisticallyAddedBlock re-queues a block that was already optimistically
@@ -3877,7 +4286,7 @@ func (u *BlockValidation) enqueueRevalidation(data revalidateBlockData) {
 // alone; the reasoning is recorded on the expected-nBits block in ValidateBlockWithOptions.
 
 // checkpointConfirmedAncestor reports whether block b is an ancestor of the block with the
-// highest hardcoded checkpoint hash, by the stored headers. It is the ancestry predicate gating the
+// highest hardcoded checkpoint hash, by the stored headers or by legacy sync's header proof. It is the ancestry predicate gating the
 // below-checkpoint coinbase no-inflation skip in model.checkBlockRewardAndFees (threaded via
 // Block.SetCheckpointConfirmedAncestor): only an ancestor of the pinned checkpoint may skip,
 // because the pinned hash then transitively commits its coinbase.
@@ -3890,13 +4299,22 @@ func (u *BlockValidation) enqueueRevalidation(data revalidateBlockData) {
 // blocks included, in no defined order.
 //
 // It returns false, forcing full no-inflation enforcement, for any block above the checkpoint
-// (the skip cannot fire there anyway), while the block with the pinned hash is not yet stored (a
+// (the skip cannot fire there anyway). Without headerProven it also returns false while the block with the pinned hash is not yet stored (a
 // forward sync that has not reached the checkpoint), and for a block the walk does not land on.
 // Fail-safe: any lookup error yields false, so the no-inflation check runs.
 //
-// It also returns false for a block that is not in the blockchain store yet: the walk only ever
+// Without headerProven it also returns false for a block that is not in the blockchain store yet: the walk only ever
 // lands on a stored block. That case costs one indexed existence lookup, and it covers every block
 // arriving for the first time, a peer-served fork below the checkpoint included.
+//
+// headerProven is the other proof of the same fact, and it is the one a block arriving for the
+// first time can carry: legacy netsync's header cache saw the block's hash in a header run that a
+// matched hardcoded checkpoint commits. When it is true the predicate holds without the lookups,
+// so both skips it gates apply: the coinbase no-inflation skip and, with OutpointOnlyBelowCheckpoint
+// on, the validOrderAndBlessed skip (model.skipOrderAndBlessedBelowCheckpoint).
+// This is what lets full validation accept a proven legacy block whose fees were recorded as 0 by
+// an earlier outpoint-only quick attempt that never committed: the attempt's transaction records
+// stay in the UTXO store with fee 0, and subtree validation reuses those fees as they stand.
 //
 // Cost: for a stored block, one recursive query over the stored blocks between the checkpoint and
 // b, up to the checkpoint height in rows; a query for a pinned hash that is not stored returns at
@@ -3905,7 +4323,7 @@ func (u *BlockValidation) enqueueRevalidation(data revalidateBlockData) {
 // path, which stores a block before validating it. The walk grows with the block's age: an early
 // mainnet block walks close to the checkpoint height in rows, where the old check made two
 // indexed lookups.
-func (u *BlockValidation) checkpointConfirmedAncestor(ctx context.Context, b *model.Block) bool {
+func (u *BlockValidation) checkpointConfirmedAncestor(ctx context.Context, b *model.Block, headerProven bool) bool {
 	// The below-checkpoint no-inflation skip requires store fast-path support too, so the
 	// ancestry predicate cannot change the outcome on a store that never produces fee=0
 	// blocks. Short-circuit before any blockchain lookup on such stores (Aerospike, the
@@ -3924,6 +4342,10 @@ func (u *BlockValidation) checkpointConfirmedAncestor(ctx context.Context, b *mo
 	pinned := model.HighestCheckpointHash(checkpoints)
 	if pinned == nil {
 		return false
+	}
+
+	if headerProven {
+		return true
 	}
 
 	// The walk below can only land on a stored block, and it costs up to the checkpoint height in
@@ -3964,6 +4386,27 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 	// Server.deriveBlockHeight). No storeInvalidBlock: this is a revalidation path.
 	if err := catchup.ValidateHeaderAgainstCheckpoints(blockData.block.Header, blockData.block.Height, u.settings.ChainCfgParams.Checkpoints); err != nil {
 		return errors.NewBlockInvalidError("[reValidateBlock][%s] block conflicts with hardcoded checkpoint", blockData.block.Hash().String(), err)
+	}
+
+	// The checkpoint fork rule, before the subtree work below, as ValidateBlockWithOptions
+	// applies it. A revalidation: no verdict is sent for it. The optimistic paths queue blocks
+	// they already stored, and height alone does not tell a stored main-chain block, an
+	// ancestor of the checkpoint, from a fork.
+	if model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, blockData.block.Height) {
+		stored, err := u.blockchainClient.GetBlockExists(ctx, blockData.block.Hash())
+		if err != nil {
+			return errors.NewServiceError("[reValidateBlock][%s] failed to check whether the block is stored for the checkpoint fork rule", blockData.block.Hash().String(), err)
+		}
+
+		if stored {
+			err = u.rejectStoredForkBelowCheckpoint(ctx, blockData.block.Header, blockData.block.Height)
+		} else {
+			err = u.rejectForkBelowCheckpoint(ctx, blockData.block, &ValidateBlockOptions{IsRevalidation: true}, blockData.baseURL)
+		}
+
+		if err != nil {
+			return err
+		}
 	}
 
 	// The header hash must meet the target its own nBits declares, below checkpoint or not
@@ -4041,6 +4484,30 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		return errors.NewBlockParentNotMinedError("[reValidateBlock][%s] parent block %s not mined yet", blockData.block.Hash().String(), blockData.block.Header.HashPrevBlock.String())
 	}
 
+	// The subtree pass writes the block's records, so it takes the block's write gate like quick
+	// and full validation do (blockWriteGate). It does not wait for it: another validation can hold
+	// it for minutes, and this is the single revalidation worker. processRevalidation queues the
+	// block again once the gate is free.
+	release, acquired := u.writeGate.tryAcquire(*blockData.block.Hash())
+	if !acquired {
+		return newBlockWriteGateBusyError("reValidateBlock", blockData.block.Hash())
+	}
+
+	defer release()
+
+	if blockData.queuedUnstored {
+		stored, existsErr := u.blockchainClient.GetBlockExists(ctx, blockData.block.Hash())
+		if existsErr != nil {
+			return errors.NewServiceError("[reValidateBlock][%s] failed to check whether the block is stored", blockData.block.Hash().String(), existsErr)
+		}
+
+		if stored {
+			u.logger.Infof("[reValidateBlock][%s] another route stored the block after it was queued, not writing its records again", blockData.block.Hash().String())
+
+			return nil
+		}
+	}
+
 	// validate all the subtrees in the block
 	u.logger.Infof("[ReValidateBlock][%s] validating %d subtrees", blockData.block.Hash().String(), len(blockData.block.Subtrees))
 
@@ -4068,8 +4535,8 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 
 	// Create meta regenerator with peer URL for potential meta file recovery during revalidation
 	metaRegenerator := u.createMetaRegenerator([]string{blockData.baseURL})
-	blockData.block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, blockData.block))
-	if ok, err := blockData.block.Valid(ctx, u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	blockData.block.SetCheckpointConfirmedAncestor(u.checkpointConfirmedAncestor(ctx, blockData.block, false))
+	if ok, err := blockData.block.Valid(laneParentsContext(ctx, blockData.block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		u.logger.Errorf("[ReValidateBlock][%s] InvalidateBlock block is not valid in background: %v", blockData.block.String(), err)
 
 		// A corrupt error normally means "nothing was added, re-download" — invalidating would poison a
@@ -4404,7 +4871,12 @@ func (u *BlockValidation) checkOldBlockIDs(ctx context.Context, oldBlockIDsMap *
 
 	lookupHash := block.Header.HashPrevBlock
 
-	currentChainBlockIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, lookupHash, 10_000)
+	prefetchWindow := u.oldBlockIDsPrefetchWindow
+	if prefetchWindow == 0 {
+		prefetchWindow = defaultOldBlockIDsPrefetchWindow
+	}
+
+	currentChainBlockIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, lookupHash, prefetchWindow)
 	if err != nil {
 		return errors.NewServiceError("[Block Validation][checkOldBlockIDs][%s] failed to get block header ids", block.String(), err)
 	}
@@ -4525,6 +4997,10 @@ func (u *BlockValidation) checkOldBlockIDsInMemoryChainCheck(ctx context.Context
 // allocation. It matches the prefetch route's historical implicit cap
 // (len(currentChainBlockIDs) <= 10_000).
 const oldBlockIDsCacheHintCap = 10_000
+
+// defaultOldBlockIDsPrefetchWindow is how many ancestors' block IDs the prefetch
+// route of checkOldBlockIDs loads unless oldBlockIDsPrefetchWindow is set.
+const defaultOldBlockIDsPrefetchWindow = 10_000
 
 func (u *BlockValidation) iterateOldBlockIDsWithCachedLookup(
 	ctx context.Context,

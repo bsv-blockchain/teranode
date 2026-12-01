@@ -2,6 +2,7 @@ package smoke
 
 import (
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,8 +17,40 @@ import (
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+// laneReaderAnswers is teranode_lane_reader_answers_total for one reader, over every via and the
+// given kinds, or every kind when none is given.
+func laneReaderAnswers(t *testing.T, reader string, kinds ...string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_reader_answers_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["reader"] == reader && (len(kinds) == 0 || slices.Contains(kinds, labels["kind"])) {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return sum
+}
 
 // lanePositionSettings is the lane migration at shadow, with small grants.
 func lanePositionSettings(extra func(*settings.Settings)) func(*settings.Settings) {
@@ -91,8 +124,8 @@ func TestLanePositionsOnNewRecordsUtxoset(t *testing.T) {
 // runLanePositionsScenario checks what the records carry: a transaction validated by the node gets a
 // lane position, a second process creating records against the same blockchain service gets a
 // different lane, and after a restart the node takes a lease again and its records still carry
-// positions. The restarted node lands on another lane, so this does not check that positions keep
-// rising within one lane; the lane hand-out tests in stores/blockchain/sql do.
+// positions. The node runs every service in one process, so its release at the stop goes out, and
+// the restarted node continues its lane right after the last position the old run took.
 func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func() *daemon.TestDaemon) {
 	t.Helper()
 
@@ -119,6 +152,16 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 		return md.LanePosition
 	}
 
+	// The node keeps a lane index of the map, following the chain to its tip.
+	require.Eventually(t, func() bool {
+		s := lanereader.Current().Snapshot() // nil-safe: nil until the index connects
+		return s != nil && s.TipHeight() == block4.Height
+	}, 10*time.Second, 50*time.Millisecond)
+
+	validatorAnswers := laneReaderAnswers(t, lanereader.ReaderValidator)
+	validatorCoinbases := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindCoinbase)
+	validatorDisagreements := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindTodayOnly, lanereader.KindLanesOnly, lanereader.KindDifferentBlock)
+
 	// The node validates tx0 and its validator stamps it.
 	tx0 := td.CreateTransactionWithOptions(t,
 		transactions.WithInput(block1.CoinbaseTx, 0),
@@ -134,6 +177,14 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	first := lanePosition(td, tx0)
 	require.True(t, lane.Valid(first), "a record the node validated carries a lane position")
 
+	// Its parent check was answered from the lane index too, beside the store's answer, and counted.
+	require.Greater(t, laneReaderAnswers(t, lanereader.ReaderValidator), validatorAnswers)
+
+	// tx0's parent is block1's coinbase, which holds a lane position no block row holds: it counts
+	// coinbase, not a disagreement.
+	require.Greater(t, laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindCoinbase), validatorCoinbases)
+	require.Equal(t, validatorDisagreements, laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindTodayOnly, lanereader.KindLanesOnly, lanereader.KindDifferentBlock))
+
 	firstLane, firstPos := lane.Unpack(first)
 	t.Logf("tx0 %s: lane %d position %d", tx0.TxIDChainHash(), firstLane, firstPos)
 
@@ -142,9 +193,8 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	require.NoError(t, err)
 
 	alloc := lane.NewAllocator(td.BlockchainClient, "second-process@test", lane.Timings{
-		Renew:         td.Settings.BlockChain.LaneLeaseRenewInterval,
-		Stop:          td.Settings.BlockChain.LaneLeaseStopAfter,
-		GrantDuration: td.Settings.BlockChain.LaneGrantDuration,
+		Renew: td.Settings.BlockChain.LaneLeaseRenewInterval,
+		Stop:  td.Settings.BlockChain.LaneLeaseStopAfter,
 	}, td.Logger)
 	defer func() { require.NoError(t, alloc.Close()) }()
 
@@ -182,6 +232,21 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	}, 10*time.Second, 200*time.Millisecond)
 
 	afterLane, afterPos := lane.Unpack(lanePosition(td, tx1))
+
+	// The stop released the lease with a handover, and the new lease took the same lane right after.
+	var lastTaken, newFirst int64
+
+	db := td.BlockchainStore.GetDB()
+	require.NoError(t, db.QueryRowContext(td.Ctx,
+		`SELECT settles_last_taken FROM lane_close WHERE lane = $1 AND kind = 'clean' AND settles_first IS NULL AND settles_last_taken IS NOT NULL`,
+		int(firstLane)).Scan(&lastTaken), "the stop released the node's lease with its last taken")
+	require.NoError(t, db.QueryRowContext(td.Ctx,
+		`SELECT h.first FROM lane_handout h JOIN lane_lease l ON l.lane = h.lane AND l.lease_id = h.lease_id WHERE h.lane = $1 ORDER BY h.first LIMIT 1`,
+		int(firstLane)).Scan(&newFirst), "the restarted node holds the same lane")
+	require.GreaterOrEqual(t, lastTaken, int64(firstPos))
+	require.Equal(t, lastTaken+1, newFirst, "the new lease starts right after the old one's last taken")
+	require.Equal(t, firstLane, afterLane, "the restarted node's records are on its old lane")
+	require.GreaterOrEqual(t, afterPos, uint64(newFirst))
 
 	// Every record this run created carries a position, in a lane a lease can hold: never the
 	// coinbase lane 254 or the backfill lane 255. That includes the coinbases the node mined.

@@ -35,6 +35,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
+	"github.com/bsv-blockchain/teranode/services/p2p/peerregistry"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobstoreoptions "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -743,7 +744,8 @@ func (b *Blockchain) Start(ctx context.Context, readyCh chan<- struct{}) error {
 
 	// Start TTL+LRU cleanup so the registry can't grow unboundedly under
 	// peer churn. The driver loop is owned by the registry; we just feed it
-	// the operator-configured cadence and bounds. A zero interval disables.
+	// the operator-configured cadence and bounds. A zero interval disables the
+	// loop only: Register still enforces maxSize at insert.
 	b.peerRegistry.StartCleanup(ctx, cleanupInterval, registryTTL, maxSize)
 
 	go b.startSubscriptions()
@@ -1096,19 +1098,16 @@ func (b *Blockchain) startSubscriptions() {
 const sendDeadline = 5 * time.Second
 
 // minPeerRegistryTTL is the floor applied to an operator-configured
-// p2p_peer_registry_ttl. A connected peer republishes node_status every
-// nodeStatusPublishInterval (10s, see services/p2p/Server.go), which refreshes
-// LastSeen via Register (services/blockchain/peer_registry.go), and the
-// gossip-handler batcher coalesces those refreshes for up to one minute
-// (registryReassertTTL, services/p2p/peer_registry_batcher.go) before
-// re-asserting. A TTL below this floor risks the cleanup loop expiring an
-// actively-connected peer between its own batched refreshes — the peer then
-// fails IsPeerUnhealthy (services/p2p/handle_catchup_metrics.go), which gates
-// it out of catchup, and drops any not-yet-flushed validated-header progress
-// (RecordValidatedPeerProgress, services/blockchain/peer_registry.go). Five
-// minutes is 5x the batcher's reassert window and 30x the publish interval,
-// comfortably covering a missed beat or two of either.
-const minPeerRegistryTTL = 5 * time.Minute
+// p2p_peer_registry_ttl. It is not restated arithmetic: the number is derived
+// in one place - services/p2p/peerregistry - from the two P2P cadences it
+// exists to cover (node-status publishes every NodeStatusPublishInterval
+// refreshing LastSeen via Register, coalesced by the gossip batcher for up to
+// RegistryReassertTTL). A TTL below the floor risks the cleanup loop expiring
+// an actively-connected peer between its own batched refreshes - the peer
+// then fails IsPeerUnhealthy (services/p2p/handle_catchup_metrics.go), which
+// gates it out of catchup, and drops any not-yet-flushed validated-header
+// progress (RecordValidatedPeerProgress, services/blockchain/peer_registry.go).
+const minPeerRegistryTTL = peerregistry.MinTTL
 
 // resolvePeerRegistryTTL applies the same coercion Server.go has always
 // applied for ttl<=0 (select the 24h default) and adds a floor for a
@@ -1343,6 +1342,12 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 	if request.OptionID != 0 {
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
+
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {
@@ -1638,8 +1643,8 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 	return &blockchain_api.AssignBlockIDResponse{BlockId: id}, nil
 }
 
-// maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// maxLaneHolderBytes is the longest holder name a hand-out accepts. A hand-out keeps its holder in
+// lane_handout unless a handover replaces it untaken, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
@@ -1671,11 +1676,11 @@ func (b *Blockchain) RenewLaneLease(ctx context.Context, req *blockchain_api.Ren
 	}
 
 	res, err := renewLaneLease(ctx, b.store, b.settings, lane.Renewal{
-		Lease:     id,
-		Lane:      l,
-		Rate:      req.GetRate(),
-		WantGrant: req.GetWantGrant(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Lease:       id,
+		Lane:        l,
+		Rate:        req.GetRate(),
+		WantGrant:   req.GetWantGrant(),
+		CurrentLast: req.GetCurrentLast(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1700,13 +1705,80 @@ func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.R
 		Lease:     id,
 		Lane:      l,
 		LastTaken: req.GetLastTaken(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Handover:  req.GetHandover(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
 
 	return &blockchain_api.ReleaseLaneLeaseResponse{AlreadyClosed: already}, nil
+}
+
+// GetLaneMapRows returns one block's lane map rows, for a reader's index.
+func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.GetLaneMapRowsRequest) (*blockchain_api.GetLaneMapRowsResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	rows, err := b.store.LaneMapRows(ctx, req.GetBlockId())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only.
+func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, err := chainhash.NewHash(req.GetBlockHash())
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane map rows block hash", err))
+	}
+
+	rows, err := laneMapRowsFromProto(req.GetRows())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
+// block assembly's restart dry run.
+func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	grants, err := b.store.LaneCapGrants(ctx, req.GetHeight())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	resp := &blockchain_api.GetLaneCapGrantsResponse{Grants: make([]*blockchain_api.LaneCapGrant, 0, len(grants))}
+
+	for _, g := range grants {
+		resp.Grants = append(resp.Grants, &blockchain_api.LaneCapGrant{
+			Lane:          uint32(g.Lane),
+			First:         g.First,
+			Height:        g.Height,
+			HandedAtNanos: g.HandedAt.UnixNano(),
+		})
+	}
+
+	return resp, nil
 }
 
 // leaseFromRequest checks the lease ID and lane a request names.
@@ -1769,7 +1841,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		Lane:          r.Lane,
 		Rate:          r.Rate,
 		WantGrant:     r.WantGrant,
-		Settles:       r.Settles,
+		CurrentLast:   r.CurrentLast,
 		GrantMin:      tSettings.BlockChain.LaneGrantMin,
 		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
 	}
@@ -1783,12 +1855,13 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		req.Height = meta.Height
 	}
 
-	g, granted, closed, err := store.RenewLaneLease(ctx, req)
+	g, granted, recorded, closed, err := store.RenewLaneLease(ctx, req)
 	if err != nil {
 		return lane.RenewResult{}, err
 	}
 
-	if granted {
+	// A grant repeated after a lost reply writes no row, so it is not counted again.
+	if recorded {
 		prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
 	}
 
@@ -1798,7 +1871,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
 	initPrometheusMetrics()
 
-	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Settles: r.Settles})
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
 	if err != nil {
 		return false, err
 	}

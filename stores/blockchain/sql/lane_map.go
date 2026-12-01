@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -119,6 +120,38 @@ func (s *SQL) lockLaneProcess() func() {
 	return laneWriteMu.Unlock
 }
 
+// laneWriteLockPoll is how often lockLaneProcessUntil tries laneWriteMu again.
+const laneWriteLockPoll = time.Millisecond
+
+// lockLaneProcessUntil is lockLaneProcess for a caller that can give up: on SQLite it tries
+// laneWriteMu every laneWriteLockPoll, and returns an error holding nothing as soon as ctx has
+// ended before a try, a free lock included.
+func (s *SQL) lockLaneProcessUntil(ctx context.Context) (func(), error) {
+	if s.engine == util.Postgres {
+		return func() {
+			// Nothing to release: on Postgres the lock is taken per block, inside the transaction.
+		}, nil
+	}
+
+	ticker := time.NewTicker(laneWriteLockPoll)
+	defer ticker.Stop()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.NewStorageError("wait for the lane write lock", err)
+		}
+
+		if laneWriteMu.TryLock() {
+			return laneWriteMu.Unlock, nil
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+}
+
 // lockLaneWrite takes the lock for one block's rows or for the segment tables, for the rest of tx
 // on Postgres. On SQLite the caller holds laneWriteMu instead.
 func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key uint32) error {
@@ -206,14 +239,21 @@ const (
 // lane.SameRow, succeeds and writes nothing; a call whose rows differ from what is stored, by one
 // row or by the set of rows, fails and writes nothing. The rows are checked with
 // lane.CheckMapRows first. A block with no rows records nothing, so a later call with rows for it
-// is a first insert: a live block always has rows, at least its coinbase's, and a historical block
-// with none has no readable transaction to place.
+// is a first insert. Rows are kept for ever: DeleteBlock, which the rewind tool uses, removes the
+// block and leaves its rows. Block IDs come from a sequence that never hands one out again
+// (BIGSERIAL, SQLite AUTOINCREMENT), so such rows name a block ID no block has, and a reader
+// resolves rows through their blocks.
 func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
 	if err := lane.CheckMapRows(rows); err != nil {
 		return errors.NewProcessingError("block %d", blockID, err)
 	}
 
-	defer s.lockLaneProcess()()
+	unlock, err := s.lockLaneProcessUntil(ctx)
+	if err != nil {
+		return errors.NewStorageError("lane map insert for block %d", blockID, err)
+	}
+
+	defer unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -233,12 +273,11 @@ func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane
 	return nil
 }
 
-// insertLaneMapRowsTx is InsertLaneMapRows inside a caller's transaction, so the block gate can
-// commit a block's rows with the block itself. On Postgres it takes the block's lane write lock
-// first, held to the end of tx, so two writers of one block never both see no rows and insert
-// different ones. On SQLite the lock is laneWriteMu, which only the caller can hold for the whole
-// transaction: the caller takes s.lockLaneProcess() before beginning tx and releases it after the
-// commit, as InsertLaneMapRows does. InsertLaneMapRows is its only caller today.
+// insertLaneMapRowsTx is InsertLaneMapRows' write inside its transaction. On Postgres it takes the
+// block's lane write lock first, held to the end of tx, so two writers of one block never both see
+// no rows and insert different ones. On SQLite the lock is laneWriteMu, which only the caller can
+// hold for the whole transaction: InsertLaneMapRows takes it (lockLaneProcessUntil) before it
+// begins tx and releases it after the commit.
 func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
 	if err := s.lockLaneWrite(ctx, tx, laneMapLockClass, blockID); err != nil {
 		return err

@@ -503,12 +503,11 @@ func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID
 // RenewLaneLease renews a lane lease and, if asked, takes the next grant.
 func (c *Client) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
 	resp, err := c.client.RenewLaneLease(ctx, &blockchain_api.RenewLaneLeaseRequest{
-		LeaseId:          r.Lease[:],
-		Lane:             uint32(r.Lane),
-		Rate:             r.Rate,
-		WantGrant:        r.WantGrant,
-		SettlesFirst:     r.Settles.First,
-		SettlesLastTaken: r.Settles.LastTaken,
+		LeaseId:     r.Lease[:],
+		Lane:        uint32(r.Lane),
+		Rate:        r.Rate,
+		WantGrant:   r.WantGrant,
+		CurrentLast: r.CurrentLast,
 	})
 	if err != nil {
 		return lane.RenewResult{}, errors.UnwrapGRPC(err)
@@ -524,17 +523,60 @@ func (c *Client) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.Renew
 // ReleaseLaneLease closes a lane lease cleanly.
 func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
 	resp, err := c.client.ReleaseLaneLease(ctx, &blockchain_api.ReleaseLaneLeaseRequest{
-		LeaseId:          r.Lease[:],
-		Lane:             uint32(r.Lane),
-		LastTaken:        r.LastTaken,
-		SettlesFirst:     r.Settles.First,
-		SettlesLastTaken: r.Settles.LastTaken,
+		LeaseId:   r.Lease[:],
+		Lane:      uint32(r.Lane),
+		LastTaken: r.LastTaken,
+		Handover:  r.Handover,
 	})
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)
 	}
 
 	return resp.GetAlreadyClosed(), nil
+}
+
+// LaneMapRows returns one block's lane map rows.
+func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	resp, err := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	return laneMapRowsFromProto(resp.GetRows())
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored.
+func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
+}
+
+// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
+func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
+
+	for _, g := range resp.GetGrants() {
+		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition {
+			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
+		}
+
+		grants = append(grants, lane.CapGrant{
+			Lane:     uint8(g.GetLane()),
+			First:    g.GetFirst(),
+			Height:   g.GetHeight(),
+			HandedAt: time.Unix(0, g.GetHandedAtNanos()),
+		})
+	}
+
+	return grants, nil
 }
 
 // blockFromResponse converts a gRPC GetBlockResponse into a model.Block.
@@ -1951,6 +1993,18 @@ func (c *Client) GetFSMCurrentState(ctx context.Context) (*FSMStateType, error) 
 		return currentState, nil
 	}
 
+	state, err := c.client.GetFSMCurrentState(ctx, &emptypb.Empty{})
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	return &state.State, nil
+}
+
+// FetchFSMCurrentState reads the FSM state from the Blockchain service and skips the
+// cached state. The cache holds IDLE as a placeholder while the FSM subscription is
+// broken or stale, so a reader that must tell a real IDLE from an unknown state uses this.
+func (c *Client) FetchFSMCurrentState(ctx context.Context) (*FSMStateType, error) {
 	state, err := c.client.GetFSMCurrentState(ctx, &emptypb.Empty{})
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)

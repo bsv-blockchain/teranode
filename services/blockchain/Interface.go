@@ -28,6 +28,7 @@ const (
 	SubscriberBlockValidation     = "blockvalidation"
 	SubscriberSubtreeValidation   = "subtreevalidation"
 	SubscriberPruner              = "Pruner"
+	SubscriberProbe               = "probe"
 	SubscriberAssetService        = "AssetService"
 	SubscriberUTXOPersister       = "utxo-persister"
 	SubscriberFileBlockHeight     = "File BlockHeight"
@@ -110,6 +111,21 @@ type ClientI interface {
 
 	// ReleaseLaneLease closes a lease cleanly. alreadyClosed reports a lease that was closed before.
 	ReleaseLaneLease(ctx context.Context, r lane.Release) (alreadyClosed bool, err error)
+
+	// LaneMapRows returns one block's lane map rows, by lane and first position, each checked by
+	// the store; none for a block the map holds no row of. Readers at utxostore_laneMigration
+	// shadow load them into their index.
+	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
+
+	// InsertLaneMapRows stores the lane map rows of a block already stored, under the ID the store
+	// gave it. It refuses a block it does not find stored, or finds stored as invalid. The insert
+	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
+	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
+
+	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
+	// at utxostore_laneMigration shadow starts its window there.
+	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 
 	// SendNotification broadcasts a notification to subscribers.
 	//

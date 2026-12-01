@@ -697,7 +697,7 @@ func (m *MockStore) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen
 	panic(implementMe)
 }
 
-func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, error) {
+func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, bool, error) {
 	panic(implementMe)
 }
 
@@ -718,6 +718,10 @@ func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.Map
 }
 
 func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	panic(implementMe)
 }
 

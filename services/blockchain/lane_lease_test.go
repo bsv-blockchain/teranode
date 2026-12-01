@@ -2,10 +2,10 @@ package blockchain
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,7 +77,7 @@ func TestServerLaneLeaseOpenRenewRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &blockchain_api.RenewLaneLeaseResponse{Granted: true, First: 501, Last: 1000}, r)
 
-	rel, err := tc.server.ReleaseLaneLease(ctx, &blockchain_api.ReleaseLaneLeaseRequest{LeaseId: g.LeaseId, Lane: g.Lane, LastTaken: 600, SettlesFirst: 1, SettlesLastTaken: 500})
+	rel, err := tc.server.ReleaseLaneLease(ctx, &blockchain_api.ReleaseLaneLeaseRequest{LeaseId: g.LeaseId, Lane: g.Lane, LastTaken: 600})
 	require.NoError(t, err)
 	require.False(t, rel.AlreadyClosed)
 
@@ -88,6 +88,38 @@ func TestServerLaneLeaseOpenRenewRelease(t *testing.T) {
 	require.Equal(t, opens+1, testutil.ToFloat64(prometheusBlockchainLaneLeaseOpens))
 	require.Equal(t, grants+2, testutil.ToFloat64(prometheusBlockchainLaneLeaseGrants.WithLabelValues("0")))
 	require.Equal(t, cleans+1, testutil.ToFloat64(prometheusBlockchainLaneLeaseCloses.WithLabelValues("clean")))
+}
+
+// A renewal request that names current_last, sent again, gets the same grant and is not counted
+// again, and one that names the new grant's last gets the next.
+func TestServerRenewLaneLeaseRepeatsAGrantRequest(t *testing.T) {
+	tc := setup(t)
+	ctx := context.Background()
+
+	tc.server.settings.BlockChain.LaneGrantMin = 500
+
+	g, err := tc.server.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: "validator-1"})
+	require.NoError(t, err)
+
+	req := &blockchain_api.RenewLaneLeaseRequest{LeaseId: g.LeaseId, Lane: g.Lane, WantGrant: true, CurrentLast: g.Last}
+	grants := prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane)))
+	counted := testutil.ToFloat64(grants)
+
+	first, err := tc.server.RenewLaneLease(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, &blockchain_api.RenewLaneLeaseResponse{Granted: true, First: 501, Last: 1000}, first)
+	require.InDelta(t, counted+1, testutil.ToFloat64(grants), 0)
+
+	again, err := tc.server.RenewLaneLease(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, first, again)
+	require.InDelta(t, counted+1, testutil.ToFloat64(grants), 0, "the repeat wrote no row, so it is not counted")
+
+	req.CurrentLast = first.Last
+
+	next, err := tc.server.RenewLaneLease(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1001), next.First)
 }
 
 // The grants counter is labelled by lane, for the open's first grant and for a renewal's grant.
@@ -331,7 +363,7 @@ func (s *switchable) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool
 // outage shorter than the stop costs nothing, and a longer one closes the lease, after which the
 // allocator opens a new one. Either way no position is given out twice.
 func TestLanePositionsSurviveABlockchainRestart(t *testing.T) {
-	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 300 * time.Millisecond, GrantDuration: time.Minute}
+	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 300 * time.Millisecond}
 
 	run := func(t *testing.T, outage time.Duration) (taken []uint64, failures int, store blockchain_store.Store) {
 		t.Helper()
@@ -425,6 +457,74 @@ func TestLanePositionsSurviveABlockchainRestart(t *testing.T) {
 	})
 }
 
+// swappable sends every lease call to the store behind current, which a test can replace, as a
+// failover to a database that lost its newest rows does.
+type swappable struct {
+	current atomic.Pointer[LocalClient]
+}
+
+func (s *swappable) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	return s.current.Load().OpenLaneLease(ctx, holder)
+}
+
+func (s *swappable) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	return s.current.Load().RenewLaneLease(ctx, r)
+}
+
+func (s *swappable) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
+	return s.current.Load().ReleaseLaneLease(ctx, r)
+}
+
+// A database that comes back without a lane's newest grants grants that lane below what the
+// process gave out, and the process refuses it. The retry takes another lane, so creates resume
+// after one refusal, not after one refusal per grant the process had used.
+func TestLaneAllocatorLeavesALaneWhoseFirstGrantItRefused(t *testing.T) {
+	ctx := context.Background()
+
+	before, _ := newLocalLeaseClient(t)
+	src := &swappable{}
+	src.current.Store(before)
+
+	a := lane.NewAllocator(src, "pod", lane.Timings{Renew: 20 * time.Millisecond, Stop: time.Hour}, nil)
+	t.Cleanup(func() { _ = a.Close() })
+
+	var v uint64
+
+	for range 350 {
+		var err error
+
+		v, err = a.Next(ctx)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, uint8(0), lane.Lane(v))
+
+	// The restored database holds only pod's first grant on lane 0, under a lease that lapsed.
+	after, store := newLocalLeaseClient(t)
+	_, g, err := after.OpenLaneLease(ctx, "pod")
+	require.NoError(t, err)
+	require.Equal(t, lane.Grant{Lane: 0, First: 1, Last: 100}, g)
+
+	ageLaneLeases(t, store, 10*time.Minute)
+	_, err = store.CloseStaleLaneLeases(ctx, 3*time.Minute)
+	require.NoError(t, err)
+
+	src.current.Store(after)
+
+	require.Eventually(t, func() bool {
+		var l int
+		return store.GetDB().QueryRow(`SELECT lane FROM lane_lease WHERE closed_at IS NULL`).Scan(&l) == nil && l == 1
+	}, 10*time.Second, 10*time.Millisecond, "the retry takes lane 1, not a grant above the refused one on lane 0")
+
+	var refused int
+	require.NoError(t, store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean'`).Scan(&refused))
+	require.Equal(t, 1, refused, "one first grant refused, and released")
+
+	v, err = a.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint8(1), lane.Lane(v))
+}
+
 // The daemon cancels its context before it closes its clients, so a lane client built on that
 // context would have closed its connection before the allocator's release went out. The release
 // must still land, and close the lease clean.
@@ -436,7 +536,7 @@ func TestLaneClientReleasesAfterItsContextEnds(t *testing.T) {
 	client, err := NewLaneClient(ctx, ulogger.NewErrorTestLogger(t), s)
 	require.NoError(t, err)
 
-	a := lane.NewAllocator(client, "pod", lane.Timings{Renew: time.Hour, Stop: 2 * time.Hour, GrantDuration: time.Hour}, nil)
+	a := lane.NewAllocator(client, "pod", lane.Timings{Renew: time.Hour, Stop: 2 * time.Hour}, nil)
 
 	_, err = a.Next(context.Background())
 	require.NoError(t, err)
@@ -494,11 +594,10 @@ func TestLaneClientStartEndsWithItsContext(t *testing.T) {
 	}
 }
 
-// TestLaneLeaseRateSettlesAndLastTakenCrossTheWire sends a renewal and a release through a real
-// gRPC client and server and reads the rows they wrote. The rate and the grant time set the grant's
-// size, the settles pair lands on the grant's hand-out row, and the last position taken and the
-// settles pair land on the close row. A second release of the closed lease is not a clean close.
-func TestLaneLeaseRateSettlesAndLastTakenCrossTheWire(t *testing.T) {
+// TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire sends a renewal and a release through a real
+// gRPC client and server: the rate, current_last, the last taken and the handover each reach the
+// rows they decide, and a second release of the closed lease is not a clean close.
+func TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire(t *testing.T) {
 	server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
 		tuned.BlockChain.LaneGrantMin = 100
 		tuned.BlockChain.LaneGrantDuration = 10 * time.Second
@@ -515,17 +614,17 @@ func TestLaneLeaseRateSettlesAndLastTakenCrossTheWire(t *testing.T) {
 	requireLaneLeaseRoundTrip(t, client, server.store)
 }
 
-// TestLocalClientCarriesRateSettlesAndLastTaken is the same round trip through LocalClient, which
-// a single-process daemon uses in place of the gRPC client.
-func TestLocalClientCarriesRateSettlesAndLastTaken(t *testing.T) {
+// TestLocalClientCarriesRateCurrentLastAndLastTaken is the same round trip through LocalClient,
+// which a single-process daemon uses in place of the gRPC client.
+func TestLocalClientCarriesRateCurrentLastAndLastTaken(t *testing.T) {
 	client, store := newLocalLeaseClient(t)
 
 	requireLaneLeaseRoundTrip(t, client, store)
 }
 
-// requireLaneLeaseRoundTrip opens, renews with a rate and a settles pair, and releases through
-// src, and reads the rows the service wrote. It needs blockchain_laneGrantMin 100 and
-// blockchain_laneGrantDuration 10s on a store with no lease yet.
+// requireLaneLeaseRoundTrip opens, renews with a rate and a current last, repeats that request,
+// and releases through src, and reads the rows the service wrote. It needs blockchain_laneGrantMin
+// 100 and blockchain_laneGrantDuration 10s on a store with no lease yet.
 func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockchain_store.Store) {
 	t.Helper()
 
@@ -538,42 +637,48 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 	require.Equal(t, lane.Grant{Lane: 0, First: 1, Last: 100}, opened)
 
 	// 1,000 positions a second for 10 seconds is 10,000 positions, far above the minimum of 100.
-	res, err := src.RenewLaneLease(ctx, lane.Renewal{
-		Lease: id, Lane: opened.Lane, Rate: 1000, WantGrant: true,
-		Settles: lane.Settles{First: 1, LastTaken: 80},
-	})
+	renewal := lane.Renewal{Lease: id, Lane: opened.Lane, Rate: 1000, WantGrant: true, CurrentLast: opened.Last}
+
+	res, err := src.RenewLaneLease(ctx, renewal)
 	require.NoError(t, err)
 	require.Equal(t, lane.RenewResult{Granted: true, Grant: lane.Grant{Lane: 0, First: 101, Last: 10100}}, res)
 
-	var settlesFirst, settlesLastTaken sql.NullInt64
-
-	err = store.GetDB().QueryRow(`SELECT settles_first, settles_last_taken FROM lane_handout WHERE lane = 0 AND first = 101`).
-		Scan(&settlesFirst, &settlesLastTaken)
+	// The same request again, as after a lost reply, gets that grant and adds no hand-out row.
+	repeated, err := src.RenewLaneLease(ctx, renewal)
 	require.NoError(t, err)
-	require.Equal(t, sql.NullInt64{Int64: 1, Valid: true}, settlesFirst)
-	require.Equal(t, sql.NullInt64{Int64: 80, Valid: true}, settlesLastTaken)
+	require.Equal(t, res, repeated, "current_last reaches the store")
 
-	already, err := src.ReleaseLaneLease(ctx, lane.Release{
-		Lease: id, Lane: opened.Lane, LastTaken: 9000,
-		Settles: lane.Settles{First: 101, LastTaken: 9000},
-	})
+	var rows int
+
+	require.NoError(t, store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_handout WHERE lane = 0`).Scan(&rows))
+	require.Equal(t, 2, rows)
+
+	renewal.CurrentLast = res.Grant.Last
+
+	next, err := src.RenewLaneLease(ctx, renewal)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10101), next.Grant.First, "a request for the grant after it is a new grant")
+
+	already, err := src.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: opened.Lane, LastTaken: 9000, Handover: true})
 	require.NoError(t, err)
 	require.False(t, already)
 
-	var last int64
+	var last, handover int64
 
-	err = store.GetDB().QueryRow(`SELECT last, settles_first, settles_last_taken FROM lane_close WHERE lease_id = $1`, id[:]).
-		Scan(&last, &settlesFirst, &settlesLastTaken)
-	require.NoError(t, err)
+	require.NoError(t, store.GetDB().QueryRow(`SELECT last, settles_last_taken FROM lane_close WHERE lease_id = $1`, id[:]).Scan(&last, &handover))
 	require.Equal(t, int64(9000), last)
-	require.Equal(t, sql.NullInt64{Int64: 101, Valid: true}, settlesFirst)
-	require.Equal(t, sql.NullInt64{Int64: 9000, Valid: true}, settlesLastTaken)
+	require.Equal(t, int64(9000), handover, "the handover reaches the store")
 
 	already, err = src.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: opened.Lane, LastTaken: 9000})
 	require.NoError(t, err)
 	require.True(t, already)
 
 	require.Equal(t, cleans+1, testutil.ToFloat64(prometheusBlockchainLaneLeaseCloses.WithLabelValues("clean")), "only the first release is a clean close")
+
+	// The holder's next lease continues its lane right after 9,000, sized like the last grant.
+	_, reopened, err := src.OpenLaneLease(ctx, "holder-wire")
+	require.NoError(t, err)
+	require.Equal(t, lane.Grant{Lane: 0, First: 9001, Last: 19_000}, reopened)
 }
 
 // TestStartedServiceSweepsASilentLease checks that Start runs the sweep: a lease that nobody
