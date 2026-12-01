@@ -189,33 +189,47 @@ func TestExtendOnlySetDAHNeverUndoesPermanent(t *testing.T) {
 	})
 }
 
-// A quick-validation write can resume after a failed legacy setMined attempt extends the
-// same subtree's deletion. The delayed write must keep the later deletion height.
+// A subtree write can resume after a failed setMined attempt extends the same subtree's
+// deletion. An overwrite or a rejected duplicate must keep the later deletion height.
 func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
-	for _, fileType := range []fileformat.FileType{
-		fileformat.FileTypeSubtree,
-		fileformat.FileTypeSubtreeToCheck,
-		fileformat.FileTypeSubtreeData,
+	for _, tt := range []struct {
+		name           string
+		fileType       fileformat.FileType
+		allowOverwrite bool
+	}{
+		{name: string(fileformat.FileTypeSubtree), fileType: fileformat.FileTypeSubtree, allowOverwrite: true},
+		{name: string(fileformat.FileTypeSubtreeToCheck), fileType: fileformat.FileTypeSubtreeToCheck, allowOverwrite: true},
+		{name: string(fileformat.FileTypeSubtreeData), fileType: fileformat.FileTypeSubtreeData, allowOverwrite: true},
+		{name: "duplicate subtree to check without overwrite", fileType: fileformat.FileTypeSubtreeToCheck},
 	} {
-		t.Run(string(fileType), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			f, bc := exclusiveDAHStores(t)
 			key := []byte("subtree-of-a-delayed-quick-validation")
 
 			// Quick validation decided the file was missing before legacy published it.
-			exists, err := f.Exists(ctx, key, fileType)
+			exists, err := f.Exists(ctx, key, tt.fileType)
 			require.NoError(t, err)
 			require.False(t, exists)
-			require.NoError(t, f.Set(ctx, key, fileType, []byte("legacy"),
+			require.NoError(t, f.Set(ctx, key, tt.fileType, []byte("legacy"),
 				options.WithDeleteAt(100), options.WithExclusivePublish()))
-			require.NoError(t, f.SetDAH(ctx, key, fileType, 500, options.WithExtendOnly()))
-			require.NoError(t, f.Set(ctx, key, fileType, []byte("quick"),
-				options.WithAllowOverwrite(true), options.WithDeleteAt(100)))
+			require.NoError(t, f.SetDAH(ctx, key, tt.fileType, 500, options.WithExtendOnly()))
+			if tt.allowOverwrite {
+				require.NoError(t, f.Set(ctx, key, tt.fileType, []byte("quick"),
+					options.WithAllowOverwrite(true), options.WithDeleteAt(100)))
+			} else {
+				err = f.Set(ctx, key, tt.fileType, []byte("quick"), options.WithDeleteAt(100))
+				require.ErrorIs(t, err, errors.ErrBlobAlreadyExists)
+			}
 
 			require.Equal(t, []uint32{500}, scheduledFor(t, bc, key))
-			got, err := f.Get(ctx, key, fileType)
+			got, err := f.Get(ctx, key, tt.fileType)
 			require.NoError(t, err)
-			require.Equal(t, []byte("quick"), got)
+			if tt.allowOverwrite {
+				require.Equal(t, []byte("quick"), got)
+			} else {
+				require.Equal(t, []byte("legacy"), got)
+			}
 		})
 	}
 }

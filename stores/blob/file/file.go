@@ -1176,7 +1176,7 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 }
 
 func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) bool {
-	if !merged.AllowOverwrite || (merged.DAH == 0 && merged.BlockHeightRetention == 0) {
+	if merged.DAH == 0 && merged.BlockHeightRetention == 0 {
 		return false
 	}
 
@@ -1190,7 +1190,7 @@ func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) b
 
 // publishFilename is the name a streamed write publishes under. A plain write schedules its
 // delete-at-height here, before the publish, as constructFilename always has. An exclusive
-// publish (options.WithExclusivePublish) and a finite-DAH subtree overwrite instead schedule
+// publish (options.WithExclusivePublish) and a finite-DAH subtree write instead schedule
 // under the blob's key lock in publish. This lets the former avoid replacing the winner's
 // deletion and the latter preserve a later retention extension.
 func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged *options.Options, opts []options.FileOption) (string, error) {
