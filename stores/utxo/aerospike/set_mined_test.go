@@ -439,13 +439,18 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		warnStore, _ := newSharedTestStore(t, warnings, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
 		warnStore.utxoBatchSize = 4
 
-		txHash := create(t, 10, false)
+		txHash := create(t, 13, false)
 
-		_, err := client.Delete(nil, recordKey(t, store, txHash, 2))
-		require.NoError(t, err)
+		for idx := uint32(2); idx <= 3; idx++ {
+			_, err := client.Delete(nil, recordKey(t, store, txHash, idx))
+			require.NoError(t, err)
+		}
+
+		before := missingPagesSkipped.Load()
 
 		dah := pageDAH{carry: true, height: 1154, version: dahVersion{value: 1, known: true}}
-		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, dah: dah}}))
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, dah: dah}}))
+		require.Equal(t, int64(2), missingPagesSkipped.Load()-before, "each missing extra record is counted")
 
 		var lines []string
 
@@ -457,6 +462,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		require.Len(t, lines, 1)
 		require.Contains(t, lines[0], txHash.String())
+		require.Contains(t, lines[0], ": 2 in this call,")
 	})
 
 	t.Run("a failed batch with no record errors clears no master", func(t *testing.T) {
