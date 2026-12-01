@@ -548,9 +548,8 @@ type lockClearItem struct {
 
 // pageDAH is the master's delete-at height that the lock-clear write also copies to each extra
 // record, with retention on. When the mine's reply or read gives the master's current DAH and
-// version, the copy updates each extra record that holds no version, the same one or an older one,
-// so a copy that failed is repaired by the next such mine of the transaction, a repeat of the same
-// block included.
+// version, the copy updates each extra record that holds no version or an older one, so a copy that
+// failed is repaired by the next such mine of the transaction, a repeat of the same block included.
 type pageDAH struct {
 	carry   bool   // write the DAH at all; false leaves the extra records' DAH as it is
 	height  uint32 // 0 clears the DAH
@@ -622,11 +621,11 @@ func luaPageDAH(res *LuaMapResponse) pageDAH {
 }
 
 // ops returns the operations that copy the DAH to one extra record. Each operation is conditional on
-// the record holding no version, the same one or a lower one, so an older master state cannot
-// overwrite a newer one, and the rest of the write (the lock clear) still runs. A version names one
-// master state, so rewriting a record that holds the same version is safe, and it repairs a record
-// whose DAH a writer that carries no version changed. The DAH operation comes first, so it reads the
-// record's version before the second operation sets it.
+// the record holding no version or a lower one, so an older master state cannot overwrite a newer
+// one, and the rest of the write (the lock clear) still runs. A record at the same version is left
+// alone: SetLocked(true) clears a record's DAH without advancing its version, so rewriting it from a
+// stale read could restore a DAH the lock has just removed. The DAH operation comes first, so it
+// reads the record's version before the second operation sets it.
 func (d pageDAH) ops() []*aerospike.Operation {
 	if !d.carry {
 		return nil
@@ -635,7 +634,7 @@ func (d pageDAH) ops() []*aerospike.Operation {
 	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
 
 	older := aerospike.ExpCond(
-		aerospike.ExpBinExists(versionBin), aerospike.ExpLessEq(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(d.version)),
+		aerospike.ExpBinExists(versionBin), aerospike.ExpLess(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(d.version)),
 		aerospike.ExpBoolVal(true),
 	)
 

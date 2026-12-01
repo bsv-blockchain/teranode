@@ -174,7 +174,9 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 		records = append(records, newRead(t, id))
 	}
 
-	records[0].BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{fields.TotalExtraRecs.String(): 3}}
+	records[0].BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+		fields.TotalExtraRecs.String(): 3, fields.External.String(): true, fields.DeleteAtHeight.String(): 1154, fields.DAHVersion.String(): 2,
+	}}
 	records[1].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
 	records[2].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 
@@ -187,6 +189,11 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 	require.Len(t, items, 1)
 	require.Equal(t, healthy, items[0].txID)
 	require.Equal(t, 3, items[0].childCount)
+	require.Equal(t, pageDAH{}, items[0].dah, "with retention off the read carries no DAH")
+
+	items, _ = extraRecordItems(records, ids, true)
+	require.Len(t, items, 1)
+	require.Equal(t, pageDAH{carry: true, height: 1154, version: 2}, items[0].dah, "with retention on the read carries the master's DAH")
 }
 
 // TestApplyLockClearWorkReportsFailures checks the FILTERED_OUT follow-up when a
@@ -985,10 +992,12 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		record      func(t *testing.T) aerospike.BatchRecordIfc
 		want        pageDAH
 		separate    bool // the DAH goes through the separate page write instead
+		unset       bool // an unmine, which makes no lock-clear item
 	}{
 		{name: "lua, retention on", retention: 10, record: luaRecord, want: carried},
 		{name: "lua, signal without a version (native ops)", retention: 10, record: luaReply(false), separate: true},
 		{name: "lua, clear signal with a version", retention: 10, record: luaClear, want: pageDAH{carry: true, version: 4}},
+		{name: "lua unmine, clear signal with a version", retention: 10, record: luaClear, unset: true, separate: true},
 		{name: "lua, retention off", record: luaRecord, want: pageDAH{}},
 		{name: "expressions, version read", expressions: true, retention: 10, record: expressionsRecord(true), want: carried},
 		{name: "expressions, no version read (retention off)", expressions: true, record: expressionsRecord(false), want: pageDAH{}},
@@ -1011,12 +1020,19 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 			if tc.expressions {
 				_, work, err = s.processBatchResultsForSetMinedExpressions(context.Background(), records, []*chainhash.Hash{hash}, 0, info)
 			} else {
-				_, work, err = s.processBatchResultsForSetMined(context.Background(), records, []*chainhash.Hash{hash}, info)
+				mined := info
+				mined.UnsetMined = tc.unset
+				_, work, err = s.processBatchResultsForSetMined(context.Background(), records, []*chainhash.Hash{hash}, mined)
 			}
 
 			require.NoError(t, err)
-			require.Len(t, work.items, 1)
-			require.Equal(t, tc.want, work.items[0].dah)
+
+			if tc.unset {
+				require.Empty(t, work.items)
+			} else {
+				require.Len(t, work.items, 1)
+				require.Equal(t, tc.want, work.items[0].dah)
+			}
 			require.Equal(t, tc.separate, pageWrites > 0, "whether the mine made a separate page write")
 		})
 	}
