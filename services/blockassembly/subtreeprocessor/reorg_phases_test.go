@@ -173,6 +173,7 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	cfg := smallScenarioConfig()
 	cfg.pending = 30_000 // the remainder of each step is above the parallel threshold
 	sc := newReorgScenario(t, cfg)
+	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
@@ -232,6 +233,7 @@ func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
 
 func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
