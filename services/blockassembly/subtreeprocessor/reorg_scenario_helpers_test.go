@@ -550,6 +550,8 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
 	listenerDone := make(chan struct{})
 
+	// The listener acknowledges each request without storing the subtree, so store_wait is a
+	// channel round trip here, not production's subtree writes (see storeSubtreeData).
 	go func() {
 		defer close(listenerDone)
 

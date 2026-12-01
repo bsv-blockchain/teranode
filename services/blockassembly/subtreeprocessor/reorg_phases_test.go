@@ -597,6 +597,10 @@ var drainQueueRe = regexp.MustCompile(` drain_queue=(\d+)`)
 // with -short: under -short only the 256K pending set runs, so the job stays inside its budget. The
 // larger sets run without -short. The 125M and larger sizes are the reorgscale suite.
 //
+// Subtree storage is excluded: the scenario's listener acknowledges each subtree without storing it,
+// so store_wait is a channel round trip, not production's writes. Those have their own histogram,
+// teranode_blockassembly_subtree_store_step_seconds, from storeSubtreeData.
+//
 // Each iteration builds a fresh scenario outside the timer, because a reorg consumes its input.
 func BenchmarkReorgPath(b *testing.B) {
 	sizes := []int{256 << 10}
