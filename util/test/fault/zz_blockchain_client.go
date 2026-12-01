@@ -883,6 +883,19 @@ func (w *BlockchainClient) ReportPeerFailure(p0 context.Context, p1 *chainhash.H
 	return r0
 }
 
+func (w *BlockchainClient) RescheduleBlobDeletion(p0 context.Context, p1 int64, p2 uint32) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "RescheduleBlobDeletion", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.RescheduleBlobDeletion(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *BlockchainClient) RevalidateBlock(p0 context.Context, p1 *chainhash.Hash) (r0 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "RevalidateBlock", true, p1)
 	if err := c.before(); err != nil {
