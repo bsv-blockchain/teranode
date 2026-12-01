@@ -3566,8 +3566,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 //
 // The store refuses the record when the block carries no id and an id reservation for it is held,
 // since the verdict may come from what a cut quick validation left; a block that
-// carries the id is stored under it. A failed store is returned without an invalid
-// notification, so the caller retries the block rather than returning an invalid verdict.
+// carries the id is stored under it. A failed store that left no invalid row is returned without an
+// invalid notification, so the caller retries the block rather than returning an invalid verdict.
 func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
@@ -3587,8 +3587,9 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 		// A ServiceError, as the valid store's refusal is, so catch-up reads it as a local fault.
 		return errors.NewServiceError("[ValidateBlock][%s] not storing the invalid verdict: an id reservation for this block is held", block.Hash().String(), storeErr)
 	} else if storeErr != nil {
-		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
-		return errors.NewServiceError("[ValidateBlock][%s] failed to store invalid block", block.Hash().String(), storeErr)
+		if err := u.invalidBlockStoredAfterError(ctx, block, storeErr); err != nil {
+			return err
+		}
 	} else {
 		// Update cache to reflect that block exists
 		if cacheErr := u.SetBlockExists(block.Header.Hash()); cacheErr != nil {
@@ -3599,6 +3600,26 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
 
 	return nil
+}
+
+// invalidBlockStoredAfterError returns nil when the invalid row committed although AddBlock failed,
+// as a lost reply leaves it, so the caller still announces the verdict; a retry would find the block
+// stored and never announce it. Otherwise it returns a retryable local error.
+func (u *BlockValidation) invalidBlockStoredAfterError(ctx context.Context, block *model.Block, storeErr error) error {
+	if stored, probeErr := u.blockStoredAfterAddBlockError(ctx, block); probeErr == nil && stored {
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitProbeTimeout)
+		defer cancel()
+
+		if _, meta, err := u.blockchainClient.GetBlockHeader(probeCtx, block.Header.Hash()); err == nil && meta.Invalid {
+			u.logger.Warnf("[ValidateBlock][%s] storing the invalid block returned an error but the block is stored invalid: %v", block.Hash().String(), storeErr)
+
+			return nil
+		}
+	}
+
+	u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
+
+	return errors.NewServiceError("[ValidateBlock][%s] failed to store invalid block", block.Hash().String(), storeErr)
 }
 
 // rejectForkBelowCheckpoint applies bitcoin-sv's bad-fork-prior-to-checkpoint rule

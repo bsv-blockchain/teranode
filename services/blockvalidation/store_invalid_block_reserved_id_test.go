@@ -76,10 +76,12 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 		name        string
 		reserved    bool
 		storeFailed bool
+		replyLost   bool
 	}{
 		{name: "no reservation: stored invalid under a fresh id"},
 		{name: "a reservation held: refused as a local fault", reserved: true},
 		{name: "store fails: retry without an invalid verdict", storeFailed: true},
+		{name: "stored but the reply is lost: the verdict is still announced", replyLost: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initPrometheusMetrics()
@@ -112,7 +114,12 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 
 			require.Zero(t, block.ID)
 
-			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
+			var bvClient blockchain.ClientI = blockchainClient
+			if tc.replyLost {
+				bvClient = &gap056AmbiguousAddBlockChain{ClientI: blockchainClient, store: true}
+			}
+
+			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, bvClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
 			producer := &capturingInvalidBlockProducer{}
 			bv.invalidBlockKafkaProducer = producer
 
