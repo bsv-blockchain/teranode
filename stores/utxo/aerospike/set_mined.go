@@ -381,7 +381,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			if res != nil && hashes[idx] != nil && !minedBlockInfo.UnsetMined && res.ChildCount > 0 {
 				item := lockClearItem{txID: hashes[idx], childCount: res.ChildCount}
 				if dahEnabled {
-					item.dah = luaPageDAH(res, dahHeight)
+					item.dah = luaPageDAH(res)
 				}
 
 				work.items = append(work.items, item)
@@ -419,9 +419,11 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			case LuaSignalAllSpent:
 				extraRecords = append(extraRecords, hashes[idx])
 			case LuaSignalDAHSet:
-				// A mine copies the DAH in the lock-clear write above; only an unmine, which makes
-				// no such write, queues the separate one. Only set DAH if retention is configured.
-				if dahEnabled && minedBlockInfo.UnsetMined {
+				// A mine whose reply carries the master's version copies the DAH in the lock-clear
+				// write above. An unmine, which makes no such write, and a reply with no version (a
+				// native-op server that reports none) queue the separate write, with its retry.
+				// Only set DAH if retention is configured.
+				if dahEnabled && (minedBlockInfo.UnsetMined || !res.HasDAHVersion) {
 					childDAHHeight := dahHeight
 					if reported, ok := reportedDeleteAtHeight(res); ok {
 						childDAHHeight = reported
@@ -431,7 +433,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 					// External store DAH is disabled - lifecycle managed by pruner service
 				}
 			case LuaSignalDAHUnset:
-				if !minedBlockInfo.UnsetMined {
+				if !minedBlockInfo.UnsetMined && res.HasDAHVersion {
 					break
 				}
 
@@ -443,8 +445,9 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 
 	prometheusTxMetaAerospikeMapSetMinedBatchN.Add(float64(okUpdates))
 
-	// Execute aggregated follow-ups in batches: the spent-extra-records increment, and on an unmine
-	// the child-record DAH (a mine copies the DAH in the lock-clear write instead, see pageDAH).
+	// Execute aggregated follow-ups in batches: the spent-extra-records increment, and the
+	// child-record DAH of an unmine or of a reply with no version (a mine whose reply carries a
+	// version copies the DAH in the lock-clear write instead, see pageDAH).
 	// These run BEFORE the sibling-error return below: the records that did succeed are already
 	// updated, and a retry of the same block finds nothing to change and queues neither.
 	var postErr error
@@ -571,9 +574,9 @@ type lockClearItem struct {
 // each extra record that holds no version, the same one or an older one, so a copy that failed is
 // repaired by the next such mine of the transaction, a repeat of the same block included.
 type pageDAH struct {
-	carry   bool       // write the DAH at all; false leaves the extra records' DAH as it is
-	height  uint32     // 0 clears the DAH
-	version dahVersion // the master's DAH version; a known one orders the write
+	carry   bool   // write the DAH at all; false leaves the extra records' DAH as it is
+	height  uint32 // 0 clears the DAH
+	version int64  // the master's DAH version, which orders the write
 }
 
 // masterPageDAH builds the pageDAH for an external master from its current DAH (nil when it has
@@ -583,44 +586,32 @@ func masterPageDAH(external bool, dah *uint32, version dahVersion) pageDAH {
 		return pageDAH{}
 	}
 
-	version.known = true
-
 	if dah == nil {
-		return pageDAH{carry: true, version: version}
+		return pageDAH{carry: true, version: version.value}
 	}
 
-	return pageDAH{carry: true, height: *dah, version: version}
+	return pageDAH{carry: true, height: *dah, version: version.value}
 }
 
 // luaPageDAH builds the pageDAH of a setMined reply. The Lua package reports the master's DAH and
-// version on every mine of an external master with extra records. A reply that has a DAH signal
-// but no version (a native-op server that does not report one) carries the DAH unversioned, as the
-// separate page write did for such a reply. A reply with neither leaves the extra records alone.
-func luaPageDAH(res *LuaMapResponse, fallbackHeight uint32) pageDAH {
-	switch {
-	case res.HasDAHVersion:
-		height, _ := reportedDeleteAtHeight(res)
-		return pageDAH{carry: true, height: height, version: reportedDAHVersion(res)}
-	case res.Signal == LuaSignalDAHSet:
-		height, ok := reportedDeleteAtHeight(res)
-		if !ok {
-			height = fallbackHeight
-		}
-
-		return pageDAH{carry: true, height: height}
-	case res.Signal == LuaSignalDAHUnset:
-		return pageDAH{carry: true}
-	default:
+// version on every mine of an external master with extra records. A reply with no version leaves the
+// extra records to the separate signal-driven write (see processBatchResultsForSetMined).
+func luaPageDAH(res *LuaMapResponse) pageDAH {
+	if !res.HasDAHVersion {
 		return pageDAH{}
 	}
+
+	height, _ := reportedDeleteAtHeight(res)
+
+	return pageDAH{carry: true, height: height, version: res.DAHVersion}
 }
 
-// ops returns the operations that copy the DAH to one extra record. With a known version each
-// operation is conditional on the record holding no version, the same one or a lower one, so an older
-// master state cannot overwrite a newer one, and the rest of the write (the lock clear) still runs. A
-// version names one master state, so rewriting a record that holds the same version is safe, and it
-// repairs a record whose DAH a writer that carries no version changed. The DAH operation comes
-// first, so it reads the record's version before the second operation sets it.
+// ops returns the operations that copy the DAH to one extra record. Each operation is conditional on
+// the record holding no version, the same one or a lower one, so an older master state cannot
+// overwrite a newer one, and the rest of the write (the lock clear) still runs. A version names one
+// master state, so rewriting a record that holds the same version is safe, and it repairs a record
+// whose DAH a writer that carries no version changed. The DAH operation comes first, so it reads the
+// record's version before the second operation sets it.
 func (d pageDAH) ops() []*aerospike.Operation {
 	if !d.carry {
 		return nil
@@ -628,16 +619,8 @@ func (d pageDAH) ops() []*aerospike.Operation {
 
 	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
 
-	if !d.version.known {
-		if d.height == 0 {
-			return []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(dahBin, nil))}
-		}
-
-		return []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(dahBin, d.height))}
-	}
-
 	older := aerospike.ExpCond(
-		aerospike.ExpBinExists(versionBin), aerospike.ExpLessEq(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(d.version.value)),
+		aerospike.ExpBinExists(versionBin), aerospike.ExpLessEq(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(d.version)),
 		aerospike.ExpBoolVal(true),
 	)
 
@@ -648,7 +631,7 @@ func (d pageDAH) ops() []*aerospike.Operation {
 
 	return []*aerospike.Operation{
 		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(older, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
-		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(older, aerospike.ExpIntVal(d.version.value), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(older, aerospike.ExpIntVal(d.version), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
 	}
 }
 

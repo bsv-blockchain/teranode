@@ -448,7 +448,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		before := missingPagesSkipped.Load()
 
-		dah := pageDAH{carry: true, height: 1154, version: dahVersion{value: 1, known: true}}
+		dah := pageDAH{carry: true, height: 1154, version: 1}
 		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, dah: dah}}))
 		require.Equal(t, int64(2), missingPagesSkipped.Load()-before, "each missing extra record is counted")
 
@@ -886,32 +886,23 @@ func timeoutEveryRecord() func(*aerospike.BatchPolicy, []aerospike.BatchRecordIf
 	}
 }
 
-// TestLuaPageDAH pins which setMined replies copy the master's DAH to the extra records: a reply with
-// a version is ordered by it, and a signal without one (a native-op server that reports none) is
-// still copied, unversioned, as the separate page write did.
+// TestLuaPageDAH pins that a setMined reply with the master's version carries its DAH (or a clear) to
+// the lock-clear write, and that a reply with no version, as from a native-op server, carries nothing.
 func TestLuaPageDAH(t *testing.T) {
-	const fallback = 900
-
 	for _, tc := range []struct {
 		name string
 		res  LuaMapResponse
 		want pageDAH
 	}{
 		{name: "page state with a DAH", res: LuaMapResponse{DeleteAtHeight: 1154, HasDeleteAtHeight: true, DAHVersion: 3, HasDAHVersion: true},
-			want: pageDAH{carry: true, height: 1154, version: dahVersion{value: 3, known: true}}},
+			want: pageDAH{carry: true, height: 1154, version: 3}},
 		{name: "page state without a DAH clears", res: LuaMapResponse{DAHVersion: 4, HasDAHVersion: true},
-			want: pageDAH{carry: true, version: dahVersion{value: 4, known: true}}},
-		{name: "DAH set signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, DeleteAtHeight: 1154, HasDeleteAtHeight: true},
-			want: pageDAH{carry: true, height: 1154}},
-		{name: "DAH set signal without a height or a version", res: LuaMapResponse{Signal: LuaSignalDAHSet},
-			want: pageDAH{carry: true, height: fallback}},
-		{name: "DAH unset signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHUnset},
-			want: pageDAH{carry: true}},
-		{name: "no page state and no signal", res: LuaMapResponse{ChildCount: 2},
-			want: pageDAH{}},
+			want: pageDAH{carry: true, version: 4}},
+		{name: "DAH set signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, DeleteAtHeight: 1154, HasDeleteAtHeight: true}},
+		{name: "no page state and no signal", res: LuaMapResponse{ChildCount: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, luaPageDAH(&tc.res, fallback))
+			require.Equal(t, tc.want, luaPageDAH(&tc.res))
 		})
 	}
 }
@@ -922,34 +913,48 @@ func TestMasterPageDAH(t *testing.T) {
 	height := uint32(1154)
 
 	require.Equal(t, pageDAH{}, masterPageDAH(false, &height, dahVersion{value: 2, known: true}))
-	require.Equal(t, pageDAH{carry: true, height: height, version: dahVersion{known: true}}, masterPageDAH(true, &height, dahVersion{}))
-	require.Equal(t, pageDAH{carry: true, version: dahVersion{value: 5, known: true}}, masterPageDAH(true, nil, dahVersion{value: 5, known: true}))
+	require.Equal(t, pageDAH{carry: true, height: height}, masterPageDAH(true, &height, dahVersion{}))
+	require.Equal(t, pageDAH{carry: true, version: 5}, masterPageDAH(true, nil, dahVersion{value: 5, known: true}))
 }
 
-// TestPageDAHOps pins how many operations a page write carries: none without carry, one put without
-// a version (a set or a clear), and the two conditional writes with one.
+// TestPageDAHOps pins how many operations a page write carries: none without carry, and the two
+// conditional writes with it, for a set and for a clear.
 func TestPageDAHOps(t *testing.T) {
 	require.Empty(t, pageDAH{}.ops())
-	require.Len(t, pageDAH{carry: true, height: 1154}.ops(), 1)
-	require.Len(t, pageDAH{carry: true}.ops(), 1, "an unversioned clear still deletes the DAH")
-	require.Len(t, pageDAH{carry: true, height: 1154, version: dahVersion{value: 2, known: true}}.ops(), 2)
+	require.Len(t, pageDAH{carry: true, height: 1154, version: 2}.ops(), 2)
+	require.Len(t, pageDAH{carry: true, version: 2}.ops(), 2)
 }
 
 // TestSetMinedResultsCarryPageDAH pins that both result processors put the master's DAH on the
-// lock-clear item of a mine, and only when retention is on, and that a mine makes no separate page write.
+// lock-clear item of a mine, only when retention is on, and that only a reply with no version makes
+// the separate page write.
 func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 	hash := &chainhash.Hash{0xEE}
 	info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1000}
-	carried := pageDAH{carry: true, height: 1154, version: dahVersion{value: 3, known: true}}
+	carried := pageDAH{carry: true, height: 1154, version: 3}
 
-	luaRecord := func(t *testing.T) aerospike.BatchRecordIfc {
-		rec := newFakeBatchWrite(t, hash)
-		rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
-			LuaSuccess.String(): map[interface{}]interface{}{
+	luaReply := func(withVersion bool) func(t *testing.T) aerospike.BatchRecordIfc {
+		return func(t *testing.T) aerospike.BatchRecordIfc {
+			reply := map[interface{}]interface{}{
 				"status": "OK", "signal": string(LuaSignalDAHSet), "blockIDs": []interface{}{1},
-				"childCount": 1, "deleteAtHeight": 1154, "dahVer": 3,
-			},
-		}}
+				"childCount": 1, "deleteAtHeight": 1154,
+			}
+			if withVersion {
+				reply["dahVer"] = 3
+			}
+
+			rec := newFakeBatchWrite(t, hash)
+			rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{LuaSuccess.String(): reply}}
+
+			return rec
+		}
+	}
+	luaRecord := luaReply(true)
+	luaClear := func(t *testing.T) aerospike.BatchRecordIfc {
+		rec := newFakeBatchWrite(t, hash)
+		rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{LuaSuccess.String(): map[interface{}]interface{}{
+			"status": "OK", "signal": string(LuaSignalDAHUnset), "blockIDs": []interface{}{1}, "childCount": 1, "dahVer": 4,
+		}}}
 
 		return rec
 	}
@@ -979,8 +984,11 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		retention   uint32
 		record      func(t *testing.T) aerospike.BatchRecordIfc
 		want        pageDAH
+		separate    bool // the DAH goes through the separate page write instead
 	}{
 		{name: "lua, retention on", retention: 10, record: luaRecord, want: carried},
+		{name: "lua, signal without a version (native ops)", retention: 10, record: luaReply(false), separate: true},
+		{name: "lua, clear signal with a version", retention: 10, record: luaClear, want: pageDAH{carry: true, version: 4}},
 		{name: "lua, retention off", record: luaRecord, want: pageDAH{}},
 		{name: "expressions, version read", expressions: true, retention: 10, record: expressionsRecord(true), want: carried},
 		{name: "expressions, no version read (retention off)", expressions: true, record: expressionsRecord(false), want: pageDAH{}},
@@ -988,8 +996,9 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestStoreForSetMinedExpressions(t)
 			s.settings.GlobalBlockHeightRetention = tc.retention
+			pageWrites := 0
 			s.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
-				t.Fatal("a mine must make no page write of its own")
+				pageWrites++
 				return nil
 			}
 
@@ -1008,6 +1017,7 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, work.items, 1)
 			require.Equal(t, tc.want, work.items[0].dah)
+			require.Equal(t, tc.separate, pageWrites > 0, "whether the mine made a separate page write")
 		})
 	}
 }
