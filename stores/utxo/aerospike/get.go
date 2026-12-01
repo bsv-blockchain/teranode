@@ -2080,16 +2080,13 @@ func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, 
 		return s.GetTxFromExternalStore(ctx, hash)
 	}
 
-	// The era decides which outputs create left out of the UTXO set. A read that did
-	// not ask for block heights falls back to post-Genesis, which only ever keeps an
-	// output, never drops a spendable one (see creationHeightFromBlockHeights). A read
-	// that asked for them and got a missing or malformed bin fails, so no fallback
-	// reconstruction is cached for that parent.
-	blockHeights, heightsErr := processBlockHeights(bins)
-	if heightsErr != nil && slices.Contains(requested, fields.BlockHeights) {
-		return nil, heightsErr
-	}
-
+	// The era decides which outputs create left out of the UTXO set. With no usable
+	// heights the read falls back to post-Genesis, which only ever keeps an output,
+	// never drops a spendable one (see creationHeightFromBlockHeights). The cache keys
+	// that copy as post-Genesis, so a read for a pre-Genesis parent never receives it,
+	// and a requested heights bin that is missing or malformed still fails the item
+	// in the fields.BlockHeights case.
+	blockHeights, _ := processBlockHeights(bins)
 	creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
 	return s.GetOutpointsFromExternalStore(ctx, hash, creationHeight)

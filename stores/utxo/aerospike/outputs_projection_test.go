@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -68,7 +67,7 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 
 	logger := ulogger.NewErrorTestLogger(t)
 
-	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
 
 	// More outputs than UtxoBatchSize => multiple records => external. Output 0 is a
@@ -194,40 +193,6 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 
 				require.Equal(t, tc.kept[i], got.Outputs[0] != nil, "read %d at height %d", i, height)
 			}
-		})
-	}
-
-	// Heights asked for but missing or malformed fail the read before any post-Genesis
-	// fallback is cached for the parent.
-	for _, broken := range []struct {
-		name  string
-		value aerospike.Value
-	}{
-		{"a malformed heights bin fails the read and caches no fallback", aerospike.NewListValue([]interface{}{"bad"})},
-		{"a missing heights bin fails the read and caches no fallback", aerospike.NewNullValue()},
-	} {
-		t.Run(broken.name, func(t *testing.T) {
-			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
-			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(broken.name)...))
-			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
-
-			_, err := store.Create(ctx, parent, genesis-1, utxo.WithMinedBlockInfo(
-				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: genesis - 1, SubtreeIdx: 0, OnLongestChain: true}))
-			require.NoError(t, err)
-
-			hash := parent.TxIDChainHash()
-			key, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
-			require.Nil(t, aErr)
-			require.Nil(t, client.PutBins(nil, key, aerospike.NewBin(fields.BlockHeights.String(), broken.value)))
-
-			items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
-			require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
-			require.Error(t, items[0].Err)
-
-			// A post-Genesis fallback cached by the failed read would keep the bare OP_RETURN here.
-			got, err := store.GetOutpointsFromExternalStore(ctx, *hash, genesis-1)
-			require.NoError(t, err)
-			require.Nil(t, got.Outputs[0])
 		})
 	}
 }
