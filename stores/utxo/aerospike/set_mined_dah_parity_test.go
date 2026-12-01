@@ -465,12 +465,14 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		spent, spentExtra int
 		laterPageWrite    bool // a newer master version writes the page, and locks it, between the two calls
 		nextBlock         bool // the second call mines the next block instead of repeating the first
+		wipedAtVersion    bool // a writer with no version clears the page's DAH at the master's version
 		wantChildDAH      dahValue
 	}{
 		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, wantChildDAH: dahParityFresh},
 		{name: "cleared DAH reaches the page", spent: 1, spentExtra: 0, wantChildDAH: dahParityAbsent},
 		{name: "a later page write is kept and the page still unlocked", spent: 4, spentExtra: 1, laterPageWrite: true, wantChildDAH: dahParityFixed(laterDAH)},
 		{name: "the next block repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: func(r int) *int { return dahParityInt(r + 1) }},
+		{name: "a page cleared at the master's version is repaired", spent: 4, spentExtra: 1, wipedAtVersion: true, wantChildDAH: dahParityFresh},
 	}
 
 	for _, useExpressions := range []bool{false, true} {
@@ -545,6 +547,17 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 							aerospike.NewBin(fields.DeleteAtHeight.String(), laterDAH),
 							aerospike.NewBin(fields.DAHVersion.String(), version+1),
 							aerospike.NewBin(fields.Locked.String(), true),
+						))
+					}
+
+					if c.wipedAtVersion {
+						master, gErr := client.Get(nil, k0)
+						require.NoError(t, gErr)
+
+						version, _ := master.Bins[fields.DAHVersion.String()].(int)
+						require.NoError(t, client.PutBins(nil, k1,
+							aerospike.NewBin(fields.DeleteAtHeight.String(), nil),
+							aerospike.NewBin(fields.DAHVersion.String(), version),
 						))
 					}
 
