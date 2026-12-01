@@ -576,6 +576,45 @@ func TestPrepareForkBlock_HintWithTheRealListReplacesAnUnboundOne(t *testing.T) 
 	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
 }
 
+// The child keeps the competitor's set for the first-winner mask only if the child's set and the
+// competitor's both fit. The child's own gate has passed by then.
+func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		limitHashes uint64 // memory the gate allows, in hashes: the child's set is 16, with the competitor's 24
+		kept        bool
+	}{
+		{"the competitor's set does not fit beside the child's", 20, false},
+		{"both fit", 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			f.serveTip(f.child(t, model.GenesisBlockHeader.Hash()))
+			f2 := f.child(t, f.block.Hash())
+
+			f.stp.PrepareBlock(f.block)
+			competitor := waitForkDone(t, f.stp, 1)[0]
+			waitLostDelta(t, competitor.lost)
+			require.True(t, competitor.lost.ready())
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) {
+				return 0, int64(tc.limitHashes * fastPathSetBytesPerHash / 3 * 4)
+			}
+
+			defer func() { reorgMemoryStats = old }()
+
+			f.stp.PrepareBlock(f2)
+			require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
+
+			child := waitForkDone(t, f.stp, 1)[0]
+			require.NoError(t, child.err)
+			require.Equal(t, tc.kept, child.firstMask != nil)
+			require.Equal(t, tc.kept, child.lost != nil)
+		})
+	}
+}
+
 // A second child of the competitor does not get a set of its own: the slot holds the competitor and one
 // child, and the first child's stays.
 func TestPrepareForkBlock_SlotHoldsOneChild(t *testing.T) {
