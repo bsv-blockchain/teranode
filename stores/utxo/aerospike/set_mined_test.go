@@ -1021,3 +1021,74 @@ func TestSetMinedResultsCarryPageDAH(t *testing.T) {
 		})
 	}
 }
+
+// TestSetMinedReplyWithoutVersionWritesPagesSeparately pins that a setMined reply with a DAH signal but
+// no version, as a native-op server sends, still sets or clears the extra record's DAH through the
+// separate page write, whose in-call retry survives one failed write.
+func TestSetMinedReplyWithoutVersionWritesPagesSeparately(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	store, client := setupStoreForLockTest(t)
+	store.utxoBatchSize = 4
+	require.Positive(t, store.settings.GetUtxoStoreSpentDeleteRetention())
+
+	stamped := 1154
+
+	for _, tc := range []struct {
+		name      string
+		signal    LuaSignal
+		failFirst bool
+		want      *int
+	}{
+		{name: "set", signal: LuaSignalDAHSet, want: &stamped},
+		{name: "clear", signal: LuaSignalDAHUnset},
+		{name: "set after one failed write", signal: LuaSignalDAHSet, failFirst: true, want: &stamped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := txWithOutputs(t, 6)
+			_, err := store.Create(context.Background(), tx, 100)
+			require.NoError(t, err)
+
+			hash := tx.TxIDChainHash()
+			page := recordKey(t, store, hash, 1)
+			require.NoError(t, client.PutBins(nil, page, aerospike.NewBin(fields.DeleteAtHeight.String(), 5)))
+
+			reply := map[interface{}]interface{}{"status": "OK", "signal": string(tc.signal), "blockIDs": []interface{}{1}, "childCount": 1}
+			if tc.signal == LuaSignalDAHSet {
+				reply["deleteAtHeight"] = 1154
+			}
+
+			rec := newFakeBatchWrite(t, hash)
+			rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{LuaSuccess.String(): reply}}
+
+			calls := 0
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				calls++
+				if tc.failFirst && calls == 1 {
+					return aerospike.ErrNetwork
+				}
+
+				return client.BatchOperate(policy, records)
+			}
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			_, work, err := store.processBatchResultsForSetMined(context.Background(), []aerospike.BatchRecordIfc{rec},
+				[]*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1000})
+			require.NoError(t, err)
+			require.Len(t, work.items, 1)
+			require.False(t, work.items[0].dah.carry, "a reply with no version carries nothing to the lock clear")
+
+			got, err := client.Get(nil, page)
+			require.NoError(t, err)
+
+			var dah *int
+			if v, ok := got.Bins[fields.DeleteAtHeight.String()].(int); ok {
+				dah = &v
+			}
+
+			require.Equal(t, tc.want, dah)
+		})
+	}
+}

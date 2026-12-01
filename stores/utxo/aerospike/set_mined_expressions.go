@@ -524,11 +524,12 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //   - expired preservation (ProcessExpiredPreservations): RESTORES the master through
 //     restoreDAHBatch, so the next run redoes the transition. The longest-chain path
 //     (MarkTransactionsOnLongestChain) does the same with the same helper.
-//   - a setMined mine (Lua and expressions) does not use this follow-up. It copies the master's
-//     DAH in the lock-clear write every mine makes to the pages (see pageDAH), so a failed copy
-//     fails setMined and any later mine of the transaction, a retry of the same block included,
-//     repairs it.
-//   - a setMined unmine (Lua) and spend (expressions): only LOG at Error, COUNT and RETURN
+//   - a setMined mine on the expressions path, or on the Lua path with a reply that carries the
+//     master's version, does not use this follow-up. It copies the master's DAH in the lock-clear
+//     write the mine makes to the pages (see pageDAH), so a failed copy fails setMined and the next
+//     such mine of the transaction, a retry of the same block included, repairs it.
+//   - a setMined unmine (Lua), a Lua-path mine whose reply has no version (a native-op server) and
+//     spend (expressions): only LOG at Error, COUNT and RETURN
 //     the error (setMined returns it, spend increments prometheusUtxoMapErrors as its spends are
 //     already completed). They do NOT restore, so a failed unset or raise leaves the pages stale
 //     (or lower) under a master that no longer has that DAH and nothing revisits them. Known
@@ -547,7 +548,7 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 // Not retry-safe for the callers that use applyChildDAHFollowUps: the follow-ups run after the
 // batch write. If one fails, the master already carries the new DAH and a retry is a no-op
 // (FILTERED_OUT / old == new), so the child keeps the old value until something else touches the
-// master. A setMined mine is the exception (see above).
+// master. A setMined mine that copies the DAH in its lock-clear write is the exception (see above).
 func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
 	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain)
 }
