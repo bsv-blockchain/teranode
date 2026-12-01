@@ -116,8 +116,17 @@ import (
 // that comes second waits on the share lock, so its UTXO update starts after the restore commits
 // and finds the coin. It must be FOR SHARE: FOR KEY SHARE does not conflict with an update that
 // changes only flags. A transaction found in neither table has no lock for SetLocked to change,
-// because SetLocked keeps the transaction's lock on those same rows. A share lock writes nothing to the row's data, but it does set the row's
-// locker, which dirties its page, so every restore pays that on each row it reads the lock from.
+// because SetLocked keeps the transaction's lock on those same rows. A share lock writes nothing
+// to the row's data, but it does set the row's locker, which dirties its page, so every restore
+// pays that on each row it reads the lock from.
+//
+// The containment arm locks from the dropped floor ($5), wider than the lookup floor ($8) the
+// lock bit is read from, because the conflicting bit is read from the dropped floor up and
+// SetConflicting writes every containment row of the transaction, whatever its height. A row
+// between the floors read without the lock would show its bit from before a SetConflicting the
+// restore had waited out on another row, the same race the lock bit had. The share lock covers the
+// other order too: a SetConflicting that starts after the restore waits on it in its row flips,
+// and its UTXO update, a later statement, then finds the restored coin.
 //
 // The restored UTXO's pair is the copy's own, verbatim, whenever it is non-zero: a non-zero
 // pair was final when it was copied and stays final. A copy at (0,0) is the REPAIR's case. The
@@ -283,16 +292,33 @@ SELECT (SELECT count(*) FROM restored),
 // block disconnect does NOT come through here: a transaction in a disconnected block is
 // still valid and returns to assembly unmined, so its spends must STAY -- restoring them
 // would create a UTXO that a still-live transaction is already spending.
+//
+// Nothing in the store bounds how long the restore waits for the rows it share-locks; the
+// caller's context does. A writer holding them, a mine of a whole batch until it commits or a
+// deadlock until PostgreSQL detects it, can run a short deadline out. A deadline that cuts the wait
+// returns a storage error and rolls the attempt back whole: no UTXO of the call is restored and
+// every undo record it would have consumed is still there, so a later Unspend of the same spends
+// can restore them. A deadline that runs out during the commit leaves the outcome unknown. The
+// validator's shed unwind is the caller with a short deadline (validator_shedUnwindTimeout).
 func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
 	req, err := newUnspendRequest(spends, len(flagAsLocked) > 0 && flagAsLocked[0])
 	if err != nil || len(req.ukeys) == 0 {
 		return err
 	}
 
-	// The restore share-locks the identity and containment rows it reads the lock from, and a
-	// SetLocked or a mine naming several of the same transactions locks those rows in another
-	// order, so PostgreSQL can stop the restore as a deadlock. The attempt is one transaction
-	// that rolls back whole, so it runs again from the start, as SetLocked and the mine do.
+	// The restore share-locks the identity and containment rows it reads the lock from, and other
+	// writers lock those rows in another order, so PostgreSQL can stop the restore as a deadlock:
+	// a SetLocked or a mine naming several of the same transactions, an un-mine even on one
+	// shared transaction (unMine deletes containment rows before it updates the identity rows),
+	// and a Delete of the restored coin's transaction (it takes the identity rows before the
+	// undo records).
+	// SetConflicting, MarkTransactionsOnLongestChain and the stamp also write those rows, and can
+	// cross the restore when they name several of its transactions. The attempt is one transaction
+	// that rolls back whole, so it runs again from the start, as SetLocked, the mine, the un-mine,
+	// SetConflicting and Delete do; MarkTransactionsOnLongestChain and the stamp do not retry and
+	// hand the deadlock to their caller. Each crossing costs at least PostgreSQL's
+	// deadlock_timeout, a second by default, before the retry, and the shared fence lock is held
+	// for all of it.
 	var res unspendResult
 
 	if err := withDeadlockRetry(ctx, "unspend", func() (err error) {
@@ -356,6 +382,15 @@ func (s *Store) unspendOnce(ctx context.Context, req unspendRequest) (unspendRes
 	return res, nil
 }
 
+// unspendLaneSQL is unspendSQL on a database with lane_position on utxo and spend_journal
+// (Store.laneCoinColumn): the restored UTXO takes back the lane position its journal row kept, the
+// position of the transaction that created the output.
+var unspendLaneSQL = laneStatement(unspendSQL,
+	"j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id\n),", "j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id, j.lane_position\n),",
+	"spendable_from, flags, hash_override, mined_height, block_id)\n    SELECT (get_byte", "spendable_from, flags, hash_override, mined_height, block_id, lane_position)\n    SELECT (get_byte",
+	"WHEN w.n = 1 THEN w.block_id ELSE 0 END\n      FROM one t", "WHEN w.n = 1 THEN w.block_id ELSE 0 END,\n           t.lane_position\n      FROM one t",
+)
+
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
 type unspendRequest struct {
 	ukeys      [][16]byte
@@ -417,7 +452,12 @@ func (s *Store) restoreIn(ctx context.Context, dbTx pgx.Tx, req unspendRequest) 
 		offending           *string
 	)
 
-	if err := dbTx.QueryRow(ctx, unspendSQL, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
+	stmt := unspendSQL
+	if s.laneCoinColumn {
+		stmt = unspendLaneSQL
+	}
+
+	if err := dbTx.QueryRow(ctx, stmt, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
 		int32(fence.droppedFloor), int32(fence.fence), FlagConflicting, s.lookupFloor(), FlagLocked). //nolint:gosec // heights fit int32
 		Scan(&res.restored, &res.requested, &res.alreadyLive, &res.otherOwner, &res.repaired, &noSource, &ambiguous, &offending); err != nil {
 		return unspendResult{}, errors.NewStorageError("[utxoset][Unspend] restore", err)

@@ -83,12 +83,20 @@ func (c *countingBlockchainClient) assignCount() int {
 	return c.assigns
 }
 
+// preBindUtxoStore is the UTXO store a preBindHarness works on: the store interface plus the
+// one-transaction Create and Spend that the SQL and Aerospike stores both have.
+type preBindUtxoStore interface {
+	utxo.Store
+	Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error)
+	Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error)
+}
+
 // preBindHarness is a BlockValidation over real stores.
 type preBindHarness struct {
 	t            *testing.T
 	ctx          context.Context
 	bv           *BlockValidation
-	utxoStore    *sql.Store
+	utxoStore    preBindUtxoStore
 	subtreeStore blob.Store
 	chain        *countingBlockchainClient
 	genesisHash  *chainhash.Hash
@@ -119,6 +127,9 @@ func newPreBindHarness(t *testing.T, subtreeStore blob.Store) *preBindHarness {
 
 	blockChainStore, err := blockchainstore.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
+	// The store's background loops hold logger, which holds t and so every
+	// cleanup closure; left running they keep this harness reachable.
+	t.Cleanup(func() { _ = blockChainStore.Close(context.Background()) })
 
 	localClient, err := blockchain.NewLocalClient(logger, tSettings, blockChainStore, nil, nil)
 	require.NoError(t, err)
@@ -136,6 +147,7 @@ func newPreBindHarness(t *testing.T, subtreeStore blob.Store) *preBindHarness {
 		utxoStore:                     utxoStore,
 		subtreeStore:                  subtreeStore,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
@@ -2933,10 +2945,11 @@ func TestTryQuickValidation_LaterBatchFailure_SweepsOwnSubtreeFiles(t *testing.T
 
 	tryNormal, err := h.runCatchupSweep(fixture.block)
 
-	// The branch taken is asserted through its observable contract: the local-fault
-	// branch is the only one that returns (true, nil).
-	require.NoError(t, err, "a local UTXO fault is neither corrupt nor unquarantined, so nothing is returned")
-	require.True(t, tryNormal, "the run must fall through to normal validation, which is what makes deleting only quick validation's own output correct")
+	// The local-fault branch sweeps quick validation's own output and, since the block holds its
+	// reserved id, returns a local error so quick validation retries it.
+	require.Error(t, err)
+	require.True(t, isLocalCatchupFault(err), "a local UTXO fault charges no peer, got %v", err)
+	require.False(t, tryNormal, "a block quick validation started is retried by quick validation, not validated another way")
 
 	// THE COVERAGE THAT WAS LOST: batch 0's own build product is gone.
 	for _, root := range batch0 {

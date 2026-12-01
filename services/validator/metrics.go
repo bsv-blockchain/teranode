@@ -49,6 +49,14 @@ var (
 	// topic's concurrent per-partition consumption, not a genuinely invalid or attack transaction.
 	prometheusMissingParentTransactions prometheus.Counter
 
+	// prometheusValidatorDAHGraceBlessed counts transactions returned as already validated because
+	// their parent record is gone and their own record is mined on the current chain.
+	prometheusValidatorDAHGraceBlessed prometheus.Counter
+
+	// prometheusValidatorDAHGraceFault counts grace decisions aborted by a store or blockchain
+	// fault, labelled by stage (meta_read, chain_check).
+	prometheusValidatorDAHGraceFault *prometheus.CounterVec
+
 	// prometheusHeldLimitShedTransactions counts Kafka-sourced transactions that block assembly
 	// refused at its in-memory transaction limit. Kept separate from
 	// prometheusInvalidTransactions because the transaction was valid; the node had no room for
@@ -145,6 +153,10 @@ var (
 	// prometheusKafkaBackpressurePaused is 1 while the backpressure controller
 	// has the tx Kafka consumer paused, 0 otherwise.
 	prometheusKafkaBackpressurePaused prometheus.Gauge
+
+	// prometheusKafkaCheckpointPaused is 1 while the unmined transaction gate
+	// has the tx Kafka consumer paused because height reads fail, 0 otherwise.
+	prometheusKafkaCheckpointPaused prometheus.Gauge
 
 	// prometheusKafkaBackpressurePauseTotal counts pause transitions.
 	prometheusKafkaBackpressurePauseTotal prometheus.Counter
@@ -261,6 +273,10 @@ var (
 	// rising value is not by itself a fault; compare it with
 	// shed_inblock_dropped_total.
 	prometheusValidatorExistingTxLockedUnmined prometheus.Counter
+
+	// prometheusValidatorExistingTx counts transactions skipped because the UTXO
+	// store already holds them.
+	prometheusValidatorExistingTx prometheus.Counter
 )
 
 // Synchronization primitives
@@ -306,6 +322,25 @@ func _initPrometheusMetrics() {
 			Name:      "missing_parent_transactions",
 			Help:      "Number of Kafka-sourced transactions rejected because their parent UTXO had not been seen yet (ordering artifact, not necessarily invalid)",
 		},
+	)
+
+	prometheusValidatorDAHGraceBlessed = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "dah_grace_blessed_total",
+			Help:      "Number of transactions accepted without re-validation because their parent was gone and they are mined on the current chain",
+		},
+	)
+
+	prometheusValidatorDAHGraceFault = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "dah_grace_fault_total",
+			Help:      "Number of DAH-evicted-parent grace decisions aborted by a store or blockchain fault, by stage",
+		},
+		[]string{"stage"},
 	)
 
 	// Held-limit shed counter (Kafka intake only)
@@ -501,6 +536,15 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusKafkaCheckpointPaused = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "kafka_checkpoint_paused",
+			Help:      "1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise",
+		},
+	)
+
 	prometheusKafkaBackpressurePaused = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "teranode",
@@ -661,6 +705,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "validator",
 			Name:      "existing_tx_locked_unmined_total",
 			Help:      "Number of resubmits that found an existing transaction record locked, unmined and not conflicting. Causes include a conflict resolution in flight, an interrupted submission and a block-context transaction left outside the template by a queue shed",
+		},
+	)
+
+	prometheusValidatorExistingTx = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "existing_tx_total",
+			Help:      "Number of transactions skipped because the UTXO store already holds them",
 		},
 	)
 }

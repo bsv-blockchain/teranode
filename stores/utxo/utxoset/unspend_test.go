@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -19,6 +20,8 @@ import (
 // from tx_mined, where the parent's row is present for as long as any of its spends can be
 // undone.
 func TestUnspendRestoresAUTXOWithItsParentsBlockFactsFromMembership(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := mkTx(t, 1, 5_000)
@@ -47,6 +50,8 @@ func TestUnspendRestoresAUTXOWithItsParentsBlockFactsFromMembership(t *testing.T
 // consuming the journal row; once the UTXO is live, the UTXO being unspent is the fact that
 // matters, not who put it there.
 func TestUnspendOfAnAlreadyRestoredUTXOIsANoOp(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := mkTx(t, 1, 5_000)
@@ -102,6 +107,8 @@ func utxoFlagsOf(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, vout ui
 // The sql reference locks the transaction row unconditionally, which is why it has never had
 // this gap.
 func TestUnspendLocksAUTXOItFoundAlreadyLive(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	// A block-path parent: its UTXO is live and nothing has ever spent it, so there is no
@@ -135,6 +142,8 @@ func TestUnspendLocksAUTXOItFoundAlreadyLive(t *testing.T) {
 // TestUnspendWithoutTheHoldLeavesALiveUTXOAlone is the other half: Unspend(spends) with no hold
 // asked for must not invent one. A reorg restore has no business locking anything.
 func TestUnspendWithoutTheHoldLeavesALiveUTXOAlone(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := mkTx(t, 1, 5_000)
@@ -168,6 +177,8 @@ func TestUnspendWithoutTheHoldLeavesALiveUTXOAlone(t *testing.T) {
 // block_id still carrying whatever it last held -- must restore the UTXO as fully
 // unconfirmed, not as a height with no matching block.
 func TestUnspendGatesTheJournalsBlockFactsOnASingleSharedCondition(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent := mkTx(t, 1, 5_000)
@@ -211,6 +222,8 @@ func TestUnspendGatesTheJournalsBlockFactsOnASingleSharedCondition(t *testing.T)
 // lock, and copying it back left a coin no plain spend could take, with nothing left to clear
 // it. In aerospike the lock is the transaction's, so the restored coin is spendable.
 func TestUnspendGivesTheRestoredUTXOItsTransactionsLockAsItIsNow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(100))
 
@@ -242,6 +255,8 @@ func TestUnspendGivesTheRestoredUTXOItsTransactionsLockAsItIsNow(t *testing.T) {
 // TestUnspendKeepsTheLockOfATransactionStillLocked is the other half: a coin restored while
 // its transaction is still locked comes back locked, so a plain spend is still refused.
 func TestUnspendKeepsTheLockOfATransactionStillLocked(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(100))
 
@@ -301,6 +316,8 @@ func lockedStampedParentSpent(t *testing.T, s *Store, ctx context.Context) (*bt.
 // has moved out of tx_ident: the lock the restore reads is the one on its containment row, and
 // that row was unlocked after the spend, so the restored coin is spendable.
 func TestUnspendGivesAStampedTransactionsRestoredUTXOItsLockAsItIsNow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends, spendAt := lockedStampedParentSpent(t, s, ctx)
@@ -319,6 +336,8 @@ func TestUnspendGivesAStampedTransactionsRestoredUTXOItsLockAsItIsNow(t *testing
 // is refused. The lock is on tx_mined alone here, so a restore that read only tx_ident would
 // hand back a spendable coin.
 func TestUnspendKeepsTheLockOfAStampedTransactionStillLocked(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends, spendAt := lockedStampedParentSpent(t, s, ctx)
@@ -336,6 +355,8 @@ func TestUnspendKeepsTheLockOfAStampedTransactionStillLocked(t *testing.T) {
 // look within. Here the containment row at height 100 is still locked but the tip has moved so
 // the floor is 288, so the restore does not see that lock and the coin comes back spendable.
 func TestUnspendIgnoresALockOnAContainmentRowBelowTheLookupFloor(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends, _ := lockedStampedParentSpent(t, s, ctx)
@@ -352,6 +373,224 @@ func TestUnspendIgnoresALockOnAContainmentRowBelowTheLookupFloor(t *testing.T) {
 
 	_, err := spendOnly(ctx, s, spendParentTx(t, parent, nil, 2_000, 0), tipAboveFloor+1)
 	require.NoError(t, err, "a lock below the lookup floor must not be copied onto the restored UTXO")
+}
+
+// setConflictingTo is SetConflicting's statements, without the note of children it writes first.
+func setConflictingTo(s *Store, tx *bt.Tx, value bool) lockChange {
+	return func(ctx context.Context, dbTx pgx.Tx) error {
+		named := []chainhash.Hash{*tx.TxIDChainHash()}
+
+		inpoints, err := s.readConflictingInputs(ctx, named)
+		if err != nil {
+			return err
+		}
+
+		_, _, err = s.runConflictingPlan(ctx, dbTx, s.planConflicting(named, inpoints), value)
+
+		return err
+	}
+}
+
+// TestUnspendReadsTheConflictingMarkBelowTheLookupFloor: the conflicting bit is read from
+// containment rows down to the dropped floor, not only from the lookup floor up as the lock bit
+// is. The parent's only row is at height 100. It was marked while still above the lookup floor,
+// after the loser had spent its coin, so the loser's journal row carries no mark. Once the floor
+// passes 100, a restore that read only from the lookup floor up would find no row, keep the
+// journal's bit and hand back a coin that is spendable while its transaction is a loser.
+func TestUnspendReadsTheConflictingMarkBelowTheLookupFloor(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 2, 10_000)
+	_, err := s.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	spends, err := spendOnly(ctx, s, spendParentTx(t, parent, nil, 1_000, 0), 100)
+	require.NoError(t, err)
+	require.Len(t, spends, 1)
+
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	_, _, err = s.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+	require.False(t, identExists(t, s, ctx, parent), "fixture: the stamp deleted the identity row")
+	require.Equal(t, 1, minedRows(t, s, ctx, parent), "fixture: the containment row is the only record")
+
+	require.NoError(t, s.SetBlockHeight(864))
+	require.Equal(t, int32(TxMinedPartitionBlocks), s.lookupFloor(), "fixture: the lookup floor is above the row at 100")
+
+	require.NoError(t, s.Unspend(ctx, spends))
+	require.Nil(t, spenderOf(t, s, ctx, parent, 0))
+	require.NotZero(t, utxoFlagsOf(t, s, ctx, parent, 0)&FlagConflicting,
+		"the restored coin must carry the mark on a containment row below the lookup floor")
+}
+
+// TestUnspendRacingAConflictingClearBelowTheLookupFloorWaitsForIt: the restore reads the
+// conflicting bit from containment rows down to the dropped floor, below the lookup floor the lock
+// bit stops at, so its share lock reaches that far too. Here the parent has its identity row and a
+// containment row at height 100, under a lookup floor of 288, both marked conflicting. A
+// SetConflicting clearing the mark has updated both rows and not committed. The restore waits on
+// the identity row either way, but a containment row it read without a lock would still show the
+// mark from before the wait, and the coin would come back conflicting after its transaction was
+// cleared.
+func TestUnspendRacingAConflictingClearBelowTheLookupFloorWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	parent := mkTx(t, 2, 10_000)
+	_, err := s.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetBlockHeight(864))
+	require.Equal(t, int32(TxMinedPartitionBlocks), s.lookupFloor(), "fixture: the lookup floor is above the row at 100")
+	require.True(t, identExists(t, s, ctx, parent), "fixture: the identity row is still there")
+	require.Equal(t, 1, minedRows(t, s, ctx, parent), "fixture: the containment row at 100 is still there")
+
+	_, _, err = s.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	spends, err := spendOnly(ctx, s, spendParentTx(t, parent, nil, 1_000, 0), 865, utxo.WithIgnoreConflicting(true))
+	require.NoError(t, err)
+	require.Len(t, spends, 1)
+
+	changeWhileRestoreRuns(t, s, ctx, setConflictingTo(s, parent, false), spends)
+
+	require.Nil(t, spenderOf(t, s, ctx, parent, 0))
+	require.Zero(t, utxoFlagsOf(t, s, ctx, parent, 0)&FlagConflicting,
+		"the restored coin must not keep a conflicting mark its transaction lost while the restore waited")
+}
+
+// conflictingParentSpent is the fixture for the restore-against-SetConflicting race: a parent,
+// conflicting or not, its output 0 spent by a loser, through IgnoreConflicting when the parent
+// is conflicting. With stamped set, the parent is mined and stamped first, so its conflicting bit
+// lives only on its containment row in tx_mined; otherwise it lives on its identity row. It
+// returns the parent and the loser's spends.
+func conflictingParentSpent(t *testing.T, s *Store, ctx context.Context, stamped, conflicting bool) (*bt.Tx, []*utxo.Spend) {
+	t.Helper()
+
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 2, 10_000)
+	_, err := s.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	spendAt := uint32(101)
+
+	if stamped {
+		_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+		require.NoError(t, err)
+
+		spendAt = stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7}) + 1
+		require.NoError(t, s.SetBlockHeight(spendAt))
+
+		require.False(t, identExists(t, s, ctx, parent), "fixture: the stamp deleted the identity row")
+		require.Equal(t, 1, minedRows(t, s, ctx, parent), "fixture: the containment row is the only record")
+	}
+
+	if conflicting {
+		_, _, err = s.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+		require.NoError(t, err)
+	}
+
+	spends, err := spendOnly(ctx, s, spendParentTx(t, parent, nil, 1_000, 0), spendAt,
+		utxo.WithIgnoreConflicting(conflicting))
+	require.NoError(t, err)
+	require.Len(t, spends, 1)
+
+	return parent, spends
+}
+
+// requireRestoredCoinConflicting checks the restored coin carries the conflicting bit the change
+// left on its transaction.
+func requireRestoredCoinConflicting(t *testing.T, s *Store, ctx context.Context, parent *bt.Tx, conflicting bool) {
+	t.Helper()
+
+	require.Nil(t, spenderOf(t, s, ctx, parent, 0))
+	require.Equal(t, conflicting, utxoFlagsOf(t, s, ctx, parent, 0)&FlagConflicting != 0,
+		"the restored coin must carry its transaction's conflicting bit as SetConflicting left it")
+}
+
+// TestSetConflictingRacingAnUnspend: a parent's bit is changed while its coin is being restored, in
+// both orders, on both of the rows the bit can live on. The restored coin must end with the bit its
+// transaction is left with. Restore first, SetConflicting's row update waits on the restore's share
+// lock, and a coin update in the same statement read the snapshot from before that wait and missed
+// the coin.
+func TestSetConflictingRacingAnUnspend(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		stamped      bool
+		conflicting  bool
+		value        bool
+		restoreFirst bool
+	}{
+		{name: "set on the identity row, restore first", value: true, restoreFirst: true},
+		{name: "clear on the identity row, restore first", conflicting: true, restoreFirst: true},
+		{name: "set on the containment row, restore first", stamped: true, value: true, restoreFirst: true},
+		{name: "clear on the containment row, restore first", stamped: true, conflicting: true, restoreFirst: true},
+		{name: "set on the identity row, set first", value: true},
+		{name: "set on the containment row, set first", stamped: true, value: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			parent, spends := conflictingParentSpent(t, s, ctx, tc.stamped, tc.conflicting)
+
+			if tc.restoreFirst {
+				restoreWhileChangeRuns(t, s, ctx, setConflictingTo(s, parent, tc.value), spends)
+			} else {
+				changeWhileRestoreRuns(t, s, ctx, setConflictingTo(s, parent, tc.value), spends)
+			}
+
+			requireRestoredCoinConflicting(t, s, ctx, parent, tc.value)
+		})
+	}
+}
+
+// TestUnspendCutByItsDeadlineLeavesTheUndoRecord: nothing in the store bounds the restore's wait
+// for the rows it share-locks, so the caller's deadline does. A restore cut while it waits must
+// return an error and roll back whole, the coin still spent and its undo record still there, so a
+// later Unspend can restore it. The validator's shed unwind depends on that.
+func TestUnspendCutByItsDeadlineLeavesTheUndoRecord(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	parent, spends := mempoolParentSpent(t, s, ctx, false)
+	h := parent.TxIDChainHash()
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(context.Background()) }()
+
+	_, err = holder.Exec(ctx, `SELECT 1 FROM tx_ident WHERE txid = $1 FOR UPDATE`, h[:])
+	require.NoError(t, err)
+
+	cut, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+
+	require.Error(t, s.Unspend(cut, spends), "the deadline cuts the wait")
+	require.NotNil(t, spenderOf(t, s, ctx, parent, 0), "the coin is still spent")
+	require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM spend_journal WHERE txid = $1`, h[:]),
+		"the undo record is still there")
+
+	require.NoError(t, holder.Rollback(ctx))
+
+	require.NoError(t, s.Unspend(ctx, spends))
+	require.Nil(t, spenderOf(t, s, ctx, parent, 0), "a later Unspend restores the coin")
 }
 
 // mempoolParentSpent is the fixture for the restore-against-lock-change race on a transaction
@@ -478,6 +717,8 @@ func requireRestoredCoinLock(t *testing.T, s *Store, ctx context.Context, parent
 // TestUnspendRacingAnUnlockOfTheIdentityRowWaitsForIt: a mempool transaction, unlocked while
 // its coin is being restored, unlock first.
 func TestUnspendRacingAnUnlockOfTheIdentityRowWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, true)
@@ -488,6 +729,8 @@ func TestUnspendRacingAnUnlockOfTheIdentityRowWaitsForIt(t *testing.T) {
 
 // TestUnlockOfTheIdentityRowRacingAnUnspendWaitsForIt: the same race, restore first.
 func TestUnlockOfTheIdentityRowRacingAnUnspendWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, true)
@@ -499,6 +742,8 @@ func TestUnlockOfTheIdentityRowRacingAnUnspendWaitsForIt(t *testing.T) {
 // TestUnspendRacingALockOfTheIdentityRowWaitsForIt: the other direction, an unlocked mempool
 // transaction locked while its coin is being restored, lock first.
 func TestUnspendRacingALockOfTheIdentityRowWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, false)
@@ -509,6 +754,8 @@ func TestUnspendRacingALockOfTheIdentityRowWaitsForIt(t *testing.T) {
 
 // TestLockOfTheIdentityRowRacingAnUnspendWaitsForIt: the lock direction, restore first.
 func TestLockOfTheIdentityRowRacingAnUnspendWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, false)
@@ -521,6 +768,8 @@ func TestLockOfTheIdentityRowRacingAnUnspendWaitsForIt(t *testing.T) {
 // coin is being restored, mine first. The mine writes the lock the way SetLocked does, the rows
 // in one statement and the coins in a later one, so it has the same race.
 func TestUnspendRacingAMineReleaseWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, true)
@@ -531,6 +780,8 @@ func TestUnspendRacingAMineReleaseWaitsForIt(t *testing.T) {
 
 // TestMineReleaseRacingAnUnspendWaitsForIt: the mine's release, restore first.
 func TestMineReleaseRacingAnUnspendWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends := mempoolParentSpent(t, s, ctx, true)
@@ -543,6 +794,8 @@ func TestMineReleaseRacingAnUnspendWaitsForIt(t *testing.T) {
 // only on its containment row in tx_mined, unlocked while its coin is being restored, unlock
 // first.
 func TestUnspendRacingAnUnlockOfAContainmentRowWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends, _ := lockedStampedParentSpent(t, s, ctx)
@@ -556,6 +809,8 @@ func TestUnspendRacingAnUnlockOfAContainmentRowWaitsForIt(t *testing.T) {
 // a statement with the coin update, the coin update still read the snapshot taken before the
 // wait, missed the coin, and left it locked.
 func TestUnlockOfAContainmentRowRacingAnUnspendWaitsForIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
 	s, ctx := newTestStore(t)
 
 	parent, spends, _ := lockedStampedParentSpent(t, s, ctx)
@@ -569,7 +824,13 @@ func TestUnlockOfAContainmentRowRacingAnUnspendWaitsForIt(t *testing.T) {
 // When the restore had already share-locked second before it reached first, that last update
 // waits on the restore while the restore waits on it, and PostgreSQL stops the restore, which
 // started waiting first, as the deadlock victim. The Unspend must run again and succeed.
-func crossedLockChange(t *testing.T, s *Store, ctx context.Context, first, second *bt.Tx, spends []*utxo.Spend) {
+//
+// It reports false when the holder was the victim instead. That happens when more than the
+// restore's deadlock_timeout passes between the restore blocking and the holder blocking: the
+// restore's one deadlock check has already run and found no cycle, so the holder's check is the
+// one that finds it. The holder's change is then rolled back, so the caller redoes the iteration
+// on a fresh store rather than asserting on a lock that was never changed.
+func crossedLockChange(t *testing.T, s *Store, ctx context.Context, first, second *bt.Tx, spends []*utxo.Spend) bool {
 	t.Helper()
 
 	holder, err := s.pool.Begin(ctx)
@@ -598,9 +859,20 @@ func crossedLockChange(t *testing.T, s *Store, ctx context.Context, first, secon
 
 	waitForLockWait(t, s, ctx, "spend_journal")
 
-	require.NoError(t, setLockedTo(s, second, false)(ctx, holder))
+	err = setLockedTo(s, second, false)(ctx, holder)
+	if isDeadlock(err) {
+		require.NoError(t, holder.Rollback(ctx))
+		require.NoError(t, <-done)
+
+		return false
+	}
+
+	require.NoError(t, err)
+
 	require.NoError(t, holder.Commit(ctx))
 	require.NoError(t, <-done, "a deadlock is retried, not returned")
+
+	return true
 }
 
 // TestUnspendRetriesADeadlockWithALockChange: the restore share-locks each parent's identity
@@ -612,33 +884,51 @@ func TestUnspendRetriesADeadlockWithALockChange(t *testing.T) {
 	before := testutil.ToFloat64(deadlockRetried.WithLabelValues("unspend"))
 
 	for _, holdFirst := range []int{0, 1} {
-		s, ctx := newTestStore(t)
+		for attempt := 1; ; attempt++ {
+			if crossedLockChangeOnce(t, holdFirst) {
+				break
+			}
 
-		require.NoError(t, s.SetBlockHeight(100))
-
-		parents := make([]*bt.Tx, 2)
-
-		var spends []*utxo.Spend
-
-		for i := range parents {
-			parents[i] = mkTx(t, 2, uint64(10_000+i))
-			_, err := s.Create(ctx, parents[i], 100, utxo.WithLocked(true))
-			require.NoError(t, err)
-
-			spent, err := spendOnly(ctx, s, spendParentTx(t, parents[i], nil, 1_000, 0), 101, utxo.WithIgnoreLocked(true))
-			require.NoError(t, err)
-			require.Len(t, spent, 1)
-
-			spends = append(spends, spent...)
-		}
-
-		crossedLockChange(t, s, ctx, parents[holdFirst], parents[1-holdFirst], spends)
-
-		for _, parent := range parents {
-			requireRestoredCoinLock(t, s, ctx, parent, false)
+			require.Less(t, attempt, 3, "the holder, not the restore, was the deadlock victim on every attempt")
 		}
 	}
 
 	require.GreaterOrEqual(t, testutil.ToFloat64(deadlockRetried.WithLabelValues("unspend"))-before, 1.0,
 		"one of the two orders must cross the restore's share locks and be retried")
+}
+
+// crossedLockChangeOnce is one order of TestUnspendRetriesADeadlockWithALockChange on a fresh
+// store. It reports false when crossedLockChange had to give the iteration up.
+func crossedLockChangeOnce(t *testing.T, holdFirst int) bool {
+	t.Helper()
+
+	s, ctx := newTestStore(t)
+
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parents := make([]*bt.Tx, 2)
+
+	var spends []*utxo.Spend
+
+	for i := range parents {
+		parents[i] = mkTx(t, 2, uint64(10_000+i))
+		_, err := s.Create(ctx, parents[i], 100, utxo.WithLocked(true))
+		require.NoError(t, err)
+
+		spent, err := spendOnly(ctx, s, spendParentTx(t, parents[i], nil, 1_000, 0), 101, utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Len(t, spent, 1)
+
+		spends = append(spends, spent...)
+	}
+
+	if !crossedLockChange(t, s, ctx, parents[holdFirst], parents[1-holdFirst], spends) {
+		return false
+	}
+
+	for _, parent := range parents {
+		requireRestoredCoinLock(t, s, ctx, parent, false)
+	}
+
+	return true
 }

@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -231,6 +233,106 @@ func TestSyncCoordinator_HandleCatchupFailure_NoSyncPeer(t *testing.T) {
 	require.NotPanics(t, func() { sc.HandleCatchupFailure("test") })
 }
 
+// A catchup failure must not hand the slot straight back to the peer that just
+// failed: another eligible peer takes it, and a sole peer waits for the first monitor
+// tick after backoff. A forced peer, or one the registry fails to bench, is re-picked.
+func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing.T) {
+	cases := []struct {
+		name                  string
+		forceSyncPeer         string
+		failRecordSyncAttempt bool
+		peers                 map[string][]byte // peer ID -> validated chainwork (local tip is 0x02)
+		wantAfterFail         string
+		wantAfterTick         string
+	}{
+		{
+			name:          "another eligible peer takes the slot",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "other",
+			wantAfterTick: "other",
+		},
+		{
+			name:          "sole peer is retried on the first monitor tick after backoff, not at once",
+			peers:         map[string][]byte{"failed": {0x09}},
+			wantAfterFail: "",
+			wantAfterTick: "failed",
+		},
+		{
+			name:                  "a registry error on the bench leaves the peer re-picked at once",
+			failRecordSyncAttempt: true,
+			peers:                 map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail:         "failed",
+			wantAfterTick:         "failed",
+		},
+		{
+			name:          "forced peer is re-picked at once",
+			forceSyncPeer: "failed",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "failed",
+			wantAfterTick: "failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := &settings.Settings{
+				P2P: settings.P2PSettings{
+					AllowPrunedNodeFallback:                   true,
+					MaxUnvalidatedAdvertisedHeightLead:        10_000,
+					MaxUnprovenSyncProbesPerBackoffWindow:     3,
+					FullDeliveryFreshnessWindow:               24 * time.Hour,
+					SyncCoordinatorPeriodicEvaluationInterval: 30 * time.Second,
+					ForceSyncPeer:                             tc.forceSyncPeer,
+				},
+			}
+			sc, reg := newTestSyncCoordinatorWithSettings(t, tSettings)
+			if tc.failRecordSyncAttempt {
+				sc.registry = &failingRecordSyncAttemptRegistry{PeerRegistryClientI: sc.registry}
+			}
+			client := setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x02})
+			state := blockchain_api.FSMStateType_RUNNING
+			client.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
+
+			for id, chainWork := range tc.peers {
+				reg.Register(&blockchain.PeerInfo{
+					ID:                 id,
+					DataHubURL:         "http://" + id,
+					Height:             200,
+					ReputationScore:    50,
+					BlockHash:          syncCoordinatorTestHash(t),
+					Storage:            "full",
+					ValidatedHeight:    150,
+					ValidatedBlockHash: syncCoordinatorTestHash(t),
+					ValidatedChainWork: chainWork,
+				})
+				for range 5 {
+					reg.UpdateMetrics(id, 0, 0, 0, true, false, false, 100)
+				}
+			}
+
+			// LastSyncAttempt stays unset, which the cooldown treats like a start
+			// stamp older than one minute: a run that outlived its cooldown.
+			sc.mu.Lock()
+			sc.currentSyncPeer = "failed"
+			sc.mu.Unlock()
+
+			sc.HandleCatchupFailure("peer_data_unavailable")
+			require.Equal(t, tc.wantAfterFail, sc.GetCurrentSyncPeer())
+			sc.mu.RLock()
+			newClaim := !sc.syncStartTime.IsZero()
+			sc.mu.RUnlock()
+			require.Equal(t, tc.wantAfterFail != "", newClaim, "a held slot must come from a fresh claim, not the failed one left in place")
+
+			// Expire any backoff the failure entered, then run one monitor tick.
+			sc.mu.Lock()
+			sc.lastAllPeersAttemptTime = time.Now().Add(-time.Hour)
+			sc.mu.Unlock()
+			sc.checkFSMState()
+			require.Equal(t, tc.wantAfterTick, sc.GetCurrentSyncPeer())
+		})
+	}
+}
+
 func TestSyncCoordinator_GetPeer_ByLibp2pID(t *testing.T) {
 	sc, reg := newTestSyncCoordinator(t)
 	pid := mustNewPeerID(t)
@@ -349,7 +451,64 @@ func TestSyncCoordinator_SelectNewSyncPeer_PrefersFullNode(t *testing.T) {
 		}
 	}
 
-	require.Equal(t, "full", sc.selectNewSyncPeer())
+	require.Equal(t, "full", sc.selectNewSyncPeer(false))
+}
+
+// Hysteresis through the coordinator's selection path while the incumbent is
+// still ahead of the local tip by validated work: an incumbent that is
+// merit-tied with its rivals keeps the slot cycle after cycle (no A<->B
+// oscillation and no fresh Kafka catchup trigger per switch), while an actual
+// failure signal rotates it off. A caught-up incumbent is not a candidate at
+// all; that path is covered by the EvaluateSyncPeer caught-up tests.
+func TestSyncCoordinator_SelectNewSyncPeer_KeepsIncumbentUntilChallengerMateriallyBetter(t *testing.T) {
+	sc, reg := newTestSyncCoordinator(t)
+	setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x02})
+
+	registerPeer := func(id string) {
+		reg.Register(&blockchain.PeerInfo{
+			ID:                 id,
+			DataHubURL:         "http://" + id,
+			Height:             200,
+			BlockHash:          syncCoordinatorTestHash(t),
+			Storage:            "full",
+			ValidatedHeight:    150,
+			ValidatedBlockHash: syncCoordinatorTestHash(t),
+			ValidatedChainWork: []byte{0x03},
+		})
+	}
+	registerPeer("peer-a")
+	registerPeer("peer-b")
+
+	sc.mu.Lock()
+	sc.currentSyncPeer = "peer-a"
+	sc.mu.Unlock()
+
+	// Activation records a sync attempt on the incumbent; the retry cooldown must
+	// not then exclude it from its own re-selection.
+	reg.RecordSyncAttempt("peer-a")
+
+	for range 20 {
+		require.Equal(t, "peer-a", sc.selectNewSyncPeer(false),
+			"a merit-tied incumbent must keep the sync slot")
+	}
+
+	require.Equal(t, "peer-b", sc.selectNewSyncPeer(true),
+		"a failed incumbent must be replaced")
+
+	// A materially better challenger (higher validated work) takes the slot even
+	// without a failure.
+	reg.Register(&blockchain.PeerInfo{
+		ID:                 "peer-c",
+		DataHubURL:         "http://peer-c",
+		Height:             300,
+		BlockHash:          syncCoordinatorTestHash(t),
+		Storage:            "full",
+		ValidatedHeight:    250,
+		ValidatedBlockHash: syncCoordinatorTestHash(t),
+		ValidatedChainWork: []byte{0x09},
+	})
+	require.Equal(t, "peer-c", sc.selectNewSyncPeer(false),
+		"a materially better challenger must take the slot from the incumbent")
 }
 
 func TestSyncCoordinator_SelectNewSyncPeer_MeritTiedSybilCannotCapture(t *testing.T) {
@@ -380,7 +539,7 @@ func TestSyncCoordinator_SelectNewSyncPeer_MeritTiedSybilCannotCapture(t *testin
 
 	wins := map[string]int{}
 	for range 100 {
-		got := sc.selectNewSyncPeer()
+		got := sc.selectNewSyncPeer(false)
 		require.Contains(t, ids, got)
 		wins[got]++
 	}
@@ -436,6 +595,25 @@ func TestSyncCoordinator_SendSyncMessage_NoBlockHashErrors(t *testing.T) {
 	_, err := sc.sendSyncMessage("p")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no block hash")
+}
+
+func TestSyncCoordinator_SendSyncMessage_PrefersAdvertisedBlockHash(t *testing.T) {
+	sc, reg := newTestSyncCoordinator(t)
+	producer := kafka.NewKafkaAsyncProducerMockWithBuffer(1)
+	sc.blocksKafkaProducerClient = producer
+
+	advertisedHash, err := chainhash.NewHashFromStr("00000000000000000000000000000000000000000000000000000000000000aa")
+	require.NoError(t, err)
+	reg.Register(&blockchain.PeerInfo{ID: "p", DataHubURL: "http://p", Height: 100, BlockHash: advertisedHash,
+		ValidatedHeight: 50, ValidatedBlockHash: syncCoordinatorTestHash(t), ValidatedChainWork: []byte{0x03}})
+
+	_, err = sc.sendSyncMessage("p")
+	require.NoError(t, err)
+
+	require.Len(t, producer.PublishChannel(), 1)
+	var msg kafkamessage.KafkaBlockTopicMessage
+	require.NoError(t, proto.Unmarshal((<-producer.PublishChannel()).Value, &msg))
+	require.Equal(t, advertisedHash.String(), msg.Hash, "a live advertised tip is the catchup target when the peer has one")
 }
 
 func TestSyncCoordinator_EvaluateSyncPeer_NoSyncPeerReturns(t *testing.T) {
@@ -499,6 +677,7 @@ func TestSyncCoordinator_SelectAndActivateNewPeer_ActivatesEligible(t *testing.T
 func TestSyncCoordinator_SelectAndActivateNewPeer_StoresIDEvenIfSendFails(t *testing.T) {
 	sc, reg := newTestSyncCoordinator(t)
 	setSyncCoordinatorLocalTip(t, sc, 10, []byte{0x02})
+	sc.registry = &failingGetPeerRegistry{PeerRegistryClientI: sc.registry, fail: true}
 
 	reg.Register(&blockchain.PeerInfo{
 		ID:                 "doomed-peer",
@@ -801,6 +980,40 @@ func TestSyncCoordinator_EvaluateSyncPeer_ValidatedWorkCaughtUp(t *testing.T) {
 	sc.evaluateSyncPeer()
 
 	require.Equal(t, "better", sc.GetCurrentSyncPeer())
+}
+
+func TestSyncCoordinator_EvaluateSyncPeer_ValidatedWorkCaughtUpWithoutRivalKeepsPeer(t *testing.T) {
+	sc, reg := newTestSyncCoordinator(t)
+	setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x04})
+
+	reg.Register(&blockchain.PeerInfo{
+		ID:                 "current",
+		DataHubURL:         "http://current",
+		Height:             1_000,
+		BlockHash:          syncCoordinatorTestHash(t),
+		ValidatedBlockHash: syncCoordinatorTestHash(t),
+		ValidatedChainWork: []byte{0x03},
+		LastMessageTime:    time.Now(),
+	})
+	reg.Register(&blockchain.PeerInfo{
+		ID:                 "level",
+		DataHubURL:         "http://level",
+		Height:             1_000,
+		BlockHash:          syncCoordinatorTestHash(t),
+		ValidatedBlockHash: syncCoordinatorTestHash(t),
+		ValidatedChainWork: []byte{0x03},
+		LastMessageTime:    time.Now(),
+	})
+
+	sc.mu.Lock()
+	sc.currentSyncPeer = "current"
+	sc.syncStartTime = time.Now()
+	sc.mu.Unlock()
+
+	for range 20 {
+		sc.evaluateSyncPeer()
+		require.Equal(t, "current", sc.GetCurrentSyncPeer(), "a caught-up incumbent must not rotate onto an equally caught-up peer")
+	}
 }
 
 func TestSyncCoordinator_HandleFSMTransition_DoesNotUseAdvertisedHeightAsFailureProof(t *testing.T) {
@@ -1118,7 +1331,7 @@ func TestSyncCoordinator_MaxUnvalidatedAdvertisedHeightLead_AllowsProbeAtTenThou
 	})
 
 	require.False(t, sc.isCaughtUp())
-	require.Equal(t, "bounded", sc.selectNewSyncPeer())
+	require.Equal(t, "bounded", sc.selectNewSyncPeer(false))
 }
 
 func TestSyncCoordinator_SendSyncTriggerToKafka_NilProducerNoOp(t *testing.T) {
@@ -1220,6 +1433,48 @@ func TestSyncCoordinator_ProactiveInCatchingBlocks(t *testing.T) {
 // to return and release decisionMu, and the trigger it could not hand over
 // must be re-sent on a later tick once the producer drains, because nothing
 // else re-sends it while the peer holds the slot.
+// A restart during a catchup restores a peer whose validated work is ahead of
+// the local tip, but Load clears its advertised BlockHash. The first tick picks
+// that peer and claims the slot before any node_status arrives, so the trigger
+// must target the hash this node validated from the peer. Otherwise the slot is
+// held with no trigger until the no-progress timeout.
+func TestSyncCoordinator_RestartDuringCatchup_TriggersSyncTowardValidatedHash(t *testing.T) {
+	ctx := context.Background()
+	u, err := url.Parse("memory://")
+	require.NoError(t, err)
+	store, err := blob.NewStore(ulogger.TestLogger{}, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	validatedHash := syncCoordinatorTestHash(t)
+	advertisedHash, err := chainhash.NewHashFromStr("00000000000000000000000000000000000000000000000000000000000000aa")
+	require.NoError(t, err)
+
+	before := blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+	before.Register(&blockchain.PeerInfo{ID: "ahead", DataHubURL: "http://ahead", Height: 900, BlockHash: advertisedHash,
+		ValidatedHeight: 500, ValidatedBlockHash: validatedHash, ValidatedChainWork: []byte{0x03}})
+	require.NoError(t, before.Save(ctx, store))
+
+	sc, reg, _ := newTestSyncCoordinatorWithFSM(t, blockchain_api.FSMStateType_CATCHINGBLOCKS)
+	require.NoError(t, reg.Load(ctx, store, 24*time.Hour))
+	producer := kafka.NewKafkaAsyncProducerMockWithBuffer(1)
+	sc.blocksKafkaProducerClient = producer
+
+	restored, ok := reg.Get("ahead")
+	require.True(t, ok)
+	require.Nil(t, restored.BlockHash, "Load drops the stale advertised tip")
+	require.Equal(t, validatedHash.String(), restored.ValidatedBlockHash.String())
+
+	sc.checkFSMState()
+
+	require.Equal(t, "ahead", sc.GetCurrentSyncPeer())
+	require.Len(t, producer.PublishChannel(), 1, "the first tick after a restart must send a sync trigger")
+	var msg kafkamessage.KafkaBlockTopicMessage
+	require.NoError(t, proto.Unmarshal((<-producer.PublishChannel()).Value, &msg))
+	require.Equal(t, validatedHash.String(), msg.Hash)
+	require.Equal(t, "http://ahead", msg.URL)
+}
+
 func TestSyncCoordinator_BackloggedProducerDoesNotWedgeDecisionLock(t *testing.T) {
 	sc, reg, _ := newTestSyncCoordinatorWithFSM(t, blockchain_api.FSMStateType_CATCHINGBLOCKS)
 	producer := kafka.NewKafkaAsyncProducerMockWithBuffer(1)
@@ -1317,6 +1572,16 @@ func (f *failingGetPeerRegistry) GetPeer(ctx context.Context, peerID string) (*b
 		return nil, false, errors.NewServiceError("registry unavailable")
 	}
 	return f.PeerRegistryClientI.GetPeer(ctx, peerID)
+}
+
+// failingRecordSyncAttemptRegistry wraps a real registry client and fails every
+// RecordSyncAttempt, standing in for a registry outage.
+type failingRecordSyncAttemptRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (f *failingRecordSyncAttemptRegistry) RecordSyncAttempt(context.Context, string) error {
+	return errors.NewServiceError("registry unavailable")
 }
 
 // A transient registry error during a retry must not end the deferral: the peer

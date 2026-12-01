@@ -342,6 +342,7 @@ func setupWithSubtreeValidationStore(t *testing.T, wrap func(utxostore.Store) ut
 	if err != nil {
 		panic(err)
 	}
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	txStore := blobmemory.New()
 	subtreeStore := blobmemory.New()
@@ -365,7 +366,9 @@ func setupWithSubtreeValidationStore(t *testing.T, wrap func(utxostore.Store) ut
 		subtreeValidationStore = wrap(utxoStore)
 	}
 
-	subtreeValidationServer, err := subtreevalidation.New(context.Background(), ulogger.TestLogger{}, tSettings, subtreeStore, txStore, subtreeValidationStore, validatorClient, blockchainClient, nilConsumer, nilConsumer, nil, nil)
+	// t.Context() ends the listener and cache goroutines New starts when the test
+	// ends; Stop does not, and they would keep the server and its stores reachable.
+	subtreeValidationServer, err := subtreevalidation.New(t.Context(), ulogger.TestLogger{}, tSettings, subtreeStore, txStore, subtreeValidationStore, validatorClient, blockchainClient, nilConsumer, nilConsumer, nil, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -2385,7 +2388,8 @@ func Test_checkOldBlockIDs(t *testing.T) {
 		}
 
 		blockchainMock.On("CheckBlockIsAncestorOfBlock", mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
-		blockchainMock.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return(blockIDs, nil).Once()
+		// an unset oldBlockIDsPrefetchWindow loads the production 10,000 IDs
+		blockchainMock.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, uint64(10_000)).Return(blockIDs, nil).Once()
 
 		err := blockValidation.checkOldBlockIDs(t.Context(), oldBlockIDsMap, testBlock())
 		require.NoError(t, err)
@@ -3336,6 +3340,7 @@ func TestBlockValidation_RevalidateIsCalledOnHeaderError(t *testing.T) {
 
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 	subtreeValidationClient := &subtreevalidation.MockSubtreeValidation{}
 
@@ -4013,8 +4018,9 @@ func TestBlockValidation_OptimisticMining_RejectsFutureTimestampSynchronously(t 
 	// from ValidateBlock rather than swallowed by the optimistic background goroutine.
 	err = bv.ValidateBlock(ctx, block, "test", false)
 	require.Error(t, err)
-	require.True(t, errors.Is(err, errors.ErrBlockInvalid))
 	require.Contains(t, err.Error(), "two hours in the future")
+	// The class is GAP-BV-050: BV-HEADER-006 makes this a clock-dependent outcome, not an invalid
+	// verdict. TestKnownDefect_FutureDatedBlock_IsNotClassifiedInvalid (bvgaps) asserts it.
 
 	// The optimistic background goroutine (which alone calls GetBlockHeaderIDs) must never start,
 	// confirming the rejection happened before the optimistic AddBlock.
@@ -4264,9 +4270,8 @@ func TestDeriveBlockHeight(t *testing.T) {
 
 // buildBlockWithReservedID builds a valid block at height 1 holding a coinbase and one
 // child transaction, stores both transactions unmined in txMetaStore and the subtree in
-// subtreeStore, and reserves the block's id the way quick validation does before it can
-// fall through to full validation. The returned block carries that reserved id (1 on a
-// fresh store).
+// subtreeStore, and reserves the block's id the way quick validation does. The returned
+// block carries that reserved id (1 on a fresh store), as a ProcessBlock caller can send it.
 func buildBlockWithReservedID(ctx context.Context, t *testing.T, tSettings *settings.Settings, blockchainClient blockchain.ClientI, txMetaStore utxostore.Store, subtreeStore blob.Store) (block *model.Block, coinbaseTx, childTx *bt.Tx) {
 	t.Helper()
 
@@ -4410,9 +4415,8 @@ func TestBlockValidation_SetMined_UpdatesTxMeta(t *testing.T) {
 }
 
 // TestBlockValidation_ReservedBlockIDStillTagsTransactions covers a block that reaches full
-// validation already holding a block id: catch-up's quick validation reserves one and then
-// falls through to full validation on a local failure, and a ProcessBlock caller can send
-// one. Full validation must store the block under that id but leave mined_set false, so the
+// validation already holding a block id, which a ProcessBlock caller can send. Full
+// validation must store the block under that id but leave mined_set false, so the
 // setMinedChan worker tags its transactions and runs the post-storage double-spend check.
 // Storing it with mined_set true made the worker skip the block, and the child transaction
 // was never tagged. The test makes no direct setTxMinedStatus call: the worker has to do it.
@@ -5521,4 +5525,99 @@ func TestQuickValidateOutpointOnly_GateBounds(t *testing.T) {
 	// even below the checkpoint with the flag on.
 	u.utxoStore = &utxostore.MockUtxostore{SupportsOutpointOnlySpendResult: false}
 	require.False(t, u.quickValidateOutpointOnly(&model.Block{Height: 150}), "unsupported store keeps it off")
+}
+
+// BenchmarkSetTxMinedStatusOneSubtree times setMined over a stored block of 511 transactions in one subtree,
+// each spending its own stored parent: the worker's run for one block, record writes and the block's
+// mined_set write included.
+func BenchmarkSetTxMinedStatusOneSubtree(b *testing.B) {
+	ctx := context.Background()
+	logger := ulogger.TestLogger{}
+	tSettings := test.CreateBaseTestSettings(b)
+
+	utxoURL, err := url.Parse("sqlitememory:///bench_set_tx_mined")
+	require.NoError(b, err)
+
+	utxoStore, err := sql.New(ctx, logger, tSettings, utxoURL)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = utxoStore.Close(ctx) })
+
+	chainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = chainStore.Close(ctx) })
+
+	chain, err := blockchain.NewLocalClient(logger, tSettings, chainStore, nil, nil)
+	require.NoError(b, err)
+
+	subtreeStore := blobmemory.New()
+
+	payTo, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
+	require.NoError(b, err)
+
+	const txCount = 511
+
+	st, err := subtreepkg.NewIncompleteTreeByLeafCount(txCount + 1)
+	require.NoError(b, err)
+	require.NoError(b, st.AddCoinbaseNode())
+
+	for i := 0; i < txCount; i++ {
+		parent := bt.NewTx()
+		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
+		require.NoError(b, in.PreviousTxIDAdd(&chainhash.Hash{byte(i), byte(i >> 8), 0xbe}))
+		parent.Inputs = append(parent.Inputs, in)
+		parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 10_000, LockingScript: payTo})
+
+		_, err = utxoStore.Create(ctx, parent, 1)
+		require.NoError(b, err)
+
+		child := bt.NewTx()
+		childIn := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 10_000, PreviousTxScript: payTo}
+		require.NoError(b, childIn.PreviousTxIDAdd(parent.TxIDChainHash()))
+		child.Inputs = append(child.Inputs, childIn)
+		child.Outputs = append(child.Outputs, &bt.Output{Satoshis: 9_000, LockingScript: payTo})
+
+		_, err = utxoStore.Create(ctx, child, 1)
+		require.NoError(b, err)
+		require.NoError(b, st.AddNode(*child.TxIDChainHash(), 1_000, uint64(child.Size())))
+	}
+
+	stBytes, err := st.Serialize()
+	require.NoError(b, err)
+	require.NoError(b, subtreeStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	coinbase := bt.NewTx()
+	require.NoError(b, coinbase.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+	coinbase.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x01, 0x00, 0x00, 0xbe})
+	require.NoError(b, coinbase.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 50*100_000_000))
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(b, err)
+
+	header := &model.BlockHeader{Version: 4, HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: st.RootHash(), Timestamp: uint32(time.Now().Unix()), Bits: *nBits} //nolint:gosec
+	for ok, _, _ := header.HasMetTargetDifficulty(); !ok; ok, _, _ = header.HasMetTargetDifficulty() {
+		header.Nonce++
+	}
+
+	block := &model.Block{Header: header, CoinbaseTx: coinbase, Height: 1, Subtrees: []*chainhash.Hash{st.RootHash()}, TransactionCount: txCount + 1}
+	require.NoError(b, chain.AddBlock(ctx, block, "bench"))
+
+	bv := &BlockValidation{
+		logger:                        logger,
+		settings:                      tSettings,
+		blockchainClient:              chain,
+		utxoStore:                     utxoStore,
+		subtreeStore:                  subtreeStore,
+		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
+		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
+		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if err := bv.setTxMinedStatus(ctx, block.Hash()); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
