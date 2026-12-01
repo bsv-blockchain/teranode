@@ -297,6 +297,7 @@ func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
 	})
 }
 
+// A small remainder takes the sequential branch, and the summary carries the starting sizes and the marks.
 func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
@@ -309,15 +310,6 @@ func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	phases := logger.phases("reorgBlocks")
 	require.Contains(t, phases, "remainder_add_nodes")
 	require.NotContains(t, phases, "remainder_map_insert")
-}
-
-func TestReorgBlocks_SummaryCarriesTheCounts(t *testing.T) {
-	sc := newReorgScenario(t, smallScenarioConfig())
-
-	logger := &phaseLogger{}
-	sc.stp.logger = logger
-
-	require.NoError(t, sc.run(t))
 
 	summary := logger.summary("reorgBlocks")
 	require.NotEmpty(t, summary)
