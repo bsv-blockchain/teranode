@@ -186,7 +186,7 @@ curl -X POST -d '{"mode":"auto"}' localhost:8600/api/scenarios/freeze-skew-rpc/r
 ### Nightly chain integrity on this stack
 
 `compose/chaostest/nightly.sh` runs the whole thing unattended, locally or from
-`.github/workflows/nightly_chain_integrity_stack.yaml` (05:00 UTC, `teranode-runner-16-core`, amd64):
+`.github/workflows/nightly_chain_integrity_stack.yaml` (05:00 UTC, `bsva-aws-x64-16-od` on main, `bsva-aws-x64-16` elsewhere, amd64):
 
 | Phase | Suite (`compose/chaostest/suites/`) | What it proves |
 |---|---|---|

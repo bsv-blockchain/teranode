@@ -45,11 +45,13 @@ env:
 
 jobs:
   chain-integrity-stack:
-    # The org's self-hosted pool by default. A fork sets the repository variable NIGHTLY_RUNNER
-    # to its own runner's label, e.g. chaos-stack (a JSON list such as ["self-hosted","chaos-stack"]
-    # also works). The SV node, merkle-service and wallet-infra images are amd64-only: the
-    # runner must be amd64 or run them under emulation (Docker Desktop on Apple silicon).
-    runs-on: ${{ vars.NIGHTLY_RUNNER && (startsWith(vars.NIGHTLY_RUNNER, '[') && fromJSON(vars.NIGHTLY_RUNNER) || vars.NIGHTLY_RUNNER) || 'teranode-runner-16-core' }}
+    # x86: the SV node, merkle-service and wallet-infra images are amd64-only; another runner must
+    # be amd64 or run them under emulation (Docker Desktop on Apple silicon). On main, the
+    # on-demand (-od) label, which only main's runs of this workflow can use; any other ref gets
+    # the spot label of the same shape. A fork sets the repository variable NIGHTLY_RUNNER to its
+    # own runner's label, e.g. chaos-stack (a JSON list such as ["self-hosted","chaos-stack"] also
+    # works), which takes precedence over both.
+    runs-on: ${{ vars.NIGHTLY_RUNNER && (startsWith(vars.NIGHTLY_RUNNER, '[') && fromJSON(vars.NIGHTLY_RUNNER) || vars.NIGHTLY_RUNNER) || (github.ref == 'refs/heads/main' && 'bsva-aws-x64-16-od' || 'bsva-aws-x64-16') }}
     timeout-minutes: 180  # the phase time boxes (70 + 35 + 45 min) plus build and stack start
     env:
       CHAOS_TEST_DIR: ${{ github.workspace }}/chaos-test
