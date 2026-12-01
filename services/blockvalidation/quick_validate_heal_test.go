@@ -220,17 +220,21 @@ func (h *preBindHarness) fullValidationCreates(f interruptedBlock) {
 	}
 }
 
-// requireEveryRecordTagged asserts every transaction of f has a record carrying the block's stored id.
+// requireEveryRecordTagged asserts the block is marked mined and every transaction of f has a record
+// carrying the block's stored id and no unmined mark.
 func (h *preBindHarness) requireEveryRecordTagged(f interruptedBlock) {
 	h.t.Helper()
 
 	_, blockMeta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
 	require.NoError(h.t, err)
 
+	require.True(h.t, blockMeta.MinedSet, "the block must be marked mined")
+
 	for _, tx := range f.txs {
-		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash())
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.UnminedSince)
 		require.NoError(h.t, err, "record of %s", tx.TxID())
 		require.Contains(h.t, record.BlockIDs, blockMeta.ID, "the record of %s must carry the stored block's id", tx.TxID())
+		require.Zero(h.t, record.UnminedSince, "the record of %s must not be left marked unmined", tx.TxID())
 	}
 }
 
@@ -338,10 +342,11 @@ func (h *preBindHarness) requireBlockComplete(f interruptedBlock, want map[strin
 	require.True(h.t, blockMeta.MinedSet, "the block must be marked mined")
 
 	for _, tx := range f.txs {
-		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash())
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.Locked, fields.UnminedSince)
 		require.NoError(h.t, err, "every record of the block must exist: %s", tx.TxID())
 		require.Contains(h.t, record.BlockIDs, blockMeta.ID, "the record must carry the stored block's id")
 		require.False(h.t, record.Locked, "the record must be spendable")
+		require.Zero(h.t, record.UnminedSince, "the record must not be left marked unmined: %s", tx.TxID())
 	}
 
 	require.Equal(h.t, want, h.outputSpenders(f), "every output must be spent as a clean run spends it")
@@ -377,31 +382,33 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 			h.requireNotStored(f.block)
 
 			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""), "quick validation must finish the block")
-			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block), "the block found its records written, so the setMined worker marks it")
 			h.requireBlockComplete(f, want)
 		})
 	}
 }
 
-// mainnet-aero's order: catch-up's quick validation stops after its creates, legacy's full validation
-// writes a record for every transaction, unspendable ones included, and its store is refused, then
-// legacy's hand-back finishes the block. Every record must end tagged with the block.
+// Quick validation is cut, full validation writes the records still missing, unspendable ones
+// included, and is refused; legacy's hand-back must then store the block mined, with every record
+// tagged and none left marked unmined.
 func TestQuickValidate_FinishAfterFullValidation_TagsEveryRecord(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		h := newCrashHarness(t, mode)
-		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+		for _, cut := range []interruptionCut{interruptionCuts[2], interruptionCuts[1]} {
+			t.Run(cut.name, func(t *testing.T) {
+				h := newCrashHarness(t, mode)
+				h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
 
-		f := h.interruptedBlockBuilt(-1, true)
-		h.cutQuickValidation(f, interruptionCuts[2])
-		h.fullValidationCreates(f)
+				f := h.interruptedBlockBuilt(-1, true)
+				h.cutQuickValidation(f, cut)
+				h.fullValidationCreates(f)
 
-		require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), errors.ErrBlockQuickValidationUnfinished)
+				require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), errors.ErrBlockQuickValidationUnfinished)
 
-		server, _ := h.newAbortServer()
-		require.NoError(t, server.quickValidateLegacyBlock(h.ctx, blockForQuickValidationRetry(f.block), "peer", "legacy"))
-		require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
+				server, _ := h.newAbortServer()
+				require.NoError(t, server.quickValidateLegacyBlock(h.ctx, blockForQuickValidationRetry(f.block), "peer", "legacy"))
 
-		h.requireEveryRecordTagged(f)
+				h.requireEveryRecordTagged(f)
+			})
+		}
 	})
 }
 
@@ -444,7 +451,6 @@ func TestQuickValidate_CutShort_CatchupRetriesInsteadOfFallingThrough(t *testing
 			h.bv.utxoStore = store
 
 			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
-			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 			h.requireBlockComplete(f, want)
 		})
 	}
@@ -506,7 +512,6 @@ func TestQuickValidate_CutAfterAllCreates_SweepKeepsTheBlockForQuickValidation(t
 	h.requireNotStored(f.block)
 
 	require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
-	require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 	h.requireBlockComplete(f, want)
 }
 
@@ -1162,7 +1167,7 @@ func (h *preBindHarness) blockCompleteFailure(f interruptedBlock, child *model.B
 	}
 
 	for _, tx := range f.txs {
-		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash())
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.Locked, fields.UnminedSince)
 		if errors.Is(err, errors.ErrTxNotFound) && shouldSkipUnspendableCreate(!h.bv.quickValidateSkipsUtxoLock(f.block), h.bv.settings, tx, f.block.Height) {
 			continue // quick validation writes no record for it, and no other route wrote one
 		}
@@ -1177,6 +1182,10 @@ func (h *preBindHarness) blockCompleteFailure(f interruptedBlock, child *model.B
 
 		if record.Locked {
 			return "record still locked: " + tx.TxID()
+		}
+
+		if record.UnminedSince != 0 {
+			return "record left marked unmined: " + tx.TxID()
 		}
 	}
 
@@ -1198,7 +1207,7 @@ func (h *preBindHarness) blockCompleteFailure(f interruptedBlock, child *model.B
 // complete and its child validating.
 func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		names, failure := crashRun(t, mode, 0, false, func(h *preBindHarness, f interruptedBlock) error { return h.setMinedAsTheWorkerDoes(f.block) })
+		names, failure := crashRunOf(t, mode, true, 0, false, func(h *preBindHarness, f interruptedBlock) error { return h.setMinedAsTheWorkerDoes(f.block) })
 		require.Empty(t, failure, "the clean run must complete the block")
 
 		t.Logf("a clean run makes %d writes: %v", len(names), names)
@@ -1206,7 +1215,7 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
-					_, failure := crashRun(t, mode, at, lostReply, func(h *preBindHarness, f interruptedBlock) error { return h.recoverByCatchup(f.block) })
+					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error { return h.recoverByCatchup(f.block) })
 					require.Empty(t, failure)
 				})
 			}

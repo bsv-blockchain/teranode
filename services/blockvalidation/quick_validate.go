@@ -20,6 +20,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
@@ -330,8 +331,6 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	)
 	defer deferFn()
 
-	ctx = withQuickAttempt(ctx)
-
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key. Written
 	// as a deferred rewrite of the named return rather than a call on each failure
 	// path, because the whole-block pass and all three processing variants return
@@ -506,8 +505,6 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 		tracing.WithLogMessage(u.logger, "[quickValidateBlockAsync][%s] performing async quick validation for checkpointed block at height %d", block.Hash().String(), block.Height),
 	)
 	defer deferFn()
-
-	ctx = withQuickAttempt(ctx)
 
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key — see
 	// the identical defer in quickValidateBlock (bitcoin-sv/teranode#4838). By the
@@ -753,18 +750,11 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
 	start = time.Now()
 
-	// A record this attempt found already written was written by a cut quick validation or by
-	// another route. Legacy's full validation writes one for every transaction, unspendable ones
-	// included, which quick validation neither writes nor tags (shouldSkipUnspendableCreate). So the
-	// block is stored not yet mined, and the setMined worker tags every record, as after full
-	// validation's own store. A first attempt finds no record and stores the block mined.
-	minedSet := !quickAttemptFoundRecords(ctx)
-
 	if err := u.blockchainClient.AddBlock(ctx,
 		block,
 		peerID,
 		options.WithSubtreesSet(true),
-		options.WithMinedSet(minedSet),
+		options.WithMinedSet(true),
 		options.WithID(uint64(block.ID)),
 	); err != nil {
 		// An AddBlock error does not prove the block was not stored: a deadline or cancel can reach
@@ -797,15 +787,11 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
 	start = time.Now()
 
-	if !minedSet {
-		u.enqueueSetMined(block.Hash())
-	}
-
 	// No updateSubtreesDAH here. The AddBlock above writes subtrees_set and mined_set in the
 	// insert itself, so a SetBlockSubtreesSet call would re-UPDATE a row that is already true,
 	// commit on its own, clear the blockchain response cache and notify every subscriber. The
 	// one subscriber that acts on BlockSubtreesSet, the setMined worker, skips a block whose
-	// mined_set is already true; a block stored not yet mined was queued for it just above. The full-validation paths insert with subtrees_set false and
+	// mined_set is already true. The full-validation paths insert with subtrees_set false and
 	// still make the call. The quick_commit_subtrees_set_seconds histogram that timed the
 	// removed call went with it.
 
@@ -2521,6 +2507,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		subtreeIdxs    []int
 		rangeOf        []int
 		unspendableTxs []*bt.Tx
+		unspendableIdx []int
 	)
 
 	batchSize := batch.batchEnd - batch.batchStart
@@ -2547,6 +2534,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 
 			if !nets && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
 				unspendableTxs = append(unspendableTxs, tx)
+				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
 
 				continue
 			}
@@ -2626,24 +2614,58 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// the count on every retry. The count is cleared once the whole block is written: see
 	// clearNetFailures.
 
-	if existingCount > 0 {
-		quickAttemptFrom(ctx).noteFoundRecords()
+	// A record found already written means an earlier attempt or another route wrote this batch.
+	// Full validation also writes the unspendable transactions this list skips, so those that have
+	// a record are restamped too.
+	if existingCount > 0 && len(unspendableTxs) > 0 {
+		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, collectExisting); err != nil {
+			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to look up the records of %d unspendable txs", block.Hash().String(), len(unspendableTxs), err)
+		}
 	}
 
 	// Update mined info for transactions that already existed. This handles the case where a
 	// previous attempt created UTXOs with a different block ID. Chunked via the shared helper
 	// (issue 936): on a fat-batch retry every tx in the batch already exists, and a single
 	// unchunked SetMinedMulti call would overrun the aerospike client connection pool.
+	// OnLongestChain: quick validation runs only on the checkpointed chain, and the block is stored
+	// mined, so no setMined run clears the unmined mark full validation's records carry.
 	for subtreeIdx, hashes := range existingTxHashes {
 		minedBlockInfo := utxo.MinedBlockInfo{
-			BlockID:     block.ID,
-			BlockHeight: block.Height,
-			SubtreeIdx:  subtreeIdx,
+			BlockID:        block.ID,
+			BlockHeight:    block.Height,
+			SubtreeIdx:     subtreeIdx,
+			OnLongestChain: true,
 		}
 
 		if err := utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, minedBlockInfo,
 			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
 			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to update mined info for %d existing txs in subtree %d", block.Hash().String(), len(hashes), subtreeIdx, err)
+		}
+	}
+
+	return nil
+}
+
+// collectWrittenUnspendables passes each of txs that has a record to collect, with its subtree
+// index from subtreeIdxs. SetMinedMulti fails on a hash with no record, so the records are looked up
+// first.
+func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []*bt.Tx, subtreeIdxs []int, collect func(tx *bt.Tx, subtreeIdx int)) error {
+	unresolved := make([]*utxo.UnresolvedMetaData, len(txs))
+	for i, tx := range txs {
+		unresolved[i] = &utxo.UnresolvedMetaData{Hash: *tx.TxIDChainHash(), Idx: i}
+	}
+
+	if err := u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
+		return err
+	}
+
+	for _, item := range unresolved {
+		switch {
+		case item.Err == nil:
+			collect(txs[item.Idx], subtreeIdxs[item.Idx])
+		case errors.Is(item.Err, errors.ErrTxNotFound):
+		default:
+			return item.Err
 		}
 	}
 
@@ -3680,39 +3702,4 @@ func (u *BlockValidation) mustStayOnQuickValidation(block *model.Block) bool {
 // read, so the runtime refusal and the startup refusal cannot drift apart.
 func (u *BlockValidation) mustStayOnQuickValidationAt(height uint32) bool {
 	return model.NettedRouteAt(u.settings, u.utxoStore, height)
-}
-
-// quickAttemptKey is the context key of one quick-validation attempt's state (withQuickAttempt).
-type quickAttemptKey struct{}
-
-// quickAttempt is what one quick-validation attempt learns about its block while it writes it.
-type quickAttempt struct {
-	// foundRecords is set when a create of this attempt found its record already written.
-	foundRecords atomic.Bool
-}
-
-// withQuickAttempt gives ctx a fresh attempt state.
-func withQuickAttempt(ctx context.Context) context.Context {
-	return context.WithValue(ctx, quickAttemptKey{}, &quickAttempt{})
-}
-
-// quickAttemptFrom is the attempt state ctx carries, or nil, as on the heal's pass.
-func quickAttemptFrom(ctx context.Context) *quickAttempt {
-	a, _ := ctx.Value(quickAttemptKey{}).(*quickAttempt)
-
-	return a
-}
-
-// noteFoundRecords records that a create found its record already written. A nil attempt ignores it.
-func (a *quickAttempt) noteFoundRecords() {
-	if a != nil {
-		a.foundRecords.Store(true)
-	}
-}
-
-// quickAttemptFoundRecords reports whether the attempt ctx carries found a record already written.
-func quickAttemptFoundRecords(ctx context.Context) bool {
-	a := quickAttemptFrom(ctx)
-
-	return a != nil && a.foundRecords.Load()
 }

@@ -463,7 +463,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-018.** A UTXO-store call already started MUST NOT be abandoned mid-call because of a sibling failure or shutdown. No new store call may start after cancellation.
 
-**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height, and nothing is created twice. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps every existing transaction with the new ID. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
+**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height as on the longest chain, which clears an unmined mark full validation left on them, and nothing is created twice. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps every existing transaction with the new ID. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
 
 **BV-QUICK-020.** A quick-validated block SHALL be added to the Blockchain store with `subtrees_set` and `mined_set` true and its assigned ID in a single insert. It MUST NOT emit a separate `BlockSubtreesSet` notification.
 
@@ -471,7 +471,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-022.** Quick validation SHALL write each subtree file with delete-at-height = block height + the subtree retention, and MUST NOT write subtree-meta files.
 
-**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent.
+**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent. When a batch finds records already written, a skipped transaction that has a record, which full validation writes, SHALL be restamped as BV-QUICK-019 says.
 
 **BV-QUICK-024.** The service MUST refuse to start when `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true` and the node runs the Block Persister, because the Block Persister reads transactions back from the UTXO store.
 
