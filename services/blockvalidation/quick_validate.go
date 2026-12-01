@@ -856,7 +856,6 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	}
 
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
-	start = time.Now()
 
 	if lanes {
 		u.commitMinedLaneRows(ctx, block, withoutRecord, storedHere, caller)
