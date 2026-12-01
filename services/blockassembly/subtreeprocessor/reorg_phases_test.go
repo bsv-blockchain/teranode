@@ -123,6 +123,21 @@ func phaseSampleCount(t *testing.T, op, phase string) uint64 {
 	return m.GetHistogram().GetSampleCount()
 }
 
+// Most forward phases take under 10 ms, so the buckets resolve a millisecond and below, and still
+// reach the minutes a phase takes at scale.
+func TestReorgPhaseHistogram_ResolvesMillisecondsAndMinutes(t *testing.T) {
+	initPrometheusMetrics()
+
+	prometheusSubtreeProcessorReorgPhase.WithLabelValues("unittest", "buckets").Observe(0.0005)
+
+	m := &dto.Metric{}
+	require.NoError(t, prometheusSubtreeProcessorReorgPhase.WithLabelValues("unittest", "buckets").(prometheus.Histogram).Write(m))
+
+	buckets := m.GetHistogram().GetBucket()
+	require.LessOrEqual(t, buckets[0].GetUpperBound(), 0.001)
+	require.GreaterOrEqual(t, buckets[len(buckets)-1].GetUpperBound(), 600.0)
+}
+
 func TestPhaseTimer_LogsAndObservesEachPhase(t *testing.T) {
 	logger := &phaseLogger{}
 	before := phaseSampleCount(t, "unittest", "alpha")
