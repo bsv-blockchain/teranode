@@ -850,7 +850,7 @@ const (
 	missingRefused
 	// missingPassUnlessAll passes it unless the store holds none of the probed records, for a plain
 	// re-run that finishes the rows: a node may have run since and spent and pruned some of them,
-	// but a store holding none was wiped or is another one.
+	// but a store holding none cannot be told from a wiped one or another one.
 	missingPassUnlessAll
 )
 
@@ -920,7 +920,7 @@ func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile stri
 	}
 
 	if missing == missingPassUnlessAll && probed > 0 && held == 0 {
-		return errors.NewProcessingError("the UTXO store holds none of the first %d records of %s, which a completed import of this seed wrote: the store was wiped or is another one. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", probed, utxoFile)
+		return errors.NewProcessingError("the UTXO store holds none of the first %d records of %s, which a completed import of this seed wrote: the store was wiped or is another one, or a node has spent and pruned every one of them since. Either way the store cannot be checked against this seed: wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", probed, utxoFile)
 	}
 
 	return nil
