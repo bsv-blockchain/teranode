@@ -197,6 +197,18 @@ func TestGetExternalTransactionAllocatesBlobSizeOnce(t *testing.T) {
 		require.Less(t, allocated, blobSize*5/4, "decode must allocate the blob about once")
 	})
 
+	t.Run("getExternalOutpoints allocates the decode plus one re-hash serialisation", func(t *testing.T) {
+		var getErr error
+
+		allocated := allocatedBy(func() {
+			_, _, getErr = s.getExternalOutpoints(ctx, parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+		})
+		require.NoError(t, getErr)
+
+		t.Logf("blob %d bytes, getExternalOutpoints allocated %d bytes (%.2fx)", blobSize, allocated, float64(allocated)/float64(blobSize))
+		require.Less(t, allocated, blobSize*9/4, "getExternalOutpoints must allocate about twice the blob")
+	})
+
 	t.Run("getExternalTransaction allocates the decode plus one re-hash serialisation", func(t *testing.T) {
 		var (
 			tx     *bt.Tx
@@ -217,11 +229,9 @@ func TestGetExternalTransactionAllocatesBlobSizeOnce(t *testing.T) {
 	})
 }
 
-// TestGetExternalOutpointsDoesNotPinDroppedOutputs guards the one own-blob path
-// that keeps the per-script decode. getExternalOutpoints drops the inputs and
-// the unspendable outputs and the result is cached. The output it keeps here is
-// more than half the blob, so the sized decode would leave it in the arena slab,
-// where it would keep the dropped data-carrier payload alive with it.
+// TestGetExternalOutpointsDoesNotPinDroppedOutputs: the kept output is over half
+// the blob, so the sized decode leaves it in the arena; getExternalOutpoints must
+// copy it out so the dropped data-carrier payload can be collected.
 func TestGetExternalOutpointsDoesNotPinDroppedOutputs(t *testing.T) {
 	const (
 		droppedLen = 24 * mib

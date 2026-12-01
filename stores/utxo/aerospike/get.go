@@ -2033,13 +2033,30 @@ func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeig
 }
 
 func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, int, error) {
-	// get the full transaction from the external store. Not sized to the blob:
-	// this path nils the inputs and the unspendable outputs and caches the rest,
-	// and with one arena slab the surviving scripts would keep the dropped ones
-	// (a large OP_FALSE OP_RETURN payload, typically) alive with them.
-	tx, err := s.readExternalTransaction(ctx, previousTxHash, false)
+	// get the full transaction from the external store, decoded into one
+	// allocation sized to the blob rather than go-bt's incremental read, which
+	// allocates about five times a large script's size.
+	tx, err := s.readExternalTransaction(ctx, previousTxHash, true)
 	if err != nil {
 		return nil, 0, err
+	}
+
+	// The sized decode leaves in its arena only a script at least half the blob
+	// long (decodeOwnTxBlob). The scripts' total is at most the blob length, so a
+	// kept script at least half that total is copied out below: otherwise it would
+	// keep the arena, and the dropped scripts in it, alive.
+	scriptBytes := 0
+
+	for _, input := range tx.Inputs {
+		if input != nil {
+			scriptBytes += scriptLen(input.UnlockingScript) + scriptLen(input.PreviousTxScript)
+		}
+	}
+
+	for _, output := range tx.Outputs {
+		if output != nil {
+			scriptBytes += scriptLen(output.LockingScript)
+		}
 	}
 
 	// remove inputs, don't need them for outpoints
@@ -2057,6 +2074,11 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 		if output != nil && output.LockingScript != nil {
 			if utxo.ShouldStoreOutputAsUTXO(output, creationHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
 				numberOfActiveOutputs++
+
+				if 2*len(*output.LockingScript) >= scriptBytes {
+					detached := bscript.Script(bytes.Clone(*output.LockingScript))
+					output.LockingScript = &detached
+				}
 			} else {
 				tx.Outputs[i] = nil
 			}
@@ -2409,8 +2431,8 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 // ones) allocates the blob plus a copy of its scripts, but only the copies stay
 // resident. For a fan-out the per-script read was already exact, so there the
 // sized decode allocates more than it did, transiently.
-// Callers that drop some of the large scripts and keep the rest must still not
-// use this path; see getExternalOutpoints.
+// A caller that drops some scripts and keeps a large one must copy the large one
+// out, or it keeps the dropped bytes alive; see getExternalOutpoints.
 func decodeOwnTxBlob(tx *bt.Tx, r io.Reader, blobLen int, blobLenKnown bool) error {
 	if !blobLenKnown || blobLen <= 0 || blobLen > bt.MaxArenaAlloc {
 		_, err := tx.ReadFrom(r)
@@ -2447,6 +2469,15 @@ func detachSmallScript(s *bscript.Script, blobLen int) *bscript.Script {
 	detached := bscript.Script(bytes.Clone(*s))
 
 	return &detached
+}
+
+// scriptLen is the length of s, or 0 for a nil script.
+func scriptLen(s *bscript.Script) int {
+	if s == nil {
+		return 0
+	}
+
+	return len(*s)
 }
 
 // remainingBlobBytes returns how many bytes r has left to read, when r can say.
