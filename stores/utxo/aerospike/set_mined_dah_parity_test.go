@@ -472,6 +472,7 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		laterPageWrite    bool // a newer master version writes the page, and locks it, between the two calls
 		nextBlock         bool // the second call mines the next block instead of repeating the first
 		wipedAtVersion    bool // a writer with no version clears the page's DAH at the master's version, as SetLocked(true) does
+		pageWithoutDAH    bool // the page starts with no DAH, as a lock or a failed first stamp leaves it
 		wantChildDAH      dahValue
 	}{
 		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, wantChildDAH: dahParityFresh},
@@ -479,6 +480,7 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		{name: "a later page write is kept and the page still unlocked", spent: 4, spentExtra: 1, laterPageWrite: true, wantChildDAH: dahParityFixed(laterDAH)},
 		{name: "the next block repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: func(r int) *int { return dahParityInt(r + 1) }},
 		{name: "a page cleared at the master's version is left cleared", spent: 4, spentExtra: 1, wipedAtVersion: true, wantChildDAH: dahParityAbsent},
+		{name: "a page with no DAH is not given one", spent: 4, spentExtra: 1, pageWithoutDAH: true, wantChildDAH: dahParityAbsent},
 	}
 
 	forEachSetMinedPath(t, func(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, retention int) {
@@ -501,7 +503,12 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 					aerospike.NewBin(fields.UnminedSince.String(), nil),
 					aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH),
 				))
-				require.NoError(t, client.PutBins(nil, k1, aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH)))
+				pageDAHBin := aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH)
+				if c.pageWithoutDAH {
+					pageDAHBin = aerospike.NewBin(fields.DeleteAtHeight.String(), nil)
+				}
+
+				require.NoError(t, client.PutBins(nil, k1, pageDAHBin))
 
 				childDAH := func() *int {
 					rec, gErr := client.Get(nil, k1)
@@ -526,7 +533,12 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 
 				_, mineErr := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, minedBlockInfo)
 				require.Error(t, mineErr, "the failed page write must fail the first call")
-				require.Equal(t, dahParityShow(dahParityInt(staleDAH)), dahParityShow(childDAH()), "the page keeps its stale DAH after the failed write")
+				wantBefore := dahParityInt(staleDAH)
+				if c.pageWithoutDAH {
+					wantBefore = nil
+				}
+
+				require.Equal(t, dahParityShow(wantBefore), dahParityShow(childDAH()), "the page keeps its DAH after the failed write")
 
 				store.SetBatchOperateFn(nil)
 

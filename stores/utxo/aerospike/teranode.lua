@@ -984,9 +984,9 @@ function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blo
         end
 
         -- Report the master's deleteAtHeight and its version on every mine, not only on a DAH
-        -- signal. With retention on, the client copies them to the extra records in the lock-clear
-        -- write, so an extra record a failed copy left at an older version is updated by a later
-        -- mine, a repeat of the same block included.
+        -- signal. With retention on, the client uses them in its lock-clear write to repair an extra
+        -- record whose earlier page write failed, on any later mine, a repeat of the same block
+        -- included.
         if rec[BIN_EXTERNAL] then
             reportPageState(response, rec)
         end
@@ -1527,7 +1527,7 @@ end
 -- \__ \  __/ |_| |__| (_) | (__|   <  __/ (_| |
 -- |___/\___|\__|_____\___/ \___|_|\_\___|\__,_|
 --
-function setLocked(rec, setValue, pageVersion)
+function setLocked(rec, setValue)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1545,16 +1545,6 @@ function setLocked(rec, setValue, pageVersion)
     -- Remove any existing deleteAtHeight when locking
     if setValue and rec[BIN_DELETE_AT_HEIGHT] then
         assignDeleteAtHeight(rec, nil)
-    end
-
-    -- A pagination record locked with its master's version (pageVersion) also takes that version in
-    -- the same write, unless it holds a newer one, so a page write computed from the master before
-    -- the lock is refused from now on.
-    if setValue and pageVersion and rec[BIN_TOTAL_EXTRA_RECS] == nil then
-        local current = rec[BIN_DAH_VERSION]
-        if current == nil or current < pageVersion then
-            rec[BIN_DAH_VERSION] = pageVersion
-        end
     end
 
     aerospike:update(rec)

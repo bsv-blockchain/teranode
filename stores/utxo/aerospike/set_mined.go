@@ -352,10 +352,6 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	// highest mined height, so the master's reported DAH is used when present.
 	dahHeight, dahEnabled := s.deleteAtHeightFor(minedBlockInfo.BlockHeight)
 
-	// The DAH rides the lock-clear write only with retention on and where the lock gives pages a
-	// version (see lockVersionsPages); otherwise the signal-driven write carries it.
-	copyInLockClear := dahEnabled && s.lockVersionsPages()
-
 	// Reuse a single LuaMapResponse across all per-record parses in this batch.
 	// The struct's fields (status, signal, BlockIDs cap, Errors map buckets) are
 	// preserved across iterations via Reset, eliminating per-record allocation.
@@ -381,9 +377,9 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			// UDF itself). childCount == totalExtraRecs is surfaced by setMined on a
 			// mine; UnsetMined never reaches here as a clear (childCount only on mine).
 			//
-			// The same write copies the master's DAH to the extra records (see pageDAH).
+			// The same write repairs the extra records' DAH from the master's (see pageDAH).
 			if res != nil && hashes[idx] != nil && !minedBlockInfo.UnsetMined && res.ChildCount > 0 {
-				work.items = append(work.items, mineLockClearItem(hashes[idx], res, copyInLockClear))
+				work.items = append(work.items, mineLockClearItem(hashes[idx], res, dahEnabled))
 			}
 		}
 
@@ -417,20 +413,30 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			switch res.Signal {
 			case LuaSignalAllSpent:
 				extraRecords = append(extraRecords, hashes[idx])
-			case LuaSignalDAHSet, LuaSignalDAHUnset:
+			case LuaSignalDAHSet:
+				// Only set DAH if retention is configured
+				if dahEnabled {
+					childDAHHeight := dahHeight
+					if reported, ok := reportedDeleteAtHeight(res); ok {
+						childDAHHeight = reported
+					}
+
+					childDAH.addSet(hashes[idx], res.ChildCount, childDAHHeight, reportedDAHVersion(res))
+					// External store DAH is disabled - lifecycle managed by pruner service
+				}
+			case LuaSignalDAHUnset:
+				childDAH.addUnset(hashes[idx], res.ChildCount, reportedDAHVersion(res))
 				// External store DAH is disabled - lifecycle managed by pruner service
-				queueSeparateChildDAH(&childDAH, hashes[idx], res, minedBlockInfo.UnsetMined || !copyInLockClear, dahEnabled, dahHeight)
 			}
 		}
 	}
 
 	prometheusTxMetaAerospikeMapSetMinedBatchN.Add(float64(okUpdates))
 
-	// Execute aggregated follow-ups in batches: the spent-extra-records increment, and the
-	// child-record DAH of an unmine or of a reply with no version (a mine whose reply carries a
-	// version copies the DAH in the lock-clear write instead, see pageDAH).
-	// These run BEFORE the sibling-error return below: the records that did succeed are already
-	// updated, and a retry of the same block finds nothing to change and queues neither.
+	// Execute aggregated follow-ups in batches. These run BEFORE the sibling-error return
+	// below: the records that did succeed have already been mined, and a retry would hit the
+	// "block already present" no-op and queue none of them. On such a retry only the lock-clear
+	// write's repair (see pageDAH) brings a failed child-record DAH back in line.
 	var postErr error
 
 	if len(extraRecords) > 0 {
@@ -550,12 +556,12 @@ type lockClearItem struct {
 	dah        pageDAH
 }
 
-// pageDAH is the master's delete-at height that the lock-clear write also copies to each extra
-// record, with retention on. When the mine's reply or read gives the master's current DAH and
-// version, the copy updates each extra record that holds no version or an older one. So the next
-// such mine of the transaction, a repeat of the same block included, repairs a record that a failed
-// copy left with no version or an older one. It does not repair a record already at the master's
-// version (see ops).
+// pageDAH is the master's delete-at height that the lock-clear write every mine makes to each extra
+// record uses to repair that record. The signal-driven page write (applyChildDAHFollowUps) still sets
+// and clears the extra records' DAH when the master's changes; this repair only brings back in line a
+// record whose earlier page write failed, which a retry of the same block would otherwise never redo.
+// It may clear a record's DAH or change one the record already has, never give a DAH to a record that
+// has none (see ops).
 type pageDAH struct {
 	carry   bool   // write the DAH at all; false leaves the extra records' DAH as it is
 	height  uint32 // 0 clears the DAH
@@ -577,55 +583,19 @@ func masterPageDAH(external bool, dah *uint32, version dahVersion) pageDAH {
 }
 
 // mineLockClearItem builds the lock-clear item of a mined transaction from its setMined reply, with
-// the reply's page DAH when copyInLockClear is set.
-func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, copyInLockClear bool) lockClearItem {
+// the reply's page DAH when retention is on.
+func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, dahEnabled bool) lockClearItem {
 	item := lockClearItem{txID: txID, childCount: res.ChildCount}
-	if copyInLockClear {
+	if dahEnabled {
 		item.dah = luaPageDAH(res)
 	}
 
 	return item
 }
 
-// lockVersionsPages reports whether SetLocked(true) gives each pagination record its master's
-// version in the same write as the DAH clear, which the Lua setLocked does and the native sub-op does
-// not yet. Only then may a mine copy the DAH in its lock-clear write: without it a copy computed
-// before a concurrent lock, and delayed past it, could restore a DAH the lock cleared, and nothing
-// would clear it again. Elsewhere the DAH takes the signal-driven write, as before.
-func (s *Store) lockVersionsPages() bool {
-	return !s.useNativeForSubOp(subOpSetLocked)
-}
-
-// queueSeparateChildDAH queues the separate page write for a setMined reply's DAH signal. A mine whose
-// reply carries the master's version copies the DAH in its lock-clear write instead (see pageDAH),
-// unless separate is set: an unmine, which makes no lock-clear write, or a store whose lock gives
-// pages no version (see lockVersionsPages). Those, and a reply with no version (a native-op server
-// that reports none), use the separate write, with its retry. A DAH set needs retention on, and
-// takes the master's reported stamp, else dahHeight.
-func queueSeparateChildDAH(f *childDAHFollowUps, txID *chainhash.Hash, res *LuaMapResponse, separate, dahEnabled bool, dahHeight uint32) {
-	if !separate && res.HasDAHVersion {
-		return
-	}
-
-	if res.Signal == LuaSignalDAHUnset {
-		f.addUnset(txID, res.ChildCount, reportedDAHVersion(res))
-		return
-	}
-
-	if !dahEnabled {
-		return
-	}
-
-	if reported, ok := reportedDeleteAtHeight(res); ok {
-		dahHeight = reported
-	}
-
-	f.addSet(txID, res.ChildCount, dahHeight, reportedDAHVersion(res))
-}
-
 // luaPageDAH builds the pageDAH of a setMined reply. The Lua package reports the master's DAH and
-// version on every mine of an external master with extra records. A reply with no version leaves the
-// extra records to the separate signal-driven write (see processBatchResultsForSetMined).
+// version on every mine of an external master with extra records. A reply with no version (a
+// native-op server that reports none) repairs nothing.
 func luaPageDAH(res *LuaMapResponse) pageDAH {
 	if !res.HasDAHVersion {
 		return pageDAH{}
@@ -636,12 +606,13 @@ func luaPageDAH(res *LuaMapResponse) pageDAH {
 	return pageDAH{carry: true, height: height, version: res.DAHVersion}
 }
 
-// ops returns the operations that copy the DAH to one extra record. Each operation is conditional on
-// the record holding no version or a lower one, so an older master state cannot overwrite a newer
-// one, and the rest of the write (the lock clear) still runs. A record at the same version is left
-// alone: SetLocked(true) clears a record's DAH without advancing its version, so rewriting it from a
-// stale read could restore a DAH the lock has just removed. The DAH operation comes first, so it
-// reads the record's version before the second operation sets it.
+// ops returns the operations that repair one extra record's DAH. Both are conditional on the record
+// holding no version or a lower one, so an older master state cannot overwrite a newer one, and the
+// rest of the write (the lock clear) still runs. A DAH is written only over one the record already
+// has: SetLocked(true) clears every record's DAH, whether it runs as Lua or as the native sub-op, and
+// a repair computed before the lock must not put one back, since the pruner would then delete the
+// record under a locked master. A clear is always allowed. The DAH operation comes first, so the
+// version operation sees whether it was allowed and does not advance a record it skipped.
 func (d pageDAH) ops() []*aerospike.Operation {
 	if !d.carry {
 		return nil
@@ -654,14 +625,15 @@ func (d pageDAH) ops() []*aerospike.Operation {
 		aerospike.ExpBoolVal(true),
 	)
 
-	dahValue := aerospike.ExpNilValue()
+	allowed, dahValue := older, aerospike.ExpNilValue()
 	if d.height > 0 {
+		allowed = aerospike.ExpAnd(older, aerospike.ExpBinExists(dahBin))
 		dahValue = aerospike.ExpIntVal(int64(d.height))
 	}
 
 	return []*aerospike.Operation{
-		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(older, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
-		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(older, aerospike.ExpIntVal(d.version), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(allowed, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(allowed, aerospike.ExpIntVal(d.version), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
 	}
 }
 
@@ -759,7 +731,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 		return nil, errors.NewStorageError("[readExtraRecordCounts] failed to read the extra record count of %d txs", len(ids), err)
 	}
 
-	return extraRecordItems(records, ids, s.settings.GetUtxoStoreSpentDeleteRetention() > 0 && s.lockVersionsPages())
+	return extraRecordItems(records, ids, s.settings.GetUtxoStoreSpentDeleteRetention() > 0)
 }
 
 // extraRecordItems turns the batch read of readExtraRecordCounts into one

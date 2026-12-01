@@ -9,7 +9,6 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
@@ -239,73 +238,4 @@ func TestSetLockedBatch_ChildRecordFailure(t *testing.T) {
 	require.Contains(t, bad.result.Error(), "pagination child record 1", "the failing pagination record is named")
 
 	require.NoError(t, good.result, "sibling with all children OK is unaffected")
-}
-
-// TestLockChildArgs pins that only a lock on the Lua path passes the master's DAH version to each
-// pagination record: an unlock, a reply with no version and the native sub-op get setValue alone.
-func TestLockChildArgs(t *testing.T) {
-	s := newTestStoreForGet(t)
-	versioned := &LuaMapResponse{DAHVersion: 4, HasDAHVersion: true}
-
-	require.Equal(t, []any{true, int64(4)}, s.lockChildArgs(true, versioned))
-	require.Equal(t, []any{true}, s.lockChildArgs(true, &LuaMapResponse{}), "a reply with no version")
-	require.Equal(t, []any{false}, s.lockChildArgs(false, versioned), "an unlock")
-
-	s.useNativeTeranodeOps.Store(true)
-	require.True(t, s.useNativeForSubOp(subOpSetLocked))
-	require.Equal(t, []any{true}, s.lockChildArgs(true, versioned), "the native sub-op takes no version")
-}
-
-// TestLockedPageRefusesAStaleMineCopy locks a paginated tx whose page holds an older DAH version than
-// its master, as a failed copy leaves it, with the lock's versioned page clear held back. A mine copy
-// computed from the master before the lock must not restore the page's DAH.
-func TestLockedPageRefusesAStaleMineCopy(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping Aerospike integration test in short mode")
-	}
-
-	ctx := context.Background()
-	store, client := setupStoreForLockTest(t)
-	store.utxoBatchSize = 4
-
-	tx := txWithOutputs(t, 6)
-	_, err := store.Create(ctx, tx, 100)
-	require.NoError(t, err)
-
-	hash := tx.TxIDChainHash()
-	master, page := recordKey(t, store, hash, 0), recordKey(t, store, hash, 1)
-
-	require.NoError(t, client.PutBins(nil, master,
-		aerospike.NewBin(fields.External.String(), true),
-		aerospike.NewBin(fields.DeleteAtHeight.String(), 5000),
-		aerospike.NewBin(fields.DAHVersion.String(), 3),
-	))
-	require.NoError(t, client.PutBins(nil, page,
-		aerospike.NewBin(fields.DeleteAtHeight.String(), 5000),
-		aerospike.NewBin(fields.DAHVersion.String(), 2),
-	))
-
-	// Hold back the lock's versioned page clear, so only the per-record setLocked guards the page.
-	store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-		for _, r := range records {
-			if _, isWrite := r.(*aerospike.BatchWrite); !isWrite {
-				return client.BatchOperate(policy, records)
-			}
-		}
-
-		return nil
-	}
-	t.Cleanup(func() { store.batchOperateFn = nil })
-
-	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*hash}, true))
-
-	store.batchOperateFn = nil
-
-	stale := pageDAH{carry: true, height: 5000, version: 3}
-	require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: hash, childCount: 1, dah: stale}}))
-
-	rec, err := client.Get(nil, page)
-	require.NoError(t, err)
-	require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "the stale copy must not restore the page's DAH")
-	require.Equal(t, 4, rec.Bins[fields.DAHVersion.String()], "the lock gave the page the master's version")
 }
