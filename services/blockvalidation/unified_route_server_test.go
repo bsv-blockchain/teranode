@@ -705,8 +705,9 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
 		// Legacy sends a new copy with no id, so the store is refused and quick validation finishes it.
 		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
-		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not stored.
-		{name: "a fresh copy with no header proof: the invalid verdict is refused too", headerProven: false, freshCopy: true},
+		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not
+		// stored; with no header proof the block waits for one rather than going to quick validation.
+		{name: "a fresh copy with no header proof: the invalid verdict is refused and not finished here", headerProven: false, freshCopy: true},
 		// Only legacy's copy is handed to quick validation; a peer's copy gets the refusal back.
 		{name: "a fresh copy from a peer: refused and not finished here", headerProven: true, freshCopy: true, baseURL: "http://peer:8000"},
 	} {
@@ -763,13 +764,14 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 			published := producer.publishCalled
 			producer.Unlock()
 
-			if tc.baseURL != "" {
+			if tc.freshCopy && (tc.baseURL != "" || !tc.headerProven) {
 				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
 				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks(), "only full validation's refused store")
+				require.False(t, published, "a refused invalid store announces nothing")
 
 				exists, existsErr := us.client.GetBlockExists(ctx, block.Hash())
 				require.NoError(t, existsErr)
-				require.False(t, exists, "a peer's copy is not finished by quick validation")
+				require.False(t, exists, "only legacy's header-proven copy is finished by quick validation")
 
 				return
 			}
