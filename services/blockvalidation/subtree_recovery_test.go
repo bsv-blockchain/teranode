@@ -264,19 +264,59 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 // TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt pins that a failed setMined attempt extends
 // its block's subtree files, extend-only, to a retention past the best height, so the retry still
-// finds them; a block marked at the first attempt extends nothing.
+// finds them; on real stores a permanent file stays permanent, and a marked block extends nothing.
 func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		failing bool
+		name      string
+		failing   bool
+		realStore bool
+		permanent bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
 		{name: "a marked block extends nothing"},
+		{name: "on real stores the data file's deletion moves past the best height", failing: true, realStore: true},
+		{name: "on real stores a permanent file stays permanent", failing: true, realStore: true, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := newSetMinedFixture(t, 4, 0)
 			subtreeHash := f.subtree.RootHash()
+			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+
+			// The best height is well past the block's, as on a node that kept syncing.
+			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: 500}
+
+			if tt.realStore {
+				// A file store over a real blockchain SQL store, holding only the subtree data: the
+				// missing subtree list fails the attempt.
+				fileStore, deletions := realSubtreeStore(t, f)
+
+				data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
+				require.NoError(t, err)
+				require.NoError(t, fileStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, data, options.WithDeleteAt(f.block.Height+1)))
+
+				if tt.permanent {
+					require.NoError(t, fileStore.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, 0))
+				}
+
+				f.bv.subtreeStore = fileStore
+
+				require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+
+				scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+				require.NoError(t, err)
+
+				if tt.permanent {
+					require.Empty(t, scheduled, "a permanent file stays permanent")
+
+					return
+				}
+
+				require.Len(t, scheduled, 1)
+				require.Equal(t, 500+retention, scheduled[0].DeleteAtHeight)
+
+				return
+			}
 
 			// With no peer to fetch it from, a missing subtree list fails the attempt.
 			if tt.failing {
@@ -285,9 +325,6 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 
 			recording := &setDAHRecordingStore{Store: f.subtreeStore}
 			f.bv.subtreeStore = recording
-
-			// The best height is well past the block's, as on a node that kept syncing.
-			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: 500}
 
 			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
 
@@ -300,7 +337,7 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 
 			require.Error(t, err)
 
-			want := 500 + f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+			want := 500 + retention
 			require.ElementsMatch(t, []setDAHCall{
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
@@ -310,56 +347,25 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 	}
 }
 
-// TestSetTxMinedStatus_FailedAttemptKeepsFilesOnRealStores runs the extension through a file store
-// over a real blockchain SQL store: a failed attempt moves the subtree data's deletion a retention
-// past the best height, and a file the block persister made permanent stays permanent.
-func TestSetTxMinedStatus_FailedAttemptKeepsFilesOnRealStores(t *testing.T) {
-	for _, permanent := range []bool{false, true} {
-		t.Run(fmt.Sprintf("permanent=%t", permanent), func(t *testing.T) {
-			ctx := context.Background()
-			f := newSetMinedFixture(t, 4, 0)
-			subtreeHash := f.subtree.RootHash()
+// realSubtreeStore returns a file store whose deletions are scheduled in a real blockchain SQL store,
+// and that SQL store.
+func realSubtreeStore(t *testing.T, f *setMinedFixture) (blob.Store, *blockchainsql.SQL) {
+	t.Helper()
 
-			sqlURL, err := url.Parse("sqlitememory:///")
-			require.NoError(t, err)
+	sqlURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
 
-			deletions, err := blockchainsql.New(f.bv.logger, sqlURL, f.bv.settings)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = deletions.Close(context.Background()) })
+	deletions, err := blockchainsql.New(f.bv.logger, sqlURL, f.bv.settings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = deletions.Close(context.Background()) })
 
-			blobURL, err := url.Parse("file://" + t.TempDir())
-			require.NoError(t, err)
+	blobURL, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
 
-			fileStore, err := blobfile.New(f.bv.logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
-			require.NoError(t, err)
+	fileStore, err := blobfile.New(f.bv.logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
+	require.NoError(t, err)
 
-			// Only the subtree data is copied over; the missing subtree list fails the attempt.
-			data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
-			require.NoError(t, err)
-			require.NoError(t, fileStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, data, options.WithDeleteAt(f.block.Height+1)))
-
-			if permanent {
-				require.NoError(t, fileStore.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData, 0))
-			}
-
-			f.bv.subtreeStore = fileStore
-			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: 500}
-
-			require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
-
-			scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
-			require.NoError(t, err)
-
-			if permanent {
-				require.Empty(t, scheduled, "a permanent file stays permanent")
-
-				return
-			}
-
-			require.Len(t, scheduled, 1)
-			require.Equal(t, 500+f.bv.settings.GetSubtreeValidationBlockHeightRetention(), scheduled[0].DeleteAtHeight)
-		})
-	}
+	return fileStore, deletions
 }
 
 // sqlScheduler schedules blob deletions in a blockchain SQL store, as the blockchain service does.
