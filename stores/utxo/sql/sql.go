@@ -6696,10 +6696,10 @@ func addLaneColumnSQL(c sqlLaneColumn) string {
 }
 
 // laneColumnMigrationLimit is how long an open keeps retrying a refused table lock: once across
-// all its column migrations together, and once for each missing index. It bounds the retries of
-// the lock request, not the time an index build takes once its lock is granted. It only matters
-// when a column or index is missing, beside a process that keeps a transaction open on its table
-// for all of this time.
+// the lane columns and spending_height together, once across the two conflict columns, and once
+// for each missing index. It bounds the retries of the lock request, not the time an index build
+// takes once its lock is granted. It only matters when a column or index is missing, beside a
+// process that keeps a transaction open on its table for all of this time.
 var laneColumnMigrationLimit = 5 * time.Minute
 
 // addLanePositionColumn adds every lane column, under one deadline limit from now. For each, when
@@ -6994,8 +6994,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not add preserve_until column to transactions table - [%+v]", err)
 	}
 
-	// One deadline bounds every column migration of this open: the lane columns, spending_height
-	// and the conflict columns together.
+	// One deadline bounds the lane columns and spending_height together.
 	migrationDeadline := time.Now().Add(laneColumnMigrationLimit)
 
 	if err := addLanePositionColumn(db, time.Until(migrationDeadline)); err != nil {
@@ -7075,12 +7074,16 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create conflict_intents table - [%+v]", err)
 	}
 
-	if err := addLaneColumn(db, conflictOwnerColumn, migrationDeadline); err != nil {
+	// The conflict columns get their own deadline: the index build above can take longer than the
+	// whole limit once its lock is granted.
+	conflictColumnDeadline := time.Now().Add(laneColumnMigrationLimit)
+
+	if err := addLaneColumn(db, conflictOwnerColumn, conflictColumnDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not add conflict_owner column to transactions table", err)
 	}
 
-	if err := addLaneColumn(db, conflictRecoveryColumn, migrationDeadline); err != nil {
+	if err := addLaneColumn(db, conflictRecoveryColumn, conflictColumnDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not add recovery column to conflict_intents table", err)
 	}
