@@ -370,10 +370,9 @@ func dahParityCreatePaginatedTx(ctx context.Context, t *testing.T, store *terano
 	return tx.TxIDChainHash()
 }
 
-// TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a batch where one tx's DAH must be
-// set, another's cleared, and a third does not exist. The missing tx makes the call return an
-// error, but the other two must still have their child (pagination record) DAH copied by that
-// same call, before the error is returned.
+// TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a set, a clear and a missing tx in one batch:
+// the error for the missing tx must not stop the other two's child-record DAH writes. The set child
+// starts with no DAH, which only the signal-driven write gives it, never the lock-clear repair.
 func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 	t.Parallel()
 
@@ -388,7 +387,7 @@ func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 		clearHash := dahParityCreatePaginatedTx(ctx, t, store, 1)
 		missing := chainhash.HashH([]byte("missing"))
 
-		force := func(hash *chainhash.Hash, spent, spentExtra int) {
+		force := func(hash *chainhash.Hash, spent, spentExtra int, childDAH any) {
 			k0, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
 			require.NoError(t, err)
 			k1, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
@@ -401,11 +400,11 @@ func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 				aerospike.NewBin(fields.UnminedSince.String(), nil),
 				aerospike.NewBin(fields.DeleteAtHeight.String(), 5),
 			))
-			require.NoError(t, client.PutBins(nil, k1, aerospike.NewBin(fields.DeleteAtHeight.String(), 5)))
+			require.NoError(t, client.PutBins(nil, k1, aerospike.NewBin(fields.DeleteAtHeight.String(), childDAH)))
 		}
 
-		force(setHash, 4, 1)   // eligible, lower DAH -> bumped, child must follow
-		force(clearHash, 1, 0) // not eligible -> cleared, child must follow
+		force(setHash, 4, 1, nil) // eligible, lower DAH -> bumped, child must follow
+		force(clearHash, 1, 0, 5) // not eligible -> cleared, child must follow
 
 		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{setHash, &missing, clearHash}, utxo.MinedBlockInfo{
 			BlockID: 100, BlockHeight: minedHeight, OnLongestChain: true,
