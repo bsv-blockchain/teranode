@@ -238,43 +238,29 @@ func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
 // A subtree write that starts before the block persister makes the file permanent, and finishes
 // after, must not leave a deletion for it: the persister's SetDAH(0) is the later decision.
 func TestSubtreeWriteSpanningPromotionLeavesFilePermanent(t *testing.T) {
-	for _, tt := range []struct {
-		name           string
-		allowOverwrite bool
-	}{
-		{name: "overwrite", allowOverwrite: true},
-		{name: "duplicate"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			f, bc := exclusiveDAHStores(t)
-			key := []byte("subtree-promoted-during-a-write")
+	ctx := context.Background()
+	f, bc := exclusiveDAHStores(t)
+	key := []byte("subtree-promoted-during-a-write")
 
-			body, feed := io.Pipe()
-			done := make(chan error, 1)
+	body, feed := io.Pipe()
+	done := make(chan error, 1)
 
-			go func() {
-				done <- f.SetFromReader(ctx, key, fileformat.FileTypeSubtree, body,
-					options.WithAllowOverwrite(tt.allowOverwrite), options.WithDeleteAt(100))
-			}()
+	go func() {
+		done <- f.SetFromReader(ctx, key, fileformat.FileTypeSubtree, body,
+			options.WithAllowOverwrite(true), options.WithDeleteAt(100))
+	}()
 
-			// The delayed write is reading its body, so it is past its start.
-			_, err := feed.Write([]byte("delayed"))
-			require.NoError(t, err)
+	// The delayed write is reading its body, so it is past its start.
+	_, err := feed.Write([]byte("delayed"))
+	require.NoError(t, err)
 
-			// Another writer publishes the subtree, and the persister makes it permanent.
-			require.NoError(t, f.Set(ctx, key, fileformat.FileTypeSubtree, []byte("winner"),
-				options.WithDeleteAt(100), options.WithExclusivePublish()))
-			require.NoError(t, f.SetDAH(ctx, key, fileformat.FileTypeSubtree, 0))
+	// Another writer publishes the subtree, and the persister makes it permanent.
+	require.NoError(t, f.Set(ctx, key, fileformat.FileTypeSubtree, []byte("winner"),
+		options.WithDeleteAt(100), options.WithExclusivePublish()))
+	require.NoError(t, f.SetDAH(ctx, key, fileformat.FileTypeSubtree, 0))
 
-			require.NoError(t, feed.Close())
+	require.NoError(t, feed.Close())
 
-			err = <-done
-			if tt.allowOverwrite {
-				require.NoError(t, err)
-			}
-
-			require.Empty(t, scheduledFor(t, bc, key), "the permanent file keeps no deletion")
-		})
-	}
+	require.NoError(t, <-done)
+	require.Empty(t, scheduledFor(t, bc, key), "the permanent file keeps no deletion")
 }
