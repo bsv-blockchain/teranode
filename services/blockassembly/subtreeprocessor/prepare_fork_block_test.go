@@ -576,6 +576,37 @@ func TestPrepareForkBlock_HintWithTheRealListReplacesAnUnboundOne(t *testing.T) 
 	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
 }
 
+// Hints for one block hash with other subtree lists do not each start a bind: one runs at a time, and
+// the last list heard is the next one bound.
+func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
+	f := newForkFixture(t)
+	doctored := f.withSubtrees(t, f.subtrees[0].RootHash(), f.spare.RootHash())
+
+	f.gated.hold()
+	f.stp.PrepareBlock(doctored) // in the slot, its bind waiting on the store
+
+	for i := 0; i < 50; i++ {
+		bogus := chainhash.HashH([]byte(fmt.Sprintf("bogus-%d", i)))
+		f.stp.PrepareBlock(f.withSubtrees(t, f.subtrees[0].RootHash(), &bogus))
+	}
+
+	f.stp.PrepareBlock(f.block)
+
+	// the slot's bind and one replacement bind have each read once and wait at the gate
+	require.Eventually(t, func() bool { return f.gated.reads.Load() >= 2 }, 10*time.Second, time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, int32(2), f.gated.reads.Load(), "one replacement bind at a time")
+
+	f.gated.release()
+
+	// the last list heard is the real one, and it is prepared
+	require.Eventually(t, func() bool {
+		e := forkEntries(f.stp)
+		return len(e) == 1 && sameSubtrees(e[0].subtrees[0], f.block.Subtrees)
+	}, 10*time.Second, 5*time.Millisecond)
+	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
+}
+
 // The child keeps the competitor's set for the first-winner mask only if the child's set and the
 // competitor's both fit. The child's own gate has passed by then.
 func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.T) {

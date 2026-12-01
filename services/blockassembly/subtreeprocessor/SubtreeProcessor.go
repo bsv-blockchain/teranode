@@ -441,6 +441,9 @@ type SubtreeProcessor struct {
 	// preparedFork holds the sets of the blocks that would win a one-back fork reorg (a
 	// competitor of the tip, and the competitor with its child), guarded by preparedMu
 	preparedFork []*forkPrepared
+	// forkBinding has an entry for each block hash with a bind of another subtree list running: the
+	// candidate to bind next, or nil. Guarded by preparedMu.
+	forkBinding map[chainhash.Hash]*model.Block
 
 	// subtreeStore provides persistent storage for subtrees
 	subtreeStore blob.Store

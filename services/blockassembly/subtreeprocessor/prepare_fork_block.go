@@ -93,9 +93,19 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 	stp.dropStaleForkLocked(tipHash)
 
 	if stp.replaceForkWithOtherListLocked(hash, subtrees, bound) {
+		// one bind runs for a hash at a time, and the last list heard is the next to be bound: a flood
+		// of hints for one hash costs neither goroutines nor store reads
+		if stp.forkBinding == nil {
+			stp.forkBinding = make(map[chainhash.Hash]*model.Block)
+		}
+
+		_, running := stp.forkBinding[hash]
+		stp.forkBinding[hash] = block
 		stp.preparedMu.Unlock()
 
-		go stp.bindThenPrepareFork(block)
+		if !running {
+			go stp.bindThenPrepareFork(hash)
+		}
 
 		return
 	}
@@ -223,15 +233,30 @@ func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash,
 	return false
 }
 
-// bindThenPrepareFork prepares a block whose list is another than the one prepared for its hash,
-// once the list is bound to the header.
-func (stp *SubtreeProcessor) bindThenPrepareFork(block *model.Block) {
-	if _, err := stp.bindPreparedBlock(context.Background(), block); err != nil {
-		stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
-		return
-	}
+// bindThenPrepareFork binds the candidates for hash, one after another, and prepares each that binds:
+// a list other than the one prepared for the block is used once it is bound to the header.
+func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
+	for {
+		stp.preparedMu.Lock()
 
-	stp.startForkBlock(block, true)
+		block := stp.forkBinding[hash]
+		if block == nil {
+			delete(stp.forkBinding, hash)
+			stp.preparedMu.Unlock()
+
+			return
+		}
+
+		stp.forkBinding[hash] = nil
+		stp.preparedMu.Unlock()
+
+		if _, err := stp.bindPreparedBlock(context.Background(), block); err != nil {
+			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
+			continue
+		}
+
+		stp.startForkBlock(block, true)
+	}
 }
 
 // runForkPrepare binds the block, checks the memory gate and builds the set of e, over the blocks of
