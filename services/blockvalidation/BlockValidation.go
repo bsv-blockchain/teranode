@@ -3566,8 +3566,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 //
 // The store refuses the record when the block carries no id and an id reservation for it is held,
 // since the verdict may come from what a cut quick validation left; a block that
-// carries the id is stored under it. The refusal is returned and no invalid notification is sent,
-// so the caller returns it in place of its verdict and the block is retried.
+// carries the id is stored under it. A failed store is returned without an invalid
+// notification, so the caller retries the block rather than returning an invalid verdict.
 func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
@@ -3588,6 +3588,7 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 		return errors.NewServiceError("[ValidateBlock][%s] not storing the invalid verdict: an id reservation for this block is held", block.Hash().String(), storeErr)
 	} else if storeErr != nil {
 		u.logger.Errorf("[ValidateBlock][%s] failed to store invalid block: %v", block.Hash().String(), storeErr)
+		return errors.NewServiceError("[ValidateBlock][%s] failed to store invalid block", block.Hash().String(), storeErr)
 	} else {
 		// Update cache to reflect that block exists
 		if cacheErr := u.SetBlockExists(block.Header.Hash()); cacheErr != nil {

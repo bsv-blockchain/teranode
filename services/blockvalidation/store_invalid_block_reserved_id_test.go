@@ -73,11 +73,13 @@ func TestStoreInvalidBlock_KeepsTheReservedBlockID(t *testing.T) {
 // reservation for it: then the store refuses, and catch-up must read the refusal as a local fault.
 func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		reserved bool
+		name        string
+		reserved    bool
+		storeFailed bool
 	}{
 		{name: "no reservation: stored invalid under a fresh id"},
 		{name: "a reservation held: refused as a local fault", reserved: true},
+		{name: "store fails: retry without an invalid verdict", storeFailed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initPrometheusMetrics()
@@ -111,8 +113,29 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 			require.Zero(t, block.ID)
 
 			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, &subtreevalidation.MockSubtreeValidation{})
+			producer := &capturingInvalidBlockProducer{}
+			bv.invalidBlockKafkaProducer = producer
 
-			err = bv.storeInvalidBlock(ctx, block, "", "", "test: block failed validation without its id")
+			storeCtx := ctx
+			if tc.storeFailed {
+				var cancelStore context.CancelFunc
+				storeCtx, cancelStore = context.WithCancel(ctx)
+				cancelStore()
+			}
+
+			err = bv.storeInvalidBlock(storeCtx, block, "", "", "test: block failed validation without its id")
+			if tc.storeFailed {
+				require.Error(t, err, "a failed store must not return an invalid verdict")
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.True(t, errors.IsTransientLocalError(err), "the failure must be retryable: %v", err)
+				require.Empty(t, producer.messages(), "a block that was not stored must not be announced invalid")
+
+				exists, existsErr := blockchainClient.GetBlockExists(context.Background(), block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "a failed store writes no row")
+
+				return
+			}
 
 			if tc.reserved {
 				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
@@ -122,6 +145,7 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 				exists, existsErr := blockchainClient.GetBlockExists(ctx, block.Hash())
 				require.NoError(t, existsErr)
 				require.False(t, exists, "a refused store writes no row")
+				require.Empty(t, producer.messages(), "a refused store must not be announced invalid")
 
 				return
 			}
@@ -132,6 +156,7 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, meta.Invalid)
 			require.NotZero(t, meta.ID)
+			require.Len(t, producer.messages(), 1)
 		})
 	}
 }
