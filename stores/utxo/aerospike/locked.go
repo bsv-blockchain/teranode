@@ -199,9 +199,10 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 		childIndex   []int // childRecords[k] is pagination record childIndex[k] of that tx
 	)
 
-	// A locked master loses its deleteAtHeight, and the setLocked of each page clears the page's own
-	// without a version. The pages are cleared again with the master's version, so a page write for an
-	// earlier stamp that is still in flight cannot restamp the pages of a locked master.
+	// A locked master loses its deleteAtHeight, and the setLocked of each page clears the page's own.
+	// On the Lua path that write also gives the page the master's version (see lockChildArgs); the
+	// native sub-op does not. The pages are cleared again with the master's version, so a page write for
+	// an earlier stamp that is still in flight cannot restamp the pages of a locked master.
 	lockClears := make(map[int]childDAHItem)
 
 	for idx, batchRecord := range batchRecords {
@@ -269,6 +270,8 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 			lockClears[idx] = childDAHItem{TxID: &batch[idx].txHash, ChildCount: extraRecords, Version: reportedDAHVersion(res)}
 		}
 
+		childArgs := lockChildArgs(batchItem.setValue, res, s.useNativeForSubOp(subOpSetLocked))
+
 		// Child/extra records are written inline by the pass below rather than
 		// re-queued into the lockedBatcher: re-entry from inside the batcher
 		// callback deadlocks a draining Close (see the function doc). Defer this
@@ -286,7 +289,7 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 
 			childRecords = append(childRecords, s.teranodeBatchRecord(
 				batchUDFPolicy, LuaPackage, key, subOpSetLocked, "setLocked",
-				batch[idx].setValue,
+				childArgs...,
 			))
 			childOwner = append(childOwner, idx)
 			childIndex = append(childIndex, i)
@@ -355,6 +358,19 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 	for idx, e := range childErr {
 		batch[idx].complete(e)
 	}
+}
+
+// lockChildArgs builds the setLocked arguments for each pagination record of a master. On a lock the
+// Lua path also passes the master's reported DAH version, so a record's DAH clear and its version
+// advance land in one write: a page write computed from the master before the lock is refused from
+// then on, not only after the versioned clear that follows. The native sub-op reads its arguments by
+// position and takes no version yet, so it gets the setValue alone.
+func lockChildArgs(setValue bool, res *LuaMapResponse, native bool) []any {
+	if setValue && res.HasDAHVersion && !native {
+		return []any{setValue, res.DAHVersion}
+	}
+
+	return []any{setValue}
 }
 
 func describeLockedBatchItem(batchItem *batchLocked) string {

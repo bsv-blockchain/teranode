@@ -1527,7 +1527,7 @@ end
 -- \__ \  __/ |_| |__| (_) | (__|   <  __/ (_| |
 -- |___/\___|\__|_____\___/ \___|_|\_\___|\__,_|
 --
-function setLocked(rec, setValue)
+function setLocked(rec, setValue, pageVersion)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1545,6 +1545,16 @@ function setLocked(rec, setValue)
     -- Remove any existing deleteAtHeight when locking
     if setValue and rec[BIN_DELETE_AT_HEIGHT] then
         assignDeleteAtHeight(rec, nil)
+    end
+
+    -- A pagination record locked with its master's version (pageVersion) also takes that version in
+    -- the same write, unless it holds a newer one, so a page write computed from the master before
+    -- the lock is refused from now on.
+    if setValue and pageVersion and rec[BIN_TOTAL_EXTRA_RECS] == nil then
+        local current = rec[BIN_DAH_VERSION]
+        if current == nil or current < pageVersion then
+            rec[BIN_DAH_VERSION] = pageVersion
+        end
     end
 
     aerospike:update(rec)
