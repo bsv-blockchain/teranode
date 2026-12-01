@@ -41,7 +41,7 @@ import (
 // The blockchain store state keys of one snapshot's seed, each the prefix and the first 14 bytes of
 // the snapshot's tip hash in hex, under the state table's 32-character key limit. The grant key
 // holds the grant the seed takes its positions from, so a seed run again reuses it; a seed of
-// another snapshot leaves it alone. The rows key holds the tip hash once every seeded row of that
+// another snapshot, whose tip differs in those bytes, leaves it alone. The rows key holds the tip hash once every seeded row of that
 // seed is written, and is cleared when an import starts.
 const (
 	seederGrantKeyPrefix    = "sg:"
