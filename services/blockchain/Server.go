@@ -4329,7 +4329,7 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 	}, nil
 }
 
-// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height.
+// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to a later height.
 func (b *Blockchain) RescheduleBlobDeletion(ctx context.Context, req *blockchain_api.RescheduleBlobDeletionRequest) (*blockchain_api.RescheduleBlobDeletionResponse, error) {
 	storeWithBlobDeletion, ok := b.store.(interface {
 		RescheduleBlobDeletion(ctx context.Context, id int64, deleteAtHeight uint32) (bool, error)

@@ -470,12 +470,13 @@ func (h *unminedHold) lower(raised uint64) {
 
 // unminedSubtreeHolds returns, while the hold is raised, the subtree hashes of every block still
 // waiting to be marked mined, each with the height its files are kept until: the retention counted
-// from this pass's height. A file is only ever moved later, because every row this pass acquires is
-// due at or below its height. The hold is lowered
+// from this pass's height. A file is only ever moved later: every row this pass acquires is due at or
+// below its height, and the store keeps a later height another writer set since. The hold is lowered
 // when no such block is at or below this pass's height, as in-flight blocks above it are not yet due.
 //
 // What bounds the disk is the number of blocks GetBlocksMinedNotSet returns: only their own subtree
-// files are kept, and a block's files go at most one retention after it is marked. Catch-up stores
+// files are kept, and a block's files go at most one retention after it is marked, unless another
+// writer scheduled them later. Catch-up stores
 // further blocks without waiting for mined_set, so nothing here caps that number.
 func (s *Server) unminedSubtreeHolds(ctx context.Context, blockHeight uint32) (map[chainhash.Hash]uint32, error) {
 	raised, pending := s.unminedHold.pending()

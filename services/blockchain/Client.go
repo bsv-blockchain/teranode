@@ -2577,7 +2577,7 @@ func (c *Client) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 	return resp.Cancelled, nil
 }
 
-// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height.
+// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to a later height.
 func (c *Client) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
 	resp, err := c.client.RescheduleBlobDeletion(ctx, &blockchain_api.RescheduleBlobDeletionRequest{
 		DeletionId:     deletionID,

@@ -1025,11 +1025,13 @@ type ClientI interface {
 	// - Error if cancellation fails
 	CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error)
 
-	// RescheduleBlobDeletion moves the scheduled deletion with deletionID to deleteAtHeight. Unlike
-	// ScheduleBlobDeletion it never inserts a row.
+	// RescheduleBlobDeletion moves the scheduled deletion with deletionID to deleteAtHeight, unless it
+	// is already due later, when it keeps that height. Unlike ScheduleBlobDeletion it never inserts a
+	// row.
 	//
 	// Returns:
-	// - rescheduled: False if no deletion has that id, for example because it was cancelled
+	// - rescheduled: True if a deletion has that id, moved or kept; false if none has, for example
+	//   because it was cancelled
 	// - Error if the update fails
 	RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error)
 
