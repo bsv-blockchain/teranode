@@ -935,6 +935,13 @@ func TestHTTPBlobServer_ExtendOnlySetDAH(t *testing.T) {
 	require.Equal(t, uint32(700), store.dah)
 	require.False(t, store.extendOnly, "a plain SetDAH stays plain")
 
+	// An empty extendDah is refused, not read as the dah beside it.
+	empty := &dahRecordingStore{fakeRangeStore: &fakeRangeStore{}}
+	rr0 := httptest.NewRecorder()
+	(&HTTPBlobServer{store: empty, logger: ulogger.TestLogger{}}).handleSetDAH(rr0, httptest.NewRequest(http.MethodPatch, "/blob/Zm9v.testing?fileType=testing&extendDah=&dah=0", nil))
+	require.Equal(t, http.StatusBadRequest, rr0.Code)
+	require.Zero(t, empty.dah)
+
 	// What a server that predates extend-only does with it: no "dah", so 400 and no change.
 	old := &dahRecordingStore{fakeRangeStore: &fakeRangeStore{}}
 	rr := httptest.NewRecorder()

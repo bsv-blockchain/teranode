@@ -260,7 +260,13 @@ var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree,
 // the block persister made permanent stays permanent. A file already gone is passed over: setMined
 // fetches it from a peer when it needs it.
 func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Block) {
-	if block == nil || len(block.Subtrees) == 0 || ctx.Err() != nil {
+	if block == nil || len(block.Subtrees) == 0 {
+		return
+	}
+
+	if ctx.Err() != nil {
+		u.logger.Warnf("[setTxMined][%s] the attempt was cancelled, so its subtree files were not extended; the next attempt extends them", block.Hash().String())
+
 		return
 	}
 
