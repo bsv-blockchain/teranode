@@ -740,6 +740,19 @@ func (w *BlockchainClient) IncrementBlobDeletionRetry(p0 context.Context, p1 int
 	return r0, r1, r2
 }
 
+func (w *BlockchainClient) InsertLaneMapRows(p0 context.Context, p1 *chainhash.Hash, p2 []lane.MapRow) (r0 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "InsertLaneMapRows", true, p1, p2)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.InsertLaneMapRows(p0, p1, p2)
+	r0 = c.after(r0)
+
+	return r0
+}
+
 func (w *BlockchainClient) InvalidateBlock(p0 context.Context, p1 *chainhash.Hash) (r0 []chainhash.Hash, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "InvalidateBlock", true, p1)
 	if err := c.before(); err != nil {

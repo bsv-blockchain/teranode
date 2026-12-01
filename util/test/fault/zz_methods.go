@@ -97,7 +97,7 @@ var methodErrors = map[string]map[string]bool{
 	"IncrementBlobDeletionRetry":           {StoreBlockchain: true},
 	"InsertLaneConversionBlocks":           {StoreBlockchainStore: true},
 	"InsertLaneConversionSegment":          {StoreBlockchainStore: true},
-	"InsertLaneMapRows":                    {StoreBlockchainStore: true},
+	"InsertLaneMapRows":                    {StoreBlockchain: true, StoreBlockchainStore: true},
 	"InvalidateBlock":                      {StoreBlockchain: true, StoreBlockchainStore: true},
 	"IsFSMCurrentState":                    {StoreBlockchain: true},
 	"IsFullyReady":                         {StoreBlockchain: true},

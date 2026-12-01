@@ -233,6 +233,106 @@ func TestSyncCoordinator_HandleCatchupFailure_NoSyncPeer(t *testing.T) {
 	require.NotPanics(t, func() { sc.HandleCatchupFailure("test") })
 }
 
+// A catchup failure must not hand the slot straight back to the peer that just
+// failed: another eligible peer takes it, and a sole peer waits for the first monitor
+// tick after backoff. A forced peer, or one the registry fails to bench, is re-picked.
+func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing.T) {
+	cases := []struct {
+		name                  string
+		forceSyncPeer         string
+		failRecordSyncAttempt bool
+		peers                 map[string][]byte // peer ID -> validated chainwork (local tip is 0x02)
+		wantAfterFail         string
+		wantAfterTick         string
+	}{
+		{
+			name:          "another eligible peer takes the slot",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "other",
+			wantAfterTick: "other",
+		},
+		{
+			name:          "sole peer is retried on the first monitor tick after backoff, not at once",
+			peers:         map[string][]byte{"failed": {0x09}},
+			wantAfterFail: "",
+			wantAfterTick: "failed",
+		},
+		{
+			name:                  "a registry error on the bench leaves the peer re-picked at once",
+			failRecordSyncAttempt: true,
+			peers:                 map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail:         "failed",
+			wantAfterTick:         "failed",
+		},
+		{
+			name:          "forced peer is re-picked at once",
+			forceSyncPeer: "failed",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "failed",
+			wantAfterTick: "failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := &settings.Settings{
+				P2P: settings.P2PSettings{
+					AllowPrunedNodeFallback:                   true,
+					MaxUnvalidatedAdvertisedHeightLead:        10_000,
+					MaxUnprovenSyncProbesPerBackoffWindow:     3,
+					FullDeliveryFreshnessWindow:               24 * time.Hour,
+					SyncCoordinatorPeriodicEvaluationInterval: 30 * time.Second,
+					ForceSyncPeer:                             tc.forceSyncPeer,
+				},
+			}
+			sc, reg := newTestSyncCoordinatorWithSettings(t, tSettings)
+			if tc.failRecordSyncAttempt {
+				sc.registry = &failingRecordSyncAttemptRegistry{PeerRegistryClientI: sc.registry}
+			}
+			client := setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x02})
+			state := blockchain_api.FSMStateType_RUNNING
+			client.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
+
+			for id, chainWork := range tc.peers {
+				reg.Register(&blockchain.PeerInfo{
+					ID:                 id,
+					DataHubURL:         "http://" + id,
+					Height:             200,
+					ReputationScore:    50,
+					BlockHash:          syncCoordinatorTestHash(t),
+					Storage:            "full",
+					ValidatedHeight:    150,
+					ValidatedBlockHash: syncCoordinatorTestHash(t),
+					ValidatedChainWork: chainWork,
+				})
+				for range 5 {
+					reg.UpdateMetrics(id, 0, 0, 0, true, false, false, 100)
+				}
+			}
+
+			// LastSyncAttempt stays unset, which the cooldown treats like a start
+			// stamp older than one minute: a run that outlived its cooldown.
+			sc.mu.Lock()
+			sc.currentSyncPeer = "failed"
+			sc.mu.Unlock()
+
+			sc.HandleCatchupFailure("peer_data_unavailable")
+			require.Equal(t, tc.wantAfterFail, sc.GetCurrentSyncPeer())
+			sc.mu.RLock()
+			newClaim := !sc.syncStartTime.IsZero()
+			sc.mu.RUnlock()
+			require.Equal(t, tc.wantAfterFail != "", newClaim, "a held slot must come from a fresh claim, not the failed one left in place")
+
+			// Expire any backoff the failure entered, then run one monitor tick.
+			sc.mu.Lock()
+			sc.lastAllPeersAttemptTime = time.Now().Add(-time.Hour)
+			sc.mu.Unlock()
+			sc.checkFSMState()
+			require.Equal(t, tc.wantAfterTick, sc.GetCurrentSyncPeer())
+		})
+	}
+}
+
 func TestSyncCoordinator_GetPeer_ByLibp2pID(t *testing.T) {
 	sc, reg := newTestSyncCoordinator(t)
 	pid := mustNewPeerID(t)
@@ -1472,6 +1572,16 @@ func (f *failingGetPeerRegistry) GetPeer(ctx context.Context, peerID string) (*b
 		return nil, false, errors.NewServiceError("registry unavailable")
 	}
 	return f.PeerRegistryClientI.GetPeer(ctx, peerID)
+}
+
+// failingRecordSyncAttemptRegistry wraps a real registry client and fails every
+// RecordSyncAttempt, standing in for a registry outage.
+type failingRecordSyncAttemptRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (f *failingRecordSyncAttemptRegistry) RecordSyncAttempt(context.Context, string) error {
+	return errors.NewServiceError("registry unavailable")
 }
 
 // A transient registry error during a retry must not end the deferral: the peer

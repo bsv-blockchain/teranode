@@ -127,6 +127,9 @@ service BlockchainAPI {
   // GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
   rpc GetLaneMapRows(GetLaneMapRowsRequest) returns (GetLaneMapRowsResponse) {}
 
+  // InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
+  rpc InsertLaneMapRows(InsertLaneMapRowsRequest) returns (google.protobuf.Empty) {}
+
   // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
@@ -285,8 +288,8 @@ message AddBlockRequest {
   bool optionInvalid = 10;                      // Option to invalidate block when adding
   uint64 optionID = 11;                         // Optional block ID
   bytes coinbase_bump = 12;                     // Coinbase BUMP (BRC-74 merkle proof)
-  repeated LaneMapRow lane_map_rows = 13;       // Lane map rows, stored in the block's transaction (utxostore_laneMigration shadow)
-  bool lane_map_rows_own_block = 14;            // The lane map rows are of a block this node mined, for the lane metrics' block label; sent only with rows
+  repeated LaneMapRow lane_map_rows = 13;       // Deprecated: ignored by the server; block validation's mined step writes a block's lane map rows
+  bool lane_map_rows_own_block = 14;            // Deprecated: ignored by the server, with lane_map_rows
 }
 
 // LaneMapRow is one lane map row of a block: the positions the block took from one lane, or from
@@ -1314,4 +1317,10 @@ message ReleaseLaneLeaseRequest {
 // ReleaseLaneLeaseResponse answers a release.
 message ReleaseLaneLeaseResponse {
   bool already_closed = 1;  // The lease was closed before this release
+}
+
+// InsertLaneMapRowsRequest is the lane map rows of a stored block, named by its hash.
+message InsertLaneMapRowsRequest {
+  bytes block_hash = 1;          // The block's hash
+  repeated LaneMapRow rows = 2;  // The block's lane map rows
 }
