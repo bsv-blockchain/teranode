@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -36,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -409,22 +411,62 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 	want := cleanSpenders(t)
 
 	for _, cut := range interruptionCuts {
-		t.Run(cut.name, func(t *testing.T) {
-			h := newPreBindHarness(t, nil)
-			h.useCheckpointAbove()
+		for _, byCatchup := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s finished by catch-up with quick validation off %t", cut.name, byCatchup), func(t *testing.T) {
+				h := newPreBindHarness(t, nil)
+				h.useCheckpointAbove()
 
-			f := h.interruptedBlock()
-			h.cutQuickValidation(f, cut)
+				f := h.interruptedBlock()
+				h.cutQuickValidation(f, cut)
 
-			// Full validation's store: the block it builds carries no id.
-			err := h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy")
-			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a route other than quick validation must not store the block")
-			h.requireNotStored(f.block)
+				// Full validation's store: the block it builds carries no id.
+				err := h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy")
+				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a route other than quick validation must not store the block")
+				h.requireNotStored(f.block)
 
-			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""), "quick validation must finish the block")
-			h.requireBlockComplete(f, want)
-		})
+				if byCatchup {
+					require.NoError(t, h.finishByCatchupWithQuickValidationOff(sameBlock(f.block)), "catch-up must finish the block")
+				} else {
+					require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""), "quick validation must finish the block")
+				}
+
+				h.requireBlockComplete(f, want)
+			})
+		}
 	}
+}
+
+// finishByCatchupWithQuickValidationOff runs block through catch-up's block loop with
+// blockvalidation_catchup_allow_quick_validation off and a checkpoint proven at the block's height.
+func (h *preBindHarness) finishByCatchupWithQuickValidationOff(block *model.Block) error {
+	h.t.Helper()
+
+	h.bv.settings.BlockValidation.CatchupAllowQuickValidation = false
+	h.bv.settings.BlockValidation.OptimisticMining = false
+	subtrees := &subtreevalidation.MockSubtreeValidation{}
+	subtrees.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	h.t.Cleanup(func() { subtrees.AssertExpectations(h.t) })
+	h.bv.subtreeValidationClient = subtrees
+
+	srv := &Server{
+		logger: ulogger.TestLogger{}, settings: h.bv.settings, blockchainClient: h.chain, utxoStore: h.utxoStore,
+		blockValidation: h.bv, headerChainCache: catchup.NewHeaderChainCache(ulogger.TestLogger{}),
+	}
+	catchupCtx := &CatchupContext{blockUpTo: block, baseURL: "http://peer", peerID: "peer", provenWithQuickValidationOff: true, highestCheckpointHeight: block.Height}
+
+	writeJobs := make(chan *SubtreeWriteJob, 16)
+	go func() { _ = h.bv.subtreeWriteWorker(h.ctx, writeJobs) }()
+
+	defer close(writeJobs)
+
+	input := make(chan blockForValidation, 1)
+	input <- blockForValidation{block: block}
+	close(input)
+
+	var size atomic.Int64
+	size.Store(1)
+
+	return srv.validateBlocksOnChannel(input, h.ctx, catchupCtx, &size, writeJobs)
 }
 
 // Quick validation is cut and full validation writes some or all records, unspendable ones included,
