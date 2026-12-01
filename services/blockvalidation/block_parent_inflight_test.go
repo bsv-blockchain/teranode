@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -975,6 +976,56 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 			require.Empty(t, bv.validationWaiters, "a block no caller waits on must leave no count behind")
 		})
 	}
+}
+
+// TestIsValidating_ContinuousThroughCountedWaiter checks that a parent stays in flight while an
+// active attempt gives way to a counted waiter, including the interval with no map entry.
+func TestIsValidating_ContinuousThroughCountedWaiter(t *testing.T) {
+	parent := &chainhash.Hash{7}
+	bv := &BlockValidation{blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
+	current := &validationResult{done: make(chan struct{})}
+	bv.blocksCurrentlyValidating.Set(*parent, current)
+
+	stop := make(chan struct{})
+	var missed atomic.Bool
+	readers := make(chan struct{}, 4)
+	for range cap(readers) {
+		go func() {
+			defer func() { readers <- struct{}{} }()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if !bv.IsValidating(parent) {
+					missed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+
+	for range 5000 {
+		next := &validationResult{done: make(chan struct{})}
+		runtime.Gosched()
+		claimed, first := bv.claimValidation(*parent, next)
+		require.False(t, first)
+		require.Same(t, current, claimed)
+		close(current.done)
+		bv.dropValidationIfCurrent(*parent, current)
+		runtime.Gosched()
+		claimed, took := bv.takeOverValidation(*parent, current, next)
+		require.True(t, took)
+		require.Same(t, next, claimed)
+		current = next
+	}
+
+	close(stop)
+	for range cap(readers) {
+		<-readers
+	}
+	require.False(t, missed.Load(), "a counted waiter must keep the block validating until takeover")
 }
 
 // fetchMarked reports whether hash holds a fetching mark, ignoring whether it is queued.

@@ -2041,8 +2041,9 @@ func (u *BlockValidation) isParentMined(ctx context.Context, blockHeader *model.
 // outcome is already in the store, and the window serves only duplicate arrivals.
 func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
 	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
 	waiting := u.validationWaiters[*blockHash] > 0
-	u.validatingMu.Unlock()
 
 	if waiting {
 		return true
