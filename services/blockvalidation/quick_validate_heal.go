@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -104,7 +105,8 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
-	if err = u.markHealInProgress(ctx, block, existing); err != nil {
+	markerID, err := u.markHealInProgress(ctx, block, existing)
+	if err != nil {
 		return false, err
 	}
 
@@ -117,6 +119,10 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 	// In parent order, so a kill part way leaves records missing, which brings the heal back, rather
 	// than records whose inputs are unspent, which setMined would pass.
 	if _, err = u.processBlockSubtrees(withHealPass(ctx), block, u.quickValidateOutpointOnly(block), nil); err != nil {
+		return false, err
+	}
+
+	if err = u.unmarkHealInProgress(ctx, block, existing, markerID); err != nil {
 		return false, err
 	}
 
@@ -210,37 +216,57 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 }
 
 // markHealInProgress tags the records of block that exist with an id no stored block holds, before
-// the heal's pass writes anything. A kill part way through the pass can leave every record present
-// and some inputs unspent, which no missing record shows; the id it leaves on the records makes
-// setMined's unstored-id trigger run the heal again. The id is reserved under a hash derived from
-// the block's, which no block has, so every run of the heal gets the same one.
-func (u *BlockValidation) markHealInProgress(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash) error {
+// the heal's pass writes anything, and returns that id, or 0 when no record exists. A kill part way
+// through the pass can leave every record present and some inputs unspent, which no missing record
+// shows; the id it leaves on the records makes setMined's unstored-id trigger run the heal again.
+// unmarkHealInProgress takes the id off once the pass is done, so a record carrying it means a heal
+// that stopped part way.
+func (u *BlockValidation) markHealInProgress(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash) (uint32, error) {
 	if len(existing) == 0 {
+		return 0, nil
+	}
+
+	markerID, err := u.healMarkerID(ctx, block.Hash())
+	if err != nil {
+		return 0, err
+	}
+
+	return markerID, u.setHealMarker(ctx, block, existing, markerID, false)
+}
+
+// unmarkHealInProgress takes markHealInProgress's id off the records it tagged.
+func (u *BlockValidation) unmarkHealInProgress(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash, markerID uint32) error {
+	if markerID == 0 {
 		return nil
 	}
 
-	marker := chainhash.DoubleHashH(append([]byte("teranode heal in progress "), block.Hash()[:]...))
+	return u.setHealMarker(ctx, block, existing, markerID, true)
+}
 
-	id, err := u.blockchainClient.AssignBlockID(ctx, &marker)
-	if err != nil {
-		return err
-	}
-
-	markerID, err := safeconversion.Uint64ToUint32(id)
-	if err != nil {
-		return err
-	}
-
+func (u *BlockValidation) setHealMarker(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash, markerID uint32, unset bool) error {
 	for subtreeIdx, hashes := range existing {
-		info := utxo.MinedBlockInfo{BlockID: markerID, BlockHeight: block.Height, SubtreeIdx: subtreeIdx}
+		info := utxo.MinedBlockInfo{BlockID: markerID, BlockHeight: block.Height, SubtreeIdx: subtreeIdx, UnsetMined: unset}
 
-		if err = utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, info,
+		if err := utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, info,
 			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// healMarkerID is the id the heal of blockHash marks its records with: one reserved under a hash
+// derived from the block's, which no block has, so every run of the heal gets the same one.
+func (u *BlockValidation) healMarkerID(ctx context.Context, blockHash *chainhash.Hash) (uint32, error) {
+	marker := chainhash.DoubleHashH(append([]byte("teranode heal in progress "), blockHash[:]...))
+
+	id, err := u.blockchainClient.AssignBlockID(ctx, &marker)
+	if err != nil {
+		return 0, err
+	}
+
+	return safeconversion.Uint64ToUint32(id)
 }
 
 // ancestorQueryRecorder passes CheckBlockIsAncestorOfBlock through and keeps every block id it was
@@ -294,9 +320,32 @@ func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, 
 			return err
 		}
 
-		_, err := u.healIncompleteQuickValidation(ctx, blockHash, true)
+		healed, err := u.healIncompleteQuickValidation(ctx, blockHash, true)
+		if err != nil || healed {
+			return err
+		}
 
+		return u.refuseInterruptedHeal(ctx, blockHash, ids)
+	}
+
+	return nil
+}
+
+// refuseInterruptedHeal fails setMined when the heal did not run and ids include the mark of a heal
+// that stopped part way: an input may still be unspent, so the block must stay unmarked. Any other
+// id no stored block holds, such as one an older quick validation reserved, leaves setMined to go on.
+func (u *BlockValidation) refuseInterruptedHeal(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) error {
+	if _, done := u.quickValidationHealed.Load(*blockHash); done {
+		return nil
+	}
+
+	markerID, err := u.healMarkerID(ctx, blockHash)
+	if err != nil {
 		return err
+	}
+
+	if slices.Contains(ids, markerID) {
+		return errors.NewProcessingError("[setTxMined][%s] records carry the mark of a heal that stopped part way and the heal cannot run again, so the block is left unmarked", blockHash.String())
 	}
 
 	return nil

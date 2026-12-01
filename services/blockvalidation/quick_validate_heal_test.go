@@ -782,6 +782,55 @@ func TestSetMined_StoredWithoutItsRecords_RepeatSpends(t *testing.T) {
 
 // The heal writes records only where no record can have been pruned, and only for a block quick
 // validation can have written. Each row leaves setMined's failure as it was.
+// A heal killed after it marked the records can leave an input unspent with every record present. If
+// the chain has since gone half the retention past the block, the heal cannot run again, and setMined
+// must leave the block unmarked rather than mark it over that input.
+func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *testing.T) {
+	want := cleanSpenders(t)
+
+	h := newCrashHarness(t, crashMode{backend: "sqlite"})
+	f := h.interruptedBlock()
+	h.storedWithoutItsRecords(f, interruptionCuts[0])
+
+	_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	_, err = h.utxoStore.Create(h.ctx, extendedIn(f, f.txs[1]), f.block.Height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: meta.ID, BlockHeight: f.block.Height}))
+	require.NoError(t, err)
+	h.fullValidationCreatesOf(f, f.txs[2:])
+
+	// The heal marks the records, writes the parent's and dies before it spends the child's input.
+	stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	existing, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+	require.NoError(t, err)
+
+	_, err = h.bv.markHealInProgress(h.ctx, stored, existing)
+	require.NoError(t, err)
+	h.fullValidationCreatesOf(f, f.txs[:1])
+
+	h.bv.settings.GlobalBlockHeightRetention = 1 // half of it is 0, so the chain is already past it
+	require.Error(t, h.setMinedAsTheWorkerDoes(f.block))
+
+	_, meta, err = h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+	require.False(t, meta.MinedSet, "the block must stay unmarked while its heal cannot run")
+
+	h.bv.settings.GlobalBlockHeightRetention = 288
+	require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
+	h.requireBlockComplete(f, want)
+
+	markerID, err := h.bv.healMarkerID(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	for _, tx := range f.txs {
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		require.NoError(t, err)
+		require.NotContains(t, record.BlockIDs, markerID, "a finished heal takes its mark off %s", tx.TxID())
+	}
+}
+
 func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
