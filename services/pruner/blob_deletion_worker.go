@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -80,16 +79,6 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		safeHeight = blockHeight - safetyWindow
 	}
 
-	// The subtree files of blocks still waiting to be marked mined, and the height each is kept until.
-	_, holdRaised := s.unminedHold.pending()
-	holds, err := s.unminedSubtreeHolds(ctx, blockHeight)
-	if err != nil {
-		s.logger.Warnf("[pruner][%s:%d] blob deletion: skipped - failed to list the blocks waiting to be marked mined, whose subtree files it must keep: %v", blockHashStr, blockHeight, err)
-		blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
-
-		return
-	}
-
 	batchSize := s.settings.Pruner.BlobDeletionBatchSize
 	lockTimeout := 300 // 5 minutes - should be plenty for processing
 	maxRetries := s.settings.Pruner.BlobDeletionMaxRetries
@@ -128,34 +117,6 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			break
 		}
 
-		// A block can become eligible for the hold after the first list, while these rows are
-		// being acquired. Recheck before deleting any acquired subtree file.
-		if holdRaised {
-			blocks, listErr := s.blockchainClient.GetBlocksMinedNotSet(ctx)
-			if listErr != nil {
-				s.logger.Warnf("[pruner][%s:%d] blob deletion: stopped - failed to recheck the blocks waiting to be marked mined: %v", blockHashStr, blockHeight, listErr)
-				blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
-				break
-			}
-
-			until := blockHeight + max(s.settings.GetSubtreeValidationBlockHeightRetention(), 1)
-			var behind bool
-			for _, block := range blocks {
-				if block == nil {
-					continue
-				}
-				behind = behind || block.Height <= blockHeight
-				for _, subtreeHash := range block.Subtrees {
-					if subtreeHash != nil {
-						holds[*subtreeHash] = until
-					}
-				}
-			}
-			if _, pending := s.unminedHold.pending(); behind && !pending {
-				s.unminedHold.raise()
-			}
-		}
-
 		// Rows of a type that was already excluded: a blockchain service that predates
 		// excludeStoreTypes returns them anyway
 		var alreadyHeld int
@@ -174,28 +135,12 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 		var deletedCount, notFoundCount, failCount, heldCount int64
 
-		// A held deletion that could not be moved stays due, and the next acquisition would hand it
-		// back, so the pass ends after this batch.
-		holdFailed := false
-
 		// Process all deletions in the batch
 		for i, deletion := range deletions {
 			storeType := storetypes.BlobStoreType(deletion.StoreType)
 
 			if _, refused := misconfigured[storeType]; refused {
 				heldCount++
-				continue
-			}
-
-			if until, held := heldUntil(holds, deletion); held {
-				heldCount++
-
-				// After one failure the rest are left due without a call, so a blockchain service
-				// that is not answering costs this batch one keep deadline, not one per row.
-				if !holdFailed && !s.keepHeldDeletion(ctx, deletion, until, blockHashStr, blockHeight) {
-					holdFailed = true
-				}
-
 				continue
 			}
 
@@ -282,11 +227,6 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		totalNotFound += notFoundCount
 		totalFail += failCount
 		totalHeld += heldCount
-
-		if holdFailed {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: a subtree file of a block waiting to be marked mined could not be kept, stopping this pass", blockHashStr, blockHeight)
-			break
-		}
 
 		// A blockchain service that predates excludeStoreTypes hands held deletions straight back. Once a
 		// batch is nothing but those, stop: the next trigger tries again.
@@ -443,119 +383,4 @@ func (s *Server) updateBlobDeletionMetrics() {
 			}
 		}
 	}
-}
-
-// unminedHold records whether blob deletion must keep the subtree files of blocks still waiting to
-// be marked mined. raise may run on any goroutine; pending and lower run on the blob deletion
-// worker's. A raise that lands while a pass is deciding to lower is not lost: lower only clears
-// the raises the pass saw.
-type unminedHold struct {
-	raised  atomic.Uint64
-	lowered atomic.Uint64
-}
-
-func (h *unminedHold) raise() {
-	h.raised.Add(1)
-}
-
-func (h *unminedHold) pending() (uint64, bool) {
-	raised := h.raised.Load()
-
-	return raised, raised != h.lowered.Load()
-}
-
-func (h *unminedHold) lower(raised uint64) {
-	h.lowered.Store(raised)
-}
-
-// unminedSubtreeHolds returns, while the hold is raised, the subtree hashes of every block still
-// waiting to be marked mined, each with the height its files are kept until: the retention counted
-// from this pass's height. A file is only ever moved later: every row this pass acquires is due at or
-// below its height, and the store keeps a later height another writer set since. The hold is lowered
-// when no such block is at or below this pass's height, as in-flight blocks above it are not yet due.
-//
-// What bounds the disk is the number of blocks GetBlocksMinedNotSet returns: only their own subtree
-// files are kept, and a block's files go at most one retention after it is marked, unless another
-// writer scheduled them later. Catch-up stores
-// further blocks without waiting for mined_set, so nothing here caps that number.
-func (s *Server) unminedSubtreeHolds(ctx context.Context, blockHeight uint32) (map[chainhash.Hash]uint32, error) {
-	raised, pending := s.unminedHold.pending()
-	if !pending {
-		return nil, nil
-	}
-
-	blocks, err := s.blockchainClient.GetBlocksMinedNotSet(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	retention := max(s.settings.GetSubtreeValidationBlockHeightRetention(), 1)
-	holds := make(map[chainhash.Hash]uint32)
-	behind := 0
-
-	for _, block := range blocks {
-		if block == nil {
-			continue
-		}
-
-		if block.Height <= blockHeight {
-			behind++
-		}
-
-		for _, subtreeHash := range block.Subtrees {
-			if subtreeHash != nil {
-				holds[*subtreeHash] = blockHeight + retention
-			}
-		}
-	}
-
-	if behind == 0 {
-		s.unminedHold.lower(raised)
-	} else {
-		s.logger.Infof("[pruner][height:%d] blob deletion: keeping the subtree files of %d blocks waiting to be marked mined, %d of them at or below this height", blockHeight, len(blocks), behind)
-	}
-
-	return holds, nil
-}
-
-// heldUntil reports whether deletion is a subtree store file of a held block, and its new height.
-func heldUntil(holds map[chainhash.Hash]uint32, deletion *blockchain_api.ScheduledDeletion) (uint32, bool) {
-	if len(holds) == 0 || storetypes.BlobStoreType(deletion.StoreType) != storetypes.SUBTREESTORE || len(deletion.BlobKey) != chainhash.HashSize {
-		return 0, false
-	}
-
-	until, held := holds[chainhash.Hash(deletion.BlobKey)]
-
-	return until, held
-}
-
-// keepHeldDeletionTimeout bounds the blockchain store call that keeps one held deletion.
-const keepHeldDeletionTimeout = 30 * time.Second
-
-// keepHeldDeletion moves a held deletion, by its id, to until instead of deleting its file. A row that
-// is gone was cancelled after this pass acquired it, usually by the block persister, and the move
-// leaves it gone. It reports false when the row could not be moved, and then the file is not
-// deleted either.
-func (s *Server) keepHeldDeletion(ctx context.Context, deletion *blockchain_api.ScheduledDeletion, until uint32, blockHashStr string, blockHeight uint32) bool {
-	// Bounded, so a row another writer holds cannot stall the only loop that deletes files.
-	ctx, cancel := context.WithTimeout(ctx, keepHeldDeletionTimeout)
-	defer cancel()
-
-	moved, err := s.blockchainClient.RescheduleBlobDeletion(ctx, deletion.Id, until)
-	if err != nil {
-		s.logger.Warnf("[pruner][%s:%d] blob deletion: failed to keep subtree file %x (%s) of a block waiting to be marked mined until height %d: %v", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, until, err)
-		blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
-
-		return false
-	}
-
-	if !moved {
-		s.logger.Debugf("[pruner][%s:%d] blob deletion: deletion %d of subtree file %x (%s) was cancelled while held", blockHashStr, blockHeight, deletion.Id, deletion.BlobKey, deletion.FileType)
-
-		return true
-	}
-
-	s.logger.Debugf("[pruner][%s:%d] blob deletion: kept subtree file %x (%s) of a block waiting to be marked mined until height %d", blockHashStr, blockHeight, deletion.BlobKey, deletion.FileType, until)
-
-	return true
 }

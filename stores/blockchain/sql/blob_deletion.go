@@ -91,22 +91,22 @@ func (s *SQL) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType s
 	return nil
 }
 
-// RescheduleBlobDeletion moves the scheduled deletion with this id to deleteAtHeight, or leaves it
-// where it is when it is already due later, so a later schedule that lands first is kept. It never
-// inserts, so it reports false when no deletion has that id, for example after a cancel.
-func (s *SQL) RescheduleBlobDeletion(ctx context.Context, id int64, deleteAtHeight uint32) (bool, error) {
+// ExtendBlobDeletion moves the scheduled deletion of a blob to deleteAtHeight, or leaves it where it
+// is when it is already due later. It never inserts, so a blob with no scheduled deletion, such as
+// one made permanent, keeps none, and it reports false then.
+func (s *SQL) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error) {
 	result, err := s.db.ExecContext(ctx, `
         UPDATE scheduled_blob_deletions
-        SET delete_at_height = CASE WHEN delete_at_height < $2 THEN $2 ELSE delete_at_height END
-        WHERE id = $1
-    `, id, deleteAtHeight)
+        SET delete_at_height = CASE WHEN delete_at_height < $4 THEN $4 ELSE delete_at_height END
+        WHERE blob_key = $1 AND file_type = $2 AND store_type = $3
+    `, blobKey, fileType, storeType, deleteAtHeight)
 	if err != nil {
-		return false, errors.NewStorageError("failed to reschedule blob deletion %d", id, err)
+		return false, errors.NewStorageError("failed to extend blob deletion", err)
 	}
 
 	rows, err := result.RowsAffected()
 	if err != nil {
-		return false, errors.NewStorageError("failed to read the rows rescheduled for blob deletion %d", id, err)
+		return false, errors.NewStorageError("failed to read the rows of an extended blob deletion", err)
 	}
 
 	return rows > 0, nil

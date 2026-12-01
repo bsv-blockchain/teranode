@@ -49,6 +49,10 @@ type Options struct {
 	// created the blob and the other gets ErrBlobAlreadyExists. Ignored when AllowOverwrite
 	// is set, and by every other store.
 	ExclusivePublish bool
+	// ExtendOnly makes SetDAH only move a blob's scheduled deletion later (FileOption). It never
+	// schedules one, so a blob with none, such as one made permanent with SetDAH 0, keeps none, and
+	// it never moves one earlier.
+	ExtendOnly bool
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
 	// PersistSubDir is a subdirectory for persistent storage in tiered storage models
@@ -203,6 +207,14 @@ func WithExclusivePublish() FileOption {
 	}
 }
 
+// WithExtendOnly makes a SetDAH only move the blob's scheduled deletion later, and never schedule
+// one. See Options.ExtendOnly.
+func WithExtendOnly() FileOption {
+	return func(s *Options) {
+		s.ExtendOnly = true
+	}
+}
+
 // WithNoDAH turns Delete-At-Height off for one operation, whatever retention the
 // store itself was built with. It is the file-level counterpart of the
 // WithDisableDAH store option, and the counterpart of WithNoHashPrefix below:
@@ -348,8 +360,16 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 		query.Set("filename", options.Filename)
 	}
 
+	if options.ExtendOnly {
+		query.Set(extendOnlyQueryParam, "true")
+	}
+
 	return query
 }
+
+// extendOnlyQueryParam carries WithExtendOnly to the HTTP blob server, so a SetDAH sent through it
+// stays extend-only.
+const extendOnlyQueryParam = "extendOnly"
 
 // QueryToFileOptions converts URL query parameters to FileOptions.
 // Used on the receiving end of an HTTP request to reconstruct file options from query parameters.
@@ -394,6 +414,10 @@ func QueryToFileOptions(query url.Values) ([]FileOption, error) {
 		}
 
 		opts = append(opts, WithFilename(filename))
+	}
+
+	if query.Get(extendOnlyQueryParam) == "true" {
+		opts = append(opts, WithExtendOnly())
 	}
 
 	return opts, nil

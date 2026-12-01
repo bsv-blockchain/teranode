@@ -1264,6 +1264,11 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 
 	merged := options.MergeOptions(s.options, opts)
 
+	// An extension to height 0 would make the blob permanent, which extending never does.
+	if merged.ExtendOnly && newDAH == 0 {
+		return nil
+	}
+
 	fileName, err := merged.ConstructFilename(s.path, key, fileType)
 	if err != nil {
 		return errors.NewStorageError("[File] failed to get file name", err)
@@ -1305,6 +1310,21 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 		}
 
 		return errors.NewStorageError("[File][%s] failed to get file info", fileName, err)
+	}
+
+	// Under the key lock, so a SetDAH(0) that made the blob permanent has already cancelled its
+	// deletion, and the extension finds none to move.
+	if merged.ExtendOnly {
+		extender, ok := s.blobDeletionScheduler.(options.BlobDeletionExtender)
+		if !ok {
+			return errors.NewConfigurationError("cannot extend DAH: the blob deletion scheduler cannot extend a deletion")
+		}
+
+		if _, err := extender.ExtendBlobDeletion(ctx, key, string(fileType), s.storeType, newDAH); err != nil {
+			return errors.NewStorageError("failed to extend blob deletion", err)
+		}
+
+		return nil
 	}
 
 	// Schedule deletion via blockchain service

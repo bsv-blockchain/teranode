@@ -258,6 +258,88 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	}
 }
 
+// TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt pins that a failed setMined attempt extends
+// its block's subtree files, extend-only, to a retention past the best height, so the retry still
+// finds them; a block marked at the first attempt extends nothing.
+func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		failing bool
+	}{
+		{name: "a failed attempt extends the block's subtree files", failing: true},
+		{name: "a marked block extends nothing"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newSetMinedFixture(t, 4, 0)
+			subtreeHash := f.subtree.RootHash()
+
+			// With no peer to fetch it from, a missing subtree list fails the attempt.
+			if tt.failing {
+				require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
+			}
+
+			recording := &setDAHRecordingStore{Store: f.subtreeStore}
+			f.bv.subtreeStore = recording
+
+			// The best height is well past the block's, as on a node that kept syncing.
+			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: 500}
+
+			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+
+			if !tt.failing {
+				require.NoError(t, err)
+				require.Empty(t, recording.calls, "the normal path extends nothing")
+
+				return
+			}
+
+			require.Error(t, err)
+
+			want := 500 + f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+			require.ElementsMatch(t, []setDAHCall{
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeData, dah: want, extendOnly: true},
+			}, recording.calls)
+		})
+	}
+}
+
+// bestHeightClient reports a fixed best height and passes every other call on.
+type bestHeightClient struct {
+	blockchain.ClientI
+	height uint32
+}
+
+func (c bestHeightClient) GetBestHeightAndTime(context.Context) (uint32, uint32, error) {
+	return c.height, 0, nil
+}
+
+// setDAHCall is one SetDAH a setDAHRecordingStore saw.
+type setDAHCall struct {
+	key        chainhash.Hash
+	fileType   fileformat.FileType
+	dah        uint32
+	extendOnly bool
+}
+
+// setDAHRecordingStore records every SetDAH and passes it on.
+type setDAHRecordingStore struct {
+	blob.Store
+
+	mu    sync.Mutex
+	calls []setDAHCall
+}
+
+func (s *setDAHRecordingStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	s.mu.Lock()
+	s.calls = append(s.calls, setDAHCall{key: chainhash.Hash(key), fileType: fileType, dah: dah, extendOnly: options.NewFileOptions(opts...).ExtendOnly})
+	s.mu.Unlock()
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
 // TestSubtreeNodeCount pins the node count a recovered subtree must have: every subtree but the
 // last holds the same power of two, and the last holds the rest.
 func TestSubtreeNodeCount(t *testing.T) {

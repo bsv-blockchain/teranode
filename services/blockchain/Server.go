@@ -4329,21 +4329,21 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 	}, nil
 }
 
-// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to a later height.
-func (b *Blockchain) RescheduleBlobDeletion(ctx context.Context, req *blockchain_api.RescheduleBlobDeletionRequest) (*blockchain_api.RescheduleBlobDeletionResponse, error) {
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error) {
 	storeWithBlobDeletion, ok := b.store.(interface {
-		RescheduleBlobDeletion(ctx context.Context, id int64, deleteAtHeight uint32) (bool, error)
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
 	})
 	if !ok {
 		return nil, errors.NewStorageError(errStoreNoBlobDeletion)
 	}
 
-	rescheduled, err := storeWithBlobDeletion.RescheduleBlobDeletion(ctx, req.DeletionId, req.DeleteAtHeight)
+	extended, err := storeWithBlobDeletion.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
 	if err != nil {
 		return nil, err
 	}
 
-	return &blockchain_api.RescheduleBlobDeletionResponse{Rescheduled: rescheduled}, nil
+	return &blockchain_api.ExtendBlobDeletionResponse{Extended: extended}, nil
 }
 
 // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.

@@ -13,19 +13,16 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -158,7 +155,7 @@ func (m *mockBlockchainClient) CompleteBlobDeletions(ctx context.Context, comple
 
 // testBlobDeletionObserver implements BlobDeletionObserver for unit tests
 type testBlobDeletionObserver struct {
-	t        testing.TB
+	t        *testing.T
 	complete chan blobDeletionEvent
 }
 
@@ -548,72 +545,10 @@ func TestBlobDeletionIdempotency(t *testing.T) {
 // embedded client only satisfies the rest of ClientI; the pruner calls nothing else here.
 type blobDeletionServiceClient struct {
 	*blockchain.Mock
-	service       *blockchain.Blockchain
-	store         *blockchainsql.SQL
-	beforeAcquire func()
-
-	// beforeReschedule, when set, runs before each RescheduleBlobDeletion, to land a concurrent write.
-	beforeReschedule func(deletionID int64)
-	// rescheduleErr, when set, fails every RescheduleBlobDeletion; reschedules counts the calls.
-	rescheduleErr error
-	reschedules   int
-
-	// minedNotSetErr, when set, fails the next GetBlocksMinedNotSet only.
-	minedNotSetErr error
-}
-
-// RescheduleBlobDeletion goes through the blockchain service's own handler.
-func (c *blobDeletionServiceClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
-	c.reschedules++
-
-	if err := requireKeepDeadline(ctx); err != nil {
-		return false, err
-	}
-
-	if c.rescheduleErr != nil {
-		return false, c.rescheduleErr
-	}
-
-	if c.beforeReschedule != nil {
-		c.beforeReschedule(deletionID)
-	}
-
-	resp, err := c.service.RescheduleBlobDeletion(ctx, &blockchain_api.RescheduleBlobDeletionRequest{DeletionId: deletionID, DeleteAtHeight: deleteAtHeight})
-	if err != nil {
-		return false, err
-	}
-
-	return resp.Rescheduled, nil
-}
-
-// requireKeepDeadline refuses a call the pruner makes to keep a held deletion without its own bound.
-func requireKeepDeadline(ctx context.Context) error {
-	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) > keepHeldDeletionTimeout {
-		return errors.NewProcessingError("keeping a held deletion must be bounded by keepHeldDeletionTimeout")
-	}
-
-	return nil
-}
-
-// GetBlocksMinedNotSet goes to the store behind the service, which is what the service itself
-// does for it.
-func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([]*model.Block, error) {
-	if err := c.minedNotSetErr; err != nil {
-		c.minedNotSetErr = nil
-
-		return nil, err
-	}
-
-	return c.store.GetBlocksMinedNotSet(ctx)
+	service *blockchain.Blockchain
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
-	if c.beforeAcquire != nil {
-		c.beforeAcquire()
-		c.beforeAcquire = nil
-	}
-
 	excluded := make([]int32, len(excludeStoreTypes))
 	for i, storeType := range excludeStoreTypes {
 		excluded[i] = int32(storeType)
@@ -646,7 +581,7 @@ func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Contex
 // newBlobDeletionServiceHarness builds a pruner Server whose batch calls go to a real
 // blockchain service over sqlitememory, and returns it with the SQL store the deletions are
 // scheduled in and read back from.
-func newBlobDeletionServiceHarness(t testing.TB, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *blockchainsql.SQL, *testBlobDeletionObserver) {
+func newBlobDeletionServiceHarness(t *testing.T, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *blockchainsql.SQL, *testBlobDeletionObserver) {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -680,7 +615,7 @@ func newBlobDeletionServiceHarness(t testing.TB, blobStores map[storetypes.BlobS
 		logger:               logger,
 		settings:             tSettings,
 		blobStores:           blobStores,
-		blockchainClient:     &blobDeletionServiceClient{Mock: &blockchain.Mock{}, service: bcServer, store: sqlStore},
+		blockchainClient:     &blobDeletionServiceClient{Mock: &blockchain.Mock{}, service: bcServer},
 		blobDeletionObserver: observer,
 	}
 
@@ -856,7 +791,7 @@ func newHeldAndHealthyStores(t *testing.T) (authed, unauthed, healthy blob.Store
 
 // seedBlobDeletions writes count blobs to store and schedules their deletion for storeType at
 // deleteAtHeight, returning the keys in scheduling order.
-func seedBlobDeletions(t testing.TB, sqlStore *blockchainsql.SQL, store blob.Store, storeType storetypes.BlobStoreType, deleteAtHeight uint32, count int) [][]byte {
+func seedBlobDeletions(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, storeType storetypes.BlobStoreType, deleteAtHeight uint32, count int) [][]byte {
 	t.Helper()
 
 	ctx := context.Background()
@@ -1023,297 +958,4 @@ func TestBlobDeletion_ServiceIgnoringExclusionStillTerminates(t *testing.T) {
 	require.False(t, exists, "the healthy store's blob must be deleted")
 
 	requireHeldTxDeletions(t, sqlStore, authed, txKeys)
-}
-
-// BenchmarkProcessBlobDeletionsAtHeight runs one blob deletion pass over 100 due subtree blobs
-// against a real blockchain service: the normal path, with no block left unmarked.
-func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
-	store := memory.New()
-	server, sqlStore, _ := newBlobDeletionServiceHarness(b, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
-	server.blobDeletionObserver = nil
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		seedBlobDeletions(b, sqlStore, store, storetypes.SUBTREESTORE, 5, 100)
-		b.StartTimer()
-
-		server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
-	}
-}
-
-// TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks: after a mined_set wait timeout, blob deletion
-// moves the deletion of every unmarked block's subtree files forward and deletes the rest as before.
-// Once marked, a block's files go at the moved height and the hold is lowered.
-func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
-	tests := []struct {
-		name                         string
-		raised                       bool
-		moveFails                    bool
-		becomesUnmarkedAfterSnapshot bool
-		listFails                    bool
-	}{
-		{name: "after a timeout the unmarked blocks' files are kept", raised: true},
-		{name: "with no timeout files go by height as before", raised: false},
-		{name: "a failed move keeps the files and stops moving the rest", raised: true, moveFails: true},
-		{name: "a block that becomes unmarked after the snapshot keeps its files", raised: true, becomesUnmarkedAfterSnapshot: true},
-		{name: "a failed listing skips the pass and deletes nothing", raised: true, listFails: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := memory.New()
-			txStore := memory.New()
-			server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
-				storetypes.SUBTREESTORE: store,
-				storetypes.TXSTORE:      txStore,
-			})
-
-			genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
-			require.NoError(t, err)
-			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, genesis.Hash(), nil))
-
-			// The block waited for, a later block nobody waited for, both unmarked, and a marked one.
-			waited, waitedSubtree := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false, !tt.becomesUnmarkedAfterSnapshot)
-			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false, !tt.becomesUnmarkedAfterSnapshot)
-			_, markedSubtree := storeBlockWithSubtree(t, sqlStore, store, notWaited.Hash(), 3, true)
-
-			// The lane bitmaps file is keyed by the subtree's hash in the subtree store too, so the hold
-			// keeps it. The type is fileformat.FileTypeSubtreeLaneBitmaps in PR 2369.
-			require.NoError(t, store.Set(ctx, waitedSubtree[:], laneBitmapsFileType, []byte("lane bitmaps")))
-			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
-				BlobKey:        waitedSubtree[:],
-				FileType:       string(laneBitmapsFileType),
-				StoreType:      int32(storetypes.SUBTREESTORE),
-				DeleteAtHeight: 3,
-			})
-			require.NoError(t, err)
-
-			// A blob in another store under the same key as a held subtree is not held.
-			require.NoError(t, txStore.Set(ctx, waitedSubtree[:], fileformat.FileTypeTesting, []byte("not a subtree file")))
-			_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
-				BlobKey:        waitedSubtree[:],
-				FileType:       string(fileformat.FileTypeTesting),
-				StoreType:      int32(storetypes.TXSTORE),
-				DeleteAtHeight: 3,
-			})
-			require.NoError(t, err)
-
-			if tt.raised {
-				server.unminedHold.raise()
-			}
-
-			client := server.blockchainClient.(*blobDeletionServiceClient)
-			if tt.becomesUnmarkedAfterSnapshot {
-				client.beforeAcquire = func() {
-					require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, waited.Hash()))
-					require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, notWaited.Hash()))
-				}
-			}
-			if tt.moveFails {
-				client.rescheduleErr = errors.NewServiceUnavailableError("blockchain service unavailable")
-			}
-
-			const passHeight = uint32(20)
-
-			if tt.listFails {
-				client.minedNotSetErr = errors.NewServiceUnavailableError("blockchain service unavailable")
-				server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
-
-				requireSubtreeFiles(t, store, markedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
-				requireSubtreeFiles(t, store, waitedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
-				requireSubtreeFiles(t, store, notWaitedSubtree, true, "a pass that cannot list the unmarked blocks deletes nothing")
-
-				due, dueErr := sqlStore.GetPendingBlobDeletions(ctx, passHeight, 100)
-				require.NoError(t, dueErr)
-				require.NotEmpty(t, due, "the skipped pass leaves its deletions due")
-
-				return
-			}
-
-			server.processBlobDeletionsAtHeight(passHeight, chainhash.Hash{})
-			_, err = observer.waitFor(5 * time.Second)
-			require.NoError(t, err)
-
-			requireSubtreeFiles(t, store, markedSubtree, false, "a marked block's files go by height")
-			requireSubtreeFiles(t, store, waitedSubtree, tt.raised, "the files of the block waited for")
-			requireSubtreeFiles(t, store, notWaitedSubtree, tt.raised, "the files of an unmarked block nobody waited for")
-
-			laneBitmaps, err := store.Exists(ctx, waitedSubtree[:], laneBitmapsFileType)
-			require.NoError(t, err)
-			require.Equal(t, tt.raised, laneBitmaps, "the lane bitmaps file of the block waited for")
-
-			otherStore, err := txStore.Exists(ctx, waitedSubtree[:], fileformat.FileTypeTesting)
-			require.NoError(t, err)
-			require.False(t, otherStore, "only subtree store files are held")
-
-			if tt.moveFails {
-				require.Equal(t, 1, client.reschedules, "after one failed move the other held rows are left due without a call")
-			}
-
-			if !tt.raised || tt.moveFails {
-				return
-			}
-
-			retention := max(server.settings.GetSubtreeValidationBlockHeightRetention(), 1)
-
-			due, err := sqlStore.GetPendingBlobDeletions(ctx, passHeight+retention, 100)
-			require.NoError(t, err)
-			require.Len(t, due, 2*len(subtreeFileTypes)+1, "each kept file, lane bitmaps included, is due again one retention later")
-
-			for _, d := range due {
-				require.Equal(t, passHeight+retention, d.DeleteAtHeight)
-			}
-
-			// A later pass with the blocks still unmarked keeps them again.
-			server.processBlobDeletionsAtHeight(passHeight+retention, chainhash.Hash{})
-			_, err = observer.waitFor(5 * time.Second)
-			require.NoError(t, err)
-
-			requireSubtreeFiles(t, store, waitedSubtree, true, "still unmarked at the next pass")
-			requireSubtreeFiles(t, store, notWaitedSubtree, true, "still unmarked at the next pass")
-
-			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, waited.Hash(), nil))
-			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, notWaited.Hash(), nil))
-
-			server.processBlobDeletionsAtHeight(passHeight+2*retention, chainhash.Hash{})
-			_, err = observer.waitFor(5 * time.Second)
-			require.NoError(t, err)
-
-			requireSubtreeFiles(t, store, waitedSubtree, false, "a block marked since goes at its moved height")
-			requireSubtreeFiles(t, store, notWaitedSubtree, false, "a block marked since goes at its moved height")
-
-			_, holding := server.unminedHold.pending()
-			require.False(t, holding, "no unmarked block is left, so the hold is lowered")
-		})
-	}
-}
-
-// TestBlobDeletion_HeldFileMadePermanentStaysPermanent lands the block persister's cancel between
-// the pass acquiring a held row and moving it. The move finds no row and puts none back, so the file
-// stays permanent.
-func TestBlobDeletion_HeldFileMadePermanentStaysPermanent(t *testing.T) {
-	ctx := context.Background()
-	store := memory.New()
-	server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{storetypes.SUBTREESTORE: store})
-
-	genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
-	require.NoError(t, err)
-	require.NoError(t, sqlStore.SetBlockMinedSet(ctx, genesis.Hash(), nil))
-
-	_, subtreeHash := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
-
-	client := server.blockchainClient.(*blobDeletionServiceClient)
-	client.beforeReschedule = func(int64) {
-		for _, fileType := range subtreeFileTypes {
-			_ = sqlStore.CancelBlobDeletion(ctx, subtreeHash[:], string(fileType), int32(storetypes.SUBTREESTORE))
-		}
-	}
-
-	server.unminedHold.raise()
-	server.processBlobDeletionsAtHeight(20, chainhash.Hash{})
-	_, err = observer.waitFor(5 * time.Second)
-	require.NoError(t, err)
-
-	requireSubtreeFiles(t, store, subtreeHash, true, "a held file made permanent meanwhile")
-
-	_, total, err := sqlStore.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
-	require.NoError(t, err)
-	require.Zero(t, total, "no deletion is left for a file the persister made permanent")
-}
-
-// TestUnminedSubtreeHolds_BlockAtPassHeight pins the boundary of the hold: an unmarked block at the
-// pass height keeps it raised, and one above the pass height lowers it while still being held.
-func TestUnminedSubtreeHolds_BlockAtPassHeight(t *testing.T) {
-	const passHeight = uint32(20)
-
-	for _, tt := range []struct {
-		height  uint32
-		holding bool
-	}{{height: passHeight, holding: true}, {height: passHeight + 1, holding: false}} {
-		subtreeHash := chainhash.HashH([]byte("subtree"))
-
-		blockchainClient := &blockchain.Mock{}
-		blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{{Height: tt.height, Subtrees: []*chainhash.Hash{&subtreeHash}}}, nil)
-		t.Cleanup(func() { blockchainClient.AssertExpectations(t) })
-
-		server := &Server{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), blockchainClient: blockchainClient}
-		server.unminedHold.raise()
-
-		holds, err := server.unminedSubtreeHolds(context.Background(), passHeight)
-		require.NoError(t, err)
-		require.Contains(t, holds, subtreeHash)
-
-		_, holding := server.unminedHold.pending()
-		require.Equal(t, tt.holding, holding, "unmarked block at height %d", tt.height)
-	}
-}
-
-// laneBitmapsFileType is the lane bitmaps file a subtree has beside its subtree files.
-const laneBitmapsFileType = fileformat.FileType("subtreeLaneBitmaps")
-
-// subtreeFileTypes are the files storeBlockWithSubtree writes for a block's subtree.
-var subtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
-
-// storeBlockWithSubtree stores a block at height on prev with one subtree, subtrees_set true unless
-// overridden and mined_set as given, and writes the subtree's files due for deletion at height 3.
-func storeBlockWithSubtree(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, prev *chainhash.Hash, height uint32, mined bool, subtreesSet ...bool) (*model.Block, chainhash.Hash) {
-	t.Helper()
-
-	ctx := context.Background()
-	subtreeHash := chainhash.HashH([]byte(fmt.Sprintf("subtree of block %d", height)))
-	merkle := chainhash.HashH([]byte(fmt.Sprintf("block %d", height)))
-
-	genesis, _, err := sqlStore.GetBestBlockHeader(ctx)
-	require.NoError(t, err)
-
-	block := &model.Block{
-		Header: &model.BlockHeader{
-			Version:        1,
-			Timestamp:      1296688602 + height*600,
-			HashPrevBlock:  prev,
-			HashMerkleRoot: &merkle,
-			Bits:           genesis.Bits,
-		},
-		Height:           height,
-		TransactionCount: 1,
-		Subtrees:         []*chainhash.Hash{&subtreeHash},
-	}
-
-	_, _, err = sqlStore.StoreBlock(ctx, block, "test_peer")
-	require.NoError(t, err)
-	if len(subtreesSet) == 0 || subtreesSet[0] {
-		require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, block.Hash()))
-	}
-
-	if mined {
-		require.NoError(t, sqlStore.SetBlockMinedSet(ctx, block.Hash(), nil))
-	}
-
-	for _, fileType := range subtreeFileTypes {
-		require.NoError(t, store.Set(ctx, subtreeHash[:], fileType, []byte("subtree file")))
-
-		_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
-			BlobKey:        subtreeHash[:],
-			FileType:       string(fileType),
-			StoreType:      int32(storetypes.SUBTREESTORE),
-			DeleteAtHeight: 3,
-		})
-		require.NoError(t, err)
-	}
-
-	return block, subtreeHash
-}
-
-func requireSubtreeFiles(t *testing.T, store blob.Store, subtreeHash chainhash.Hash, want bool, msg string) {
-	t.Helper()
-
-	for _, fileType := range subtreeFileTypes {
-		exists, err := store.Exists(context.Background(), subtreeHash[:], fileType)
-		require.NoError(t, err)
-		require.Equal(t, want, exists, "%s: %s", msg, fileType)
-	}
 }

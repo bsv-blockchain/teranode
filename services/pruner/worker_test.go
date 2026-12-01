@@ -272,9 +272,6 @@ func TestWaitForBlockMinedStatusTimeout(t *testing.T) {
 	// Verify lastProcessedHeight was NOT updated (pruning was skipped)
 	require.Equal(t, uint32(0), server.lastProcessedHeight.Load(),
 		"lastProcessedHeight should remain 0 when mined_set wait times out")
-
-	_, holding := server.unminedHold.pending()
-	require.True(t, holding, "a timed-out wait raises the hold on unmarked blocks' subtree files")
 }
 
 // TestWaitForBlockMinedStatusSkippedWhenNoBAClient verifies that without a

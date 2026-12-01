@@ -248,11 +248,13 @@ func TestFileOptionsToQuery(t *testing.T) {
 			WithDeleteAt(bhr),
 			WithFilename("test.txt"),
 			WithAllowOverwrite(true),
+			WithExtendOnly(),
 		}
 
 		query := FileOptionsToQuery(fileformat.FileTypeSubtreeMeta, opts...)
 
 		assert.Equal(t, "5", query.Get("dah"))
+		assert.Equal(t, "true", query.Get("extendOnly"), "an extend-only SetDAH stays extend-only through the HTTP blob server")
 		assert.Equal(t, "test.txt", query.Get("filename"))
 		assert.Equal(t, fileformat.FileTypeSubtreeMeta.String(), query.Get("fileType"))
 		assert.Empty(t, query.Get("allowOverwrite"), "FileOptionsToQuery never emits overwrite; only HTTPStore.SetFromReader adds it, to a POST")
@@ -272,6 +274,7 @@ func TestQueryToFileOptions(t *testing.T) {
 			"blockHeightRetention": []string{"5"},
 			"filename":             []string{"test.txt"},
 			"allowOverwrite":       []string{"true"},
+			"extendOnly":           []string{"true"},
 		}
 
 		opts, err := QueryToFileOptions(query)
@@ -279,6 +282,7 @@ func TestQueryToFileOptions(t *testing.T) {
 		options := NewFileOptions(opts...)
 
 		assert.Equal(t, uint32(5), options.DAH)
+		assert.True(t, options.ExtendOnly)
 		assert.Equal(t, "test.txt", options.Filename)
 		assert.False(t, options.AllowOverwrite, "QueryToFileOptions must never reconstruct overwrite")
 	})

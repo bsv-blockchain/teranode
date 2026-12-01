@@ -49,3 +49,11 @@ type BlobDeletionScheduler interface {
 	//   - error: Any error that occurred during cancellation
 	CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error)
 }
+
+// BlobDeletionExtender is the part of a BlobDeletionScheduler that an extend-only SetDAH needs
+// (see WithExtendOnly). blockchain.ClientI satisfies it.
+type BlobDeletionExtender interface {
+	// ExtendBlobDeletion moves the blob's scheduled deletion to deleteAtHeight unless it is already
+	// due later. It never schedules one, and reports whether the blob had one.
+	ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error)
+}

@@ -3,12 +3,14 @@ package blockvalidation
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 )
 
 // subtreeRecovery fetches a stored block's subtree files from peers when setMined finds them gone.
@@ -243,4 +245,59 @@ func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subt
 	}
 
 	return errors.NewExternalError("[setTxMined] none of %d peers served %s %s [%s]", len(failures), what, subtreeHash.String(), strings.Join(failures, "; "))
+}
+
+// keepSubtreeFilesTimeout bounds extending the subtree files of one block whose setMined attempt
+// failed.
+const keepSubtreeFilesTimeout = time.Minute
+
+// setMinedSubtreeFileTypes are the subtree store files setMined reads for a block.
+var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData}
+
+// keepSubtreeFiles runs after a setMined attempt for block failed. It extends the delete-at height
+// of the block's subtree files to the retention counted from the best height, so the retry still
+// finds them. The extension only moves a scheduled deletion later and never schedules one, so a file
+// the block persister made permanent stays permanent. A file already gone is passed over: setMined
+// fetches it from a peer when it needs it.
+func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Block) {
+	if block == nil || len(block.Subtrees) == 0 || ctx.Err() != nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, keepSubtreeFilesTimeout)
+	defer cancel()
+
+	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
+	if err != nil {
+		u.logger.Warnf("[setTxMined][%s] could not extend the subtree files of the failed attempt: failed to get the best height: %v", block.Hash().String(), err)
+
+		return
+	}
+
+	dah := max(bestHeight, block.Height) + u.settings.GetSubtreeValidationBlockHeightRetention()
+
+	var failed int
+
+	var lastErr error
+
+	for _, subtreeHash := range block.Subtrees {
+		if subtreeHash == nil {
+			continue
+		}
+
+		for _, fileType := range setMinedSubtreeFileTypes {
+			if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !errors.Is(setErr, errors.ErrNotFound) {
+				failed++
+				lastErr = setErr
+			}
+		}
+	}
+
+	if failed > 0 {
+		u.logger.Warnf("[setTxMined][%s] failed to extend %d subtree files of the failed attempt to height %d, the last with: %v", block.Hash().String(), failed, dah, lastErr)
+
+		return
+	}
+
+	u.logger.Infof("[setTxMined][%s] extended the subtree files of the failed attempt to height %d", block.Hash().String(), dah)
 }

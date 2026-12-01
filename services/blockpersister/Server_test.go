@@ -879,7 +879,7 @@ func (m *MockBlockchainClient) CancelBlobDeletion(ctx context.Context, blobKey [
 	return false, nil
 }
 
-func (m *MockBlockchainClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
+func (m *MockBlockchainClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
 	return false, nil
 }
 

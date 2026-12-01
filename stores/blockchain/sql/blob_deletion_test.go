@@ -94,10 +94,10 @@ func TestScheduleBlobDeletionUpsert(t *testing.T) {
 	assert.Equal(t, 0, list[0].RetryCount, "retry_count should be reset to 0")
 }
 
-// TestRescheduleBlobDeletion pins that a reschedule only moves a deletion later and never re-creates a
-// cancelled one, on SQLite and PostgreSQL. A later height scheduled after the pruner acquired the row
-// must not be pulled back to the pruner's hold height.
-func TestRescheduleBlobDeletion(t *testing.T) {
+// TestExtendBlobDeletion pins that an extension only moves a blob's deletion later and never schedules
+// one, on SQLite and PostgreSQL: a later height set by another writer is kept, and a blob made
+// permanent stays permanent.
+func TestExtendBlobDeletion(t *testing.T) {
 	for _, backend := range []string{"sqlite", "postgres"} {
 		t.Run(backend, func(t *testing.T) {
 			storeURL := "sqlitememory:///"
@@ -131,45 +131,57 @@ func TestRescheduleBlobDeletion(t *testing.T) {
 			id, err := s.ScheduleBlobDeletion(ctx, req)
 			require.NoError(t, err)
 
-			moved, err := s.RescheduleBlobDeletion(ctx, id, 500)
+			// Another blob under the same key in another store is left alone.
+			other := &ScheduleRequest{BlobKey: req.BlobKey, FileType: req.FileType, StoreType: 2, DeleteAtHeight: 100}
+			otherID, err := s.ScheduleBlobDeletion(ctx, other)
 			require.NoError(t, err)
-			require.True(t, moved)
-			requireDeleteAtHeight(t, ctx, s, id, 500)
 
-			// Another writer schedules the same blob later; a hold computed before that keeps the row
-			// and reports it, but leaves the later height.
+			extended, err := s.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, 500)
+			require.NoError(t, err)
+			require.True(t, extended)
+			requireDeleteAtHeight(t, ctx, s, id, 500)
+			requireDeleteAtHeight(t, ctx, s, otherID, 100)
+
+			// A later height another writer set is kept.
 			req.DeleteAtHeight = 800
 			_, err = s.ScheduleBlobDeletion(ctx, req)
 			require.NoError(t, err)
 
-			moved, err = s.RescheduleBlobDeletion(ctx, id, 600)
+			extended, err = s.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, 600)
 			require.NoError(t, err)
-			require.True(t, moved)
+			require.True(t, extended)
 			requireDeleteAtHeight(t, ctx, s, id, 800)
 
-			// A cancelled deletion stays cancelled: moving it by id inserts nothing.
+			// A blob made permanent has no deletion, and an extension does not schedule one.
 			require.NoError(t, s.CancelBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType))
 
-			moved, err = s.RescheduleBlobDeletion(ctx, id, 900)
+			extended, err = s.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, 900)
 			require.NoError(t, err)
-			require.False(t, moved)
+			require.False(t, extended)
 
 			_, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
 			require.NoError(t, err)
-			require.Zero(t, total)
+			require.Equal(t, 1, total, "only the other store's deletion is left")
 		})
 	}
 }
 
-// requireDeleteAtHeight asserts the only scheduled deletion is id, due at height.
+// requireDeleteAtHeight asserts the scheduled deletion id is due at height.
 func requireDeleteAtHeight(t *testing.T, ctx context.Context, s *SQL, id int64, height uint32) {
 	t.Helper()
 
-	list, total, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
+	list, _, err := s.ListScheduledBlobDeletions(ctx, &ListFilters{Limit: 10})
 	require.NoError(t, err)
-	require.Equal(t, 1, total)
-	require.Equal(t, id, list[0].ID)
-	require.Equal(t, height, list[0].DeleteAtHeight)
+
+	for _, d := range list {
+		if d.ID == id {
+			require.Equal(t, height, d.DeleteAtHeight)
+
+			return
+		}
+	}
+
+	require.Failf(t, "no scheduled deletion", "id %d", id)
 }
 
 func TestCancelBlobDeletion(t *testing.T) {

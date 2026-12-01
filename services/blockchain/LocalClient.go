@@ -583,8 +583,8 @@ func (c *LocalClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fi
 	return false, errors.NewProcessingError(errNotImplemented)
 }
 
-// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to another height.
-func (c *LocalClient) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *LocalClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
 	return false, errors.NewProcessingError(errNotImplemented)
 }
 

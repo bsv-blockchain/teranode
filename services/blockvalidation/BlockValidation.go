@@ -1860,6 +1860,13 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}
 	}
 
+	// A failed attempt is retried; its subtree files must still be there for the retry.
+	defer func() {
+		if err != nil {
+			u.keepSubtreeFiles(ctx, block)
+		}
+	}()
+
 	_, blockHeaderMeta, err = u.blockchainClient.GetBlockHeader(ctx, blockHash)
 	if err != nil {
 		return errors.NewServiceError("[setTxMined][%s] failed to get block header from blockchain", blockHash.String(), err)

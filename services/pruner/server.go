@@ -83,12 +83,6 @@ type Server struct {
 	blobNotify           chan pruneSignal
 	blobDeletionObserver BlobDeletionObserver
 
-	// unminedHold is raised when a mined_set wait times out, and at start. While it is raised, each
-	// blob deletion pass lists the blocks still waiting to be marked mined and keeps their subtree
-	// files (see unminedSubtreeHolds). A pass that finds none of those blocks at or below its height
-	// lowers it, and while it is lowered a pass pays two atomic loads for it.
-	unminedHold unminedHold
-
 	// The stamp worker. stamper is nil for a store that does not stamp, and then no worker
 	// runs. stampNotify holds one signal, the latest. stampRetry is the retry timer's
 	// interval, a constant in production and short in tests.
@@ -108,7 +102,7 @@ func New(
 	blockchainClient blockchain.ClientI,
 	blockAssemblyClient blockassembly.ClientI,
 ) *Server {
-	s := &Server{
+	return &Server{
 		ctx:                 ctx,
 		logger:              logger,
 		settings:            tSettings,
@@ -122,11 +116,6 @@ func New(
 		stampRetry:          stampRetryInterval,
 		stats:               gocore.NewStat("pruner"),
 	}
-
-	// A block left unmarked before a restart has no wait to time out for it again.
-	s.unminedHold.raise()
-
-	return s
 }
 
 // Init initializes the pruner service. This is called before Start() and is responsible

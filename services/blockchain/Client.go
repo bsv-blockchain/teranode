@@ -2577,17 +2577,19 @@ func (c *Client) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 	return resp.Cancelled, nil
 }
 
-// RescheduleBlobDeletion moves a scheduled blob deletion, found by its id, to a later height.
-func (c *Client) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
-	resp, err := c.client.RescheduleBlobDeletion(ctx, &blockchain_api.RescheduleBlobDeletionRequest{
-		DeletionId:     deletionID,
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *Client) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	resp, err := c.client.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{
+		BlobKey:        blobKey,
+		FileType:       fileType,
+		StoreType:      int32(storeType),
 		DeleteAtHeight: deleteAtHeight,
 	})
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)
 	}
 
-	return resp.Rescheduled, nil
+	return resp.Extended, nil
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.

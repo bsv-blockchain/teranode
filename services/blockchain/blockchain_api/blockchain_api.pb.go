@@ -6838,28 +6838,30 @@ func (x *CancelBlobDeletionResponse) GetMessage() string {
 	return ""
 }
 
-type RescheduleBlobDeletionRequest struct {
+type ExtendBlobDeletionRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	DeletionId     int64                  `protobuf:"varint,1,opt,name=deletion_id,json=deletionId,proto3" json:"deletion_id,omitempty"`
-	DeleteAtHeight uint32                 `protobuf:"varint,2,opt,name=delete_at_height,json=deleteAtHeight,proto3" json:"delete_at_height,omitempty"`
+	BlobKey        []byte                 `protobuf:"bytes,1,opt,name=blob_key,json=blobKey,proto3" json:"blob_key,omitempty"`
+	FileType       string                 `protobuf:"bytes,2,opt,name=file_type,json=fileType,proto3" json:"file_type,omitempty"`
+	StoreType      int32                  `protobuf:"varint,3,opt,name=store_type,json=storeType,proto3" json:"store_type,omitempty"`
+	DeleteAtHeight uint32                 `protobuf:"varint,4,opt,name=delete_at_height,json=deleteAtHeight,proto3" json:"delete_at_height,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
 
-func (x *RescheduleBlobDeletionRequest) Reset() {
-	*x = RescheduleBlobDeletionRequest{}
+func (x *ExtendBlobDeletionRequest) Reset() {
+	*x = ExtendBlobDeletionRequest{}
 	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RescheduleBlobDeletionRequest) String() string {
+func (x *ExtendBlobDeletionRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RescheduleBlobDeletionRequest) ProtoMessage() {}
+func (*ExtendBlobDeletionRequest) ProtoMessage() {}
 
-func (x *RescheduleBlobDeletionRequest) ProtoReflect() protoreflect.Message {
+func (x *ExtendBlobDeletionRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -6871,46 +6873,60 @@ func (x *RescheduleBlobDeletionRequest) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RescheduleBlobDeletionRequest.ProtoReflect.Descriptor instead.
-func (*RescheduleBlobDeletionRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use ExtendBlobDeletionRequest.ProtoReflect.Descriptor instead.
+func (*ExtendBlobDeletionRequest) Descriptor() ([]byte, []int) {
 	return file_services_blockchain_blockchain_api_blockchain_api_proto_rawDescGZIP(), []int{119}
 }
 
-func (x *RescheduleBlobDeletionRequest) GetDeletionId() int64 {
+func (x *ExtendBlobDeletionRequest) GetBlobKey() []byte {
 	if x != nil {
-		return x.DeletionId
+		return x.BlobKey
+	}
+	return nil
+}
+
+func (x *ExtendBlobDeletionRequest) GetFileType() string {
+	if x != nil {
+		return x.FileType
+	}
+	return ""
+}
+
+func (x *ExtendBlobDeletionRequest) GetStoreType() int32 {
+	if x != nil {
+		return x.StoreType
 	}
 	return 0
 }
 
-func (x *RescheduleBlobDeletionRequest) GetDeleteAtHeight() uint32 {
+func (x *ExtendBlobDeletionRequest) GetDeleteAtHeight() uint32 {
 	if x != nil {
 		return x.DeleteAtHeight
 	}
 	return 0
 }
 
-type RescheduleBlobDeletionResponse struct {
+type ExtendBlobDeletionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Rescheduled   bool                   `protobuf:"varint,1,opt,name=rescheduled,proto3" json:"rescheduled,omitempty"`
+	Extended      bool                   `protobuf:"varint,1,opt,name=extended,proto3" json:"extended,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *RescheduleBlobDeletionResponse) Reset() {
-	*x = RescheduleBlobDeletionResponse{}
+func (x *ExtendBlobDeletionResponse) Reset() {
+	*x = ExtendBlobDeletionResponse{}
 	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *RescheduleBlobDeletionResponse) String() string {
+func (x *ExtendBlobDeletionResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*RescheduleBlobDeletionResponse) ProtoMessage() {}
+func (*ExtendBlobDeletionResponse) ProtoMessage() {}
 
-func (x *RescheduleBlobDeletionResponse) ProtoReflect() protoreflect.Message {
+func (x *ExtendBlobDeletionResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -6922,14 +6938,14 @@ func (x *RescheduleBlobDeletionResponse) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use RescheduleBlobDeletionResponse.ProtoReflect.Descriptor instead.
-func (*RescheduleBlobDeletionResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use ExtendBlobDeletionResponse.ProtoReflect.Descriptor instead.
+func (*ExtendBlobDeletionResponse) Descriptor() ([]byte, []int) {
 	return file_services_blockchain_blockchain_api_blockchain_api_proto_rawDescGZIP(), []int{120}
 }
 
-func (x *RescheduleBlobDeletionResponse) GetRescheduled() bool {
+func (x *ExtendBlobDeletionResponse) GetExtended() bool {
 	if x != nil {
-		return x.Rescheduled
+		return x.Extended
 	}
 	return false
 }
@@ -8691,13 +8707,15 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\rcancel_reason\x18\x04 \x01(\tR\fcancelReason\"T\n" +
 	"\x1aCancelBlobDeletionResponse\x12\x1c\n" +
 	"\tcancelled\x18\x01 \x01(\bR\tcancelled\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"j\n" +
-	"\x1dRescheduleBlobDeletionRequest\x12\x1f\n" +
-	"\vdeletion_id\x18\x01 \x01(\x03R\n" +
-	"deletionId\x12(\n" +
-	"\x10delete_at_height\x18\x02 \x01(\rR\x0edeleteAtHeight\"B\n" +
-	"\x1eRescheduleBlobDeletionResponse\x12 \n" +
-	"\vrescheduled\x18\x01 \x01(\bR\vrescheduled\"\xd2\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\x9c\x01\n" +
+	"\x19ExtendBlobDeletionRequest\x12\x19\n" +
+	"\bblob_key\x18\x01 \x01(\fR\ablobKey\x12\x1b\n" +
+	"\tfile_type\x18\x02 \x01(\tR\bfileType\x12\x1d\n" +
+	"\n" +
+	"store_type\x18\x03 \x01(\x05R\tstoreType\x12(\n" +
+	"\x10delete_at_height\x18\x04 \x01(\rR\x0edeleteAtHeight\"8\n" +
+	"\x1aExtendBlobDeletionResponse\x12\x1a\n" +
+	"\bextended\x18\x01 \x01(\bR\bextended\"\xd2\x01\n" +
 	"\x1dListScheduledDeletionsRequest\x12\x1d\n" +
 	"\n" +
 	"min_height\x18\x01 \x01(\rR\tminHeight\x12\x1d\n" +
@@ -8818,7 +8836,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\fFSMStateType\x12\b\n" +
 	"\x04IDLE\x10\x00\x12\v\n" +
 	"\aRUNNING\x10\x01\x12\x12\n" +
-	"\x0eCATCHINGBLOCKS\x10\x02\"\x04\b\x03\x10\x03*\rLEGACYSYNCING2\xf9:\n" +
+	"\x0eCATCHINGBLOCKS\x10\x02\"\x04\b\x03\x10\x03*\rLEGACYSYNCING2\xed:\n" +
 	"\rBlockchainAPI\x12F\n" +
 	"\n" +
 	"HealthGRPC\x12\x16.google.protobuf.Empty\x1a\x1e.blockchain_api.HealthResponse\"\x00\x12E\n" +
@@ -8887,8 +8905,8 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x12LocateBlockHeaders\x12).blockchain_api.LocateBlockHeadersRequest\x1a*.blockchain_api.LocateBlockHeadersResponse\"\x00\x12^\n" +
 	"\x14GetBestHeightAndTime\x12\x16.google.protobuf.Empty\x1a,.blockchain_api.GetBestHeightAndTimeResponse\"\x00\x12s\n" +
 	"\x14ScheduleBlobDeletion\x12+.blockchain_api.ScheduleBlobDeletionRequest\x1a,.blockchain_api.ScheduleBlobDeletionResponse\"\x00\x12m\n" +
-	"\x12CancelBlobDeletion\x12).blockchain_api.CancelBlobDeletionRequest\x1a*.blockchain_api.CancelBlobDeletionResponse\"\x00\x12y\n" +
-	"\x16RescheduleBlobDeletion\x12-.blockchain_api.RescheduleBlobDeletionRequest\x1a..blockchain_api.RescheduleBlobDeletionResponse\"\x00\x12y\n" +
+	"\x12CancelBlobDeletion\x12).blockchain_api.CancelBlobDeletionRequest\x1a*.blockchain_api.CancelBlobDeletionResponse\"\x00\x12m\n" +
+	"\x12ExtendBlobDeletion\x12).blockchain_api.ExtendBlobDeletionRequest\x1a*.blockchain_api.ExtendBlobDeletionResponse\"\x00\x12y\n" +
 	"\x16ListScheduledDeletions\x12-.blockchain_api.ListScheduledDeletionsRequest\x1a..blockchain_api.ListScheduledDeletionsResponse\"\x00\x12|\n" +
 	"\x17GetPendingBlobDeletions\x12..blockchain_api.GetPendingBlobDeletionsRequest\x1a/.blockchain_api.GetPendingBlobDeletionsResponse\"\x00\x12Y\n" +
 	"\x12RemoveBlobDeletion\x12).blockchain_api.RemoveBlobDeletionRequest\x1a\x16.google.protobuf.Empty\"\x00\x12\x85\x01\n" +
@@ -9060,8 +9078,8 @@ var file_services_blockchain_blockchain_api_blockchain_api_proto_goTypes = []any
 	(*ScheduleBlobDeletionResponse)(nil),             // 119: blockchain_api.ScheduleBlobDeletionResponse
 	(*CancelBlobDeletionRequest)(nil),                // 120: blockchain_api.CancelBlobDeletionRequest
 	(*CancelBlobDeletionResponse)(nil),               // 121: blockchain_api.CancelBlobDeletionResponse
-	(*RescheduleBlobDeletionRequest)(nil),            // 122: blockchain_api.RescheduleBlobDeletionRequest
-	(*RescheduleBlobDeletionResponse)(nil),           // 123: blockchain_api.RescheduleBlobDeletionResponse
+	(*ExtendBlobDeletionRequest)(nil),                // 122: blockchain_api.ExtendBlobDeletionRequest
+	(*ExtendBlobDeletionResponse)(nil),               // 123: blockchain_api.ExtendBlobDeletionResponse
 	(*ListScheduledDeletionsRequest)(nil),            // 124: blockchain_api.ListScheduledDeletionsRequest
 	(*ScheduledDeletion)(nil),                        // 125: blockchain_api.ScheduledDeletion
 	(*ListScheduledDeletionsResponse)(nil),           // 126: blockchain_api.ListScheduledDeletionsResponse
@@ -9197,7 +9215,7 @@ var file_services_blockchain_blockchain_api_blockchain_api_proto_depIdxs = []int
 	151, // 100: blockchain_api.BlockchainAPI.GetBestHeightAndTime:input_type -> google.protobuf.Empty
 	118, // 101: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:input_type -> blockchain_api.ScheduleBlobDeletionRequest
 	120, // 102: blockchain_api.BlockchainAPI.CancelBlobDeletion:input_type -> blockchain_api.CancelBlobDeletionRequest
-	122, // 103: blockchain_api.BlockchainAPI.RescheduleBlobDeletion:input_type -> blockchain_api.RescheduleBlobDeletionRequest
+	122, // 103: blockchain_api.BlockchainAPI.ExtendBlobDeletion:input_type -> blockchain_api.ExtendBlobDeletionRequest
 	124, // 104: blockchain_api.BlockchainAPI.ListScheduledDeletions:input_type -> blockchain_api.ListScheduledDeletionsRequest
 	127, // 105: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:input_type -> blockchain_api.GetPendingBlobDeletionsRequest
 	129, // 106: blockchain_api.BlockchainAPI.RemoveBlobDeletion:input_type -> blockchain_api.RemoveBlobDeletionRequest
@@ -9296,7 +9314,7 @@ var file_services_blockchain_blockchain_api_blockchain_api_proto_depIdxs = []int
 	112, // 199: blockchain_api.BlockchainAPI.GetBestHeightAndTime:output_type -> blockchain_api.GetBestHeightAndTimeResponse
 	119, // 200: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:output_type -> blockchain_api.ScheduleBlobDeletionResponse
 	121, // 201: blockchain_api.BlockchainAPI.CancelBlobDeletion:output_type -> blockchain_api.CancelBlobDeletionResponse
-	123, // 202: blockchain_api.BlockchainAPI.RescheduleBlobDeletion:output_type -> blockchain_api.RescheduleBlobDeletionResponse
+	123, // 202: blockchain_api.BlockchainAPI.ExtendBlobDeletion:output_type -> blockchain_api.ExtendBlobDeletionResponse
 	126, // 203: blockchain_api.BlockchainAPI.ListScheduledDeletions:output_type -> blockchain_api.ListScheduledDeletionsResponse
 	128, // 204: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:output_type -> blockchain_api.GetPendingBlobDeletionsResponse
 	151, // 205: blockchain_api.BlockchainAPI.RemoveBlobDeletion:output_type -> google.protobuf.Empty

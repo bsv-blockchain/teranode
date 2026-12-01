@@ -1388,9 +1388,9 @@ func (m *Mock) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType 
 	return args.Bool(0), args.Error(1)
 }
 
-// RescheduleBlobDeletion mocks the RescheduleBlobDeletion method
-func (m *Mock) RescheduleBlobDeletion(ctx context.Context, deletionID int64, deleteAtHeight uint32) (bool, error) {
-	args := m.Called(ctx, deletionID, deleteAtHeight)
+// ExtendBlobDeletion mocks the ExtendBlobDeletion method
+func (m *Mock) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	args := m.Called(ctx, blobKey, fileType, storeType, deleteAtHeight)
 	return args.Bool(0), args.Error(1)
 }
 

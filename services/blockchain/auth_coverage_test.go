@@ -78,7 +78,7 @@ func TestBlockchainAuthMethodCoverage(t *testing.T) {
 		"/blockchain_api.BlockchainAPI/GetBestHeightAndTime":                true,
 		"/blockchain_api.BlockchainAPI/ScheduleBlobDeletion":                true,
 		"/blockchain_api.BlockchainAPI/CancelBlobDeletion":                  true,
-		"/blockchain_api.BlockchainAPI/RescheduleBlobDeletion":              true,
+		"/blockchain_api.BlockchainAPI/ExtendBlobDeletion":                  true,
 		"/blockchain_api.BlockchainAPI/ListScheduledDeletions":              true,
 		"/blockchain_api.BlockchainAPI/GetPendingBlobDeletions":             true,
 		"/blockchain_api.BlockchainAPI/RemoveBlobDeletion":                  true,

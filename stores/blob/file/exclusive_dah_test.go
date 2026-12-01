@@ -34,6 +34,10 @@ func (s sqlDeletionScheduler) CancelBlobDeletion(ctx context.Context, key []byte
 	return true, s.store.CancelBlobDeletion(ctx, key, fileType, int32(storeType))
 }
 
+func (s sqlDeletionScheduler) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {
+	return s.store.ExtendBlobDeletion(ctx, key, fileType, int32(storeType), dah)
+}
+
 func exclusiveDAHStores(t *testing.T) (*file.File, *blockchainsql.SQL) {
 	t.Helper()
 
@@ -128,4 +132,48 @@ func TestAPlainWriteStillSchedulesItsDeletion(t *testing.T) {
 
 	require.NoError(t, f.Set(ctx, key, fileformat.FileTypeTesting, []byte("x"), options.WithDeleteAt(300)))
 	require.Equal(t, []uint32{300}, scheduledFor(t, bc, key))
+}
+
+// An extend-only SetDAH is how setMined keeps the subtree files of a block it failed to mark. It
+// must only move a scheduled deletion later: a file the block persister made permanent with
+// SetDAH(0) keeps no deletion, and a later height another writer set is kept.
+func TestExtendOnlySetDAHNeverUndoesPermanent(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		permanent bool
+		laterDAH  uint32
+		extendTo  uint32
+		want      []uint32
+	}{
+		{name: "a scheduled deletion is moved later", extendTo: 600, want: []uint32{600}},
+		{name: "an extension to height 0 does not make the file permanent", extendTo: 0, want: []uint32{100}},
+		{name: "a later deletion is kept", laterDAH: 900, extendTo: 600, want: []uint32{900}},
+		{name: "a permanent file stays permanent", permanent: true, extendTo: 600},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			f, bc := exclusiveDAHStores(t)
+			key := []byte("subtree-of-a-failed-block")
+
+			require.NoError(t, f.Set(ctx, key, fileformat.FileTypeSubtree, []byte("subtree"), options.WithDeleteAt(100)))
+
+			if tt.permanent {
+				require.NoError(t, f.SetDAH(ctx, key, fileformat.FileTypeSubtree, 0))
+			}
+
+			if tt.laterDAH != 0 {
+				require.NoError(t, f.SetDAH(ctx, key, fileformat.FileTypeSubtree, tt.laterDAH))
+			}
+
+			require.NoError(t, f.SetDAH(ctx, key, fileformat.FileTypeSubtree, tt.extendTo, options.WithExtendOnly()))
+			require.Equal(t, tt.want, scheduledFor(t, bc, key))
+		})
+	}
+
+	t.Run("a missing file is not found", func(t *testing.T) {
+		f, _ := exclusiveDAHStores(t)
+
+		err := f.SetDAH(context.Background(), []byte("gone"), fileformat.FileTypeSubtree, 600, options.WithExtendOnly())
+		require.ErrorIs(t, err, errors.ErrNotFound)
+	})
 }
