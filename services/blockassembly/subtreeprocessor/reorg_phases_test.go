@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/prometheus/client_golang/prometheus"
@@ -225,6 +226,45 @@ func TestReorgBlocks_SummaryCountsHaveAStableOrder(t *testing.T) {
 	want = append(want, "mark_true", "mark_false")
 
 	require.Equal(t, want, names)
+}
+
+// A forward step without a remainder pass still needs a count group before d2.
+func TestMoveForwardBlock_SkippedRemainderStepReportsCountGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		own  bool
+	}{
+		{name: "own subtree", own: true},
+		{name: "empty block"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stp, block := newMoveForwardCommitBoundaryProcessor(t)
+
+			if tc.own {
+				for i := 0; i < 40; i++ {
+					n := subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 7}), Fee: 1, SizeInBytes: 100}
+					require.NoError(t, stp.AddDirectly(&n, &subtreepkg.TxInpoints{}, true))
+				}
+
+				require.NotEmpty(t, stp.chainedSubtrees)
+				block.Subtrees = []*chainhash.Hash{stp.chainedSubtrees[0].RootHash()}
+			} else {
+				block.Subtrees = nil
+			}
+
+			logger := &phaseLogger{}
+			stp.logger = logger
+			stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+			_, _, err := stp.moveForwardBlock(t.Context(), block, true, map[chainhash.Hash]struct{}{}, false, true)
+			require.NoError(t, err)
+			stp.phases.count("d2", 0)
+			stp.phases.finish(false)
+
+			require.Equal(t, []countValue{
+				{"remainder", -1}, {"hits", -1}, {"last_hit_position", -1}, {"d2", 0},
+			}, summaryCounts(logger.summary("reorgBlocks")))
+		})
+	}
 }
 
 // hits counts the nodes a step's block mined that block assembly held, the nodes the lost block

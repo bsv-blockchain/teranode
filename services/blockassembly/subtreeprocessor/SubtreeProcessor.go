@@ -7945,6 +7945,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 			return err
 		}
 
+		stp.phases.skipRemainderCounts()
+
 		// Unlike the foreign-block branch above, this path never dequeues:
 		// processOwnBlockNodes only reads the old half and SetIfNotExists's
 		// into the new one, so rollback here is fully safe and there is no
@@ -8159,6 +8161,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
+		stp.phases.skipRemainderCounts()
 
 		return nil, nil, nil, nil
 	}
