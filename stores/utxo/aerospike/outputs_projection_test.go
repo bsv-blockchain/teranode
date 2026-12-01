@@ -18,7 +18,8 @@ import (
 // validator uses to re-extend transactions (GHSA-v76m-6vc7-g7c7).
 //
 // For an inline parent, fields.Outputs skips the inputs bin. Externally stored
-// parents have no outputs bin, so this projection still fetches the full body.
+// parents have no outputs bin, so this projection rebuilds their outputs from the
+// blob and drops the inputs.
 //
 // Fails before the fix: the Get switch had no fields.Outputs case, so the bin
 // was fetched as a dependency of fields.Tx but never decoded on its own, and
@@ -48,10 +49,9 @@ func TestGetOutputsProjection(t *testing.T) {
 		require.Equal(t, []byte(*want.LockingScript), []byte(*resp.Tx.Outputs[i].LockingScript), "output %d script", i)
 	}
 
-	// The point of the projection, and true only for an inline parent: the
-	// inputs bin is not fetched. An externally-stored parent has no outputs bin
-	// at all, so it takes the full-body branch instead — see the external case
-	// below, which does carry inputs.
+	// The point of the projection: the inputs bin is not fetched. An externally
+	// stored parent has no outputs bin at all, so it rebuilds the outputs from the
+	// blob instead and drops the inputs; see the external case below.
 	require.Empty(t, resp.Tx.Inputs, "fields.Outputs must not pull the inputs bin for an inline parent")
 }
 
@@ -107,8 +107,8 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		requireSpendableOutputsOnly(t, items[0].Data.Tx)
 	})
 
-	// A read naming fields.Tx, or fields.Inputs with fields.Outputs, gets the full body.
-	// fields.Inputs alone does not fetch the external bin, so it never reaches this path.
+	// A read naming fields.Tx, or fields.Inputs with fields.Outputs, takes the full
+	// transaction read. fields.Inputs alone does not fetch the external bin.
 	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}} {
 		t.Run(fmt.Sprintf("%v keeps the full body", requested), func(t *testing.T) {
 			items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
@@ -160,29 +160,39 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		})
 	}
 
-	t.Run("a malformed heights bin fails the read and caches no fallback", func(t *testing.T) {
-		parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
-		bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte("malformed heights")...))
-		parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
+	// Heights asked for but missing or malformed fail the read before any post-Genesis
+	// fallback is cached for the parent.
+	for _, broken := range []struct {
+		name  string
+		value aerospike.Value
+	}{
+		{"a malformed heights bin fails the read and caches no fallback", aerospike.NewListValue([]interface{}{"bad"})},
+		{"a missing heights bin fails the read and caches no fallback", aerospike.NewNullValue()},
+	} {
+		t.Run(broken.name, func(t *testing.T) {
+			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(broken.name)...))
+			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
 
-		_, err := store.Create(ctx, parent, genesis-1, utxo.WithMinedBlockInfo(
-			utxo.MinedBlockInfo{BlockID: 1, BlockHeight: genesis - 1, SubtreeIdx: 0, OnLongestChain: true}))
-		require.NoError(t, err)
+			_, err := store.Create(ctx, parent, genesis-1, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: genesis - 1, SubtreeIdx: 0, OnLongestChain: true}))
+			require.NoError(t, err)
 
-		hash := parent.TxIDChainHash()
-		key, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
-		require.Nil(t, aErr)
-		require.Nil(t, client.PutBins(nil, key, aerospike.NewBin(fields.BlockHeights.String(), aerospike.NewListValue([]interface{}{"bad"}))))
+			hash := parent.TxIDChainHash()
+			key, aErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.Nil(t, aErr)
+			require.Nil(t, client.PutBins(nil, key, aerospike.NewBin(fields.BlockHeights.String(), broken.value)))
 
-		items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
-		require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
-		require.Error(t, items[0].Err)
+			items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
+			require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
+			require.Error(t, items[0].Err)
 
-		// A post-Genesis fallback cached by the failed read would keep the bare OP_RETURN here.
-		got, err := store.GetOutpointsFromExternalStore(ctx, *hash, genesis-1)
-		require.NoError(t, err)
-		require.Nil(t, got.Outputs[0])
-	})
+			// A post-Genesis fallback cached by the failed read would keep the bare OP_RETURN here.
+			got, err := store.GetOutpointsFromExternalStore(ctx, *hash, genesis-1)
+			require.NoError(t, err)
+			require.Nil(t, got.Outputs[0])
+		})
+	}
 }
 
 // Both requested field orders must retain both projections of an inline parent.
