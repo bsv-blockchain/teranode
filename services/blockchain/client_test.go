@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -4964,4 +4965,44 @@ func TestClientExtendBlobDeletion(t *testing.T) {
 
 	_, err = (&LocalClient{}).ExtendBlobDeletion(ctx, key, "subtree", 1, 600)
 	require.Error(t, err, "the local client does not extend deletions")
+}
+
+// deadlineRecordingStore records whether each blob-deletion call reached the store with a deadline.
+type deadlineRecordingStore struct {
+	*blockchainstore.MockStore
+
+	scheduleDeadline, extendDeadline bool
+}
+
+func (s *deadlineRecordingStore) ScheduleBlobDeletion(ctx context.Context, _ *blockchainsql.ScheduleRequest) (int64, error) {
+	_, s.scheduleDeadline = ctx.Deadline()
+
+	return 1, nil
+}
+
+func (s *deadlineRecordingStore) ExtendBlobDeletion(ctx context.Context, _ []byte, _ string, _ int32, _ uint32) (bool, error) {
+	_, s.extendDeadline = ctx.Deadline()
+
+	return true, nil
+}
+
+// TestBlobDeletionKeepLaterCallsAreBounded pins that the server bounds a keep-later schedule and an
+// extension, so a caller with no deadline cannot wait on a row lock for ever; a plain schedule is
+// left as it was.
+func TestBlobDeletionKeepLaterCallsAreBounded(t *testing.T) {
+	ctx := context.Background()
+	store := &deadlineRecordingStore{MockStore: &blockchainstore.MockStore{}}
+	server := &Blockchain{store: store}
+
+	_, err := server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10})
+	require.NoError(t, err)
+	require.False(t, store.scheduleDeadline, "a plain schedule is unchanged")
+
+	_, err = server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10, KeepLater: true})
+	require.NoError(t, err)
+	require.True(t, store.scheduleDeadline, "a keep-later schedule is bounded")
+
+	_, err = server.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{BlobKey: []byte("k"), FileType: "subtree", DeleteAtHeight: 10})
+	require.NoError(t, err)
+	require.True(t, store.extendDeadline, "an extension is bounded")
 }
