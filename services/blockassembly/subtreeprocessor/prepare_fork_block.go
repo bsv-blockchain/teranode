@@ -235,7 +235,10 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		return err
 	}
 
-	e.firstMask, _ = markFirstSet(first, e.txMap, forkPrepareWorkers())
+	e.firstMask, _ = markFirstSet(ctx, first, e.txMap, forkPrepareWorkers())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return nil
 }
