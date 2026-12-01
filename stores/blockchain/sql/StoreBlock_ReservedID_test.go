@@ -348,7 +348,7 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			_, _, err = s.StoreBlock(ctx, block1, "")
 			require.Error(t, err)
 			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
-			require.Less(t, time.Since(start), 7*time.Second, "the check must wait on the lock about 2 s, not as long as the caller's context")
+			require.Less(t, time.Since(start), 4500*time.Millisecond, "the check must wait on the lock about 2 s, not as long as the caller's context")
 		}},
 		{"at the checkpoint's own height, the reservation refuses the no-id store", func(t *testing.T, ctx context.Context, s *SQL) {
 			withCheckpointAt(s, int32(block1.Height)) //nolint:gosec

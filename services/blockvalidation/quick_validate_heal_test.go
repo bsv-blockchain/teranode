@@ -785,42 +785,55 @@ func TestSetMined_StoredWithoutItsRecords_RepeatSpends(t *testing.T) {
 func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *testing.T) {
 	want := cleanSpenders(t)
 
-	h := newCrashHarness(t, crashMode{backend: "sqlite"})
-	f := h.interruptedBlock()
-	h.storedWithoutItsRecords(f, interruptionCuts[0])
+	for _, rewind := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reservations cleared by a rewind %t", rewind), func(t *testing.T) {
+			h := newCrashHarness(t, crashMode{backend: "sqlite"})
+			f := h.interruptedBlock()
+			h.storedWithoutItsRecords(f, interruptionCuts[0])
 
-	_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
-	require.NoError(t, err)
+			_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+			require.NoError(t, err)
 
-	_, err = h.utxoStore.Create(h.ctx, extendedIn(f, f.txs[1]), f.block.Height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: meta.ID, BlockHeight: f.block.Height}))
-	require.NoError(t, err)
-	h.fullValidationCreatesOf(f, f.txs[2:])
+			_, err = h.utxoStore.Create(h.ctx, extendedIn(f, f.txs[1]), f.block.Height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: meta.ID, BlockHeight: f.block.Height}))
+			require.NoError(t, err)
+			h.fullValidationCreatesOf(f, f.txs[2:])
 
-	// The heal marks the records, writes the parent's and dies before it spends the child's input.
-	stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
-	require.NoError(t, err)
+			// The heal marks the records, writes the parent's and dies before it spends the child's input.
+			stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
+			require.NoError(t, err)
 
-	existing, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
-	require.NoError(t, err)
+			existing, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+			require.NoError(t, err)
+			require.NoError(t, h.bv.setHealMarker(h.ctx, stored, existing, false))
+			h.fullValidationCreatesOf(f, f.txs[:1])
 
-	require.NoError(t, h.bv.setHealMarker(h.ctx, stored, existing, false))
-	h.fullValidationCreatesOf(f, f.txs[:1])
+			if rewind { // the rewind tool clears every reservation before it deletes blocks
+				_, err = h.openFileChain().GetDB().ExecContext(h.ctx, `DELETE FROM block_id_reservations`)
+				require.NoError(t, err)
+				h.openFileChain()
+			}
 
-	h.bv.settings.GlobalBlockHeightRetention = 1 // half of it is 0, so the chain is already past it
-	require.Error(t, h.setMinedAsTheWorkerDoes(f.block))
+			h.bv.settings.GlobalBlockHeightRetention = 1 // half of it is 0, so the chain is already past it
+			require.Error(t, h.setMinedAsTheWorkerDoes(f.block))
 
-	_, meta, err = h.chain.GetBlockHeader(h.ctx, f.block.Hash())
-	require.NoError(t, err)
-	require.False(t, meta.MinedSet, "the block must stay unmarked while its heal cannot run")
+			_, meta, err = h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+			require.NoError(t, err)
+			require.False(t, meta.MinedSet, "the block must stay unmarked while its heal cannot run")
 
-	h.bv.settings.GlobalBlockHeightRetention = 288
-	require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
-	h.requireBlockComplete(f, want)
+			h.bv.settings.GlobalBlockHeightRetention = 288
+			require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
+			h.requireBlockComplete(f, want)
 
-	for _, tx := range f.txs {
-		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
-		require.NoError(t, err)
-		require.NotContains(t, record.BlockIDs, healMarkerBlockID, "a finished heal takes its mark off %s", tx.TxID())
+			marker := healMarkerHash(f.block.Hash())
+			markerID, err := h.bv.blockchainClient.AssignBlockID(h.ctx, &marker)
+			require.NoError(t, err)
+
+			for _, tx := range f.txs {
+				record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
+				require.NoError(t, err)
+				require.NotContains(t, record.BlockIDs, uint32(markerID), "a finished heal takes its mark off %s", tx.TxID()) //nolint:gosec
+			}
+		})
 	}
 }
 
