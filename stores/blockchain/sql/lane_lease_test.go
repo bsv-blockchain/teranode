@@ -1947,3 +1947,151 @@ func TestARenewalThatGetsTheRowFirstKeepsItsLease(t *testing.T) {
 		require.Equal(t, 0, countRows(t, s, `SELECT COUNT(*) FROM lane_close WHERE lease_id = $1`, s.leaseParam(id)))
 	})
 }
+
+// The standalone sweep and a lease open's sweep each close stale leases in one UPDATE, which locks
+// rows in the order it meets them. A row moved by an update is met in another order by a scan that
+// starts later, so the two can wait on each other. Staged with held locks, neither may deadlock.
+func TestCloseStaleLaneLeasesNeverDeadlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	for _, tc := range []struct {
+		name string
+		// second is the other sweep: one that finds F fresh and so does not wait for it.
+		second func(ctx context.Context, s *SQL) error
+	}{
+		{"a lease open", func(ctx context.Context, s *SQL) error {
+			req := leaseOpen("opener")
+			req.CloseAfter = time.Hour
+
+			_, _, _, err := s.OpenLaneLease(ctx, req)
+
+			return err
+		}},
+		{"another sweep", func(ctx context.Context, s *SQL) error {
+			_, err := s.CloseStaleLaneLeases(ctx, time.Hour)
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cleanup := setupLanePostgresStore(t)
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+
+			lanes := make([]uint8, 3)
+
+			for i := range lanes {
+				_, g, _, err := s.OpenLaneLease(ctx, leaseOpen(fmt.Sprintf("held-%d", i)))
+				require.NoError(t, err)
+
+				lanes[i] = g.Lane
+			}
+
+			x, f, y := lanes[0], lanes[1], lanes[2]
+
+			exec := func(q string, args ...any) {
+				t.Helper()
+
+				_, err := s.db.ExecContext(ctx, q, args...)
+				require.NoError(t, err)
+			}
+
+			// X and Y are two hours stale, F is fresh, and the table holds them in the order X, F, Y.
+			exec(`UPDATE lane_lease SET renewed_at = renewed_at - interval '2 hours' WHERE lane = $1`, int(x))
+			exec(`UPDATE lane_lease SET holder = holder WHERE lane = $1`, int(f))
+			exec(`UPDATE lane_lease SET renewed_at = renewed_at - interval '2 hours' WHERE lane = $1`, int(y))
+			require.Equal(t, []int{int(x), int(f), int(y)}, laneLeaseOrder(ctx, t, s))
+
+			// k2 holds F; k moves X to the end of the table and holds the new row until it commits.
+			k2, k2pid := laneLeaseHoldingTx(ctx, t, s, `SELECT lane FROM lane_lease WHERE lane = $1 FOR UPDATE`, int(f))
+			k, kpid := laneLeaseHoldingTx(ctx, t, s, `UPDATE lane_lease SET holder = holder WHERE lane = $1`, int(x))
+
+			sweepErr := make(chan error, 1)
+
+			go func() {
+				_, err := s.CloseStaleLaneLeases(ctx, 0)
+				sweepErr <- err
+			}()
+
+			// The sweep waits for k at X's old row; once k commits it locks X's new row and waits for F.
+			laneLeaseBlockedBy(ctx, t, s, kpid)
+			require.NoError(t, k.Commit())
+
+			sweepPid := laneLeaseBlockedBy(ctx, t, s, k2pid)
+
+			secondErr := make(chan error, 1)
+
+			go func() { secondErr <- tc.second(ctx, s) }()
+
+			// Without the hand-out lock the second sweep would lock Y and wait for X, closing the cycle.
+			// With it, the second call waits on the lock the sweep holds and locks no row until it commits.
+			laneLeaseBlockedBy(ctx, t, s, sweepPid)
+			require.NoError(t, k2.Rollback())
+
+			require.NoError(t, <-sweepErr, "the sweep")
+			require.NoError(t, <-secondErr, "the %s", tc.name)
+		})
+	}
+}
+
+// laneLeaseOrder returns the lanes of lane_lease in the order a sequential scan meets them.
+func laneLeaseOrder(ctx context.Context, t *testing.T, s *SQL) []int {
+	t.Helper()
+
+	rows, err := s.db.QueryContext(ctx, `SELECT lane FROM lane_lease ORDER BY ctid`)
+	require.NoError(t, err)
+
+	defer func() { _ = rows.Close() }()
+
+	var order []int
+
+	for rows.Next() {
+		var l int
+
+		require.NoError(t, rows.Scan(&l))
+
+		order = append(order, l)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return order
+}
+
+// laneLeaseHoldingTx runs q in a transaction it leaves open, and returns it with its backend's pid.
+func laneLeaseHoldingTx(ctx context.Context, t *testing.T, s *SQL, q string, args ...any) (*sql.Tx, int) {
+	t.Helper()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = tx.Rollback() })
+
+	var pid int
+
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+
+	_, err = tx.ExecContext(ctx, q, args...)
+	require.NoError(t, err)
+
+	return tx, pid
+}
+
+// laneLeaseBlockedBy waits until a backend is blocked by pid, and returns that backend's pid.
+func laneLeaseBlockedBy(ctx context.Context, t *testing.T, s *SQL, pid int) int {
+	t.Helper()
+
+	var blocked int
+
+	require.Eventually(t, func() bool {
+		err := s.db.QueryRowContext(ctx, `SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1`, pid).Scan(&blocked)
+
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "no backend blocked by %d", pid)
+
+	return blocked
+}

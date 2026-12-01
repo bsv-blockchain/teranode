@@ -11,75 +11,107 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// The block gate for a peer's block, at utxostore_laneMigration shadow (lanes Phase 1). Before the
-// block is stored, block validation reads the lane bitmaps subtree validation saved beside each of
-// the block's subtrees, merges them lane by lane into the block's map rows, and hands the rows to
-// AddBlock, which inserts them in the block's own database transaction. Readers load the rows at
-// shadow and do not act on them, so nothing here can stop a block: a subtree without usable
-// bitmaps means the block is stored without rows, and a count that does not match is counted and
-// logged while whatever rows were built still go with the block. A block whose bitmaps files were
-// all read but hold no position has no rows to go, and counts as fewer.
+// A block's lane map rows from its subtrees' lane bitmaps files, at utxostore_laneMigration shadow
+// (lanes Phase 1). Every route that creates a subtree's records writes the subtree's file: subtree
+// validation before the subtree file, quick validation before it stores the block. The mined step
+// reads the block's files, merges them lane by lane into the block's rows and inserts them before
+// mined_set goes true (storeMinedLaneRows). A failure leaves mined_set false, and the retry for
+// blocks not yet mined runs the step again. A block whose files hold no position has no rows.
 
 // laneBitmapReadConcurrency bounds the subtree bitmap reads in flight across every block, not per
 // block, and a read a block stopped waiting for keeps its slot until it returns. The file subtree
 // store's reads share one process-wide pool of read permits with the block store
 // (filestore_read_concurrency), and a read stuck on a hung disk keeps its permit until the disk
 // answers. So however many blocks give up on stuck reads, those reads hold at most this many
-// permits: a later block finds no free slot, times out and is stored without rows.
+// permits: a later block finds no free slot, times out and is retried.
 const laneBitmapReadConcurrency = 16
 
-// laneBitmapReadTimeout bounds how long the reads of one block's lane bitmaps files may hold up
-// storing the block. The reads sit on the block-store path, and at shadow a slow or stalled
-// subtree store must not delay a block: past the deadline the block is stored without rows, even
-// if a read is still stuck in the store (readSubtreeLaneBitmaps). A variable so a test can shorten
-// it.
+// laneBitmapReadTimeout bounds how long the reads of one block's lane bitmaps files may hold up the
+// mined step, which marks blocks one at a time: past the deadline the step fails and is retried,
+// even if a read is still stuck in the store (readSubtreeLaneBitmaps). A variable so a test can
+// shorten it.
 var laneBitmapReadTimeout = 5 * time.Second
 
-// laneRows builds block's lane map rows from its subtrees' lane bitmaps, or returns nil when lanes
-// are off or the rows cannot be built, which is counted and logged.
-func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block) []lane.MapRow {
+// laneRows builds block's lane map rows from its subtrees' lane bitmaps files, for the mined
+// step. It returns no rows when lanes are off or the block has no subtrees. A missing or unreadable
+// file is written again from its subtree's records (rewriteSubtreeLaneBitmaps), and the subtree's
+// other files are kept, since the block is stored. A file not read in time, or rows that cannot be
+// built, is an error, which leaves the block not yet mined for the retry. withoutRecord is the
+// number of the block's transactions stored without a record, as catch-up stores one it skipped as
+// unspendable, which the member count leaves out.
+func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, withoutRecord uint64) ([]lane.MapRow, error) {
 	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil || len(block.Subtrees) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	start := time.Now()
 
-	bitmaps, missing, unreadable, timedOut := u.readSubtreeLaneBitmaps(ctx, block)
+	bitmaps, outcomes := u.readSubtreeLaneBitmaps(ctx, block)
 
-	if missing > 0 || unreadable > 0 || timedOut > 0 {
-		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsAbsent, missing)
-		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsUnreadable, unreadable)
-		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsTimedOut, timedOut)
-		u.logger.Warnf("[laneRows][%s] storing the block without lane rows: of its %d subtrees, %d have no lane bitmaps, %d have unreadable ones and %d were not read in time", block.Hash().String(), len(block.Subtrees), missing, unreadable, timedOut)
+	var missing, unreadable, timedOut int
 
-		return nil
+	for _, o := range outcomes {
+		switch o {
+		case bitmapsAbsent:
+			missing++
+		case bitmapsUnreadable:
+			unreadable++
+		case bitmapsTimedOut:
+			timedOut++
+		}
+	}
+
+	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsAbsent, missing)
+	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsUnreadable, unreadable)
+	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsTimedOut, timedOut)
+
+	if timedOut > 0 {
+		return nil, errors.NewProcessingError("[laneRows][%s] %d of its %d subtrees' lane bitmaps were not read in time", block.Hash().String(), timedOut, len(block.Subtrees))
+	}
+
+	for i, o := range outcomes {
+		if o != bitmapsAbsent && o != bitmapsUnreadable {
+			continue
+		}
+
+		var err error
+		if bitmaps[i], err = u.rewriteSubtreeLaneBitmaps(ctx, block, i); err != nil {
+			return nil, err
+		}
 	}
 
 	rows, err := lane.BuildBlockRows(bitmaps)
 	if err != nil {
 		lane.CountRowInsertFailure(lane.BlockPeer)
-		u.logger.Warnf("[laneRows][%s] storing the block without lane rows, which could not be built: %v", block.Hash().String(), err)
 
-		return nil
+		return nil, errors.NewProcessingError("[laneRows][%s] building the block's lane map rows", block.Hash().String(), err)
 	}
 
 	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
 	lane.ObserveBlockRows(lane.BlockPeer, rows)
-	u.checkLaneRowCount(block, rows.Members)
+	// A mismatch is counted and logged, and the rows still go in (plan P2 and P2b): in Phase 1 a
+	// transaction can lack a position, and every retry would find the same count. Step 5's strict
+	// gate returns this error instead, once every member has a position.
+	_ = u.checkLaneRowCount(block, rows.Members, withoutRecord)
 
-	return rows.Rows
+	return rows.Rows, nil
 }
 
 // checkLaneRowCount compares the members of a block's rows with its transactions less the
-// coinbase, which takes no position from a lane, and counts and logs a difference.
-func (u *BlockValidation) checkLaneRowCount(block *model.Block, members uint64) {
+// coinbase, which the rows leave out, and less withoutRecord, the transactions the block was stored
+// without a record for, and counts and logs a difference. It returns a difference as an error, for
+// Step 5's strict gate, except for rows with no member at all: a block whose records hold no
+// position, as one stored before shadow, has no rows by rule.
+func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, withoutRecord uint64) error {
 	var want uint64
 	if block.TransactionCount > 0 {
 		want = block.TransactionCount - 1
 	}
 
+	want -= min(want, withoutRecord)
+
 	if members == want {
-		return
+		return nil
 	}
 
 	direction := lane.MismatchFewer
@@ -88,7 +120,13 @@ func (u *BlockValidation) checkLaneRowCount(block *model.Block, members uint64) 
 	}
 
 	lane.CountRowMismatch(lane.BlockPeer, direction)
-	u.logger.Warnf("[laneRows][%s] lane rows hold %d members, the block has %d transactions besides its coinbase", block.Hash().String(), members, want)
+	u.logger.Warnf("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
+
+	if members == 0 {
+		return nil
+	}
+
+	return errors.NewProcessingError("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
 }
 
 // Outcomes of one subtree's lane bitmaps read.
@@ -109,15 +147,15 @@ type subtreeBitmapsRead struct {
 
 // readSubtreeLaneBitmaps reads and decodes the lane bitmaps of every subtree of block, in subtree
 // order, and returns within laneBitmapReadTimeout, or when ctx ends, whether or not every read has.
-// It counts the subtrees whose file is absent, those whose file could not be read or decoded or
-// belongs to another subtree, and those not read by the deadline.
+// It reports each subtree's outcome: read, file absent, file that could not be read or decoded or
+// belongs to another subtree, or not read by the deadline.
 //
 // It does not wait for a read past the deadline, because the file subtree store does not stop a
 // read for its context once the read holds its read permit: a hung disk would otherwise hold the
 // block for as long as the disk does. Each read reports on a channel with room for every subtree,
 // so a read that finishes late never blocks, and one that never finishes keeps only its own
 // goroutine, its store's read permit and its slot of the shared pool until the disk answers.
-func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *model.Block) ([]lane.LaneBitmaps, int, int, int) {
+func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *model.Block) ([]lane.LaneBitmaps, []int) {
 	n := len(block.Subtrees)
 
 	readCtx, cancel := context.WithTimeout(ctx, laneBitmapReadTimeout)
@@ -149,21 +187,13 @@ func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *mod
 		}
 	}
 
-	var missing, unreadable, timedOut int
-
 	for i, o := range outcome {
-		switch o {
-		case bitmapsAbsent:
-			missing++
-		case bitmapsUnreadable:
-			unreadable++
-		case bitmapsTimedOut:
-			timedOut++
+		if o != bitmapsRead {
 			bitmaps[i] = nil
 		}
 	}
 
-	return bitmaps, missing, unreadable, timedOut
+	return bitmaps, outcome
 }
 
 // laneBitmapReadSlots is the slot pool every block's bitmap reads share; see

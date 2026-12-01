@@ -122,7 +122,9 @@ type validationResult struct {
 }
 
 // validationDoneHooks run after a block's validation result is published: settle with the block
-// and its validation error, then wake once the block no longer counts as validating.
+// and its validation error, then wake once the attempt has settled. A caller still waiting on the
+// block keeps it counting as validating. The last one to leave also calls wake, from its own
+// goroutine, which can be before the attempt has settled.
 type validationDoneHooks struct {
 	settle func(*chainhash.Hash, error)
 	wake   func()
@@ -279,6 +281,10 @@ type BlockValidation struct {
 	// stopped waiting for included (lane_rows.go); laneBitmapReadSlots makes it.
 	laneBitmapSlots     chan struct{}
 	laneBitmapSlotsOnce sync.Once
+	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
+	// see quickLaneReadSlots.
+	quickLaneSlots     chan struct{}
+	quickLaneSlotsOnce sync.Once
 
 	// subtreeBlockHeightRetention specifies how long subtrees should be retained
 	subtreeBlockHeightRetention uint32
@@ -333,8 +339,15 @@ type BlockValidation struct {
 	blocksCurrentlyValidating *txmap.SyncedMap[chainhash.Hash, *validationResult]
 
 	// validatingMu orders a waiter taking over a finished attempt's blocksCurrentlyValidating
-	// entry against that attempt dropping it (takeOverValidation, dropValidationIfCurrent).
+	// entry against that attempt dropping it (takeOverValidation, dropValidationIfCurrent), and
+	// guards validationWaiters.
 	validatingMu sync.Mutex
+
+	// validationWaiters counts, per block, the callers of runOncePerBlock waiting on another
+	// attempt of it. While it is above zero the block still counts as validating: an attempt that
+	// ended without a verdict is about to be taken over by one of them, and the block's children
+	// must not be released before the takeover publishes. Nil until the first waiter.
+	validationWaiters map[chainhash.Hash]int
 
 	// writeGate lets one validation at a time, quick or full, write a block's UTXO records.
 	writeGate blockWriteGate
@@ -712,8 +725,9 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 							//   ValidateBlock() → updateSubtreesDAH() → SetBlockSubtreesSet() → notification
 							//
 							// Quick Validation (Catchup) sends no BlockSubtreesSet: its commitBlock inserts
-							// the block with subtrees_set and mined_set already true, so this worker would
-							// skip the block on its MinedSet guard anyway.
+							// the block with subtrees_set true, and with mined_set true when lanes are off, so
+							// this worker would skip the block on its MinedSet guard anyway. At shadow its
+							// commit runs the mined step itself, or queues the block here when that fails.
 							//
 							// TIMING GUARANTEES:
 							// BlockSubtreesSet is sent AFTER:
@@ -2002,6 +2016,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// mined_set here would make the worker's MinedSet guard and the mined-not-set sweep both
 	// skip the block for good, leaving its transactions tagged for a chain state that no
 	// longer holds.
+	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
+	// it, so records an earlier step finished are in them.
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
+		return err
+	}
+
 	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
@@ -2048,11 +2068,20 @@ func (u *BlockValidation) isParentMined(ctx context.Context, blockHeader *model.
 	return parentBlockMined, nil
 }
 
-// IsValidating reports whether the block is being validated, on any path, or its settle hook has
-// not finished yet. A settled validation whose entry is still kept for the validationResultGrace
-// window does not count: its outcome is already in the store, and the window serves only
-// duplicate arrivals.
+// IsValidating reports whether the block is being validated, on any path, its settle hook has
+// not finished yet, or a caller still waits on one of its attempts and may take it over. A settled
+// validation whose entry is still kept for the validationResultGrace window does not count: its
+// outcome is already in the store, and the window serves only duplicate arrivals.
 func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	waiting := u.validationWaiters[*blockHash] > 0
+
+	if waiting {
+		return true
+	}
+
 	result, ok := u.blocksCurrentlyValidating.Get(*blockHash)
 	if !ok {
 		return false
@@ -2073,7 +2102,9 @@ func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
 
 // SetValidationDoneHooks sets the hooks run, on their own goroutine, each time a block's
 // validation result is published: settle with the block and the validation error, then wake once
-// the block no longer counts as validating. Either may be nil.
+// the attempt has settled. A caller still waiting on the block keeps it counting as validating.
+// The last one to leave also calls wake, from its own goroutine, which can be before the attempt
+// has settled. Either may be nil.
 func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, error), wake func()) {
 	u.validationDoneHooks.Store(&validationDoneHooks{settle: settle, wake: wake})
 }
@@ -2082,7 +2113,9 @@ func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, er
 // Another caller waits; if the finished attempt's result is caller-specific
 // (isCallerSpecificResult) and this caller's context is still active, this caller validates the
 // block unless another caller has already taken the entry over, in which case it waits for that
-// attempt; otherwise it returns the finished attempt's result.
+// attempt; otherwise it returns the finished attempt's result. A waiting caller keeps the block
+// counting as validating until it returns or its takeover is published, so the block's children
+// are not released in between.
 // validationResultGrace is how long a finished validation's result that is not caller-specific
 // stays published for concurrent arrivals of the same block before runOncePerBlock drops the
 // entry, and a re-entry in that window is answered from it. A caller-specific result is dropped
@@ -2107,7 +2140,18 @@ func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainh
 		settled: make(chan struct{}),
 	}
 
-	existingResult, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(*blockHash, result)
+	existingResult, wasFirst := u.claimValidation(*blockHash, result)
+
+	waiting := !wasFirst
+	if waiting {
+		// A waiter that returns, or panics, stops holding the block's children. One that takes
+		// over is uncounted by takeOverValidation as its own attempt is published.
+		defer func() {
+			if waiting {
+				u.stopWaiting(*blockHash)
+			}
+		}()
+	}
 
 	for !wasFirst {
 		// The revalidation worker's retry does not wait for another attempt, which can itself wait
@@ -2134,6 +2178,7 @@ func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainh
 		u.logger.Infof("[ValidateBlock][%s] another attempt ended without a verdict (%v), validating the block here", blockHash.String(), existingErr)
 
 		existingResult, wasFirst = u.takeOverValidation(*blockHash, existingResult, result)
+		waiting = !wasFirst
 	}
 
 	// Store and broadcast the result, and remove the entry after the grace window. This is a
@@ -2152,9 +2197,9 @@ func (u *BlockValidation) runOncePerBlock(ctx context.Context, blockHash *chainh
 		result.mu.Unlock()
 		close(result.done)
 
-		// The entry is dropped only after settle, however long it takes: without the entry the
-		// block no longer counts as validating, and its children would be released before they
-		// have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
+		// The entry is dropped only after settle, however long it takes: without the entry, and
+		// with no caller waiting on it, the block no longer counts as validating, and its children
+		// would be released before they have their class. A panic in settle is logged, not fatal (BV-STARTUP-007), and still
 		// releases the children.
 		go func(err error) {
 			hooks := u.validationDoneHooks.Load()
@@ -2211,26 +2256,81 @@ func isCallerSpecificResult(err error) bool {
 		errors.As(err, &gateBusy)
 }
 
+// claimValidation inserts result as hash's attempt, or returns the attempt already there and
+// counts the caller as waiting on hash. Both happen under validatingMu, so the caller is counted
+// before that attempt can drop its entry.
+func (u *BlockValidation) claimValidation(hash chainhash.Hash, result *validationResult) (*validationResult, bool) {
+	u.validatingMu.Lock()
+	defer u.validatingMu.Unlock()
+
+	existing, wasFirst := u.blocksCurrentlyValidating.SetIfNotExists(hash, result)
+	if !wasFirst {
+		if u.validationWaiters == nil {
+			u.validationWaiters = make(map[chainhash.Hash]int)
+		}
+
+		u.validationWaiters[hash]++
+	}
+
+	return existing, wasFirst
+}
+
+// stopWaiting uncounts a waiter on hash that returns without taking the validation over. The
+// last one wakes the queue: a wake while it still waited found the block validating.
+func (u *BlockValidation) stopWaiting(hash chainhash.Hash) {
+	u.validatingMu.Lock()
+	last := u.uncountWaiterLocked(hash)
+	u.validatingMu.Unlock()
+
+	if !last {
+		return
+	}
+
+	if hooks := u.validationDoneHooks.Load(); hooks != nil && hooks.wake != nil {
+		hooks.wake()
+	}
+}
+
+// uncountWaiterLocked drops one waiter on hash and reports whether it was the last. The caller
+// holds validatingMu.
+func (u *BlockValidation) uncountWaiterLocked(hash chainhash.Hash) bool {
+	u.validationWaiters[hash]--
+	if u.validationWaiters[hash] > 0 {
+		return false
+	}
+
+	delete(u.validationWaiters, hash)
+
+	return true
+}
+
 // takeOverValidation replaces a finished attempt's entry with next, so the caller runs the
 // validation itself. When another caller has replaced the entry, that entry is returned with took
 // false and the caller waits on it. When the entry is already gone, next is inserted and took is
 // true, unless a newer attempt landed first, in which case that attempt is returned with took false.
+// A caller that takes over stops counting as a waiter in the same step, so the block counts as
+// validating throughout.
 func (u *BlockValidation) takeOverValidation(hash chainhash.Hash, finished, next *validationResult) (current *validationResult, took bool) {
 	u.validatingMu.Lock()
 	defer u.validatingMu.Unlock()
 
 	current, ok := u.blocksCurrentlyValidating.Get(hash)
-	if !ok {
-		return u.blocksCurrentlyValidating.SetIfNotExists(hash, next)
-	}
 
-	if current != finished {
+	switch {
+	case !ok:
+		current, took = u.blocksCurrentlyValidating.SetIfNotExists(hash, next)
+	case current != finished:
 		return current, false
+	default:
+		u.blocksCurrentlyValidating.Set(hash, next)
+		current, took = next, true
 	}
 
-	u.blocksCurrentlyValidating.Set(hash, next)
+	if took {
+		u.uncountWaiterLocked(hash)
+	}
 
-	return next, true
+	return current, took
 }
 
 // dropValidationIfCurrent removes hash's entry only while it is still result, so an attempt that
@@ -2279,19 +2379,13 @@ func (u *BlockValidation) dropValidationIfCurrent(hash chainhash.Hash, result *v
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// A block with no id (block.ID == 0) gets no WithID, so the store assigns one. The result is nil
-// only when there is no option at all: at shadow it can hold just WithLaneMapRows.
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
 func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
 	var opts []blockchainoptions.StoreBlockOption
 
 	if block.ID != 0 {
 		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
-	}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, stored in the block's own
-	// transaction; see laneRows.
-	if rows := u.laneRows(ctx, block); rows != nil {
-		opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
 	}
 
 	return opts
@@ -3334,10 +3428,6 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				}
 			} else {
 				// Normal case - add new block
-				// The options are built first, on the caller's context: at utxostore_laneMigration
-				// shadow they read the subtrees' lane bitmaps, for up to laneBitmapReadTimeout, and
-				// that time must not come out of the store's own budget below. A cancelled caller
-				// only leaves the block without lane rows.
 				addBlockOpts := u.buildAddBlockOpts(ctx, block)
 
 				// Use background context for critical database operation

@@ -1,12 +1,17 @@
 package blockchain
 
 import (
+	"context"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// laneMapRowsToProto carries a block's lane map rows on AddBlock. The bytes are shared, not copied.
+// laneMapRowsToProto encodes lane map rows for an InsertLaneMapRows request or a GetLaneMapRows
+// response. The bytes are shared, not copied.
 func laneMapRowsToProto(rows []lane.MapRow) []*blockchain_api.LaneMapRow {
 	if len(rows) == 0 {
 		return nil
@@ -28,8 +33,9 @@ func laneMapRowsToProto(rows []lane.MapRow) []*blockchain_api.LaneMapRow {
 	return out
 }
 
-// laneMapRowsFromProto reads a block's lane map rows off AddBlock. It checks only that each field
-// fits; the store checks the rows themselves before it inserts them.
+// laneMapRowsFromProto decodes lane map rows from an InsertLaneMapRows request or a GetLaneMapRows
+// response. It checks only that each field fits; the store checks the rows themselves before it
+// inserts them.
 func laneMapRowsFromProto(rows []*blockchain_api.LaneMapRow) ([]lane.MapRow, error) {
 	if len(rows) == 0 {
 		return nil, nil
@@ -53,4 +59,22 @@ func laneMapRowsFromProto(rows []*blockchain_api.LaneMapRow) ([]lane.MapRow, err
 	}
 
 	return out, nil
+}
+
+// insertStoredBlockLaneMapRows stores the lane map rows of the block hash names under the ID the
+// store gave it. It refuses a block it does not find stored, or finds stored as invalid. The read
+// and the insert are separate, so a block invalidated or deleted in between keeps the rows, as a
+// block invalidated after its rows went in does. The store's insert is insert-only, so rows that
+// say what is stored already write nothing and rows that differ fail.
+func insertStoredBlockLaneMapRows(ctx context.Context, store blockchain_store.Store, hash *chainhash.Hash, rows []lane.MapRow) error {
+	_, meta, err := store.GetBlockHeader(ctx, hash)
+	if err != nil {
+		return err
+	}
+
+	if meta.Invalid {
+		return errors.NewInvalidArgumentError("block %s is stored as invalid, so it takes no lane map rows", hash.String())
+	}
+
+	return store.InsertLaneMapRows(ctx, meta.ID, rows)
 }

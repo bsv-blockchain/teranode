@@ -42,6 +42,12 @@ const (
 	firstUnleasedLane = 254
 )
 
+// Why a take found no position in hand, the reason label of teranode_lane_wait_seconds.
+const (
+	waitUsedUp  = "used_up"
+	waitNoLease = "no_lease"
+)
+
 // Timings are the lease timings a holder runs on (the blockchain_laneLease* settings).
 type Timings struct {
 	// Renew is how often the holder renews its lease.
@@ -311,6 +317,12 @@ func (a *Allocator) Next(ctx context.Context) (uint64, error) {
 	}
 
 	v, ok, changed, err := a.takeLocked()
+
+	var reason string
+	if !ok && err == nil {
+		reason = a.waitReasonLocked()
+	}
+
 	a.mu.Unlock()
 
 	if ok {
@@ -324,6 +336,9 @@ func (a *Allocator) Next(ctx context.Context) (uint64, error) {
 	}
 
 	prometheusLaneWaits.Inc()
+
+	waitStart := time.Now()
+	defer func() { prometheusLaneWaitSeconds.WithLabelValues(reason).Observe(time.Since(waitStart).Seconds()) }()
 
 	timer := time.NewTimer(a.takeWait)
 	defer timer.Stop()
@@ -429,6 +444,16 @@ func (a *Allocator) leaveCurrentLocked() {
 	}
 
 	a.signal()
+}
+
+// waitReasonLocked is why a take that must wait found no position in hand. With a live lease, the
+// only way to have none is a grant used up with no spare to move to (leaveCurrentLocked).
+func (a *Allocator) waitReasonLocked() string {
+	if !a.leased || !a.withinStopLocked() {
+		return waitNoLease
+	}
+
+	return waitUsedUp
 }
 
 // installLocked makes g the current grant. The grant before it is left only with no returned
