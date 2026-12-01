@@ -76,8 +76,10 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
-	// An invalid block is never on the main chain, so the main-chain check below refuses it.
-	if !u.quickValidationMayHaveRun(block) {
+	// An invalid block is never on the main chain, so the main-chain check below refuses it. On the
+	// netted route only quick validation stores a block, which finishes a cut run itself, and utxoset
+	// refuses the un-mine the heal ends with, so the heal stops there before its first write.
+	if !u.quickValidationMayHaveRun(block) || u.mustStayOnQuickValidation(block) {
 		return false, nil
 	}
 
