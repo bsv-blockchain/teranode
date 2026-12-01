@@ -2,10 +2,12 @@ package aerospike_test
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -106,9 +108,9 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		requireSpendableOutputsOnly(t, items[0].Data.Tx)
 	})
 
-	// A read naming fields.Tx, or fields.Inputs with fields.Outputs, takes the full
-	// transaction read. fields.Inputs alone does not fetch the external bin.
-	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}} {
+	// A read naming fields.Tx, or fields.Inputs or fields.TxInpoints with fields.Outputs,
+	// takes the full transaction read. fields.Inputs alone does not fetch the external bin.
+	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}, {fields.TxInpoints, fields.Outputs}} {
 		t.Run(fmt.Sprintf("%v keeps the full body", requested), func(t *testing.T) {
 			items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
 			require.NoError(t, store.BatchDecorate(ctx, items, requested...))
@@ -122,6 +124,10 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 			require.Equal(t, []byte(*bigTx.Inputs[0].PreviousTxScript), []byte(*got.Inputs[0].PreviousTxScript))
 			require.NotNil(t, got.Outputs[0])
 			require.Equal(t, []byte(dataCarrier), []byte(*got.Outputs[0].LockingScript))
+
+			if slices.Contains(requested, fields.TxInpoints) {
+				require.Equal(t, []chainhash.Hash{*bigTx.Inputs[0].PreviousTxIDChainHash()}, items[0].Data.TxInpoints.ParentTxHashes)
+			}
 		})
 	}
 
