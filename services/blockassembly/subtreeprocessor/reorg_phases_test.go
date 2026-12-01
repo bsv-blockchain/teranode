@@ -458,6 +458,28 @@ func (l *arrivalLogger) Debugf(format string, args ...interface{}) {
 	}
 }
 
+// A panic part way through a fork reorg records the phase it was in as after_last_phase, logs the
+// summary, and still propagates.
+func TestReorgBlocks_PanicRecordsTheFailingPhase(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &arrivalLogger{onPhase: func(phase string) {
+		if phase == "forward_reset_state" {
+			panic("boom")
+		}
+	}}
+	sc.stp.logger = logger
+
+	require.PanicsWithValue(t, "boom", func() { _ = sc.run(t) })
+
+	phases := logger.phases("reorgBlocks")
+	require.Equal(t, "after_last_phase", phases[len(phases)-1])
+	require.Equal(t, 1, countOf(phases, "after_last_phase"))
+	require.Contains(t, phases, "move_back_finish")
+	require.NotContains(t, phases, "forward_commit")
+	require.Contains(t, logger.summary("reorgBlocks"), " after_last_phase=")
+}
+
 // drain_queue is how many transactions a forward step finds in the queue: the ones that arrived
 // since the head drain. They arrive while the first step runs, so it reports them and the second
 // reports none.
