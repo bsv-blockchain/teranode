@@ -4284,6 +4284,15 @@ func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_a
 		KeepLater:      req.KeepLater,
 	}
 
+	// The keep-later mode is bounded as ExtendBlobDeletion is, so a caller with no deadline cannot
+	// wait on a row lock for ever.
+	if req.KeepLater {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, extendBlobDeletionTimeout)
+		defer cancel()
+	}
+
 	id, err := storeWithBlobDeletion.ScheduleBlobDeletion(ctx, schedReq)
 	if err != nil {
 		b.logger.Errorf("Failed to schedule blob deletion: %v", err)
