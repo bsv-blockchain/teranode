@@ -622,9 +622,11 @@ func luaPageDAH(res *LuaMapResponse) pageDAH {
 // was, whatever else wrote it: SetLocked(true) clears every record's DAH (as Lua or as the native
 // sub-op), and a native write can raise one without advancing the record's version. Both operations
 // also need the record to hold no version or a lower one, so a repair from an older master state does
-// not clear a DAH a newer one set. They are conditional per operation, so the rest of the write (the
-// lock clear) still runs. The DAH operation comes first, so the version operation sees whether it was
-// allowed and never advances a record it skipped.
+// not clear a DAH that a newer versioned write set. A native write that leaves the version behind can
+// still have its DAH cleared by such a repair, which only keeps the record longer. They are conditional
+// per operation, so the rest of the write (the lock clear) still runs. The DAH operation comes first;
+// the version operation then advances the record when the DAH was raised or cleared, or already
+// equals the master's.
 func (d pageDAH) ops() []*aerospike.Operation {
 	if !d.carry {
 		return nil
