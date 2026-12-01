@@ -1345,7 +1345,9 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 
 	// Lane map rows a request carries, which an older block assembly or block validation sends, are
 	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
-	// and other rows stored first would make that insert-only write fail on every retry.
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {

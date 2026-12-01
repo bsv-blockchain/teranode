@@ -100,7 +100,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "missing_bitmaps_total",
-			Help:      "Subtrees without usable lane bitmaps, by reason; block is peer or own. The bitmaps are a block's subtrees' lane bitmaps files, read by block validation's mined step for every block, this node's own included, under peer: absent or unreadable, after which the file is rewritten from the subtree's records, or timed_out when not read by the deadline, which leaves the block not yet mined for the retry. write_failed is counted when a subtree's lane bitmaps file could not be encoded or written, by subtree validation (block peer) or by block assembly (block own), or block assembly had no bitmaps kept to write",
+			Help:      "Subtrees without usable lane bitmaps, by reason; block is peer or own. The bitmaps are a block's subtrees' lane bitmaps files, read by block validation's mined step for every block, this node's own included, under peer: absent or unreadable, after which the file is rewritten from the subtree's records, or timed_out when not read by the deadline, which leaves the block not yet mined for the retry. write_failed is counted when a subtree's lane bitmaps file could not be encoded or written, by subtree validation or by quick validation before it stores the block (block peer) or by block assembly (block own), or block assembly had no bitmaps kept to write",
 		}, []string{"block", "reason"})
 		prometheusLaneTxsNoPosition = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

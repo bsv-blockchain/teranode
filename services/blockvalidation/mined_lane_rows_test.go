@@ -350,10 +350,9 @@ func storedRows(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
 	return rows
 }
 
-// A process killed at any write of quick validation's commit, before it or after it with the reply
-// lost, leaves the block unstored, or stored and not yet mined, or mined with its rows. The next
-// process then quick-validates an unstored block again, or the setMined worker finishes a stored
-// one, and the block ends mined with the rows a clean commit stores.
+// A process killed at any write of quick validation's commit, with the reply lost or kept, leaves
+// the block for the next quick validation or the setMined worker to finish, and the block ends
+// mined with the rows a clean commit stores.
 func TestQuickCommitKilledAtEveryWrite(t *testing.T) {
 	for _, kind := range quickLaneStores()[:2] {
 		t.Run(kind.name, func(t *testing.T) {
@@ -570,9 +569,8 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 	}
 }
 
-// BenchmarkMinedStep times setMined over a stored block of 511 transactions in one subtree, each
-// spending its own stored parent: the worker's run for one block, record writes and the block's
-// mined_set write included, with lanes off and at shadow, where it also reads the subtree's lane
+// BenchmarkMinedStep times the setMined worker's run over a stored 511-transaction block, record and
+// mined_set writes included, with lanes off and at shadow, where it also reads the subtree's lane
 // bitmaps file and inserts the block's rows.
 func BenchmarkMinedStep(b *testing.B) {
 	for _, shadow := range []bool{false, true} {
