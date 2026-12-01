@@ -296,6 +296,43 @@ func TestPrepareBlock_SubtreeNotMatchingItsKeyIsNotPrepared(t *testing.T) {
 	require.ErrorContains(t, p.err, "does not hash to its key")
 }
 
+// The last subtree's nodes are hashed against its key: an honest header over other leaves is
+// refused, since the body's length sizes the map and its memory charge.
+func TestPrepareBlock_LastSubtreeBodyBoundToItsKey(t *testing.T) {
+	f := newPrepareFixture(t)
+	ctx := context.Background()
+
+	short, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+
+	for i := 0; i < 3; i++ {
+		require.NoError(t, short.AddNode(chainhash.HashH([]byte(fmt.Sprintf("short-%d", i))), 1, 1))
+	}
+
+	// a three-leaf last subtree has the first's height, so its root is not lifted
+	root0, err := f.subtrees[0].RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+
+	merkleRoot := chainhash.DoubleHashH(append(root0.CloneBytes(), short.RootHash().CloneBytes()...))
+	header := *f.block.Header
+	header.HashMerkleRoot = &merkleRoot
+
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx, []*chainhash.Hash{f.subtrees[0].RootHash(), short.RootHash()}, 7, 1000, 1, 0)
+	require.NoError(t, err)
+
+	forged := f.spare // four leaves
+	b, err := forged.Serialize()
+	require.NoError(t, err)
+	copy(b, short.RootHash()[:]) // the header claims the honest root
+	require.NoError(t, f.store.Set(ctx, short.RootHash().CloneBytes(), fileformat.FileTypeSubtree, b))
+
+	f.stp.PrepareBlock(block)
+	p := waitPrepared(t, f.stp, block.Hash())
+	require.NotNil(t, p)
+	require.ErrorContains(t, p.err, "does not hash to its key")
+	require.Nil(t, p.txMap)
+}
+
 // Only a block on the current tip is prepared.
 func TestPrepareBlock_IgnoresBlockNotOnTip(t *testing.T) {
 	f := newPrepareFixture(t)

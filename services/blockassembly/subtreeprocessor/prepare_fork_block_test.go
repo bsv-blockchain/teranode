@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"runtime"
@@ -413,6 +414,45 @@ func TestVerifyToCheckSubtree_HeaderRootMustBeTheKey(t *testing.T) {
 
 	_, err = verifyToCheckSubtree(io.NopCloser(bytes.NewReader(body)), hash, 1<<20)
 	require.Error(t, err)
+}
+
+// Root verification during fork preparation must stay within the worker budget even for
+// a large subtree: the default go-subtree builder fans out one goroutine per 1,024 nodes.
+func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
+	const leaves = 1 << 18
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	subtree.Nodes = make([]subtreepkg.Node, leaves)
+	for i := range subtree.Nodes {
+		binary.LittleEndian.PutUint64(subtree.Nodes[i].Hash[:8], uint64(i)+1)
+	}
+	key := *subtree.RootHash()
+	body, err := subtree.Serialize()
+	require.NoError(t, err)
+
+	baseline := runtime.NumGoroutine()
+	peak := baseline
+	done := make(chan error, 1)
+	go func() {
+		reader, verifyErr := verifyToCheckSubtree(io.NopCloser(bytes.NewReader(body)), key, int64(len(body)))
+		if verifyErr == nil {
+			verifyErr = reader.Close()
+		}
+		done <- verifyErr
+	}()
+
+	for {
+		select {
+		case err = <-done:
+			require.NoError(t, err)
+			require.LessOrEqual(t, peak-baseline, 32, "Merkle verification spawned workers outside the fork budget")
+			return
+		default:
+			peak = max(peak, runtime.NumGoroutine())
+			runtime.Gosched()
+		}
+	}
 }
 
 // The child's gate counts the competitor's set as freed, since the union is built from the store and the

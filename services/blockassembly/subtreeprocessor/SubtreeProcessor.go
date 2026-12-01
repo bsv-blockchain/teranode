@@ -10337,7 +10337,7 @@ func verifyToCheckSubtree(reader io.ReadCloser, key chainhash.Hash, maxBytes int
 		return nil, errors.NewProcessingError("error deserializing subtree %s", key.String(), err)
 	}
 
-	if err = model.ValidateSubtreeNodesMatchKey(subtree, &key); err != nil {
+	if err = model.ValidateSubtreeNodesMatchKeySerial(subtree, &key); err != nil {
 		return nil, err
 	}
 
