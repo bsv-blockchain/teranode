@@ -277,6 +277,10 @@ type BlockValidation struct {
 	// stopped waiting for included (lane_rows.go); laneBitmapReadSlots makes it.
 	laneBitmapSlots     chan struct{}
 	laneBitmapSlotsOnce sync.Once
+	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
+	// see quickLaneReadSlots.
+	quickLaneSlots     chan struct{}
+	quickLaneSlotsOnce sync.Once
 
 	// subtreeBlockHeightRetention specifies how long subtrees should be retained
 	subtreeBlockHeightRetention uint32
@@ -717,8 +721,9 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 							//   ValidateBlock() → updateSubtreesDAH() → SetBlockSubtreesSet() → notification
 							//
 							// Quick Validation (Catchup) sends no BlockSubtreesSet: its commitBlock inserts
-							// the block with subtrees_set and mined_set already true, so this worker would
-							// skip the block on its MinedSet guard anyway.
+							// the block with subtrees_set true, and with mined_set true when lanes are off, so
+							// this worker would skip the block on its MinedSet guard anyway. At shadow its
+							// commit runs the mined step itself, or queues the block here when that fails.
 							//
 							// TIMING GUARANTEES:
 							// BlockSubtreesSet is sent AFTER:
@@ -1990,6 +1995,12 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// mined_set here would make the worker's MinedSet guard and the mined-not-set sweep both
 	// skip the block for good, leaving its transactions tagged for a chain state that no
 	// longer holds.
+	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
+	// it, so records an earlier step finished are in them.
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
+		return err
+	}
+
 	if err = u.blockchainClient.SetBlockMinedSet(ctx, blockHash, minedSetGeneration); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			// Not a failure of this run: the block must be processed again under its new
@@ -2347,19 +2358,13 @@ func (u *BlockValidation) dropValidationIfCurrent(hash chainhash.Hash, result *v
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// A block with no id (block.ID == 0) gets no WithID, so the store assigns one. The result is nil
-// only when there is no option at all: at shadow it can hold just WithLaneMapRows.
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
 func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
 	var opts []blockchainoptions.StoreBlockOption
 
 	if block.ID != 0 {
 		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
-	}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, stored in the block's own
-	// transaction; see laneRows.
-	if rows := u.laneRows(ctx, block); rows != nil {
-		opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
 	}
 
 	return opts
@@ -3392,10 +3397,6 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				}
 			} else {
 				// Normal case - add new block
-				// The options are built first, on the caller's context: at utxostore_laneMigration
-				// shadow they read the subtrees' lane bitmaps, for up to laneBitmapReadTimeout, and
-				// that time must not come out of the store's own budget below. A cancelled caller
-				// only leaves the block without lane rows.
 				addBlockOpts := u.buildAddBlockOpts(ctx, block)
 
 				// Use background context for critical database operation
