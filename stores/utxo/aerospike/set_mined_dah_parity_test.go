@@ -371,8 +371,8 @@ func dahParityCreatePaginatedTx(ctx context.Context, t *testing.T, store *terano
 }
 
 // TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a set, a clear and a missing tx in one batch:
-// the error for the missing tx must not stop the other two's child-record DAH writes. The set child
-// starts with no DAH, which only the signal-driven write gives it, never the lock-clear repair.
+// the error for the missing tx must not stop the other two's signal-driven child-record DAH writes.
+// The lock-clear write, whose repair could also change the children, is held back.
 func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 	t.Parallel()
 
@@ -405,6 +405,18 @@ func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 
 		force(setHash, 4, 1, nil) // eligible, lower DAH -> bumped, child must follow
 		force(clearHash, 1, 0, 5) // not eligible -> cleared, child must follow
+
+		// The lock-clear write with its repair is the only one with four operations per record.
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				if bw, isWrite := r.(*aerospike.BatchWrite); isWrite && len(bw.Ops) == 4 {
+					return nil
+				}
+			}
+
+			return client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
 
 		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{setHash, &missing, clearHash}, utxo.MinedBlockInfo{
 			BlockID: 100, BlockHeight: minedHeight, OnLongestChain: true,
