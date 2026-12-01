@@ -123,7 +123,8 @@ type validationResult struct {
 
 // validationDoneHooks run after a block's validation result is published: settle with the block
 // and its validation error, then wake once the attempt has settled. A caller still waiting on the
-// block keeps it counting as validating, and wakes the queue again when the last one leaves.
+// block keeps it counting as validating. The last one to leave also calls wake, from its own
+// goroutine, which can be before the attempt has settled.
 type validationDoneHooks struct {
 	settle func(*chainhash.Hash, error)
 	wake   func()
@@ -2069,8 +2070,9 @@ func (u *BlockValidation) IsValidating(blockHash *chainhash.Hash) bool {
 
 // SetValidationDoneHooks sets the hooks run, on their own goroutine, each time a block's
 // validation result is published: settle with the block and the validation error, then wake once
-// the attempt has settled. A caller still waiting on the block keeps it counting as validating,
-// and wakes the queue again when the last one leaves. Either may be nil.
+// the attempt has settled. A caller still waiting on the block keeps it counting as validating.
+// The last one to leave also calls wake, from its own goroutine, which can be before the attempt
+// has settled. Either may be nil.
 func (u *BlockValidation) SetValidationDoneHooks(settle func(*chainhash.Hash, error), wake func()) {
 	u.validationDoneHooks.Store(&validationDoneHooks{settle: settle, wake: wake})
 }
