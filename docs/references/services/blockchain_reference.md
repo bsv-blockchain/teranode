@@ -659,6 +659,14 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 
 Cancels a previously scheduled blob deletion.
 
+### ExtendBlobDeletion
+
+```go
+func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error)
+```
+
+Moves a blob's scheduled deletion to `delete_at_height` unless it is already due later. It never schedules one, so a blob made permanent stays permanent. Returns `extended=false` when the blob has no scheduled deletion.
+
 ### ListScheduledDeletions
 
 ```go

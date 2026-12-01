@@ -151,7 +151,7 @@ The service exposes the following HTTP endpoints:
 - `HEAD /blob/{key}.{fileType}`: Check if a blob exists.
 - `GET /blob/{key}.{fileType}`: Retrieve a blob (supports Range headers for partial content).
 - `POST /blob/{key}.{fileType}`: Store a blob; replaces an existing one only for an authenticated request that sets `allowOverwrite=true`.
-- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter.
+- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter. With `extendDah` instead, the request only moves a scheduled deletion later and never schedules one; it wins over `dah` if both are sent.
 - `DELETE /blob/{key}.{fileType}`: Delete a blob.
 
 Note: `{key}` is a base64-encoded blob identifier and `{fileType}` is the file extension corresponding to the blob type.
