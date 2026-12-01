@@ -328,6 +328,15 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.NoError(t, err)
 			require.False(t, ok, "the sweep reclaims the reservation beside the stored block")
 		}},
+		{"at the checkpoint's own height, the reservation refuses the no-id store", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, int32(block1.Height)) //nolint:gosec
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
 		{"catch-up's checkpoint override raises the height the refusal applies to", func(t *testing.T, ctx context.Context, s *SQL) {
 			withCheckpointAt(s, 0)
 			s.catchupCheckpointHeight = 1000
@@ -465,4 +474,32 @@ func withCheckpointAt(s *SQL, height int32) {
 	}
 
 	s.chainParams = &params
+}
+
+// Catch-up uses its checkpoint override only with both its height and hash set, so the refusal's
+// height does too; New reads it from the settings.
+func TestQuickValidationTopHeight_CatchupOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hash   string
+		height int32
+		want   uint32
+	}{
+		{name: "height and hash set", hash: "00000000000000000000000000000000000000000000000000000000000000aa", height: 5000, want: 5000},
+		{name: "height without a hash", height: 5000, want: 1000},
+		{name: "hash without a height", hash: "00000000000000000000000000000000000000000000000000000000000000aa", want: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockValidation.CatchupCheckpointHash = tc.hash
+			tSettings.BlockValidation.CatchupCheckpointHeight = tc.height
+
+			s, err := New(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+			withCheckpointAt(s, 1000)
+			require.Equal(t, tc.want, s.quickValidationTopHeight())
+		})
+	}
 }

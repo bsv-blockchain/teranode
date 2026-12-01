@@ -199,6 +199,11 @@ func (h *preBindHarness) interruptedBlockBuilt(wide int, unspendable bool) inter
 // full validation does before its store: subtree validation creates each transaction, unspendable
 // ones included. A record a cut quick validation already wrote is left as it is.
 func (h *preBindHarness) fullValidationCreates(f interruptedBlock) {
+	h.fullValidationCreatesOf(f, f.txs)
+}
+
+// fullValidationCreatesOf is fullValidationCreates for txs only, as a full validation cut short leaves.
+func (h *preBindHarness) fullValidationCreatesOf(f interruptedBlock, txs []*bt.Tx) {
 	h.t.Helper()
 
 	byID := map[chainhash.Hash]*bt.Tx{}
@@ -206,7 +211,7 @@ func (h *preBindHarness) fullValidationCreates(f interruptedBlock) {
 		byID[*tx.TxIDChainHash()] = tx
 	}
 
-	for _, tx := range f.txs {
+	for _, tx := range txs {
 		extended := tx.Clone()
 		for _, in := range extended.Inputs {
 			out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
@@ -230,10 +235,13 @@ func (h *preBindHarness) requireEveryRecordTagged(f interruptedBlock) {
 
 	require.True(h.t, blockMeta.MinedSet, "the block must be marked mined")
 
-	for _, tx := range f.txs {
-		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.UnminedSince)
+	for i, tx := range f.txs {
+		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.SubtreeIdxs, fields.UnminedSince)
 		require.NoError(h.t, err, "record of %s", tx.TxID())
-		require.Contains(h.t, record.BlockIDs, blockMeta.ID, "the record of %s must carry the stored block's id", tx.TxID())
+
+		at := slices.Index(record.BlockIDs, blockMeta.ID)
+		require.GreaterOrEqual(h.t, at, 0, "the record of %s must carry the stored block's id", tx.TxID())
+		require.Equal(h.t, i/7, record.SubtreeIdxs[at], "the record of %s must carry its subtree's index", tx.TxID()) // seven transactions in the first subtree
 		require.Zero(h.t, record.UnminedSince, "the record of %s must not be left marked unmined", tx.TxID())
 	}
 }
@@ -387,19 +395,27 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 	}
 }
 
-// Quick validation is cut, full validation writes the records still missing, unspendable ones
-// included, and is refused; legacy's hand-back must then store the block mined, with every record
-// tagged and none left marked unmined.
+// Quick validation is cut and full validation writes some or all records, unspendable ones included,
+// and is refused; legacy's hand-back must then store the block mined, every record tagged with its
+// block and subtree and none left marked unmined.
 func TestQuickValidate_FinishAfterFullValidation_TagsEveryRecord(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		for _, cut := range []interruptionCut{interruptionCuts[2], interruptionCuts[1]} {
-			t.Run(cut.name, func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			cut     interruptionCut
+			written func(f interruptedBlock) []*bt.Tx
+		}{
+			{"quick validation cut after all creates", interruptionCuts[2], func(f interruptedBlock) []*bt.Tx { return f.txs }},
+			{"quick validation cut after three creates", interruptionCuts[1], func(f interruptedBlock) []*bt.Tx { return f.txs }},
+			{"full validation cut after one record and the unspendable one", interruptionCuts[0], func(f interruptedBlock) []*bt.Tx { return []*bt.Tx{f.txs[0], f.txs[7]} }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				h := newCrashHarness(t, mode)
 				h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
 
 				f := h.interruptedBlockBuilt(-1, true)
-				h.cutQuickValidation(f, cut)
-				h.fullValidationCreates(f)
+				h.cutQuickValidation(f, tc.cut)
+				h.fullValidationCreatesOf(f, tc.written(f))
 
 				require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(f.block), "legacy"), errors.ErrBlockQuickValidationUnfinished)
 
@@ -410,6 +426,86 @@ func TestQuickValidate_FinishAfterFullValidation_TagsEveryRecord(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A first attempt finds no record, so it looks up none of the unspendable transactions it skips;
+// a failed lookup on a later attempt leaves the block unstored for the next one to finish.
+func TestQuickValidate_UnspendableLookup(t *testing.T) {
+	forEachCrashModeOn(t, []string{"sqlite"}, func(t *testing.T, mode crashMode) {
+		if !mode.skipLock {
+			t.Skip("an unspendable transaction is skipped only with the lock skipped")
+		}
+
+		t.Run("a first attempt looks nothing up", func(t *testing.T) {
+			h := newCrashHarness(t, mode)
+			h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+			f := h.interruptedBlockBuilt(-1, true)
+			lookups := &unspendableLookupStore{Store: h.bv.utxoStore, hash: *f.txs[7].TxIDChainHash()}
+			h.bv.utxoStore = lookups
+
+			require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+			require.Zero(t, lookups.calls.Load(), "a first attempt must not look up the unspendable transaction")
+		})
+
+		for _, tc := range []struct {
+			name             string
+			callErr, itemErr error
+		}{
+			{name: "the lookup fails", callErr: errors.NewStorageError("lookup failed")},
+			{name: "the record's lookup fails", itemErr: errors.NewStorageError("record lookup failed")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newCrashHarness(t, mode)
+				h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+				f := h.interruptedBlockBuilt(-1, true)
+				h.cutQuickValidation(f, interruptionCuts[2])
+				h.fullValidationCreates(f)
+
+				store := h.bv.utxoStore
+				h.bv.utxoStore = &unspendableLookupStore{Store: store, hash: *f.txs[7].TxIDChainHash(), callErr: tc.callErr, itemErr: tc.itemErr}
+				require.Error(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+				h.requireNotStored(f.block)
+
+				h.bv.utxoStore = store
+				require.NoError(t, h.bv.quickValidateBlock(h.ctx, sameBlock(f.block), "peer", ""))
+				h.requireEveryRecordTagged(f)
+			})
+		}
+	})
+}
+
+// unspendableLookupStore counts the lookups that include hash, and fails them with callErr, or with
+// itemErr on hash's item.
+type unspendableLookupStore struct {
+	utxo.Store
+	hash             chainhash.Hash
+	callErr, itemErr error
+	calls            atomic.Int64
+}
+
+func (s *unspendableLookupStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	at := slices.IndexFunc(items, func(item *utxo.UnresolvedMetaData) bool { return item.Hash == s.hash })
+	if at < 0 {
+		return s.Store.BatchDecorate(ctx, items, fieldNames...)
+	}
+
+	s.calls.Add(1)
+
+	if s.callErr != nil {
+		return s.callErr
+	}
+
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	if s.itemErr != nil {
+		items[at].Err = s.itemErr
+	}
+
+	return nil
 }
 
 // A catch-up quick validation that fails after it reserved the block's id must not fall through to
