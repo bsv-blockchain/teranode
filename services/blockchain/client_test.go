@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -4882,4 +4884,62 @@ func TestClientReportPeerFailure_NilHash(t *testing.T) {
 	require.NotNil(t, api.req)
 	assert.Equal(t, make([]byte, chainhash.HashSize), api.req.Hash)
 	assert.Equal(t, "peerA", api.req.PeerId)
+}
+
+// serverBackedClient sends ExtendBlobDeletion and ScheduleBlobDeletion straight to a Blockchain
+// server, so Client and Server run against a real store without a network.
+type serverBackedClient struct {
+	blockchain_api.BlockchainAPIClient
+	server *Blockchain
+}
+
+func (c serverBackedClient) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest, _ ...grpc.CallOption) (*blockchain_api.ExtendBlobDeletionResponse, error) {
+	return c.server.ExtendBlobDeletion(ctx, req)
+}
+
+// TestClientExtendBlobDeletion pins the extend-only call end to end over a SQLite store: a scheduled
+// deletion moves later, a blob with none reports false, and store failures reach the caller.
+func TestClientExtendBlobDeletion(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+
+	storeURL, err := url.Parse("sqlitememory:///extend_blob_deletion")
+	require.NoError(t, err)
+
+	store, err := blockchainstore.NewStore(ulogger.TestLogger{}, storeURL, tSettings)
+	require.NoError(t, err)
+
+	server := &Blockchain{store: store}
+	c := &Client{client: serverBackedClient{server: server}, logger: ulogger.TestLogger{}, settings: tSettings}
+
+	key := []byte("subtree-of-a-failed-block")
+
+	_, err = server.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{BlobKey: key, FileType: "subtree", StoreType: 1, DeleteAtHeight: 100})
+	require.NoError(t, err)
+
+	extended, err := c.ExtendBlobDeletion(ctx, key, "subtree", 1, 600)
+	require.NoError(t, err)
+	require.True(t, extended)
+
+	list, err := server.ListScheduledDeletions(ctx, &blockchain_api.ListScheduledDeletionsRequest{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, list.Deletions, 1)
+	require.Equal(t, uint32(600), list.Deletions[0].DeleteAtHeight)
+
+	extended, err = c.ExtendBlobDeletion(ctx, []byte("never-scheduled"), "subtree", 1, 600)
+	require.NoError(t, err)
+	require.False(t, extended, "a blob with no scheduled deletion gets none")
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = c.ExtendBlobDeletion(cancelled, key, "subtree", 1, 700)
+	require.Error(t, err, "a failed store update reaches the caller")
+
+	noDeletions := &Client{client: serverBackedClient{server: &Blockchain{store: &blockchainstore.MockStore{}}}, logger: ulogger.TestLogger{}, settings: tSettings}
+	_, err = noDeletions.ExtendBlobDeletion(ctx, key, "subtree", 1, 600)
+	require.Error(t, err, "a store without blob deletions is refused")
+
+	_, err = (&LocalClient{}).ExtendBlobDeletion(ctx, key, "subtree", 1, 600)
+	require.Error(t, err, "the local client does not extend deletions")
 }
