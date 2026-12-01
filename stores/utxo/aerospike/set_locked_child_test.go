@@ -244,12 +244,16 @@ func TestSetLockedBatch_ChildRecordFailure(t *testing.T) {
 // TestLockChildArgs pins that only a lock on the Lua path passes the master's DAH version to each
 // pagination record: an unlock, a reply with no version and the native sub-op get setValue alone.
 func TestLockChildArgs(t *testing.T) {
+	s := newTestStoreForGet(t)
 	versioned := &LuaMapResponse{DAHVersion: 4, HasDAHVersion: true}
 
-	require.Equal(t, []any{true, int64(4)}, lockChildArgs(true, versioned, false))
-	require.Equal(t, []any{true}, lockChildArgs(true, versioned, true), "the native sub-op takes no version")
-	require.Equal(t, []any{true}, lockChildArgs(true, &LuaMapResponse{}, false), "a reply with no version")
-	require.Equal(t, []any{false}, lockChildArgs(false, versioned, false), "an unlock")
+	require.Equal(t, []any{true, int64(4)}, s.lockChildArgs(true, versioned))
+	require.Equal(t, []any{true}, s.lockChildArgs(true, &LuaMapResponse{}), "a reply with no version")
+	require.Equal(t, []any{false}, s.lockChildArgs(false, versioned), "an unlock")
+
+	s.useNativeTeranodeOps.Store(true)
+	require.True(t, s.useNativeForSubOp(subOpSetLocked))
+	require.Equal(t, []any{true}, s.lockChildArgs(true, versioned), "the native sub-op takes no version")
 }
 
 // TestLockedPageRefusesAStaleMineCopy locks a paginated tx whose page holds an older DAH version than

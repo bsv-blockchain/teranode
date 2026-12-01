@@ -270,7 +270,7 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 			lockClears[idx] = childDAHItem{TxID: &batch[idx].txHash, ChildCount: extraRecords, Version: reportedDAHVersion(res)}
 		}
 
-		childArgs := lockChildArgs(batchItem.setValue, res, s.useNativeForSubOp(subOpSetLocked))
+		childArgs := s.lockChildArgs(batchItem.setValue, res)
 
 		// Child/extra records are written inline by the pass below rather than
 		// re-queued into the lockedBatcher: re-entry from inside the batcher
@@ -365,8 +365,8 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 // advance land in one write: a page write computed from the master before the lock is refused from
 // then on, not only after the versioned clear that follows. The native sub-op reads its arguments by
 // position and takes no version yet, so it gets the setValue alone.
-func lockChildArgs(setValue bool, res *LuaMapResponse, native bool) []any {
-	if setValue && res.HasDAHVersion && !native {
+func (s *Store) lockChildArgs(setValue bool, res *LuaMapResponse) []any {
+	if setValue && res.HasDAHVersion && !s.useNativeForSubOp(subOpSetLocked) {
 		return []any{setValue, res.DAHVersion}
 	}
 
