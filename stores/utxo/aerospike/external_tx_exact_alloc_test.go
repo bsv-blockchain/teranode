@@ -447,6 +447,7 @@ func TestGetExternalTransactionHeldParentRetainsNoMoreThanPerScriptRead(t *testi
 	}{
 		{name: "fan-out of 100,000 P2PKH outputs", outputs: 100_000, scriptLen: 25},
 		{name: "five mid-sized outputs", outputs: 5, scriptLen: 4 * mib},
+		{name: "three outputs of a third of the blob", outputs: 3, scriptLen: 6 * mib},
 	}
 
 	for _, tt := range tests {
