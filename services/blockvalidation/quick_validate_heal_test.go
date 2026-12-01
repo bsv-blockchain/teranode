@@ -206,23 +206,28 @@ func (h *preBindHarness) fullValidationCreates(f interruptedBlock) {
 func (h *preBindHarness) fullValidationCreatesOf(f interruptedBlock, txs []*bt.Tx) {
 	h.t.Helper()
 
-	byID := map[chainhash.Hash]*bt.Tx{}
-	for _, tx := range append(append([]*bt.Tx{}, f.parents...), f.txs...) {
-		byID[*tx.TxIDChainHash()] = tx
-	}
-
 	for _, tx := range txs {
-		extended := tx.Clone()
-		for _, in := range extended.Inputs {
-			out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
-			in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
-		}
-
-		_, _, err := h.utxoStore.SpendAndCreate(h.ctx, extended, f.block.Height, utxo.WithIgnoreLocked(true))
+		_, _, err := h.utxoStore.SpendAndCreate(h.ctx, extendedIn(f, tx), f.block.Height, utxo.WithIgnoreLocked(true))
 		if err != nil && !errors.Is(err, errors.ErrTxExists) {
 			require.NoError(h.t, err, "full validation's create of %s", tx.TxID())
 		}
 	}
+}
+
+// extendedIn returns tx with each input extended from its parent among f's transactions and parents.
+func extendedIn(f interruptedBlock, tx *bt.Tx) *bt.Tx {
+	byID := map[chainhash.Hash]*bt.Tx{}
+	for _, known := range append(append([]*bt.Tx{}, f.parents...), f.txs...) {
+		byID[*known.TxIDChainHash()] = known
+	}
+
+	extended := tx.Clone()
+	for _, in := range extended.Inputs {
+		out := byID[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+		in.PreviousTxSatoshis, in.PreviousTxScript = out.Satoshis, out.LockingScript
+	}
+
+	return extended
 }
 
 // requireEveryRecordTagged asserts the block is marked mined and every transaction of f has a record
@@ -1339,11 +1344,11 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 // crashHealRun kills the setMined worker's step at the write numbered at, for a block an older build
 // stored without the records its cut quick validation never wrote, then runs the step again in the
 // next process.
-func crashHealRun(t *testing.T, mode crashMode, start interruptionCut, at int, lostReply bool) (names []string, failure string) {
+func crashHealRun(t *testing.T, mode crashMode, leave func(h *preBindHarness, f interruptedBlock), at int, lostReply bool) (names []string, failure string) {
 	h := newCrashHarness(t, mode)
 
 	f := h.interruptedBlock()
-	h.storedWithoutItsRecords(f, start)
+	leave(h, f)
 	child := h.childOf(f)
 
 	ctx, cancel := context.WithCancel(h.ctx)
@@ -1375,12 +1380,29 @@ func crashHealRun(t *testing.T, mode crashMode, start interruptionCut, at int, l
 
 // Kill the setMined worker's heal of a block stored without its records at every write, then run the
 // worker again in the next process. Every kill must end with the block complete and its child valid,
-// whether the cut run that left the block wrote three records or none.
+// whatever records the cut run left: three, none, or a child's without its parent's.
 func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		for _, start := range interruptionCuts[:2] {
+		for _, start := range []struct {
+			name  string
+			leave func(h *preBindHarness, f interruptedBlock)
+		}{
+			{"cut after three creates", func(h *preBindHarness, f interruptedBlock) { h.storedWithoutItsRecords(f, interruptionCuts[1]) }},
+			{"cut after zero creates", func(h *preBindHarness, f interruptedBlock) { h.storedWithoutItsRecords(f, interruptionCuts[0]) }},
+			{"every record written but one, with a child's written and its input unspent", func(h *preBindHarness, f interruptedBlock) {
+				h.storedWithoutItsRecords(f, interruptionCuts[0])
+
+				_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+				require.NoError(h.t, err)
+
+				_, err = h.utxoStore.Create(h.ctx, extendedIn(f, f.txs[1]), f.block.Height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: meta.ID, BlockHeight: f.block.Height}))
+				require.NoError(h.t, err)
+
+				h.fullValidationCreatesOf(f, f.txs[2:]) // only the parent's record is missing
+			}},
+		} {
 			t.Run(start.name, func(t *testing.T) {
-				names, failure := crashHealRun(t, mode, start, 0, false)
+				names, failure := crashHealRun(t, mode, start.leave, 0, false)
 				require.Empty(t, failure, "the clean run must complete the block")
 
 				t.Logf("a clean heal makes %d writes: %v", len(names), names)
@@ -1388,7 +1410,7 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 				for at := 1; at <= len(names); at++ {
 					for _, lostReply := range []bool{false, true} {
 						t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
-							_, failure := crashHealRun(t, mode, start, at, lostReply)
+							_, failure := crashHealRun(t, mode, start.leave, at, lostReply)
 							require.Empty(t, failure)
 						})
 					}

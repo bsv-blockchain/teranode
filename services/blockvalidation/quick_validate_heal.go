@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -98,8 +99,12 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		}
 	}()
 
-	missing, total, err := u.countMissingRecords(ctx, block)
+	existing, missing, total, err := u.countMissingRecords(ctx, block)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
+		return false, err
+	}
+
+	if err = u.markHealInProgress(ctx, block, existing); err != nil {
 		return false, err
 	}
 
@@ -161,40 +166,81 @@ func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.B
 }
 
 // countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
-// have no record in the UTXO store.
-func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (missing, total int, err error) {
+// have no record in the UTXO store. It returns those that have one by subtree index.
+func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, missing, total int, err error) {
 	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, 0, err
 	}
 
-	var unresolved []*utxo.UnresolvedMetaData
+	var (
+		unresolved  []*utxo.UnresolvedMetaData
+		subtreeIdxs []int
+	)
 
-	for _, subtree := range subtrees {
+	for subtreeIdx, subtree := range subtrees {
 		for _, node := range subtree.Nodes {
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
 				continue
 			}
 
 			unresolved = append(unresolved, &utxo.UnresolvedMetaData{Hash: node.Hash, Idx: len(unresolved)})
+			subtreeIdxs = append(subtreeIdxs, subtreeIdx)
 		}
 	}
 
 	if err = u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
-		return 0, 0, err
+		return nil, 0, 0, err
 	}
+
+	existing = make(map[int][]*chainhash.Hash)
 
 	for _, item := range unresolved {
 		switch {
 		case item.Err == nil:
+			existing[subtreeIdxs[item.Idx]] = append(existing[subtreeIdxs[item.Idx]], &item.Hash)
 		case errors.Is(item.Err, errors.ErrTxNotFound):
 			missing++
 		default:
-			return 0, 0, item.Err
+			return nil, 0, 0, item.Err
 		}
 	}
 
-	return missing, len(unresolved), nil
+	return existing, missing, len(unresolved), nil
+}
+
+// markHealInProgress tags the records of block that exist with an id no stored block holds, before
+// the heal's pass writes anything. A kill part way through the pass can leave every record present
+// and some inputs unspent, which no missing record shows; the id it leaves on the records makes
+// setMined's unstored-id trigger run the heal again. The id is reserved under a hash derived from
+// the block's, which no block has, so every run of the heal gets the same one.
+func (u *BlockValidation) markHealInProgress(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash) error {
+	if len(existing) == 0 {
+		return nil
+	}
+
+	marker := chainhash.DoubleHashH(append([]byte("teranode heal in progress "), block.Hash()[:]...))
+
+	id, err := u.blockchainClient.AssignBlockID(ctx, &marker)
+	if err != nil {
+		return err
+	}
+
+	markerID, err := safeconversion.Uint64ToUint32(id)
+	if err != nil {
+		return err
+	}
+
+	for subtreeIdx, hashes := range existing {
+		info := utxo.MinedBlockInfo{BlockID: markerID, BlockHeight: block.Height, SubtreeIdx: subtreeIdx}
+
+		if err = utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, info,
+			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // ancestorQueryRecorder passes CheckBlockIsAncestorOfBlock through and keeps every block id it was
