@@ -93,11 +93,25 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixt
 
 	const blockHeight = uint32(1)
 
+	// Each transaction spends a stored parent, so a pass that applies the block again, such as the
+	// heal of a block whose records name an unstored block, finds the outputs it spends.
 	newTx := func(i int, spendableOutput bool) *bt.Tx {
-		parent := chainhash.HashH([]byte{byte(i), byte(i >> 8), byte(i >> 16), 0x5e})
+		const parentScript = "76a914000000000000000000000000000000000000000088ac"
+
+		grandparent := chainhash.HashH([]byte{byte(i), byte(i >> 8), byte(i >> 16), 0x5e})
+
+		parent := bt.NewTx()
+		require.NoError(tb, parent.From(grandparent.String(), 0, parentScript, 2000))
+		parent.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+		lockingScript, scriptErr := bscript.NewFromHexString(parentScript)
+		require.NoError(tb, scriptErr)
+		parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 1000, LockingScript: lockingScript})
+
+		_, err = utxoStore.Create(ctx, parent, 0)
+		require.NoError(tb, err)
 
 		tx := bt.NewTx()
-		require.NoError(tb, tx.From(parent.String(), 0, "76a914000000000000000000000000000000000000000088ac", 1000))
+		require.NoError(tb, tx.From(parent.TxIDChainHash().String(), 0, parentScript, 1000))
 		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
 
 		if spendableOutput {
