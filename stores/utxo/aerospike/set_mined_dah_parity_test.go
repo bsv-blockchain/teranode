@@ -372,9 +372,8 @@ func dahParityCreatePaginatedTx(ctx context.Context, t *testing.T, store *terano
 
 // TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a batch where one tx's DAH must be
 // set, another's cleared, and a third does not exist. The missing tx makes the call return an
-// error, but the child (pagination record) DAH follow-ups for the other two must still run:
-// a retry would hit FILTERED_OUT (blockID already present) and never reconcile them, leaving a
-// stale DAH on children whose master is no longer prunable.
+// error, but the other two must still have their child (pagination record) DAH copied by that
+// same call, before the error is returned.
 func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 	t.Parallel()
 
