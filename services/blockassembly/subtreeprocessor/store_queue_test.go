@@ -1199,3 +1199,28 @@ func TestStoreQueue_AtTheLimitAPushScansForStaleRequestsOnlyWhenSomeWereMarked(t
 	q.Push(chainRequest(t, 9))
 	require.False(t, q.mayHaveStale())
 }
+
+// Pushes into a full queue with nothing stale never scan the backlog, and a mark that leaves
+// nothing stale costs one scan, not one per Push.
+func TestStoreQueue_PushesIntoAFullQueueDoNotScanTheBacklog(t *testing.T) {
+	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
+
+	reqs := make([]NewSubtreeRequest, 50)
+	for i := range reqs {
+		reqs[i] = chainRequest(t, byte(i+1))
+		q.Push(reqs[i])
+	}
+
+	require.Equal(t, 0, q.scans(), "nothing was marked stale: no scan")
+
+	// marking one request and restoring it leaves nothing stale, but the hint stays set
+	q.Stale(reqs[10].Subtree)
+	q.Wanted(reqs[10].Subtree)
+	require.Equal(t, 1, q.scans(), "the mark cost one scan")
+
+	for i := range 20 {
+		q.Push(chainRequest(t, byte(100+i)))
+	}
+
+	require.Equal(t, 1, q.scans(), "the scan cleared the mark: later pushes do not scan")
+}
