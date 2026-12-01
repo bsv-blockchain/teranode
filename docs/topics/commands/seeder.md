@@ -110,7 +110,12 @@ at `shadow` also refuses a named pipe as its snapshot, because it reads the
 file more than once, and a snapshot whose tip height is above 2^24. A
 compressed set is decompressed again on each of those reads.
 A plain re-run that finishes an imported seed's rows keeps a BlockAssembler
-checkpoint already above the snapshot's tip. On utxoset, run `teranode-cli prepare-lane-schema`
+checkpoint already above the snapshot's tip. It refuses unless the seeder's
+imported-tip record names the snapshot's tip, and unless the UTXO store holds
+at least one of the snapshot's first 16 records, each it holds at this seed's
+position. At `shadow` a plain re-run of a completed seed, a done one included,
+reads the snapshot's first records from the UTXO store, so the UTXO store must
+be up; at `off` such a re-run never opens it. On utxoset, run `teranode-cli prepare-lane-schema`
 first.
 
 ## 3. Data Model

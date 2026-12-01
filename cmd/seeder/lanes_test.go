@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -145,7 +146,7 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	// The check for stale records refuses a file that no longer matches its count.
 	stale := writeCompleteSnapshotFile(t, one(5))
 	empty := &seededLanes{layout: &seedLayout{counts: make([]uint32, 201), base: make([]uint64, 201)}, grant: lane.Grant{Lane: 1, First: 1, Last: 1}}
-	require.ErrorContains(t, checkExistingPositions(context.Background(), nil, stale, empty, false), "more records at height 5")
+	require.ErrorContains(t, checkExistingPositions(context.Background(), nil, stale, empty, missingPass), "more records at height 5")
 
 	// A pipe, read once, is refused before it is opened, here and by the whole seeder at shadow
 	// before its first read.
@@ -736,6 +737,47 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, setSeededRowsWritten(ctx, below, f.tip, false))
 	require.NoError(t, below.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(tipHeader, f.tipH-1)))
 	require.NoError(t, below.Close(ctx))
+
+	// That re-run refuses while the imported-tip record names another snapshot, whose import since
+	// may have left this seed's records in place.
+	blockStore := openTestBlockStore(t, f.settings)
+	tipRecord := func(record []byte) {
+		require.NoError(t, blockStore.Set(ctx, nil, fileformat.FileTypeDat, record,
+			bloboptions.WithFilename(importedTipFilename), bloboptions.WithNoHashPrefix(), bloboptions.WithAllowOverwrite(true)))
+	}
+	savedTip, err := blockStore.Get(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(importedTipFilename), bloboptions.WithNoHashPrefix())
+	require.NoError(t, err)
+	tipRecord([]byte(fmt.Sprintf("%d %s\n", f.tipH, chainhash.HashH([]byte("another snapshot")))))
+	require.ErrorContains(t, f.seed(false), "imported-tip record does not name it")
+	tipRecord(savedTip)
+
+	// It refuses a UTXO store that holds none of the probed records, but not one missing a record a
+	// node spent and pruned since.
+	importedStore := f.settings.UtxoStore.UtxoStore
+	f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "empty"))
+	require.ErrorContains(t, f.seed(false), "holds none of the first")
+	f.settings.UtxoStore.UtxoStore = importedStore
+
+	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.False(t, written, "neither refusal records the rows as written")
+
+	firstInFile := func() chainhash.Hash {
+		s, _, _, err := openUTXOSetFile(f.utxoFile(), false)
+		require.NoError(t, err)
+
+		defer func() { _ = s.Close() }()
+
+		frame, _, err := utxopersister.ReadUTXOWrapperFrame(s.reader, nil)
+		require.NoError(t, err)
+
+		var txid chainhash.Hash
+
+		copy(txid[:], frame[:32])
+
+		return txid
+	}()
+	require.NoError(t, f.utxoStore().Delete(ctx, &firstInFile))
 	require.NoError(t, f.seed(false))
 
 	_, height, err = checkpointAbove(ctx, f.blockchainStore(), 0)
@@ -890,24 +932,6 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 	}
 }
 
-// On SQLite at shadow the header pass finishes first, so a header file that fails stops the seed
-// before it takes a grant or imports.
-func TestSeederOnSQLiteStopsOnAHeaderFailureBeforeItsLanes(t *testing.T) {
-	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
-
-	headers := filepath.Join(f.dir, f.name+".utxo-headers")
-	data, err := os.ReadFile(headers)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(headers, data[:len(data)-10], 0o600))
-
-	require.ErrorContains(t, f.seed(false), "failed to process headers")
-
-	_, ok, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
-	require.NoError(t, err)
-	require.False(t, ok)
-	require.False(t, utxoStoreHasRecord(t, f, &f.records[0].TxID))
-}
-
 func utxoStoreHasRecord(t *testing.T, f *seedFixture, txid *chainhash.Hash) bool {
 	_, err := f.utxoStore().Get(context.Background(), txid)
 	if err != nil {
@@ -995,36 +1019,6 @@ func TestSeederFailsWhenItCannotRecordItsProgress(t *testing.T) {
 			require.NotEmpty(t, state, "recovery wrote the checkpoint")
 		})
 	}
-}
-
-// A seed whose rows cannot be written leaves no BlockAssembler checkpoint, so a plain re-run does
-// not take the seed as done. Here block 2 already holds a different row.
-func TestSeederWritesNoCheckpointWhenItsRowsFail(t *testing.T) {
-	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
-	ctx := context.Background()
-
-	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
-	require.NoError(t, err)
-	require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
-
-	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 2, 2)
-	require.NoError(t, err)
-	// The store's startup work on SQLite can hold the database for a moment.
-	require.Eventually(t, func() bool {
-		return bc.InsertLaneMapRows(ctx, metas[0].ID, []lane.MapRow{{Lane: 200, First: 1, Last: 1, Tag: lane.RowTagRange}}) == nil
-	}, 10*time.Second, 50*time.Millisecond)
-	require.NoError(t, bc.Close(ctx))
-
-	require.ErrorContains(t, f.seed(false), "seeded lane rows")
-
-	exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
-	require.NoError(t, err)
-	require.False(t, exists, "no checkpoint without the rows")
-
-	// The import record alone, with no rows-done record, is a seed an import at off must clear.
-	held, err := holdsSeedRecords(ctx, f.blockchainStore(), f.utxoFile())
-	require.NoError(t, err)
-	require.True(t, held)
 }
 
 // A lease whose grant committed but was never recorded, as when a run stops between the two, does

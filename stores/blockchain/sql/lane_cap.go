@@ -41,7 +41,7 @@ func (s *SQL) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGr
 		return lane.CapGrant{}, false, errors.NewStorageError("read a lane hand-out at or above height %d", height, err)
 	}
 
-	if l < 0 || l > lane.MaxLane || first <= 0 || first > int64(lane.MaxPosition) || h > math.MaxUint32 {
+	if l < 0 || l > lane.MaxLane || first <= 0 || first > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
 		return lane.CapGrant{}, false, errors.NewProcessingError("lane %d hand-out at %d holds out-of-range values", l, first)
 	}
 

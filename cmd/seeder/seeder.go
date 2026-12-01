@@ -638,7 +638,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			return nil, err
 		}
 
-		if err = checkRecordedPositions(ctx, logger, appSettings, utxoFile, tip.lanes); err != nil {
+		if err = checkRecordedPositions(ctx, logger, appSettings, utxoFile, tip.lanes, missingRefused); err != nil {
 			return nil, err
 		}
 
@@ -676,7 +676,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 			var rowsOnly *utxoSetTip
 
 			if appSettings.UtxoStore.LaneMigration.Stamps() {
-				if rowsOnly, err = checkSeededAtShadow(ctx, logger, appSettings, blockchainStore, utxoFile); err != nil {
+				if rowsOnly, err = checkSeededAtShadow(ctx, logger, appSettings, blockchainStore, blockStore, utxoFile); err != nil {
 					return nil, err
 				}
 			}

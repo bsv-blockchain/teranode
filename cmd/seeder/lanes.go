@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -294,7 +295,7 @@ func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 	lanes := &seededLanes{layout: layout, grant: grant}
 
-	if err = checkExistingPositions(ctx, utxoStore, utxoFile, lanes, false); err != nil {
+	if err = checkExistingPositions(ctx, utxoStore, utxoFile, lanes, missingPass); err != nil {
 		return nil, err
 	}
 
@@ -303,7 +304,8 @@ func prepareSeedLanes(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 // checkRecordedPositions opens the UTXO store and checks it holds the file's first records at the
 // positions lanes gives them, for a run that relies on an earlier import instead of importing.
-func checkRecordedPositions(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, utxoFile string, lanes *seededLanes) error {
+// missing says what a record the store does not hold does.
+func checkRecordedPositions(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, utxoFile string, lanes *seededLanes, missing missingRecords) error {
 	store, err := utxofactory.NewStore(ctx, logger, tSettings, "seeder", false)
 	if err != nil {
 		return errors.NewStorageError("failed to create utxostore", err)
@@ -315,7 +317,7 @@ func checkRecordedPositions(ctx context.Context, logger ulogger.Logger, tSetting
 		}
 	}()
 
-	return checkExistingPositions(ctx, store, utxoFile, lanes, true)
+	return checkExistingPositions(ctx, store, utxoFile, lanes, missing)
 }
 
 // checkRecordsHavePositions refuses a UTXO store holding any of the file's first records at a position
@@ -380,13 +382,15 @@ func checkRecordsHavePositions(ctx context.Context, logger ulogger.Logger, tSett
 // checkSeededAtShadow refuses to call a completed seed done at shadow unless it was stamped. The
 // blockchain store must record the grant of the seed of utxoFile's tip, and the seed is done when
 // it also records every row written. Otherwise, as after a forced re-run that stopped before its
-// rows over an earlier checkpoint, the UTXO store must hold the file's first records at the grant's
-// positions: a grant alone proves nothing, because a seed refused after taking one leaves it
-// recorded. It then returns the tip with the lanes. The caller reads the stored BlockAssembler
+// rows over an earlier checkpoint, the block store's imported-tip record must name this tip, since
+// an import of another snapshot since leaves this seed's records in place, and the UTXO store must
+// hold the file's first records at the grant's positions: a grant alone proves nothing, because a
+// seed refused after taking one leaves it recorded. A record it does not hold passes, as one a node
+// spent and pruned since, unless it holds none of them. It then returns the tip with the lanes. The caller reads the stored BlockAssembler
 // checkpoint first: one it cannot read or decode stops the run before any write; otherwise it writes
 // the rows, then this tip's checkpoint unless the stored one is above the tip, which it keeps. A
 // done seed returns nil.
-func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, store blockchain.Store, utxoFile string) (*utxoSetTip, error) {
+func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, store blockchain.Store, blockStore blob.Store, utxoFile string) (*utxoSetTip, error) {
 	tip, err := readUTXOSetTip(utxoFile)
 	if err != nil {
 		return nil, err
@@ -413,11 +417,20 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 		return nil, checkRecordsHavePositions(ctx, logger, tSettings, utxoFile, recorded.grant)
 	}
 
+	matches, err := importedTipMatches(ctx, logger, blockStore, tip, utxoFile)
+	if err != nil {
+		return nil, err
+	}
+
+	if !matches {
+		return nil, errors.NewProcessingError("the seed of %s has its rows not all written, but the block store's imported-tip record does not name it, so the last import may be another snapshot's: wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", tip.hash.String())
+	}
+
 	if tip.lanes, err = recordedSeedLanes(ctx, store, utxoFile, tip.hash, recorded); err != nil {
 		return nil, err
 	}
 
-	if err = checkRecordedPositions(ctx, logger, tSettings, utxoFile, tip.lanes); err != nil {
+	if err = checkRecordedPositions(ctx, logger, tSettings, utxoFile, tip.lanes, missingPassUnlessAll); err != nil {
 		return nil, err
 	}
 
@@ -825,12 +838,28 @@ func recordedSeedLanes(ctx context.Context, store blockchain.Store, utxoFile str
 // probedRecords is how many of the file's first records checkExistingPositions looks up.
 const probedRecords = 16
 
+// missingRecords says what checkExistingPositions does with a probed record the UTXO store does not
+// hold.
+type missingRecords int
+
+const (
+	// missingPass passes it, for a seed about to import.
+	missingPass missingRecords = iota
+	// missingRefused refuses it, for -recover-checkpoint, which relies on a completed import that no
+	// node has run on since: no checkpoint exists.
+	missingRefused
+	// missingPassUnlessAll passes it unless the store holds none of the probed records, for a plain
+	// re-run that finishes the rows: a node may have run since and spent and pruned some of them,
+	// but a store holding none was wiped or is another one.
+	missingPassUnlessAll
+)
+
 // checkExistingPositions refuses a seed over a UTXO store that already holds records of this file
 // with other positions: an import made at off, or from a grant the blockchain store no longer
 // records. A create of an existing record is skipped, so those records would keep their positions
-// while the rows name the new ones. With requirePresent, a record missing from the store is refused
-// too, for a run that relies on a completed import. It looks up the file's first records only.
-func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile string, lanes *seededLanes, requirePresent bool) error {
+// while the rows name the new ones. missing says what a record missing from the store does. It
+// looks up the file's first records only.
+func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile string, lanes *seededLanes, missing missingRecords) error {
 	s, _, _, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return err
@@ -844,13 +873,15 @@ func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile stri
 
 	p := lanes.positioner()
 
-	for i := 0; i < probedRecords; i++ {
+	var probed, held int
+
+	for ; probed < probedRecords; probed++ {
 		frame, _, readErr := utxopersister.ReadUTXOWrapperFrame(reader, nil)
 		if readErr != nil {
 			// A file of fewer records ends at its footer, or at a clean end.
 			var boundary *utxopersister.ErrRecordBoundary
 			if errors.As(readErr, &boundary) || errors.Is(readErr, io.EOF) {
-				return nil
+				break
 			}
 
 			return errors.NewProcessingError("reading %s", utxoFile, readErr)
@@ -868,7 +899,7 @@ func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile stri
 		md, getErr := store.Get(ctx, &txid, fields.LanePosition)
 		if getErr != nil {
 			if errors.Is(getErr, errors.ErrTxNotFound) {
-				if requirePresent {
+				if missing == missingRefused {
 					return errors.NewProcessingError("the UTXO store does not hold %s, which a completed import of this seed wrote: it was spent and pruned since, or the store was wiped or is another one. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", txid.String())
 				}
 
@@ -884,6 +915,12 @@ func checkExistingPositions(ctx context.Context, store utxo.Store, utxoFile stri
 
 			return errors.NewProcessingError("the UTXO store already holds %s at lane %d position %d, and this seed gives it lane %d position %d: the store holds an import made at off or from another grant, and a record keeps the position it has. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", txid.String(), haveLane, havePos, wantLane, wantPos)
 		}
+
+		held++
+	}
+
+	if missing == missingPassUnlessAll && probed > 0 && held == 0 {
+		return errors.NewProcessingError("the UTXO store holds none of the first %d records of %s, which a completed import of this seed wrote: the store was wiped or is another one. Wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", probed, utxoFile)
 	}
 
 	return nil
