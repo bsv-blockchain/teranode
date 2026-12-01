@@ -4886,8 +4886,8 @@ func TestClientReportPeerFailure_NilHash(t *testing.T) {
 	assert.Equal(t, "peerA", api.req.PeerId)
 }
 
-// serverBackedClient sends ExtendBlobDeletion and ScheduleBlobDeletion straight to a Blockchain
-// server, so Client and Server run against a real store without a network.
+// serverBackedClient sends ExtendBlobDeletion straight to a Blockchain server, so Client and Server
+// run against a real store without a network. Every other call panics.
 type serverBackedClient struct {
 	blockchain_api.BlockchainAPIClient
 	server *Blockchain
