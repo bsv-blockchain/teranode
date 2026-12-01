@@ -3,7 +3,6 @@ package aerospike
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
 
@@ -821,7 +820,7 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	// only this block. The double-spend check needs every block the transaction is mined in, so
 	// read the stored list. Only a repeat of this block for a record pays the read.
 	if len(work.fullUnlock) > 0 {
-		if readErr := s.readStoredBlockIDs(work.fullUnlock, minedBlockInfo.BlockID, blockIDs); readErr != nil {
+		if readErr := s.readStoredBlockIDs(work.fullUnlock, blockIDs); readErr != nil {
 			if err == nil {
 				err = readErr
 			} else {
@@ -833,10 +832,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	return blockIDs, err
 }
 
-// readStoredBlockIDs replaces each txID's entry in blockIDs with the block ids its record holds.
-// The write's filter proved blockID is in the list, so it is kept if the read races an unset. A
+// readStoredBlockIDs replaces each txID's entry in blockIDs with the block ids its record holds. A
 // txID whose read fails loses its entry, so no caller is given a list short of older blocks.
-func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockID uint32, blockIDs map[chainhash.Hash][]uint32) error {
+func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockIDs map[chainhash.Hash][]uint32) error {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	records := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
 
@@ -886,13 +884,7 @@ func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockID uint32, block
 		}
 
 		stored, _ := br.Record.Bins[fields.BlockIDs.String()].([]interface{})
-		ids := s.parseBlockIDsFromSlice(stored)
-
-		if !slices.Contains(ids, blockID) {
-			ids = append(ids, blockID)
-		}
-
-		blockIDs[txID] = ids
+		blockIDs[txID] = s.parseBlockIDsFromSlice(stored)
 	}
 
 	if errs != nil {
