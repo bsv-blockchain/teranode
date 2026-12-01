@@ -473,14 +473,17 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		nextBlock         bool // the second call mines the next block instead of repeating the first
 		wipedAtVersion    bool // a writer with no version clears the page's DAH at the master's version, as SetLocked(true) does
 		pageWithoutDAH    bool // the page starts with no DAH, as a lock or a failed first stamp leaves it
+		pageAboveMaster   bool // the page starts with a DAH above the master's, as a write the master's version missed leaves it
+		repaired          bool // the repeat repairs the page, so it ends at the master's version
 		wantChildDAH      dahValue
 	}{
-		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, wantChildDAH: dahParityFresh},
-		{name: "cleared DAH reaches the page", spent: 1, spentExtra: 0, wantChildDAH: dahParityAbsent},
+		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, repaired: true, wantChildDAH: dahParityFresh},
+		{name: "cleared DAH reaches the page", spent: 1, spentExtra: 0, repaired: true, wantChildDAH: dahParityAbsent},
 		{name: "a later page write is kept and the page still unlocked", spent: 4, spentExtra: 1, laterPageWrite: true, wantChildDAH: dahParityFixed(laterDAH)},
 		{name: "the next block repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: func(r int) *int { return dahParityInt(r + 1) }},
 		{name: "a page cleared at the master's version is left cleared", spent: 4, spentExtra: 1, wipedAtVersion: true, wantChildDAH: dahParityAbsent},
 		{name: "a page with no DAH is not given one", spent: 4, spentExtra: 1, pageWithoutDAH: true, wantChildDAH: dahParityAbsent},
+		{name: "a higher page DAH is not lowered", spent: 4, spentExtra: 1, pageAboveMaster: true, wantChildDAH: dahParityFixed(dahParityHighDAH)},
 	}
 
 	forEachSetMinedPath(t, func(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, retention int) {
@@ -506,6 +509,10 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 				pageDAHBin := aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH)
 				if c.pageWithoutDAH {
 					pageDAHBin = aerospike.NewBin(fields.DeleteAtHeight.String(), nil)
+				}
+
+				if c.pageAboveMaster {
+					pageDAHBin = aerospike.NewBin(fields.DeleteAtHeight.String(), dahParityHighDAH)
 				}
 
 				require.NoError(t, client.PutBins(nil, k1, pageDAHBin))
@@ -536,6 +543,10 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 				wantBefore := dahParityInt(staleDAH)
 				if c.pageWithoutDAH {
 					wantBefore = nil
+				}
+
+				if c.pageAboveMaster {
+					wantBefore = dahParityInt(dahParityHighDAH)
 				}
 
 				require.Equal(t, dahParityShow(wantBefore), dahParityShow(childDAH()), "the page keeps its DAH after the failed write")
@@ -577,6 +588,12 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 				require.Equal(t, false, page.Bins[fields.Locked.String()], "the page is unlocked whatever its DAH version")
 
 				require.Equal(t, dahParityShow(dahParityResolve(c.wantChildDAH, retentionDAH)), dahParityShow(childDAH()), "page DAH after the repeat of the block")
+
+				if c.repaired {
+					master, gErr := client.Get(nil, k0)
+					require.NoError(t, gErr)
+					require.Equal(t, master.Bins[fields.DAHVersion.String()], page.Bins[fields.DAHVersion.String()], "the repaired page takes the master's version")
+				}
 			})
 		}
 	})

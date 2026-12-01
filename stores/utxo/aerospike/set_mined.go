@@ -436,7 +436,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	// Execute aggregated follow-ups in batches. These run BEFORE the sibling-error return
 	// below: the records that did succeed have already been mined, and a retry would hit the
 	// "block already present" no-op and queue none of them. On such a retry only the lock-clear
-	// write's repair (see pageDAH) brings a failed child-record DAH back in line.
+	// write's repair (see pageDAH) fixes a failed child-record DAH, where it can.
 	var postErr error
 
 	if len(extraRecords) > 0 {
@@ -558,10 +558,10 @@ type lockClearItem struct {
 
 // pageDAH is the master's delete-at height that the lock-clear write every mine makes to each extra
 // record uses to repair that record. The signal-driven page write (applyChildDAHFollowUps) still sets
-// and clears the extra records' DAH when the master's changes; this repair only brings back in line a
-// record whose earlier page write failed, which a retry of the same block would otherwise never redo.
-// It may clear a record's DAH or change one the record already has, never give a DAH to a record that
-// has none (see ops).
+// and clears the extra records' DAH when the master's changes; this repair only fixes a record whose
+// earlier page write failed, which a retry of the same block would otherwise never redo: a raise that
+// left a lower DAH, or a clear that left one. It never lowers a DAH or gives one to a record that has
+// none (see ops).
 type pageDAH struct {
 	carry   bool   // write the DAH at all; false leaves the extra records' DAH as it is
 	height  uint32 // 0 clears the DAH
@@ -593,6 +593,17 @@ func mineLockClearItem(txID *chainhash.Hash, res *LuaMapResponse, dahEnabled boo
 	return item
 }
 
+// existingDAHBelow is true when the record has a DAH below height, or at or below it with orEqual.
+// A record with no DAH is false, guarded so a missing bin is never read.
+func existingDAHBelow(dahBin string, height *aerospike.Expression, orEqual bool) *aerospike.Expression {
+	compare := aerospike.ExpLess(aerospike.ExpIntBin(dahBin), height)
+	if orEqual {
+		compare = aerospike.ExpLessEq(aerospike.ExpIntBin(dahBin), height)
+	}
+
+	return aerospike.ExpCond(aerospike.ExpBinExists(dahBin), compare, aerospike.ExpBoolVal(false))
+}
+
 // luaPageDAH builds the pageDAH of a setMined reply. The Lua package reports the master's DAH and
 // version on every mine of an external master with extra records. A reply with no version (a
 // native-op server that reports none) repairs nothing.
@@ -606,13 +617,14 @@ func luaPageDAH(res *LuaMapResponse) pageDAH {
 	return pageDAH{carry: true, height: height, version: res.DAHVersion}
 }
 
-// ops returns the operations that repair one extra record's DAH. Both are conditional on the record
-// holding no version or a lower one, so an older master state cannot overwrite a newer one, and the
-// rest of the write (the lock clear) still runs. A DAH is written only over one the record already
-// has: SetLocked(true) clears every record's DAH, whether it runs as Lua or as the native sub-op, and
-// a repair computed before the lock must not put one back, since the pruner would then delete the
-// record under a locked master. A clear is always allowed. The DAH operation comes first, so the
-// version operation sees whether it was allowed and does not advance a record it skipped.
+// ops returns the operations that repair one extra record's DAH. A set only raises a DAH the record
+// already has, and a clear removes one, so the repair never makes a record deletable earlier than it
+// was, whatever else wrote it: SetLocked(true) clears every record's DAH (as Lua or as the native
+// sub-op), and a native write can raise one without advancing the record's version. Both operations
+// also need the record to hold no version or a lower one, so a repair from an older master state does
+// not clear a DAH a newer one set. They are conditional per operation, so the rest of the write (the
+// lock clear) still runs. The DAH operation comes first, so the version operation sees whether it was
+// allowed and never advances a record it skipped.
 func (d pageDAH) ops() []*aerospike.Operation {
 	if !d.carry {
 		return nil
@@ -625,15 +637,19 @@ func (d pageDAH) ops() []*aerospike.Operation {
 		aerospike.ExpBoolVal(true),
 	)
 
-	allowed, dahValue := older, aerospike.ExpNilValue()
+	dahAllowed, versionAllowed, dahValue := older, older, aerospike.ExpNilValue()
 	if d.height > 0 {
-		allowed = aerospike.ExpAnd(older, aerospike.ExpBinExists(dahBin))
 		dahValue = aerospike.ExpIntVal(int64(d.height))
+		// Only raise a DAH the record already has. A record whose DAH is gone or higher is left alone,
+		// whatever wrote it, so the repair can never make a record deletable earlier. The version
+		// operation runs after the raise, when the record's DAH equals the new one.
+		dahAllowed = aerospike.ExpAnd(older, existingDAHBelow(dahBin, dahValue, false))
+		versionAllowed = aerospike.ExpAnd(older, existingDAHBelow(dahBin, dahValue, true))
 	}
 
 	return []*aerospike.Operation{
-		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(allowed, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
-		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(allowed, aerospike.ExpIntVal(d.version), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(dahAllowed, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(versionAllowed, aerospike.ExpIntVal(d.version), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
 	}
 }
 
