@@ -330,6 +330,8 @@ func SetupCreatePostgresSchemaErrorMocks(mockDB *MockDB, errorAtStep int) {
 			return strings.Contains(q, "CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent")
 		},
 		func(q string) bool { return strings.Contains(q, "CREATE TABLE IF NOT EXISTS conflict_intents") },
+		func(q string) bool { return strings.Contains(q, "conflict_owner") && strings.Contains(q, "ADD COLUMN") },
+		func(q string) bool { return strings.Contains(q, "recovery") && strings.Contains(q, "ADD COLUMN") },
 	}
 
 	// Setup successful mocks for steps before the error
