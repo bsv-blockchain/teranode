@@ -2625,6 +2625,8 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 			lo = hi
 		}
 
+	} else if appliesInParentOrder(ctx) {
+		applyErr = u.applyInParentOrder(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
 	} else {
 		applyErr = u.applyList(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
 	}
@@ -2687,6 +2689,52 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	}
 
 	return nil
+}
+
+// parentOrderKey marks a context whose pass applies its lists in parent order (applyInParentOrder).
+type parentOrderKey struct{}
+
+// withParentOrder makes the create-and-spend pass run under ctx apply its lists in parent order.
+func withParentOrder(ctx context.Context) context.Context {
+	return context.WithValue(ctx, parentOrderKey{}, true)
+}
+
+func appliesInParentOrder(ctx context.Context) bool {
+	inOrder, _ := ctx.Value(parentOrderKey{}).(bool)
+
+	return inOrder
+}
+
+// applyInParentOrder applies txs, which are in block order, as a run of lists that each hold no
+// parent of their own transactions. Every transaction then gets its spends and its create in one
+// call, so a record never exists before its inputs are spent, at the cost of a store round trip
+// per list. The heal needs that: its block is already stored, so a record whose inputs a kill left
+// unspent would pass setMined and the block would be marked mined over them.
+func (u *BlockValidation) applyInParentOrder(ctx context.Context, block *model.Block, txs []*bt.Tx, txids []chainhash.Hash,
+	subtreeIdxs []int, lockUTXOs, outpointOnly bool, collectExisting func(tx *bt.Tx, subtreeIdx int)) error {
+	start := 0
+	inList := make(map[chainhash.Hash]struct{})
+
+	for i, tx := range txs {
+		for _, in := range tx.Inputs {
+			if _, isParent := inList[*in.PreviousTxIDChainHash()]; !isParent {
+				continue
+			}
+
+			if err := u.applyList(ctx, block, txs[start:i], txids[start:i], subtreeIdxs[start:i], lockUTXOs, outpointOnly, collectExisting); err != nil {
+				return err
+			}
+
+			start = i
+			clear(inList)
+
+			break
+		}
+
+		inList[txids[i]] = struct{}{}
+	}
+
+	return u.applyList(ctx, block, txs[start:], txids[start:], subtreeIdxs[start:], lockUTXOs, outpointOnly, collectExisting)
 }
 
 // collectWrittenUnspendables passes each of txs that has a record to collect, with its subtree

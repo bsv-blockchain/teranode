@@ -1322,11 +1322,11 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 // crashHealRun kills the setMined worker's step at the write numbered at, for a block an older build
 // stored without the records its cut quick validation never wrote, then runs the step again in the
 // next process.
-func crashHealRun(t *testing.T, mode crashMode, at int, lostReply bool) (names []string, failure string) {
+func crashHealRun(t *testing.T, mode crashMode, start interruptionCut, at int, lostReply bool) (names []string, failure string) {
 	h := newCrashHarness(t, mode)
 
 	f := h.interruptedBlock()
-	h.storedWithoutItsRecords(f, interruptionCuts[1])
+	h.storedWithoutItsRecords(f, start)
 	child := h.childOf(f)
 
 	ctx, cancel := context.WithCancel(h.ctx)
@@ -1357,21 +1357,26 @@ func crashHealRun(t *testing.T, mode crashMode, at int, lostReply bool) (names [
 }
 
 // Kill the setMined worker's heal of a block stored without its records at every write, then run the
-// worker again in the next process. Every kill must end with the block complete and its child valid.
+// worker again in the next process. Every kill must end with the block complete and its child valid,
+// whether the cut run that left the block wrote three records or none.
 func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 	forEachCrashMode(t, func(t *testing.T, mode crashMode) {
-		names, failure := crashHealRun(t, mode, 0, false)
-		require.Empty(t, failure, "the clean run must complete the block")
+		for _, start := range interruptionCuts[:2] {
+			t.Run(start.name, func(t *testing.T) {
+				names, failure := crashHealRun(t, mode, start, 0, false)
+				require.Empty(t, failure, "the clean run must complete the block")
 
-		t.Logf("a clean heal makes %d writes: %v", len(names), names)
+				t.Logf("a clean heal makes %d writes: %v", len(names), names)
 
-		for at := 1; at <= len(names); at++ {
-			for _, lostReply := range []bool{false, true} {
-				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
-					_, failure := crashHealRun(t, mode, at, lostReply)
-					require.Empty(t, failure)
-				})
-			}
+				for at := 1; at <= len(names); at++ {
+					for _, lostReply := range []bool{false, true} {
+						t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+							_, failure := crashHealRun(t, mode, start, at, lostReply)
+							require.Empty(t, failure)
+						})
+					}
+				}
+			})
 		}
 	})
 }
