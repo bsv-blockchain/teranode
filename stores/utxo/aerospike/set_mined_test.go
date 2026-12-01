@@ -432,6 +432,33 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.Equal(t, []string{"[clearLockedOnRecordsMulti][" + txHash.String() + "] extra records 1-3 are missing, so the master keeps its creating bin"}, lines)
 	})
 
+	t.Run("a missing extra record of an item carrying a DAH is warned", func(t *testing.T) {
+		lastMissingPageWarn.Store(0)
+
+		warnings := &warnCapture{}
+		warnStore, _ := newSharedTestStore(t, warnings, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
+		warnStore.utxoBatchSize = 4
+
+		txHash := create(t, 10, false)
+
+		_, err := client.Delete(nil, recordKey(t, store, txHash, 2))
+		require.NoError(t, err)
+
+		dah := pageDAH{carry: true, height: 1154, version: dahVersion{value: 1, known: true}}
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, dah: dah}}))
+
+		var lines []string
+
+		for _, line := range warnings.Lines() {
+			if strings.HasPrefix(line, "[clearLockedOnRecordsMulti] skipped pagination records") {
+				lines = append(lines, line)
+			}
+		}
+
+		require.Len(t, lines, 1)
+		require.Contains(t, lines[0], txHash.String())
+	})
+
 	t.Run("a failed batch with no record errors clears no master", func(t *testing.T) {
 		first := create(t, 6, true)
 		second := create(t, 6, true)

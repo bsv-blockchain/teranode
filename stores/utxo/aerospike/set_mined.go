@@ -902,6 +902,12 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	incomplete := make([]bool, len(items))
 	missing := make(map[int][]uint32)
 
+	// Extra records missing under an item that carries a DAH, counted and warned as the DAH write does.
+	var (
+		skippedPages   int
+		skippedMasters []string
+	)
+
 	if len(childRecords) > 0 {
 		// A top-level error leaves the outcome of some records unknown, so no master
 		// is cleared. Each record's own error is still read below: a batch of one
@@ -929,6 +935,14 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 					missing[ref.item] = append(missing[ref.item], ref.idx)
 				}
 
+				if items[ref.item].dah.carry {
+					skippedPages++
+
+					if id := items[ref.item].txID.String(); len(skippedMasters) < maxLoggedChildDAHTxIDs && (len(skippedMasters) == 0 || skippedMasters[len(skippedMasters)-1] != id) {
+						skippedMasters = append(skippedMasters, id)
+					}
+				}
+
 				continue
 			}
 
@@ -937,6 +951,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	}
 
 	s.warnMissingExtraRecords(items, missing)
+	s.warnMissingPages("clearLockedOnRecordsMulti", skippedPages, skippedMasters)
 
 	// The master write deletes only `creating`, and only when the bin is there, so
 	// a master without it is not rewritten and comes back FILTERED_OUT.

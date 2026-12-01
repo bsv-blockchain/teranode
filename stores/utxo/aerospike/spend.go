@@ -375,20 +375,27 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 		}
 	}
 
-	if skippedMissing > 0 {
-		// a master that claims more pages than exist is lost data: pages are pruned with their master,
-		// so a page missing under a live master was deleted early. The write is UPDATE_ONLY, so it is
-		// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs
-		// masters; the rest are counted into the next line
-		total := missingPagesSkipped.Add(int64(skippedMissing))
-		now := time.Now().UnixNano()
-
-		if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
-			s.logger.Warnf("[SetDAHForChildRecordsMulti] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", skippedMissing, total, len(missingTxIDs), strings.Join(missingTxIDs, ","))
-		}
-	}
+	s.warnMissingPages("SetDAHForChildRecordsMulti", skippedMissing, missingTxIDs)
 
 	return aggErr
+}
+
+// warnMissingPages counts the pagination records a DAH write skipped because they no longer exist.
+// A master that claims more pages than exist is lost data: pages are pruned with their master, so a
+// page missing under a live master was deleted early. The writes are UPDATE_ONLY, so such a page is
+// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs masters;
+// the rest are counted into the next line.
+func (s *Store) warnMissingPages(caller string, skipped int, masters []string) {
+	if skipped == 0 {
+		return
+	}
+
+	total := missingPagesSkipped.Add(int64(skipped))
+	now := time.Now().UnixNano()
+
+	if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
+		s.logger.Warnf("[%s] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", caller, skipped, total, len(masters), strings.Join(masters, ","))
+	}
 }
 
 // batchIncrement handles record count updates for paginated transactions
