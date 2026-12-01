@@ -267,6 +267,42 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 		require.Equal(t, []uint32{blockID}, result[missing])
 	})
 
+	t.Run("a record the failed batch tagged keeps the older block ids it reported", func(t *testing.T) {
+		// Like Aerospike's expressions path: the failed batch tags every record that exists and
+		// reports its whole list, and a repeat of this block reports only this block.
+		ancestor := *f.spendable[0].TxIDChainHash()
+		tagged := make(map[chainhash.Hash]bool)
+		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
+			out := make(map[chainhash.Hash][]uint32, len(batch))
+
+			var err error
+
+			for _, h := range batch {
+				switch {
+				case *h == missing:
+					err = errors.NewTxNotFoundError("transaction not found: %s", h)
+				case tagged[*h]:
+					out[*h] = []uint32{blockID}
+				case *h == ancestor || *h == withRecord:
+					tagged[*h] = true
+					out[*h] = []uint32{7, blockID}
+				default:
+					tagged[*h] = true
+					out[*h] = []uint32{blockID}
+				}
+			}
+
+			return out, err
+		}}
+
+		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err)
+		require.Len(t, result, len(hashes))
+		require.Equal(t, []uint32{7, blockID}, result[ancestor], "the double-spend check must see the older block")
+		require.Equal(t, []uint32{7, blockID}, result[withRecord], "the double-spend check must see the older block")
+		require.Equal(t, []uint32{blockID}, result[missing])
+	})
+
 	t.Run("candidates with records are marked in halving batches, not one call each", func(t *testing.T) {
 		many := newSetMinedFixture(t, 4, 32)
 		many.block.SubtreeSlices = []*subtreepkg.Subtree{many.subtree}

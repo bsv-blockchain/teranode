@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -94,11 +95,20 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 		return blockIDs, err
 	}
 
+	// Some stores tag the rest of a failed batch and report each tagged record's block ids, and some
+	// roll it back. A tagged record keeps the ids the failed call reported and is not sent again: a
+	// repeat of this block could report this block alone and hide an older one from the
+	// double-spend check.
+	result := make(map[chainhash.Hash][]uint32, len(hashes))
 	rest := make([]*chainhash.Hash, 0, len(hashes))
 
 	var candidates []*chainhash.Hash
 
 	for _, hash := range hashes {
+		if seedTagged(blockIDs, hash, info.BlockID, result) {
+			continue
+		}
+
 		if _, ok := skippable[*hash]; ok {
 			candidates = append(candidates, hash)
 		} else {
@@ -110,10 +120,8 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 		return blockIDs, err
 	}
 
-	// Some stores tag the rest of a failed batch and some roll it back, so the batch is sent again
-	// without the candidates. A record still missing in it belongs to a spendable transaction.
-	result := make(map[chainhash.Hash][]uint32, len(hashes))
-
+	// The rest is sent again without the candidates. A record still missing in it belongs to a
+	// spendable transaction.
 	if len(rest) > 0 {
 		restIDs, restErr := s.store.SetMinedMulti(ctx, rest, info)
 		if restErr != nil {
@@ -135,11 +143,13 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 	return result, nil
 }
 
-// markCandidates sends candidates as one batch and, while a batch fails with a missing record,
-// halves it, so a candidate whose record exists is tagged and reports its real block ids to the
-// double-spend check. A single candidate whose record is missing is accepted and reports this
-// block, as quick validation's own path would have left it. It returns how many it accepted. With m
-// of n candidates missing it makes about 2m·log2(n) calls, and at most 2n-1 when all are missing.
+// markCandidates sends candidates as one batch, so a candidate whose record exists is tagged and
+// reports its real block ids to the double-spend check. When the batch fails with a missing record,
+// the candidates it tagged keep the ids it reported, and the others are sent again, halved when the
+// failed batch tagged none of them. A single candidate whose record is missing is accepted and
+// reports this block, as quick validation's own path would have left it. It returns how many it
+// accepted. With m of n candidates missing it makes about 2m·log2(n) calls on a store that rolls a
+// failed batch back, at most 2n-1 when all are missing, and about 2m on one that tags the rest.
 func (s *skippedRecordStore) markCandidates(ctx context.Context, candidates []*chainhash.Hash, info utxo.MinedBlockInfo, result map[chainhash.Hash][]uint32) (int, error) {
 	ids, err := s.store.SetMinedMulti(ctx, candidates, info)
 	if err == nil {
@@ -154,22 +164,48 @@ func (s *skippedRecordStore) markCandidates(ctx context.Context, candidates []*c
 		return 0, err
 	}
 
-	if len(candidates) == 1 {
+	untagged := make([]*chainhash.Hash, 0, len(candidates))
+
+	for _, hash := range candidates {
+		if !seedTagged(ids, hash, info.BlockID, result) {
+			untagged = append(untagged, hash)
+		}
+	}
+
+	switch {
+	case len(untagged) == 0:
+		return 0, nil
+	case len(candidates) == 1:
 		result[*candidates[0]] = []uint32{info.BlockID}
 
 		return 1, nil
+	case len(untagged) < len(candidates):
+		return s.markCandidates(ctx, untagged, info, result)
 	}
 
-	half := len(candidates) / 2
+	half := len(untagged) / 2
 
-	first, err := s.markCandidates(ctx, candidates[:half], info, result)
+	first, err := s.markCandidates(ctx, untagged[:half], info, result)
 	if err != nil {
 		return first, err
 	}
 
-	second, err := s.markCandidates(ctx, candidates[half:], info, result)
+	second, err := s.markCandidates(ctx, untagged[half:], info, result)
 
 	return first + second, err
+}
+
+// seedTagged copies hash's entry from the ids a failed SetMinedMulti reported into result when the
+// entry holds blockID, which shows the call tagged the record. It reports whether it copied one.
+func seedTagged(ids map[chainhash.Hash][]uint32, hash *chainhash.Hash, blockID uint32, result map[chainhash.Hash][]uint32) bool {
+	tagged, ok := ids[*hash]
+	if !ok || !slices.Contains(tagged, blockID) {
+		return false
+	}
+
+	result[*hash] = tagged
+
+	return true
 }
 
 // skippableIn returns the transactions of the block's subtree subtreeIdx that quick validation
