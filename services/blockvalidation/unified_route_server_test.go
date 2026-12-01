@@ -765,7 +765,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			if tc.baseURL != "" {
 				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
-				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks(), "only full validation's refused store")
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks(), "only full validation's refused store")
 
 				exists, existsErr := us.client.GetBlockExists(ctx, block.Hash())
 				require.NoError(t, existsErr)
@@ -776,7 +776,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			if tc.freshCopy {
 				require.NoError(t, err)
-				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.client.addedBlocks(), "full validation's store, refused, then quick validation's")
+				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.addedBlocks(), "full validation's store, refused, then quick validation's")
 
 				stored, err := us.client.GetBlock(ctx, block.Hash())
 				require.NoError(t, err)
