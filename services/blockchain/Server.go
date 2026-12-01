@@ -4329,6 +4329,9 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 	}, nil
 }
 
+// extendBlobDeletionTimeout bounds one ExtendBlobDeletion in the store.
+const extendBlobDeletionTimeout = 30 * time.Second
+
 // ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
 func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error) {
 	storeWithBlobDeletion, ok := b.store.(interface {
@@ -4337,6 +4340,10 @@ func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api
 	if !ok {
 		return nil, errors.NewStorageError(errStoreNoBlobDeletion)
 	}
+
+	// Bounded here too, so a caller with no deadline cannot wait on a row lock for ever.
+	ctx, cancel := context.WithTimeout(ctx, extendBlobDeletionTimeout)
+	defer cancel()
 
 	extended, err := storeWithBlobDeletion.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
 	if err != nil {

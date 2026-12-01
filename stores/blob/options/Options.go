@@ -360,16 +360,13 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 		query.Set("filename", options.Filename)
 	}
 
-	if options.ExtendOnly {
-		query.Set(extendOnlyQueryParam, "true")
-	}
-
 	return query
 }
 
-// extendOnlyQueryParam carries WithExtendOnly to the HTTP blob server, so a SetDAH sent through it
-// stays extend-only.
-const extendOnlyQueryParam = "extendOnly"
+// ExtendDAHQueryParam is the query key an HTTP blob client sends, in place of "dah", for an
+// extend-only SetDAH. A blob server that predates extend-only knows only "dah" and answers 400 to
+// a PATCH without it, so it refuses an extension it cannot honour instead of scheduling a deletion.
+const ExtendDAHQueryParam = "extendDah"
 
 // QueryToFileOptions converts URL query parameters to FileOptions.
 // Used on the receiving end of an HTTP request to reconstruct file options from query parameters.
@@ -414,10 +411,6 @@ func QueryToFileOptions(query url.Values) ([]FileOption, error) {
 		}
 
 		opts = append(opts, WithFilename(filename))
-	}
-
-	if query.Get(extendOnlyQueryParam) == "true" {
-		opts = append(opts, WithExtendOnly())
 	}
 
 	return opts, nil

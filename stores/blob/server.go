@@ -635,6 +635,11 @@ func (s *HTTPBlobServer) handleSetDAH(w http.ResponseWriter, r *http.Request, op
 
 	dahStr := r.URL.Query().Get("dah")
 
+	if extendStr := r.URL.Query().Get(options.ExtendDAHQueryParam); extendStr != "" {
+		dahStr = extendStr
+		opts = append(opts, options.WithExtendOnly())
+	}
+
 	dah, err := strconv.ParseUint(dahStr, 10, 32)
 	if err != nil {
 		http.Error(w, "Invalid DAH", http.StatusBadRequest)

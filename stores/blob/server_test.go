@@ -880,3 +880,60 @@ func TestGetKeyFromPath_ShortPath(t *testing.T) {
 		})
 	}
 }
+
+// dahRecordingStore records each SetDAH it is sent; every other method panics, as fakeRangeStore's do.
+type dahRecordingStore struct {
+	*fakeRangeStore
+
+	dah        uint32
+	extendOnly bool
+}
+
+func (s *dahRecordingStore) SetDAH(_ context.Context, _ []byte, _ fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	s.dah = dah
+	s.extendOnly = options.NewFileOptions(opts...).ExtendOnly
+
+	return nil
+}
+
+// TestHTTPBlobServer_ExtendOnlySetDAH drives the real client against the real server: an
+// extend-only SetDAH reaches the store extend-only, and it is sent without "dah", which a server
+// that predates extend-only refuses with 400 instead of scheduling a deletion.
+func TestHTTPBlobServer_ExtendOnlySetDAH(t *testing.T) {
+	store := &dahRecordingStore{fakeRangeStore: &fakeRangeStore{}}
+
+	var lastQuery url.Values
+
+	const token = "extend-only"
+
+	blobServer := &HTTPBlobServer{store: store, logger: ulogger.TestLogger{}, authToken: token}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.Query()
+		blobServer.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	storeURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	client, err := blobhttp.New(ulogger.TestLogger{}, storeURL, options.WithHTTPAuthToken(token))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	require.NoError(t, client.SetDAH(ctx, []byte("foo"), fileformat.FileTypeTesting, 600, options.WithExtendOnly()))
+	require.Equal(t, uint32(600), store.dah)
+	require.True(t, store.extendOnly)
+	require.False(t, lastQuery.Has("dah"), "an older server must not find a dah to set")
+
+	require.NoError(t, client.SetDAH(ctx, []byte("foo"), fileformat.FileTypeTesting, 700))
+	require.Equal(t, uint32(700), store.dah)
+	require.False(t, store.extendOnly, "a plain SetDAH stays plain")
+
+	// What a server that predates extend-only does with it: no "dah", so 400 and no change.
+	old := &dahRecordingStore{fakeRangeStore: &fakeRangeStore{}}
+	rr := httptest.NewRecorder()
+	(&HTTPBlobServer{store: old, logger: ulogger.TestLogger{}}).handleSetDAH(rr, httptest.NewRequest(http.MethodPatch, "/blob/Zm9v.testing?fileType=testing", nil))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Zero(t, old.dah)
+}

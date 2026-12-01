@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -434,6 +435,12 @@ func (s *HTTPStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.
 
 	query := options.FileOptionsToQuery(fileType, opts...)
 	url := fmt.Sprintf(blobURLFormatWithDAH, s.baseURL, encodedKey, query.Encode(), dah) // urlsafe: builds the request URL sent to the blob server, not a log line; the credentials in baseURL are the point
+
+	// An extension goes as its own key, never as "dah": see options.ExtendDAHQueryParam.
+	if options.NewFileOptions(opts...).ExtendOnly {
+		query.Set(options.ExtendDAHQueryParam, strconv.FormatUint(uint64(dah), 10))
+		url = fmt.Sprintf(blobURLFormat, s.baseURL, encodedKey, query.Encode()) // urlsafe: builds the request URL sent to the blob server, not a log line; the credentials in baseURL are the point
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "PATCH", url, nil)
 	if err != nil {
