@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -29,6 +30,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -473,7 +475,7 @@ func gap054RunOnce(bv *BlockValidation, hash *chainhash.Hash, validate func(*Val
 			}
 		}()
 
-		errCh <- bv.runOncePerBlock(hash, &ValidateBlockOptions{}, validate)
+		errCh <- bv.runOncePerBlock(context.Background(), hash, &ValidateBlockOptions{}, validate)
 	}()
 
 	return errCh, panicCh
@@ -1533,4 +1535,181 @@ func TestGapBV054_BlockFoundChPanicAfter429FallbackCapsServingPeer(t *testing.T)
 
 	require.Equal(t, 0, registry.totalCharges(), "no peer may be charged for a panic in this node or for a 429 within the allowance")
 	require.Equal(t, 0, registry.totalMaliciousReports())
+}
+
+// onceWaitLogger sends on waits each time a caller of runOncePerBlock starts waiting on another
+// caller's entry.
+type onceWaitLogger struct {
+	ulogger.Logger
+	waits chan struct{}
+}
+
+func (l *onceWaitLogger) Debugf(format string, args ...interface{}) {
+	if strings.Contains(format, "waiting for concurrent validation") {
+		l.waits <- struct{}{}
+	}
+
+	l.Logger.Debugf(format, args...)
+}
+
+// TestRunOncePerBlock_CallerSpecificResultIsNotShared: an attempt that ends cancelled or turned
+// back by the write gate says nothing about the block, so a waiter or later arrival with a live
+// context validates the block itself. A verdict, or a waiter whose own context ended, still shares.
+func TestRunOncePerBlock_CallerSpecificResultIsNotShared(t *testing.T) {
+	hash := chainhash.HashH([]byte("run-once-caller-specific"))
+
+	// The shape seen in the field: the first caller's context is cancelled mid-validation and a
+	// gRPC call inside it fails Canceled.
+	grpcCancelled := func(ctx context.Context) error {
+		return errors.NewServiceError("failed to get best block header for the checkpoint fork rule", status.FromContextError(ctx.Err()).Err())
+	}
+
+	tests := []struct {
+		name         string
+		firstErr     func(ctx context.Context) error
+		waiters      int
+		waiterCtxEnd bool
+		arrival      bool // the second caller arrives after the first returned, not while it runs
+		wantRuns     int32
+		wantShared   bool
+	}{
+		{name: "first caller cancelled across gRPC, live waiter validates", firstErr: grpcCancelled, waiters: 1, wantRuns: 1},
+		{
+			name: "first caller's deadline ran out, live waiter validates", waiters: 1, wantRuns: 1,
+			firstErr: func(context.Context) error {
+				return errors.NewServiceError("stopped waiting for another validation of this block", context.DeadlineExceeded)
+			},
+		},
+		{
+			name: "first caller turned back by a held write gate, live waiter validates", waiters: 1, wantRuns: 1,
+			firstErr: func(context.Context) error { return newBlockWriteGateBusyError("ValidateBlock", &hash) },
+		},
+		{
+			name: "first caller's result carries the context-cancelled code, live waiter validates", waiters: 1, wantRuns: 1,
+			firstErr: func(context.Context) error { return errors.NewContextCanceledError("validation cancelled") },
+		},
+		{name: "cancelled result, two live waiters, one validates for both", firstErr: grpcCancelled, waiters: 2, wantRuns: 1},
+		{name: "cancelled result is not kept for a later arrival", firstErr: grpcCancelled, waiters: 1, arrival: true, wantRuns: 1},
+		{
+			name: "a verdict is shared with the waiter", waiters: 1, wantShared: true,
+			firstErr: func(context.Context) error { return errors.NewBlockInvalidError("injected invalid block") },
+		},
+		{
+			name: "a verdict is shared with a caller that arrives after the first returned", waiters: 1, arrival: true, wantShared: true,
+			firstErr: func(context.Context) error { return errors.NewBlockInvalidError("injected invalid block") },
+		},
+		{name: "a waiter whose own context ended takes the cancelled result", firstErr: grpcCancelled, waiters: 1, waiterCtxEnd: true, wantShared: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := &onceWaitLogger{Logger: ulogger.TestLogger{}, waits: make(chan struct{}, tt.waiters)}
+			bv := &BlockValidation{logger: logger, blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
+
+			firstCtx, cancelFirst := context.WithCancel(context.Background())
+			defer cancelFirst()
+
+			// A shared result must still be published when the arrival looks for it, so its settle
+			// is held open until the row ends rather than left to the grace window's timing.
+			if tt.arrival && tt.wantShared {
+				holdSettle := make(chan struct{})
+				defer close(holdSettle)
+
+				bv.SetValidationDoneHooks(func(*chainhash.Hash, error) { <-holdSettle }, nil)
+			}
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			firstDone := make(chan error, 1)
+
+			var firstErr error
+
+			go func() {
+				firstDone <- bv.runOncePerBlock(firstCtx, &hash, nil, func(*ValidateBlockOptions) error {
+					close(started)
+					<-release
+					cancelFirst()
+					firstErr = tt.firstErr(firstCtx)
+
+					return firstErr
+				})
+			}()
+
+			<-started
+
+			firstEntry, ok := bv.blocksCurrentlyValidating.Get(hash)
+			require.True(t, ok)
+
+			waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+			defer cancelWaiter()
+
+			if tt.waiterCtxEnd {
+				cancelWaiter()
+			}
+
+			var runs atomic.Int32
+
+			// A waiter that validates holds its run open until the first attempt has settled, so
+			// the first attempt's clean-up runs while the waiter owns the entry.
+			waiterRunning := make(chan struct{}, tt.waiters)
+			finishWaiter := make(chan struct{})
+			waiterDone := make(chan error, tt.waiters)
+
+			startWaiters := func() {
+				for range tt.waiters {
+					go func() {
+						waiterDone <- bv.runOncePerBlock(waiterCtx, &hash, nil, func(*ValidateBlockOptions) error {
+							runs.Add(1)
+							waiterRunning <- struct{}{}
+							<-finishWaiter
+
+							return nil
+						})
+					}()
+				}
+			}
+
+			if tt.arrival {
+				close(release)
+				require.Error(t, awaitResult(t, firstDone, "the first caller"))
+				if !tt.wantShared {
+					gateAwait(t, firstEntry.settled, "the first attempt to settle")
+					require.Eventually(t, func() bool { return !bv.blocksCurrentlyValidating.Exists(hash) }, validationResultGrace/2, time.Millisecond,
+						"a cancelled result must not stay published for the grace window")
+				}
+
+				startWaiters()
+			} else {
+				startWaiters()
+
+				for range tt.waiters {
+					gateAwait(t, logger.waits, "a waiter to wait on the first caller's entry")
+				}
+
+				close(release)
+				require.Error(t, awaitResult(t, firstDone, "the first caller"))
+			}
+
+			if tt.wantRuns > 0 {
+				gateAwait(t, waiterRunning, "a waiter to validate the block itself")
+				gateAwait(t, firstEntry.settled, "the first attempt to settle")
+
+				time.Sleep(gateNoEventWindow)
+				require.True(t, bv.blocksCurrentlyValidating.Exists(hash), "the first attempt's clean-up dropped the entry of the attempt that took over")
+			}
+
+			close(finishWaiter)
+
+			for range tt.waiters {
+				err := awaitResult(t, waiterDone, "a waiter")
+				if tt.wantShared {
+					require.ErrorIs(t, err, firstErr, "the waiter must share the first caller's result")
+				} else {
+					require.NoError(t, err, "the waiter must validate the block itself")
+				}
+			}
+
+			require.Equal(t, tt.wantRuns, runs.Load(), "validations run by the waiters")
+		})
+	}
 }
