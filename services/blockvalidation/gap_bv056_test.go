@@ -321,9 +321,15 @@ type gap056AmbiguousAddBlockChain struct {
 	cancelBeforeErr context.CancelFunc
 
 	probeCalls atomic.Int32
+
+	// added is set once AddBlock is called. Only the calls after it are probes: the earlier one is
+	// quick validation's check, under the block's write gate, that the block is not yet stored.
+	added atomic.Bool
 }
 
 func (c *gap056AmbiguousAddBlockChain) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...options.StoreBlockOption) error {
+	c.added.Store(true)
+
 	if c.store {
 		if err := c.ClientI.AddBlock(ctx, block, peerID, opts...); err != nil {
 			return err
@@ -340,6 +346,10 @@ func (c *gap056AmbiguousAddBlockChain) AddBlock(ctx context.Context, block *mode
 }
 
 func (c *gap056AmbiguousAddBlockChain) GetBlockExists(ctx context.Context, hash *chainhash.Hash) (bool, error) {
+	if !c.added.Load() {
+		return c.ClientI.GetBlockExists(ctx, hash)
+	}
+
 	call := c.probeCalls.Add(1)
 
 	if c.probeErr != nil && (c.probeFails == 0 || call <= c.probeFails) {
