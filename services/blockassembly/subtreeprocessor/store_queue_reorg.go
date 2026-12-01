@@ -17,8 +17,10 @@ import (
 // never sent, or was dropped, is sent now, once. With a deadline the wait is for each request's
 // typed result and a store that did not finish within it, failed, or left the meta unwritten fails
 // the reorg; without one the wait is for ErrChan, as it always was. A failed subtree write sent to
-// retry answers it with nil, but a failed retention update or serialization error on the first
-// attempt can still fail the reorg. A request dropped while the reorg waits for it is sent again,
+// retry answers it with nil. A failed retention update or serialization error on the first attempt
+// fails the reorg only if the reorg still finds the request in the queue: a worker settles it, which
+// removes it and marks its root failed, before it answers ErrChan, and a reorg that looks after that
+// continues to the marks, as for a write sent to retry (the watcher sends the root again). A request dropped while the reorg waits for it is sent again,
 // once.
 func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller string, deadline time.Duration) error {
 	q := stp.storeQueue
