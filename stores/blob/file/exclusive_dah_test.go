@@ -132,6 +132,11 @@ func TestAPlainWriteStillSchedulesItsDeletion(t *testing.T) {
 
 	require.NoError(t, f.Set(ctx, key, fileformat.FileTypeTesting, []byte("x"), options.WithDeleteAt(300)))
 	require.Equal(t, []uint32{300}, scheduledFor(t, bc, key))
+
+	subtreeKey := []byte("new-subtree-without-a-deletion-row")
+	require.NoError(t, f.Set(ctx, subtreeKey, fileformat.FileTypeSubtree, []byte("x"),
+		options.WithAllowOverwrite(true), options.WithDeleteAt(300)))
+	require.Equal(t, []uint32{300}, scheduledFor(t, bc, subtreeKey))
 }
 
 // An extend-only SetDAH is how setMined keeps the subtree files of a block it failed to mark. It
@@ -176,4 +181,35 @@ func TestExtendOnlySetDAHNeverUndoesPermanent(t *testing.T) {
 		err := f.SetDAH(context.Background(), []byte("gone"), fileformat.FileTypeSubtree, 600, options.WithExtendOnly())
 		require.ErrorIs(t, err, errors.ErrNotFound)
 	})
+}
+
+// A quick-validation write can resume after a failed legacy setMined attempt extends the
+// same subtree's deletion. The delayed write must keep the later deletion height.
+func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
+	for _, fileType := range []fileformat.FileType{
+		fileformat.FileTypeSubtree,
+		fileformat.FileTypeSubtreeToCheck,
+		fileformat.FileTypeSubtreeData,
+	} {
+		t.Run(string(fileType), func(t *testing.T) {
+			ctx := context.Background()
+			f, bc := exclusiveDAHStores(t)
+			key := []byte("subtree-of-a-delayed-quick-validation")
+
+			// Quick validation decided the file was missing before legacy published it.
+			exists, err := f.Exists(ctx, key, fileType)
+			require.NoError(t, err)
+			require.False(t, exists)
+			require.NoError(t, f.Set(ctx, key, fileType, []byte("legacy"),
+				options.WithDeleteAt(100), options.WithExclusivePublish()))
+			require.NoError(t, f.SetDAH(ctx, key, fileType, 500, options.WithExtendOnly()))
+			require.NoError(t, f.Set(ctx, key, fileType, []byte("quick"),
+				options.WithAllowOverwrite(true), options.WithDeleteAt(100)))
+
+			require.Equal(t, []uint32{500}, scheduledFor(t, bc, key))
+			got, err := f.Get(ctx, key, fileType)
+			require.NoError(t, err)
+			require.Equal(t, []byte("quick"), got)
+		})
+	}
 }
