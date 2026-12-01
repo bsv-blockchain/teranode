@@ -214,8 +214,7 @@ func TestParity_UnsolicitedHeadersScore(t *testing.T) {
 			{Field: "Requests", Reason: "distribution differs by design"},
 			{Field: "Served", Reason: "as Requests"},
 			{Field: "BlocksAccepted", Reason: "timing"},
-			{Field: "Scores", Reason: "legacy does not score unsolicited headers, it disconnects; svp2p scores a bulk batch 20 (Task 11 policy)"},
-			{Field: "Disconnected", Reason: "legacy drops a peer for unrequested headers; svp2p keeps an honest peer below the threshold"},
+			{Field: "Scores", Reason: "legacy does not score unsolicited headers, it drops them and keeps the peer; svp2p scores a bulk batch 20 (Task 11 policy)"},
 		},
 	})
 
@@ -224,7 +223,7 @@ func TestParity_UnsolicitedHeadersScore(t *testing.T) {
 	require.Less(t, s.Scores[pusher], 100, "an honest peer that announces headers must stay far below the ban threshold")
 	require.LessOrEqual(t, s.Scores[pusher], 20, "one unsolicited bulk batch is worth 20 at most; announcements are free")
 	require.NotEqual(t, "node", s.Disconnected[pusher], "svp2p must keep the honest peer")
-	require.Equal(t, "node", obs[Legacy].Disconnected[obs[Legacy].Notes["pusher"]], "legacy drops any peer that sends unrequested headers")
+	require.NotEqual(t, "node", obs[Legacy].Disconnected[obs[Legacy].Notes["pusher"]], "legacy keeps a peer that sends unrequested headers")
 	t.Logf("scores: legacy=%v svp2p=%v; disconnected legacy=%v svp2p=%v", obs[Legacy].Scores, s.Scores, obs[Legacy].Disconnected, s.Disconnected)
 }
 
