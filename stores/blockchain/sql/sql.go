@@ -161,6 +161,10 @@ type SQL struct {
 	cacheTTL time.Duration
 	// chainParams contains the blockchain network parameters (mainnet, testnet, etc.)
 	chainParams *chaincfg.Params
+
+	// catchupCheckpointHeight is catch-up's checkpoint override height when both its height and hash
+	// are set (blockvalidation_catchup_checkpoint_height and _hash), or 0.
+	catchupCheckpointHeight uint32
 	// rawMinerTag controls whether miner tags are returned raw (true) or sanitized (false)
 	rawMinerTag bool
 	// offChainBlockIDs holds the set of block IDs known to NOT be on the main chain
@@ -366,6 +370,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		responseCache:           NewGenerationalCache(tSettings.BlockChain.GenerationalCacheCapacity),
 		cacheTTL:                2 * time.Minute,
 		chainParams:             tSettings.ChainCfgParams,
+		catchupCheckpointHeight: catchupCheckpointHeight(tSettings),
 		rawMinerTag:             tSettings.BlockChain.RawMinerTag,
 		useInMemoryChainCheck:   useInMemory,
 		chainCheckShadowCompare: tSettings.BlockChain.ChainCheckShadowCompare,
@@ -2953,4 +2958,26 @@ func (s *SQL) ImportBlockchainCSV(ctx context.Context, filePath string) error {
 	}
 
 	return nil
+}
+
+// catchupCheckpointHeight is catch-up's checkpoint override height, which catch-up uses only with its
+// hash (Server.catchup), or 0.
+func catchupCheckpointHeight(tSettings *settings.Settings) uint32 {
+	if tSettings == nil || tSettings.BlockValidation.CatchupCheckpointHash == "" || tSettings.BlockValidation.CatchupCheckpointHeight <= 0 {
+		return 0
+	}
+
+	return uint32(tSettings.BlockValidation.CatchupCheckpointHeight)
+}
+
+// quickValidationTopHeight is the highest height quick validation runs at, so the highest a block can
+// be whose reservation quick validation took: the highest hardcoded checkpoint, or catch-up's
+// checkpoint override when it is higher.
+func (s *SQL) quickValidationTopHeight() uint32 {
+	var top uint32
+	if s.chainParams != nil {
+		top = model.HighestCheckpointHeight(s.chainParams.Checkpoints)
+	}
+
+	return max(top, s.catchupCheckpointHeight)
 }

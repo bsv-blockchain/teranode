@@ -302,8 +302,8 @@ func NewBlockIDOrderError(message string, params ...interface{}) *Error {
 }
 
 // ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block stored without an id
-// with, while an id reservation for its hash is visible and the block is not stored. Declared on
-// its own so the aligned block above is left as it is.
+// with, while an id reservation for its hash is visible, the block is not stored, and its height is
+// at or below the highest checkpoint. Declared on its own so the aligned block above is left as it is.
 var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "the block's id is reserved and the block is not stored")
 
 // NewBlockQuickValidationUnfinishedError creates a new error for a block stored without an id

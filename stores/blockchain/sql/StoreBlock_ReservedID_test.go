@@ -9,6 +9,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
@@ -296,6 +297,47 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.NoError(t, err)
 			require.False(t, ok, "the sweep reclaims an old reservation beside a stored block")
 		}},
+		{"at a height quick validation runs at, a reservation of a block never stored refuses its no-id store at any age", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			setReservationAge(t, ctx, s, block1.Hash(), 60*24*30)
+			s.SweepStaleReservations(ctx)
+			s.blockIDReservations.DeleteAll()
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "the sweep keeps a reservation whose block is not stored, however old")
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a store without the id is refused for as long as the reservation stays")
+		}},
+		{"above every height quick validation runs at, a stray reservation refuses nothing, and the sweep reclaims it once the block is stored", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, 0)
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err, "no quick validation can hold a block above the checkpoint")
+
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "the sweep reclaims the reservation beside the stored block")
+		}},
+		{"catch-up's checkpoint override raises the height the refusal applies to", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, 0)
+			s.catchupCheckpointHeight = 1000
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
 		{"the durable reservation alone refuses the store, as after a restart", func(t *testing.T, ctx context.Context, s *SQL) {
 			_, err := s.AssignBlockID(ctx, block1.Hash())
 			require.NoError(t, err)
@@ -362,6 +404,8 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = s.Close(context.Background()) })
 
+				withCheckpointAt(s, 1000)
+
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 
@@ -408,4 +452,17 @@ func TestRefuseUnfinishedQuickValidation_LookupFails(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+// withCheckpointAt gives s a single hardcoded checkpoint at height, or none for 0, on a copy of its
+// chain params.
+func withCheckpointAt(s *SQL, height int32) {
+	params := *s.chainParams
+	params.Checkpoints = nil
+
+	if height > 0 {
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: height}}
+	}
+
+	s.chainParams = &params
 }

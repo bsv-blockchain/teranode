@@ -452,6 +452,7 @@ func TestGapBV056_AddBlockErrorNotStoredKeepsLocalFaultRoute(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, created.Locked, "the outputs were unlocked before the refused store")
 
+	h.useCheckpointAbove() // the refusal applies at heights quick validation runs at
 	require.ErrorIs(t, h.chain.AddBlock(h.ctx, sameBlock(block), "legacy"), errors.ErrBlockQuickValidationUnfinished, "the reservation must hold every other route off")
 
 	h.bv.blockchainClient = h.chain

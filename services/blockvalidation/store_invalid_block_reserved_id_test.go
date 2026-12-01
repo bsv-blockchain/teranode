@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -88,6 +89,7 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 			defer deferFunc()
 
 			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}} // quick validation runs at the block's height
 
 			blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 			require.NoError(t, err)
@@ -138,9 +140,10 @@ func TestStoreInvalidBlock_WithoutTheBlockID(t *testing.T) {
 // an id reservation for the block is held, so the verdict is neither stored nor reported.
 func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testing.T) {
 	type reservedCase struct {
-		client   blockchain.ClientI
-		block    *model.Block
-		validate func(ctx context.Context) error
+		client      blockchain.ClientI
+		chainParams *chaincfg.Params
+		block       *model.Block
+		validate    func(ctx context.Context) error
 	}
 
 	for _, tc := range []struct {
@@ -158,7 +161,7 @@ func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testi
 				child, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), 2, 0) //nolint:gosec
 				require.NoError(t, err)
 
-				return reservedCase{client: fixture.client, block: child, validate: func(ctx context.Context) error {
+				return reservedCase{client: fixture.client, chainParams: fixture.bv.settings.ChainCfgParams, block: child, validate: func(ctx context.Context) error {
 					return fixture.bv.ValidateBlockWithOptions(ctx, child, "http://localhost", &ValidateBlockOptions{PeerID: "peer-serving"})
 				}}
 			},
@@ -184,7 +187,7 @@ func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testi
 				block, _ := buildFloaterBlock(t, utxoStore, subtreeStore)
 				bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, localClient, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient)
 
-				return reservedCase{client: localClient, block: block, validate: func(ctx context.Context) error {
+				return reservedCase{client: localClient, chainParams: tSettings.ChainCfgParams, block: block, validate: func(ctx context.Context) error {
 					return bv.ValidateBlock(ctx, block, "http://localhost")
 				}}
 			},
@@ -194,7 +197,7 @@ func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testi
 			build: func(ctx context.Context, t *testing.T) reservedCase {
 				fixture := newForkParentFixture(ctx, t, false, fundedInP2)
 
-				return reservedCase{client: fixture.blockchainStore, block: fixture.blockF, validate: func(ctx context.Context) error {
+				return reservedCase{client: fixture.blockchainStore, chainParams: fixture.bv.settings.ChainCfgParams, block: fixture.blockF, validate: func(ctx context.Context) error {
 					return fixture.bv.ValidateBlock(ctx, fixture.blockF, "test", true)
 				}}
 			},
@@ -208,6 +211,9 @@ func TestValidateBlock_AnInvalidVerdictIsRefusedWhileAReservationIsHeld(t *testi
 
 			rc := tc.build(ctx, t)
 			require.Zero(t, rc.block.ID)
+
+			// A checkpoint above the block, so its height is one quick validation runs at.
+			rc.chainParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}}
 
 			_, err := rc.client.AssignBlockID(ctx, rc.block.Hash())
 			require.NoError(t, err)

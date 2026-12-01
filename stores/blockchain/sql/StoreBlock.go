@@ -974,9 +974,10 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		}
 	}
 
-	// A block stored without an id while a reservation for its hash is visible and the block is not stored is refused, valid or
-	// invalid. See refuseUnfinishedQuickValidation.
-	if !useCustomID && !genesis {
+	// A block stored without an id while a reservation for its hash is visible and the block is not
+	// stored is refused, valid or invalid, at a height quick validation runs at. Above it no quick
+	// validation took the reservation. See refuseUnfinishedQuickValidation.
+	if !useCustomID && !genesis && height <= s.quickValidationTopHeight() {
 		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
 			return 0, 0, nil, false, 0, err
 		}
