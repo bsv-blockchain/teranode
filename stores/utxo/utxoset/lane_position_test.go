@@ -2494,7 +2494,7 @@ func TestARefusedCreatesPositionIsWrittenByTheNextCreate(t *testing.T) {
 
 	s, ctx := newUncheckpointedLaneStore(t)
 
-	allocator := lane.NewAllocator(&laneLeases{}, "reuse-test", lane.Timings{Renew: time.Hour, Stop: 2 * time.Hour, GrantDuration: time.Hour}, nil)
+	allocator := lane.NewAllocator(&laneLeases{}, "reuse-test", lane.Timings{Renew: time.Hour, Stop: 2 * time.Hour}, nil)
 	t.Cleanup(func() { _ = allocator.Close() })
 
 	s.SetLanePositionSource(allocator)

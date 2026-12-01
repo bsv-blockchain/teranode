@@ -3069,8 +3069,10 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			//      catchup PeerFailures to a dedicated worker that never runs the FSM skip
 			//      check, so neither a parked block announcement nor the CATCHINGBLOCKS
 			//      filter holds them back)
-			//   -> SyncCoordinator clears currentSyncPeer and calls triggerSyncLocked, i.e.
-			//      immediate re-selection of a different sync peer.
+			//   -> SyncCoordinator benches the failed peer, clears currentSyncPeer and calls
+			//      triggerSyncLocked: a different peer is picked at once when one is eligible,
+			//      and a sole peer waits for the coordinator's backoff before it is retried.
+			//      A peer forced with p2p_force_sync_peer skips the bench and is re-picked.
 			//
 			// A marker gate here is dead code in production: fetchAndStoreSubtreeAndSubtreeData
 			// applies markCatchupFailureReported unconditionally to every all-peers-failed
