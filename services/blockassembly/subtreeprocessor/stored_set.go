@@ -82,7 +82,7 @@ func (s *StoredSet) RetryStarted(root chainhash.Hash) {
 }
 
 // Finish settles one request: its root is added when the result says everything the store has to
-// write is stored, and noted as failed when it ended failed (not cancelled).
+// write is stored, and noted as failed when it ended failed (not cancelled) and the root is not already stored.
 func (s *StoredSet) Finish(root chainhash.Hash, res StoreResult, retried bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,7 +97,10 @@ func (s *StoredSet) Finish(root chainhash.Hash, res StoreResult, retried bool) {
 	case res.OK():
 		s.addLocked(root)
 	case res.Err != nil && !res.Cancelled:
-		s.failed[root] = struct{}{}
+		// a root another request stored is not failed: the watcher would send it again
+		if _, stored := s.roots[root]; !stored {
+			s.failed[root] = struct{}{}
+		}
 	}
 }
 

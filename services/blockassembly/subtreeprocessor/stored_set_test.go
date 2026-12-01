@@ -33,3 +33,16 @@ func TestStoredSet_FinishByHowTheRequestEnded(t *testing.T) {
 		})
 	}
 }
+
+// A request that fails after another one stored the same root must not note a failure: the watcher
+// would send a root that is already stored again.
+func TestStoredSet_AFailureAfterTheRootWasStoredIsIgnored(t *testing.T) {
+	set := NewStoredSet()
+	root := chainhash.HashH([]byte("stored then failed"))
+
+	set.Finish(root, StoreResult{SubtreeStored: true, MetaStored: true}, false)
+	set.Finish(root, StoreResult{Err: errors.NewStorageError("late failure")}, false)
+
+	require.True(t, set.Has(root))
+	require.False(t, set.HasFailed(root), "a stored root is not failed")
+}
