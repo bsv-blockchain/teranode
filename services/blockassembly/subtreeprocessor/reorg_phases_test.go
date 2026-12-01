@@ -205,6 +205,57 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	require.Equal(t, want, logger.phases("reorgBlocks"))
 }
 
+// With a disk tx map the reorg releases the retired maps and their log directories before it
+// returns. That is the last phase, so it is in the total; a failed reorg records its failing phase
+// before it.
+func TestReorgBlocks_DiskMapCleanupIsAPhase(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed %t", fail), func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.diskTxMap = true
+			sc := newReorgScenario(t, cfg)
+
+			logger := &phaseLogger{}
+			sc.stp.logger = logger
+			sc.stp.clock = &steppingClock{now: time.Now(), step: time.Second}
+
+			if fail {
+				sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[0].Subtrees[0]}
+				require.Error(t, sc.run(t))
+			} else {
+				require.NoError(t, sc.run(t))
+			}
+
+			phases := logger.phases("reorgBlocks")
+			require.Equal(t, "disk_map_cleanup", phases[len(phases)-1])
+
+			if fail {
+				require.Equal(t, "after_last_phase", phases[len(phases)-2])
+			}
+
+			// The stepping clock makes every phase whole seconds, and the total is their sum, so the
+			// cleanup is in it.
+			summary := logger.summary("reorgBlocks")
+			require.Contains(t, summary, " disk_map_cleanup=1s")
+
+			sum := 0
+
+			for _, m := range regexp.MustCompile(` ([a-z_0-9]+)=(\d+)s`).FindAllStringSubmatch(summary, -1) {
+				if m[1] == "total" {
+					continue
+				}
+
+				n, err := strconv.Atoi(m[2])
+				require.NoError(t, err)
+
+				sum += n
+			}
+
+			require.Contains(t, summary, fmt.Sprintf("total=%ds ", sum))
+		})
+	}
+}
+
 // A forward step has no remainder or drain phase for a block without subtrees or one that takes the
 // own-block branch, so each is a phase of its own and its time is not part of the next phase.
 func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
