@@ -85,9 +85,9 @@ type StoreQueue struct {
 	// set with nothing stale left (Wanted, or the marked request was taken): one scan clears it.
 	staleHint bool
 
-	// dropPasses counts the scans of the backlog for stale requests; tests use it to see that a
+	// staleScans counts the scans of the backlog for stale requests; tests use it to see that a
 	// Push at the limit with none marked does not scan.
-	dropPasses int
+	staleScans int
 
 	// cleanups are the OnStorageComplete callbacks of dropped requests, each followed by the
 	// release of the request's pin, for the processor to run: they read the nodes of a subtree that
@@ -343,7 +343,7 @@ func (q *StoreQueue) scans() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	return q.dropPasses
+	return q.staleScans
 }
 
 // mayHaveStale reports whether a request may be stale: false means none is, and nothing is scanned.
@@ -361,7 +361,7 @@ func (q *StoreQueue) dropStaleLocked() []*storeItem {
 	}
 
 	q.staleHint = false
-	q.dropPasses++
+	q.staleScans++
 
 	return q.dropLocked(func(it *storeItem) bool { return it.stale })
 }
