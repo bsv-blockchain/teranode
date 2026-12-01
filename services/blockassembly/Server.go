@@ -1208,11 +1208,11 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 			subtreeMetaBytes, ok := ba.buildSubtreeMeta(subtreeRequest)
 
-			prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
-
 			if !ok {
 				return
 			}
+
+			prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
 
 			writeStart := time.Now()
 
