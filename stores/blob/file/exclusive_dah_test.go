@@ -235,8 +235,9 @@ func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
 	}
 }
 
-// A subtree write that starts before the block persister makes the file permanent, and finishes
-// after, must not leave a deletion for it: the persister's SetDAH(0) is the later decision.
+// A subtree write that has scheduled its deletion before the block persister makes the file
+// permanent, and publishes after, must not leave a deletion: the SetDAH(0) is the later decision.
+// A write still before its schedule call can insert one after the promotion, as on main.
 func TestSubtreeWriteSpanningPromotionLeavesFilePermanent(t *testing.T) {
 	ctx := context.Background()
 	f, bc := exclusiveDAHStores(t)
