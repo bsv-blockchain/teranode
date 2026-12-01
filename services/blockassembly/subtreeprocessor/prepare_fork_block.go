@@ -64,8 +64,16 @@ func (stp *SubtreeProcessor) forkSetFits(setBytes uint64) bool {
 // of the tip, which has the tip's parent, or a child of a competitor that is prepared. Anything
 // else is ignored. One fork is prepared at a time: a competitor other than the prepared one
 // replaces it. A block already in the slot is not started again; one that fails is taken out of the
-// slot, so the next hint for it starts over.
+// slot, so the next hint for it starts over. A hint for a block in the slot with another subtree
+// list is bound to its header first, off the hint's path, and replaces the prepared one only if it
+// binds: the header, not the order of the hints, says which list is the block's.
 func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
+	stp.startForkBlock(block, false)
+}
+
+// startForkBlock is prepareForkBlock; bound is true when the block's list is known to be the one its
+// header commits to.
+func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 	tip := stp.currentBlockHeader.Load()
 	if tip == nil {
 		return
@@ -83,6 +91,14 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 
 	stp.preparedMu.Lock()
 	stp.dropStaleForkLocked(tipHash)
+
+	if stp.replaceForkWithOtherListLocked(hash, subtrees, bound) {
+		stp.preparedMu.Unlock()
+
+		go stp.bindThenPrepareFork(block)
+
+		return
+	}
 
 	var parent *forkPrepared
 
@@ -153,6 +169,69 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 	stp.preparedMu.Unlock()
 
 	go stp.runForkPrepare(ctx, e, parent, block)
+}
+
+// replaceForkWithOtherListLocked handles a hint for a block that the slot holds, as a block or as the
+// competitor of a child, with another subtree list. It reports true when the hint must be bound before
+// it can replace those entries: they are kept meanwhile. Once bound, they are let go and the hint
+// goes on. Entries that are built are already bound, so a hint for another list leaves them be.
+// preparedMu is held.
+func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash, subtrees []chainhash.Hash, bound bool) bool {
+	var other []*forkPrepared
+
+	for _, e := range stp.preparedFork {
+		for i, h := range e.blocks {
+			if h == hash && !slices.Equal(e.subtrees[i], subtrees) {
+				other = append(other, e)
+				break
+			}
+		}
+	}
+
+	if len(other) == 0 {
+		return false
+	}
+
+	if !bound {
+		for _, e := range other {
+			select {
+			case <-e.done:
+				if e.err == nil {
+					return false
+				}
+			default:
+			}
+		}
+
+		return true
+	}
+
+	kept := stp.preparedFork[:0]
+
+	for _, e := range stp.preparedFork {
+		if slices.Contains(other, e) {
+			e.cancel()
+			continue
+		}
+
+		kept = append(kept, e)
+	}
+
+	clear(stp.preparedFork[len(kept):])
+	stp.preparedFork = kept
+
+	return false
+}
+
+// bindThenPrepareFork prepares a block whose list is another than the one prepared for its hash,
+// once the list is bound to the header.
+func (stp *SubtreeProcessor) bindThenPrepareFork(block *model.Block) {
+	if _, err := stp.bindPreparedBlock(context.Background(), block); err != nil {
+		stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
+		return
+	}
+
+	stp.startForkBlock(block, true)
 }
 
 // runForkPrepare binds the block, checks the memory gate and builds the set of e, over the blocks of
