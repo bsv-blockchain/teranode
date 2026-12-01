@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
@@ -57,9 +58,8 @@ func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash 
 // refused there as it always is, and the block stays unmarked.
 //
 // It reports true when it ran that pass. It runs only for a valid block on the main chain, at or
-// below the checkpoint quick validation runs under, whose records are missing, or, with
-// evenWithEveryRecord, whose records name an id no stored block holds, and not again in this
-// process once it has finished a block. It does not run once the chain has gone half the UTXO
+// below the checkpoint quick validation runs under, with a record missing unless
+// evenWithEveryRecord is set, and not again in this process once it has finished a block. It does not run once the chain has gone half the UTXO
 // retention past the block, because by then a missing record may be one the pruner deleted after
 // it was spent, and writing it again would bring back spent outputs.
 func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash, evenWithEveryRecord ...bool) (bool, error) {
@@ -246,6 +246,9 @@ func healMarkerHash(blockHash *chainhash.Hash) chainhash.Hash {
 	return chainhash.DoubleHashH(append([]byte("teranode heal in progress "), blockHash[:]...))
 }
 
+// healMarkerReserveWait bounds the reservation of the heal's marker id.
+const healMarkerReserveWait = 10 * time.Second
+
 // healMarkerID is the id the heal of blockHash tags the block's existing records with before its pass.
 // A kill part way through the pass can leave every record present and some inputs unspent, which no
 // missing record shows; the id left on the records makes setMined's unstored-id trigger run the heal
@@ -254,7 +257,12 @@ func healMarkerHash(blockHash *chainhash.Hash) chainhash.Hash {
 func (u *BlockValidation) healMarkerID(ctx context.Context, blockHash *chainhash.Hash) (uint32, error) {
 	marker := healMarkerHash(blockHash)
 
-	id, err := u.blockchainClient.AssignBlockID(ctx, &marker)
+	// Bounded, so a reservation row held elsewhere fails the heal, to be retried, rather than holding
+	// up the setMined worker.
+	reserveCtx, cancel := context.WithTimeout(ctx, healMarkerReserveWait)
+	defer cancel()
+
+	id, err := u.blockchainClient.AssignBlockID(reserveCtx, &marker)
 	if err != nil {
 		return 0, err
 	}
