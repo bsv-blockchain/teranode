@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"io"
-	"slices"
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -95,20 +94,11 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 		return blockIDs, err
 	}
 
-	// Some stores tag the rest of a failed batch and report each tagged record's block ids, and some
-	// roll it back. A tagged record keeps the ids the failed call reported and is not sent again: a
-	// repeat of this block could report this block alone and hide an older one from the
-	// double-spend check.
-	result := make(map[chainhash.Hash][]uint32, len(hashes))
 	rest := make([]*chainhash.Hash, 0, len(hashes))
 
 	var candidates []*chainhash.Hash
 
 	for _, hash := range hashes {
-		if seedTagged(blockIDs, hash, info.BlockID, result) {
-			continue
-		}
-
 		if _, ok := skippable[*hash]; ok {
 			candidates = append(candidates, hash)
 		} else {
@@ -120,8 +110,10 @@ func (s *skippedRecordStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 		return blockIDs, err
 	}
 
-	// The rest is sent again without the candidates. A record still missing in it belongs to a
-	// spendable transaction.
+	// Some stores tag the rest of a failed batch and some roll it back, so the batch is sent again
+	// without the candidates. A record still missing in it belongs to a spendable transaction.
+	result := make(map[chainhash.Hash][]uint32, len(hashes))
+
 	if len(rest) > 0 {
 		restIDs, restErr := s.store.SetMinedMulti(ctx, rest, info)
 		if restErr != nil {
@@ -178,19 +170,6 @@ func (s *skippedRecordStore) markCandidates(ctx context.Context, candidates []*c
 	second, err := s.markCandidates(ctx, candidates[half:], info, result)
 
 	return first + second, err
-}
-
-// seedTagged copies hash's entry from the ids a failed SetMinedMulti reported into result when the
-// entry holds blockID, which shows the call tagged the record. It reports whether it copied one.
-func seedTagged(ids map[chainhash.Hash][]uint32, hash *chainhash.Hash, blockID uint32, result map[chainhash.Hash][]uint32) bool {
-	tagged, ok := ids[*hash]
-	if !ok || !slices.Contains(tagged, blockID) {
-		return false
-	}
-
-	result[*hash] = tagged
-
-	return true
 }
 
 // skippableIn returns the transactions of the block's subtree subtreeIdx that quick validation

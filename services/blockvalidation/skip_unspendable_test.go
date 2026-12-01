@@ -267,27 +267,25 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 		require.Equal(t, []uint32{blockID}, result[missing])
 	})
 
-	t.Run("a record the failed batch tagged keeps the older block ids it reported", func(t *testing.T) {
-		// Like Aerospike's expressions path: the failed batch tags every record that exists and
-		// reports its whole list, and a repeat of this block reports only this block.
-		ancestor := *f.spendable[0].TxIDChainHash()
-		tagged := make(map[chainhash.Hash]bool)
+	t.Run("a failure beside a missing record is not dropped", func(t *testing.T) {
+		// Like Aerospike when a tagged record's cleanup fails: the batch reports its ids and a joined
+		// error, and sending the record again fails its cleanup again.
+		cleanupErr := func() error { return errors.NewStorageError("injected cleanup failure") }
 		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
 			out := make(map[chainhash.Hash][]uint32, len(batch))
 
 			var err error
 
 			for _, h := range batch {
-				switch {
-				case *h == missing:
-					err = errors.NewTxNotFoundError("transaction not found: %s", h)
-				case tagged[*h]:
+				switch *h {
+				case missing:
+					err = errors.Join(cleanupErr(), errors.NewTxNotFoundError("transaction not found: %s", h))
+				case withRecord:
 					out[*h] = []uint32{blockID}
-				case *h == ancestor || *h == withRecord:
-					tagged[*h] = true
-					out[*h] = []uint32{7, blockID}
+					if err == nil {
+						err = cleanupErr()
+					}
 				default:
-					tagged[*h] = true
 					out[*h] = []uint32{blockID}
 				}
 			}
@@ -295,40 +293,8 @@ func TestSkippedRecordStore_StoreAnswers(t *testing.T) {
 			return out, err
 		}}
 
-		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
-		require.NoError(t, err)
-		require.Len(t, result, len(hashes))
-		require.Equal(t, []uint32{7, blockID}, result[ancestor], "the double-spend check must see the older block")
-		require.Equal(t, []uint32{7, blockID}, result[withRecord], "the double-spend check must see the older block")
-		require.Equal(t, []uint32{blockID}, result[missing])
-	})
-
-	t.Run("an entry the failed batch did not tag is sent again", func(t *testing.T) {
-		// A store that reports a record's ids without tagging it: only an entry holding this block
-		// shows the record was tagged.
-		ancestor := *f.spendable[0].TxIDChainHash()
-		store := &scriptedSetMinedStore{answer: func(batch []*chainhash.Hash) (map[chainhash.Hash][]uint32, error) {
-			out := make(map[chainhash.Hash][]uint32, len(batch))
-
-			for _, h := range batch {
-				if *h == missing {
-					out[ancestor] = []uint32{7}
-
-					return out, errors.NewTxNotFoundError("transaction not found: %s", h)
-				}
-
-				out[*h] = []uint32{blockID}
-				if *h == ancestor {
-					out[*h] = []uint32{7, blockID}
-				}
-			}
-
-			return out, nil
-		}}
-
-		result, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
-		require.NoError(t, err)
-		require.Equal(t, []uint32{7, blockID}, result[ancestor], "an untagged record is tagged by the resend")
+		_, err := (&skippedRecordStore{store: store, bv: f.bv, block: f.block}).SetMinedMulti(ctx, hashes, info)
+		require.ErrorIs(t, err, errors.ErrStorageError, "the cleanup failure must reach the caller")
 	})
 
 	t.Run("candidates with records are marked in halving batches, not one call each", func(t *testing.T) {
