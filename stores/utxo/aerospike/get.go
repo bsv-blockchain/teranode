@@ -2078,12 +2078,12 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 // requested fields need, as expanded by addAbstractedBins. fields.Outputs without
 // fields.Tx or fields.Inputs asks for the parent's outputs only, and its one reader
 // (the subtree-validation parent prefetch) takes a single output per child input.
-// fields.TxInpoints expands to fields.Inputs, so it gets the full transaction. That read gets the outpoint
-// reconstruction: inputs dropped and provably unspendable outputs nil, as
-// ParentOutputsForValidation gives the validator's per-input path. A data
-// carrier's OP_FALSE OP_RETURN payload is then garbage once decoded, instead of
-// being held whole by the prefetch for the rest of the level. Any other field set
-// takes the full-transaction read, GetTxFromExternalStore.
+// That outputs-only read gets the outpoint reconstruction: inputs dropped and
+// provably unspendable outputs nil, as ParentOutputsForValidation gives the
+// validator's per-input path. A data carrier's OP_FALSE OP_RETURN payload is then
+// garbage once decoded, instead of being held whole by the prefetch for the rest of
+// the level. Any other field set takes the full-transaction read,
+// GetTxFromExternalStore; fields.TxInpoints expands to fields.Inputs, so it does too.
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
 	if slices.Contains(requested, fields.Tx) || slices.Contains(requested, fields.Inputs) {
 		return s.GetTxFromExternalStore(ctx, hash)
