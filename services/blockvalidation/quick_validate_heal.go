@@ -9,6 +9,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -110,6 +111,13 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 
 	existing, carried, missing, total, err := u.countMissingRecords(ctx, block)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
+		return false, err
+	}
+
+	// At shadow the mined step builds the block's rows from its subtrees' lane bitmaps files, which
+	// predate the records this heal creates. Deleted before the heal's first write, the mined step
+	// writes each one again from the records whenever it next runs, however far the heal got.
+	if err = u.deleteLaneBitmapsFiles(ctx, block); err != nil {
 		return false, err
 	}
 
@@ -263,6 +271,22 @@ func (u *BlockValidation) healMarkerID(ctx context.Context, blockHash *chainhash
 	}
 
 	return safeconversion.Uint64ToUint32(id)
+}
+
+// deleteLaneBitmapsFiles deletes, at utxostore_laneMigration shadow, the lane bitmaps file of each
+// of block's subtrees.
+func (u *BlockValidation) deleteLaneBitmapsFiles(ctx context.Context, block *model.Block) error {
+	if !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
+		return nil
+	}
+
+	for i, hash := range block.Subtrees {
+		if err := u.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); err != nil && !errors.Is(err, errors.ErrNotFound) {
+			return errors.NewStorageError("[setTxMined][%s] deleting the lane bitmaps of subtree %d (%s) before the heal", block.Hash().String(), i, hash.String(), err)
+		}
+	}
+
+	return nil
 }
 
 // setBlockIDOn tags records, by subtree index, with id, or takes id off them when unset.

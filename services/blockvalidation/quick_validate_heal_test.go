@@ -2270,3 +2270,90 @@ func TestDropUnstoredIDs_FailedLookupKeepsTheID(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, h.unstoredIDsOn(f), otherID, "the id stays on the records")
 }
+
+// At shadow, the heal deletes the cut run's lane bitmaps files before its first write, so the mined
+// step writes them again from the records and its rows hold the records the heal created too. A
+// failed delete leaves the block unmarked until a retry.
+func TestHealIncompleteQuickValidation_RewritesLaneBitmaps(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failDel     bool
+		failMarker  bool
+		minedAtOnce bool
+	}{
+		{name: "the heal finishes", minedAtOnce: true},
+		{name: "a heal stopped at its first write has deleted the files", failMarker: true},
+		{name: "a failed delete leaves the block unmarked until a retry", failDel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "HEAL_LANE_BITMAPS_"+tc.name)
+			withSubtreeFiles(t, f)
+			require.Greater(t, len(f.layout), 1, "the cut run must leave a subtree unwritten")
+
+			ctx := context.Background()
+
+			// The cut run wrote its first subtree's records, and its lane bitmaps files hold only those.
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, 1)
+			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			storeByFullValidation(t, f)
+
+			subtrees := &delFailingBlobStore{Store: f.bv.subtreeStore, fail: tc.failDel}
+			f.bv.subtreeStore = subtrees
+			chain := &markerFailingChain{ClientI: f.bv.blockchainClient, fail: tc.failMarker}
+			f.bv.blockchainClient = chain
+
+			setMinedErr := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			require.Error(t, setMinedErr, "records are missing")
+
+			err := f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+			if tc.minedAtOnce {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.False(t, blockMined(t, f))
+
+				for _, hash := range f.block.Subtrees {
+					exists, existsErr := subtrees.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+					require.NoError(t, existsErr)
+					require.Equal(t, tc.failDel, exists, "the files are deleted before the heal's first write")
+				}
+
+				subtrees.fail, chain.fail = false, false
+				require.NoError(t, f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
+			}
+
+			require.True(t, blockMined(t, f))
+			require.Equal(t, rowsOf(t, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position")
+		})
+	}
+}
+
+// delFailingBlobStore fails every delete while fail is set.
+type delFailingBlobStore struct {
+	blob.Store
+
+	fail bool
+}
+
+func (s *delFailingBlobStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	if s.fail {
+		return errors.NewStorageError("delete failed")
+	}
+
+	return s.Store.Del(ctx, key, fileType, opts...)
+}
+
+// markerFailingChain fails every id reservation while fail is set, as the heal's marker takes one.
+type markerFailingChain struct {
+	blockchain.ClientI
+
+	fail bool
+}
+
+func (c *markerFailingChain) AssignBlockID(ctx context.Context, blockHash *chainhash.Hash) (uint64, error) {
+	if c.fail {
+		return 0, errors.NewServiceError("reservation failed")
+	}
+
+	return c.ClientI.AssignBlockID(ctx, blockHash)
+}
