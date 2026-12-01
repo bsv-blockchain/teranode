@@ -502,6 +502,65 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 	require.NoError(t, store.PrepareLaneSchema(context.Background()))
 }
 
+// On a database missing conflict_owner or recovery, an open transaction on the table keeps the
+// ADD COLUMN from its lock: the open fails at laneColumnMigrationLimit instead of waiting forever,
+// and an open that is still retrying when the holder ends adds the column.
+func TestConflictColumnsMigrationPostgresBoundsTheLockWait(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	dbURL := startLanePositionPostgres(t)
+
+	first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	require.NoError(t, err)
+	require.Eventually(t, first.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+	admin, err := sql.Open("pgx", dbURL.String())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, admin.Close()) }()
+
+	saved := laneColumnMigrationLimit
+	t.Cleanup(func() { laneColumnMigrationLimit = saved })
+
+	for _, c := range []sqlLaneColumn{conflictOwnerColumn, conflictRecoveryColumn} {
+		t.Run(c.column, func(t *testing.T) {
+			_, err := admin.Exec(`ALTER TABLE ` + c.table + ` DROP COLUMN ` + c.column)
+			require.NoError(t, err)
+
+			holder, err := admin.Begin()
+			require.NoError(t, err)
+
+			_, err = holder.Exec(`SELECT count(*) FROM ` + c.table)
+			require.NoError(t, err)
+
+			laneColumnMigrationLimit = time.Second
+			started := time.Now()
+
+			_, err = New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "could not add "+c.column+" column")
+			require.Less(t, time.Since(started), 30*time.Second)
+
+			laneColumnMigrationLimit = time.Minute
+
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				_ = holder.Rollback()
+			}()
+
+			store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+			require.NoError(t, err)
+			require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
+			var columns int
+			require.NoError(t, admin.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_name = $1 AND column_name = $2`, c.table, c.column).Scan(&columns))
+			require.Equal(t, 1, columns)
+		})
+	}
+}
+
 // sqlLaneColumnsWant is every lane column of the SQL store, written out here rather than read
 // from sqlLaneColumns so a column dropped from that list fails these tests.
 // Each entry is table, column, the Postgres data_type and the SQLite declared type: a lane

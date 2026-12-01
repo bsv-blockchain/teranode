@@ -7057,12 +7057,10 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 	}
 
 	if err := addLaneColumn(db, conflictOwnerColumn, migrationDeadline); err != nil {
-		_ = db.Close()
 		return errors.NewStorageError("could not add conflict_owner column to transactions table", err)
 	}
 
 	if err := addLaneColumn(db, conflictRecoveryColumn, migrationDeadline); err != nil {
-		_ = db.Close()
 		return errors.NewStorageError("could not add recovery column to conflict_intents table", err)
 	}
 
