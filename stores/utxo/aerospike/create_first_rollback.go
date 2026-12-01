@@ -269,7 +269,7 @@ func (s *Store) BeginCreateFirstRollback(_ context.Context, hash *chainhash.Hash
 		return false, nil
 	}
 
-	return false, utxo.MarkSpendLeaseLive(errors.NewProcessingError("rolling back marker for %s was refused: a spender of the attempt holds a live lease", hash.String()))
+	return false, utxo.MarkSpendLeaseLive(errors.NewStorageError("rolling back marker for %s was refused: a spender of the attempt holds a live lease", hash.String()))
 }
 
 // noLiveSpendLease selects a record with no live spend lease: no spenders bin, or no lease whose
@@ -414,7 +414,7 @@ func (s *Store) markReversed(key *aerospike.Key, hash *chainhash.Hash, attempt [
 	case after.absent, after.hold, !after.rollingBack, !bytes.Equal(after.attempt, attempt):
 		return false, nil
 	case after.busy && time.Now().Unix() < after.holdUntil+s.holdSeconds():
-		return false, errors.NewProcessingError("ending the rollback of %s: a holder is reversing spends or removing its records; the record is left rolling back for the sweep", hash.String())
+		return false, errors.NewStorageError("ending the rollback of %s: a holder is reversing spends or removing its records; the record is left rolling back for the sweep", hash.String())
 	}
 
 	return false, errors.NewStorageError("reversed marker of %s was filtered out but the record is still rolling back", hash.String())

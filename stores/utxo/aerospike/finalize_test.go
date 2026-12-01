@@ -274,6 +274,72 @@ func TestFinalizeTransaction_ContextCancellation(t *testing.T) {
 	})
 }
 
+// TestFinalizeTransaction_AWriteThatFailsIsARetryableError pins the class of a finalize whose write
+// the store did not apply. The record is still creating, and a caller that validates a block must
+// keep the block for a retry: a fault of this node's store says nothing on the transaction.
+func TestFinalizeTransaction_AWriteThatFailsIsARetryableError(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	faults := map[string]func(records []aerospike.BatchRecordIfc) aerospike.Error{
+		"the batch fails": func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork },
+		"the write of the record fails": func(records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				record.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}
+			}
+
+			return nil
+		},
+		// The answer says that the filter refused the write, and the read after it finds a record
+		// that the filter accepts: the record changed between the two.
+		"the write is refused by its filter and the record is still creating": func(records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				record.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.FILTERED_OUT}
+			}
+
+			return nil
+		},
+	}
+
+	for name, fault := range faults {
+		t.Run(name, func(t *testing.T) {
+			cleanDB(t, client)
+
+			tx := uniqueTx(tests.Tx.Clone())
+
+			_, err := store.Create(ctx, tests.ParentTx, 100)
+			require.NoError(t, err)
+
+			_, err = store.Create(ctx, tx, 100, utxo.WithCreating(true))
+			require.NoError(t, err)
+
+			// Read before the hook is installed: the read of the token is a batch of its own.
+			token := attemptOf(t, ctx, store, tx.TxIDChainHash())
+
+			store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				return fault(records)
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			err = store.FinalizeTransaction(ctx, tx, token, token)
+
+			store.SetBatchOperateFn(nil)
+
+			require.Error(t, err)
+			require.True(t, errors.IsRetryableError(err), "a write that the store did not apply is tried again: %v", err)
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), got))
+			require.True(t, got.Creating, "nothing was written, so the record is still creating")
+
+			require.NoError(t, store.FinalizeTransaction(ctx, tx, token, token), "a repeat of the finalize completes the record")
+		})
+	}
+}
+
 // TestFinalizeTransaction_MultiRecord finalizes a paginated (multi-record) tx.
 func TestFinalizeTransaction_MultiRecord(t *testing.T) {
 	tx := uniqueTx(tests.Tx.Clone())
@@ -1432,6 +1498,118 @@ func TestRollForwardCreating_MarksADescendantThatAnEarlierMarkDidNotReach(t *tes
 
 	require.NoError(t, store.GetMeta(ctx, descendant.TxIDChainHash(), got))
 	require.True(t, got.Conflicting, "the descendant is marked with the record")
+}
+
+// TestRollForwardCreating_AMarkThatStopsAtASpenderWithNoRecord covers a finalizing record that lost
+// an input when a transaction that spends one of its outputs has no record. The conflicting mark
+// writes the record and stops at that spender, so the record is conflicting and still creating.
+//
+//   - The roll-forward returns a retryable error that carries no verdict on a spend, so no caller
+//     answers it with a rollback, which the store would refuse for this record.
+//   - A spender whose create was in flight has its record on a later pass, and that pass completes
+//     the record and marks the spender.
+//   - A spender that never gets a record does not hold the record for good. The mark gave the
+//     record a delete-at-height, and the pruner removes a conflicting record at that height although
+//     it is still creating.
+func TestRollForwardCreating_AMarkThatStopsAtASpenderWithNoRecord(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	// stopped leaves the record after a roll-forward whose mark stopped at the spender of output 5.
+	stopped := func(t *testing.T, seed int) (paginated, spender *bt.Tx, attempt []byte) {
+		t.Helper()
+
+		paginated, md, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, seed, func(paginated *bt.Tx) {
+			// Output 5 is on a pagination record, which the finalize completed, so it can be spent.
+			// The spender spends first and has no record yet.
+			spender = conflictingIndexTx(t, paginated, []uint32{5}, 1)
+
+			_, err := store.Spend(ctx, spender, 1000)
+			require.NoError(t, err, "precondition: an output of a completed pagination record is spendable")
+		})
+
+		require.ErrorIs(t, store.GetMeta(ctx, spender.TxIDChainHash(), &meta.Data{}), errors.ErrTxNotFound, "precondition: the spender has no record")
+
+		_, _, err := utxo.RollForwardCreating(ctx, logger, store, paginated, md.Attempt, 1000)
+		require.Error(t, err)
+		require.False(t, utxo.IsEndedConflicting(err), "the record is not completed: %v", err)
+		require.True(t, errors.IsRetryableError(err), "a later pass repeats the mark: %v", err)
+		require.False(t, utxo.IsUnwinnableSpendError(err), "the error is no verdict on a spend, so no caller answers it with a rollback: %v", err)
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, paginated.TxIDChainHash(), got))
+		require.True(t, got.Creating, "the record is still creating")
+		require.True(t, got.Conflicting, "the mark wrote the record before it stopped at the spender")
+
+		return paginated, spender, md.Attempt
+	}
+
+	t.Run("a spender that gets its record later is marked by the next pass", func(t *testing.T) {
+		paginated, spender, attempt := stopped(t, 8221)
+
+		_, err := store.Create(ctx, spender, 1000)
+		require.NoError(t, err, "the create of the spender commits")
+
+		_, _, err = utxo.RollForwardCreating(ctx, logger, store, paginated, attempt, 1000)
+		require.True(t, utxo.IsEndedConflicting(err), "the record is completed as conflicting: %v", err)
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, paginated.TxIDChainHash(), got))
+		require.False(t, got.Creating, "the record is complete")
+
+		require.NoError(t, store.GetMeta(ctx, spender.TxIDChainHash(), got))
+		require.True(t, got.Conflicting, "the spender is marked with the record")
+	})
+
+	t.Run("a spender that never gets a record does not hold the record past its delete-at-height", func(t *testing.T) {
+		paginated, _, _ := stopped(t, 8222)
+		hash := paginated.TxIDChainHash()
+
+		deleteAt, ok := recordBins(t, client, store, hash, 0, fields.DeleteAtHeight)[fields.DeleteAtHeight.String()].(int)
+		require.True(t, ok, "the mark gave the record a delete-at-height")
+		require.Greater(t, deleteAt, 1000)
+
+		teranode_aerospike.UsePrunerServiceForTest(t)
+
+		prunerSvc, err := store.GetPrunerService()
+		require.NoError(t, err)
+		prunerSvc.Start(ctx)
+
+		// Aerospike builds the secondary index of the pruner after Start.
+		readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		for {
+			_, pruneErr := prunerSvc.Prune(readyCtx, 1, "<readiness-probe>")
+			if pruneErr == nil {
+				break
+			}
+
+			require.NoError(t, readyCtx.Err(), "the pruner did not become ready: %v", pruneErr)
+
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		require.NoError(t, store.GetMeta(ctx, hash, &meta.Data{}), "the record is not removed before its delete-at-height")
+
+		_, err = prunerSvc.Prune(ctx, uint32(deleteAt), "<delete-at-height>") // nolint:gosec
+		require.NoError(t, err)
+
+		require.ErrorIs(t, store.GetMeta(ctx, hash, &meta.Data{}), errors.ErrTxNotFound, "the pruner removed the record, although it was still creating")
+
+		for idx := uint32(1); idx <= 2; idx++ {
+			key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, idx))
+			require.NoError(t, keyErr)
+
+			_, getErr := client.Get(nil, key)
+			require.ErrorIs(t, getErr, aerospike.ErrKeyNotFound, "pagination record %d is removed with its master", idx)
+		}
+	})
 }
 
 // A block that finds such a record in the way of one of its transactions settles it. The

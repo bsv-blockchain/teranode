@@ -119,7 +119,13 @@ func TestMarkOnLongestChain_SettlesACreatingRecordFirst(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, began)
 
-		require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+		markErr := store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+		require.Error(t, markErr)
+		require.True(t, errors.IsRetryableError(markErr), "a rollback ends by itself, so the mark is tried again: %v", markErr)
+
+		_, minedErr := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 6, BlockHeight: 901, OnLongestChain: true})
+		require.Error(t, minedErr)
+		require.True(t, errors.IsRetryableError(minedErr), "the setMined of a block that holds the transaction is tried again too: %v", minedErr)
 
 		require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "a rollback or its hold is still found by the sweep")
 	})
@@ -212,6 +218,32 @@ func TestMarkOnLongestChain_ARecordThatLostAnInputIsNotCompletedAsConflicting(t 
 		require.False(t, got.Creating, "the record is complete")
 		require.True(t, got.Conflicting, "and conflicting")
 		require.False(t, got.MarkOwed, "a block off the longest chain stamps nothing")
+	})
+
+	// The record does not stay creating for good. When its block leaves the longest chain, the mark
+	// off the chain takes the stamp away, and the next roll-forward completes the record as
+	// conflicting, as it does for a record that belongs to no block.
+	t.Run("after a mark off the longest chain the record is completed as conflicting", func(t *testing.T) {
+		paginated, md, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, 8218, nil)
+		hash := paginated.TxIDChainHash()
+
+		require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+		require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "precondition: the record is stamped")
+
+		_, _, err := utxo.RollForwardCreating(ctx, logger, store, paginated, md.Attempt, 1000, utxo.WithIgnoreLocked(true))
+		require.Error(t, err)
+		require.False(t, utxo.IsEndedConflicting(err), "precondition: while its block is on the longest chain the record stays creating: %v", err)
+
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
+		require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "the block left the longest chain, so the mark is no longer owed")
+
+		_, _, err = utxo.RollForwardCreating(ctx, logger, store, paginated, md.Attempt, 1000, utxo.WithIgnoreLocked(true))
+		require.True(t, utxo.IsEndedConflicting(err), "the record is completed as conflicting: %v", err)
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.False(t, got.Creating, "the record is complete")
+		require.True(t, got.Conflicting, "and conflicting")
 	})
 }
 

@@ -723,6 +723,14 @@ func blockIDNotListed(blockID uint32) *aerospike.Expression {
 	)
 }
 
+// masterStillCreating reports whether the result of the expression mined write says that the master
+// still has the `creating` bin. The write reads the bin and does not change it.
+func masterStillCreating(bins aerospike.BinMap) bool {
+	creating, present := bins[fields.Creating.String()]
+
+	return present && creating != nil
+}
+
 // SetMinedMultiWithExpressions is the batch version of SetMinedWithExpressions.
 // It processes multiple transactions in a single batch operation to Aerospike.
 // This replaces the Lua UDF-based SetMinedMulti with expression-based operations.
@@ -781,10 +789,12 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		ops = append(ops, s.buildDeleteAtHeightOps(minedBlockInfo.BlockHeight, blockHeightRetention, minedBlockInfo.OnLongestChain)...)
 	}
 
-	// Read final values after modifications (blockIDs and DAH)
+	// Read final values after modifications (blockIDs and DAH), and whether the master still has
+	// `creating` (see masterStillCreating).
 	ops = append(ops,
 		aerospike.GetBinOp(fields.BlockIDs.String()),
 		aerospike.GetBinOp(fields.DeleteAtHeight.String()), // Read new DAH value after modifications
+		aerospike.GetBinOp(fields.Creating.String()),
 	)
 
 	// Create batch records
@@ -920,8 +930,22 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		// with TX_LOCKED. Keyed on the presence of extra records (not the external
 		// flag) so it holds for any paginated tx. UnsetMined never uses this path
 		// (SetMinedMulti routes it to the UDF), so collecting here is always safe.
-		if state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0 {
-			work.items = append(work.items, lockClearItem{txID: hash, childCount: *state.TotalExtraRecs})
+		//
+		// The pre-flight clears `creating` on a master with no attempt token before this
+		// write, except on a master that lists the block: it leaves that one to the
+		// FILTERED_OUT branch above. An UnsetMined of the block that lands between the two
+		// takes the block ID away, so this write runs and the master still has the bin. The
+		// item then sets master, and the bin goes after the extra records, by the same rule
+		// and under the same filter as on the FILTERED_OUT branch.
+		extraRecs := 0
+		if state.TotalExtraRecs != nil {
+			extraRecs = max(*state.TotalExtraRecs, 0)
+		}
+
+		masterCreating := masterStillCreating(batchRec.Record.Bins)
+
+		if extraRecs > 0 || masterCreating {
+			work.items = append(work.items, lockClearItem{txID: hash, childCount: extraRecs, master: masterCreating})
 		}
 
 		okUpdates++

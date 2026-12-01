@@ -640,7 +640,7 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 		v, shim, loser := newFixture(t, "conflicting_hold_busy", hold)
 
 		txMeta, err := v.Validate(t.Context(), loser, 100, WithCreateConflicting(true))
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
 		require.False(t, errors.Is(err, errors.ErrTxConflicting), "the tx is not decided: %v", err)
 		require.Nil(t, txMeta)
 		require.Equal(t, []bool{true}, shim.clearAdopt)
@@ -653,7 +653,7 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 		shim.clearErr = errors.NewStorageError("clear boom")
 
 		_, err := v.Validate(t.Context(), loser, 100, WithCreateConflicting(true))
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
 		require.Zero(t, shim.setConflicts)
 	})
 
@@ -662,7 +662,7 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 			v, shim, loser := newFixture(t, "conflicting_state_"+fmt.Sprint(len(name)), state)
 
 			txMeta, err := v.Validate(t.Context(), loser, 100, WithCreateConflicting(true))
-			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
 			require.False(t, errors.Is(err, errors.ErrTxConflicting), "the tx is not decided: %v", err)
 			require.Nil(t, txMeta)
 			require.Empty(t, shim.clearAdopt, "only a hold is cleared")
@@ -881,7 +881,7 @@ func TestBlockPathConflictingFallbackSettlesATentativeRecord(t *testing.T) {
 			hash := f.inBlock.TxIDChainHash()
 
 			txMeta, err := f.v.Validate(ctx, f.inBlock, 100, WithCreateConflicting(true))
-			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
 			require.False(t, errors.Is(err, errors.ErrTxConflicting), "the tx is not decided: %v", err)
 			require.Nil(t, txMeta)
 

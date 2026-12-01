@@ -568,7 +568,9 @@ func (s *Store) handleBatchRecordError(batchRecord aerospike.BatchRecordIfc, err
 // FILTERED_OUT branch that write is skipped and the pre-flight leaves the
 // master, so an item whose master still has `creating` sets master, and the
 // master loses it here once its extra records are cleared. Its `locked` is left
-// to SetLocked(false).
+// to SetLocked(false). An expression write that ran sets master too when it
+// read the bin on the master: the pre-flight left a master that listed the
+// block, and an UnsetMined took the block ID away before the write.
 type lockClearItem struct {
 	txID       *chainhash.Hash
 	childCount int  // number of pagination/extra records, cleared at indices 1..childCount
@@ -1404,8 +1406,8 @@ func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingReco
 	if md.RollingBack {
 		// Its owner is undoing it, and the hold it leaves carries no transaction at all, so it
 		// must not be completed or mined against. Fail closed: the block is retried once the
-		// rollback completes or the hold expires.
-		return errors.NewProcessingError("[setMined] create-first pre-flight: tx %s is rolling back", rec.hash.String())
+		// rollback completes or the hold expires, so the error is a storage error.
+		return errors.NewStorageError("[setMined] create-first pre-flight: tx %s is rolling back", rec.hash.String())
 	}
 
 	if md.Tx == nil {

@@ -79,8 +79,9 @@ type handOff struct {
 // (utxo.IsEndedConflicting). The sweep does not announce it and does not unlock it, and the reload
 // of block assembly skips a conflicting record. A record that belongs to a block is the exception:
 // the roll-forward never marks it conflicting, because its block may be on the current chain. It
-// stays creating, and the sweep logs an error and counts a failure for it on every pass, until an
-// operator resolves it.
+// stays creating, and the sweep logs an error and counts a failure for it on every pass, until its
+// block leaves the longest chain: the mark off the chain removes the stamp, and the roll-forward
+// then completes a record with no block ID as conflicting.
 //
 // Convergence above the cap. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
@@ -373,7 +374,7 @@ func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, has
 			// The store says that the transaction cannot take an input, and a block holds the
 			// transaction. No pass can end that: the record is never rolled back and never marked
 			// conflicting.
-			s.logger.Errorf("[pruner][creating-sweep][%d] %s belongs to a block (owed the longest-chain mark %t, block IDs %d) and can never be completed, it is never rolled back and stays creating until an operator resolves it: %v", blockHeight, hash, md.MarkOwed, len(md.BlockIDs), rfErr)
+			s.logger.Errorf("[pruner][creating-sweep][%d] %s belongs to a block (owed the longest-chain mark %t, block IDs %d) and cannot be completed, it is never rolled back and stays creating while its block is on the longest chain: %v", blockHeight, hash, md.MarkOwed, len(md.BlockIDs), rfErr)
 		} else {
 			s.logger.Warnf("[pruner][creating-sweep][%d] %s belongs to a block (owed the longest-chain mark %t, block IDs %d) and its roll-forward failed, it is never rolled back, will retry next block: %v", blockHeight, hash, md.MarkOwed, len(md.BlockIDs), rfErr)
 		}

@@ -710,12 +710,14 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 
 		// A record that is being rolled back is not a stored transaction. Reporting it as one, with
 		// ErrTxExists, lets a caller that treats that as done spend the parent outputs of a txid that
-		// holds only a placeholder. The error is transient and does not carry ErrTxExists.
-		return false, spends, errors.NewProcessingError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
+		// holds only a placeholder. The error is transient and does not carry ErrTxExists. It is a
+		// storage error, as every exit of this function for a record that is rolling back is: the
+		// state ends by itself, and a caller that validates a block must keep the block for a retry.
+		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
 	}
 
 	if expired {
-		return false, spends, errors.NewProcessingError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold within twice the rollback bound; they are left in place", hash.String())
+		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold within twice the rollback bound; they are left in place", hash.String())
 	}
 
 	outcome, err := r.settle(ctx, logger, s, hash, spends, clearHold)
@@ -728,7 +730,7 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 	case rollbackReplaced:
 		return false, spends, existsErr
 	case rollbackReversed:
-		return false, nil, errors.NewProcessingError("SpendAndCreate: tx %s is held by a rolled back create-first attempt; retry after the hold expires", hash.String())
+		return false, nil, errors.NewStorageError("SpendAndCreate: tx %s is held by a rolled back create-first attempt; retry after the hold expires", hash.String())
 	default:
 		return false, spends, errors.NewProcessingError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold; they are left in place", hash.String(), err)
 	}
@@ -943,7 +945,7 @@ func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s 
 		}
 
 		if !time.Now().Before(r.deadline) {
-			return rollbackUndecided, errors.NewProcessingError("the hold of %s was not free within twice the rollback bound", hash.String())
+			return rollbackUndecided, errors.NewStorageError("the hold of %s was not free within twice the rollback bound", hash.String())
 		}
 
 		wait = min(max(wait*2, leasePollMin), holdPollMax)
@@ -1478,7 +1480,9 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 
 			exists()
 
-			return nil, nil, errors.NewProcessingError("SpendAndCreate create-first: tx %s is rolling back; retry after it completes", hash.String())
+			// A storage error: the rollback ends by itself, and a block that holds the transaction is
+			// kept for a retry.
+			return nil, nil, errors.NewStorageError("SpendAndCreate create-first: tx %s is rolling back; retry after it completes", hash.String())
 		}
 
 		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, func(rfCtx context.Context) ([]*Spend, error) {
@@ -1933,7 +1937,7 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 				// demote a transaction of the current chain, so the record is left as it is.
 				releaseSpendLease(ctx, logger, s, hash, attempt, lease)
 
-				logger.Errorf("RollForwardCreating: tx %s belongs to a block (owed the longest-chain mark %t, block IDs %d), its finalize had begun and it can no longer take an input, so it is not marked conflicting and stays creating until an operator resolves it: %v", hash.String(), current.MarkOwed, len(current.BlockIDs), err)
+				logger.Errorf("RollForwardCreating: tx %s belongs to a block (owed the longest-chain mark %t, block IDs %d), its finalize had begun and it can no longer take an input, so it is not marked conflicting and stays creating while its block is on the longest chain: %v", hash.String(), current.MarkOwed, len(current.BlockIDs), err)
 
 				// The refusal is not passed on, only its text: a caller would read a verdict on the
 				// transaction in it.
@@ -2084,13 +2088,15 @@ func leaseRefused(ctx context.Context, s creatingFinisher, tx *bt.Tx, attempt []
 		return nil, false, err
 	}
 
+	// The three refusals are storage errors: each state ends by itself, and none is a verdict on the
+	// transaction.
 	switch {
 	case current.RollingBack:
-		return nil, false, errors.NewProcessingError("RollForwardCreating: tx %s is rolling back; retry after it completes", hash.String())
+		return nil, false, errors.NewStorageError("RollForwardCreating: tx %s is rolling back; retry after it completes", hash.String())
 	case current.Creating && !bytes.Equal(current.Attempt, attempt):
-		return nil, false, errors.NewProcessingError("RollForwardCreating: tx %s is creating under another attempt; retry", hash.String())
+		return nil, false, errors.NewStorageError("RollForwardCreating: tx %s is creating under another attempt; retry", hash.String())
 	case current.Creating:
-		return nil, false, errors.NewProcessingError("RollForwardCreating: the spend lease of %s was refused although the record is creating; retry", hash.String())
+		return nil, false, errors.NewStorageError("RollForwardCreating: the spend lease of %s was refused although the record is creating; retry", hash.String())
 	}
 
 	// The inputs of a final record are spent. Their spends are returned for the caller's hand-off;

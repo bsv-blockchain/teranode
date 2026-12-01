@@ -687,7 +687,7 @@ func TestCreateFirst_HoldRefusesResubmissionUntilItExpires(t *testing.T) {
 	require.NoError(t, err, "the parent arrives")
 
 	_, _, err = store.SpendAndCreate(ctx, orphan, 107)
-	require.ErrorIs(t, err, errors.ErrProcessing, "a resubmission inside the hold is refused as transient")
+	require.True(t, errors.IsRetryableError(err), "a resubmission inside the hold is refused as transient")
 	require.NotErrorIs(t, err, errors.ErrTxExists)
 	require.Contains(t, err.Error(), "rolling back")
 	requireHeld(t, ctx, store, hash)
@@ -751,13 +751,13 @@ func TestCreateFirst_BlockContextAdoptsHold(t *testing.T) {
 			setBusy(t, client, store, hash, time.Now().Unix()+60)
 
 			_, _, err = store.SpendAndCreate(ctx, orphan, 107, opts...)
-			require.ErrorIs(t, err, errors.ErrProcessing, "block context waits for a busy holder")
+			require.True(t, errors.IsRetryableError(err), "block context waits for a busy holder")
 			requireHeld(t, ctx, store, hash)
 
 			require.NoError(t, store.ReleaseRollbackHold(ctx, hash, token))
 
 			_, _, err = store.SpendAndCreate(ctx, orphan, 107)
-			require.ErrorIs(t, err, errors.ErrProcessing, "a create that is not in block context waits out the hold")
+			require.True(t, errors.IsRetryableError(err), "a create that is not in block context waits out the hold")
 
 			md, _, err := store.SpendAndCreate(ctx, orphan, 107, opts...)
 			require.NoError(t, err, "block context adopts the hold at once")
@@ -1159,7 +1159,7 @@ func TestCreateFirst_OpenRollbackIsFinishedByTheNextCreate(t *testing.T) {
 		require.True(t, began, "the owner sets its marker and dies before it reverses a spend")
 
 		_, _, err = store.SpendAndCreate(ctx, child, 102, blockContext)
-		require.ErrorIs(t, err, errors.ErrProcessing, "nothing finishes the rollback while the owner's marker is live")
+		require.True(t, errors.IsRetryableError(err), "nothing finishes the rollback while the owner's marker is live")
 
 		resp, err := store.GetSpend(ctx, inputs[0])
 		require.NoError(t, err)
@@ -1170,7 +1170,7 @@ func TestCreateFirst_OpenRollbackIsFinishedByTheNextCreate(t *testing.T) {
 
 		if !inBlock {
 			_, _, err = store.SpendAndCreate(ctx, child, 102)
-			require.ErrorIs(t, err, errors.ErrProcessing, "outside block context the hold is waited out")
+			require.True(t, errors.IsRetryableError(err), "outside block context the hold is waited out")
 			requireHeld(t, ctx, store, hash, "the call finished the open rollback")
 
 			resp, err = store.GetSpend(ctx, inputs[0])

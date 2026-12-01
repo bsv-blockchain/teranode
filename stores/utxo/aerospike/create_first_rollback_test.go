@@ -296,7 +296,9 @@ func TestRollbackHold(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, took, "the caller that marked the record holds the hold, so nobody else can take it")
 
-		require.ErrorContains(t, store.EndCreateFirstRollback(ctx, hash, md.Attempt), "holder is reversing spends", "the end of the rollback must not drop the busy marker of a holder")
+		endErr := store.EndCreateFirstRollback(ctx, hash, md.Attempt)
+		require.ErrorContains(t, endErr, "holder is reversing spends", "the end of the rollback must not drop the busy marker of a holder")
+		require.True(t, errors.IsRetryableError(endErr), "a holder ends by itself, so the refusal is retryable: %v", endErr)
 		require.NoError(t, store.GetMeta(ctx, hash, &meta.Data{}))
 		require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "a rollback that a holder is still reversing is not recorded as reversed")
 
@@ -408,7 +410,7 @@ func TestRollbackHold(t *testing.T) {
 		require.ErrorIs(t, store.FinalizeTransaction(ctx, child, old, old), errors.ErrTxNotFound, "a stale roll-forward cannot finalize the adopted record")
 
 		_, _, err = utxo.RollForwardCreating(ctx, logger, store, child, old, 102)
-		require.ErrorIs(t, err, errors.ErrProcessing, "the fence refuses a roll-forward that read an earlier attempt")
+		require.True(t, errors.IsRetryableError(err), "the fence refuses a roll-forward that read an earlier attempt")
 		require.Contains(t, err.Error(), "another attempt")
 
 		got := &meta.Data{}
@@ -738,6 +740,7 @@ func TestSpendLease(t *testing.T) {
 		began, err := store.BeginCreateFirstRollback(ctx, hash, md.Attempt)
 		require.False(t, began)
 		require.True(t, utxo.IsSpendLeaseLive(err), "the creator's lease is live, so no rollback begins, got: %v", err)
+		require.True(t, errors.IsRetryableError(err), "a lease ends by itself, so the refusal is retryable: %v", err)
 		require.NotContains(t, recordBins(t, client, store, hash, 0, fields.RollingBack, fields.Busy), fields.RollingBack.String(), "a refused claim writes nothing")
 
 		lease, took, err := store.TakeSpendLease(ctx, hash, md.Attempt)
@@ -961,7 +964,7 @@ func TestSpendFirstBesideARollback(t *testing.T) {
 		caller := &adoptDuringUnspendStore{Store: store, hash: hash}
 
 		md, spends, err := utxo.SequentialSpendAndCreate(ctx, logger, caller, child, 102, false)
-		require.ErrorIs(t, err, errors.ErrProcessing, "a hold that stands is a retryable failure")
+		require.True(t, errors.IsRetryableError(err), "a hold that stands is a retryable failure")
 		require.NotErrorIs(t, err, errors.ErrTxExists, "a hold is not a stored transaction")
 		require.Nil(t, md)
 		require.Nil(t, spends, "the spends are no longer in effect")
@@ -1023,7 +1026,7 @@ func TestSpendFirstBesideARollback(t *testing.T) {
 		require.NoError(t, store.ReleaseRollbackHold(ctx, hash, md.Attempt), "the owner reversed its spends and stopped before it ended the rollback")
 
 		_, spends, err := store.SpendAndCreate(ctx, child, 102)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a hold that stands is a retryable failure: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Nil(t, spends)
 

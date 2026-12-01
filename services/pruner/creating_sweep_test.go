@@ -1832,7 +1832,7 @@ func TestSweepCreatingTxsRollbackRefusedForALiveLeaseLeavesTheRecordCreating(t *
 		getResp:     map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA}},
 		spendErr:    errors.ErrSpent,
 		spendSpends: []*utxo.Spend{{Err: errors.ErrSpent}},
-		beginErr:    utxo.MarkSpendLeaseLive(errors.NewProcessingError("a spender of the attempt holds a live lease")),
+		beginErr:    utxo.MarkSpendLeaseLive(errors.NewStorageError("a spender of the attempt holds a live lease")),
 		spendWait:   30 * time.Millisecond,
 	}
 

@@ -120,7 +120,7 @@ If the clear phase fails or the process stops, the records stay in the `creating
    - The record batch has no top-level error, and every record returns OK or `KEY_EXISTS_ERROR`.
 
    A second store of a single-record transaction that went through the `RECORD_TOO_BIG` retry does not do this. It takes the plain `sendStoreBatch` put, gets `KEY_EXISTS_ERROR`, and returns `ErrTxExists` without a call to `clearCreatingFlag`. Only `setMined` recovers that case.
-3. **setMined**: when the transaction is mined, `setMined` deletes the `creating` bin from the master record and from every extra record that exists. The Lua `setMined` function and `set_mined_expressions.go` do not touch the bin. `clearLockedOnRecordsMulti` in `set_mined.go` clears the extra records in the same write that clears `locked`. Two steps of `SetMinedMulti` clear the master. Each clears only a master that carries no `attempt` token and is not rolling back, in a write that the server filters on those bins. A master with a token belongs to a create-first attempt, and the pre-flight rolls it forward instead (see "Create-First Two-Phase Commit").
+3. **setMined**: when the transaction is mined, `setMined` deletes the `creating` bin from the master record and from every extra record that exists. The Lua `setMined` function and `set_mined_expressions.go` do not touch the bin. `clearLockedOnRecordsMulti` in `set_mined.go` clears the extra records in the same write that clears `locked`. Two steps of `SetMinedMulti` clear the master, and a third covers one race (see below). Each clears only a master that carries no `attempt` token and is not rolling back, in a write that the server filters on those bins. A master with a token belongs to a create-first attempt, and the pre-flight rolls it forward instead (see "Create-First Two-Phase Commit").
    - **Before the mined write**: a pre-flight clears the master (`clearCreatingWithoutAttempt` in `set_mined.go`). This is the first mine on the expressions path, and every Lua mine.
    - **After the mined write**: on the expressions path, a re-mine of a block the master already lists comes back `FILTERED_OUT` and skips the master write. The pre-flight leaves that master, because its clear has the same block filter. `applyLockClearWork` in `set_mined.go` then reads the master's extra record count and `creating` bin. It deletes `creating` on the extra records first, and on the master only when every extra record of that transaction was cleared.
 
@@ -128,7 +128,7 @@ One gap remains after `setMined`: an extra record that the write phase never cre
 
 The expressions re-mine also has a race. It reads the master's `creating` bin, clears the extra records, then deletes `creating` on the master. If the transaction is deleted and recreated between the read and the master write, the new master also has `creating`. A master that a spend-first create wrote has no `attempt` token, so the filter lets the write through while the new extra records may still be missing. A master that a create-first attempt wrote carries a token, and the filter refuses it. The window is two batch round trips. A generation check would not close it, because a recreated record can come back with the same generation. The Lua and first-mine paths, which clear the master before the extra records, share this exposure.
 
-One more interleaving leaves the bin on a mined master. The pre-flight leaves a master that lists the block, and an `UnsetMined` of that block lands before the mined write. The write then runs, and no step of that call clears the master. The next `setMined` of the transaction clears it. This is read from the code, and no test covers it.
+One more interleaving needs a third step. The pre-flight leaves a master that lists the block, and an `UnsetMined` of that block lands before the mined write. The write then runs and is not `FILTERED_OUT`. The write reads the `creating` bin of the master, and when the bin is still there `applyLockClearWork` deletes it after the extra records, by the same rule and under the same filter as on a re-mine. `TestSetMinedMultiClearsCreatingOnExtraRecords` has the case.
 
 The validator retry does not act on the records. A child transaction that hits `ErrTxCreating` on a parent retries validation with exponential backoff (see `ValidateWithOptions` in `Validator.go`). This covers only the window while the clear phase is still in flight. The setting `validator_txlocked_maxRetries` controls the retry count. The default is 3 (10/20/40ms, about 70ms in total), and values above 10 are clamped. The `TX_LOCKED` retry uses the same budget. If the clear phase failed for good, the child uses all of its retries and the validator rejects it. The metric `teranode_validator_parent_commit_exhausted` counts these rejections, with the label `condition="TX_CREATING"`.
 
@@ -669,10 +669,16 @@ rollback of such a record would delete a page under the spend of a descendant.
   cannot tell which chain that block is on. Marking it conflicting, with every transaction that
   spends its outputs, would demote a transaction of the current chain. So the roll-forward marks
   nothing, releases its lease, logs an error and returns a retryable error with no verdict in it.
-  The record stays creating. **This state has no automatic exit:** the sweep fails on the record
-  on every block, and the setMined of its block fails until an operator resolves the conflict
-  between the store and the chain. Both automatic exits, a rollback and a conflicting mark, would
-  change the state of a transaction that a block holds.
+  The record stays creating. **While its block is on the longest chain this state has no exit:**
+  the sweep fails on the record on every block, and the setMined of its block fails. Both
+  automatic exits, a rollback and a conflicting mark, would change the state of a transaction
+  that a block of the longest chain holds. The state ends when the block leaves the longest
+  chain, by a reorg or because an operator invalidates the block. Block assembly then marks the
+  transactions of the block off the chain, which removes the stamp, and the next roll-forward
+  completes a record with no block ID as conflicting. A later validation of the block finds a
+  conflicting record, as for any transaction of a block that lost an input. A record that
+  carries a block ID keeps the state until the ID is removed, which the unset of the mined state
+  of an invalidated block does.
 - **Scope.** Only a record with an `attempt` token and at least one pagination child is marked. A
   single-record transaction clears in one write, and a record with no token is never rolled back.
 - **Limit.** A record whose children were cleared by a binary that did not write the mark is not
@@ -705,11 +711,16 @@ or an unwind, and a later attempt wrote a tentative record at the same txid.
   spender exists and is final. A creating record is no such evidence, except when it carries the
   stamp: a block of the longest chain holds its transaction, so its roll-forward is completed.
   Without this a stamped record whose parent was pruned could never be completed.
-- **A stamped record that cannot be completed has no exit.** When another transaction holds an
-  input of a stamped record, the store and the chain disagree. No rollback can claim the record
-  and it is never marked conflicting, so it stays creating. The sweep logs an error and counts a
-  failure on every block, and the setMined of its block fails until an operator resolves it. Only
-  a mark off the longest chain removes the stamp.
+- **A stamped record that cannot be completed has no exit while its block is on the longest
+  chain.** When another transaction holds an input of a stamped record, the store and the chain
+  disagree. No rollback can claim the record and it is never marked conflicting, so it stays
+  creating. The sweep logs an error and counts a failure on every block, and the setMined of its
+  block fails. The state ends when the block leaves the longest chain, by a reorg or because an
+  operator invalidates the block: the mark off the chain removes the stamp. A record with no
+  block ID is then an ordinary tentative one again, and the sweep rolls it back. A later
+  validation of the block stores the transaction through the block path, as a conflicting record
+  when the input is still held. A record that carries a block ID is not rolled back while it
+  carries the ID.
 - **Clearing.** The bin is inert on a record that is no longer creating. A mark off the longest
   chain removes it. The native sub-op does not know the bin, so a mark off the longest chain always
   uses the expression write path, also on a server that serves the native mark. A stamp that

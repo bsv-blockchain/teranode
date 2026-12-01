@@ -442,7 +442,7 @@ func (f *fakeSequentialStore) GetMeta(_ context.Context, _ *chainhash.Hash, data
 // leaseLive is the error a store returns from BeginCreateFirstRollback while a spender of the
 // attempt holds a live lease.
 func leaseLive() error {
-	return MarkSpendLeaseLive(errors.NewProcessingError("a spender of the attempt holds a live lease"))
+	return MarkSpendLeaseLive(errors.NewStorageError("a spender of the attempt holds a live lease"))
 }
 
 func shortenUnspendBackoff(t *testing.T) {
@@ -707,7 +707,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		}
 
 		_, _, err = SequentialSpendAndCreate(ended, logger, heldCreateOnly, tx, 100, false, WithCreateOnly())
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists, "a hold carries no transaction")
 	})
 
@@ -764,7 +764,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			}
 
 			md, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a hold is not a duplicate: the caller must not treat the tx as stored", name)
 			require.Nil(t, md, name)
 			require.Nil(t, spends, "%s: the spends were reversed, so none is in effect", name)
@@ -788,7 +788,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			}
 
 			md, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a record that is being rolled back is not a stored transaction", name)
 			require.Nil(t, md, name)
 			require.Nil(t, spends, "%s: the rollback reverses the inputs only once, so this call reverses its own spends", name)
@@ -848,7 +848,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Nil(t, spends)
 		require.Equal(t, []string{
 			"spend", "create", "getmeta",
@@ -913,7 +913,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			}
 
 			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, name)
 			require.Len(t, spends, 1, name)
 			require.Equal(t, []string{"spend", "create", "getmeta"}, f.callSeq, "%s: no clear, no take, no reversal after the bound", name)
@@ -934,6 +934,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		start := time.Now()
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a hold that is busy ends by itself, so the error is retryable: %v", err)
 		require.Len(t, spends, 1)
 		require.Less(t, time.Since(start), 5*time.Second)
 		require.Greater(t, f.takeCalls, 1, "the take is tried again while the bound lasts")
@@ -1420,7 +1421,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			}
 
 			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, WithCreateOnly())
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a placeholder is not a stored transaction, and a caller that reads ErrTxExists as done would spend under it", name)
 			require.Nil(t, spends, name)
 			require.Equal(t, []string{"create", "getmeta", "clear"}, f.callSeq, name)
@@ -1435,7 +1436,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, WithCreateOnly())
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Nil(t, spends)
 		require.Equal(t, []string{"create", "getmeta"}, f.callSeq, "no clear, no unspend: a create-only call made no spend, and outside a block it finishes no rollback")
@@ -1514,7 +1515,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			}
 
 			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, rolledBack, 100, false, inBlock...)
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a record that is rolling back is not a stored transaction", name)
 			require.Nil(t, spends, name)
 			require.Equal(t, tc.seq, f.callSeq, name)
@@ -2375,7 +2376,7 @@ func TestRollForwardCreating(t *testing.T) {
 		f := &fakeRollForwarder{spends: []*Spend{{}, {}}, leaseDeclined: true, existing: meta.Data{Creating: true, Attempt: []byte{2}}}
 
 		spends, _, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Contains(t, err.Error(), "another attempt")
 		require.Nil(t, spends)
 		require.Equal(t, []string{"lease", "getmeta"}, f.callSeq, "a stale roll-forward must not spend the parents of a later attempt")
@@ -2386,7 +2387,7 @@ func TestRollForwardCreating(t *testing.T) {
 		f := &fakeRollForwarder{spends: []*Spend{{}, {}}, leaseDeclined: true, existing: meta.Data{Creating: true, RollingBack: true}}
 
 		spends, _, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, nil, 100)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Contains(t, err.Error(), "rolling back")
 		require.Nil(t, spends)
 		require.Equal(t, []string{"lease", "getmeta"}, f.callSeq, "a rolling back record must not have its parents spent")
@@ -2406,7 +2407,7 @@ func TestRollForwardCreating(t *testing.T) {
 		f := &fakeRollForwarder{spends: []*Spend{{}, {}}, leaseDeclined: true, existing: meta.Data{Creating: true, Attempt: []byte{1}}}
 
 		spends, _, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Nil(t, spends)
 		require.Equal(t, []string{"lease", "getmeta"}, f.callSeq, "without a lease nothing is spent, whatever the read says")
 	})
@@ -2754,7 +2755,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, true)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Contains(t, err.Error(), "rolling back")
 		require.False(t, IsRolledForward(err))
@@ -2772,7 +2773,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, true)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Contains(t, err.Error(), "rolling back")
 		require.Nil(t, spends)
@@ -2812,7 +2813,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, _, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, true)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Equal(t, []string{"create", "getmeta", "delete", "clear"}, f.callSeq, "the reversal is recorded, so there is no take, no lease read and no unspend")
 		require.Equal(t, [][]byte{{4}}, f.endTokens)
 		require.Equal(t, 0, f.takeCalls)
@@ -2858,7 +2859,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 			f.existing = meta.Data{Creating: true, RollingBack: true, Attempt: []byte{4}}
 
 			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, true)
-			require.ErrorIs(t, err, errors.ErrProcessing, name)
+			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.Contains(t, err.Error(), "rolling back; retry after it completes", "%s: the failed finish is logged, not returned", name)
 			require.Nil(t, spends, name)
 			require.Equal(t, tc.wantSeq, f.callSeq, name)
@@ -2912,7 +2913,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, true, WithIgnoreLocked(true))
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Contains(t, err.Error(), "rolling back")
 		require.Nil(t, spends)
 		require.Equal(t, []bool{true}, f.clearAdopt)
@@ -3053,7 +3054,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, two, 100, true)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Contains(t, err.Error(), "rolling back")
 		require.Nil(t, spends)
@@ -3072,7 +3073,7 @@ func TestSequentialSpendAndCreate_CreateFirst(t *testing.T) {
 		}
 
 		_, spends, err := SequentialSpendAndCreate(ctx, logger, f, two, 100, true)
-		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.True(t, errors.IsRetryableError(err), "a state that ends by itself is a retryable error: %v", err)
 		require.Contains(t, err.Error(), "another attempt")
 		require.Nil(t, spends)
 		require.Equal(t, 0, f.spendCalls)

@@ -1350,7 +1350,9 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 				// validated, which is what this guard exists to refuse. The cause is logged.
 				v.logger.Warnf("[Validate][%s] tx exists in creating state and the store did not roll it forward: %v", txID, existsErr)
 
-				return nil, errors.NewProcessingError("[Validate][%s] tx exists in creating state and the store did not roll it forward; not treating as validated", txID)
+				// A storage error: the record is completed or rolled back later, and a block that holds
+				// the transaction is kept for a retry.
+				return nil, errors.NewStorageError("[Validate][%s] tx exists in creating state and the store did not roll it forward; not treating as validated", txID)
 			}
 
 			if rolledForward {
@@ -1562,7 +1564,8 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 						}
 					}
 
-					err = errors.NewProcessingError("[Validate][%s] tx is being created or rolled back by another attempt; retry after it completes", txID)
+					// A storage error: the other attempt ends by itself, and the block is kept for a retry.
+					err = errors.NewStorageError("[Validate][%s] tx is being created or rolled back by another attempt; retry after it completes", txID)
 					span.RecordError(err)
 
 					return nil, err

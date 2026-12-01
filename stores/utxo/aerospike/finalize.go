@@ -305,8 +305,10 @@ func (s *Store) sendFinalizeGroup(items []*batchFinalize, records []aerospike.Ba
 	cancel()
 
 	if err != nil {
+		// A write that failed is a fault of this node's store, and a raw Aerospike error has no code
+		// of its own: the storage code keeps a block that holds the transaction for a retry.
 		for _, idx := range group {
-			items[idx].complete(errors.NewProcessingError("[sendFinalizeBatch] BatchOperate failed", err))
+			items[idx].complete(errors.NewStorageError("[sendFinalizeBatch] BatchOperate failed", err))
 		}
 
 		return
@@ -332,7 +334,7 @@ func (s *Store) sendFinalizeGroup(items []*batchFinalize, records []aerospike.Ba
 			// caller (validator roll-forward / sweeper) knows the state is broken.
 			item.complete(errors.NewTxNotFoundError("[sendFinalizeBatch] record not found for tx %s", item.tx.TxIDChainHash().String()))
 		default:
-			item.complete(errors.NewProcessingError("[sendFinalizeBatch] failed to finalize tx %s", item.tx.TxIDChainHash().String(), recErr))
+			item.complete(errors.NewStorageError("[sendFinalizeBatch] failed to finalize tx %s", item.tx.TxIDChainHash().String(), recErr))
 		}
 	}
 }
@@ -450,7 +452,7 @@ func (s *Store) finalizeFilteredOutResult(txHash *chainhash.Hash, attempt, lease
 
 	state, getErr := s.readCreatingState(key)
 	if getErr != nil {
-		return errors.NewProcessingError("[sendFinalizeBatch] failed to read tx %s after the finalize was filtered out", txHash.String(), getErr)
+		return errors.NewStorageError("[sendFinalizeBatch] failed to read tx %s after the finalize was filtered out", txHash.String(), getErr)
 	}
 
 	switch {
@@ -466,5 +468,6 @@ func (s *Store) finalizeFilteredOutResult(txHash *chainhash.Hash, attempt, lease
 		return errors.NewTxNotFoundError("[sendFinalizeBatch] tx %s is creating under another attempt", txHash.String())
 	}
 
-	return errors.NewProcessingError("[sendFinalizeBatch] finalize of tx %s was filtered out but the record is still creating", txHash.String())
+	// The record changed between the write and the read, so a repeat decides it: a storage error.
+	return errors.NewStorageError("[sendFinalizeBatch] finalize of tx %s was filtered out but the record is still creating", txHash.String())
 }
