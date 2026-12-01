@@ -6,6 +6,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -442,6 +443,63 @@ func TestReorgBlocks_SummaryCarriesTheQueueAndRemainderCounts(t *testing.T) {
 	require.Equal(t, len(sc.forward), strings.Count(summary, " remainder="), "one remainder count per forward step")
 	require.Regexp(t, ` remainder=[1-9]\d* `, summary)
 }
+
+// arrivalLogger runs onPhase on the debug line of each phase, on the goroutine that ended it.
+type arrivalLogger struct {
+	phaseLogger
+	onPhase func(phase string)
+}
+
+func (l *arrivalLogger) Debugf(format string, args ...interface{}) {
+	l.phaseLogger.Debugf(format, args...)
+
+	if m := phaseLine.FindStringSubmatch(fmt.Sprintf(format, args...)); m != nil {
+		l.onPhase(m[2])
+	}
+}
+
+// drain_queue is how many transactions a forward step finds in the queue: the ones that arrived
+// since the head drain. They arrive while the first step runs, so it reports them and the second
+// reports none.
+func TestReorgBlocks_DrainQueueCountIsWhatArrivedSinceTheLastDrain(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	const arrivals = 7
+
+	sent := false
+	logger := &arrivalLogger{onPhase: func(phase string) {
+		if phase != "forward_reset_state" || sent {
+			return
+		}
+
+		sent = true
+		nodes := make([]subtreepkg.Node, arrivals)
+		inpoints := make([]*subtreepkg.TxInpoints, arrivals)
+
+		for i := range arrivals {
+			id := kindIntake | scenarioID(i)
+			p := voutZeroInpoints(sc.confirmedParent(id))
+			nodes[i] = subtreepkg.Node{Hash: sc.hash(id), Fee: 200, SizeInBytes: 250}
+			inpoints[i] = &p
+		}
+
+		sc.stp.AddBatch(nodes, inpoints)
+	}}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+	require.True(t, sent)
+
+	drained := drainQueueRe.FindAllStringSubmatch(logger.summary("reorgBlocks"), -1)
+	require.Len(t, drained, len(sc.forward))
+	require.Equal(t, strconv.Itoa(arrivals), drained[0][1])
+
+	for _, d := range drained[1:] {
+		require.Equal(t, "0", d[1])
+	}
+}
+
+var drainQueueRe = regexp.MustCompile(` drain_queue=(\d+)`)
 
 // BenchmarkReorgPath times a fork reorg of one block back and two forward through reorgBlocks, the
 // production call site, on the scenario shape of issue 2269: the lost block about twice the pending
