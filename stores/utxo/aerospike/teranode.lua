@@ -982,6 +982,13 @@ function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blo
         if totalExtraRecs and totalExtraRecs > 0 then
             response[FIELD_CHILD_COUNT] = totalExtraRecs
         end
+
+        -- Report the master's deleteAtHeight and its version on every mine, not only on a DAH
+        -- signal: the client copies them to the extra records in the lock-clear write above, so a
+        -- copy that failed is repaired by any later mine, a repeat of the same block included.
+        if rec[BIN_EXTERNAL] then
+            reportPageState(response, rec)
+        end
     end
 
     return response

@@ -376,8 +376,15 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			// pagination records. Clear them (the master's lock is cleared by the
 			// UDF itself). childCount == totalExtraRecs is surfaced by setMined on a
 			// mine; UnsetMined never reaches here as a clear (childCount only on mine).
+			//
+			// The same write copies the master's DAH to the extra records (see pageDAH).
 			if res != nil && hashes[idx] != nil && !minedBlockInfo.UnsetMined && res.ChildCount > 0 {
-				work.items = append(work.items, lockClearItem{txID: hashes[idx], childCount: res.ChildCount})
+				item := lockClearItem{txID: hashes[idx], childCount: res.ChildCount}
+				if dahEnabled {
+					item.dah = luaPageDAH(res, dahHeight)
+				}
+
+				work.items = append(work.items, item)
 			}
 		}
 
@@ -412,8 +419,9 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			case LuaSignalAllSpent:
 				extraRecords = append(extraRecords, hashes[idx])
 			case LuaSignalDAHSet:
-				// Only set DAH if retention is configured
-				if dahEnabled {
+				// A mine copies the DAH in the lock-clear write above; only an unmine, which makes
+				// no such write, queues the separate one. Only set DAH if retention is configured.
+				if dahEnabled && minedBlockInfo.UnsetMined {
 					childDAHHeight := dahHeight
 					if reported, ok := reportedDeleteAtHeight(res); ok {
 						childDAHHeight = reported
@@ -423,6 +431,10 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 					// External store DAH is disabled - lifecycle managed by pruner service
 				}
 			case LuaSignalDAHUnset:
+				if !minedBlockInfo.UnsetMined {
+					break
+				}
+
 				childDAH.addUnset(hashes[idx], res.ChildCount, reportedDAHVersion(res))
 				// External store DAH is disabled - lifecycle managed by pruner service
 			}
@@ -431,9 +443,10 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 
 	prometheusTxMetaAerospikeMapSetMinedBatchN.Add(float64(okUpdates))
 
-	// Execute aggregated follow-ups in batches. These run BEFORE the sibling-error return
-	// below: the records that did succeed have already been mined, and a retry would hit the
-	// "block already present" no-op and never reconcile their child-record DAH.
+	// Execute aggregated follow-ups in batches: the spent-extra-records increment, and on an unmine
+	// the child-record DAH (a mine copies the DAH in the lock-clear write instead, see pageDAH).
+	// These run BEFORE the sibling-error return below: the records that did succeed are already
+	// updated, and a retry of the same block finds nothing to change and queues neither.
 	var postErr error
 
 	if len(extraRecords) > 0 {
@@ -550,6 +563,90 @@ type lockClearItem struct {
 	txID       *chainhash.Hash
 	childCount int  // number of pagination/extra records, cleared at indices 1..childCount
 	master     bool // also delete creating on the master record, index 0
+	dah        pageDAH
+}
+
+// pageDAH is the master's delete-at height that the lock-clear write also copies to each extra
+// record, so every mine brings the extra records in line with the master. A failed copy is then
+// repaired by the next mine of the transaction, a repeat of the same block included.
+type pageDAH struct {
+	carry   bool       // write the DAH at all; false leaves the extra records' DAH as it is
+	height  uint32     // 0 clears the DAH
+	version dahVersion // the master's DAH version; a known one orders the write
+}
+
+// masterPageDAH builds the pageDAH for an external master from its current DAH (nil when it has
+// none) and version. A master with no version bin is at 0, as Lua counts it.
+func masterPageDAH(external bool, dah *uint32, version dahVersion) pageDAH {
+	if !external {
+		return pageDAH{}
+	}
+
+	version.known = true
+
+	if dah == nil {
+		return pageDAH{carry: true, version: version}
+	}
+
+	return pageDAH{carry: true, height: *dah, version: version}
+}
+
+// luaPageDAH builds the pageDAH of a setMined reply. The Lua package reports the master's DAH and
+// version on every mine of an external master with extra records. A reply that has a DAH signal
+// but no version (a native-op server that does not report one) carries the DAH unversioned, as the
+// separate page write did for such a reply. A reply with neither leaves the extra records alone.
+func luaPageDAH(res *LuaMapResponse, fallbackHeight uint32) pageDAH {
+	switch {
+	case res.HasDAHVersion:
+		height, _ := reportedDeleteAtHeight(res)
+		return pageDAH{carry: true, height: height, version: reportedDAHVersion(res)}
+	case res.Signal == LuaSignalDAHSet:
+		height, ok := reportedDeleteAtHeight(res)
+		if !ok {
+			height = fallbackHeight
+		}
+
+		return pageDAH{carry: true, height: height}
+	case res.Signal == LuaSignalDAHUnset:
+		return pageDAH{carry: true}
+	default:
+		return pageDAH{}
+	}
+}
+
+// ops returns the operations that copy the DAH to one extra record. With a known version each
+// operation is conditional on the record holding no version or a lower one, so an older master
+// state cannot overwrite a newer one, and the rest of the write (the lock clear) still runs. The
+// DAH operation comes first, so it reads the record's version before the second operation sets it.
+func (d pageDAH) ops() []*aerospike.Operation {
+	if !d.carry {
+		return nil
+	}
+
+	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
+
+	if !d.version.known {
+		if d.height == 0 {
+			return []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(dahBin, nil))}
+		}
+
+		return []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(dahBin, d.height))}
+	}
+
+	older := aerospike.ExpCond(
+		aerospike.ExpBinExists(versionBin), aerospike.ExpLess(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(d.version.value)),
+		aerospike.ExpBoolVal(true),
+	)
+
+	dahValue := aerospike.ExpNilValue()
+	if d.height > 0 {
+		dahValue = aerospike.ExpIntVal(int64(d.height))
+	}
+
+	return []*aerospike.Operation{
+		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(older, dahValue, aerospike.ExpUnknown()), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(versionBin, aerospike.ExpCond(older, aerospike.ExpIntVal(d.version.value), aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
+	}
 }
 
 // lockClearWork is the lock-clearing follow-up that a setMined result processor
@@ -635,7 +732,10 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 			return nil, errors.NewProcessingError("[readExtraRecordCounts][%s] failed to create key", txID.String(), err)
 		}
 
-		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.TotalExtraRecs.String(), fields.Creating.String()}))
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{
+			fields.TotalExtraRecs.String(), fields.Creating.String(),
+			fields.External.String(), fields.DeleteAtHeight.String(), fields.DAHVersion.String(),
+		}))
 		ids = append(ids, txID)
 	}
 
@@ -643,7 +743,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 		return nil, errors.NewStorageError("[readExtraRecordCounts] failed to read the extra record count of %d txs", len(ids), err)
 	}
 
-	return extraRecordItems(records, ids)
+	return extraRecordItems(records, ids, s.settings.GetUtxoStoreSpentDeleteRetention() > 0)
 }
 
 // extraRecordItems turns the batch read of readExtraRecordCounts into one
@@ -651,7 +751,7 @@ func (s *Store) readExtraRecordCounts(txIDs []chainhash.Hash) ([]lockClearItem, 
 // KEY_NOT_FOUND is skipped. Any other read error, or a record that came back
 // with neither data nor an error, is reported, so a transaction whose extra
 // records were not cleared is never dropped silently.
-func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash) ([]lockClearItem, error) {
+func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash, carryDAH bool) ([]lockClearItem, error) {
 	var (
 		items   []lockClearItem
 		readErr []error
@@ -682,7 +782,21 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash)
 		}
 
 		if extraRecs > 0 || masterCreating {
-			items = append(items, lockClearItem{txID: ids[i], childCount: max(extraRecs, 0), master: masterCreating})
+			item := lockClearItem{txID: ids[i], childCount: max(extraRecs, 0), master: masterCreating}
+
+			if carryDAH {
+				external, _ := br.Record.Bins[fields.External.String()].(bool)
+
+				var dah *uint32
+				if v, ok := br.Record.Bins[fields.DeleteAtHeight.String()].(int); ok && v > 0 {
+					height := uint32(v) //nolint:gosec // a DAH is a block height
+					dah = &height
+				}
+
+				item.dah = masterPageDAH(external, dah, parseDAHVersion(br.Record.Bins))
+			}
+
+			items = append(items, item)
 		}
 	}
 
@@ -766,13 +880,15 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 			continue
 		}
 
+		ops := append([]*aerospike.Operation{clearLockedOp, clearCreatingOp}, it.dah.ops()...)
+
 		for i := uint32(1); i <= uint32(it.childCount); i++ { // nolint:gosec
 			key, err := recordKey(it.txID, i)
 			if err != nil {
 				return err
 			}
 
-			childRecords = append(childRecords, aerospike.NewBatchWrite(batchWritePolicy, key, clearLockedOp, clearCreatingOp))
+			childRecords = append(childRecords, aerospike.NewBatchWrite(batchWritePolicy, key, ops...))
 			childRefs = append(childRefs, childRef{item: n, idx: i})
 		}
 	}

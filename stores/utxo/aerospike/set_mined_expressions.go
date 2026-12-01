@@ -524,7 +524,11 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //   - expired preservation (ProcessExpiredPreservations): RESTORES the master through
 //     restoreDAHBatch, so the next run redoes the transition. The longest-chain path
 //     (MarkTransactionsOnLongestChain) does the same with the same helper.
-//   - setMined (Lua and expressions) and spend (expressions): only LOG at Error, COUNT and RETURN
+//   - a setMined mine (Lua and expressions) does not use this follow-up. It copies the master's
+//     DAH in the lock-clear write every mine makes to the pages (see pageDAH), so a failed copy
+//     fails setMined and any later mine of the transaction, a retry of the same block included,
+//     repairs it.
+//   - a setMined unmine (Lua) and spend (expressions): only LOG at Error, COUNT and RETURN
 //     the error (setMined returns it, spend increments prometheusUtxoMapErrors as its spends are
 //     already completed). They do NOT restore, so a failed unset or raise leaves the pages stale
 //     (or lower) under a master that no longer has that DAH and nothing revisits them. Known
@@ -540,10 +544,10 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 // already present (FILTERED_OUT), so none of this runs on a re-mine of the same block, whereas
 // Lua re-evaluates setDeleteAtHeight and unminedSince every time. Not fixed.
 //
-// Not retry-safe: the child-record DAH follow-ups run after the batch write. If one fails, the
-// master already carries the new DAH and a retry is a no-op (FILTERED_OUT / old == new), so the
-// child keeps the old value until something else touches the master. The Lua path has the same
-// property.
+// Not retry-safe for the callers that use applyChildDAHFollowUps: the follow-ups run after the
+// batch write. If one fails, the master already carries the new DAH and a retry is a no-op
+// (FILTERED_OUT / old == new), so the child keeps the old value until something else touches the
+// master. A setMined mine is the exception (see above).
 func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
 	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain)
 }
@@ -834,9 +838,6 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	okUpdates := 0
 	nrErrors := 0
 
-	// Collect follow-up actions for external transactions (child record DAH updates)
-	// Child (pagination) record DAH follow-ups, last state per txid wins.
-	var childDAH childDAHFollowUps
 	// #1037: lock-clearing follow-up. Non-filtered records: pagination records via
 	// work.items (the master is unlocked by the main batch write's Locked=false op).
 	// FILTERED_OUT records: work.fullUnlock, since the filtered write returns no
@@ -904,17 +905,22 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			blockIDs[*hash] = blockIDsUint32
 		}
 
-		// For external transactions, queue the child-record DAH follow-up if the master DAH changed
-		childDAH.collect(hash, state)
-
 		// #1037: this batch write cleared `locked` on the master only. Clear it on
 		// the pagination/extra records too, so a child spending a high-index output
 		// (vout >= utxoBatchSize) of a freshly-mined paginated tx is not rejected
 		// with TX_LOCKED. Keyed on the presence of extra records (not the external
 		// flag) so it holds for any paginated tx. UnsetMined never uses this path
 		// (SetMinedMulti routes it to the UDF), so collecting here is always safe.
+		//
+		// The same write copies the master's DAH to the extra records (see pageDAH). The version is
+		// read only when retention is on, so with retention off the extra records' DAH is left alone.
 		if state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0 {
-			work.items = append(work.items, lockClearItem{txID: hash, childCount: *state.TotalExtraRecs})
+			item := lockClearItem{txID: hash, childCount: *state.TotalExtraRecs}
+			if state.DAHVersion.known {
+				item.dah = masterPageDAH(state.External, state.NewDeleteAtHeight, state.DAHVersion)
+			}
+
+			work.items = append(work.items, item)
 		}
 
 		okUpdates++
@@ -953,14 +959,6 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 	prometheusTxMetaAerospikeMapSetMinedBatchN.Add(float64(okUpdates))
 
-	// Execute follow-up actions for external transactions (child record and blob storage DAH).
-	// These run BEFORE the sibling-error return below: the records that did succeed are already
-	// mined, and a retry would hit FILTERED_OUT and never reconcile their child-record DAH.
-	var postErr error
-
-	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
-	postErr = errors.JoinCapped(10, applied.unsetErr, applied.setErr)
-
 	// Mirror the Lua path's single guard (set_mined.go) instead of the nested
 	// `if nrErrors > 0 { if errs != nil }`: every nrErrors++ is paired with an
 	// errs join, so the two conditions move together — keeping them as one
@@ -968,16 +966,8 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// caller unlocks successfully-mined (and FILTERED_OUT) records despite a
 	// sibling failure in this batch.
 	if errs != nil || nrErrors > 0 {
-		if postErr != nil {
-			errs = errors.Join(errs, postErr)
-		}
-
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
 		return blockIDs, work, errors.NewError("aerospike batch record errors", errs)
-	}
-
-	if postErr != nil {
-		return blockIDs, work, errors.NewError("aerospike setMined follow-up batch errors", postErr)
 	}
 
 	return blockIDs, work, nil

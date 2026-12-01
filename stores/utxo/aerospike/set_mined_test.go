@@ -178,7 +178,7 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 	records[1].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
 	records[2].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 
-	items, err := extraRecordItems(records, ids)
+	items, err := extraRecordItems(records, ids, false)
 	require.Error(t, err)
 	require.ErrorContains(t, err, timedOut.String())
 	require.ErrorContains(t, err, empty.String())
@@ -823,7 +823,8 @@ func processBatchResultsWithFailedFollowUps(t *testing.T, fail func(*aerospike.B
 		},
 	}}
 
-	// A second tx whose child DAH unset fails too: both follow-up errors must reach the caller.
+	// A second tx whose child DAH unset fails too: both follow-up errors must reach the caller. It is
+	// an unmine, because a mine copies the DAH in the lock-clear write instead.
 	unsetHash := &chainhash.Hash{0xCD}
 	unsetRec := newFakeBatchWrite(t, unsetHash)
 	unsetRec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
@@ -835,7 +836,7 @@ func processBatchResultsWithFailedFollowUps(t *testing.T, fail func(*aerospike.B
 	}}
 
 	_, _, err := s.processBatchResultsForSetMined(context.Background(), []aerospike.BatchRecordIfc{rec, unsetRec},
-		[]*chainhash.Hash{hash, unsetHash}, utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100})
+		[]*chainhash.Hash{hash, unsetHash}, utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, UnsetMined: true})
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.ErrorContains(t, err, "IncrementSpentRecordsMulti")
 	require.ErrorContains(t, err, "SetDAHForChildRecordsMulti")
@@ -850,4 +851,44 @@ func timeoutEveryRecord() func(*aerospike.BatchPolicy, []aerospike.BatchRecordIf
 
 		return nil
 	}
+}
+
+// TestLuaPageDAH pins which setMined replies copy the master's DAH to the extra records: a reply with
+// a version is ordered by it, and a signal without one (a native-op server that reports none) is
+// still copied, unversioned, as the separate page write did.
+func TestLuaPageDAH(t *testing.T) {
+	const fallback = 900
+
+	for _, tc := range []struct {
+		name string
+		res  LuaMapResponse
+		want pageDAH
+	}{
+		{name: "page state with a DAH", res: LuaMapResponse{DeleteAtHeight: 1154, HasDeleteAtHeight: true, DAHVersion: 3, HasDAHVersion: true},
+			want: pageDAH{carry: true, height: 1154, version: dahVersion{value: 3, known: true}}},
+		{name: "page state without a DAH clears", res: LuaMapResponse{DAHVersion: 4, HasDAHVersion: true},
+			want: pageDAH{carry: true, version: dahVersion{value: 4, known: true}}},
+		{name: "DAH set signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, DeleteAtHeight: 1154, HasDeleteAtHeight: true},
+			want: pageDAH{carry: true, height: 1154}},
+		{name: "DAH set signal without a height or a version", res: LuaMapResponse{Signal: LuaSignalDAHSet},
+			want: pageDAH{carry: true, height: fallback}},
+		{name: "DAH unset signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHUnset},
+			want: pageDAH{carry: true}},
+		{name: "no page state and no signal", res: LuaMapResponse{ChildCount: 2},
+			want: pageDAH{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, luaPageDAH(&tc.res, fallback))
+		})
+	}
+}
+
+// TestMasterPageDAH pins that a non-external master carries nothing and a master with no version bin
+// counts as version 0.
+func TestMasterPageDAH(t *testing.T) {
+	height := uint32(1154)
+
+	require.Equal(t, pageDAH{}, masterPageDAH(false, &height, dahVersion{value: 2, known: true}))
+	require.Equal(t, pageDAH{carry: true, height: height, version: dahVersion{known: true}}, masterPageDAH(true, &height, dahVersion{}))
+	require.Equal(t, pageDAH{carry: true, version: dahVersion{value: 5, known: true}}, masterPageDAH(true, nil, dahVersion{value: 5, known: true}))
 }
