@@ -2006,11 +2006,12 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	// requires Data.Tx, and falling back to an individual per-parent Get.
 	//
 	// fields.Outputs skips the inputs bin for inline Aerospike parents. An
-	// external parent has no outputs bin, so Aerospike decodes its blob and keeps
-	// only the outputs it holds as UTXOs, dropping inputs and OP_FALSE OP_RETURN
-	// payloads. SQL adds an outputs query. The prefetch retains every distinct
-	// parent's outputs for the level, including outputs no transaction in it
-	// references.
+	// external parent has no outputs bin, so Aerospike decodes its blob, drops
+	// the inputs and the outputs that are provably unspendable for the parent's
+	// era (an OP_FALSE OP_RETURN payload among them), and keeps the rest, spent
+	// ones included. SQL adds an outputs query. The prefetch retains every
+	// distinct parent's kept outputs for the level, including outputs no
+	// transaction in it references.
 	for _, mTx := range levelTxs {
 		if mTx.tx == nil {
 			continue

@@ -1,6 +1,7 @@
 package aerospike_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -105,13 +106,58 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		requireSpendableOutputsOnly(t, items[0].Data.Tx)
 	})
 
-	t.Run("fields.Tx keeps the full body", func(t *testing.T) {
-		resp, err := store.Get(ctx, bigTx.TxIDChainHash(), fields.Tx)
-		require.NoError(t, err)
-		require.NotNil(t, resp.Tx.Outputs[0])
-		require.Equal(t, []byte(dataCarrier), []byte(*resp.Tx.Outputs[0].LockingScript))
-		require.Len(t, resp.Tx.Inputs, len(bigTx.Inputs))
-	})
+	// Any read naming fields.Tx or fields.Inputs still gets the full body. fields.Inputs
+	// alone does not read the external bin, so it never reaches the external path.
+	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}} {
+		t.Run(fmt.Sprintf("%v keeps the full body", requested), func(t *testing.T) {
+			items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, items, requested...))
+			require.NoError(t, items[0].Err)
+
+			got := items[0].Data.Tx
+			require.NotNil(t, got)
+			require.Len(t, got.Inputs, len(bigTx.Inputs))
+			require.Equal(t, bigTx.Inputs[0].PreviousTxIDChainHash(), got.Inputs[0].PreviousTxIDChainHash())
+			require.Equal(t, bigTx.Inputs[0].PreviousTxSatoshis, got.Inputs[0].PreviousTxSatoshis)
+			require.Equal(t, []byte(*bigTx.Inputs[0].PreviousTxScript), []byte(*got.Inputs[0].PreviousTxScript))
+			require.NotNil(t, got.Outputs[0])
+			require.Equal(t, []byte(dataCarrier), []byte(*got.Outputs[0].LockingScript))
+		})
+	}
+
+	// The era comes from the parent's mined height: a bare OP_RETURN is unspendable
+	// before Genesis and spendable after it.
+	genesis := tSettings.ChainCfgParams.GenesisActivationHeight
+	for _, era := range []struct {
+		name        string
+		minedHeight uint32
+		keepBare    bool
+	}{
+		{"mined before Genesis drops a bare OP_RETURN", genesis - 1, false},
+		{"mined after Genesis keeps a bare OP_RETURN", genesis + 1, true},
+	} {
+		t.Run(era.name, func(t *testing.T) {
+			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(era.name)...))
+			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
+
+			_, err := store.Create(ctx, parent, era.minedHeight, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: era.minedHeight, SubtreeIdx: 0, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			items := []*utxo.UnresolvedMetaData{{Hash: *parent.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
+			require.NoError(t, items[0].Err)
+			require.Len(t, items[0].Data.Tx.Outputs, len(parent.Outputs))
+
+			if era.keepBare {
+				require.NotNil(t, items[0].Data.Tx.Outputs[0])
+				require.Equal(t, []byte(bare), []byte(*items[0].Data.Tx.Outputs[0].LockingScript))
+			} else {
+				require.Nil(t, items[0].Data.Tx.Outputs[0])
+			}
+		})
+	}
 }
 
 // Both requested field orders must retain both projections of an inline parent.
