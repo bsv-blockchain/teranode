@@ -61,6 +61,13 @@ func TestReorgScenario_StartsValid(t *testing.T) {
 	require.Equal(t, sc.pendingOrder(), txHashes(assemblyNodes(sc.stp)))
 }
 
+// configuredWinners is how many transactions the winning blocks hold: the lost ones they share,
+// the hits and the winner-only ones.
+func configuredWinners(cfg reorgScenarioConfig) int {
+	return int(math.Round(float64(cfg.lost)*cfg.lostInWinners)) +
+		int(math.Round(float64(cfg.pending)*cfg.pendingInWinners)) + cfg.winnerOnly
+}
+
 // The order, the marks and the maps of a fork reorg do not depend on the tx map backend, how many
 // blocks the winner has, where the hits sit, or which remainder branch runs (node by node below the
 // parallel threshold, parallel insert and compaction at or above it).
@@ -103,6 +110,10 @@ func TestReorgScenario_SlowPathKeepsTheOrder(t *testing.T) {
 			}
 
 			sc := newReorgScenario(t, cfg)
+
+			// A reorder of the winners must not shrink them, or the hits among them.
+			require.Len(t, sc.winnerIDs, configuredWinners(cfg), "the winners the config asks for")
+			require.Len(t, sc.hits(), int(math.Round(float64(cfg.pending)*cfg.pendingInWinners)), "the hits the config asks for")
 
 			logger := &phaseLogger{}
 			sc.stp.logger = logger
@@ -239,9 +250,7 @@ func TestReorgScenario_WinningBlocksPutEachChainChildAfterItsParent(t *testing.T
 	for seed := uint64(1); seed <= 20; seed++ {
 		cfg.seed = seed
 		sc := newReorgScenario(t, cfg)
-		wantWinners := int(math.Round(float64(cfg.lost)*cfg.lostInWinners)) +
-			int(math.Round(float64(cfg.pending)*cfg.pendingInWinners)) + cfg.winnerOnly
-		require.Equal(t, wantWinners, len(sc.winnerIDs), "seed %d: parent ordering preserves every winner", seed)
+		require.Equal(t, configuredWinners(cfg), len(sc.winnerIDs), "seed %d: parent ordering preserves every winner", seed)
 
 		position := make(map[scenarioID]int, len(sc.winnerIDs))
 		for i, id := range sc.winnerIDs {
