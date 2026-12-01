@@ -50,9 +50,9 @@ type BlobDeletionScheduler interface {
 	CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error)
 }
 
-// BlobDeletionLaterKeeper is what a finite-DAH write of a subtree file uses when the scheduler has it
-// (the blockchain Client does): it schedules a blob's deletion, or keeps one already due later, in
-// one store statement.
+// BlobDeletionLaterKeeper is what the file store uses, when the scheduler has it (the blockchain
+// Client does), for a finite-DAH write of a subtree, subtree-to-check, subtree data or subtree lane
+// bitmaps file: it schedules the deletion, or keeps one already due later, in one store statement.
 type BlobDeletionLaterKeeper interface {
 	ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error)
 }
