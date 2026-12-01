@@ -780,11 +780,8 @@ func TestSetMined_StoredWithoutItsRecords_RepeatSpends(t *testing.T) {
 	})
 }
 
-// The heal writes records only where no record can have been pruned, and only for a block quick
-// validation can have written. Each row leaves setMined's failure as it was.
-// A heal killed after it marked the records can leave an input unspent with every record present. If
-// the chain has since gone half the retention past the block, the heal cannot run again, and setMined
-// must leave the block unmarked rather than mark it over that input.
+// A heal killed after it marked the records can leave an input unspent with every record present.
+// Past half the retention the heal cannot run again, so setMined must leave the block unmarked.
 func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *testing.T) {
 	want := cleanSpenders(t)
 
@@ -806,8 +803,7 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 	existing, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
 	require.NoError(t, err)
 
-	_, err = h.bv.markHealInProgress(h.ctx, stored, existing)
-	require.NoError(t, err)
+	require.NoError(t, h.bv.setHealMarker(h.ctx, stored, existing, false))
 	h.fullValidationCreatesOf(f, f.txs[:1])
 
 	h.bv.settings.GlobalBlockHeightRetention = 1 // half of it is 0, so the chain is already past it
@@ -821,16 +817,15 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 	require.NoError(t, h.setMinedAsTheWorkerDoes(f.block))
 	h.requireBlockComplete(f, want)
 
-	markerID, err := h.bv.healMarkerID(h.ctx, f.block.Hash())
-	require.NoError(t, err)
-
 	for _, tx := range f.txs {
 		record, err := h.utxoStore.Get(h.ctx, tx.TxIDChainHash(), fields.BlockIDs)
 		require.NoError(t, err)
-		require.NotContains(t, record.BlockIDs, markerID, "a finished heal takes its mark off %s", tx.TxID())
+		require.NotContains(t, record.BlockIDs, healMarkerBlockID, "a finished heal takes its mark off %s", tx.TxID())
 	}
 }
 
+// The heal writes records only where no record can have been pruned, and only for a block quick
+// validation can have written. Each row leaves setMined's failure as it was.
 func TestSetMined_StoredWithoutItsRecords_HealRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
