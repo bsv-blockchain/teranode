@@ -57,8 +57,9 @@ func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash 
 // refused there as it always is, and the block stays unmarked.
 //
 // It reports true when it ran that pass. It runs only for a valid block on the main chain, at or
-// below the checkpoint quick validation runs under, whose records are missing, and at most once
-// per block while this process runs. It does not run once the chain has gone half the UTXO
+// below the checkpoint quick validation runs under, whose records are missing, or, with
+// evenWithEveryRecord, whose records name an id no stored block holds, and at most once per block
+// while this process runs. It does not run once the chain has gone half the UTXO
 // retention past the block, because by then a missing record may be one the pruner deleted after
 // it was spent, and writing it again would bring back spent outputs.
 func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash, evenWithEveryRecord ...bool) (bool, error) {
