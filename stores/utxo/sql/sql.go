@@ -6752,8 +6752,9 @@ func execWithLockRetry(db DBExecutor, stmt string, deadline time.Time) error {
 }
 
 // createPostgresIndex skips an existing index without taking a lock on its table. A missing
-// index retries short lock requests for up to laneColumnMigrationLimit, so a writer cannot hold
-// the open or queue later writers.
+// index retries its lock request for up to laneColumnMigrationLimit, each attempt under a 200ms
+// lock_timeout, so later writers on the table queue behind an attempt for at most that long. Once
+// the lock is granted they wait for the whole build.
 func createPostgresIndex(db DBExecutor, name, statement string) error {
 	deadline := time.Now().Add(laneColumnMigrationLimit)
 
