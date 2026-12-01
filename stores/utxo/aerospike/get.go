@@ -2076,16 +2076,17 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 
 // readExternalForFields reads an external parent for BatchDecorate in the shape the
 // requested fields need, as expanded by addAbstractedBins. fields.Outputs without
-// fields.Tx or fields.Inputs asks for the parent's outputs only, and its one reader
+// fields.Inputs asks for the parent's outputs only, and its one reader
 // (the subtree-validation parent prefetch) takes a single output per child input.
 // That outputs-only read gets the outpoint reconstruction: inputs dropped and
 // provably unspendable outputs nil, as ParentOutputsForValidation gives the
 // validator's per-input path. A data carrier's OP_FALSE OP_RETURN payload is then
 // garbage once decoded, instead of being held whole by the prefetch for the rest of
-// the level. Any other field set takes the full-transaction read,
-// GetTxFromExternalStore; fields.TxInpoints expands to fields.Inputs, so it does too.
+// the level. A field set with fields.Inputs takes the full-transaction read,
+// GetTxFromExternalStore; fields.Tx and fields.TxInpoints both expand to it.
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
-	if slices.Contains(requested, fields.Tx) || slices.Contains(requested, fields.Inputs) {
+	// requested is the expanded set: fields.Tx and fields.TxInpoints both add fields.Inputs.
+	if slices.Contains(requested, fields.Inputs) {
 		return s.GetTxFromExternalStore(ctx, hash)
 	}
 

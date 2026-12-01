@@ -174,6 +174,7 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 	}{
 		{"pre-Genesis read first, then post-Genesis", []uint32{genesis - 1, genesis + 1}, []bool{false, true}},
 		{"post-Genesis read first, then pre-Genesis", []uint32{genesis + 1, genesis - 1}, []bool{true, false}},
+		{"pre-Genesis read first, then at the Genesis height", []uint32{genesis - 1, genesis}, []bool{false, true}},
 		{"a read without heights keeps the bare OP_RETURN", []uint32{0}, []bool{true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
