@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -1223,4 +1224,32 @@ func TestStoreQueue_PushesIntoAFullQueueDoNotScanTheBacklog(t *testing.T) {
 	}
 
 	require.Equal(t, 1, q.scans(), "the scan cleared the mark: later pushes do not scan")
+}
+
+// BenchmarkStoreQueue_RemoveQueuedOverABacklog retires, one by one, every subtree of a backlog
+// that no worker has taken; the time per retire grows with the backlog when each one rescans it.
+func BenchmarkStoreQueue_RemoveQueuedOverABacklog(b *testing.B) {
+	for _, n := range []int{1000, 4000, 16000} {
+		b.Run(fmt.Sprintf("backlog=%d", n), func(b *testing.B) {
+			reqs := make([]NewSubtreeRequest, n)
+			for i := range reqs {
+				reqs[i] = chainRequest(b, byte(i))
+			}
+
+			for b.Loop() {
+				b.StopTimer()
+
+				q := NewStoreQueue(StoreRequestBytes(reqs[0])) // room for one request
+				for _, req := range reqs {
+					q.Push(req)
+				}
+
+				b.StartTimer()
+
+				for _, req := range reqs {
+					q.removeQueued(req.Subtree)
+				}
+			}
+		})
+	}
 }
