@@ -160,6 +160,43 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		})
 	}
 
+	// The outpoint cache holds one copy per era, whichever era is read first, and a read
+	// that asks for no heights takes the post-Genesis copy.
+	for _, tc := range []struct {
+		name  string
+		reads []uint32 // creation heights, in read order; 0 reads through Get without heights
+		kept  []bool   // whether the bare OP_RETURN survives each read
+	}{
+		{"pre-Genesis read first, then post-Genesis", []uint32{genesis - 1, genesis + 1}, []bool{false, true}},
+		{"post-Genesis read first, then pre-Genesis", []uint32{genesis + 1, genesis - 1}, []bool{true, false}},
+		{"a read without heights keeps the bare OP_RETURN", []uint32{0}, []bool{true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			bare := bscript.Script(append([]byte{bscript.OpRETURN}, []byte(tc.name)...))
+			parent.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &bare}}, parent.Outputs...)
+
+			_, err := store.Create(ctx, parent, genesis-1, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: genesis - 1, SubtreeIdx: 0, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			for i, height := range tc.reads {
+				var got *bt.Tx
+
+				if height == 0 {
+					resp, err := store.Get(ctx, parent.TxIDChainHash(), fields.Outputs)
+					require.NoError(t, err)
+					got = resp.Tx
+				} else {
+					got, err = store.GetOutpointsFromExternalStore(ctx, *parent.TxIDChainHash(), height)
+					require.NoError(t, err)
+				}
+
+				require.Equal(t, tc.kept[i], got.Outputs[0] != nil, "read %d at height %d", i, height)
+			}
+		})
+	}
+
 	// Heights asked for but missing or malformed fail the read before any post-Genesis
 	// fallback is cached for the parent.
 	for _, broken := range []struct {

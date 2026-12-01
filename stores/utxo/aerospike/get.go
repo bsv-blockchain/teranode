@@ -1954,27 +1954,21 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	prometheusTxMetaAerospikeMapGetMultiN.Add(float64(len(batchRecords)))
 }
 
+// outpointsCacheKey keys externalOutpointsCache. preGenesis matches the era
+// ShouldStoreOutputAsUTXO applies to the creation height.
+type outpointsCacheKey struct {
+	txid       chainhash.Hash
+	preGenesis bool
+}
+
 // GetOutpointsFromExternalStore reconstructs an externally-stored parent tx's
 // spendable outputs for outpoint resolution. creationHeight is the parent's
 // mining height, used to apply the era-aware unspendable rule (see
 // getExternalOutpoints).
 //
-// The reconstruction is cached by txid (externalOutpointsCache — never the full
-// transaction's cache; see the field comments on Store). That is correct
-// because the era-filtered output set is fixed per tx once the parent is mined,
-// and an unmined parent is necessarily post-Genesis on production networks
-// (mainnet/testnet/teratestnet activation heights sit far below any live tip),
-// so the unmined fallback and a real mining at that height resolve to the same
-// era.
-//
-// Known, accepted seam on low-activation networks only (regtest=10000, stn=100):
-// there a node can be at a genuinely pre-Genesis height with an unmined external
-// parent. The fallback then classifies it post-Genesis and caches that set; if
-// the parent later mines at a pre-Genesis height, nothing re-derives the era or
-// evicts the entry, so the stale post-Genesis (over-retaining) reconstruction
-// persists. This only ever over-retains a provably-unspendable output, never
-// over-excludes a spendable one, so it cannot orphan a valid spend; it is
-// unreachable on production networks.
+// The reconstruction is cached by txid and era (externalOutpointsCache, never the
+// full transaction's cache; see the field comments on Store), so a read for one
+// era never receives a copy built for the other, whichever arrives first.
 func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
 	ctx, _, _ = tracing.Tracer("aerospike").Start(ctx, "GetOutpointsFromExternalStore",
 		tracing.WithHistogram(prometheusTxMetaAerospikeMapGetExternal),
@@ -1984,7 +1978,9 @@ func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHas
 	// has its inputs stripped and its era-unspendable outputs nil'd, so sharing a
 	// cache keyed on the txid would let either reader receive the other's shape.
 	if s.externalOutpointsCache != nil {
-		return s.externalOutpointsCache.GetOrSet(previousTxHash, func() (*bt.Tx, bool, error) {
+		key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
+
+		return s.externalOutpointsCache.GetOrSet(key, func() (*bt.Tx, bool, error) {
 			tx, numberOfActiveOutputs, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
 			if err != nil {
 				return nil, false, err
