@@ -14,6 +14,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -510,22 +511,83 @@ func TestReorgBlocks_CatchUpLogsNoPhases(t *testing.T) {
 }
 
 // A fork reorg that fails part way records the phase it failed in as the time after its last
-// completed phase, and still logs its summary.
+// completed phase, and still logs its summary. The late row fails after every forward step.
 func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
-	sc := newReorgScenario(t, smallScenarioConfig())
+	tests := []struct {
+		name      string
+		inject    func(sc *reorgScenario)
+		completed []string // phases that must have completed, in order, before the failing one
+		absent    string   // the phase that failed, which must not be recorded as completed
+	}{
+		{
+			name: "early: the subtrees of the winning blocks cannot be opened",
+			// The second forward block has a subtree that cannot be opened. The subtrees of every
+			// winning block are opened before anything moves, so the reads fail.
+			inject: func(sc *reorgScenario) {
+				sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[1].Subtrees[0]}
+			},
+			completed: []string{"wait_pending_blocks"},
+			absent:    "upfront_reads",
+		},
+		{
+			name: "late: the longest-chain marks fail after every forward step",
+			inject: func(sc *reorgScenario) {
+				sc.stp.utxoStore = markFailingStore{Store: sc.stp.utxoStore}
+			},
+			completed: []string{"move_back_finish", "forward_snapshot", "mark_sets"},
+			absent:    "marks",
+		},
+	}
 
-	// The second forward block has a subtree that cannot be opened.
-	sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[1].Subtrees[0]}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := newReorgScenario(t, smallScenarioConfig())
+			tt.inject(sc)
 
-	logger := &phaseLogger{}
-	sc.stp.logger = logger
+			logger := &phaseLogger{}
+			sc.stp.logger = logger
 
-	require.Error(t, sc.run(t))
+			require.Error(t, sc.run(t))
 
-	phases := logger.phases("reorgBlocks")
-	// The subtrees of every winning block are opened before anything moves, so the reads fail.
-	require.Equal(t, []string{"wait_pending_blocks", "after_last_phase"}, phases)
-	require.NotEmpty(t, logger.summary("reorgBlocks"))
+			phases := logger.phases("reorgBlocks")
+			require.Equal(t, "after_last_phase", phases[len(phases)-1], "the failure is the last phase recorded")
+			require.Equal(t, 1, countOf(phases, "after_last_phase"))
+			require.NotContains(t, phases, tt.absent)
+
+			completed := phases[:len(phases)-1]
+			require.Subset(t, completed, tt.completed)
+			require.Equal(t, tt.completed[len(tt.completed)-1], completed[len(completed)-1], "the failing phase follows the last completed one")
+
+			summary := logger.summary("reorgBlocks")
+			require.NotEmpty(t, summary)
+			require.Contains(t, summary, " after_last_phase=")
+
+			for _, phase := range tt.completed {
+				require.Contains(t, summary, " "+phase+"=")
+			}
+		})
+	}
+}
+
+// markFailingStore fails every longest-chain mark.
+type markFailingStore struct {
+	utxo.Store
+}
+
+func (markFailingStore) MarkTransactionsOnLongestChain(context.Context, []chainhash.Hash, bool) error {
+	return errors.NewStorageError("mark failed")
+}
+
+func countOf(s []string, v string) int {
+	n := 0
+
+	for _, x := range s {
+		if x == v {
+			n++
+		}
+	}
+
+	return n
 }
 
 // Issue 2269, plan PR 0b: the time from block assembly seeing the new tip to the processor starting
