@@ -506,7 +506,7 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 		_, err = holder.Exec(`SELECT count(*) FROM ` + table)
 		require.NoError(t, err)
 	}
-	_, err = holder.Exec(`INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100)`)
+	_, err = holder.Exec(holderWriteSQL)
 	require.NoError(t, err)
 
 	saved := laneColumnMigrationLimit
@@ -523,12 +523,19 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 	require.NoError(t, store.PrepareLaneSchema(ctx))
 }
 
+// holderWriteSQL writes a row to transactions and to outputs, so the transaction holding it keeps
+// ROW EXCLUSIVE on both tables, which blocks the SHARE lock a CREATE INDEX asks for.
+const holderWriteSQL = `WITH t AS (INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100) RETURNING id)
+	INSERT INTO outputs (transaction_id, idx, locking_script, satoshis, coinbase_spending_height, utxo_hash) SELECT id, 0, '\x51'::bytea, 1, 0, decode(repeat('bb', 32), 'hex') FROM t`
+
+// On a database missing one of the indexes, a writer on its table keeps CREATE INDEX from its lock:
+// the open fails at laneColumnMigrationLimit, and the next open after the writer ends builds it.
 func TestTransactionsIndexMigrationPostgresBoundsTheLockWait(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
 
-	for _, index := range []string{"ux_transactions_hash", "px_unmined_since_transactions", "ux_transactions_delete_at_height"} {
+	for _, index := range []string{"ux_transactions_hash", "px_unmined_since_transactions", "ux_transactions_delete_at_height", "px_outputs_unspent_by_parent"} {
 		t.Run(index, func(t *testing.T) {
 			dbURL := startLanePositionPostgres(t)
 			first, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
@@ -545,7 +552,7 @@ func TestTransactionsIndexMigrationPostgresBoundsTheLockWait(t *testing.T) {
 			holder, err := admin.Begin()
 			require.NoError(t, err)
 			defer func() { _ = holder.Rollback() }()
-			_, err = holder.Exec(`INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes) VALUES (decode(repeat('aa', 32), 'hex'), 1, 0, 0, 100)`)
+			_, err = holder.Exec(holderWriteSQL)
 			require.NoError(t, err)
 
 			saved := laneColumnMigrationLimit
