@@ -108,8 +108,8 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 		requireSpendableOutputsOnly(t, items[0].Data.Tx)
 	})
 
-	// A read naming fields.Tx, or fields.Inputs or fields.TxInpoints with fields.Outputs,
-	// takes the full transaction read. fields.Inputs alone does not fetch the external bin.
+	// A read naming fields.Tx, or fields.Inputs or fields.TxInpoints (which expands to
+	// fields.Inputs) with fields.Outputs, takes the full transaction read.
 	for _, requested := range [][]fields.FieldName{{fields.Tx}, {fields.Inputs, fields.Outputs}, {fields.TxInpoints, fields.Outputs}} {
 		t.Run(fmt.Sprintf("%v keeps the full body", requested), func(t *testing.T) {
 			items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
