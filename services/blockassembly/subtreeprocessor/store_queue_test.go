@@ -19,8 +19,8 @@ import (
 )
 
 // Issue 2269, plan PR 4b: with blockassembly_storedPrefixTemplate on, store requests go to a
-// store-side queue that never blocks the processor, enforces a byte limit, serves the newest
-// chain first and never drops a snapshot.
+// store-side queue that never blocks the processor, enforces a byte limit, takes snapshots first,
+// then wanted chain requests in the order they were sent, then stale ones, and never drops a snapshot.
 
 // takenStore is one request a worker took, in the order of its sequence number.
 type takenStore struct {
