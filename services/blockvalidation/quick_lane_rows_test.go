@@ -18,7 +18,9 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -865,6 +867,36 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.True(t, blockMined(t, f))
 		require.Equal(t, rowsOf(t, storedLanePositions(t, store, txs)), storedRows(t, f))
 	})
+
+	t.Run("a lane bitmaps file not written stores nothing, counted as write_failed", func(t *testing.T) {
+		f := newQuickLaneCommitFixture(t, "QUICK_LANE_WRITE_FAILS")
+		bv, client, kind, layout, block := f.bv, f.client, f.kind, f.layout, f.block
+		withSubtreeFiles(t, f)
+
+		bv.subtreeStore = laneBitmapsRefusingStore{Store: bv.subtreeStore}
+		writeFailed := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsWriteFailed)
+
+		attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
+		require.True(t, errors.IsTransientLocalError(bv.commitBlock(attempt, block, "", "test")))
+		require.Equal(t, writeFailed+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsWriteFailed))
+
+		exists, err := client.GetBlockExists(context.Background(), block.Hash())
+		require.NoError(t, err)
+		require.False(t, exists, "not stored")
+	})
+}
+
+// laneBitmapsRefusingStore refuses every lane bitmaps file write, as a full disk would.
+type laneBitmapsRefusingStore struct {
+	blob.Store
+}
+
+func (s laneBitmapsRefusingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...bloboptions.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+		return errors.NewStorageError("lane bitmaps write refused")
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }
 
 // withQuickLaneBlockchain gives bv a blockchain client over a fresh SQLite blockchain store.
