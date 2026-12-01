@@ -548,8 +548,9 @@ func TestBlobDeletionIdempotency(t *testing.T) {
 // embedded client only satisfies the rest of ClientI; the pruner calls nothing else here.
 type blobDeletionServiceClient struct {
 	*blockchain.Mock
-	service *blockchain.Blockchain
-	store   *blockchainsql.SQL
+	service       *blockchain.Blockchain
+	store         *blockchainsql.SQL
+	beforeAcquire func()
 
 	// beforeReschedule, when set, runs before each RescheduleBlobDeletion, to land a concurrent write.
 	beforeReschedule func(deletionID int64)
@@ -599,6 +600,11 @@ func (c *blobDeletionServiceClient) GetBlocksMinedNotSet(ctx context.Context) ([
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
+	if c.beforeAcquire != nil {
+		c.beforeAcquire()
+		c.beforeAcquire = nil
+	}
+
 	excluded := make([]int32, len(excludeStoreTypes))
 	for i, storeType := range excludeStoreTypes {
 		excluded[i] = int32(storeType)
@@ -1034,13 +1040,15 @@ func BenchmarkProcessBlobDeletionsAtHeight(b *testing.B) {
 // Once marked, a block's files go at the moved height and the hold is lowered.
 func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 	tests := []struct {
-		name      string
-		raised    bool
-		moveFails bool
+		name                         string
+		raised                       bool
+		moveFails                    bool
+		becomesUnmarkedAfterSnapshot bool
 	}{
 		{name: "after a timeout the unmarked blocks' files are kept", raised: true},
 		{name: "with no timeout files go by height as before", raised: false},
 		{name: "a failed move keeps the files and stops moving the rest", raised: true, moveFails: true},
+		{name: "a block that becomes unmarked after the snapshot keeps its files", raised: true, becomesUnmarkedAfterSnapshot: true},
 	}
 
 	for _, tt := range tests {
@@ -1058,8 +1066,8 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			require.NoError(t, sqlStore.SetBlockMinedSet(ctx, genesis.Hash(), nil))
 
 			// The block waited for, a later block nobody waited for, both unmarked, and a marked one.
-			waited, waitedSubtree := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false)
-			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false)
+			waited, waitedSubtree := storeBlockWithSubtree(t, sqlStore, store, genesis.Hash(), 1, false, !tt.becomesUnmarkedAfterSnapshot)
+			notWaited, notWaitedSubtree := storeBlockWithSubtree(t, sqlStore, store, waited.Hash(), 2, false, !tt.becomesUnmarkedAfterSnapshot)
 			_, markedSubtree := storeBlockWithSubtree(t, sqlStore, store, notWaited.Hash(), 3, true)
 
 			// The lane bitmaps file is keyed by the subtree's hash in the subtree store too, so the hold
@@ -1088,6 +1096,12 @@ func TestBlobDeletion_KeepsSubtreeFilesOfUnmarkedBlocks(t *testing.T) {
 			}
 
 			client := server.blockchainClient.(*blobDeletionServiceClient)
+			if tt.becomesUnmarkedAfterSnapshot {
+				client.beforeAcquire = func() {
+					require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, waited.Hash()))
+					require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, notWaited.Hash()))
+				}
+			}
 			if tt.moveFails {
 				client.rescheduleErr = errors.NewServiceUnavailableError("blockchain service unavailable")
 			}
@@ -1218,9 +1232,9 @@ const laneBitmapsFileType = fileformat.FileType("subtreeLaneBitmaps")
 // subtreeFileTypes are the files storeBlockWithSubtree writes for a block's subtree.
 var subtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData}
 
-// storeBlockWithSubtree stores a block at height on prev with one subtree, subtrees_set true and
-// mined_set as given, and writes the subtree's files due for deletion at height 3.
-func storeBlockWithSubtree(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, prev *chainhash.Hash, height uint32, mined bool) (*model.Block, chainhash.Hash) {
+// storeBlockWithSubtree stores a block at height on prev with one subtree, subtrees_set true unless
+// overridden and mined_set as given, and writes the subtree's files due for deletion at height 3.
+func storeBlockWithSubtree(t *testing.T, sqlStore *blockchainsql.SQL, store blob.Store, prev *chainhash.Hash, height uint32, mined bool, subtreesSet ...bool) (*model.Block, chainhash.Hash) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -1245,7 +1259,9 @@ func storeBlockWithSubtree(t *testing.T, sqlStore *blockchainsql.SQL, store blob
 
 	_, _, err = sqlStore.StoreBlock(ctx, block, "test_peer")
 	require.NoError(t, err)
-	require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, block.Hash()))
+	if len(subtreesSet) == 0 || subtreesSet[0] {
+		require.NoError(t, sqlStore.SetBlockSubtreesSet(ctx, block.Hash()))
+	}
 
 	if mined {
 		require.NoError(t, sqlStore.SetBlockMinedSet(ctx, block.Hash(), nil))

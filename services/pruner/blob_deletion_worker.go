@@ -81,6 +81,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	}
 
 	// The subtree files of blocks still waiting to be marked mined, and the height each is kept until.
+	_, holdRaised := s.unminedHold.pending()
 	holds, err := s.unminedSubtreeHolds(ctx, blockHeight)
 	if err != nil {
 		s.logger.Warnf("[pruner][%s:%d] blob deletion: skipped - failed to list the blocks waiting to be marked mined, whose subtree files it must keep: %v", blockHashStr, blockHeight, err)
@@ -125,6 +126,34 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				s.logger.Debugf("[pruner][%s:%d] blob deletion: no blob deletions available", blockHashStr, blockHeight)
 			}
 			break
+		}
+
+		// A block can become eligible for the hold after the first list, while these rows are
+		// being acquired. Recheck before deleting any acquired subtree file.
+		if holdRaised {
+			blocks, listErr := s.blockchainClient.GetBlocksMinedNotSet(ctx)
+			if listErr != nil {
+				s.logger.Warnf("[pruner][%s:%d] blob deletion: stopped - failed to recheck the blocks waiting to be marked mined: %v", blockHashStr, blockHeight, listErr)
+				blobDeletionErrorsTotal.WithLabelValues("unmined_holds").Inc()
+				break
+			}
+
+			until := blockHeight + max(s.settings.GetSubtreeValidationBlockHeightRetention(), 1)
+			var behind bool
+			for _, block := range blocks {
+				if block == nil {
+					continue
+				}
+				behind = behind || block.Height <= blockHeight
+				for _, subtreeHash := range block.Subtrees {
+					if subtreeHash != nil {
+						holds[*subtreeHash] = until
+					}
+				}
+			}
+			if _, pending := s.unminedHold.pending(); behind && !pending {
+				s.unminedHold.raise()
+			}
 		}
 
 		// Rows of a type that was already excluded: a blockchain service that predates
