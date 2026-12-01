@@ -79,6 +79,10 @@ type CatchupContext struct {
 	corruptBlockHash        string // Block hash reported when a peer serves a corrupt block body
 	panicked                bool   // Set by the recover in catchup so releaseCatchupLock scores a panic as local
 
+	// provenWithQuickValidationOff is set when this run proved a checkpoint although quick
+	// validation is off, so a block whose quick validation already started can still be finished.
+	provenWithQuickValidationOff bool
+
 	// keepBlockAssemblyHandoff is true when this run started from RUNNING and fetches no more
 	// than CatchupKeepBlockAssemblyMaxBlocks blocks. Subtree validation then keeps handing the
 	// run's unseen transactions to block assembly although the FSM is in CATCHINGBLOCKS, so a
@@ -1734,13 +1738,12 @@ func (u *Server) buildHeaderCache(catchupCtx *CatchupContext) error {
 //   - error: If checkpoint verification fails
 func (u *Server) verifyCheckpointsInHeaderChain(catchupCtx *CatchupContext) error {
 	catchupCtx.useQuickValidation = false
+	catchupCtx.provenWithQuickValidationOff = false
 
-	// Quick validation disabled, no need to verify checkpoints. A store that nets below the
-	// checkpoint (utxoset) takes those blocks only through quick validation, so it ignores
-	// the setting.
-	if !u.settings.BlockValidation.CatchupAllowQuickValidation && !utxo.NetsBelowCheckpoint(u.utxoStore) {
-		return nil
-	}
+	// A store that nets below the checkpoint (utxoset) takes those blocks only through quick
+	// validation, so it ignores the setting. With the setting off the checkpoints are still
+	// verified, so a block whose quick validation already started can be finished.
+	allowed := u.settings.BlockValidation.CatchupAllowQuickValidation || utxo.NetsBelowCheckpoint(u.utxoStore)
 
 	// Get checkpoints from catchup context
 	if len(catchupCtx.checkpoints) == 0 {
@@ -1763,10 +1766,17 @@ func (u *Server) verifyCheckpointsInHeaderChain(catchupCtx *CatchupContext) erro
 	// Verify checkpoints and determine if quick validation can be used
 	checkpointsChecked, err := u.verifyCheckpointsAgainstHeaders(catchupCtx)
 	if err != nil {
+		if !allowed {
+			// With quick validation off a mismatch never stopped catch-up; full validation judges it.
+			return nil
+		}
+
 		return err
 	}
 
-	if checkpointsChecked > 0 {
+	if checkpointsChecked > 0 && !allowed {
+		catchupCtx.provenWithQuickValidationOff = true
+	} else if checkpointsChecked > 0 {
 		u.logger.Infof("[catchup][%s] Successfully verified %d checkpoint(s) in header chain", catchupCtx.blockUpTo.Hash().String(), checkpointsChecked)
 		catchupCtx.useQuickValidation = true // enabled: BlockAssembly sync check added in tryQuickValidation
 	}
@@ -2068,8 +2078,9 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 	// Create error group for concurrent operations
 	errorGroup, gCtx := errgroup.WithContext(ctx)
 
-	// Start async write workers only if quick validation is enabled
-	if catchupCtx.useQuickValidation {
+	// Start async write workers only if quick validation may run, including to finish a block whose
+	// quick validation started while it is off.
+	if catchupCtx.useQuickValidation || catchupCtx.provenWithQuickValidationOff {
 		const writeJobsBufferSize = 256
 		writeJobsChan = make(chan *SubtreeWriteJob, writeJobsBufferSize)
 
@@ -2565,7 +2576,12 @@ func (u *Server) validateBlocksOnChannel(validateBlocksChan chan blockForValidat
 
 				// Validate the block using standard validation
 				// Note: ValidateBlockWithOptions now automatically stores invalid blocks with invalid=true
-				if err := u.blockValidation.ValidateBlockWithOptions(gCtx, block, baseURL, opts); err != nil {
+				err := u.blockValidation.ValidateBlockWithOptions(gCtx, block, baseURL, opts)
+				if err != nil && catchupCtx.canFinishStartedQuickValidation(block, err) {
+					err = u.finishStartedQuickValidation(gCtx, block, catchupCtx, err, peerID, baseURL, writeJobsChan, item.freshlyWritten)
+				}
+
+				if err != nil {
 					u.logger.Errorf("[catchup:validateBlocksOnChannel][%s] failed to validate block %s at position %d: %v", blockUpTo.Hash().String(), block.Hash().String(), i, err)
 
 					// Incomplete block (e.g. no coinbase from seeded peer) — abort catchup on this peer
@@ -2706,6 +2722,40 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 		return true, nil
 	}
 
+	return u.runQuickValidation(ctx, block, catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+}
+
+// canFinishStartedQuickValidation reports whether the store refused block's full validation because
+// a quick validation of it started and did not finish, and this run proved the block's headers to a
+// checkpoint although quick validation is off.
+func (c *CatchupContext) canFinishStartedQuickValidation(block *model.Block, err error) bool {
+	return c.provenWithQuickValidationOff && block.Height <= c.highestCheckpointHeight &&
+		errors.Is(err, errors.ErrBlockQuickValidationUnfinished)
+}
+
+// finishStartedQuickValidation finishes by quick validation a block whose quick validation started
+// and did not finish, with blockvalidation_catchup_allow_quick_validation off. Full validation would
+// skip the records the cut run wrote and leave inputs it never spent unspent, so only quick validation
+// can finish the block. If quick validation falls back to full validation, the refusal is returned
+// and the block is retried.
+func (u *Server) finishStartedQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, refusal error, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) error {
+	u.logger.Warnf("[catchup:validateBlocksOnChannel][%s] an id reservation for block %s is held; finishing it with quick validation although quick validation is off", catchupCtx.blockUpTo.Hash().String(), block.Hash().String())
+
+	tryNormalValidation, err := u.runQuickValidation(ctx, blockForQuickValidationRetry(block), catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+	if err != nil {
+		return err
+	}
+
+	if tryNormalValidation {
+		return refusal
+	}
+
+	return nil
+}
+
+// runQuickValidation quick validates block once tryQuickValidation has found it eligible. It returns
+// true when block assembly is not ready and the block should be validated normally instead.
+func (u *Server) runQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) (bool, error) {
 	// Wait for block assembly to be ready before quick validation.
 	// This ensures coinbase UTXOs are created by BlockAssembly before we try to spend them.
 	// Without this check, quick validation could outpace BlockAssembly by more than the
