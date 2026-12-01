@@ -862,7 +862,9 @@ func (ba *BlockAssembly) runBlockSubmissionListener(ctx context.Context, done ch
 		case blockSubmission := <-ba.blockSubmissionChan:
 			_, err := ba.submitMiningSolution(ctx, blockSubmission)
 			if err != nil {
-				ba.logger.Warnf("Failed to submit block for job id %s %+v", chainhash.Hash(blockSubmission.Id), err)
+				// Id is whatever the caller sent, so it may not be 32 bytes: converting it to
+				// chainhash.Hash would panic before the error reached the caller.
+				ba.logger.Warnf("Failed to submit block for job id %s %+v", util.ReverseAndHexEncodeSlice(blockSubmission.Id), err)
 			}
 
 			if blockSubmission.responseChan != nil {
@@ -1133,8 +1135,6 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 
 	subtreeMetaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest)
 
-	prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
-
 	if !ok {
 		// A build that ended because the context did (a shutdown during its backoff) is cancelled,
 		// not failed, as a cancelled write retry is.
@@ -1148,6 +1148,9 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 
 		return
 	}
+
+	// only a build that produced the meta is timed
+	prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
 
 	writeStart := time.Now()
 
@@ -2530,7 +2533,7 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 
 	storeID, err := chainhash.NewHash(req.SubmitMiningSolutionRequest.Id)
 	if err != nil {
-		return nil, err
+		return nil, errors.NewInvalidArgumentError("[BlockAssembly][%s] invalid candidate ID", jobID, err)
 	}
 
 	// the job's subtrees stay mapped until this returns, even if the job leaves the store
@@ -2863,13 +2866,10 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 	// announcing a locally mined block until the SetBlockSubtreesSet call
 	// below fires its own notification, delaying the announcement by one
 	// extra RPC round trip for no reason.
+	// At utxostore_laneMigration shadow the block's lane map rows are not sent with it: block
+	// validation's mined step, which SetBlockSubtreesSet below starts, builds them from the lane
+	// bitmaps files the storage worker wrote, as for any other block.
 	addBlockOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithSubtreesSet(true)}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, built from its own subtrees'
-	// lane bitmaps and stored in the block's database transaction; see ownLaneRows.
-	if laneRows := ba.ownLaneRows(callerCtx, block); laneRows != nil {
-		addBlockOpts = append(addBlockOpts, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-	}
 
 	// A submission prepared while the halt began is refused here. One already past this check is
 	// still added: the halt does not wait on AddBlock, which has no deadline. The block extends its

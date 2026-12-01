@@ -18,18 +18,15 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
-	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
-	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -120,7 +117,7 @@ func TestLaneRowsAreTheBlockMembersPerLane(t *testing.T) {
 	builds := laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild)
 	rowBytes := laneMetric(t, "teranode_lane_row_bytes", "", "")
 
-	rows := u.laneRows(context.Background(), block)
+	rows := laneRowsOrNil(u.laneRows(context.Background(), block, 0))
 	require.Len(t, rows, 2)
 	require.Equal(t, lane.MapRow{Lane: 7, First: 1, Last: 4, Tag: lane.RowTagRange}, rows[0])
 	require.Equal(t, uint8(9), rows[1].Lane)
@@ -133,16 +130,12 @@ func TestLaneRowsAreTheBlockMembersPerLane(t *testing.T) {
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""), "six members for seven transactions with the coinbase is no mismatch")
 	require.Equal(t, builds+1, laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild), "the build stage is timed")
 	require.Equal(t, rowBytes+2, laneMetric(t, "teranode_lane_row_bytes", "", ""), "one size per lane the block took from")
-
-	// The rows go to AddBlock with the block.
-	opts := blockchainoptions.ProcessStoreBlockOptions(u.buildAddBlockOpts(context.Background(), block)...)
-	require.Equal(t, rows, opts.LaneMapRows)
 }
 
 func TestLaneRowsAreNotBuiltAtOff(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationOff)
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 	require.Nil(t, u.buildAddBlockOpts(context.Background(), block), "AddBlock gets the options it got without lanes")
 }
 
@@ -150,9 +143,11 @@ func TestLaneRowsAreNotBuiltWithoutASubtreeStore(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationShadow)
 	u.subtreeStore = nil
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 }
 
+// A count mismatch is counted and the rows still go with the block; checkLaneRowCount returns it as
+// an error for Step 5's gate. Only the transactions stored without a record are left out of the count.
 func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationShadow)
 
@@ -167,14 +162,33 @@ func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 		block.TransactionCount = tc.txs
 		before := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction)
 
-		require.Len(t, u.laneRows(context.Background(), block), 2)
+		rows, err := u.laneRows(context.Background(), block, 0)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
 		require.Equal(t, before+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", tc.direction))
+		require.Error(t, u.checkLaneRowCount(block, 6, 0))
 	}
+
+	// Nine transactions, two of them stored without a record: the six members match.
+	block.TransactionCount = 9
+	matched := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
+
+	require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block, 2)), 2)
+	require.Equal(t, matched, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
+	require.NoError(t, u.checkLaneRowCount(block, 6, 2))
+
+	// More transactions without a record than the block holds besides its coinbase is no wrap
+	// past zero either.
+	block.TransactionCount = 2
+	fewer := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer)
+
+	require.NoError(t, u.checkLaneRowCount(block, 0, 5))
+	require.Equal(t, fewer, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer))
 }
 
 // A block whose bitmaps files were all read but hold no position, as for subtrees of transactions
-// cached before they had positions, has no rows to store, so AddBlock gets none, and it counts as
-// fewer when it has transactions besides its coinbase. It is not counted as missing bitmaps.
+// cached before they had positions, has no rows to store and does not fail the mined step; it counts
+// as fewer when it has transactions besides its coinbase. It is not counted as missing bitmaps.
 func TestLaneRowsOfABlockWhoseBitmapsHoldNoPosition(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationShadow)
 
@@ -189,7 +203,9 @@ func TestLaneRowsOfABlockWhoseBitmapsHoldNoPosition(t *testing.T) {
 	fewer := laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer)
 	absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-	require.Nil(t, u.laneRows(context.Background(), block), "nil, so AddBlock is given no rows at all")
+	rows, err := u.laneRows(context.Background(), block, 0)
+	require.NoError(t, err)
+	require.Nil(t, rows, "no rows")
 	require.Equal(t, fewer+1, laneMetric(t, "teranode_lane_row_count_mismatches_total", "direction", lane.MismatchFewer))
 	require.Equal(t, absent, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 }
@@ -203,7 +219,7 @@ func TestLaneRowsSkipABlockWithMissingBitmaps(t *testing.T) {
 
 		before := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 		require.Equal(t, before+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 	})
 
@@ -221,7 +237,7 @@ func TestLaneRowsSkipABlockWithMissingBitmaps(t *testing.T) {
 
 		before := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsUnreadable)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 		require.Equal(t, before+2, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsUnreadable))
 
 		// The block is still stored, by the options it has without lanes.
@@ -275,9 +291,9 @@ func hungLaneRowsBlock(t *testing.T, count int) (*BlockValidation, *model.Block,
 	return u, block, store
 }
 
-// A hung subtree store holds up storing the block for at most the read deadline, even with more
+// A hung subtree store holds up the mined step for at most the read deadline, even with more
 // subtrees than reads run at once: every subtree not read by then is counted as timed out, not as an
-// unreadable file, and the block goes without rows.
+// unreadable file, and the step fails, so the block is left not yet mined for the retry.
 func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 	const subtrees = laneBitmapReadConcurrency + 4
 
@@ -294,7 +310,9 @@ func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(context.Background(), block))
+	rows, err := u.laneRows(context.Background(), block, 0)
+	require.Error(t, err, "a read not done in time fails the mined step")
+	require.Nil(t, rows)
 	require.Less(t, time.Since(started), time.Second)
 
 	require.Equal(t, timedOut+subtrees, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
@@ -331,7 +349,7 @@ func TestLaneRowsGiveUpOnAHungSubtreeStore(t *testing.T) {
 // Reads stuck on a hung disk keep the file store's read permits, which every file read in the
 // process shares, until the disk answers. The slots bound them across blocks, not per block: once
 // one block has left laneBitmapReadConcurrency reads stuck, the next block starts no read at all,
-// times out and goes without rows, so the stuck reads never hold more permits than that. Once they
+// times out and fails the mined step, so the stuck reads never hold more permits than that. Once they
 // return, blocks read again.
 func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 	const subtrees = laneBitmapReadConcurrency + 4
@@ -343,7 +361,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 
 	t.Cleanup(func() { laneBitmapReadTimeout = saved })
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 	require.Equal(t, int32(laneBitmapReadConcurrency), store.gets.Load(), "the first block leaves a full pool of reads stuck")
 
 	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
@@ -351,7 +369,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 	next := &model.Block{Subtrees: block.Subtrees, TransactionCount: block.TransactionCount}
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(context.Background(), next))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), next, 0)))
 	require.Less(t, time.Since(started), time.Second)
 	require.Equal(t, int32(laneBitmapReadConcurrency), store.gets.Load(), "the next block starts no read while the stuck ones hold every slot")
 	require.Equal(t, timedOut+subtrees, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
@@ -366,7 +384,7 @@ func TestLaneRowsLeaveAtMostTheSlotsStuckAcrossBlocks(t *testing.T) {
 
 	require.Empty(t, u.laneBitmapReadSlots(), "every slot is free once the stuck reads return")
 
-	require.Nil(t, u.laneRows(context.Background(), next), "the store now answers with an error, so still no rows")
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), next, 0)), "the store now answers with an error, so still no rows")
 	require.Equal(t, int32(laneBitmapReadConcurrency+subtrees), store.gets.Load(), "but every subtree was read")
 }
 
@@ -385,7 +403,7 @@ func TestLaneRowsOfBlocksValidatedAtOnceShareOnePool(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			got[i] = u.laneRows(context.Background(), block)
+			got[i] = laneRowsOrNil(u.laneRows(context.Background(), block, 0))
 		}()
 	}
 
@@ -420,7 +438,7 @@ func TestLaneRowsReadMoreSubtreesThanRunAtOnce(t *testing.T) {
 	block.TransactionCount = subtrees + 1
 
 	started := time.Now()
-	rows := u.laneRows(context.Background(), block)
+	rows := laneRowsOrNil(u.laneRows(context.Background(), block, 0))
 	require.Less(t, time.Since(started), time.Second)
 	require.Equal(t, []lane.MapRow{{Lane: 7, First: 1, Last: subtrees, Tag: lane.RowTagRange}}, rows)
 }
@@ -433,7 +451,7 @@ func TestLaneRowsStopWhenTheCallerGivesUp(t *testing.T) {
 	defer cancel()
 
 	started := time.Now()
-	require.Nil(t, u.laneRows(ctx, block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(ctx, block, 0)))
 	require.Less(t, time.Since(started), time.Second, "well before the 5 s deadline")
 }
 
@@ -476,7 +494,9 @@ func TestLaneRowsCountOnlyTheHungSubtreesAsTimedOut(t *testing.T) {
 
 	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	rows, err := u.laneRows(context.Background(), block, 0)
+	require.Error(t, err, "a read not done in time fails the mined step")
+	require.Nil(t, rows)
 	require.Equal(t, timedOut+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
 }
 
@@ -504,7 +524,7 @@ func TestLaneRowsEndTheReadsOfAStoreThatHonoursTheDeadline(t *testing.T) {
 
 	baseline := runtime.NumGoroutine()
 
-	require.Nil(t, u.laneRows(context.Background(), block))
+	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 
 	// A plain loop, not require.Eventually, which runs its condition in a goroutine of its own.
 	deadline := time.Now().Add(5 * time.Second)
@@ -528,7 +548,7 @@ func TestLaneRowsStartNoReadOnceTheCallerHasGivenUp(t *testing.T) {
 
 		baseline := runtime.NumGoroutine()
 
-		require.Nil(t, u.laneRows(ctx, block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(ctx, block, 0)))
 
 		// laneRows returns at once; let the dispatcher and any read it started run to the end
 		// before counting. A plain loop, not require.Eventually, which runs its condition in a
@@ -564,197 +584,9 @@ func (s *bitmapStallStore) Get(ctx context.Context, key []byte, fileType filefor
 	return s.Store.Get(ctx, key, fileType, opts...)
 }
 
-// laneAddBlock is what AddBlock was given for the block a laneValidateBlock run stores.
-type laneAddBlock struct {
-	mu       sync.Mutex
-	left     time.Duration
-	rows     []lane.MapRow
-	stores   int
-	invalids int
-}
-
-// laneValidateBlock validates a one-subtree block, the coinbase alone, at
-// utxostore_laneMigration shadow through ValidateBlockWithOptions, with the subtree store wrap
-// makes of the real one, after seed has written what it needs beside the subtree. With optimistic
-// set the block takes the optimistic-mining store path, otherwise full validation's. It returns
-// what AddBlock was given for the block once the block is stored.
-func laneValidateBlock(t *testing.T, wrap func(blob.Store) blob.Store, seed func(context.Context, blob.Store, *chainhash.Hash), optimistic bool) *laneAddBlock {
-	t.Helper()
-
-	initPrometheusMetrics()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	utxoStore, subtreeValidationClient, _, txStore, subtreeStore, cleanup := setup(t)
-	t.Cleanup(cleanup)
-
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	tSettings.BlockValidation.OptimisticMining = optimistic
-	tSettings.BlockValidation.OptimisticMiningPeerBlocks = optimistic
-
-	coinbaseTx, err := bt.NewTxFromString(model.CoinbaseHex)
-	require.NoError(t, err)
-
-	subtree, err := subtreepkg.NewTreeByLeafCount(2)
-	require.NoError(t, err)
-	require.NoError(t, subtree.AddCoinbaseNode())
-
-	subtreeData := subtreepkg.NewSubtreeData(subtree)
-	require.NoError(t, subtreeData.AddTx(coinbaseTx, 0))
-
-	nBits, err := model.NewNBitFromString("207fffff")
-	require.NoError(t, err)
-
-	now := uint32(time.Now().Add(-time.Hour).Unix()) //nolint:gosec // a test timestamp
-
-	grandparent := &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Timestamp: now, Bits: *nBits}
-	mineHeader(t, grandparent)
-
-	parent := &model.BlockHeader{Version: 1, HashPrevBlock: grandparent.Hash(), HashMerkleRoot: &chainhash.Hash{}, Timestamp: now + 1, Bits: *nBits}
-	mineHeader(t, parent)
-
-	run := []*model.BlockHeader{parent, grandparent}
-	runMeta := []*model.BlockHeaderMeta{{ID: 1, Height: 1}, {ID: 0, Height: 0}}
-
-	merkleRoot, err := subtree.RootHashWithReplaceRootNode(coinbaseTx.TxIDChainHash(), 0, uint64(coinbaseTx.Size())) //nolint:gosec // a test size
-	require.NoError(t, err)
-
-	blockHeader := &model.BlockHeader{Version: 1, HashPrevBlock: parent.Hash(), HashMerkleRoot: merkleRoot, Timestamp: now + 100, Bits: *nBits}
-	mineHeader(t, blockHeader)
-
-	block := &model.Block{
-		Header:           blockHeader,
-		Subtrees:         []*chainhash.Hash{subtree.RootHash()},
-		Height:           2,
-		CoinbaseTx:       coinbaseTx,
-		TransactionCount: uint64(subtree.Length()), //nolint:gosec // a test count
-		SizeInBytes:      123123,
-	}
-
-	mockBlockchain := new(blockchain.Mock)
-	mockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
-	mockBlockchain.On("GetBlockHeader", mock.Anything, mock.Anything).Return(parent, &model.BlockHeaderMeta{ID: 1, Height: 1}, nil).Maybe()
-	mockBlockchain.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).Return(run, runMeta, nil).Maybe()
-	mockBlockchain.On("GetNextWorkRequired", mock.Anything, mock.Anything, mock.Anything).Return(nBits, nil).Maybe()
-	mockBlockchain.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(true, nil).Maybe()
-	mockBlockchain.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{}, nil).Maybe()
-	mockBlockchain.On("GetBlocksSubtreesNotSet", mock.Anything).Return([]*model.Block{}, nil).Maybe()
-	mockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(parent, &model.BlockHeaderMeta{Height: 1}, nil).Maybe()
-	mockBlockchain.On("GetBlock", mock.Anything, mock.Anything).Return(&model.Block{Header: parent, CoinbaseTx: coinbaseTx, Subtrees: []*chainhash.Hash{}, Height: 1}, nil).Maybe()
-	mockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
-	mockBlockchain.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{1, 0}, nil).Maybe()
-	mockBlockchain.On("SetBlockMinedSet", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	mockBlockchain.On("InvalidateBlock", mock.Anything, mock.Anything).Return([]chainhash.Hash{}, nil).Maybe()
-	mockBlockchain.On("GetBlockHeadersFromHeight", mock.Anything, mock.Anything, mock.Anything).Return(run, runMeta, nil).Maybe()
-	mockBlockchain.On("CheckBlockIsInCurrentChain", mock.Anything, mock.Anything).Return(true, nil).Maybe()
-	mockBlockchain.On("CheckBlockIsAncestorOfBlock", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
-	mockBlockchain.On("Subscribe", mock.Anything, mock.Anything).Return(make(chan *blockchain_api.Notification, 1), nil).Maybe()
-
-	got := &laneAddBlock{}
-
-	mockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
-		var o blockchainoptions.StoreBlockOptions
-		for _, apply := range args.Get(3).([]blockchainoptions.StoreBlockOption) {
-			apply(&o)
-		}
-
-		got.mu.Lock()
-		defer got.mu.Unlock()
-
-		if o.Invalid {
-			got.invalids++
-			return
-		}
-
-		if deadline, ok := args.Get(0).(context.Context).Deadline(); ok {
-			got.left = time.Until(deadline)
-		}
-
-		got.rows = o.LaneMapRows
-		got.stores++
-	}).Maybe()
-
-	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, mockBlockchain, wrap(subtreeStore), txStore, utxoStore, nil, subtreeValidationClient)
-
-	subtreeBytes, err := subtree.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
-
-	subtreeDataBytes, err := subtreeData.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeData, subtreeDataBytes))
-
-	seed(ctx, subtreeStore, subtree.RootHash())
-
-	require.NoError(t, bv.ValidateBlockWithOptions(ctx, block, "", &ValidateBlockOptions{DisableOptimisticMining: !optimistic, IsRequeuedRetry: true}))
-
-	require.Eventually(t, func() bool {
-		got.mu.Lock()
-		defer got.mu.Unlock()
-
-		return got.stores > 0
-	}, 10*time.Second, 10*time.Millisecond, "the block is stored")
-
-	got.mu.Lock()
-	defer got.mu.Unlock()
-
-	// Optimistic mining stores the block and returns, and validates it in the background, which
-	// nothing here waits for; only full validation has finished by now, so only there is the
-	// block known to be valid. The rows go on the first AddBlock on both paths.
-	if !optimistic {
-		require.Zero(t, got.invalids, "the block is valid")
-	}
-
-	require.Equal(t, 1, got.stores)
-
-	return got
-}
-
-// Full validation reads a block's lane bitmaps on the caller's context, before the 30 s context
-// AddBlock gets: with the reads held for their whole deadline, AddBlock still has close to 30 s
-// to store a block that has already been validated, and the block goes without rows.
-func TestValidateBlock_LaneBitmapReadsDoNotSpendTheStoreBudget(t *testing.T) {
-	saved := laneBitmapReadTimeout
-	laneBitmapReadTimeout = time.Second
-
-	t.Cleanup(func() { laneBitmapReadTimeout = saved })
-
-	timedOut := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut)
-
-	got := laneValidateBlock(t, func(s blob.Store) blob.Store { return &bitmapStallStore{Store: s} }, func(context.Context, blob.Store, *chainhash.Hash) {}, false)
-
-	require.Nil(t, got.rows, "the bitmap reads timed out, so the block goes without rows")
-	require.Equal(t, timedOut+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsTimedOut))
-	require.Greater(t, got.left, 30*time.Second-laneBitmapReadTimeout/2, "the reads, held for their deadline, took none of the store's 30 s")
-}
-
-// Both store paths hand AddBlock the block's lane rows: optimistic mining, which stores the block
-// before validating it, as well as full validation.
-func TestValidateBlock_LaneRowsReachAddBlockOnBothStorePaths(t *testing.T) {
-	seed := func(ctx context.Context, store blob.Store, subtreeHash *chainhash.Hash) {
-		data, err := lane.EncodeSubtreeBitmaps(lane.SubtreeBitmaps{SubtreeHash: *subtreeHash, Lanes: lane.LaneBitmaps{7: lanePositions(5)}})
-		require.NoError(t, err)
-		require.NoError(t, store.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, data))
-	}
-
-	for _, optimistic := range []bool{true, false} {
-		name := "full validation"
-		if optimistic {
-			name = "optimistic mining"
-		}
-
-		t.Run(name, func(t *testing.T) {
-			got := laneValidateBlock(t, func(s blob.Store) blob.Store { return s }, seed, optimistic)
-			require.Equal(t, []lane.MapRow{{Lane: 7, First: 5, Last: 5, Tag: lane.RowTagRange}}, got.rows)
-		})
-	}
-}
-
-// From block validation to the blockchain store, with nothing mocked between: a block whose
-// subtree's lane bitmaps hold a position is validated at shadow through a blockchain LocalClient
-// over a real sqlitememory store, and the store then holds the block's row, on both store paths.
+// From block validation to the blockchain store, with nothing mocked between: a block validated at
+// shadow through a blockchain LocalClient over a real sqlitememory store is stored without rows and
+// not yet mined, on both store paths: its rows go in at the mined step.
 func TestValidateBlock_StoresTheBlocksLaneRows(t *testing.T) {
 	for _, optimistic := range []bool{false, true} {
 		name := "full validation"
@@ -832,7 +664,8 @@ func TestValidateBlock_StoresTheBlocksLaneRows(t *testing.T) {
 
 			rows, err := blockchainStore.LaneMapRows(ctx, blockMeta.ID)
 			require.NoError(t, err)
-			require.Equal(t, []lane.MapRow{{Lane: 7, First: 5, Last: 5, Tag: lane.RowTagRange}}, rows)
+			require.Empty(t, rows)
+			require.False(t, blockMeta.MinedSet)
 		})
 	}
 }
@@ -887,7 +720,7 @@ func TestAPeersBlockRecordsNothingAsOwn(t *testing.T) {
 		own := ownLaneTotal(t)
 		builds := laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild)
 
-		require.Len(t, u.laneRows(context.Background(), block), 2)
+		require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)), 2)
 		require.Equal(t, builds+1, laneMetric(t, "teranode_lane_gate_seconds", "stage", lane.GateStageBuild))
 		require.Equal(t, own, ownLaneTotal(t))
 	})
@@ -901,8 +734,17 @@ func TestAPeersBlockRecordsNothingAsOwn(t *testing.T) {
 		own := ownLaneTotal(t)
 		absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 
-		require.Nil(t, u.laneRows(context.Background(), block))
+		require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)))
 		require.Equal(t, absent+1, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 		require.Equal(t, own, ownLaneTotal(t))
 	})
+}
+
+// laneRowsOrNil is laneRows's rows, nil when it failed.
+func laneRowsOrNil(rows []lane.MapRow, err error) []lane.MapRow {
+	if err != nil {
+		return nil
+	}
+
+	return rows
 }

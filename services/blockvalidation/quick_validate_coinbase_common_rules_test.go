@@ -28,6 +28,8 @@ func TestQuickValidate_CoinbaseCommonRules(t *testing.T) {
 
 		// Permissive, so a failure to reject shows up as a COMMIT rather than as a mock panic. A
 		// coinbase-only body never reaches the UTXO store, so the subtree-body mocks do not apply.
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -51,6 +53,8 @@ func TestQuickValidate_CoinbaseCommonRules(t *testing.T) {
 
 		// Permissive, so a failure to reject shows up as a COMMIT rather than as a mock panic. A
 		// coinbase-only body never reaches the UTXO store, so the subtree-body mocks do not apply.
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()

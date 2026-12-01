@@ -82,7 +82,6 @@ func TestReadLaneWindowFiltersOnLastUpdate(t *testing.T) {
 	require.Len(t, got, 4)
 	require.Equal(t, 1, notMaster, "the page record of the paged transaction")
 	require.Equal(t, uint64(5), st.Records)
-	require.False(t, st.MarginKnown)
 	require.Positive(t, st.Bytes)
 
 	require.Equal(t, lane.Pack(3, 2), got[*spentParent.TxIDChainHash()].LanePosition)
@@ -99,9 +98,9 @@ func TestReadLaneWindowFiltersOnLastUpdate(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, lut.Before(from), "%s", lut)
 
-	// A margin reaching back before the first writes takes in every record.
+	// A start before the first writes takes in every record.
 	all := 0
-	_, err = store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Margin: time.Hour}, func(batch []utxo.LaneWindowRecord) error {
+	_, err = store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from.Add(-time.Hour)}, func(batch []utxo.LaneWindowRecord) error {
 		all += len(batch)
 
 		return nil
