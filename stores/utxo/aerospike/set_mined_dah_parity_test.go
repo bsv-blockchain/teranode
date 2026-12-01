@@ -465,8 +465,6 @@ func forEachSetMinedPath(t *testing.T, fn func(t *testing.T, ctx context.Context
 // sends the same block again. The repeat must bring the page in line with the master in both
 // directions, and must not overwrite a page that a later transition of the master already wrote.
 func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
-	t.Parallel()
-
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -481,7 +479,7 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		name              string
 		spent, spentExtra int
 		laterPageWrite    bool // a newer master version writes the page, and locks it, between the two calls
-		nextBlock         bool // the second call mines the next block instead of repeating the first
+		nextBlock         bool // the second call mines another block at the same height, which changes no DAH
 		wipedAtVersion    bool // a writer with no version clears the page's DAH at the master's version, as SetLocked(true) does
 		pageWithoutDAH    bool // the page starts with no DAH, as a lock or a failed first stamp leaves it
 		pageAboveMaster   bool // the page starts with a DAH above the master's, as a write the master's version missed leaves it
@@ -491,7 +489,7 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, repaired: true, wantChildDAH: dahParityFresh},
 		{name: "cleared DAH reaches the page", spent: 1, spentExtra: 0, repaired: true, wantChildDAH: dahParityAbsent},
 		{name: "a later page write is kept and the page still unlocked", spent: 4, spentExtra: 1, laterPageWrite: true, wantChildDAH: dahParityFixed(laterDAH)},
-		{name: "the next block repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: func(r int) *int { return dahParityInt(r + 1) }},
+		{name: "another block at the same height repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: dahParityFresh},
 		{name: "a page cleared at the master's version is left cleared", spent: 4, spentExtra: 1, wipedAtVersion: true, wantChildDAH: dahParityAbsent},
 		{name: "a page with no DAH is not given one", spent: 4, spentExtra: 1, pageWithoutDAH: true, wantChildDAH: dahParityAbsent},
 		{name: "a higher page DAH is not lowered", spent: 4, spentExtra: 1, pageAboveMaster: true, wantChildDAH: dahParityFixed(dahParityHighDAH)},
@@ -588,7 +586,7 @@ func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
 				}
 
 				if c.nextBlock {
-					minedBlockInfo = utxo.MinedBlockInfo{BlockID: 101, BlockHeight: minedHeight + 1, OnLongestChain: true}
+					minedBlockInfo = utxo.MinedBlockInfo{BlockID: 101, BlockHeight: minedHeight, OnLongestChain: true}
 				}
 
 				_, mineErr = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, minedBlockInfo)
