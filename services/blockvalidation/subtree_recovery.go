@@ -265,7 +265,7 @@ func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Blo
 	}
 
 	if ctx.Err() != nil {
-		u.logger.Warnf("[setTxMined][%s] the attempt was cancelled, so its subtree files were not extended; the next attempt extends them", block.Hash().String())
+		u.logger.Warnf("[setTxMined][%s] the attempt was cancelled, so its subtree files were not extended", block.Hash().String())
 
 		return
 	}
