@@ -21,8 +21,11 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -154,7 +157,7 @@ func coinbaseOnlyCatchupBlock(ctx context.Context, t *testing.T, tSettings *sett
 
 // With blockvalidation_catchup_allow_quick_validation off, catch-up still finishes by quick validation
 // a block whose quick validation started, since the store refuses its full validation. Without a
-// checkpoint proven in the run, the refusal is returned.
+// checkpoint proven in the run, the refusal is returned, and any other store error never starts it.
 func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -162,11 +165,15 @@ func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOf
 		name         string
 		proven       bool
 		provenHeight uint32
+		viaFetch     bool
+		otherErr     bool
 		finished     bool
 	}{
 		{name: "checkpoint proven: finished", proven: true, provenHeight: 1000, finished: true},
+		{name: "checkpoint proven, through fetchAndValidateBlocks: finished", proven: true, provenHeight: 1000, viaFetch: true, finished: true},
 		{name: "no checkpoint proven: refused", provenHeight: 1000},
 		{name: "block above the proven checkpoint: refused", proven: true},
+		{name: "another store error: returned without quick validation", proven: true, provenHeight: 1000, otherErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -182,40 +189,73 @@ func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOf
 
 			chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 			require.NoError(t, err)
-			chainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+			localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
 			require.NoError(t, err)
 
+			var chainClient blockchain.ClientI = localClient
+			if tc.otherErr {
+				chainClient = &noIDStoreFailsChain{ClientI: localClient}
+			}
+
 			block := coinbaseOnlyCatchupBlock(ctx, t, tSettings, subtreeStore)
-			reserved, err := chainClient.AssignBlockID(ctx, block.Hash())
-			require.NoError(t, err)
+
+			var reserved uint64
+			if !tc.otherErr {
+				reserved, err = chainClient.AssignBlockID(ctx, block.Hash())
+				require.NoError(t, err)
+			}
 
 			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, chainClient, subtreeStore, txStore, utxoStore, nil, subtreeClient, NoSetMined{})
 			defer bv.StopCaches()
 
 			srv := &Server{
 				logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: chainClient, utxoStore: utxoStore,
-				blockValidation: bv, headerChainCache: catchup.NewHeaderChainCache(ulogger.TestLogger{}),
+				blockValidation: bv, headerChainCache: catchup.NewHeaderChainCache(ulogger.TestLogger{}), subtreeStore: subtreeStore,
 			}
 			catchupCtx := &CatchupContext{blockUpTo: block, baseURL: "http://peer", peerID: "peer", provenWithQuickValidationOff: tc.proven, highestCheckpointHeight: tc.provenHeight}
 
-			writeJobs := make(chan *SubtreeWriteJob, 16)
-			go func() { _ = bv.subtreeWriteWorker(ctx, writeJobs) }()
-			defer close(writeJobs)
+			if tc.viaFetch {
+				// The real path: fetchAndValidateBlocks must start the subtree write workers itself.
+				blockBytes, bytesErr := block.Bytes()
+				require.NoError(t, bytesErr)
 
-			input := make(chan blockForValidation, 1)
-			input <- blockForValidation{block: block}
-			close(input)
+				httpmock.ActivateNonDefault(util.HTTPClient())
+				defer httpmock.DeactivateAndReset()
+				httpmock.RegisterResponder("GET", fmt.Sprintf("http://peer/blocks/%s?n=1", block.Hash().String()), httpmock.NewBytesResponder(200, blockBytes))
 
-			var size atomic.Int64
-			size.Store(1)
+				catchupCtx.blockHeaders = []*model.BlockHeader{block.Header}
+				catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
+				catchupCtx.firstBlockHeight = 1
 
-			err = srv.validateBlocksOnChannel(input, ctx, catchupCtx, &size, writeJobs)
+				err = srv.fetchAndValidateBlocks(ctx, catchupCtx)
+			} else {
+				writeJobs := make(chan *SubtreeWriteJob, 16)
+				go func() { _ = bv.subtreeWriteWorker(ctx, writeJobs) }()
+				defer close(writeJobs)
+
+				input := make(chan blockForValidation, 1)
+				input <- blockForValidation{block: block}
+				close(input)
+
+				var size atomic.Int64
+				size.Store(1)
+
+				err = srv.validateBlocksOnChannel(input, ctx, catchupCtx, &size, writeJobs)
+			}
+
 			if !tc.finished {
-				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				require.Error(t, err)
+
+				if tc.otherErr {
+					require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+					require.ErrorContains(t, err, noIDStoreFailure)
+				} else {
+					require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				}
 
 				exists, existsErr := chainClient.GetBlockExists(ctx, block.Hash())
 				require.NoError(t, existsErr)
-				require.False(t, exists)
+				require.False(t, exists, "quick validation did not store the block")
 
 				return
 			}
@@ -228,4 +268,20 @@ func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOf
 			require.True(t, meta.MinedSet, "quick validation stores the block mined")
 		})
 	}
+}
+
+const noIDStoreFailure = "store without an id failed"
+
+// noIDStoreFailsChain fails every store made without an id, as full validation makes it, and passes
+// the stores quick validation makes with its reserved id.
+type noIDStoreFailsChain struct {
+	blockchain.ClientI
+}
+
+func (c *noIDStoreFailsChain) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...options.StoreBlockOption) error {
+	if options.ProcessStoreBlockOptions(opts...).ID == 0 {
+		return errors.NewStorageError(noIDStoreFailure)
+	}
+
+	return c.ClientI.AddBlock(ctx, block, peerID, opts...)
 }
