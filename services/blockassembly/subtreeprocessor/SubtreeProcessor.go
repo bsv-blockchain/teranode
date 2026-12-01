@@ -7927,6 +7927,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 		if mapErr := stp.diskTxMapErr(); mapErr != nil {
 			return errors.NewStorageError("[moveForwardBlock][%s] disk tx map storage error before commit (own block)", params.Block.String(), mapErr)
 		}
+
+		stp.phases.done("forward_own_block")
 	}
 
 	return nil
@@ -8128,6 +8130,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
+
+		stp.phases.done("forward_empty_block")
 
 		return nil, nil, nil, nil
 	}

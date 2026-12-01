@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -184,6 +185,47 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	want = append(want, "mark_sets", "marks", "store_wait", "processed_at", "finalize")
 
 	require.Equal(t, want, logger.phases("reorgBlocks"))
+}
+
+// A forward step has no remainder or drain phase for a block without subtrees or one that takes the
+// own-block branch, so each is a phase of its own and its time is not part of the next phase.
+func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
+	t.Run("block without subtrees", func(t *testing.T) {
+		sc := newReorgScenario(t, smallScenarioConfig())
+		sc.forward[1].Subtrees = nil
+
+		logger := &phaseLogger{}
+		sc.stp.logger = logger
+
+		require.NoError(t, sc.run(t))
+
+		phases := logger.phases("reorgBlocks")
+		require.Equal(t, 1, countOf(phases, "forward_empty_block"))
+		require.Equal(t, 1, countOf(phases, "forward_drain"), "the other step has a block to drain against")
+	})
+
+	t.Run("own block", func(t *testing.T) {
+		stp := newTestProcessorNoStart(t)
+		logger := &phaseLogger{}
+		stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+
+		current, err := subtreepkg.NewTreeByLeafCount(8)
+		require.NoError(t, err)
+
+		mined := NewSortedHashSet(0)
+		require.NoError(t, mined.Freeze(1))
+
+		require.NoError(t, stp.processRemainderTransactionsAndDequeue(t.Context(), &RemainderTransactionParams{
+			Block:            &model.Block{Header: blockHeader, CoinbaseTx: coinbaseTx},
+			CurrentSubtree:   current,
+			TransactionMap:   mined,
+			CurrentTxMap:     NewSplitTxInpointsMap(16),
+			SkipNotification: true,
+		}))
+
+		stp.phases.finish(false)
+		require.Equal(t, []string{"forward_own_block"}, logger.phases("reorgBlocks"))
+	})
 }
 
 func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
