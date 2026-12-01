@@ -346,6 +346,17 @@ func TestGetExternalTransactionUnknownLengthKeepsPerScriptRead(t *testing.T) {
 
 	t.Logf("a held vout 1 script retains %d bytes after GC", retained)
 	require.Less(t, retained, int64(perScriptRetainBound(keptLen, droppedLen)), "the dropped payload must be collectable")
+
+	// With no arena, the outpoint reconstruction has nothing to copy the kept script out of.
+	var fullErr, outpointsErr error
+
+	fullAllocated := allocatedBy(func() { _, fullErr = s.getExternalTransaction(context.Background(), parentHash) })
+	outpointsAllocated := allocatedBy(func() {
+		_, _, outpointsErr = s.getExternalOutpoints(context.Background(), parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+	})
+	require.NoError(t, fullErr)
+	require.NoError(t, outpointsErr)
+	require.Less(t, outpointsAllocated, fullAllocated+keptLen/2, "the kept script must not be copied again")
 }
 
 // TestDecodeOwnTxBlobRefusesArenaAboveMaxArenaAlloc covers a reported length

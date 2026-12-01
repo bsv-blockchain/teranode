@@ -2036,27 +2036,13 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 	// get the full transaction from the external store, decoded into one
 	// allocation sized to the blob rather than go-bt's incremental read, which
 	// allocates about five times a large script's size.
-	tx, err := s.readExternalTransaction(ctx, previousTxHash, true)
+	// A sized decode leaves in its arena only a script at least half the blob long
+	// (decodeOwnTxBlob). Such a script is copied out below if it is kept: otherwise
+	// it would keep the arena, and the dropped scripts in it, alive. arenaLen is 0
+	// when the decode used no arena, and nothing is copied.
+	tx, arenaLen, err := s.readExternalTransaction(ctx, previousTxHash, true)
 	if err != nil {
 		return nil, 0, err
-	}
-
-	// The sized decode leaves in its arena only a script at least half the blob
-	// long (decodeOwnTxBlob). The scripts' total is at most the blob length, so a
-	// kept script at least half that total is copied out below: otherwise it would
-	// keep the arena, and the dropped scripts in it, alive.
-	scriptBytes := 0
-
-	for _, input := range tx.Inputs {
-		if input != nil {
-			scriptBytes += scriptLen(input.UnlockingScript) + scriptLen(input.PreviousTxScript)
-		}
-	}
-
-	for _, output := range tx.Outputs {
-		if output != nil {
-			scriptBytes += scriptLen(output.LockingScript)
-		}
 	}
 
 	// remove inputs, don't need them for outpoints
@@ -2075,7 +2061,7 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 			if utxo.ShouldStoreOutputAsUTXO(output, creationHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
 				numberOfActiveOutputs++
 
-				if 2*len(*output.LockingScript) >= scriptBytes {
+				if arenaLen > 0 && 2*len(*output.LockingScript) >= arenaLen {
 					detached := bscript.Script(bytes.Clone(*output.LockingScript))
 					output.LockingScript = &detached
 				}
@@ -2135,13 +2121,15 @@ func (s *Store) GetTxFromExternalStore(ctx context.Context, previousTxHash chain
 // previousTxHash, with its scripts in one allocation sized to the blob where the
 // store can say how long the blob is. See decodeOwnTxBlob.
 func (s *Store) getExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash) (*bt.Tx, error) {
-	return s.readExternalTransaction(ctx, previousTxHash, true)
+	tx, _, err := s.readExternalTransaction(ctx, previousTxHash, true)
+
+	return tx, err
 }
 
 // readExternalTransaction reads the transaction stored externally under
 // previousTxHash. sizeToBlob selects decodeOwnTxBlob's exact allocation for a
 // FileTypeTx blob; without it each script is read through go-bt's incremental read.
-func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash, sizeToBlob bool) (*bt.Tx, error) {
+func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash, sizeToBlob bool) (*bt.Tx, int, error) {
 	fileType := fileformat.FileTypeTx
 
 	// Stream parse from external store rather than reading the whole blob into a
@@ -2166,25 +2154,28 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// distinguishes the two: memory, s3 and file all return ErrNotFound for a
 		// missing blob and a StorageError for a failed read.
 		if !errors.Is(err, errors.ErrNotFound) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from external store", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from external store", previousTxHash.String(), err)
 		}
 
 		fileType = fileformat.FileTypeOutputs
 
 		reader, err = s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
 		if err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not get tx from external store", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not get tx from external store", previousTxHash.String(), err)
 		}
 	}
 	defer reader.Close()
 
 	tx := &bt.Tx{}
 
+	// arenaLen stays 0 unless the decode below draws the scripts from one arena.
+	arenaLen := 0
+
 	// Measured before the buffered reader below consumes anything.
 	blobLen, blobLenKnown := 0, false
 	if sizeToBlob && fileType == fileformat.FileTypeTx {
 		if blobLen, blobLenKnown, err = remainingBlobBytes(reader); err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not size tx blob", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not size tx blob", previousTxHash.String(), err)
 		}
 	}
 
@@ -2198,8 +2189,10 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// truncated or torn — never evidence about the block or the peer that
 		// served it. See the classification note on the re-hash below; a truncated
 		// blob is the more likely corruption mode of the two.
+		arenaLen = ownBlobArenaLen(blobLen, blobLenKnown)
+
 		if err = decodeOwnTxBlob(tx, bufferedReader, blobLen, blobLenKnown); err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from stream", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from stream", previousTxHash.String(), err)
 		}
 
 		// Re-hash the reconstructed parent against the key it was fetched under
@@ -2299,7 +2292,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// consensus. A stale or mis-keyed blob there would mis-target that
 		// bookkeeping, which is a separate problem this check does not cover.)
 		if actual := tx.TxIDChainHash(); !actual.Equal(previousTxHash) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external tx does not hash to the key it was stored under (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), actual.String())
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external tx does not hash to the key it was stored under (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), actual.String())
 		}
 	} else {
 		// As with the FileTypeTx branch, a parse failure is a storage fault: these
@@ -2307,7 +2300,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// mean this node's stored copy is wrong, not that the block or peer is.
 		uw, err := utxopersister.NewUTXOWrapperFromReader(ctx, bufferedReader)
 		if err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read outputs from reader", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read outputs from reader", previousTxHash.String(), err)
 		}
 
 		// This blob cannot be re-hashed — it holds outputs only, so there is no
@@ -2321,7 +2314,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// surface further downstream as "previous tx has no output at index N",
 		// i.e. a consensus violation manufactured from a local fault.
 		if !uw.TxID.Equal(previousTxHash) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares a different txid (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), uw.TxID.String())
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares a different txid (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), uw.TxID.String())
 		}
 
 		// Size the output slice from the highest index in the blob, bounded.
@@ -2357,7 +2350,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		}
 
 		if bound := maxExternalOutputCount(s.settings); uint64(maxIndex) >= bound {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares output index %d, at or beyond the %d-slot reconstruction bound — rotted blob, or a parent larger than this node will rebuild", previousTxHash.String(), maxIndex, bound)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares output index %d, at or beyond the %d-slot reconstruction bound — rotted blob, or a parent larger than this node will rebuild", previousTxHash.String(), maxIndex, bound)
 		}
 
 		// maxIndex+1 unconditionally, including for an empty UTXO list: that is
@@ -2386,7 +2379,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		s.logger.Debugf("[GetTxFromExternalStore] Stream-parsed external tx %s: %d inputs, %d outputs", previousTxHash.String(), inputCount, outputCount)
 	}
 
-	return tx, nil
+	return tx, arenaLen, nil
 }
 
 // decodeOwnTxBlob decodes a FileTypeTx blob this node wrote under the
@@ -2434,7 +2427,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 // A caller that drops some scripts and keeps a large one must copy the large one
 // out, or it keeps the dropped bytes alive; see getExternalOutpoints.
 func decodeOwnTxBlob(tx *bt.Tx, r io.Reader, blobLen int, blobLenKnown bool) error {
-	if !blobLenKnown || blobLen <= 0 || blobLen > bt.MaxArenaAlloc {
+	if ownBlobArenaLen(blobLen, blobLenKnown) == 0 {
 		_, err := tx.ReadFrom(r)
 		return err
 	}
@@ -2471,13 +2464,14 @@ func detachSmallScript(s *bscript.Script, blobLen int) *bscript.Script {
 	return &detached
 }
 
-// scriptLen is the length of s, or 0 for a nil script.
-func scriptLen(s *bscript.Script) int {
-	if s == nil {
+// ownBlobArenaLen is the arena size decodeOwnTxBlob uses for a blob of
+// blobLen bytes, or 0 when it keeps go-bt's per-script read instead.
+func ownBlobArenaLen(blobLen int, blobLenKnown bool) int {
+	if !blobLenKnown || blobLen <= 0 || blobLen > bt.MaxArenaAlloc {
 		return 0
 	}
 
-	return len(*s)
+	return blobLen
 }
 
 // remainingBlobBytes returns how many bytes r has left to read, when r can say.
