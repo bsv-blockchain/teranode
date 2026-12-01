@@ -29,8 +29,8 @@ const (
 	// cancelled, for any block the mined step reads, this node's own included.
 	MissingBitmapsTimedOut = "timed_out"
 	// MissingBitmapsWriteFailed: a subtree's lane bitmaps file could not be encoded or written, by
-	// subtree validation (block peer) or block assembly (block own), or block assembly had no
-	// bitmaps kept to write.
+	// subtree validation or by quick validation before it stores the block (block peer), or by
+	// block assembly (block own), or block assembly had no bitmaps kept to write.
 	MissingBitmapsWriteFailed = "write_failed"
 )
 
