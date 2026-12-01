@@ -5127,3 +5127,23 @@ func TestProcessedBatchesAreReleasedAfterABurst(t *testing.T) {
 
 	require.Zero(t, retained, "%d of the %d oldest processed batches are still reachable", retained, steady/2)
 }
+
+// The wait for the stores ends at the deadline, not before and not long after: a store that never
+// settles fails the wait with the deadline's error, while the caller's context is still live.
+func TestAwaitStoreResults_NeverSettlingStoreFailsAtTheDeadline(t *testing.T) {
+	const deadline = 150 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	settled := make(chan StoreResult, 1)
+	settled <- StoreResult{SubtreeStored: true}
+
+	start := time.Now()
+	err := awaitStoreResults(ctx, "test", []chan StoreResult{settled, make(chan StoreResult)}, deadline)
+	elapsed := time.Since(start)
+
+	require.ErrorContains(t, err, "subtree 1 did not finish storing within")
+	require.GreaterOrEqual(t, elapsed, deadline)
+	require.Less(t, elapsed, 10*deadline)
+}
