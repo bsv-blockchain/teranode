@@ -99,13 +99,9 @@ func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *test
 	mockUtxoStore.AssertNumberOfCalls(t, "ParentOutputsForValidation", 1)
 }
 
-// Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange guards the extend
-// path against an out-of-range PreviousTxOutIndex. The vout comes from the
-// (untrusted) child transaction; a raw tx that references a real parent but a
-// vout beyond that parent's output count must be rejected as invalid, the
-// verdict the store path gives for NoSuchIndex, rather than panicking on the
-// parent's Outputs[vout] or being reported as a processing error to retry. A nil
-// output slot gets the same verdict.
+// A child spending a vout past the prefetched parent's outputs, or a nil output slot, must
+// get TX_INVALID, the store path's NoSuchIndex verdict, not a panic or a retried
+// processing error.
 func Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange(t *testing.T) {
 	ctx := context.Background()
 
