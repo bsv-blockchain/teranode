@@ -663,6 +663,23 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 		})
 	}
 
+	// setMined needs every record, so the heal writes the unspendable ones quick validation skips.
+	t.Run("with the lock and unspendable records skipped, the heal writes the unspendable record too", func(t *testing.T) {
+		h := newPreBindHarness(t, nil)
+		h.useCheckpointAbove()
+		h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+		f := h.interruptedBlockBuilt(-1, true)
+		h.storedWithoutItsRecords(f, interruptionCuts[0])
+
+		err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+		require.Error(t, err, "precondition: setMined fails on the records the cut run never wrote")
+
+		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
+		h.requireEveryRecordTagged(f)
+	})
+
 	// Each case leaves setMined's failure and then heals the block with a second call where it says.
 	for _, tc := range []struct {
 		name string

@@ -2575,7 +2575,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		for txIdx := txRange[0]; txIdx < txRange[1]; txIdx++ {
 			tx := batch.batchTxs[txIdx]
 
-			if !nets && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
+			if !nets && !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
 				unspendableTxs = append(unspendableTxs, tx)
 				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
 
@@ -2625,7 +2625,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 			lo = hi
 		}
 
-	} else if appliesInParentOrder(ctx) {
+	} else if isHealPass(ctx) {
 		applyErr = u.applyInParentOrder(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
 	} else {
 		applyErr = u.applyList(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
@@ -2691,18 +2691,20 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	return nil
 }
 
-// parentOrderKey marks a context whose pass applies its lists in parent order (applyInParentOrder).
-type parentOrderKey struct{}
+// healPassKey marks a context the heal runs its create-and-spend pass under (withHealPass).
+type healPassKey struct{}
 
-// withParentOrder makes the create-and-spend pass run under ctx apply its lists in parent order.
-func withParentOrder(ctx context.Context) context.Context {
-	return context.WithValue(ctx, parentOrderKey{}, true)
+// withHealPass makes the create-and-spend pass run under ctx apply its lists in parent order
+// (applyInParentOrder) and create every record, unspendable ones included: the heal's block is
+// already stored, and setMined, which follows the heal, needs a record for every transaction.
+func withHealPass(ctx context.Context) context.Context {
+	return context.WithValue(ctx, healPassKey{}, true)
 }
 
-func appliesInParentOrder(ctx context.Context) bool {
-	inOrder, _ := ctx.Value(parentOrderKey{}).(bool)
+func isHealPass(ctx context.Context) bool {
+	heal, _ := ctx.Value(healPassKey{}).(bool)
 
-	return inOrder
+	return heal
 }
 
 // applyInParentOrder applies txs, which are in block order, as a run of lists that each hold no

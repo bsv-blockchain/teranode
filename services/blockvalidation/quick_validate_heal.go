@@ -111,7 +111,7 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 
 	// In parent order, so a kill part way leaves records missing, which brings the heal back, rather
 	// than records whose inputs are unspent, which setMined would pass.
-	if _, err = u.processBlockSubtrees(withParentOrder(ctx), block, u.quickValidateOutpointOnly(block), nil); err != nil {
+	if _, err = u.processBlockSubtrees(withHealPass(ctx), block, u.quickValidateOutpointOnly(block), nil); err != nil {
 		return false, err
 	}
 
