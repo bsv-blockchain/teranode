@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -569,6 +570,9 @@ func TestHandleNodeStatusTopic_EmptyBestBlockHashDoesNotRegisterTip(t *testing.T
 		PeerID:        remotePeerID.String(),
 		BestHeight:    5,
 		BestBlockHash: "",
+		Storage:       "pruned",
+		ClientName:    "new-client",
+		BaseURL:       "https://new.example.com",
 	})
 	require.NoError(t, err)
 
@@ -587,7 +591,22 @@ func TestHandleNodeStatusTopic_EmptyBestBlockHashDoesNotRegisterTip(t *testing.T
 	require.True(t, ok)
 	require.Zero(t, info.Height, "peer must not be registered at an advertised height without a real hash")
 	require.Nil(t, info.BlockHash, "all-zero hash must not be recorded as the peer's tip")
+	require.Equal(t, "pruned", info.Storage, "storage is still recorded")
 	require.Zero(t, banScore(), "node_status telemetry is not scored")
+
+	// A tip stored from an earlier message survives the unverifiable one.
+	knownHash, err := chainhash.NewHashFromStr(testBlockHashHex)
+	require.NoError(t, err)
+	reg.Register(&blockchain.PeerInfo{ID: remotePeerID.String(), Height: 3, BlockHash: knownHash, ClientName: "known-client", DataHubURL: "https://known.example.com"})
+	server.handleNodeStatusTopic(context.Background(), msgBytes, remotePeerID.String())
+	<-server.notificationCh
+
+	info, ok = reg.Get(remotePeerID.String())
+	require.True(t, ok)
+	require.Equal(t, uint32(3), info.Height)
+	require.Equal(t, knownHash, info.BlockHash)
+	require.Equal(t, "known-client", info.ClientName)
+	require.Equal(t, "https://known.example.com", info.DataHubURL)
 }
 
 // Garbage inside a valid message-bus envelope is only ever seen by this

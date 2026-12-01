@@ -1784,9 +1784,9 @@ func (s *Server) handleNodeStatusTopic(ctx context.Context, m []byte, peerID str
 	}
 
 	// Update peer height if provided (but not for our own messages). An
-	// unverifiable tip (missing, short or malformed hash) skips only the
-	// height/hash update: the peer's storage mode and its registry presence
-	// are still recorded below, it just has no known tip.
+	// unverifiable tip (missing, short or malformed hash) skips the addPeer
+	// below, which leaves the stored height, hash, client name and DataHub
+	// URL unchanged.
 	if !isSelf && nodeStatusMessage.BestHeight > 0 && nodeStatusMessage.PeerID != "" {
 		peerID, err := peer.Decode(nodeStatusMessage.PeerID)
 		if err != nil {
