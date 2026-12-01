@@ -14,7 +14,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
-	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -119,13 +118,12 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 			TransactionCount: 1,
 		}
 
-		var opts []blockchainoptions.StoreBlockOption
-		if rows != nil {
-			opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
-		}
-
-		id, _, err := chain.StoreBlock(context.Background(), blk, "", opts...)
+		id, _, err := chain.StoreBlock(context.Background(), blk, "")
 		require.NoError(t, err)
+
+		if rows != nil {
+			require.NoError(t, chain.InsertLaneMapRows(context.Background(), uint32(id), rows)) //nolint:gosec // test block IDs are small
+		}
 
 		return uint32(id), blk.Hash() //nolint:gosec // test block IDs are small
 	}

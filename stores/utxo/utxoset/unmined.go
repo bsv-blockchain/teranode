@@ -176,8 +176,8 @@ SELECT k.txid,
 // pruner names exactly those (PreserveParentsOfOldUnminedTransactions). This is where the
 // answer for them survives.
 //
-// It is one statement for the whole batch, because the pruner hands over every parent of every
-// old unmined transaction at once -- thousands of hashes on a node whose mempool has stalled.
+// It is one statement for the whole call. The pruner calls it with at most utxo.PreserveChunkSize
+// parents at a time, so that statement stays bounded.
 //
 // The hashes are deduplicated first. ON CONFLICT DO UPDATE cannot touch the same row twice in
 // one statement, so a repeated hash is a hard error from postgres rather than a wasted probe.
