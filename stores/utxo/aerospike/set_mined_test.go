@@ -892,3 +892,89 @@ func TestMasterPageDAH(t *testing.T) {
 	require.Equal(t, pageDAH{carry: true, height: height, version: dahVersion{known: true}}, masterPageDAH(true, &height, dahVersion{}))
 	require.Equal(t, pageDAH{carry: true, version: dahVersion{value: 5, known: true}}, masterPageDAH(true, nil, dahVersion{value: 5, known: true}))
 }
+
+// TestPageDAHOps pins how many operations a page write carries: none without carry, one put without
+// a version (a set or a clear), and the two conditional writes with one.
+func TestPageDAHOps(t *testing.T) {
+	require.Empty(t, pageDAH{}.ops())
+	require.Len(t, pageDAH{carry: true, height: 1154}.ops(), 1)
+	require.Len(t, pageDAH{carry: true}.ops(), 1, "an unversioned clear still deletes the DAH")
+	require.Len(t, pageDAH{carry: true, height: 1154, version: dahVersion{value: 2, known: true}}.ops(), 2)
+}
+
+// TestSetMinedResultsCarryPageDAH pins that both result processors put the master's DAH on the
+// lock-clear item of a mine, and only when retention is on, and that a mine makes no separate page write.
+func TestSetMinedResultsCarryPageDAH(t *testing.T) {
+	hash := &chainhash.Hash{0xEE}
+	info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1000}
+	carried := pageDAH{carry: true, height: 1154, version: dahVersion{value: 3, known: true}}
+
+	luaRecord := func(t *testing.T) aerospike.BatchRecordIfc {
+		rec := newFakeBatchWrite(t, hash)
+		rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+			LuaSuccess.String(): map[interface{}]interface{}{
+				"status": "OK", "signal": string(LuaSignalDAHSet), "blockIDs": []interface{}{1},
+				"childCount": 1, "deleteAtHeight": 1154, "dahVer": 3,
+			},
+		}}
+
+		return rec
+	}
+
+	expressionsRecord := func(withVersion bool) func(t *testing.T) aerospike.BatchRecordIfc {
+		return func(t *testing.T) aerospike.BatchRecordIfc {
+			bins := aerospike.BinMap{
+				fields.BlockIDs.String():       []interface{}{1},
+				fields.External.String():       true,
+				fields.TotalExtraRecs.String(): 1,
+				fields.DeleteAtHeight.String(): []interface{}{nil, 1154},
+			}
+			if withVersion {
+				bins[fields.DAHVersion.String()] = 3
+			}
+
+			rec := newFakeBatchWrite(t, hash)
+			rec.BatchRec().Record = &aerospike.Record{Bins: bins}
+
+			return rec
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+		retention   uint32
+		record      func(t *testing.T) aerospike.BatchRecordIfc
+		want        pageDAH
+	}{
+		{name: "lua, retention on", retention: 10, record: luaRecord, want: carried},
+		{name: "lua, retention off", record: luaRecord, want: pageDAH{}},
+		{name: "expressions, version read", expressions: true, retention: 10, record: expressionsRecord(true), want: carried},
+		{name: "expressions, no version read (retention off)", expressions: true, record: expressionsRecord(false), want: pageDAH{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForSetMinedExpressions(t)
+			s.settings.GlobalBlockHeightRetention = tc.retention
+			s.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+				t.Fatal("a mine must make no page write of its own")
+				return nil
+			}
+
+			var (
+				work lockClearWork
+				err  error
+			)
+
+			records := []aerospike.BatchRecordIfc{tc.record(t)}
+			if tc.expressions {
+				_, work, err = s.processBatchResultsForSetMinedExpressions(context.Background(), records, []*chainhash.Hash{hash}, 0, info)
+			} else {
+				_, work, err = s.processBatchResultsForSetMined(context.Background(), records, []*chainhash.Hash{hash}, info)
+			}
+
+			require.NoError(t, err)
+			require.Len(t, work.items, 1)
+			require.Equal(t, tc.want, work.items[0].dah)
+		})
+	}
+}
