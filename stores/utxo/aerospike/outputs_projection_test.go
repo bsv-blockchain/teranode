@@ -3,6 +3,8 @@ package aerospike_test
 import (
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -51,16 +53,9 @@ func TestGetOutputsProjection(t *testing.T) {
 	require.Empty(t, resp.Tx.Inputs, "fields.Outputs must not pull the inputs bin for an inline parent")
 }
 
-// TestGetOutputsProjection_ExternalParent covers the other branch of the same
-// case, and the fields.External dependency the projection depends on.
-//
-// create.go writes the inputs and outputs bins only when a transaction is stored
-// inline, so for an externally-stored parent fields.Outputs must fall back to the
-// full body — which is why fields.Outputs is in the needsFullExternalTx gate and
-// why requesting it pulls in fields.External. If that dependency were ever
-// dropped, external parents would decode zero outputs and every honest spend of
-// a large parent would be rejected for having no output at that index, which is
-// the failure this test exists to catch.
+// TestGetOutputsProjection_ExternalParent: an external parent's fields.Outputs read keeps every
+// spendable output but drops the inputs and an OP_FALSE OP_RETURN payload, which the level prefetch
+// would otherwise hold whole (mainnet block 706,729: 54 GB); fields.Tx still returns the full body.
 func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 	t.Parallel()
 
@@ -74,22 +69,49 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	defer deferFn()
 
-	// More outputs than UtxoBatchSize => multiple records => external.
+	// More outputs than UtxoBatchSize => multiple records => external. Output 0 is a
+	// data carrier, the shape of the Metanet parents that block 706,729 spends.
 	bigTx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+	dataCarrier := bscript.Script(append([]byte{bscript.OpFALSE, bscript.OpRETURN, bscript.OpPUSHDATA2, 0x00, 0x80}, make([]byte, 0x8000)...))
+	bigTx.Outputs = append([]*bt.Output{{Satoshis: 0, LockingScript: &dataCarrier}}, bigTx.Outputs...)
 
 	_, err := store.Create(ctx, bigTx, 0)
 	require.NoError(t, err)
 
-	resp, err := store.Get(ctx, bigTx.TxIDChainHash(), fields.Outputs)
-	require.NoError(t, err)
-	require.NotNil(t, resp.Tx, "an external parent must still resolve its outputs")
-	require.Len(t, resp.Tx.Outputs, len(bigTx.Outputs),
-		"every output must be present, or extension fails for large parents")
+	requireSpendableOutputsOnly := func(t *testing.T, got *bt.Tx) {
+		t.Helper()
+		require.NotNil(t, got, "an external parent must still resolve its outputs")
+		require.Len(t, got.Outputs, len(bigTx.Outputs), "output indexes must line up with the parent's")
+		require.Nil(t, got.Outputs[0], "the OP_FALSE OP_RETURN payload must not be kept")
+		require.Empty(t, got.Inputs, "an outputs-only read must not keep the parent's inputs")
 
-	for i, want := range bigTx.Outputs {
-		require.NotNil(t, resp.Tx.Outputs[i], "output %d must be decoded", i)
-		require.Equal(t, want.Satoshis, resp.Tx.Outputs[i].Satoshis, "output %d satoshis", i)
+		for i, want := range bigTx.Outputs[1:] {
+			require.NotNil(t, got.Outputs[i+1], "output %d must be decoded", i+1)
+			require.Equal(t, want.Satoshis, got.Outputs[i+1].Satoshis, "output %d satoshis", i+1)
+			require.Equal(t, []byte(*want.LockingScript), []byte(*got.Outputs[i+1].LockingScript), "output %d script", i+1)
+		}
 	}
+
+	t.Run("Get", func(t *testing.T) {
+		resp, err := store.Get(ctx, bigTx.TxIDChainHash(), fields.Outputs)
+		require.NoError(t, err)
+		requireSpendableOutputsOnly(t, resp.Tx)
+	})
+
+	t.Run("BatchDecorate with the prefetch fields", func(t *testing.T) {
+		items := []*utxo.UnresolvedMetaData{{Hash: *bigTx.TxIDChainHash()}}
+		require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs))
+		require.NoError(t, items[0].Err)
+		requireSpendableOutputsOnly(t, items[0].Data.Tx)
+	})
+
+	t.Run("fields.Tx keeps the full body", func(t *testing.T) {
+		resp, err := store.Get(ctx, bigTx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.NotNil(t, resp.Tx.Outputs[0])
+		require.Equal(t, []byte(dataCarrier), []byte(*resp.Tx.Outputs[0].LockingScript))
+		require.Len(t, resp.Tx.Inputs, len(bigTx.Inputs))
+	})
 }
 
 // Both requested field orders must retain both projections of an inline parent.

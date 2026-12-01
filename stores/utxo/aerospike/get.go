@@ -882,7 +882,7 @@ NEXT_BATCH_RECORD:
 		if ok && external {
 			if needsFullExternalTx {
 				externalTxFetched++
-				if externalTx, err = s.GetTxFromExternalStore(ctx, items[idx].Hash); err != nil {
+				if externalTx, err = s.readExternalForFields(ctx, items[idx].Hash, items[idx].Fields, bins); err != nil {
 					items[idx].Err = err
 
 					continue // because there was an error reading the transaction from the external store.
@@ -2068,6 +2068,29 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 	}
 
 	return tx, numberOfActiveOutputs, nil
+}
+
+// readExternalForFields reads an external parent for BatchDecorate in the shape the
+// requested fields need. fields.Outputs without fields.Tx or fields.Inputs asks
+// for the parent's outputs only, and its one reader (the subtree-validation parent
+// prefetch) takes a single output per child input. That read gets the outpoint
+// reconstruction: inputs dropped and provably unspendable outputs nil, as
+// ParentOutputsForValidation gives the validator's per-input path. A data
+// carrier's OP_FALSE OP_RETURN payload is then garbage once decoded, instead of
+// being held whole by the prefetch for the rest of the level. Any other field set
+// gets the full transaction.
+func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
+	if slices.Contains(requested, fields.Tx) || slices.Contains(requested, fields.Inputs) {
+		return s.GetTxFromExternalStore(ctx, hash)
+	}
+
+	// The era decides which outputs create left out of the UTXO set. A missing or
+	// unreadable blockHeights bin falls back to post-Genesis, which only ever keeps
+	// an output, never drops a spendable one (see creationHeightFromBlockHeights).
+	blockHeights, _ := processBlockHeights(bins)
+	creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
+
+	return s.GetOutpointsFromExternalStore(ctx, hash, creationHeight)
 }
 
 func (s *Store) GetTxFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash) (*bt.Tx, error) {
