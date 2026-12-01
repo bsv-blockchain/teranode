@@ -810,7 +810,9 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		if err == nil {
 			err = clearErr
 		} else {
-			err = errors.Join(err, clearErr)
+			// The cleanup error goes first: Error() prints at most 20 links, and the
+			// mined batch's own errors are not capped.
+			err = errors.Join(clearErr, err)
 		}
 	}
 
@@ -868,9 +870,10 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					// batch write — including the Locked=false op — is skipped, and the
 					// reads (totalExtraRecs etc.) return nothing, so we know neither the
 					// master's lock state nor the child count. The tx is mined (its
-					// blockID is present) and therefore must be spendable: fully unlock
-					// it (master + all pagination records) via SetLocked, which reads the
-					// child count from the master itself.
+					// blockID is present) and therefore must be spendable: delete
+					// `creating` on every pagination record, then on the master only
+					// if every pagination record was cleared, and fully unlock it via
+					// SetLocked.
 					work.fullUnlock = append(work.fullUnlock, *hash)
 					continue
 				}

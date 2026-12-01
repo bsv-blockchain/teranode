@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,6 +19,19 @@ func TestReorgDifferential_SlowPathMatchesItself(t *testing.T) {
 
 		requireReorgEquivalent(t, cfg, slowReorgPath, slowReorgPath)
 	}
+}
+
+// Two paths that fail the same way agree, but not on a scenario meant to succeed.
+func TestReorgDifferential_ErrorMustMatchTheScenarioIntent(t *testing.T) {
+	failing := func(testing.TB, *reorgScenario) error { return errors.NewProcessingError("boom") }
+
+	require.NotEmpty(t, runReorgDifferential(t, smallScenarioConfig(), failing, failing), "a matching error on a scenario meant to succeed")
+
+	cfg := smallScenarioConfig()
+	cfg.expectErr = true
+
+	require.Empty(t, runReorgDifferential(t, cfg, failing, failing))
+	require.NotEmpty(t, runReorgDifferential(t, cfg, slowReorgPath, slowReorgPath), "a success on a scenario meant to fail")
 }
 
 func TestReorgDifferential_ReportsEachDifference(t *testing.T) {
