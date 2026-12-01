@@ -415,16 +415,18 @@ A breaker MUST always be able to return to closed.
 
 ### Quick Validation Contract (`BV-QUICK-NNN`)
 
-**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition):
+**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition, and the unfinished case below does not need it):
 
-- `blockvalidation_catchup_allow_quick_validation` is `true`;
+- `blockvalidation_catchup_allow_quick_validation` is `true`, except in the unfinished case below;
 - fork depth is 0;
 - at least one checkpoint was hash-matched against the fetched header run in this catchup;
 - the block's height is ≤ the highest checkpoint height matched in this catchup.
 
-**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
+The unfinished case: with the setting `false`, catchup still matches the checkpoints, and a block whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL then be finished by quick validation when the other three conditions hold. If Block Assembly is not ready for it, the refusal SHALL be returned and the block retried; it MUST NOT fall back to full validation as BV-QUICK-002 allows for other blocks.
 
-**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions):
+**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account, except when the block's ID reservation is held: the store then refuses full validation, and the catchup SHALL end with that refusal as a LOCAL error and retry the block. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
+
+**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions; BV-QUICK-004a is the one other exception):
 
 - `blockvalidation_legacy_unified_below_checkpoint` is `true`;
 - `blockvalidation_outpoint_only_below_checkpoint` is `true`;
@@ -434,6 +436,8 @@ A breaker MUST always be able to return to closed.
 - `header_proven` is `true`.
 
 **BV-QUICK-004.** A legacy block that meets every condition of BV-QUICK-003 except `header_proven` MUST take full validation, except on the netted route, where it MUST be refused with a LOCAL `ERR_SERVICE_ERROR` (retry once the header proof arrives) and never fully validated (BV-QUICK-032).
+
+**BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting and store conditions of BV-QUICK-003 say. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
 
 **BV-QUICK-005.** A legacy block meeting the setting, store and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
 
@@ -463,7 +467,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-018.** A UTXO-store call already started MUST NOT be abandoned mid-call because of a sibling failure or shutdown. No new store call may start after cancellation.
 
-**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height as on the longest chain, which clears an unmined mark full validation left on them, and nothing is created twice. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps every existing transaction with the new ID. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
+**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height as on the longest chain, which clears an unmined mark full validation left on them, and nothing is created twice. A skipped record with no spendable outputs (BV-QUICK-023) is restamped only in a batch that found a listed record already written. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps the existing transactions with the new ID, as above. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
 
 **BV-QUICK-020.** A quick-validated block SHALL be added to the Blockchain store with `subtrees_set` and `mined_set` true and its assigned ID in a single insert. It MUST NOT emit a separate `BlockSubtreesSet` notification.
 
@@ -1157,6 +1161,7 @@ flowchart TD
 - `unified_route_server_test.go`, `Server_unified_route_test.go`, `checkpoint_boundary_test.go` (`TestOperatorOverrideFence`): BV-QUICK-003 through BV-QUICK-006
 - `quick_validate_prebind_test.go`, `quick_validate_list_test.go` (`TestBatchList_ReplayStampsAndCreatesNothingTwice`, `TestBatchList_CancelStopsTheBackoff`, `TestBatchList_CallBoundExpiryIsARetryNotAVerdict`): BV-QUICK-009, BV-QUICK-019, BV-QUICK-018
 - `TestCheckSecretMiningWorkGating`, `TestQuickValidationBoundToActuallyVerifiedCheckpoint`: BV-CATCHUP-012, BV-QUICK-001
+- `TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff`, `TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock`: BV-QUICK-001 with the setting off
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
 
