@@ -1239,6 +1239,10 @@ RETURNING id
 	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
 }
 
+// reservationCheckLockWait bounds refuseUnfinishedQuickValidation's wait on a reservation row
+// another session holds locked, as laneMapRowsLockTimeout bounds the lane rows' insert.
+const reservationCheckLockWait = 2 * time.Second
+
 // refuseUnfinishedQuickValidation refuses a block stored without an id while a reservation for its
 // hash is visible and the block is not stored. The reservation may be one quick validation took, or
 // one the blockchain AssignBlockID RPC took for any hash it was sent. Quick validation writes every
@@ -1262,8 +1266,12 @@ func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *ch
 	if !reserved {
 		// An UPDATE that changes nothing, so the check costs what the delete it replaces cost: one
 		// statement that reads no row back. It counts the durable reservation, which outlives the
-		// in-memory one across a restart.
-		res, err := s.db.ExecContext(ctx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, blockHash[:])
+		// in-memory one across a restart. StoreBlock holds slowPathMu here, so a wait on a row
+		// another session holds locked is bounded: the store fails and is retried instead.
+		checkCtx, cancel := context.WithTimeout(ctx, reservationCheckLockWait)
+		res, err := s.db.ExecContext(checkCtx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, blockHash[:])
+
+		cancel()
 		if err != nil {
 			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
 		}

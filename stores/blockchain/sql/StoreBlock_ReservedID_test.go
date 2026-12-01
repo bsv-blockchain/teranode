@@ -328,6 +328,28 @@ func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testin
 			require.NoError(t, err)
 			require.False(t, ok, "the sweep reclaims the reservation beside the stored block")
 		}},
+		{"a reservation row another session holds locked fails the store within the bound, refusing nothing", func(t *testing.T, ctx context.Context, s *SQL) {
+			if s.engine != util.Postgres {
+				t.Skip("a row lock another session holds is Postgres's")
+			}
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+			s.blockIDReservations.DeleteAll() // only the durable reservation, so the check reads its row
+
+			holder, err := s.db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = holder.Rollback() })
+
+			_, err = holder.ExecContext(ctx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, block1.Hash()[:])
+			require.NoError(t, err)
+
+			start := time.Now()
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			require.Less(t, time.Since(start), 30*time.Second, "the check must not wait on the lock for as long as the caller's context")
+		}},
 		{"at the checkpoint's own height, the reservation refuses the no-id store", func(t *testing.T, ctx context.Context, s *SQL) {
 			withCheckpointAt(s, int32(block1.Height)) //nolint:gosec
 
