@@ -239,7 +239,7 @@ func _initPrometheusMetrics() {
 			Subsystem: "subtreeprocessor",
 			Name:      "reorg_phase_seconds",
 			Help:      "Wall time of each phase of a fork reorg (op=reorgBlocks) or reset (op=reset)",
-			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 19),
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 25),
 		},
 		[]string{"op", "phase"},
 	)

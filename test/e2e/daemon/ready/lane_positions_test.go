@@ -124,8 +124,8 @@ func TestLanePositionsOnNewRecordsUtxoset(t *testing.T) {
 // runLanePositionsScenario checks what the records carry: a transaction validated by the node gets a
 // lane position, a second process creating records against the same blockchain service gets a
 // different lane, and after a restart the node takes a lease again and its records still carry
-// positions. The restarted node lands on another lane, so this does not check that positions keep
-// rising within one lane; the lane hand-out tests in stores/blockchain/sql do.
+// positions. The node runs every service in one process, so its release at the stop goes out, and
+// the restarted node continues its lane right after the last position the old run took.
 func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func() *daemon.TestDaemon) {
 	t.Helper()
 
@@ -193,9 +193,8 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	require.NoError(t, err)
 
 	alloc := lane.NewAllocator(td.BlockchainClient, "second-process@test", lane.Timings{
-		Renew:         td.Settings.BlockChain.LaneLeaseRenewInterval,
-		Stop:          td.Settings.BlockChain.LaneLeaseStopAfter,
-		GrantDuration: td.Settings.BlockChain.LaneGrantDuration,
+		Renew: td.Settings.BlockChain.LaneLeaseRenewInterval,
+		Stop:  td.Settings.BlockChain.LaneLeaseStopAfter,
 	}, td.Logger)
 	defer func() { require.NoError(t, alloc.Close()) }()
 
@@ -233,6 +232,21 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 	}, 10*time.Second, 200*time.Millisecond)
 
 	afterLane, afterPos := lane.Unpack(lanePosition(td, tx1))
+
+	// The stop released the lease with a handover, and the new lease took the same lane right after.
+	var lastTaken, newFirst int64
+
+	db := td.BlockchainStore.GetDB()
+	require.NoError(t, db.QueryRowContext(td.Ctx,
+		`SELECT settles_last_taken FROM lane_close WHERE lane = $1 AND kind = 'clean' AND settles_first IS NULL AND settles_last_taken IS NOT NULL`,
+		int(firstLane)).Scan(&lastTaken), "the stop released the node's lease with its last taken")
+	require.NoError(t, db.QueryRowContext(td.Ctx,
+		`SELECT h.first FROM lane_handout h JOIN lane_lease l ON l.lane = h.lane AND l.lease_id = h.lease_id WHERE h.lane = $1 ORDER BY h.first LIMIT 1`,
+		int(firstLane)).Scan(&newFirst), "the restarted node holds the same lane")
+	require.GreaterOrEqual(t, lastTaken, int64(firstPos))
+	require.Equal(t, lastTaken+1, newFirst, "the new lease starts right after the old one's last taken")
+	require.Equal(t, firstLane, afterLane, "the restarted node's records are on its old lane")
+	require.GreaterOrEqual(t, afterPos, uint64(newFirst))
 
 	// Every record this run created carries a position, in a lane a lease can hold: never the
 	// coinbase lane 254 or the backfill lane 255. That includes the coinbases the node mined.
