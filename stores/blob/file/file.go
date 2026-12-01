@@ -1114,8 +1114,9 @@ func (s *File) constructFilename(key []byte, fileType fileformat.FileType, opts 
 	}
 
 	// Use background context since SetFromReader might be cancelled but we still want the
-	// deletion to be scheduled. No lock is held here.
-	if err := s.scheduleDAH(context.Background(), key, fileType, merged, false); err != nil {
+	// deletion to be scheduled. No lock is held here. A subtree file keeps a deletion already due
+	// later, such as a failed setMined attempt's extension, in the same scheduler call.
+	if err := s.scheduleDAH(context.Background(), key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return "", err
 	}
 
@@ -1175,6 +1176,8 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 	return nil
 }
 
+// preserveSubtreeDAH reports whether a write of this subtree file with a finite delete-at-height
+// must keep a deletion already due later: the files a failed setMined attempt extends.
 func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) bool {
 	if merged.DAH == 0 && merged.BlockHeightRetention == 0 {
 		return false
@@ -1190,11 +1193,11 @@ func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) b
 
 // publishFilename is the name a streamed write publishes under. A plain write schedules its
 // delete-at-height here, before the publish, as constructFilename always has. An exclusive
-// publish (options.WithExclusivePublish) and a finite-DAH subtree write instead schedule
-// under the blob's key lock in publish. This lets the former avoid replacing the winner's
-// deletion and the latter preserve a later retention extension.
+// publish (options.WithExclusivePublish) does not: publish schedules it under the blob's key
+// lock, once it has found the name free, so a writer that loses the publish never replaces the
+// winner's delete-at-height with its own.
 func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged *options.Options, opts []options.FileOption) (string, error) {
-	if merged.ExclusivePublish || preserveSubtreeDAH(fileType, merged) {
+	if merged.ExclusivePublish {
 		return s.filenameFor(key, fileType, merged)
 	}
 
@@ -1202,8 +1205,8 @@ func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged 
 }
 
 // publish gives a finished temporary file its final name, the last step of SetFromReader and of
-// a pending file's Commit, so the two publish a blob identically. A plain write outside the
-// subtree preservation path scheduled its delete-at-height in publishFilename.
+// a pending file's Commit, so the two publish a blob identically. A plain write's
+// delete-at-height was scheduled in publishFilename, and this only publishes.
 //
 // An exclusive publish holds the blob's key lock (blobKeyLocks) across three steps: it checks
 // the name is free, schedules the blob's delete-at-height, and publishes. SetDAH takes the same
@@ -1214,8 +1217,8 @@ func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged 
 // a failed schedule had to remove a blob that was already visible, which another writer could
 // have adopted; a failed schedule now leaves nothing published.
 //
-// What the lock does not cover: a plain write outside the subtree preservation path takes no
-// lock, so if one publishes between the check and the link, the link is refused and its schedule
+// What the lock does not cover: a plain write of the same name takes no lock, so if one
+// publishes between the check and the link, the link is refused and this writer's schedule
 // has replaced the plain write's. A publish that fails after its schedule (a link error other
 // than the name being taken, or a checksum sidecar that cannot be written) leaves a
 // delete-at-height for a blob that is not there; the next writer of the name schedules its own.
@@ -1224,8 +1227,7 @@ func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged 
 // keyLockedSchedulerTimeout, so a scheduler call that hangs holds the key, and the write permits
 // of the callers waiting on it, for that long and no longer.
 func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.FileType, tmpFilename, filename string, merged *options.Options, hasher hash.Hash) error {
-	preserveLater := preserveSubtreeDAH(fileType, merged)
-	if !merged.ExclusivePublish && !preserveLater {
+	if !merged.ExclusivePublish {
 		return s.publishTempFile(tmpFilename, filename, merged, hasher)
 	}
 
@@ -1238,10 +1240,8 @@ func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.File
 	// Under the lock this check decides between exclusive publishers, so a writer that loses
 	// schedules nothing. The link in publishTempFile stays the authority against anything
 	// else that writes the name.
-	if merged.ExclusivePublish {
-		if err := s.errorOnOverwrite(filename, merged); err != nil {
-			return err
-		}
+	if err := s.errorOnOverwrite(filename, merged); err != nil {
+		return err
 	}
 
 	// Detached from ctx as the plain path's schedule is, so a cancelled write that got this far
@@ -1249,7 +1249,7 @@ func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.File
 	scheduleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLockedSchedulerTimeout)
 	defer cancel()
 
-	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged, preserveLater); err != nil {
+	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return err
 	}
 
