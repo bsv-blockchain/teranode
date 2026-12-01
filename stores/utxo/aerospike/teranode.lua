@@ -985,7 +985,8 @@ function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blo
 
         -- Report the master's deleteAtHeight and its version on every mine, not only on a DAH
         -- signal. With retention on, the client copies them to the extra records in the lock-clear
-        -- write, so a copy that failed is repaired by a later mine, a repeat of the same block included.
+        -- write, so an extra record a failed copy left at an older version is updated by a later
+        -- mine, a repeat of the same block included.
         if rec[BIN_EXTERNAL] then
             reportPageState(response, rec)
         end

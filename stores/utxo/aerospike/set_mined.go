@@ -548,8 +548,10 @@ type lockClearItem struct {
 
 // pageDAH is the master's delete-at height that the lock-clear write also copies to each extra
 // record, with retention on. When the mine's reply or read gives the master's current DAH and
-// version, the copy updates each extra record that holds no version or an older one, so a copy that
-// failed is repaired by the next such mine of the transaction, a repeat of the same block included.
+// version, the copy updates each extra record that holds no version or an older one. A copy that
+// failed leaves the record at its older version, so the next such mine of the transaction, a repeat
+// of the same block included, repairs it. A record already at the master's version is left alone
+// (see ops).
 type pageDAH struct {
 	carry   bool   // write the DAH at all; false leaves the extra records' DAH as it is
 	height  uint32 // 0 clears the DAH

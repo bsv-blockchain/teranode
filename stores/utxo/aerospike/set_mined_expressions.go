@@ -528,7 +528,7 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //     master's version, does not use this follow-up. With retention on, it copies the master's DAH
 //     in the lock-clear write the mine makes to the pages (see pageDAH), so a failed copy fails
 //     setMined and the next such mine with retention on, a retry of the same block included,
-//     repairs it.
+//     repairs the page it left at an older version.
 //   - a setMined unmine (Lua), a Lua-path mine whose reply has no version (a native-op server) and
 //     spend (expressions): only LOG at Error, COUNT and RETURN
 //     the error (setMined returns it, spend increments prometheusUtxoMapErrors as its spends are
