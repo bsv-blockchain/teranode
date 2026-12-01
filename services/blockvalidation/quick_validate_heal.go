@@ -76,7 +76,8 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		return false, err
 	}
 
-	if meta.Invalid || !u.quickValidationMayHaveRun(block) {
+	// An invalid block is never on the main chain, so the main-chain check below refuses it.
+	if !u.quickValidationMayHaveRun(block) {
 		return false, nil
 	}
 
@@ -149,9 +150,10 @@ func (u *BlockValidation) quickValidationMayHaveRun(block *model.Block) bool {
 		return true
 	}
 
+	// The override counts only with its hash, as catch-up and the blockchain store read it.
 	override := u.settings.BlockValidation.CatchupCheckpointHeight
 
-	return override > 0 && block.Height <= uint32(override)
+	return u.settings.BlockValidation.CatchupCheckpointHash != "" && override > 0 && block.Height <= uint32(override)
 }
 
 // recordsMayBePruned reports whether a record of block may have been deleted by the pruner. A

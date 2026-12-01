@@ -34,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -1679,12 +1680,14 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 		ids        []bool
 		wantHealed bool
 		wantErr    bool
+		// wantNoHeal requires the error to come before the heal reads the block.
+		wantNoHeal bool
 	}{
 		{name: "an id a stored block holds starts no heal", ids: []bool{true}},
 		{name: "a stored id is passed over, and an unstored one after it heals", ids: []bool{true, false}, wantHealed: true},
 		{name: "a failed lookup is returned", chain: func(chain blockchain.ClientI) blockchain.ClientI {
 			return &faultyChain{ClientI: chain, blockByIDErr: errors.NewServiceError("lookup failed")}
-		}, ids: []bool{false}, wantErr: true},
+		}, ids: []bool{false}, wantErr: true, wantNoHeal: true},
 		{name: "a failed heal is returned", chain: func(chain blockchain.ClientI) blockchain.ClientI {
 			return &faultyChain{ClientI: chain, getBlockErr: errors.NewServiceError("block unreadable")}
 		}, ids: []bool{false}, wantErr: true},
@@ -1715,6 +1718,11 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 			err = h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
 			if tc.wantErr {
 				require.Error(t, err)
+
+				if tc.wantNoHeal {
+					require.Zero(t, h.bv.blockchainClient.(*faultyChain).getBlocks.Load(), "the heal must not run after a failed lookup")
+				}
+
 				return
 			}
 
@@ -2163,4 +2171,60 @@ func spendFromEveryRecord(h *preBindHarness, wide *bt.Tx, height uint32) error {
 	_, err := h.utxoStore.Spend(h.ctx, spender, height)
 
 	return err
+}
+
+// The heal counts catch-up's checkpoint override only with its hash, as catch-up and the blockchain
+// store do.
+func TestQuickValidationMayHaveRun(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		height         uint32
+		overrideHeight int32
+		overrideHash   string
+		want           bool
+	}{
+		{name: "at the highest checkpoint", height: 1000, want: true},
+		{name: "above it with no override", height: 1001},
+		{name: "under the override with its hash", height: 1500, overrideHeight: 2000, overrideHash: "00", want: true},
+		{name: "under the override without its hash", height: 1500, overrideHeight: 2000},
+		{name: "above the override", height: 2001, overrideHeight: 2000, overrideHash: "00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}}
+			tSettings.BlockValidation.CatchupCheckpointHeight = tc.overrideHeight
+			tSettings.BlockValidation.CatchupCheckpointHash = tc.overrideHash
+
+			bv := &BlockValidation{settings: tSettings}
+			require.Equal(t, tc.want, bv.quickValidationMayHaveRun(&model.Block{Height: tc.height}))
+		})
+	}
+}
+
+// A lookup that fails says nothing about whether a block holds the id, so the heal's cleanup returns
+// the failure and leaves the id on the records.
+func TestDropUnstoredIDs_FailedLookupKeepsTheID(t *testing.T) {
+	h := newPreBindHarness(t, nil)
+	h.useCheckpointAbove()
+
+	f := h.interruptedBlock()
+	h.storedWithoutItsRecords(f, interruptionCuts[2])
+
+	stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+	require.NoError(t, err)
+
+	otherID := meta.ID + 1000
+	require.NoError(t, h.bv.setBlockIDOn(h.ctx, stored, otherID, existing, false))
+
+	h.bv.blockchainClient = &faultyChain{ClientI: h.bv.blockchainClient, blockByIDErr: errors.NewServiceError("lookup failed")}
+
+	err = h.bv.dropUnstoredIDs(h.ctx, stored, meta.ID, meta.ID+2000, existing, map[uint32]map[int][]*chainhash.Hash{otherID: existing})
+	require.Error(t, err)
+	require.Contains(t, h.unstoredIDsOn(f), otherID, "the id stays on the records")
 }

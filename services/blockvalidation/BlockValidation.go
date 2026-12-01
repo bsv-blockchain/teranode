@@ -1988,6 +1988,8 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		u.logger.Warnf("[setTxMined][%s] failed closing subtrees after setting mined: %v", block.Hash().String(), releaseErr)
 	}
 
+	// Unmarking runs only for an invalid block, which the heal refuses as off the main chain, so
+	// skipping it here saves only the lookups.
 	if len(unsetMined) == 0 || !unsetMined[0] {
 		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
 			return err
