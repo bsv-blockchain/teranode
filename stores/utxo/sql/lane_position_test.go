@@ -506,9 +506,13 @@ func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 
 	laneColumnMigrationLimit = time.Second
 
-	store, err := New(context.Background(), ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
+	// An open that waits on the held locks fails here at the deadline, rather than hanging the run.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	store, err := New(ctx, ulogger.TestLogger{}, lanePositionSettings(t), dbURL)
 	require.NoError(t, err)
-	require.NoError(t, store.PrepareLaneSchema(context.Background()))
+	require.NoError(t, store.PrepareLaneSchema(ctx))
 }
 
 // On a current schema with conflict_owner or recovery dropped, opening the store bounds its wait for
