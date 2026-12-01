@@ -348,6 +348,63 @@ func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
 	}
 }
 
+// The remainder pass reports the exact index of the last node the block mined, counted across the
+// subtrees in order and across the lookup chunks of a large subtree.
+func TestProcessRemainderTxHashes_ReportsTheExactLastHitPosition(t *testing.T) {
+	tests := []struct {
+		name     string
+		sizes    []int
+		hits     [][2]int // subtree, index in the subtree
+		wantLast int
+	}{
+		{"no hit", []int{64, 64}, nil, -1},
+		{"first subtree", []int{64, 64}, [][2]int{{0, 5}}, 5},
+		{"later subtree adds the nodes before it", []int{64, 64}, [][2]int{{0, 5}, {1, 10}}, 64 + 10},
+		{"later lookup chunk of a large subtree", []int{64, 32768}, [][2]int{{1, 3}, {1, 20_000}}, 64 + 20_000},
+		{"last hit is not the last subtree", []int{64, 64, 64}, [][2]int{{0, 1}, {1, 60}}, 64 + 60},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp := newRemainderFanOutProcessor(t)
+			logger := &phaseLogger{}
+			stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+
+			chained := make([]*subtreepkg.Subtree, len(tt.sizes))
+			mined := NewSortedHashSet(len(tt.hits))
+			source := NewSplitTxInpointsMap(16)
+
+			for s, size := range tt.sizes {
+				st, err := subtreepkg.NewTreeByLeafCount(size)
+				require.NoError(t, err)
+
+				for i := 0; i < size; i++ {
+					h := chainhash.HashH([]byte(fmt.Sprintf("last-hit-%d-%d", s, i)))
+					require.NoError(t, st.AddNode(h, 1, 1))
+					source.Set(h, &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{{1}}})
+
+					for _, hit := range tt.hits {
+						if hit == [2]int{s, i} {
+							require.NoError(t, mined.Put(h))
+						}
+					}
+				}
+
+				chained[s] = st
+			}
+
+			require.NoError(t, mined.Freeze(1))
+			require.NoError(t, stp.processRemainderTxHashes(t.Context(), chained, mined, nil, nil, source, true))
+
+			stp.phases.finish(false)
+
+			summary := logger.summary("reorgBlocks")
+			require.Equal(t, []int{tt.wantLast}, countsNamed(summary, "last_hit_position"))
+			require.Equal(t, []int{len(tt.hits)}, countsNamed(summary, "hits"))
+		})
+	}
+}
+
 // A step that flags nothing reports -1.
 func TestReorgBlocks_LastHitPositionIsMinusOneWithoutHits(t *testing.T) {
 	cfg := smallScenarioConfig()
