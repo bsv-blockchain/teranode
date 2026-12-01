@@ -926,6 +926,11 @@ func TestHTTPBlobServer_ExtendOnlySetDAH(t *testing.T) {
 	require.True(t, store.extendOnly)
 	require.False(t, lastQuery.Has("dah"), "an older server must not find a dah to set")
 
+	// Not even when a delete-at option rides along, which the query would otherwise carry as dah.
+	require.NoError(t, client.SetDAH(ctx, []byte("foo"), fileformat.FileTypeTesting, 650, options.WithExtendOnly(), options.WithDeleteAt(100)))
+	require.Equal(t, uint32(650), store.dah)
+	require.False(t, lastQuery.Has("dah"), "an older server must not find a dah to set")
+
 	require.NoError(t, client.SetDAH(ctx, []byte("foo"), fileformat.FileTypeTesting, 700))
 	require.Equal(t, uint32(700), store.dah)
 	require.False(t, store.extendOnly, "a plain SetDAH stays plain")
