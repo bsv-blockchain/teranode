@@ -1,13 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index de135ef35..32538e308 100644
+index 6698ea9825..62015e3ad0 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -363,13 +363,13 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) *forkPrepar
+@@ -368,13 +368,13 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) *forkPrepar
  	case <-taken.done:
  	default:
  		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
- 		// for, which is short because the reads stop with their context, so its partial set is
- 		// garbage before the rebuild starts and not a second set alive beside it.
+ 		// for, so its partial set is garbage before the rebuild starts and not a second set alive beside
+ 		// it. Subtree jobs queued before the cancel still call the store, and a freeze under way runs on.
  		taken.cancel()
 -		<-taken.done
 +		_ = taken // mutant: the build is not waited for
