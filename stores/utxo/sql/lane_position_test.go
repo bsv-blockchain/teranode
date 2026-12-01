@@ -460,13 +460,9 @@ func TestConflictingCreateOnTheSingleCTEPathLinksItsParent(t *testing.T) {
 	require.Equal(t, 1, links, "the parent links to its conflicting child")
 }
 
-// Once the lane columns exist, opening the store asks for no ACCESS EXCLUSIVE lock on outputs:
-// the catalog check skips the ALTER of spending_lane_position. A transaction that has only read
-// outputs holds ACCESS SHARE, which conflicts with ACCESS EXCLUSIVE alone. Without the check, the
-// ALTER ... IF NOT EXISTS would still queue for ACCESS EXCLUSIVE before finding the column, time
-// out after 200ms each try, and the open would fail at the one-second limit. (transactions is not
-// held here: an older migration's ALTER of conflict_owner takes it at every open, with no timeout.)
-func TestLaneColumnsOnACurrentSchemaTakeNoOutputsLock(t *testing.T) {
+// On a current schema, opening the store asks for no ACCESS EXCLUSIVE lock on outputs, transactions
+// or conflict_intents, so a transaction that has only read them (ACCESS SHARE) cannot stall the open.
+func TestAddedColumnsOnACurrentSchemaTakeNoTableLock(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -491,8 +487,10 @@ func TestLaneColumnsOnACurrentSchemaTakeNoOutputsLock(t *testing.T) {
 
 	defer func() { _ = holder.Rollback() }()
 
-	_, err = holder.Exec(`SELECT count(*) FROM outputs`)
-	require.NoError(t, err)
+	for _, table := range []string{"outputs", "transactions", "conflict_intents"} {
+		_, err = holder.Exec(`SELECT count(*) FROM ` + table)
+		require.NoError(t, err)
+	}
 
 	saved := laneColumnMigrationLimit
 	t.Cleanup(func() { laneColumnMigrationLimit = saved })

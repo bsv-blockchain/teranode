@@ -6669,6 +6669,14 @@ var sqlLaneColumns = []sqlLaneColumn{
 // recorded in spending_data, which the replay check reads.
 var spendingHeightColumn = sqlLaneColumn{"outputs", "spending_height", "INTEGER", "INTEGER"}
 
+// conflictOwnerColumn is transactions.conflict_owner and conflictRecoveryColumn is
+// conflict_intents.recovery. They are added like the lane columns, so an open on a current schema
+// takes no lock on either table.
+var (
+	conflictOwnerColumn    = sqlLaneColumn{"transactions", "conflict_owner", "BYTEA", "BLOB"}
+	conflictRecoveryColumn = sqlLaneColumn{"conflict_intents", "recovery", "BYTEA", "BLOB"}
+)
+
 // addLaneColumnSQL adds one lane column when it is missing. The catalog check skips the lock on a
 // current schema; IF NOT EXISTS makes a second process that passed the check at the same moment a
 // no-op instead of a duplicate-column error. lock_timeout bounds the wait for the
@@ -7048,11 +7056,14 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create conflict_intents table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS conflict_owner BYTEA`); err != nil {
-		return err
+	if err := addLaneColumn(db, conflictOwnerColumn, migrationDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add conflict_owner column to transactions table", err)
 	}
-	if _, err := db.Exec(`ALTER TABLE conflict_intents ADD COLUMN IF NOT EXISTS recovery BYTEA`); err != nil {
-		return errors.NewStorageError("could not add conflict recovery column", err)
+
+	if err := addLaneColumn(db, conflictRecoveryColumn, migrationDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add recovery column to conflict_intents table", err)
 	}
 
 	// px_transactions_conflicting is not created here: New builds it in the
