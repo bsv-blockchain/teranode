@@ -152,6 +152,16 @@ func TestExtendBlobDeletion(t *testing.T) {
 			require.True(t, extended)
 			requireDeleteAtHeight(t, ctx, s, id, 800)
 
+			// A keep-later schedule, as a subtree overwrite sends, keeps the later height in the same
+			// statement, and replaces an earlier one.
+			_, err = s.ScheduleBlobDeletion(ctx, &ScheduleRequest{BlobKey: req.BlobKey, FileType: req.FileType, StoreType: req.StoreType, DeleteAtHeight: 300, KeepLater: true})
+			require.NoError(t, err)
+			requireDeleteAtHeight(t, ctx, s, id, 800)
+
+			_, err = s.ScheduleBlobDeletion(ctx, &ScheduleRequest{BlobKey: req.BlobKey, FileType: req.FileType, StoreType: req.StoreType, DeleteAtHeight: 850, KeepLater: true})
+			require.NoError(t, err)
+			requireDeleteAtHeight(t, ctx, s, id, 850)
+
 			// A blob made permanent has no deletion, and an extension does not schedule one.
 			require.NoError(t, s.CancelBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType))
 

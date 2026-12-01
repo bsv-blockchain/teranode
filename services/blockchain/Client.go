@@ -2550,11 +2550,23 @@ func (c *Client) GetBlocksNotPersisted(ctx context.Context, limit int) ([]*model
 
 // ScheduleBlobDeletion schedules a blob for deletion at a specific block height.
 func (c *Client) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, false)
+}
+
+// ScheduleBlobDeletionKeepingLater schedules a blob's deletion at deleteAtHeight, or keeps an
+// existing one that is due later, in one store statement. A blockchain service that predates it
+// replaces the height, as ScheduleBlobDeletion does.
+func (c *Client) ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, true)
+}
+
+func (c *Client) scheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32, keepLater bool) (int64, bool, error) {
 	resp, err := c.client.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{
 		BlobKey:        blobKey,
 		FileType:       fileType,
 		StoreType:      int32(storeType),
 		DeleteAtHeight: deleteAtHeight,
+		KeepLater:      keepLater,
 	})
 	if err != nil {
 		return 0, false, errors.UnwrapGRPC(err)

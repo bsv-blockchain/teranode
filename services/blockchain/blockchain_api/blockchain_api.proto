@@ -1135,6 +1135,9 @@ message ScheduleBlobDeletionRequest {
   string file_type = 2;
   int32 store_type = 3;
   uint32 delete_at_height = 4;
+  // keep_later keeps an existing deletion that is due later than delete_at_height. A service that
+  // predates it ignores it and replaces the height.
+  bool keep_later = 5;
 }
 
 message ScheduleBlobDeletionResponse {

@@ -6596,8 +6596,11 @@ type ScheduleBlobDeletionRequest struct {
 	FileType       string                 `protobuf:"bytes,2,opt,name=file_type,json=fileType,proto3" json:"file_type,omitempty"`
 	StoreType      int32                  `protobuf:"varint,3,opt,name=store_type,json=storeType,proto3" json:"store_type,omitempty"`
 	DeleteAtHeight uint32                 `protobuf:"varint,4,opt,name=delete_at_height,json=deleteAtHeight,proto3" json:"delete_at_height,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// keep_later keeps an existing deletion that is due later than delete_at_height. A service that
+	// predates it ignores it and replaces the height.
+	KeepLater     bool `protobuf:"varint,5,opt,name=keep_later,json=keepLater,proto3" json:"keep_later,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ScheduleBlobDeletionRequest) Reset() {
@@ -6656,6 +6659,13 @@ func (x *ScheduleBlobDeletionRequest) GetDeleteAtHeight() uint32 {
 		return x.DeleteAtHeight
 	}
 	return 0
+}
+
+func (x *ScheduleBlobDeletionRequest) GetKeepLater() bool {
+	if x != nil {
+		return x.KeepLater
+	}
+	return false
 }
 
 type ScheduleBlobDeletionResponse struct {
@@ -8687,13 +8697,15 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\"@\n" +
 	"\x1dGetBlocksNotPersistedResponse\x12\x1f\n" +
 	"\vblock_bytes\x18\x01 \x03(\fR\n" +
-	"blockBytes\"\x9e\x01\n" +
+	"blockBytes\"\xbd\x01\n" +
 	"\x1bScheduleBlobDeletionRequest\x12\x19\n" +
 	"\bblob_key\x18\x01 \x01(\fR\ablobKey\x12\x1b\n" +
 	"\tfile_type\x18\x02 \x01(\tR\bfileType\x12\x1d\n" +
 	"\n" +
 	"store_type\x18\x03 \x01(\x05R\tstoreType\x12(\n" +
-	"\x10delete_at_height\x18\x04 \x01(\rR\x0edeleteAtHeight\"w\n" +
+	"\x10delete_at_height\x18\x04 \x01(\rR\x0edeleteAtHeight\x12\x1d\n" +
+	"\n" +
+	"keep_later\x18\x05 \x01(\bR\tkeepLater\"w\n" +
 	"\x1cScheduleBlobDeletionResponse\x12\x1f\n" +
 	"\vdeletion_id\x18\x01 \x01(\x03R\n" +
 	"deletionId\x12\x1c\n" +

@@ -34,6 +34,12 @@ func (s sqlDeletionScheduler) CancelBlobDeletion(ctx context.Context, key []byte
 	return true, s.store.CancelBlobDeletion(ctx, key, fileType, int32(storeType))
 }
 
+func (s sqlDeletionScheduler) ScheduleBlobDeletionKeepingLater(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (int64, bool, error) {
+	id, err := s.store.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: key, FileType: fileType, StoreType: int32(storeType), DeleteAtHeight: dah, KeepLater: true})
+
+	return id, err == nil, err
+}
+
 func (s sqlDeletionScheduler) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {
 	return s.store.ExtendBlobDeletion(ctx, key, fileType, int32(storeType), dah)
 }

@@ -1135,8 +1135,8 @@ func (s *File) filenameFor(key []byte, fileType fileformat.FileType, merged *opt
 }
 
 // scheduleDAH schedules the blob's deletion at its delete-at-height, when merged gives one, with
-// ctx on the scheduler call. A subtree overwrite preserves a later scheduled height when the
-// scheduler supports extensions.
+// ctx on the scheduler call. With preserveLater, a scheduler that can keeps a deletion already due
+// later, in the same call; one that cannot replaces it, as before.
 func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.FileType, merged *options.Options, preserveLater bool) error {
 	// Skip DAH functionality entirely if disabled for this store
 	// Lifecycle is managed externally (e.g., by Aerospike pruner)
@@ -1158,14 +1158,12 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 			return errors.NewConfigurationError("cannot schedule blob deletion: blob deletion scheduler not configured")
 		}
 		if preserveLater {
-			if extender, ok := s.blobDeletionScheduler.(options.BlobDeletionExtender); ok {
-				extended, err := extender.ExtendBlobDeletion(ctx, key, string(fileType), s.storeType, dah)
-				if err != nil {
-					return errors.NewStorageError("failed to extend blob deletion", err)
+			if keeper, ok := s.blobDeletionScheduler.(options.BlobDeletionLaterKeeper); ok {
+				if _, _, err := keeper.ScheduleBlobDeletionKeepingLater(ctx, key, string(fileType), s.storeType, dah); err != nil {
+					return errors.NewStorageError("failed to schedule blob deletion", err)
 				}
-				if extended {
-					return nil
-				}
+
+				return nil
 			}
 		}
 

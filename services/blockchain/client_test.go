@@ -4886,11 +4886,15 @@ func TestClientReportPeerFailure_NilHash(t *testing.T) {
 	assert.Equal(t, "peerA", api.req.PeerId)
 }
 
-// serverBackedClient sends ExtendBlobDeletion straight to a Blockchain server, so Client and Server
-// run against a real store without a network. Every other call panics.
+// serverBackedClient sends ScheduleBlobDeletion and ExtendBlobDeletion straight to a Blockchain
+// server, so Client and Server run against a real store without a network. Every other call panics.
 type serverBackedClient struct {
 	blockchain_api.BlockchainAPIClient
 	server *Blockchain
+}
+
+func (c serverBackedClient) ScheduleBlobDeletion(ctx context.Context, req *blockchain_api.ScheduleBlobDeletionRequest, _ ...grpc.CallOption) (*blockchain_api.ScheduleBlobDeletionResponse, error) {
+	return c.server.ScheduleBlobDeletion(ctx, req)
 }
 
 func (c serverBackedClient) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest, _ ...grpc.CallOption) (*blockchain_api.ExtendBlobDeletionResponse, error) {
@@ -4925,6 +4929,24 @@ func TestClientExtendBlobDeletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list.Deletions, 1)
 	require.Equal(t, uint32(600), list.Deletions[0].DeleteAtHeight)
+
+	// A keep-later schedule keeps the later height; a plain one replaces it.
+	_, _, err = c.ScheduleBlobDeletionKeepingLater(ctx, key, "subtree", 1, 300)
+	require.NoError(t, err)
+
+	list, err = server.ListScheduledDeletions(ctx, &blockchain_api.ListScheduledDeletionsRequest{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, uint32(600), list.Deletions[0].DeleteAtHeight)
+
+	_, _, err = c.ScheduleBlobDeletion(ctx, key, "subtree", 1, 300)
+	require.NoError(t, err)
+
+	list, err = server.ListScheduledDeletions(ctx, &blockchain_api.ListScheduledDeletionsRequest{Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, uint32(300), list.Deletions[0].DeleteAtHeight)
+
+	_, _, err = c.ScheduleBlobDeletionKeepingLater(ctx, key, "subtree", 1, 600)
+	require.NoError(t, err)
 
 	extended, err = c.ExtendBlobDeletion(ctx, []byte("never-scheduled"), "subtree", 1, 600)
 	require.NoError(t, err)

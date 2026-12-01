@@ -4281,6 +4281,7 @@ func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_a
 		FileType:       req.FileType,
 		StoreType:      int32(req.StoreType),
 		DeleteAtHeight: req.DeleteAtHeight,
+		KeepLater:      req.KeepLater,
 	}
 
 	id, err := storeWithBlobDeletion.ScheduleBlobDeletion(ctx, schedReq)

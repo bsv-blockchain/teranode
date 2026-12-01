@@ -27,6 +27,9 @@ type ScheduleRequest struct {
 	FileType       string
 	StoreType      int32
 	DeleteAtHeight uint32
+	// KeepLater keeps an existing deletion that is due later than DeleteAtHeight, in the same
+	// statement, so no other writer can land between the read and the write.
+	KeepLater bool
 }
 
 // ListFilters represents filters for listing scheduled deletions.
@@ -46,13 +49,17 @@ func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (i
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (blob_key, file_type, store_type)
         DO UPDATE SET
-            delete_at_height = EXCLUDED.delete_at_height,
+            delete_at_height = CASE
+                WHEN $5 AND scheduled_blob_deletions.delete_at_height > EXCLUDED.delete_at_height
+                THEN scheduled_blob_deletions.delete_at_height
+                ELSE EXCLUDED.delete_at_height
+            END,
             retry_count = 0,
             last_retry_at = NULL
     `
 
 	result, err := s.db.ExecContext(ctx, insertQuery,
-		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight, req.KeepLater)
 	if err != nil {
 		return 0, errors.NewStorageError("failed to schedule blob deletion", err)
 	}

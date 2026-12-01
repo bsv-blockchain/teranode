@@ -271,8 +271,11 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 		failing   bool
 		realStore bool
 		permanent bool
+		// belowBlock puts the best height below the block's, as for a block not yet on the chain tip.
+		belowBlock bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
+		{name: "a block above the best height counts from its own height", failing: true, belowBlock: true},
 		{name: "a marked block extends nothing"},
 		{name: "on real stores the data file's deletion moves past the best height", failing: true, realStore: true},
 		{name: "on real stores a permanent file stays permanent", failing: true, realStore: true, permanent: true},
@@ -284,7 +287,12 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 
 			// The best height is well past the block's, as on a node that kept syncing.
-			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: 500}
+			bestHeight := uint32(500)
+			if tt.belowBlock {
+				bestHeight = 0
+			}
+
+			f.bv.blockchainClient = bestHeightClient{ClientI: f.bv.blockchainClient, height: bestHeight}
 
 			if tt.realStore {
 				// A file store over a real blockchain SQL store, holding only the subtree data: the
@@ -337,7 +345,10 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 
 			require.Error(t, err)
 
-			want := 500 + retention
+			want := max(bestHeight, f.block.Height) + retention
+			if tt.belowBlock {
+				require.Greater(t, f.block.Height, bestHeight)
+			}
 			require.ElementsMatch(t, []setDAHCall{
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
