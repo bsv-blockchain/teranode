@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,11 +19,14 @@ import (
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/test"
 	helper "github.com/bsv-blockchain/teranode/test/utils"
 	"github.com/bsv-blockchain/teranode/test/utils/svnode"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +46,57 @@ const (
 )
 
 var legacySyncTestLock sync.Mutex
+
+// TestLegacySyncStorageIsolation keeps overlapping groups' parked blocks and peer
+// identity files separate, while preserving both when a test restarts its daemon.
+func TestLegacySyncStorageIsolation(t *testing.T) {
+	root := t.TempDir()
+	nodes := []string{"first", "second"}
+	configure := func(name string) *settings.Settings {
+		s := settings.NewSettings()
+		s.DataFolder = filepath.Join(root, name)
+		test.SystemTestSettings()(s)
+		return s
+	}
+
+	if !t.Run("overlapping starts", func(t *testing.T) {
+		for _, name := range nodes {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				s := configure(name)
+				require.Equal(t, filepath.Join(s.DataFolder, "p2p"), s.P2P.PeerCacheDir)
+				require.Contains(t, s.Legacy.TempStore.Path, s.DataFolder)
+				store, err := blob.NewStore(ulogger.TestLogger{}, s.Legacy.TempStore)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+				require.NoError(t, store.Set(context.Background(), []byte("parked-block"), fileformat.FileTypeTesting, []byte(name)))
+				require.NoError(t, os.MkdirAll(s.P2P.PeerCacheDir, 0755))
+				for _, file := range []string{"p2p.key", "p2p_peers.json"} {
+					require.NoError(t, os.WriteFile(filepath.Join(s.P2P.PeerCacheDir, file), []byte(name), 0600))
+				}
+			})
+		}
+	}) {
+		return
+	}
+
+	for _, name := range nodes {
+		t.Run("restart "+name, func(t *testing.T) {
+			s := configure(name)
+			store, err := blob.NewStore(ulogger.TestLogger{}, s.Legacy.TempStore)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+			value, err := store.Get(context.Background(), []byte("parked-block"), fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			require.Equal(t, name, string(value))
+			for _, file := range []string{"p2p.key", "p2p_peers.json"} {
+				value, err := os.ReadFile(filepath.Join(s.P2P.PeerCacheDir, file))
+				require.NoError(t, err)
+				require.Equal(t, name, string(value))
+			}
+		})
+	}
+}
 
 // multistreamArgs are the flags needed to enable multistream on SV Node 1.2.0
 var multistreamArgs = []string{"-multistreams=1", "-multistreampolicies=BlockPriority,Default"}
