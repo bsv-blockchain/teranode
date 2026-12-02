@@ -288,6 +288,7 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 
 	_, err = service.Prune(pruneCtx, pruneHeight, "<test-hash>")
 	require.NoError(t, err)
+	require.NotZero(t, service.laneJudgeDeadline.Load(), "a pass starts its judging budget")
 
 	require.Equal(t, before["both delete"]+2, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled), "settled and zero-output")
 	require.Equal(t, before["shallow"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
