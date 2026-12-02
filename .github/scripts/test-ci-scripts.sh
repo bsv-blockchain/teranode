@@ -27,14 +27,15 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
   rm -rf "$d" && mkdir -p "$d"
   for e in "$root"/*; do ln -s "$e" "$d/"; done
   cp -R "$root/.github" "$d/"
-  # EXTRA_TEST="<top-level package dir>:<declaration>" adds a test file to a copy of that package,
-  # behind //go:build EXTRA_TAG when that is set.
+  # EXTRA_TEST="<package dir>:<declaration>" adds a test file to a copy of that package, behind
+  # //go:build EXTRA_TAG when that is set.
   if [ -n "${EXTRA_TEST:-}" ]; then
-    rm "$d/${EXTRA_TEST%%:*}" && cp -RL "$root/${EXTRA_TEST%%:*}" "$d/"
+    local pkg="${EXTRA_TEST%%:*}"
+    rm "$d/${pkg%%/*}" && cp -RL "$root/${pkg%%/*}" "$d/"
     {
       [ -z "${EXTRA_TAG:-}" ] || printf '//go:build %s\n\n' "$EXTRA_TAG"
-      printf 'package %s\n\nimport "testing"\n\n%s\n' "${EXTRA_TEST%%:*}" "${EXTRA_TEST#*:}"
-    } >"$d/${EXTRA_TEST%%:*}/zz_shard_check_test.go"
+      printf 'package %s\n\nimport "testing"\n\n%s\n' "${pkg##*/}" "${EXTRA_TEST#*:}"
+    } >"$d/$pkg/zz_shard_check_test.go"
   fi
   for wf in "$@"; do
     sed -E "$expr" "$d/.github/workflows/$wf" >"$d/edited" && mv "$d/edited" "$d/.github/workflows/$wf"
@@ -63,6 +64,10 @@ WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=testtx
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=race EXTRA_TEST="$tagged" \
   shard_case "skip pattern matches a test behind the race tag -race sets" 1 's/^//' "$pr"
 EXTRA_TAG=bvgaps EXTRA_TEST="$tagged" shard_case "skip pattern matches a test behind a tag the shards never set" 0 's/^//' "$pr"
+EXTRA_TAG=race EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
+  shard_case "split pattern matching only a test behind the race tag" 0 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
+WANT_MSG='which matches none of its tests' EXTRA_TAG=bvgaps EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
+  shard_case "split pattern matching only a test behind a tag the shards never set" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
 shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
 shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
 shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"
