@@ -5170,3 +5170,16 @@ func TestStoreAndAnnounceChainedSubtrees_StoreThatNeverAnswers_FailsAtTheDeadlin
 		})
 	}
 }
+
+func TestAwaitStoreResults_RejectsSuccessAfterDeadline(t *testing.T) {
+	for range 20 {
+		result := make(chan StoreResult, 1)
+		expired := make(chan time.Time, 1)
+		storeDeadline := time.Now().Add(-time.Second)
+		expired <- storeDeadline
+		result <- StoreResult{SubtreeStored: true}
+
+		err := awaitStoreResults(t.Context(), "test", []chan StoreResult{result}, expired, time.Second, storeDeadline)
+		require.ErrorContains(t, err, "did not finish storing within")
+	}
+}
