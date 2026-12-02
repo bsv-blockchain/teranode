@@ -237,7 +237,9 @@ func (d *DockerSVNode) Stop(ctx context.Context) error {
 		return nil
 	}
 
-	err := d.container.Terminate(ctx)
+	// The container and its regtest chain are discarded, so kill bitcoind rather than
+	// wait about 2 s for a clean shutdown nothing reads.
+	err := d.container.Terminate(ctx, testcontainers.StopTimeout(0))
 	d.container = nil
 	return err
 }

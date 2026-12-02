@@ -389,11 +389,13 @@ prunertest:
 
 # run legacy sync tests - tests teranode syncing with legacy svnode
 # Note: TestMultistreamLongestChainSelection skipped due to race condition in Kafka producer
+# The tests run as LEGACY_SYNC_GROUPS test processes side by side; see test/scripts/run_legacy_sync.sh
+LEGACY_SYNC_GROUPS ?= 4
 .PHONY: legacy-sync
 legacy-sync:
 	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
 	@mkdir -p /tmp/teranode-test-results
-	cd test/e2e/daemon/ready && gotestsum --format pkgname --jsonfile /tmp/teranode-test-results/legacy-sync.json -- -v -count=1 -race -timeout=15m -run 'TestLegacySync|TestSVNodeSync|TestBidirectionalSync|TestSVNodeValidates|TestMultistreamLegacySync|TestMultistreamSVNodeSyncFromTeranode|TestMultistreamBackwardCompatibility|TestMultistreamDisabledRejectsConnection|TestMultistreamMixedPeers|TestMultistreamOnlyStandardPeer|TestMultistreamOnlyMultistreamPeer|TestBIP68|TestLegacyTxBroadcast942_TeranodeRPCToSVMempool' 2>&1 | tee /tmp/teranode-test-results/legacy-sync-results.txt
+	test/scripts/run_legacy_sync.sh 'TestLegacySync|TestSVNodeSync|TestBidirectionalSync|TestSVNodeValidates|TestMultistreamLegacySync|TestMultistreamSVNodeSyncFromTeranode|TestMultistreamBackwardCompatibility|TestMultistreamDisabledRejectsConnection|TestMultistreamMixedPeers|TestMultistreamOnlyStandardPeer|TestMultistreamOnlyMultistreamPeer|TestBIP68|TestLegacyTxBroadcast942_TeranodeRPCToSVMempool' $(LEGACY_SYNC_GROUPS) 2>&1 | tee /tmp/teranode-test-results/legacy-sync-results.txt
 
 # run chain integrity tests - multi-node tests with deep chain verification
 # This test mines blocks across multiple nodes and verifies chain consistency
