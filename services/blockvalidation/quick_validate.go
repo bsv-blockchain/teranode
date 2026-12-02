@@ -3036,7 +3036,10 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// legacy sync's header proof), so a block at or below the highest checkpoint here is an ancestor
 	// of it and cannot be reorged, and the pruner's lane rule can take the spender as settled. An
 	// empty slot then still means a spend made without lanes.
-	if u.settings.UtxoStore.LaneMigration.Stamps() && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+	// A catch-up checkpoint override replaces the hardcoded checkpoints in catch-up's header proof,
+	// so with one set the proof may not cover them, and the spends send no marker.
+	overridden := u.settings.BlockValidation.CatchupCheckpointHash != "" && u.settings.BlockValidation.CatchupCheckpointHeight != 0
+	if u.settings.UtxoStore.LaneMigration.Stamps() && !overridden && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
 		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
 	}
 

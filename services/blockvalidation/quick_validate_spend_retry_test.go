@@ -222,16 +222,19 @@ func TestSpendBatchWithRetry(t *testing.T) {
 	})
 
 	// The transactions spendBatchWithRetry spends have no record. At shadow, below the highest
-	// checkpoint, their spends write the checkpoint marker into each parent's slot; otherwise none.
+	// checkpoint and with no catch-up checkpoint override, their spends write the checkpoint marker
+	// into each parent's slot; otherwise none.
 	for _, tc := range []struct {
 		name      string
 		migration settings.LaneMigration
 		height    uint32
+		override  bool
 		want      uint64
 	}{
-		{"shadow below the checkpoint: the checkpoint marker", settings.LaneMigrationShadow, 100, lane.CheckpointSpender},
-		{"shadow above the checkpoint: nothing", settings.LaneMigrationShadow, 2000, lane.None},
-		{"off: nothing", settings.LaneMigrationOff, 100, lane.None},
+		{"shadow below the checkpoint: the checkpoint marker", settings.LaneMigrationShadow, 100, false, lane.CheckpointSpender},
+		{"shadow above the checkpoint: nothing", settings.LaneMigrationShadow, 2000, false, lane.None},
+		{"off: nothing", settings.LaneMigrationOff, 100, false, lane.None},
+		{"a catch-up checkpoint override: nothing", settings.LaneMigrationShadow, 100, true, lane.None},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, spendLanes: map[chainhash.Hash]uint64{}}
@@ -242,6 +245,11 @@ func TestSpendBatchWithRetry(t *testing.T) {
 			u.settings.ChainCfgParams = &params
 			u.settings.UtxoStore.LaneMigration = tc.migration
 			block.Height = tc.height
+
+			if tc.override {
+				u.settings.BlockValidation.CatchupCheckpointHash = (&chainhash.Hash{0xee}).String()
+				u.settings.BlockValidation.CatchupCheckpointHeight = 500
+			}
 
 			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
 			require.Len(t, spy.spendLanes, len(txs))
