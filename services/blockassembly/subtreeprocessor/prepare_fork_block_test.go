@@ -540,8 +540,8 @@ func TestPrepareForkBlock_FirstSubtreeHashingStaysWithinWorkerBudget(t *testing.
 	}
 }
 
-// The child's gate counts the competitor's set as resident until a GC frees it, whether or
-// not the last live-heap sample includes the set.
+// The child's gate reserves room for the competitor's set even if a newer GC sample predates
+// its allocation. A sample that includes the set can be conservatively charged again.
 func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *testing.T) {
 	const (
 		blockTxs = 8
@@ -555,11 +555,13 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 		name               string
 		extra              int64 // limit above what the union needs alone
 		lastGCIncludesSolo bool
+		gcIncrease         uint64
 		built              bool
 	}{
-		{"the last GC includes the competitor's set", 0, true, false},
-		{"the last GC predates the competitor's set", 0, false, false},
-		{"fits with the competitor's set counted", int64((solo+2)/3*4) + 4, true, true},
+		{"the last GC includes the competitor's set", 0, true, 0, false},
+		{"the last GC predates the competitor's set", 0, false, 0, false},
+		{"a newer GC sampled more before the set was allocated", 400, false, 100, false},
+		{"ample headroom includes the competitor's set", int64((2*solo+2)/3*4) + 4, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -577,6 +579,9 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 			reorgMemoryStats = func() (uint64, int64) {
 				if competitorBuilt.Load() && tc.lastGCIncludesSolo {
 					return base + solo, int64(need/3*4) + tc.extra
+				}
+				if competitorBuilt.Load() {
+					return base + tc.gcIncrease, int64(need/3*4) + tc.extra
 				}
 
 				return base, int64(need/3*4) + tc.extra

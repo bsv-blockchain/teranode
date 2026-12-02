@@ -39,14 +39,14 @@ func forkPrepareWorkers() int {
 	return max(1, runtime.GOMAXPROCS(0)/4)
 }
 
-// forkSetFits charges a competitor's resident set even when it was built after the last GC.
-// The larger of the current live sample and the competitor's build-time live sample plus its
-// set avoids charging that set twice after a GC. The set and pending bytes must fit within
-// three quarters of the memory limit. The pending count is the processor's atomic one.
+// forkSetFits charges a competitor's set on top of the current live sample, which may have
+// been taken by a GC before the set was allocated. This can double-count the set after a GC.
+// The set and pending bytes must fit within three quarters of the memory limit. The pending
+// count is the processor's atomic one.
 func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
 	live, limit := reorgMemoryStats()
 	if parent != nil {
-		live = max(live, parent.gateLive+parent.txCount*fastPathSetBytesPerHash)
+		live = max(live, parent.gateLive) + parent.txCount*fastPathSetBytesPerHash
 	}
 
 	if limit <= 0 || limit >= 1<<62 {
