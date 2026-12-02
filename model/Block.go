@@ -2719,7 +2719,9 @@ func (b *Block) getAndValidateSubtreesBound(ctx context.Context, logger ulogger.
 	blockLabel := b.Hash().String()
 
 	return b.getAndValidateSubtrees(ctx, logger, subtreeStore, getAndValidateSubtreesConcurrency,
-		func(first, last *subtreepkg.Subtree) error { return b.checkBodyBoundToHeader(blockLabel, first, last) }, nil)
+		func(first, last *subtreepkg.Subtree) error {
+			return b.checkBodyBoundToHeader(blockLabel, first, last, false)
+		}, nil)
 }
 
 // CheckBodyBoundToHeader checks the block's subtree list against the header's
@@ -2729,7 +2731,13 @@ func (b *Block) getAndValidateSubtreesBound(ctx context.Context, logger ulogger.
 // it obtained it. An unbound or repeated subtree list is BlockCorrupt. Catch-up uses it to
 // prove the body is the miner's committed body before writing anything.
 func (b *Block) CheckBodyBoundToHeader(first, last *subtreepkg.Subtree) error {
-	return b.checkBodyBoundToHeader(b.Hash().String(), first, last)
+	return b.checkBodyBoundToHeader(b.Hash().String(), first, last, false)
+}
+
+// CheckBodyBoundToHeaderSerial performs the same binding without go-subtree's
+// parallel first-subtree Merkle builder, for a bounded background prepare.
+func (b *Block) CheckBodyBoundToHeaderSerial(first, last *subtreepkg.Subtree) error {
+	return b.checkBodyBoundToHeader(b.Hash().String(), first, last, true)
 }
 
 // checkBodyBoundToHeader is CheckMerkleRoot for a body of which only the first
@@ -2737,7 +2745,7 @@ func (b *Block) CheckBodyBoundToHeader(first, last *subtreepkg.Subtree) error {
 // every loaded subtree is later bound to, and their lengths are checked by
 // CheckMerkleRoot once they are loaded. Same verdicts and error classes: an
 // unbound or repeated subtree list is BlockCorrupt.
-func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepkg.Subtree) error {
+func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepkg.Subtree, serial bool) error {
 	// The same guards Block.Valid runs on the first subtree before its own
 	// CheckMerkleRoot, in the same order and classes. In particular an emptied
 	// first subtree is a transient local condition: computing a root over it
@@ -2757,7 +2765,20 @@ func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepk
 	hashes := make([]chainhash.Hash, len(b.Subtrees))
 	slices := make([]*subtreepkg.Subtree, len(b.Subtrees))
 
-	rootHash, err := first.RootHashWithReplaceRootNode(b.CoinbaseTx.TxIDChainHash(), 0, uint64(b.CoinbaseTx.Size())) // nolint: gosec
+	var rootHash *chainhash.Hash
+	var err error
+	if serial {
+		clone := first.Duplicate()
+		clone.Nodes[0] = subtreepkg.Node{Hash: *b.CoinbaseTx.TxIDChainHash(), SizeInBytes: uint64(b.CoinbaseTx.Size())} // nolint: gosec
+		store, buildErr := buildMerkleTreeStoreSerial(clone.Nodes)
+		if buildErr != nil {
+			err = buildErr
+		} else {
+			rootHash = &(*store)[len(*store)-1]
+		}
+	} else {
+		rootHash, err = first.RootHashWithReplaceRootNode(b.CoinbaseTx.TxIDChainHash(), 0, uint64(b.CoinbaseTx.Size())) // nolint: gosec
+	}
 	if err != nil {
 		return errors.NewProcessingError("[BLOCK][%s] error replacing root node in subtree", blockLabel, err)
 	}
@@ -2805,7 +2826,7 @@ func (b *Block) getAndValidateSubtreesWithDedup(ctx context.Context, logger ulog
 		// Bind the subtree list to the header before it sizes anything: until
 		// then len(Subtrees) is a peer claim, and the product below could draw
 		// a preallocation for a body that is about to fail CheckMerkleRoot.
-		if err := b.checkBodyBoundToHeader(blockLabel, first, last); err != nil {
+		if err := b.checkBodyBoundToHeader(blockLabel, first, last, false); err != nil {
 			return err
 		}
 
