@@ -70,6 +70,11 @@ func TestSubtreeShapeOracle(t *testing.T) {
 
 	require.NoError(t, checkSubtreeShape([]*subtreepkg.Subtree{build(4), build(4), build(2)}))
 	require.ErrorContains(t, checkSubtreeShape([]*subtreepkg.Subtree{build(4), build(3), build(4)}), "size")
+
+	stale := build(4)
+	stale.RootHash()
+	stale.Nodes[1].Hash = oracleHash(99)
+	require.ErrorContains(t, checkSubtreeShape([]*subtreepkg.Subtree{stale}), "does not match its nodes")
 }
 
 func TestOrderOracle_Rejects(t *testing.T) {
