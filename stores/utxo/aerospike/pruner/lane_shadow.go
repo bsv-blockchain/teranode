@@ -32,8 +32,9 @@ import (
 // judged again.
 //
 // So a long pass stops adding judging between its deletes, no chunk starts judging once
-// laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget and
-// its pages are not read. A chunk that started before then finishes. The budget bounds when judging
+// laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget, and
+// its pages are not read if the budget was already spent before its delete batch. A chunk that
+// started judging before then finishes. The budget bounds when judging
 // may start, not its CPU: chunks judged at once each spend their own.
 //
 // A page today deletes whose master the chunk does not hold is
@@ -209,8 +210,8 @@ func (l *laneShadow) readPages() {
 
 // readPageBins reads the slot positions and spent output count of every paged master's pages in one
 // batch. A page that cannot be read leaves its master unread. The read can delay the chunk's delete
-// batch by up to lanePageReadTimeout; a read past the bound, and every read while one past it still
-// runs, leaves its masters unread.
+// batch by up to lanePageReadTimeout; a read past the bound leaves its masters unread, and so does a
+// read that finds one past the bound still running when it starts.
 func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
