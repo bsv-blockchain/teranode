@@ -1,14 +1,17 @@
 //go:build ignore
 
 // test-names prints the Test, Fuzz and Example functions declared in a package's test files that
-// a go test -run or -skip pattern matches. It reads them with Go's parser, names them by go test's
-// rules (a lowercase letter after the prefix is not a test, nor is a TestMain that takes no *T) and
-// matches with Go's regexp, as go test does. Usage: go run .github/scripts/test-names.go <pattern> <package dir>
+// a go test -run or -skip pattern matches. It reads only the files go build would compile with the
+// given tags on this machine, names tests by go test's rules (a lowercase letter after the prefix
+// is not a test, nor is a TestMain that takes no *T) and matches with Go's regexp, as go test does.
+// Usage: go run .github/scripts/test-names.go [-tags "<tags>"] <pattern> <package dir>
 package main
 
 import (
+	"flag"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -21,23 +24,38 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		fail(fmt.Errorf("usage: test-names <pattern> <package dir>"))
+	tags := flag.String("tags", "", "the build tags the tests are built with, space or comma separated")
+	flag.Parse()
+
+	if flag.NArg() != 2 {
+		fail(fmt.Errorf("usage: test-names [-tags \"<tags>\"] <pattern> <package dir>"))
 	}
 
-	pattern, err := regexp.Compile(os.Args[1])
+	pattern, err := regexp.Compile(flag.Arg(0))
 	if err != nil {
 		fail(err)
 	}
 
-	files, err := filepath.Glob(filepath.Join(os.Args[2], "*_test.go"))
+	dir := flag.Arg(1)
+
+	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil {
 		fail(err)
 	}
+
+	ctx := build.Default
+	ctx.BuildTags = strings.FieldsFunc(*tags, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 
 	var names []string
 
 	for _, name := range files {
+		// A file behind a build constraint the tags miss, or named with a leading _ or ., is never compiled.
+		if match, err := ctx.MatchFile(dir, filepath.Base(name)); err != nil {
+			fail(err)
+		} else if !match {
+			continue
+		}
+
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
 		if err != nil {
 			fail(err)

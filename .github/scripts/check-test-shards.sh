@@ -23,6 +23,9 @@ if [ -z "$test_names" ]; then
   test_names="$bin/test-names"
   go build -o "$test_names" .github/scripts/test-names.go
 fi
+# The tags the shards build tests with, so a test behind another tag counts as no test.
+test_tags="$(sed -nE 's/^TEST_BUILD_FLAGS = .*-tags "([^"]*)".*/\1/p' Makefile)"
+[ -n "$test_tags" ] || err "could not read the test build tags from TEST_BUILD_FLAGS in Makefile"
 
 # One line per matrix shard, "<shard> <profile> <run>", then "coverage <shards>".
 matrix() {
@@ -87,7 +90,7 @@ for wf in "${workflows[@]}"; do
       err "$wf: shard $shard runs only TEST_RUN=$runp of $q, and no shard skips it to run the rest"
     fi
     if [ "$runp" != - ]; then
-      if ! hit="$("$test_names" "$runp" "$q")"; then
+      if ! hit="$("$test_names" -tags "$test_tags" "$runp" "$q")"; then
         err "$wf: could not list the tests of $q that TEST_RUN=$runp matches"
       elif [ -z "$hit" ]; then
         err "$wf: shard $shard runs TEST_RUN=$runp in $q, which matches none of its tests"
@@ -97,7 +100,7 @@ for wf in "${workflows[@]}"; do
     if ! R="$skipp" awk '$3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard skips TEST_SKIP=$skipp, and no shard runs it"
     elif ! P="$q" R="$skipp" awk '$1 == ENVIRON["P"] && $3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
-      if ! hit="$("$test_names" "$skipp" "$q")"; then
+      if ! hit="$("$test_names" -tags "$test_tags" "$skipp" "$q")"; then
         err "$wf: could not list the tests of $q that TEST_SKIP=$skipp matches"
       elif [ -n "$hit" ]; then
         err "$wf: shard $shard skips TEST_SKIP=$skipp in $q, where no shard runs it, and it matches $hit"

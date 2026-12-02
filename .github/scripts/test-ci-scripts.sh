@@ -75,23 +75,28 @@ shard_case "two shards running make test" 1 "$unaero; s#make test-pkgs TEST_PKGS
 
 # test-names.go names tests as go test does: a lowercase letter after Test is a helper, and a
 # TestMain is the harness unless it takes a *T, whether testing is imported by name or dot-imported.
-names_case() { # <case> <want listing> <declaration>...: one test file per declaration in a new package
+names_case() { # <case> <want listing> <file body after the package clause>...; TAGS sets -tags
   local name="$1" want="$2" n="$tmp/names" i=0 got=0
   shift 2
   rm -rf "$n" && mkdir -p "$n"
-  for decl in "$@"; do
+  for body in "$@"; do
     i=$((i + 1))
-    printf 'package x\n\n%s\n' "$decl" >"$n/f${i}_test.go"
+    printf '%s\n' "$body" >"$n/f${i}_test.go"
   done
-  [ "$("$TEST_NAMES_BIN" '^Test' "$n")" = "$want" ] || got=1
+  [ "$("$TEST_NAMES_BIN" -tags "${TAGS:-}" '^Test' "$n")" = "$want" ] || got=1
   report "test-names: $name" 0 "$got"
 }
 names_case "a lowercase letter after Test is a helper" "TestReal" \
-  $'import "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}'
-names_case "TestMain(*testing.M) is the harness" "" $'import "testing"\n\nfunc TestMain(m *testing.M) {}'
-names_case "TestMain(*M) on a dot import is the harness" "" $'import . "testing"\n\nfunc TestMain(m *M) {}'
-names_case "TestMain(*testing.T) is a test" "TestMain" $'import "testing"\n\nfunc TestMain(t *testing.T) {}'
-names_case "TestMain(*T) on a dot import is a test" "TestMain" $'import . "testing"\n\nfunc TestMain(t *T) {}'
+  $'package x\n\nimport "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}'
+names_case "TestMain(*testing.M) is the harness" "" $'package x\n\nimport "testing"\n\nfunc TestMain(m *testing.M) {}'
+names_case "TestMain(*M) on a dot import is the harness" "" $'package x\n\nimport . "testing"\n\nfunc TestMain(m *M) {}'
+names_case "TestMain(*testing.T) is a test" "TestMain" $'package x\n\nimport "testing"\n\nfunc TestMain(t *testing.T) {}'
+names_case "TestMain(*T) on a dot import is a test" "TestMain" $'package x\n\nimport . "testing"\n\nfunc TestMain(t *T) {}'
+TAGS=testtxmetacache names_case "a test behind a tag the build lacks is no test" "TestReal" \
+  $'//go:build bvgaps\n\npackage x\n\nimport "testing"\n\nfunc TestTagged(t *testing.T) {}' \
+  $'package x\n\nimport "testing"\n\nfunc TestReal(t *testing.T) {}'
+TAGS=testtxmetacache names_case "a test behind a tag the build has is a test" "TestTagged" \
+  $'//go:build testtxmetacache\n\npackage x\n\nimport "testing"\n\nfunc TestTagged(t *testing.T) {}'
 
 m="$tmp/coverage"
 profile() { printf 'mode: %s\n%s\n' "$2" "$3" >"$m/coverage-$1.out"; }
