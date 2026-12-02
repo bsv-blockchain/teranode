@@ -423,7 +423,7 @@ func checkSeededAtShadow(ctx context.Context, logger ulogger.Logger, tSettings *
 	}
 
 	if !matches {
-		return nil, errors.NewProcessingError("the seed of %s has its rows not all written, but the block store's imported-tip record does not name it (the warning above says whether it is missing, unreadable or names another snapshot): if it is missing or unreadable, re-run with -force over the existing stores; if it names another snapshot, wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", tip.hash.String())
+		return nil, errors.NewProcessingError("the seed of %s has its rows not all written, but the block store's imported-tip record does not name it (the warning above says whether it is missing, unreadable or names another snapshot): if it is missing or unreadable and no node has run on these stores since the import, re-run with -force over them; otherwise wipe the UTXO store, and the blockchain database too if any process has run at shadow on it since, then re-run with -force", tip.hash.String())
 	}
 
 	if tip.lanes, err = recordedSeedLanes(ctx, store, utxoFile, tip.hash, recorded); err != nil {
