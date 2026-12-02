@@ -455,12 +455,14 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		require.Equal(t, 4, source.of(empty.id))
 
 		expired := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired"))
+		ok := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
 		r.now = func() time.Time { return loaded.Add(time.Minute) }
 
 		r.rereadRows(ctx)
 		r.rereadRows(ctx)
 		require.Equal(t, 5, source.of(empty.id), "dropped at the deadline")
 		require.InDelta(t, expired+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired")), 0)
+		require.InDelta(t, ok+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "the read that expires the block also counts ok")
 		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")

@@ -125,9 +125,8 @@ func (stp *SubtreeProcessor) keepReorgDeletedTxs(ctx context.Context, block *mod
 }
 
 // reorgDeletedTxFields are the fields keepReorgDeletedTxs saves of each tx: at
-// utxostore_laneMigration shadow its lane position too, so the recreate gives the record back the
-// position its block's rows list. At off the position is not read, since a store may have no lane
-// column then.
+// utxostore_laneMigration shadow its lane position too, so the recreate can pass it back rather than
+// take a fresh one. At off the position is not read, since a store may have no lane column then.
 func (stp *SubtreeProcessor) reorgDeletedTxFields() []fields.FieldName {
 	read := []fields.FieldName{fields.Tx, fields.BlockIDs, fields.BlockHeights, fields.SubtreeIdxs, fields.UnminedSince}
 
