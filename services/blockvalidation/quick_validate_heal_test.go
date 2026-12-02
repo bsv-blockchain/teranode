@@ -1914,8 +1914,6 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 		w.heldTTL = waitedLockTTL
 	}
 
-	waited := false
-
 	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
 		h.bv.spendRetryBackoff = 10 * time.Millisecond
 
@@ -1927,7 +1925,6 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 			}
 
 			w.expireLock(waitTTL)
-			waited = waitTTL
 		}
 
 		if err := h.recoverByCatchup(f.block); err != nil {
@@ -1940,7 +1937,7 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 	})
 
 	if waitTTL && failure == "" {
-		require.True(t, waited, "the kill must leave the lock held for the test to wait out")
+		require.True(t, w.expiredByTTL, "the kill must leave the lock held, and the server must expire it")
 	}
 
 	return got, names, failure
@@ -1966,6 +1963,8 @@ type wideCreateKill struct {
 	// heldTTL, when set, is the TTL in seconds the dead process's lock is put back with, so a test
 	// that waits the lock out waits seconds rather than the store's own TTL.
 	heldTTL uint32
+	// expiredByTTL is set once a lock still held when expireLock began has expired on the server.
+	expiredByTTL bool
 }
 
 // waitedLockTTL is the TTL in seconds of a lock a test waits out. expireLock's deadline is bound to
@@ -2154,10 +2153,16 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 		return
 	}
 
+	held, err := client.Exists(nil, w.lockKey)
+	require.NoError(w.t, err)
+	require.True(w.t, held, "the lock must still be held when the wait for its TTL begins")
+
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
 		return err == nil && !exists
 	}, (waitedLockTTL+15)*time.Second, 250*time.Millisecond, "the lock must expire with its %d s TTL", waitedLockTTL)
+
+	w.expiredByTTL = true
 }
 
 // heldLockTTL is the TTL in seconds disarm puts the dead process's lock back with.
