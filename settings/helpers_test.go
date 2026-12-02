@@ -2,7 +2,6 @@ package settings
 
 import (
 	"bytes"
-	"io"
 	"net/url"
 	"os"
 	"testing"
@@ -347,7 +346,10 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 func TestGetBoolRenamed(t *testing.T) {
 	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
 
-	require.Equal(t, io.Writer(os.Stderr), warnOutput, "the deprecation warning goes to stderr unless a test redirects it")
+	// Compared by descriptor: some CI harnesses point os.Stderr at stdout before the tests run.
+	stderr, isFile := warnOutput.(*os.File)
+	require.True(t, isFile, "the deprecation warning goes to a file unless a test redirects it")
+	require.Equal(t, uintptr(2), stderr.Fd(), "the deprecation warning goes to stderr")
 
 	tests := []struct {
 		name        string
