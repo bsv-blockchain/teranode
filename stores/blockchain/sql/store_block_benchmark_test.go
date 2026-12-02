@@ -9,6 +9,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 )
@@ -109,6 +111,83 @@ func benchStoreBlocks(b *testing.B, csvHeight uint32) {
 		if _, _, err := s.StoreBlock(ctx, block, "bench"); err != nil {
 			b.Fatal(err)
 		}
+		prevHash = block.Hash()
+	}
+}
+
+// BenchmarkStoreBlock_Routes times the two ways a block is stored, on SQLite and PostgreSQL:
+// "full" is full validation's store, with no id, and "quick" is quick validation's commit, which
+// reserves an id with AssignBlockID and stores the block under it. Each iteration stores one block
+// on top of the last.
+func BenchmarkStoreBlock_Routes(b *testing.B) {
+	for _, backend := range []string{"sqlitememory", "postgres"} {
+		b.Run(backend, func(b *testing.B) {
+			storeURL := "sqlitememory:///"
+
+			if backend == "postgres" {
+				connStr, teardown, err := postgres.SetupTestPostgresContainer()
+				if err != nil {
+					b.Skipf("PostgreSQL container not available: %v", err)
+				}
+
+				b.Cleanup(func() { _ = teardown() })
+
+				storeURL = connStr
+			}
+
+			for _, route := range []string{"full", "quick"} {
+				b.Run(route, func(b *testing.B) {
+					benchStoreBlockRoute(b, storeURL, route == "quick")
+				})
+			}
+		})
+	}
+}
+
+func benchStoreBlockRoute(b *testing.B, storeURL string, reserve bool) {
+	b.Helper()
+
+	parsed, err := url.Parse(storeURL)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	s, err := New(ulogger.TestLogger{}, parsed, test.CreateBaseTestSettings(b))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close(context.Background())
+
+	ctx := context.Background()
+
+	best, meta, err := s.GetBestBlockHeader(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	prevHash, height := best.Hash(), meta.Height
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		height++
+		block := makeBenchBlock(b, height, prevHash, 1600000000+height)
+
+		var opts []options.StoreBlockOption
+
+		if reserve {
+			id, err := s.AssignBlockID(ctx, block.Hash())
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			opts = append(opts, options.WithID(id))
+		}
+
+		if _, _, err := s.StoreBlock(ctx, block, "bench", opts...); err != nil {
+			b.Fatal(err)
+		}
+
 		prevHash = block.Hash()
 	}
 }
