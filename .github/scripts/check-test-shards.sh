@@ -14,6 +14,16 @@ workflows=(.github/workflows/teranode_pr_tests.yaml .github/workflows/teranode_m
 fail=0
 err() { echo "::error::$*"; fail=1; }
 
+# test-names.go lists a package's tests that a pattern matches, as go test reads both.
+# TEST_NAMES_BIN names a binary built from it already; the self-test sets it.
+test_names="${TEST_NAMES_BIN:-}"
+if [ -z "$test_names" ]; then
+  bin="$(mktemp -d)"
+  trap 'rm -rf "$bin"' EXIT
+  test_names="$bin/test-names"
+  go build -o "$test_names" .github/scripts/test-names.go
+fi
+
 # One line per matrix shard, "<shard> <profile> <run>", then "coverage <shards>".
 matrix() {
   awk '
@@ -43,7 +53,8 @@ for wf in "${workflows[@]}"; do
       "make test-pkgs "*)
         p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n'
         runp="$(var TEST_RUN "$run")" skipp="$(var TEST_SKIP "$run")"
-        # Checked as written, before "-" stands for an absent filter below. Make expands a $.
+        # Checked as written, before "-" stands for an absent filter below. Make expands a $,
+        # and a slash would name subtests.
         for pat in "$runp" "$skipp"; do
           [ -z "$pat" ] || [[ "$pat" =~ ^[A-Za-z0-9_^|()]+$ ]] ||
             err "$wf: shard $shard splits by $pat; a split pattern may use only letters, digits and _ ^ | ( ), and names top-level tests only"
@@ -67,8 +78,6 @@ for wf in "${workflows[@]}"; do
   # A shard that runs part of a package needs a shard that skips that part, so the rest
   # runs. TEST_SKIP covers every package of its shard: a package no shard runs the
   # pattern for must have no top-level test the pattern matches, or that test runs nowhere.
-  # It reads each func line with its /* */ comments removed. The check matches with grep -E, so a split pattern may use only letters, digits and
-  # _ ^ | ( ), where grep -E and go test's regular expressions agree, and no slash.
   while read -r q shard runp skipp; do
     # Patterns reach awk through the environment, which keeps their backslashes as written.
     if [ "$runp" != - ] && ! P="$q" R="$runp" awk '$1 == ENVIRON["P"] && $4 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
@@ -78,8 +87,11 @@ for wf in "${workflows[@]}"; do
     if ! R="$skipp" awk '$3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard skips TEST_SKIP=$skipp, and no shard runs it"
     elif ! P="$q" R="$skipp" awk '$1 == ENVIRON["P"] && $3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
-      hit="$(cat "$q"/*_test.go 2>/dev/null | sed -E 's#/\*([^*]|\*+[^*/])*\*+/##g' | sed -nE 's/^func[[:space:]]+((Test|Fuzz|Example)[A-Za-z0-9_]*)[[:space:]]*\(.*/\1/p' | grep -E "$skipp" | xargs || true)"
-      [ -z "$hit" ] || err "$wf: shard $shard skips TEST_SKIP=$skipp in $q, where no shard runs it, and it matches $hit"
+      if ! hit="$("$test_names" "$skipp" "$q")"; then
+        err "$wf: could not list the tests of $q that TEST_SKIP=$skipp matches"
+      elif [ -n "$hit" ]; then
+        err "$wf: shard $shard skips TEST_SKIP=$skipp in $q, where no shard runs it, and it matches $hit"
+      fi
     fi
   done < <(sed '/^$/d' <<<"$entries")
   for p in $(sed '/^$/d' <<<"$pkgs$excluded" | sort -u); do

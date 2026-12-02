@@ -8,6 +8,8 @@ set -euo pipefail
 root="$PWD"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+go build -o "$tmp/test-names" .github/scripts/test-names.go
+export TEST_NAMES_BIN="$tmp/test-names"
 fails=0
 pr=teranode_pr_tests.yaml
 main=teranode_main_tests.yaml
@@ -44,7 +46,7 @@ shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x
 shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
 shard_case "skip pattern matches a test of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
 shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
-EXTRA_TEST='model:func /* in a comment */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
+EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
   shard_case "skip pattern matches a test declared with a comment before its name" 1 's/^//' "$pr"
 shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
 shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"

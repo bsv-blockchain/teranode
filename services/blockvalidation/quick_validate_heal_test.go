@@ -2115,6 +2115,12 @@ func (w *wideCreateKill) disarm() bool {
 	policy.RecordExistsAction = aerospike.REPLACE
 	require.NoError(w.t, w.store.GetClient().PutBins(policy, w.lockKey, bins...))
 
+	if w.heldTTL > 0 {
+		lock, err := w.store.GetClient().Get(nil, w.lockKey)
+		require.NoError(w.t, err)
+		require.LessOrEqual(w.t, lock.Expiration, uint32(waitedLockTTL), "the lock a test waits out must carry the short TTL")
+	}
+
 	return true
 }
 
