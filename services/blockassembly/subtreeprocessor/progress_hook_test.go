@@ -329,11 +329,9 @@ func TestProgressHookBeatsThroughAReset(t *testing.T) {
 		"one beat per block in each of: conflicting-node read, moveBack, processed_at clear, moveForward, processed_at")
 }
 
-// TestProgressHookBeatsThroughAFastForwardReset covers the checkpoint-trusted
-// branch of Reset, which replaces the per-block moveForward loop with
-// concurrent coinbase processing. Two blocks each through the conflicting-node
-// read, the moveBack loop, the processed_at clear, the coinbase goroutines and the processed_at loop.
-// At shadow each coinbase it creates takes its block's ID in the coinbase lane.
+// The checkpoint-trusted branch of Reset processes coinbases concurrently in place of moveForward.
+// It must still beat once per block in each loop, and at shadow give each coinbase its block's ID
+// in the coinbase lane.
 func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
 	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
 	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow

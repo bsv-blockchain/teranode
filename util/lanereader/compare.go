@@ -127,9 +127,10 @@ func (r *Reader) lookup(v *lane.ChainView, pos uint64) lane.Answer {
 // cost about what a lookup does.
 const lookupSampleEvery = 64
 
-// UnjudgedCoinbase reports whether a parent is a coinbase no row can list: one with the coinbase
-// flag whose position pos is not in the coinbase lane. Such a parent is counted (CountCoinbase) in
-// place of a comparison; a coinbase in the coinbase lane is compared like any other parent.
+// UnjudgedCoinbase reports whether the reader counts a coinbase parent (CountCoinbase) in place of a
+// comparison: one whose position pos is outside the coinbase lane. The mined step lists a coinbase
+// only in the coinbase lane, though a backfill row can list one elsewhere; a coinbase in the
+// coinbase lane is compared like any other parent.
 func UnjudgedCoinbase(coinbase bool, pos uint64) bool {
 	return coinbase && !lane.InCoinbaseLane(pos)
 }
