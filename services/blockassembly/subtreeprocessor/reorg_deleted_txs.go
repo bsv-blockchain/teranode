@@ -231,7 +231,8 @@ func (stp *SubtreeProcessor) restoreReorgDeletedTxs(ctx context.Context, block *
 
 		createOpts := []utxostore.CreateOption{utxostore.WithCaller(utxostore.CallerBlockAssembly)}
 
-		// The record keeps the lane position its block's rows list, rather than taking a fresh one.
+		// A record this create makes takes the lane position its block's rows list, not a fresh one. A
+		// record another writer recreated first keeps the position that writer gave it.
 		if lane.Valid(saved.lanePosition) && stp.settings != nil && stp.settings.UtxoStore.LaneMigration.Stamps() {
 			createOpts = append(createOpts, utxostore.WithLanePosition(saved.lanePosition))
 		}

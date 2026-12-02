@@ -1816,11 +1816,9 @@ func (s *countingLaneSource) Next(context.Context) (uint64, error) {
 	return lane.Pack(3, s.taken), nil
 }
 
-// At shadow a coinbase takes its block's ID in the coinbase lane, and a move back past coinbase
-// maturity and forward again, or a reorg's apply, gives it and the txs that spent it the positions
-// their blocks' rows list, taking none from the lease. At off nothing has a position, also when the
-// move back saved positions at shadow. Block ID 0 has no coinbase position, so its coinbase takes a
-// leased one, as before the coinbase lane.
+// A reorg's move back and forward gives a coinbase and its children back the positions their rows
+// list, taking none from the lease; at off, or for block ID 0's coinbase, nothing changes from
+// before the coinbase lane.
 func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 	shadow, off := settings.LaneMigrationShadow, settings.LaneMigrationOff
 	cb, none := lane.CoinbasePosition(42), lane.None

@@ -117,9 +117,10 @@ type Reader struct {
 
 	// rowsDue are loaded blocks with no rows whose mined_set was false when loaded: the mined step
 	// inserts a block's rows before it sets mined_set, so their rows can still come. The follower
-	// reads each once, after a poll finds the best block mined (rereadRows). Held under the load
-	// token. bestMined is that poll's reading; only the follower touches it.
-	rowsDue   map[uint32]struct{}
+	// reads them after a poll finds the best block mined (rereadRows), until a read finds rows or
+	// the block's deadline, minedWriteLimit after its load, passes. Held under the load token.
+	// bestMined is that poll's reading; only the follower touches it.
+	rowsDue   map[uint32]time.Time
 	bestMined bool
 }
 
@@ -539,21 +540,21 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 
 		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 0 {
 			if r.rowsDue == nil {
-				r.rowsDue = map[uint32]struct{}{}
+				r.rowsDue = map[uint32]time.Time{}
 			}
 
-			r.rowsDue[metas[i].ID] = struct{}{}
+			r.rowsDue[metas[i].ID] = r.now().Add(minedWriteLimit)
 		}
 	}
 
 	return nil
 }
 
-// rereadRows reads once the rows of each block in rowsDue, after a poll found the best block
-// mined, and gives the index those it finds (Index.FillRows). A read that succeeds drops the
-// block, also when it finds no rows, and it can run before that block's own mined step has
-// inserted them. A read that fails keeps the block for the next poll. Rows that land after the
-// read are loaded at the next rebuild.
+// rereadRows reads the rows of each block in rowsDue, after a poll found the best block mined, and
+// gives the index those it finds (Index.FillRows). A read that finds rows drops the block, as does
+// one that finds none after the block's deadline. A read that fails, or finds no rows before the
+// deadline, keeps the block for the next poll. Rows that land after the block is dropped are loaded
+// at the next rebuild.
 func (r *Reader) rereadRows(ctx context.Context) {
 	if !r.bestMined || !r.lockLoad(ctx) {
 		return
@@ -570,7 +571,7 @@ func (r *Reader) rereadRows(ctx context.Context) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	for id := range r.rowsDue {
+	for id, until := range r.rowsDue {
 		rows, err := r.source.LaneMapRows(readCtx, id)
 		if err != nil {
 			prometheusLaneReaderLoads.WithLabelValues("error").Inc()
@@ -579,6 +580,13 @@ func (r *Reader) rereadRows(ctx context.Context) {
 		}
 
 		prometheusLaneReaderLoads.WithLabelValues("ok").Inc()
+
+		// The best block being mined does not mean this block's mined step has run: a fork block's
+		// can come later. Its rows are read again on later polls until its deadline.
+		if len(rows) == 0 && r.now().Before(until) {
+			continue
+		}
+
 		delete(r.rowsDue, id)
 
 		got, err := idx.FillRows(id, rows)

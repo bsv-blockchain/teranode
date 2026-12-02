@@ -385,9 +385,9 @@ func TestReaderCountsEachKind(t *testing.T) {
 	})
 }
 
-// A block loaded with no rows before its mined step is read once more after a poll finds the best
-// block mined, and takes the rows its mined step inserted, a block of only its coinbase included. A
-// block loaded mined and one with rows are not read again; a failed read is tried on the next poll.
+// A block loaded with no rows before its mined step is read again after a poll finds the best block
+// mined, until it takes the rows its mined step inserted or a minute passes; a coinbase-only block
+// too. Blocks loaded mined or with rows are not read again.
 func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()
@@ -398,8 +398,9 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		require.NoError(t, store.SetBlockMinedSet(ctx, &minedEmpty.hash, nil))
 
 		late := c.add(minedEmpty)
-		never := c.add(late)
-		coinbaseOnly := c.addBlock(never, 1)
+		early := c.add(late)
+		empty := c.add(early)
+		coinbaseOnly := c.addBlock(empty, 1)
 
 		source := &countingRows{Store: store, reads: map[uint32]int{}}
 		r := newReader(ulogger.TestLogger{}, source, 100)
@@ -426,7 +427,7 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 
 		r.rereadRows(ctx)
 		require.Equal(t, 2, source.of(late.id))
-		require.Equal(t, 2, source.of(never.id))
+		require.Equal(t, 2, source.of(early.id))
 		require.Equal(t, 2, source.of(coinbaseOnly.id))
 		require.InDelta(t, lateRows+2, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
 		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
@@ -436,14 +437,28 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 			r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(coinbaseOnly.id), true, coinbaseOnly.height)
 		})
 
+		// early was read before its own mined step inserted its rows, as a fork block's can be.
+		require.NoError(t, store.InsertLaneMapRows(ctx, early.id, takes(t, 3, 30)))
+
 		r.rereadRows(ctx)
-		require.Equal(t, 2, source.of(never.id), "read again once only")
+		require.Equal(t, 3, source.of(early.id))
+		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 30), true, early.height)
+		})
+
+		// A minute after the load, an empty read is the last.
+		r.now = func() time.Time { return time.Now().Add(2 * minedWriteLimit) }
+
+		r.rereadRows(ctx)
+		r.rereadRows(ctx)
+		require.Equal(t, 4, source.of(empty.id), "read on each poll until the deadline, then dropped")
+		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
 		require.Equal(t, 1, source.of(minedEmpty.id), "a block loaded mined is not read again")
-		require.Equal(t, 2, source.of(coinbaseOnly.id), "read again once only")
+		require.Equal(t, 2, source.of(coinbaseOnly.id))
 		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
-			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
+			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, empty.height)
 		})
 	})
 }
