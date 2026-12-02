@@ -48,7 +48,9 @@ type seamFixture struct {
 	spends []*bt.Tx
 	// spentBy maps each spent outpoint to the transaction that spent it.
 	spentBy map[seamOutpoint]*bt.Tx
-	fees    uint64
+	// feeOf is each spend's fee: the parent output it spends less its own output.
+	feeOf map[chainhash.Hash]uint64
+	fees  uint64
 }
 
 type seamOutpoint struct {
@@ -67,7 +69,7 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 	payTo, err := bscript.NewP2PKHFromPubKeyBytes(pub.Compressed())
 	require.NoError(t, err)
 
-	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx)}
+	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx), feeOf: make(map[chainhash.Hash]uint64)}
 
 	// Four non-coinbase parents with a fabricated input each. Not coinbases on
 	// purpose: the full route enforces coinbase maturity, and a parent stored
@@ -94,6 +96,7 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 		)
 		f.spentBy[seamOutpoint{txid: *parent.TxIDChainHash(), vout: vout}] = tx
 		f.fees += parent.Outputs[vout].Satoshis - sats
+		f.feeOf[*tx.TxIDChainHash()] = parent.Outputs[vout].Satoshis - sats
 
 		return tx
 	}
@@ -208,41 +211,9 @@ func openSeamAerospike(t *testing.T, s *settings.Settings) utxo.Store {
 	return store
 }
 
-// TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation is the
-// PR's production seam end to end: a block streams through pipelineBlockSink into
-// a file blob store as .subtreeToCheck structure files, subtree data and a
-// converted record, and commitParkedBlock then commits it through the real
-// blockvalidation server over gRPC against the same store and a real SQL UTXO
-// store. Nothing on the path is a mock or a spy.
-//
-// Three subtests, one per route:
-//
-//   - "full validation": blockvalidation_catchup_allow_quick_validation false, as
-//     svnode's -assumevalid=0. legacyUnifiedRoute is false and the block takes
-//     ValidateBlockWithOptions, so CheckBlockSubtrees must find the subtrees
-//     missing (the files are .subtreeToCheck, never .subtree), validate every
-//     transaction through the validator, and write the promoted .subtree with
-//     fees rebuilt from transaction meta before the block reward is checked.
-//   - "quick validation reading parents": the default, and Aerospike's only mode.
-//     The block takes quickValidateBlock, which reads the .subtreeToCheck files and
-//     every parent output, records real fees, promotes the .subtree itself and
-//     commits with mined_set.
-//   - "quick validation, outpoint-only": the SQL stores' opt-in. As above, but it
-//     spends by outpoint and records fee 0.
-//   - "quick validation on aerospike": the same block on an Aerospike UTXO store with
-//     outpoint-only spends switched on, which Aerospike does not support, so it reads
-//     the parents and records real fees as in the second subtest.
-//
-// Each subtest asserts which route the server took, by the quick-validation commit
-// histogram, and which spend mode, by the outpoint-only blocks counter. All assert
-// the same end state, because
-// "the chain has the block" is not the claim. On the default route a .subtree written by netsync makes
-// CheckBlockSubtrees skip every subtree, so no transaction is created and the
-// reward check reads the zero fees netsync wrote: with this fixture's coinbase,
-// which claims its fees, that rejects the honest block (observed with the writer
-// reverted to .subtree); with a subsidy-only coinbase it would commit an empty
-// block. The transactions in the store, stamped with the block, and the parents'
-// spends are what say the block was validated.
+// TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation streams a block through
+// netsync's sink and commits it through the real block validation server, once per route and
+// store, and checks the route taken and the transactions, fees and spends left in the store.
 func TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation(t *testing.T) {
 	t.Run("full validation", func(t *testing.T) { runSeam(t, seamRoute{}) })
 	t.Run("quick validation reading parents", func(t *testing.T) { runSeam(t, seamRoute{quick: true}) })
@@ -356,7 +327,7 @@ func runSeam(t *testing.T, route seamRoute) {
 		if route.quick && route.outpointOnly && !route.aerospike {
 			require.Zero(t, md.Fee, "%s: the outpoint-only mode reads no parent, so it records fee 0", tx.TxIDChainHash())
 		} else {
-			require.NotZero(t, md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())
+			require.Equal(t, f.feeOf[*tx.TxIDChainHash()], md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())
 		}
 	}
 
