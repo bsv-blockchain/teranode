@@ -289,7 +289,8 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 
 	_, err = service.Prune(pruneCtx, pruneHeight, "<test-hash>")
 	require.NoError(t, err)
-	require.NotZero(t, service.laneJudgeDeadline.Load(), "a pass starts its judging budget")
+	require.WithinDuration(t, time.Now().Add(2*time.Minute), time.Unix(0, service.laneJudgeDeadline.Load()), 30*time.Second,
+		"a pass starts a two-minute judging budget")
 
 	require.Equal(t, before["both delete"]+2, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled), "settled and zero-output")
 	require.Equal(t, before["shallow"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
@@ -996,11 +997,22 @@ func TestLaneShadowCountsAMiscountedRecordUnread(t *testing.T) {
 // before, reads no page and is counted unjudged budget; with no pass started there is no budget.
 func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	svc := laneShadowTestService(t)
+	svc.settings.Pruner.SkipDeletions = false
 
-	var reads int
+	var reads, deletes int
 
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
-		reads++
+		if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+			reads++
+
+			return nil
+		}
+
+		deletes++
+
+		for _, r := range records {
+			r.BatchRec().ResultCode = types.OK
+		}
 
 		return nil
 	}
@@ -1022,6 +1034,7 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	}
 
 	require.Zero(t, reads, "no page read once the budget is spent")
+	require.Equal(t, 2, deletes, "today's delete batches are still sent")
 	require.Equal(t, budget+2, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}))
 	require.Equal(t, unread, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread), "not judged")
 	require.True(t, svc.laneBudgetLogged.Load())

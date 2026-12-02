@@ -165,6 +165,8 @@ func (l *laneShadow) readPages() {
 		return
 	}
 
+	start := time.Now()
+
 	var (
 		paged []*lanePaged
 		n     int
@@ -203,6 +205,9 @@ func (l *laneShadow) readPages() {
 		paged = append(paged, p)
 		n += len(p.keys)
 	}
+
+	// The scan and the page keys count as the rule's time; the read's wait does not.
+	l.judge.Time(start)
 
 	if n > 0 {
 		l.readPageBins(paged, n)

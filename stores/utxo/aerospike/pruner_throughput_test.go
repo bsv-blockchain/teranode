@@ -208,14 +208,29 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 	result := pruneResult{deleted: deleted, elapsed: elapsed}
 
 	if w.lanes != "" {
-		// A paged child's pages are deleted with it, and counted as records of their own.
-		require.GreaterOrEqual(t, deleted, int64(children), "every seeded child must be pruned")
+		// A paged child's page is deleted with it, and counted as a record of its own.
+		pages := 0
+		for n := range children {
+			if laneShapeOutputs(n, store.GetUtxoBatchSize()) > store.GetUtxoBatchSize() {
+				pages++
+			}
+		}
+
+		require.Equal(t, int64(children+pages), deleted, "every seeded child and its page must be pruned and nothing else")
 
 		result.sentBytes = containerSentBytes(t, client) - sentBefore
 		result.cpu = processCPU(t) - cpuBefore
 		result.judge = time.Duration((laneJudgeSeconds(t) - judgeBefore) * float64(time.Second))
 		result.judged = laneJudged(t, "") - judgedBefore
 		result.settled = laneJudged(t, "settled") - settledBefore
+
+		if w.lanes == "shadow" {
+			// A page another worker deleted first leaves its master unread, so not every verdict settles.
+			require.Equal(t, float64(children), result.judged, "every child is judged once")
+			require.Greater(t, result.settled, 0.95*float64(children), "the spends carried their positions")
+		} else {
+			require.Zero(t, result.judged, "nothing is judged at off")
+		}
 	} else {
 		require.Equal(t, int64(children), deleted, "every seeded child must be pruned and nothing else")
 	}
