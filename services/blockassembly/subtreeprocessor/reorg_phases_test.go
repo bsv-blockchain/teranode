@@ -6,12 +6,15 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -85,16 +88,16 @@ type steppingClock struct {
 type timedConflictRecoveryStore struct {
 	utxo.Store
 	clock  *steppingClock
-	active bool
-	calls  int
+	active atomic.Bool
+	calls  atomic.Int32
 }
 
 func (s *timedConflictRecoveryStore) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*utxo.ConflictRecovery, error) {
-	if s.active {
+	if s.active.Load() {
 		s.clock.mu.Lock()
 		s.clock.now = s.clock.now.Add(time.Second)
 		s.clock.mu.Unlock()
-		s.calls++
+		s.calls.Add(1)
 	}
 
 	return s.Store.LoadConflictRecovery(ctx, id)
@@ -118,6 +121,21 @@ func phaseSampleCount(t *testing.T, op, phase string) uint64 {
 	require.NoError(t, prometheusSubtreeProcessorReorgPhase.WithLabelValues(op, phase).(prometheus.Histogram).Write(m))
 
 	return m.GetHistogram().GetSampleCount()
+}
+
+// Most forward phases take under 10 ms, so the buckets resolve a millisecond and below, and still
+// reach the minutes a phase takes at scale.
+func TestReorgPhaseHistogram_ResolvesMillisecondsAndMinutes(t *testing.T) {
+	initPrometheusMetrics()
+
+	prometheusSubtreeProcessorReorgPhase.WithLabelValues("unittest", "buckets").Observe(0.0005)
+
+	m := &dto.Metric{}
+	require.NoError(t, prometheusSubtreeProcessorReorgPhase.WithLabelValues("unittest", "buckets").(prometheus.Histogram).Write(m))
+
+	buckets := m.GetHistogram().GetBucket()
+	require.LessOrEqual(t, buckets[0].GetUpperBound(), 0.001)
+	require.GreaterOrEqual(t, buckets[len(buckets)-1].GetUpperBound(), 600.0)
 }
 
 func TestPhaseTimer_LogsAndObservesEachPhase(t *testing.T) {
@@ -170,6 +188,7 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	cfg := smallScenarioConfig()
 	cfg.pending = 30_000 // the remainder of each step is above the parallel threshold
 	sc := newReorgScenario(t, cfg)
+	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
@@ -186,8 +205,102 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	require.Equal(t, want, logger.phases("reorgBlocks"))
 }
 
+// With a disk tx map the reorg releases the retired maps and their log directories before it
+// returns. That is the last phase, so it is in the total; a failed reorg records its failing phase
+// before it.
+func TestReorgBlocks_DiskMapCleanupIsAPhase(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed %t", fail), func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.diskTxMap = true
+			sc := newReorgScenario(t, cfg)
+
+			logger := &phaseLogger{}
+			sc.stp.logger = logger
+			sc.stp.clock = &steppingClock{now: time.Now(), step: time.Second}
+
+			if fail {
+				sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[0].Subtrees[0]}
+				require.Error(t, sc.run(t))
+			} else {
+				require.NoError(t, sc.run(t))
+			}
+
+			phases := logger.phases("reorgBlocks")
+			require.Equal(t, "disk_map_cleanup", phases[len(phases)-1])
+
+			if fail {
+				require.Equal(t, "after_last_phase", phases[len(phases)-2])
+			}
+
+			// The stepping clock makes every phase whole seconds, and the total is their sum, so the
+			// cleanup is in it.
+			summary := logger.summary("reorgBlocks")
+			require.Contains(t, summary, " disk_map_cleanup=1s")
+
+			sum := 0
+
+			for _, m := range regexp.MustCompile(` ([a-z_0-9]+)=(\d+)s`).FindAllStringSubmatch(summary, -1) {
+				if m[1] == "total" {
+					continue
+				}
+
+				n, err := strconv.Atoi(m[2])
+				require.NoError(t, err)
+
+				sum += n
+			}
+
+			require.Contains(t, summary, fmt.Sprintf("total=%ds ", sum))
+		})
+	}
+}
+
+// A forward step has no remainder or drain phase for a block without subtrees or one that takes the
+// own-block branch, so each is a phase of its own and its time is not part of the next phase.
+func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
+	t.Run("block without subtrees", func(t *testing.T) {
+		sc := newReorgScenario(t, smallScenarioConfig())
+		sc.forward[1].Subtrees = nil
+
+		logger := &phaseLogger{}
+		sc.stp.logger = logger
+
+		require.NoError(t, sc.run(t))
+
+		phases := logger.phases("reorgBlocks")
+		require.Equal(t, 1, countOf(phases, "forward_empty_block"))
+		require.Equal(t, 1, countOf(phases, "forward_drain"), "the other step has a block to drain against")
+	})
+
+	t.Run("own block", func(t *testing.T) {
+		stp := newTestProcessorNoStart(t)
+		logger := &phaseLogger{}
+		stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+
+		current, err := subtreepkg.NewTreeByLeafCount(8)
+		require.NoError(t, err)
+
+		mined := NewSortedHashSet(0)
+		require.NoError(t, mined.Freeze(1))
+
+		require.NoError(t, stp.processRemainderTransactionsAndDequeue(t.Context(), &RemainderTransactionParams{
+			Block:            &model.Block{Header: blockHeader, CoinbaseTx: coinbaseTx},
+			CurrentSubtree:   current,
+			TransactionMap:   mined,
+			CurrentTxMap:     NewSplitTxInpointsMap(16),
+			SkipNotification: true,
+		}))
+
+		stp.phases.finish(false)
+		require.Equal(t, []string{"forward_own_block"}, logger.phases("reorgBlocks"))
+	})
+}
+
+// A small remainder takes the sequential branch, and the summary carries the starting sizes and the marks.
 func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
@@ -197,15 +310,6 @@ func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	phases := logger.phases("reorgBlocks")
 	require.Contains(t, phases, "remainder_add_nodes")
 	require.NotContains(t, phases, "remainder_map_insert")
-}
-
-func TestReorgBlocks_SummaryCarriesTheCounts(t *testing.T) {
-	sc := newReorgScenario(t, smallScenarioConfig())
-
-	logger := &phaseLogger{}
-	sc.stp.logger = logger
-
-	require.NoError(t, sc.run(t))
 
 	summary := logger.summary("reorgBlocks")
 	require.NotEmpty(t, summary)
@@ -233,16 +337,20 @@ func TestReset_LogsEachPhaseOnceInOrder(t *testing.T) {
 	before := phaseSampleCount(t, "reset", "conflict_intents")
 
 	require.NoError(t, sc.stp.reset(sc.genesis, []*model.Block{sc.lost}, sc.forward, false, func() error {
-		store.active = true
+		store.active.Store(true)
 		return nil
 	}))
 
 	require.Equal(t, []string{
 		"upfront_reads", "mark_assembly", "clear_and_retire", "move_back", "move_forward", "post_process", "queue_discard", "conflict_intents",
 	}, logger.phases("reset"))
-	require.Equal(t, 3, store.calls)
-	require.Contains(t, logger.summary("reset"), "total=3s ")
-	require.Contains(t, logger.summary("reset"), " conflict_intents=3s")
+
+	// Each timed call took one second, however many the cleanup makes: the phase and the total carry
+	// all of them.
+	calls := store.calls.Load()
+	require.Positive(t, calls)
+	require.Contains(t, logger.summary("reset"), fmt.Sprintf("total=%ds ", calls))
+	require.Contains(t, logger.summary("reset"), fmt.Sprintf(" conflict_intents=%ds", calls))
 	require.Equal(t, before+1, phaseSampleCount(t, "reset", "conflict_intents"))
 }
 
@@ -401,6 +509,85 @@ func TestReorgBlocks_SummaryCarriesTheQueueAndRemainderCounts(t *testing.T) {
 	require.Regexp(t, ` remainder=[1-9]\d* `, summary)
 }
 
+// arrivalLogger runs onPhase on the debug line of each phase, on the goroutine that ended it.
+type arrivalLogger struct {
+	phaseLogger
+	onPhase func(phase string)
+}
+
+func (l *arrivalLogger) Debugf(format string, args ...interface{}) {
+	l.phaseLogger.Debugf(format, args...)
+
+	if m := phaseLine.FindStringSubmatch(fmt.Sprintf(format, args...)); m != nil {
+		l.onPhase(m[2])
+	}
+}
+
+// A panic part way through a fork reorg records the phase it was in as after_last_phase, logs the
+// summary, and still propagates.
+func TestReorgBlocks_PanicRecordsTheFailingPhase(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &arrivalLogger{onPhase: func(phase string) {
+		if phase == "forward_reset_state" {
+			panic("boom")
+		}
+	}}
+	sc.stp.logger = logger
+
+	require.PanicsWithValue(t, "boom", func() { _ = sc.run(t) })
+
+	phases := logger.phases("reorgBlocks")
+	require.Equal(t, "after_last_phase", phases[len(phases)-1])
+	require.Equal(t, 1, countOf(phases, "after_last_phase"))
+	require.Contains(t, phases, "move_back_finish")
+	require.NotContains(t, phases, "forward_commit")
+	require.Contains(t, logger.summary("reorgBlocks"), " after_last_phase=")
+}
+
+// drain_queue is how many transactions a forward step finds in the queue: the ones that arrived
+// since the head drain. They arrive while the first step runs, so it reports them and the second
+// reports none.
+func TestReorgBlocks_DrainQueueCountIsWhatArrivedSinceTheLastDrain(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	const arrivals = 7
+
+	sent := false
+	logger := &arrivalLogger{onPhase: func(phase string) {
+		if phase != "forward_reset_state" || sent {
+			return
+		}
+
+		sent = true
+		nodes := make([]subtreepkg.Node, arrivals)
+		inpoints := make([]*subtreepkg.TxInpoints, arrivals)
+
+		for i := range arrivals {
+			id := kindIntake | scenarioID(i)
+			p := voutZeroInpoints(sc.confirmedParent(id))
+			nodes[i] = subtreepkg.Node{Hash: sc.hash(id), Fee: 200, SizeInBytes: 250}
+			inpoints[i] = &p
+		}
+
+		sc.stp.AddBatch(nodes, inpoints)
+	}}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+	require.True(t, sent)
+
+	drained := drainQueueRe.FindAllStringSubmatch(logger.summary("reorgBlocks"), -1)
+	require.Len(t, drained, len(sc.forward))
+	require.Equal(t, strconv.Itoa(arrivals), drained[0][1])
+
+	for _, d := range drained[1:] {
+		require.Equal(t, "0", d[1])
+	}
+}
+
+var drainQueueRe = regexp.MustCompile(` drain_queue=(\d+)`)
+
 // BenchmarkReorgPath times a fork reorg of one block back and two forward through reorgBlocks, the
 // production call site, on the scenario shape of issue 2269: the lost block about twice the pending
 // set and almost entirely in the winners, the winners taking the oldest pending transactions. It is
@@ -409,6 +596,10 @@ func TestReorgBlocks_SummaryCarriesTheQueueAndRemainderCounts(t *testing.T) {
 // The name matches the subtreeprocessor-unit filter of the benchmark-compare workflow, which runs
 // with -short: under -short only the 256K pending set runs, so the job stays inside its budget. The
 // larger sets run without -short. The 125M and larger sizes are the reorgscale suite.
+//
+// Subtree storage is excluded: the scenario's listener acknowledges each subtree without storing it,
+// so store_wait is a channel round trip, not production's writes. Those have their own histogram,
+// teranode_blockassembly_subtree_store_step_seconds, from storeSubtreeData.
 //
 // Each iteration builds a fresh scenario outside the timer, because a reorg consumes its input.
 func BenchmarkReorgPath(b *testing.B) {
