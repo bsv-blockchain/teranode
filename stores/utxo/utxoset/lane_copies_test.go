@@ -739,6 +739,26 @@ func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
 		require.Equal(t, lane.AppendPositions(nil, []uint64{md.LanePosition}), got)
 	})
 
+	t.Run("a spend repeated by the same transaction answers from the journal", func(t *testing.T) {
+		parent := mkTx(t, 1, 7_500)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 0)
+		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly())
+		require.NoError(t, err)
+
+		_, spends, err := s.SpendAndCreate(ctx, child, 101)
+		require.NoError(t, err)
+
+		want := expectedParentLanes(t, s, ctx, child)
+		require.Equal(t, want, lane.AppendPositions(nil, utxo.SpendLanePositions(child, spends)), "the replay answers the parent's position")
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	})
+
 	t.Run("a copy the caller names wins", func(t *testing.T) {
 		parent := mkTx(t, 1, 7_000)
 		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())

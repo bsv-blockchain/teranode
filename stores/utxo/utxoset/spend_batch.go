@@ -688,7 +688,12 @@ func (s *Store) classifyPlanMisses(ctx context.Context, q pgx.Tx, p *spendPlan, 
 // that old cannot be recognised either, which is a stated limit of delete-on-spend rather than
 // a gap to paper over.
 func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, done map[int32]struct{}) error {
-	rows, err := q.Query(ctx, spenderSQL, p.leaves, p.ukeys, p.txids, p.idx)
+	stmt := spenderSQL
+	if s.laneCoinColumn {
+		stmt = spenderLaneSQL
+	}
+
+	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] find spender", err)
 	}
@@ -707,9 +712,17 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
+			lanePosition *int64
 		)
 
-		if err := rows.Scan(&k, &spender, &satoshis, &script, &hashOverride); err != nil {
+		var err error
+		if s.laneCoinColumn {
+			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride, &lanePosition)
+		} else {
+			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride)
+		}
+
+		if err != nil {
 			return errors.NewStorageError("[utxoset][Spend] spender scan", err)
 		}
 
@@ -744,6 +757,12 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			sp.ConflictingTxID = nil
 
 			sp.Err = p.claimMismatch(in, sp, satoshis, script, hashOverride, p.skipClaim[p.owner[k]])
+
+			// A replay answers its parent's lane position from the journal row, as the first
+			// spend answered it from the coin row.
+			if s.laneShadow && lanePosition != nil {
+				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
+			}
 
 			if in != nil {
 				decorateInput(in, satoshis, script, hashOverride)

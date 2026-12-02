@@ -162,29 +162,35 @@ func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {
 
 	for name, send := range map[string]func(ctx context.Context) error{
 		"repair": func(ctx context.Context) error {
-			return s.RepairParentLanePositions(ctx, []chainhash.Hash{{1}}, [][]uint64{{lane.Pack(1, 1)}})
+			return s.RepairParentLanePositions(ctx, []chainhash.Hash{{1}}, [][]uint64{{lane.Pack(1, 1)}}, nil)
 		},
 		"read": func(ctx context.Context) error {
 			_, err := s.ReadListLanes(ctx, []chainhash.Hash{{1}})
 			return err
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			sent = nil
+		for _, deadline := range []time.Duration{300 * time.Millisecond, 2 * time.Second} {
+			t.Run(name+" "+deadline.String(), func(t *testing.T) {
+				sent = nil
 
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
+				ctx, cancel := context.WithTimeout(t.Context(), deadline)
+				defer cancel()
 
-			const used = 500 * time.Millisecond
+				end, _ := ctx.Deadline()
+				before := time.Until(end)
 
-			time.Sleep(used)
+				require.NoError(t, send(ctx))
 
-			require.NoError(t, send(ctx))
-			require.NotNil(t, sent)
-			require.Positive(t, sent.TotalTimeout)
-			require.Positive(t, sent.SocketTimeout, "zero would be no socket timeout at all")
-			require.LessOrEqual(t, sent.TotalTimeout, 2*time.Second-used, "the time left when sent, not the whole deadline")
-			require.LessOrEqual(t, sent.SocketTimeout, 2*time.Second-used)
-		})
+				after := time.Until(end)
+
+				require.NotNil(t, sent)
+				// Both timeouts are the time left when the batch was sent: no more, and no
+				// fixed cap below it.
+				for _, sentTimeout := range []time.Duration{sent.TotalTimeout, sent.SocketTimeout} {
+					require.LessOrEqual(t, sentTimeout, before)
+					require.GreaterOrEqual(t, sentTimeout, after)
+				}
+			})
+		}
 	}
 }

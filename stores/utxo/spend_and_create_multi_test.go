@@ -133,12 +133,13 @@ type listLaneFakeStore struct {
 	spendLane map[chainhash.Hash]uint64
 	burns     map[string]int
 	repairs   map[chainhash.Hash][]uint64
+	held      map[chainhash.Hash][]uint64
 }
 
 func newListLaneFakeStore(take []uint64, real map[chainhash.Hash]uint64, existing ...*bt.Tx) *listLaneFakeStore {
 	s := &listLaneFakeStore{take: take, real: real, existing: map[chainhash.Hash]bool{},
 		created: map[chainhash.Hash]*CreateOptions{}, spendLane: map[chainhash.Hash]uint64{}, burns: map[string]int{},
-		repairs: map[chainhash.Hash][]uint64{}}
+		repairs: map[chainhash.Hash][]uint64{}, held: map[chainhash.Hash][]uint64{}}
 
 	for _, tx := range existing {
 		s.existing[*tx.TxIDChainHash()] = true
@@ -201,12 +202,13 @@ func (s *listLaneFakeStore) BurnLanePositions(_ Caller, reason string, n int) {
 	s.mu.Unlock()
 }
 
-func (s *listLaneFakeStore) RepairParentLanePositions(_ context.Context, txids []chainhash.Hash, parents [][]uint64) error {
+func (s *listLaneFakeStore) RepairParentLanePositions(_ context.Context, txids []chainhash.Hash, parents, held [][]uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for i := range txids {
 		s.repairs[txids[i]] = parents[i]
+		s.held[txids[i]] = held[i]
 	}
 
 	return nil
@@ -270,6 +272,9 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 		*orphan.TxIDChainHash(): {lane.Pack(1, 9)},
 		*stray.TxIDChainHash():  nil,
 	}, store.repairs, "only the children whose copy the spends contradict or cannot confirm are written again")
+	require.Equal(t, store.created[*stray.TxIDChainHash()].ParentLanePositions, store.held[*stray.TxIDChainHash()],
+		"a removal holds the copy the child was created with")
+	require.NotNil(t, store.held[*stray.TxIDChainHash()])
 	require.Equal(t, []uint64{taken[8]}, store.created[*quietChild.TxIDChainHash()].ParentLanePositions,
 		"a copy of a parent this list wrote stands without an answer to confirm it")
 
@@ -386,6 +391,10 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 			got, repaired := store.repairs[*child.TxIDChainHash()]
 			require.Equal(t, tc.wantRepair, repaired)
 			require.Equal(t, tc.want, got)
+
+			if repaired {
+				require.Equal(t, tc.stored, store.held[*child.TxIDChainHash()], "the copy it read, which a removal is conditional on")
+			}
 			require.InDelta(t, tc.failed, testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))-failedBefore, 0)
 
 			if tc.readErr == nil && !tc.unreadable {

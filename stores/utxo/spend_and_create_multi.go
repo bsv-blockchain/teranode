@@ -526,11 +526,11 @@ type listLaneStore interface {
 
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
 // records it already holds: txids[i] gets parents[i]. A below-checkpoint list calls it for a child
-// it created before its spends whose copy, built from the positions the list took, turned out
-// missing or wrong.
-// A nil entry removes the child's copy.
+// whose copy turned out missing or wrong. A nil parents[i] removes the copy, and only while the
+// record still holds held[i], the copy the list wrote or read: a removal never undoes a copy
+// another attempt confirmed in the meantime. A rewrite ignores held[i].
 type ParentLanePositionsRepairer interface {
-	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents [][]uint64) error
+	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents, held [][]uint64) error
 }
 
 // listLaneRepairTimeout bounds the repair write of a list's copies. It runs on a context the
@@ -671,6 +671,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		counts  map[string]int
 		txids   []chainhash.Hash
 		parents [][]uint64
+		held    [][]uint64
 	)
 
 	for i := range l.positions {
@@ -682,9 +683,11 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				case want != nil && !slices.Equal(want, l.copies[i]):
 					txids = append(txids, l.list.TxIDs[i])
 					parents = append(parents, want)
+					held = append(held, l.copies[i])
 				case want == nil && l.copies[i] != nil && !l.parentsWritten(i):
 					txids = append(txids, l.list.TxIDs[i])
 					parents = append(parents, nil)
+					held = append(held, l.copies[i])
 				}
 			}
 
@@ -701,9 +704,11 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 			case want != nil && !slices.Equal(want, stored):
 				txids = append(txids, l.list.TxIDs[i])
 				parents = append(parents, want)
+				held = append(held, stored)
 			case want == nil && stored != nil && results[i].Spends != nil:
 				txids = append(txids, l.list.TxIDs[i])
 				parents = append(parents, nil)
+				held = append(held, stored)
 			}
 		}
 
@@ -738,7 +743,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
 	defer cancel()
 
-	_ = l.store.RepairParentLanePositions(repairCtx, txids, parents)
+	_ = l.store.RepairParentLanePositions(repairCtx, txids, parents, held)
 }
 
 // listItems gives each transaction of a list the options it is written with: ItemOptions(i), with

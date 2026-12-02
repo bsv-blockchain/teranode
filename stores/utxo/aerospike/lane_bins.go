@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -189,6 +190,17 @@ func anyLaneList(v interface{}) []uint64 {
 	return out
 }
 
+// heldParentLanePositions is a filter that passes a record only while its parent lane-position bin
+// is exactly held, as parentLanePositionsBin writes it.
+func heldParentLanePositions(held []uint64) *aerospike.Expression {
+	values := make([]aerospike.Value, len(held))
+	for i, p := range held {
+		values[i] = aerospike.NewLongValue(lane.ToSigned(p))
+	}
+
+	return aerospike.ExpEq(aerospike.ExpListBin(fields.ParentLanePositions.String()), aerospike.ExpListVal(values...))
+}
+
 // repairParentLanePositionsBin is parentLanePositionsBin for a repair, where nil removes the bin.
 func repairParentLanePositionsBin(parents []uint64) (*aerospike.Bin, error) {
 	if parents == nil {
@@ -271,11 +283,12 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
 // parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
 // it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
-// created again. The batch is sent with its timeouts cut to ctx's deadline, and not at all once it
-// has passed. It is called only by a below-checkpoint list,
-// for a child created before its spends whose copy turned out missing or wrong. A record whose
-// write fails keeps the copy it had; the counter says how many.
-func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents [][]uint64) error {
+// created again. A removal carries a filter on held[i], so a copy that changed since the caller had
+// it is left, and not counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
+// and not at all once it has passed. It is called only by a below-checkpoint list, for a child whose
+// copy turned out missing or wrong. A record whose write fails keeps the copy it had; the counter
+// says how many.
+func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents, held [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
 	}
@@ -286,6 +299,19 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 	records := make([]aerospike.BatchRecordIfc, 0, len(txids))
 
 	for i := range txids {
+		writePolicy := policy
+
+		if parents[i] == nil {
+			// A removal goes through only while the record holds the copy the caller had.
+			if i >= len(held) || held[i] == nil {
+				continue
+			}
+
+			writePolicy = aerospike.NewBatchWritePolicy()
+			writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
+			writePolicy.FilterExpression = heldParentLanePositions(held[i])
+		}
+
 		bin, err := repairParentLanePositionsBin(parents[i])
 		if err != nil {
 			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
@@ -298,7 +324,7 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 			continue
 		}
 
-		records = append(records, aerospike.NewBatchWrite(policy, key, aerospike.PutOp(bin)))
+		records = append(records, aerospike.NewBatchWrite(writePolicy, key, aerospike.PutOp(bin)))
 	}
 
 	if len(records) == 0 {
@@ -316,9 +342,14 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 	written, failed := 0, 0
 
 	for _, r := range records {
-		if err == nil && r.BatchRec().Err == nil {
+		var aErr *aerospike.AerospikeError
+
+		switch recErr := r.BatchRec().Err; {
+		case err == nil && recErr == nil:
 			written++
-		} else {
+		case err == nil && errors.As(recErr, &aErr) && aErr.ResultCode == types.FILTERED_OUT:
+			// Another attempt changed the copy since it was read: it is left as that attempt wrote it.
+		default:
 			failed++
 		}
 	}

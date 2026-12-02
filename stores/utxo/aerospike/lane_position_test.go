@@ -328,9 +328,8 @@ func slotLanes(t *testing.T, v interface{}) []uint64 {
 }
 
 // A spend that carries the spender's lane position records it in each parent output's slot, in the
-// same write: teranode.lua on the stock server the tests run. A spend repeated by the same spender
-// writes nothing, Unspend clears the position, and a spend without one leaves the record exactly as
-// before, with no slot bin at all.
+// same write (teranode.lua). A repeat by the same spender fills only an empty slot, Unspend clears
+// the position, and a spend without one writes no slot bin at all.
 func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 	t.Parallel()
 
@@ -370,6 +369,33 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 
 		v, _ = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.Equal(t, []uint64{0, 0, 0}, slotLanes(t, v), "Unspend clears the positions")
+	})
+
+	t.Run("a repeat fills a slot the first spend left empty", func(t *testing.T) {
+		parent := laneParent(t, 5, 2)
+		_, err := store.Create(ctx, parent, 100)
+		require.NoError(t, err)
+
+		child := laneChild(t, parent, 0, 1)
+
+		_, err = store.Spend(ctx, child, 101)
+		require.NoError(t, err)
+
+		_, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.False(t, ok, "spent without a position: no slot")
+
+		_, err = store.SpendWithLanePosition(ctx, child, 101, position, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.True(t, ok)
+		require.Equal(t, []uint64{position, position}, slotLanes(t, v), "the repeat filled both empty slots")
+
+		_, err = store.SpendWithLanePosition(ctx, child, 101, lane.Pack(3, 3), utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		v, _ = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []uint64{position, position}, slotLanes(t, v), "a filled slot is never overwritten")
 	})
 
 	t.Run("a spend without a position writes no slot bin", func(t *testing.T) {
@@ -705,8 +731,8 @@ func TestSpendAndCreateRecordsTheCreatesPositionInTheParentsSlot(t *testing.T) {
 
 // A spend that carried the spender's position and was refused partway keeps the position burned: a
 // parent spent before the refusal may keep it in its slot, because a rollback after a lock refusal is
-// skipped, a rollback after a double spend can fail, and a retry by the same spender writes nothing
-// there. Handing the position to the next create would leave that slot naming another transaction.
+// skipped, a rollback after a double spend can fail, and a retry by the same spender never overwrites
+// it. Handing the position to the next create would leave that slot naming another transaction.
 // A double spend of a single output, refused before any write, returns it (the shared contract).
 func TestRefusedLaneSpendKeepsItsPositionBurned(t *testing.T) {
 	t.Parallel()
@@ -1000,7 +1026,7 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 
 		require.Error(t, store.RepairParentLanePositions(ctx,
 			[]chainhash.Hash{*child.TxIDChainHash(), *missing.TxIDChainHash()},
-			[][]uint64{{parentPosition}, {parentPosition}}), "the missing record's write fails")
+			[][]uint64{{parentPosition}, {parentPosition}}, nil), "the missing record's write fails")
 
 		v, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok)
@@ -1020,16 +1046,24 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 		defer cancel()
 
-		require.Error(t, store.RepairParentLanePositions(expired, []chainhash.Hash{*child.TxIDChainHash()}, [][]uint64{nil}),
+		childID := []chainhash.Hash{*child.TxIDChainHash()}
+
+		require.Error(t, store.RepairParentLanePositions(expired, childID, [][]uint64{nil}, [][]uint64{{parentPosition}}),
 			"a repair with no time left sends nothing")
 
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok, "the copy is untouched")
 
-		require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]uint64{nil}))
+		// Another attempt rewrote the copy since this one read lane.Pack(1, 1): the removal leaves it.
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, [][]uint64{nil}, [][]uint64{{lane.Pack(1, 1)}}))
 
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-		require.False(t, ok, "a nil copy removes the bin")
+		require.True(t, ok, "a copy that changed since it was read stays")
+
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, [][]uint64{nil}, [][]uint64{{parentPosition}}))
+
+		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.False(t, ok, "a nil copy removes the bin it still holds")
 	})
 }
 
