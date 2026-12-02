@@ -42,7 +42,7 @@ func (s *SQL) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGr
 	}
 
 	if l < 0 || l > lane.MaxLane || first <= 0 || first > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
-		return lane.CapGrant{}, false, errors.NewProcessingError("lane %d hand-out at %d holds out-of-range values", l, first)
+		return lane.CapGrant{}, false, errors.NewProcessingError("lane %d hand-out at height %d holds out-of-range values (first position %d)", l, h, first)
 	}
 
 	return lane.CapGrant{Lane: uint8(l), First: uint64(first), Height: uint32(h)}, true, nil
@@ -111,7 +111,7 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, height uint32) (lane.Ca
 			if first <= 0 || first > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
 				_ = rows.Close()
 
-				return g, false, errors.NewProcessingError("lane %d hand-out at %d holds out-of-range values", l, first)
+				return g, false, errors.NewProcessingError("lane %d hand-out at height %d holds out-of-range values (first position %d)", l, h, first)
 			}
 
 			n++

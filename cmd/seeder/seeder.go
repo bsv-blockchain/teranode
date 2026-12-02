@@ -910,7 +910,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	// re-runs with -force), so a failed write is not fatal to a finished import.
 	tipRecord := fmt.Sprintf("%d %s\n", height, hash.String())
 	if err = blockStore.Set(ctx, nil, fileformat.FileTypeDat, []byte(tipRecord), bloboptions.WithFilename(importedTipFilename), bloboptions.WithNoHashPrefix(), bloboptions.WithAllowOverwrite(true)); err != nil {
-		logger.Warnf("could not record the imported tip hash, -recover-checkpoint will be unavailable for this import: %v", err)
+		logger.Warnf("could not record the imported tip hash, so -recover-checkpoint, and at shadow the plain re-run that finishes this seed's rows, will refuse; re-run with -force over the existing stores, which reuses this seed's lane grant and reads the file again: %v", err)
 	}
 
 	return &utxoSetTip{hash: hash, height: height, lanes: lanes}, nil
