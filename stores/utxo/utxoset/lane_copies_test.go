@@ -402,11 +402,14 @@ func TestLaneCoverageCountsCarriedPositions(t *testing.T) {
 	require.Equal(t, recordsBefore["own/yes"]+1, recordsAfter["own/yes"])
 	require.Equal(t, recordsBefore["parents/yes"]+1, recordsAfter["parents/yes"])
 
-	// A child whose parent read gave no position is counted without parents.
+	// A child whose caller names no copy takes it from its spends' answers, and counts as carrying it.
 	other := childOf(t, child, 0)
 	_, _, err = s.SpendAndCreate(ctx, other, 102, utxo.WithLanePosition(lane.Pack(7, 3)))
 	require.NoError(t, err)
-	require.Equal(t, recordsAfter["parents/no"]+1, readLaneRecordCoverage(t)["parents/no"])
+
+	recordsLast := readLaneRecordCoverage(t)
+	require.Equal(t, recordsAfter["parents/yes"]+1, recordsLast["parents/yes"])
+	require.Equal(t, recordsAfter["parents/no"], recordsLast["parents/no"])
 }
 
 // A list that creates and spends an output inside itself writes that spend straight to the journal,
@@ -667,4 +670,103 @@ func TestPreservedCopyFromACoinRowCarriesItsPosition(t *testing.T) {
 	require.True(t, ok, "the coin row gives a preserved copy")
 	require.False(t, null)
 	require.Equal(t, lane.ToSigned(want), v)
+}
+
+// expectedParentLanes is the copy a child should hold: each distinct parent's own lane position, in
+// the child's inpoint order, read from the parents' records.
+func expectedParentLanes(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) []byte {
+	t.Helper()
+
+	inputLanes := make([]uint64, len(tx.Inputs))
+
+	for vin, in := range tx.Inputs {
+		md, err := s.Get(ctx, in.PreviousTxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.True(t, lane.Valid(md.LanePosition), "parent of input %d has a position", vin)
+
+		inputLanes[vin] = md.LanePosition
+	}
+
+	return lane.AppendPositions(nil, utxo.ParentLanePositions(tx, inputLanes))
+}
+
+// A child written with no copy from its caller takes one from its own spends, which answer each
+// parent's position: on the batched path, on the single path, and on the netted list's families,
+// where a parent in the same list answers the position the list took for it.
+func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	require.NotNil(t, s.spendAndCreateBatcher, "the test store batches, as production does")
+
+	positions := make([]uint64, 200)
+	for i := range positions {
+		positions[i] = lane.Pack(12, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	s.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { s.SetLanePositionSource(nil) })
+
+	t.Run("batched", func(t *testing.T) {
+		parent := mkTx(t, 2, 5_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 1)
+		_, _, err = s.SpendAndCreate(ctx, child, 101)
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, expectedParentLanes(t, s, ctx, child), got)
+	})
+
+	t.Run("single", func(t *testing.T) {
+		parent := mkTx(t, 1, 6_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 0)
+		md, err := s.Get(ctx, parent.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+
+		options := &utxo.CreateOptions{LanePosition: lane.Pack(12, 199)}
+		_, _, err = s.spendAndCreateOne(ctx, child, 101, options, utxo.WithLanePosition(options.LanePosition))
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, lane.AppendPositions(nil, []uint64{md.LanePosition}), got)
+	})
+
+	t.Run("a copy the caller names wins", func(t *testing.T) {
+		parent := mkTx(t, 1, 7_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		named := lane.Pack(3, 3)
+		child := childOf(t, parent, 0)
+		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithParentLanePositions([]uint64{named}))
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, lane.AppendPositions(nil, []uint64{named}), got)
+	})
+
+	t.Run("families", func(t *testing.T) {
+		w := tests.BuildMultiWorkload(t, 0xe7, 3, 3)
+		w.StoreRoots(t, s, 920)
+
+		results, err := s.SpendAndCreateMulti(ctx, w.Txs, 921, utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, tx := range w.Txs {
+			require.NoError(t, results[i].Err)
+
+			got, ok := parentLanes(t, s, ctx, "tx_ident", tx)
+			require.True(t, ok)
+			require.Equal(t, expectedParentLanes(t, s, ctx, tx), got, "transaction %d", i)
+		}
+	})
 }

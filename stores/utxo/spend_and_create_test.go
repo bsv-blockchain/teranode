@@ -404,6 +404,27 @@ func TestSequentialSpendAndCreateRecordsTheSpenderPositionOnlyWithOne(t *testing
 		require.Zero(t, f.laneSpendCalls)
 	})
 
+	t.Run("spend only with the checkpoint marker records it", func(t *testing.T) {
+		f := &laneSpenderStore{}
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, WithSpendOnly(), WithLanePosition(lane.CheckpointSpender))
+		require.NoError(t, err)
+		require.Equal(t, 1, f.laneSpendCalls)
+		require.Equal(t, lane.CheckpointSpender, f.laneSpendPos)
+	})
+
+	t.Run("a create cannot carry the checkpoint marker", func(t *testing.T) {
+		f := &laneSpenderStore{}
+		f.createMeta = &meta.Data{}
+		f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, WithLanePosition(lane.CheckpointSpender))
+		require.ErrorIs(t, err, errors.ErrInvalidArgument)
+		require.Zero(t, f.spendCalls)
+		require.Zero(t, f.laneSpendCalls)
+		require.Zero(t, f.createCalls)
+	})
+
 	t.Run("spend only takes no position", func(t *testing.T) {
 		f := &laneSpenderStore{}
 		f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))

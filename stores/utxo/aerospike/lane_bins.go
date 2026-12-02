@@ -213,6 +213,10 @@ func (s *Store) RepairParentLanePositions(_ context.Context, txids []chainhash.H
 		return errors.NewStorageError("[RepairParentLanePositions] writing %d parent lane copies", len(records), err)
 	}
 
+	if failed > 0 {
+		return errors.NewStorageError("[RepairParentLanePositions] %d of %d parent lane copies not written", failed, len(records))
+	}
+
 	return nil
 }
 

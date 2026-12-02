@@ -132,7 +132,7 @@ func TestLanePositionBin(t *testing.T) {
 		require.Equal(t, position, got.LanePosition)
 	})
 
-	t.Run("a transaction split across records writes the bin on the master only", func(t *testing.T) {
+	t.Run("a transaction split across records writes the same position on every record", func(t *testing.T) {
 
 		tx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
 
@@ -143,8 +143,9 @@ func TestLanePositionBin(t *testing.T) {
 		require.True(t, ok, "the master record must carry the lane position bin")
 		require.Equal(t, int(lane.ToSigned(position)), v)
 
-		_, ok = rawBin(t, tx, 1)
-		require.False(t, ok, "a pagination record must not carry the lane position bin")
+		v, ok = rawBin(t, tx, 1)
+		require.True(t, ok, "a page record carries its transaction's position, so a spend of its outputs can answer it")
+		require.Equal(t, int(lane.ToSigned(position)), v)
 
 		got, err := store.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
 		require.NoError(t, err)
@@ -822,4 +823,165 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 	require.True(t, ok, "the second wave's spend wrote the slot")
 	require.Equal(t, []uint64{0, lane.FromSigned(int64(ownPosition))}, slotLanes(t, v))
+
+	// The child was created before its spends, with the position the list took for its parent.
+	copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+	require.True(t, ok, "the child's create carried its parent's position")
+	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(202, 1)))}, copied)
+}
+
+// Every spend answers the spent record's own lane position, so a child written from its spends can
+// store a copy of each parent's position without reading the parent: a fresh spend, a repeat by the
+// same spender, a refused spend, and a spend of an output on a page record. A spend of a record with
+// no position answers none.
+func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	parentPosition := lane.Pack(201, 7_000) // lane 201 sets the top bit
+	spender := lane.Pack(9, 1)
+
+	requireAnswers := func(t *testing.T, spends []*utxo.Spend, want uint64) {
+		t.Helper()
+
+		require.NotEmpty(t, spends)
+
+		for _, sp := range spends {
+			require.Equal(t, want, sp.ParentLanePosition)
+		}
+	}
+
+	t.Run("a fresh spend, a repeat and a refused spend", func(t *testing.T) {
+		parent := laneParent(t, 11, 3)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
+		require.NoError(t, err)
+
+		child := laneChild(t, parent, 0, 2)
+
+		spends, err := store.SpendWithLanePosition(ctx, child, 101, spender, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		requireAnswers(t, spends, parentPosition)
+
+		spends, err = store.SpendWithLanePosition(ctx, child, 101, spender, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		requireAnswers(t, spends, parentPosition)
+
+		other := laneChild(t, parent, 0)
+		require.NoError(t, other.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+
+		spends, err = store.SpendWithLanePosition(ctx, other, 101, lane.Pack(9, 2), utxo.IgnoreFlags{})
+		require.Error(t, err, "output 0 is spent by another transaction")
+		requireAnswers(t, spends, parentPosition)
+	})
+
+	t.Run("a spend that carries no position asks for none", func(t *testing.T) {
+		parent := laneParent(t, 12, 1)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
+		require.NoError(t, err)
+
+		spends, err := store.Spend(ctx, laneChild(t, parent, 0), 101)
+		require.NoError(t, err)
+		requireAnswers(t, spends, lane.None)
+	})
+
+	t.Run("a parent with no position answers none", func(t *testing.T) {
+		parent := laneParent(t, 13, 1)
+		_, err := store.Create(ctx, parent, 100)
+		require.NoError(t, err)
+
+		spends, err := store.SpendWithLanePosition(ctx, laneChild(t, parent, 0), 101, spender, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		requireAnswers(t, spends, lane.None)
+	})
+
+	t.Run("an output on a page record answers from the page", func(t *testing.T) {
+		batch := tSettings.UtxoStore.UtxoBatchSize
+		parent := laneParent(t, 14, batch+2)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
+		require.NoError(t, err)
+
+		for _, recordIdx := range []uint32{0, 1} {
+			v, ok := recordBin(t, client, store, parent, recordIdx, fields.LanePosition)
+			require.True(t, ok, "record %d carries the position", recordIdx)
+			require.Equal(t, parentPosition, lane.FromSigned(int64(v.(int))))
+		}
+
+		vout := uint32(batch + 1) //nolint:gosec // a small test batch size
+		spends, err := store.SpendWithLanePosition(ctx, laneChild(t, parent, vout), 101, spender, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		requireAnswers(t, spends, parentPosition)
+	})
+
+	t.Run("the checkpoint marker goes into the slot", func(t *testing.T) {
+		parent := laneParent(t, 15, 1)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
+		require.NoError(t, err)
+
+		_, err = store.SpendWithLanePosition(ctx, laneChild(t, parent, 0), 101, lane.CheckpointSpender, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.True(t, ok)
+		require.Equal(t, []uint64{lane.CheckpointSpender}, slotLanes(t, v))
+	})
+
+	t.Run("a repair rewrites the copy and never creates a record", func(t *testing.T) {
+		parent := laneParent(t, 16, 1)
+		child := laneChild(t, parent, 0)
+		_, err := store.Create(ctx, child, 100, utxo.WithLanePosition(lane.Pack(9, 3)), utxo.WithParentLanePositions([]uint64{lane.Pack(1, 1)}))
+		require.NoError(t, err)
+
+		missing := laneChild(t, laneParent(t, 17, 1), 0)
+
+		require.Error(t, store.RepairParentLanePositions(ctx,
+			[]chainhash.Hash{*child.TxIDChainHash(), *missing.TxIDChainHash()},
+			[][]uint64{{parentPosition}, {parentPosition}}), "the missing record's write fails")
+
+		v, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok)
+
+		list, ok := v.([]interface{})
+		require.True(t, ok, "the copy is a list, got %T", v)
+		require.Len(t, list, 1)
+		require.Equal(t, parentPosition, lane.FromSigned(int64(list[0].(int))))
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(missing.TxIDChainHash(), 0))
+		require.NoError(t, err)
+
+		exists, err := client.Exists(nil, key)
+		require.NoError(t, err)
+		require.False(t, exists, "an update-only write creates nothing")
+	})
+}
+
+// The expression route reads the spent record's own position in the same operate, at shadow only.
+func TestExpressionSpendAnswersTheParentsLanePosition(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 1
+	tSettings.Aerospike.EnableSpendFilterExpressions = true
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	parentPosition := lane.Pack(201, 8_000)
+
+	parent := laneParent(t, 21, 1)
+	_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
+	require.NoError(t, err)
+
+	spends, err := store.Spend(ctx, laneChild(t, parent, 0), 101)
+	require.NoError(t, err)
+	require.Len(t, spends, 1)
+	require.Equal(t, parentPosition, spends[0].ParentLanePosition)
 }

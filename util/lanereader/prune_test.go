@@ -276,6 +276,18 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
 		},
 		{
+			name:  "a spender quick validation stored no record for, in a checkpointed block, is settled",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			c:     candidate(parent, lane.CheckpointSpender),
+			want:  PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:  "the checkpoint marker never stands for a parent",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 9, 40)) },
+			c:     candidate(lane.CheckpointSpender, spender),
+			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
+		},
+		{
 			name:  "an unsettled spender outranks one with no position: the keep is certain",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(160, laneRows(t, 9, 39)) },
 			c:     candidate(parent, lane.None, other),
