@@ -142,11 +142,15 @@ func firstDifference(a, b []chainhash.Hash) int {
 
 // runReorgDifferential builds the scenario of cfg twice, runs pathA on one and pathB on the other,
 // checks each successful result with the order and shape oracles, and returns the differences
-// between the two outcomes after the divergences are applied.
+// between the two outcomes after the divergences are applied. A path whose result does not match
+// cfg.expectErr is a difference, so two paths failing the same way cannot pass a scenario meant to
+// succeed.
 func runReorgDifferential(t testing.TB, cfg reorgScenarioConfig, pathA, pathB reorgPath, divergences ...reorgDivergence) []string {
 	t.Helper()
 
 	outcomes := make([]reorgOutcome, 2)
+
+	var unexpected []string
 
 	for i, path := range []reorgPath{pathA, pathB} {
 		sc := newReorgScenario(t, cfg)
@@ -156,6 +160,10 @@ func runReorgDifferential(t testing.TB, cfg reorgScenarioConfig, pathA, pathB re
 			requireAssemblyValid(t, sc.stp, sc.onChainAfter)
 		}
 
+		if (err != nil) != cfg.expectErr {
+			unexpected = append(unexpected, fmt.Sprintf("path %d returned error %v where expectErr is %t", i, err, cfg.expectErr))
+		}
+
 		outcomes[i] = captureReorgOutcome(sc, err)
 	}
 
@@ -163,7 +171,7 @@ func runReorgDifferential(t testing.TB, cfg reorgScenarioConfig, pathA, pathB re
 		t.Logf("named divergence applied: %s", d.name)
 	}
 
-	return compareReorgOutcomes(outcomes[0], outcomes[1], divergences)
+	return append(unexpected, compareReorgOutcomes(outcomes[0], outcomes[1], divergences)...)
 }
 
 // requireReorgEquivalent fails the test when pathA and pathB differ on cfg beyond the divergences.

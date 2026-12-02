@@ -2457,6 +2457,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		stp.logger.Errorf("[SubtreeProcessor][Reset] could not retire the forward conflict checklists of the moved-back blocks: %v", retireErr)
 	}
 
+	stp.phases.done("conflict_intents")
+
 	return nil
 }
 
@@ -3500,6 +3502,15 @@ func (stp *SubtreeProcessor) pinForStorage(st *subtreepkg.Subtree) func() {
 // the send completes, nil on success. Mirrors the context-aware sends in the
 // Start() select loop and reorgBlocks.
 func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeRequest) error {
+	return stp.sendNewSubtreeUntil(ctx, req, nil)
+}
+
+// errSendDeadline is returned by sendNewSubtreeUntil when expired fires before the request was sent.
+var errSendDeadline = errors.NewProcessingError("store request not sent before the deadline")
+
+// sendNewSubtreeUntil is sendNewSubtree that also gives up when expired fires (a nil expired never
+// does). The store queue never blocks, so only the channel send can wait for it.
+func (stp *SubtreeProcessor) sendNewSubtreeUntil(ctx context.Context, req NewSubtreeRequest, expired <-chan time.Time) error {
 	if stp.storeQueue != nil {
 		stp.storeQueue.Push(req)
 
@@ -3509,6 +3520,8 @@ func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeR
 	select {
 	case stp.newSubtreeChan <- req:
 		return nil
+	case <-expired:
+		return errSendDeadline
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -4767,8 +4780,8 @@ func (stp *SubtreeProcessor) reChainSubtrees(fromIndex int) error {
 // Sends happen in a batch before waiting, overlapping send and receive.
 //
 // With a deadline the wait is for the typed StoreResult of each of the first wait subtrees, and a
-// store that failed, was cancelled, or did not finish within deadline of the end of the sends is an
-// error. Without one the wait is for ErrChan, which a write that failed and went to the retry path
+// store that failed, was cancelled, or did not finish within deadline of the start of the sends is an
+// error, and so is a send that is still blocked then (the queue is full because the stores hang). Without one the wait is for ErrChan, which a write that failed and went to the retry path
 // answers with nil; an error raised before the write (a failed DAH update, a serialize error) arrives.
 func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context, caller string, wait int, skipNotification bool, deadline time.Duration) error {
 	// subtrees a bulk rebuild chained get their lane bitmaps before they are stored
@@ -4787,8 +4800,18 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	wait = min(wait, len(stp.chainedSubtrees))
 
 	var results []chan StoreResult
+
+	// expired is nil, and never fires, without a deadline. The timer starts before the sends: a hung
+	// store blocks them once the queues are full, and the wait below is never reached.
+	var expired <-chan time.Time
+
 	if deadline > 0 {
 		results = make([]chan StoreResult, wait)
+
+		timer := time.NewTimer(deadline)
+		defer timer.Stop()
+
+		expired = timer.C
 	}
 
 	errChs := make([]chan error, len(stp.chainedSubtrees))
@@ -4820,8 +4843,12 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 			Release:          stp.pinForStorage(subtree),
 		}
 
-		if err := stp.sendNewSubtree(ctx, req); err != nil {
+		if err := stp.sendNewSubtreeUntil(ctx, req, expired); err != nil {
 			req.Done()
+
+			if errors.Is(err, errSendDeadline) {
+				return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
+			}
 
 			return errors.NewProcessingError("[%s] context cancelled while announcing subtrees", caller, err)
 		}
@@ -4842,7 +4869,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	}
 
 	if deadline > 0 {
-		return awaitStoreResults(ctx, caller, results, deadline)
+		return awaitStoreResults(ctx, caller, results, expired, deadline)
 	}
 
 	for _, errCh := range errChs[:wait] {
@@ -4859,12 +4886,10 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	return nil
 }
 
-// awaitStoreResults waits for every result until deadline has passed, and fails on the first store
-// that did not store its subtree. The deadline only ends the wait: a write in progress keeps running.
-func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, deadline time.Duration) error {
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-
+// awaitStoreResults waits for every result until expired fires (deadline is its length, for the
+// message), and fails on the first store that did not store its subtree. The deadline only ends the
+// wait: a write in progress keeps running.
+func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration) error {
 	for i, result := range results {
 		select {
 		case r := <-result:
@@ -4874,7 +4899,7 @@ func awaitStoreResults(ctx context.Context, caller string, results []chan StoreR
 			case r.Cancelled || !r.SubtreeStored:
 				return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
 			}
-		case <-timer.C:
+		case <-expired:
 			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		case <-ctx.Done():
 			return errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
@@ -5918,7 +5943,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 	// With DiskTxMap the fresh-allocation path leaves the displaced maps holding
 	// log directories that only Close() removes.
-	defer stp.finishReorgDiskTxMaps()
+	// A fork reorg does it inside its timed span instead (disk_map_cleanup), so it counts in the total.
+	diskMapsFinished := false
+
+	defer func() {
+		if !diskMapsFinished {
+			stp.finishReorgDiskTxMaps()
+		}
+	}()
 
 	// A failed reorg must never leave its own disk tx map errors pending for
 	// whatever succeeds next to have them misattributed.
@@ -6073,6 +6105,25 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		defer stp.startPhases("reorgBlocks", &err)()
 
 		stp.reportTipToStart()
+
+		// Registered after the timer, so it runs before the timer finishes: the cleanup of the retired
+		// disk maps and their log directories is a phase of the reorg, and in its total. A failed
+		// reorg records its failing phase first, so the cleanup is not taken for it.
+		defer func() {
+			if stp.diskTxMap == nil {
+				return
+			}
+
+			if !forkReorgSucceeded {
+				stp.phases.fail()
+			}
+
+			stp.finishReorgDiskTxMaps()
+
+			diskMapsFinished = true
+
+			stp.phases.done("disk_map_cleanup")
+		}()
 
 		// other operation, wait for all blocks to be processed first, mined_set etc.
 		if err = stp.WaitForPendingBlocks(ctx); err != nil {
@@ -6579,7 +6630,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.phases.done("marks")
 
 	// Announce the subtrees stored above. They are in the store, so the store's Exists path
-	// announces them; nothing waits for it.
+	// announces them; nothing waits for it. A failed announcing send (its retention update on the
+	// Exists path, say) loses that one announcement and is only logged: the awaited send set the
+	// same retention, and a reset is too high a price. Do not put the wait back.
 	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", 0, false, 0); err != nil {
 		return err
 	}
@@ -8211,6 +8264,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 			return err
 		}
 
+		stp.phases.skipRemainderCounts()
+
 		// Unlike the foreign-block branch above, this path never dequeues:
 		// processOwnBlockNodes only reads the old half and SetIfNotExists's
 		// into the new one, so rollback here is fully safe and there is no
@@ -8224,6 +8279,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 		if mapErr := stp.diskTxMapErr(); mapErr != nil {
 			return errors.NewStorageError("[moveForwardBlock][%s] disk tx map storage error before commit (own block)", params.Block.String(), mapErr)
 		}
+
+		stp.phases.done("forward_own_block")
 	}
 
 	return nil
@@ -8425,6 +8482,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
+		stp.phases.skipRemainderCounts()
+
+		stp.phases.done("forward_empty_block")
 
 		return nil, nil, nil, nil
 	}

@@ -77,6 +77,98 @@ func TestLaneMapRowsInsertAndRead(t *testing.T) {
 	})
 }
 
+// On SQLite an insert waits for the lane write lock only until its caller gives up, writing
+// nothing, and goes in once the lock is free.
+func TestInsertLaneMapRowsGivesUpWaitingForTheSQLiteLaneLock(t *testing.T) {
+	storeURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+
+	s, err := New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	rows := holedRows(t, 7, 1, 2, 3)
+
+	// insert runs one insert under its own 5 s bound, so a wait that never ends fails the test
+	// instead of hanging it, and reports how long the insert took.
+	insert := func(ctx context.Context) (time.Duration, error) {
+		done := make(chan error, 1)
+		start := time.Now()
+
+		go func() { done <- s.InsertLaneMapRows(ctx, 1_000, rows) }()
+
+		select {
+		case err := <-done:
+			return time.Since(start), err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the insert did not return within 5 s")
+
+			return 0, nil
+		}
+	}
+
+	laneWriteMu.Lock()
+
+	var release sync.Once
+
+	unlock := func() { release.Do(laneWriteMu.Unlock) }
+	t.Cleanup(unlock)
+
+	// A 50 ms deadline, then a cancel at 50 ms: each ends the wait well inside 500 ms.
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	took, err := insert(ctx)
+
+	cancel()
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, took, 500*time.Millisecond, "it gave up at its deadline")
+
+	ctx, cancel = context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	took, err = insert(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, took, 500*time.Millisecond, "it gave up when its caller cancelled")
+
+	none, err := s.LaneMapRows(t.Context(), 1_000)
+	require.NoError(t, err)
+	require.Empty(t, none)
+
+	// A caller that has already given up takes no lock, even a free one.
+	unlock()
+
+	gone, cancelGone := context.WithCancel(t.Context())
+	cancelGone()
+
+	_, err = insert(gone)
+	require.ErrorIs(t, err, context.Canceled)
+
+	held, err := s.lockLaneProcessUntil(gone)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, held)
+	require.True(t, laneWriteMu.TryLock(), "the lock was left free")
+	laneWriteMu.Unlock()
+
+	none, err = s.LaneMapRows(t.Context(), 1_000)
+	require.NoError(t, err)
+	require.Empty(t, none)
+
+	laneWriteMu.Lock()
+
+	release = sync.Once{}
+
+	// Released while an insert waits, the lock goes to it at once.
+	time.AfterFunc(50*time.Millisecond, unlock)
+
+	took, err = insert(t.Context())
+	require.NoError(t, err)
+	require.Less(t, took, 500*time.Millisecond, "it took the lock soon after it came free")
+
+	got, err := s.LaneMapRows(t.Context(), 1_000)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+}
+
 func TestLaneMapRowsRefuseInvalidRows(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
@@ -817,4 +909,53 @@ func TestLaneMapHoleDataStorageNeverBlocksStartup(t *testing.T) {
 // The literal lock_timeout statement names the same wait as laneMapStorageLockTimeout.
 func TestLaneMapStorageLockTimeoutSQLMatchesTheConstant(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", laneMapStorageLockTimeout.Milliseconds()), laneMapStorageLockTimeoutSQL)
+}
+
+// blockLaneRows is a block's rows: lane 7 taken whole from 1 to 90,000 and lane 200 with holes.
+func blockLaneRows(t *testing.T) []lane.MapRow {
+	t.Helper()
+
+	full := roaring64.New()
+	full.AddRange(1, 90_001)
+
+	lane7, err := lane.BuildMapRows(7, full)
+	require.NoError(t, err)
+
+	return append(lane7, holedRows(t, 200, 5_000, 5_001, 5_003, 7_000)...)
+}
+
+func requireRowsOf(t *testing.T, s *SQL, blockID uint64, want []lane.MapRow) {
+	t.Helper()
+
+	got, err := s.LaneMapRows(context.Background(), uint32(blockID)) //nolint:gosec // a test block ID
+	require.NoError(t, err)
+	require.Len(t, got, len(want))
+
+	for i := range want {
+		same, err := lane.SameRow(want[i], got[i])
+		require.NoError(t, err)
+		require.True(t, same, "row %d", i)
+	}
+}
+
+// DeleteBlock, which the rewind tool uses, removes the block and leaves its lane map rows.
+func TestDeleteBlockLeavesItsLaneMapRows(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "delete", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+		rows := blockLaneRows(t)
+
+		id1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+		require.NoError(t, s.InsertLaneMapRows(ctx, uint32(id1), rows)) //nolint:gosec // a test block ID
+
+		require.NoError(t, s.DeleteBlock(ctx, block1.Hash()))
+
+		stored, err := s.GetBlockExists(ctx, block1.Hash())
+		require.NoError(t, err)
+		require.False(t, stored)
+
+		requireRowsOf(t, s, id1, rows)
+	})
 }

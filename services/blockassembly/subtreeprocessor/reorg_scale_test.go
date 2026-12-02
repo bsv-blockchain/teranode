@@ -29,7 +29,9 @@ package subtreeprocessor
 //
 // Deviation from the repository's test rules, on purpose: the marks are counted, not sent to the
 // UTXO store (skipStoreMarks), so the timed phases are the processor's own. The marks are measured
-// on their own against Aerospike (issue 2269, plan PR 1 item 7).
+// on their own against Aerospike (issue 2269, plan PR 1 item 7). Subtree storage is excluded too:
+// the scenario's listener acknowledges each subtree without storing it, so store_wait is a channel
+// round trip, not production's writes, which have their own histogram from storeSubtreeData.
 
 import (
 	"encoding/json"

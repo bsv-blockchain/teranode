@@ -86,6 +86,10 @@ type reorgScenarioConfig struct {
 	// storeQueue, when set, is the processor's store queue (WithStoreQueue), which the test drains;
 	// no consumer of newSubtreeChan sees a request then.
 	storeQueue *StoreQueue
+
+	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
+	// difference unless it is set, and a success as one when it is.
+	expectErr bool
 }
 
 type reorgScenario struct {
@@ -576,6 +580,8 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
 	listenerDone := make(chan struct{})
 
+	// The listener acknowledges each request without storing the subtree, so store_wait is a
+	// channel round trip here, not production's subtree writes (see storeSubtreeData).
 	go func() {
 		defer close(listenerDone)
 

@@ -3905,6 +3905,24 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 		"the meta build time is observed, not zero")
 }
 
+// A meta build that fails stores no meta, so it adds no meta_build sample.
+func TestStoreSubtreeData_FailedMetaBuildIsNotObserved(t *testing.T) {
+	server, _, subtree, _ := setup(t)
+
+	before := storeStep(t, "meta_build")
+
+	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+		Subtree:     subtree,
+		ParentTxMap: subtreeprocessor.NewSplitTxInpointsMap(1), // holds none of the subtree's txs
+	}, make(chan *subtreeRetrySend, 10))
+	require.NoError(t, err)
+
+	<-subtreeDone
+	<-allDone
+
+	require.Equal(t, before.count, storeStep(t, "meta_build").count)
+}
+
 // A request the storage worker abandons because its context ended must release its pin exactly
 // once, and only after the storage work that reads the subtree has ended.
 func TestSubtreeStorageWorkerReleasesAnAbandonedRequestAfterItsStoreEnds(t *testing.T) {
