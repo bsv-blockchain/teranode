@@ -403,7 +403,7 @@ func SpendAndCreateMultiBelowCheckpointCancelMidCall(t *testing.T, db utxostore.
 }
 
 // SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline: a combined call
-// whose context ends during its create. When the create then definitely fails,
+// whose context ends before its create returns. When the create then definitely fails,
 // the spends already made are rolled back all the same: the rollback runs on a
 // context of its own, so the parent output ends unspent and the child has no
 // record, and no parent names a spender that does not exist. This holds for the
@@ -427,10 +427,13 @@ func SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline(t *testing.T, db
 	rejected := func(error) error { return errors.NewStorageError("create rejected") }
 	unknown := func(ctxErr error) error { return errors.NewContextCanceledError("create did not finish", ctxErr) }
 
+	// The bound starts before the spend. At normal load it expires while the create
+	// waits; under heavy load the spend can outlast it, and the create starts with
+	// the context already done. The code under test cannot tell the two apart.
 	bounded := utxostore.UniformSpendAndCreateMultiWidths(1)
 	bounded.CallBound = 200 * time.Millisecond
 
-	t.Run("call bound expires during a create that then fails", func(t *testing.T) {
+	t.Run("call bound expires and the create then fails", func(t *testing.T) {
 		child := multiSpend(t, 1, []*bt.Tx{w.Roots[0]}, []uint32{0}, 1)
 		store := &createUntilDone{SequentialStore: seq, fail: rejected}
 
