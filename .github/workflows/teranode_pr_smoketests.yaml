@@ -228,6 +228,12 @@ jobs:
           build_cache: 'false'
           e2e_build_cache: 'true'
 
+      # Proves the time-balanced split covers every spec exactly once, at the
+      # matrix's shard count and at two shards with a known-answer fixture.
+      - name: Check the sequential shard split
+        if: matrix.shard == 0
+        run: test/scripts/shard_selftest.sh 10 && test/scripts/shard_selftest.sh 2
+
       - name: Run sequential shard
         run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=10
         env:

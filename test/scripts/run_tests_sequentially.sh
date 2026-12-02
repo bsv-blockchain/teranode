@@ -131,17 +131,19 @@ done < <(LC_ALL=C awk '
 # each to the shard with the least time so far (lowest shard on a tie). The
 # order depends only on the spec list and the file, so every runner computes the
 # same split and the shards stay disjoint and exhaustive.
-DURATIONS_FILE="./test/sequentialtest/durations.tsv"
+DURATIONS_FILE="${SEQUENTIAL_DURATIONS_FILE:-./test/sequentialtest/durations.tsv}"
 declare -a SHARD_OF=()
 if [ -n "${TOTAL}" ]; then
-    durations_input="$DURATIONS_FILE"
-    [ -f "$durations_input" ] || durations_input=/dev/null
     while IFS= read -r shard_line; do
         SHARD_OF+=("$shard_line")
-    done < <(printf '%s\n' "${ALL_SPECS[@]}" | LC_ALL=C awk -F'\t' -v total="$TOTAL" '
-        NR == FNR {
-            if ($0 !~ /^#/ && NF >= 2) { known[$1] = $2 + 0; vals[nv++] = $2 + 0 }
-            next
+    done < <(printf '%s\n' "${ALL_SPECS[@]}" | LC_ALL=C awk -F'\t' -v total="$TOTAL" -v durations="$DURATIONS_FILE" '
+        BEGIN {
+            while ((getline row < durations) > 0) {
+                if (row ~ /^#/) continue
+                if (split(row, field, "\t") < 2) continue
+                known[field[1]] = field[2] + 0
+                vals[nv++] = field[2] + 0
+            }
         }
         { spec[n] = $3; n++ }
         END {
@@ -174,7 +176,7 @@ if [ -n "${TOTAL}" ]; then
             }
             for (i = 0; i < n; i++) print shard[i]
         }
-    ' "$durations_input" -)
+    ')
     if [ "${#SHARD_OF[@]}" -ne "${#ALL_SPECS[@]}" ]; then
         echo "Error: shard assignment covered ${#SHARD_OF[@]} of ${#ALL_SPECS[@]} specs" >&2
         exit 1
