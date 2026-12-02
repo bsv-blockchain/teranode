@@ -64,6 +64,7 @@ func TestServer_legacyUnifiedRoute(t *testing.T) {
 		baseURL      string
 		height       uint32
 		headerProven bool
+		nilChain     bool
 		want         bool
 		wantEligible bool
 	}{
@@ -79,6 +80,7 @@ func TestServer_legacyUnifiedRoute(t *testing.T) {
 		{name: "store without outpoint-only spends, quick validation off", allowQuick: false, outpointOnly: false, supports: false, baseURL: "legacy", height: 1000, headerProven: true, want: false, wantEligible: false},
 		{name: "non-legacy source", allowQuick: true, outpointOnly: true, supports: true, baseURL: "http://peer:8090", height: 1000, headerProven: true, want: false, wantEligible: false},
 		{name: "height 0", allowQuick: true, outpointOnly: true, supports: true, baseURL: "legacy", height: 0, headerProven: true, want: false, wantEligible: false},
+		{name: "no chain params fail closed", allowQuick: true, supports: true, baseURL: "legacy", height: 1000, headerProven: true, nilChain: true, want: false, wantEligible: false},
 		// On a netting store the quick-validation setting is not read: full validation cannot
 		// take such a block, and the route must not depend on this service's copy, which may
 		// differ from the legacy service's. Every other conjunct still holds the route closed.
@@ -95,6 +97,9 @@ func TestServer_legacyUnifiedRoute(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tSettings := newUnifiedRouteSettings(t, tt.allowQuick, tt.outpointOnly, cp)
+			if tt.nilChain {
+				tSettings.ChainCfgParams = nil
+			}
 
 			var store utxo.Store = &unifiedRouteStore{supports: tt.supports}
 			if tt.nets {
