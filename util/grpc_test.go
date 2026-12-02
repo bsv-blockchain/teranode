@@ -551,6 +551,19 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 		}
 	}()
 
+	// The server goroutine logs to t, so it must return before the test does, on
+	// every exit path.
+	defer func() {
+		cancel()
+		CleanupListeners(tSettings.Context)
+
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Error("Server did not stop within timeout")
+		}
+	}()
+
 	// Wait for server to be ready
 	select {
 	case <-serverReady:
@@ -570,16 +583,6 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 
 	// Cancel context to trigger graceful shutdown
 	cancel()
-
-	// Clean up
-	CleanupListeners(tSettings.Context)
-
-	// The server goroutine logs to t, so it must return before the test does.
-	select {
-	case <-serverDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Server did not stop within timeout")
-	}
 }
 
 // TestStartGRPCServerWithTLS tests gRPC server with TLS
@@ -621,6 +624,19 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 		}
 	}()
 
+	// The server goroutine logs to t, so it must return before the test does, on
+	// every exit path.
+	defer func() {
+		cancel()
+		CleanupListeners(tSettings.Context)
+
+		select {
+		case <-serverDone:
+		case <-time.After(5 * time.Second):
+			t.Error("TLS Server did not stop within timeout")
+		}
+	}()
+
 	// Wait for server to be ready
 	select {
 	case <-serverReady:
@@ -646,16 +662,6 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 
 	// Cancel context to trigger graceful shutdown
 	cancel()
-
-	// Clean up
-	CleanupListeners(tSettings.Context)
-
-	// The server goroutine logs to t, so it must return before the test does.
-	select {
-	case <-serverDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("TLS Server did not stop within timeout")
-	}
 }
 
 // TestStartGRPCServerGracefulShutdown tests graceful shutdown
