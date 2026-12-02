@@ -357,6 +357,7 @@ func TestGetBoolRenamed(t *testing.T) {
 		{name: "old key only: still read, with a warning", oldValue: "false", want: false, wantWarning: true},
 		{name: "both set: new key wins, still a warning", newValue: "true", oldValue: "false", want: true, wantWarning: true},
 		{name: "old key invalid: false, as before the rename", oldValue: "maybe", want: false, wantWarning: true},
+		{name: "new key invalid: false, the old key not consulted", newValue: "maybe", oldValue: "true", want: false, wantWarning: true},
 	}
 
 	for _, tt := range tests {
