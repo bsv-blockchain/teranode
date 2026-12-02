@@ -20,7 +20,7 @@ Bundled scenarios on this stack (28 Oct 2026, image built from `pruner-unmined-t
 | `svnode-dust-policy` | passed, 13/13 | needs a chain past height 103: mine 110 blocks first on a new chain |
 | `freeze-timing-skew` | 20/22, fails at "C mines blockInside" | A publishes no invalid-block verdict on Kafka; findings: A rejects the below-window block (no height-anchored freeze in this build) |
 | `freeze-fork-remine` | 25/28, fails at "C keeps mining on its fork" | same: no invalid-block verdict for forkInside |
-| `freeze-skew-rpc` | 7/16, fails at the freeze step | the RPC `freeze` has no effect on Aerospike (teranode bug) |
+| `freeze-skew-rpc` | passed, 16/16 | needs a chaos-test that passes the UTXO hash to the `freeze` RPC, as the nightly's pinned commit does; with an older one the freeze has no effect on Aerospike and it fails at the freeze step (7/16) |
 | `wallet-sustained-flow` | 1/7, fails at the top-up balance check | the wallet's balance counts the fan-out's change, not its coins (307,612 < 1,000,000); the transactions themselves broadcast, propagate and get proofs |
 
 | Scenario | What it checks |

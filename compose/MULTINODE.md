@@ -164,7 +164,7 @@ The blaster runs alongside: start `blast` in another terminal and run a scenario
 
 ### Blasting chaos-test's own fleet
 
-Most of chaos-test's bundled scenarios need services this stack does not run yet (the alert hub, SV nodes, the wallet). To run them unchanged under load, run chaos-test's `bsv-regtest` fleet with our image and point the blaster at it:
+With `--chaostest` this stack runs every chaos-test scenario itself. chaos-test's own `bsv-regtest` fleet is still useful to compare: it runs teranode on SQLite where this stack runs Aerospike, so the same scenario can behave differently on the two. To run it with our image under load, point the blaster at it:
 
 ```bash
 # once: run our image, publish propagation gRPC, run amd64-only images under Rosetta

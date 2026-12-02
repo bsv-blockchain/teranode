@@ -126,6 +126,23 @@ collect() {
   done
 }
 
+# expect <phase> <scenario id>... and expect_suite <phase> <suite> record what a phase is meant to
+# run, parsed as chaosctl parses a suite, so the report can fail a scenario that never ran: a phase
+# can exit before it writes a run record (a reset or funding failure, a scenario not loaded).
+expect() {
+  local n="$1"
+  shift
+  printf "$n %s\n" "$@" >>"$OUT/expected.txt"
+}
+expect_suite() {
+  local n="$1" line
+  while read -r line; do
+    line="${line%%#*}"
+    line="${line//[[:space:]]/}"
+    [[ -n "$line" ]] && expect "$n" "$line"
+  done <"$SUITES/$2.txt"
+}
+
 declare -a phase_status=()
 phase() {
   local n="$1" box="$2"
@@ -190,12 +207,16 @@ docker ps --format '{{.Names}}\t{{.Image}}' | grep -E -- '-multinode$' | sort >"
 if has_phase 1; then
   load=()
   $blaster && load=(--under-load default)
+  expect_suite 1 chain-integrity-nightly
   phase 1 "$box_1" "$CTL" scenario run --suite chain-integrity-nightly --reset "${integrity_params[@]}" ${load[@]+"${load[@]}"}
 fi
 if has_phase 2; then
+  expect_suite 2 broadcaster-e2e
   phase 2 "$box_2" "$CTL" scenario run --suite broadcaster-e2e --reset
 fi
 if has_phase 3; then
+  expect_suite 3 chaos-library
+  expect 3 svnode-dust-policy
   phase 3 "$box_3" bash -c '"$1" scenario run --suite chaos-library --reset; a=$?
     "$1" stack reset && "$2" generate 1,110 && "$1" scenario run svnode-dust-policy; b=$?
     exit $((a || b))' _ "$CTL" "$MULTINODE"
