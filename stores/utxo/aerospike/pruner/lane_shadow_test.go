@@ -1047,6 +1047,7 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		for _, r := range records {
 			br := r.BatchRec()
+			br.ResultCode = types.OK
 			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
 				fields.SpentUtxos.String():            1,
 				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
