@@ -546,7 +546,11 @@ func TestDeepReorgHaltCountsOnlyBlocksMovedBack(t *testing.T) {
 
 	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
 	mockStp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+
+	var resetForward []*model.Block
+
 	mockStp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { resetForward = args.Get(2).([]*model.Block) }).
 		Return(subtreeprocessor.ResetResponse{})
 	injectMockStp(t, items, mockStp)
 
@@ -560,15 +564,20 @@ func TestDeepReorgHaltCountsOnlyBlocksMovedBack(t *testing.T) {
 	require.Greater(t, len(back), 14, "the locators must start below the fork for this test to mean anything")
 	require.Equal(t, 14, movedBackCount(back, forward))
 
-	// Fast-forward reset creates each coinbase at its block's ID, so the blocks must carry the stored ID.
-	for _, f := range forward {
-		require.NotZero(t, f.block.ID)
-		require.Equal(t, f.meta.ID, f.block.ID, "block %s", f.block.Hash())
-	}
 
 	_, err = ba.resetToBlockWithResponse(t.Context(), b[13], 44)
 	require.NoError(t, err)
 	require.False(t, ba.DeepReorgHalted())
+
+	// A fast-forward reset creates each coinbase at its block's ID, so Reset must get the stored IDs.
+	require.NotEmpty(t, resetForward)
+
+	for _, block := range resetForward {
+		_, meta, err := items.blockchainClient.GetBlockHeader(t.Context(), block.Hash())
+		require.NoError(t, err)
+		require.NotZero(t, block.ID)
+		require.Equal(t, meta.ID, block.ID, "block %s", block.Hash())
+	}
 }
 
 // An operator reset that fails leaves block assembly on its old tip and pool, so the halt and its
