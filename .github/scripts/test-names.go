@@ -2,8 +2,8 @@
 
 // test-names prints the Test, Fuzz and Example functions declared in a package's test files that
 // a go test -run or -skip pattern matches. It reads them with Go's parser, names them by go test's
-// rules (a lowercase letter after the prefix, or TestMain(*testing.M), is not a test) and matches
-// with Go's regexp, as go test does. Usage: go run .github/scripts/test-names.go <pattern> <package dir>
+// rules (a lowercase letter after the prefix is not a test, nor is a TestMain that takes no *T) and
+// matches with Go's regexp, as go test does. Usage: go run .github/scripts/test-names.go <pattern> <package dir>
 package main
 
 import (
@@ -61,7 +61,7 @@ func main() {
 
 func isTestFunc(fn *ast.FuncDecl) bool {
 	name := fn.Name.Name
-	if name == "TestMain" && takesTestingM(fn) {
+	if name == "TestMain" && !takesPointerTo(fn, "T") {
 		return false
 	}
 
@@ -75,9 +75,9 @@ func isTestFunc(fn *ast.FuncDecl) bool {
 	return false
 }
 
-// takesTestingM reports whether fn's one parameter is a *testing.M, which makes TestMain the
-// package's harness rather than a test.
-func takesTestingM(fn *ast.FuncDecl) bool {
+// takesPointerTo reports whether fn's one parameter is a *<name> or *<pkg>.<name>, the check
+// go test makes, since a dot import of testing drops the package name.
+func takesPointerTo(fn *ast.FuncDecl, name string) bool {
 	params := fn.Type.Params.List
 	if len(params) != 1 || len(params[0].Names) > 1 {
 		return false
@@ -88,9 +88,13 @@ func takesTestingM(fn *ast.FuncDecl) bool {
 		return false
 	}
 
+	if ident, ok := star.X.(*ast.Ident); ok {
+		return ident.Name == name
+	}
+
 	sel, ok := star.X.(*ast.SelectorExpr)
 
-	return ok && sel.Sel.Name == "M"
+	return ok && sel.Sel.Name == name
 }
 
 func fail(err error) {

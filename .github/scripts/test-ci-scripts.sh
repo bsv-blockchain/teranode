@@ -73,6 +73,16 @@ shard_case "shard with an empty TEST_PKGS" 1 "$unaero; s#TEST_PKGS=stores/utxo/a
 shard_case "shard running neither make target" 1 "$unaero; s#make test-pkgs TEST_PKGS=stores/utxo/aerospike #make vet TEST_PKGS= #" "$pr" "$main"
 shard_case "two shards running make test" 1 "$unaero; s#make test-pkgs TEST_PKGS=stores/utxo/aerospike #make test #" "$pr" "$main"
 
+# test-names.go names tests as go test does: a lowercase letter after Test is a helper, and a
+# TestMain is the harness unless it takes a *T, whether testing is imported by name or dot-imported.
+n="$tmp/names" && mkdir -p "$n"
+printf 'package x\n\nimport "testing"\n\nfunc TestMain(m *testing.M) {}\n' >"$n/a_test.go"
+printf 'package x\n\nimport . "testing"\n\nfunc TestMain(m *M) {}\n' >"$n/b_test.go"
+printf 'package x\n\nimport "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}\n' >"$n/c_test.go"
+printf 'package x\n\nimport . "testing"\n\nfunc TestMain(t *T) {}\n' >"$n/d_test.go"
+if [ "$("$TEST_NAMES_BIN" '^Test' "$n")" = "TestMain TestReal" ]; then got=0; else got=1; fi
+report "test-names: lists TestReal and TestMain(*T) only" 0 "$got"
+
 m="$tmp/coverage"
 profile() { printf 'mode: %s\n%s\n' "$2" "$3" >"$m/coverage-$1.out"; }
 reset_profiles() {
