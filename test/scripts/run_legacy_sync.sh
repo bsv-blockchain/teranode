@@ -29,6 +29,7 @@ if ! [ "$NUM_GROUPS" -gt 0 ] 2>/dev/null; then
 fi
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 # Remove what an earlier run left in a reused results directory: its merged results
 # and any group files beyond this run's groups.
 rm -f "$OUT_DIR/legacy-sync.json" "$OUT_DIR"/legacy-sync-group-*.json "$OUT_DIR"/legacy-sync-group-*.txt
