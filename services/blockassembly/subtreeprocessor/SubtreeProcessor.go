@@ -6006,6 +6006,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 				stp.phases.fail()
 			}
 
+			// The cleanup drains the retired maps, so a failed reorg takes their errors first. The
+			// join registered above runs after this defer, too late for them; it is idempotent.
+			stp.joinDiskTxMapErrOnFailure(&err)
+
 			stp.finishReorgDiskTxMaps()
 
 			diskMapsFinished = true
