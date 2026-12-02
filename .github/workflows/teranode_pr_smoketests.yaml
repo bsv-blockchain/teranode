@@ -202,7 +202,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
       - name: Login to Docker Hub
         if: github.event.pull_request.head.repo.full_name == github.repository
@@ -229,7 +229,7 @@ jobs:
           e2e_build_cache: 'true'
 
       - name: Run sequential shard
-        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=7
+        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=10
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 

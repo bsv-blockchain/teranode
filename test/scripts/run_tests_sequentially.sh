@@ -68,73 +68,130 @@ TEST_FLAGS="-timeout 120 -tags aerospike,native,functional,test_sequentially,tes
 # Store the original directory
 ORIGINAL_DIR=$(pwd)
 
-# Find all test files that have "test_sequentially" in their first line
-test_files=$(find ./test/sequentialtest -name "*_test.go" -type f -print)
+# Every test file under test/sequentialtest, sorted so that every runner builds
+# the same list and the shards agree on it.
+test_files=$(find ./test/sequentialtest -name "*_test.go" -type f -print | LC_ALL=C sort)
 
 if [ -z "$test_files" ]; then
-    echo "No test files found with 'test_sequentially' in their first line"
+    echo "No test files found under ./test/sequentialtest"
     exit 1
 fi
 
-# Build the full ordered spec list by parsing every test file once.
+# Build the full ordered spec list by parsing every test file in one awk pass.
 # Each element is: test_dir<TAB>test_binary<TAB>testspec
 # where testspec is either "Func" (no subtests) or "Func/Subtest".
+# A test function's body runs from its "func Test" line to the next one
+# (TestMain excluded), and each line in it holding t.Run("name" adds a subtest,
+# the last such call on the line winning, commented-out calls included.
 declare -a ALL_SPECS=()
-for test_file in $test_files; do
-    test_dir=$(dirname "$test_file")
-    test_filename=$(basename "$test_file")
-    package_name=$(basename "$test_dir")
-    test_binary="${package_name}.test"
+while IFS= read -r spec_line; do
+    ALL_SPECS+=("$spec_line")
+done < <(LC_ALL=C awk '
+    function subtest_name(s,    rest, pos, q, name) {
+        name = ""
+        rest = s
+        while ((pos = index(rest, "t.Run(\"")) > 0) {
+            rest = substr(rest, pos + 7)
+            q = index(rest, "\"")
+            if (q > 0) name = substr(rest, 1, q - 1)
+        }
+        return name
+    }
+    function flush() {
+        if (fn != "" && !has_sub) print dir "\t" bin "\t" fn
+        fn = ""
+        has_sub = 0
+    }
+    FNR == 1 {
+        flush()
+        dir = FILENAME
+        sub(/\/[^\/]*$/, "", dir)
+        pkg = dir
+        sub(/.*\//, "", pkg)
+        bin = pkg ".test"
+    }
+    /^func Test/ && !/^func TestMain/ {
+        flush()
+        split($2, parts, "(")
+        fn = parts[1]
+    }
+    fn != "" && index($0, "t.Run(") {
+        name = subtest_name($0)
+        if (name != "") {
+            print dir "\t" bin "\t" fn "/" name
+            has_sub = 1
+        }
+    }
+    END { flush() }
+' $test_files)
 
-    # Read all Test functions (excluding TestMain), keeping line numbers.
-    # || true: when grep finds no Test functions, printf '\0' never runs and read -d '' exits non-zero; prevent set -e from aborting.
-    IFS=$'\n' read -r -d '' -a test_functions < <(grep -n "^func Test" "$test_file" | grep -v "^[0-9]*:func TestMain" && printf '\0') || true
+# Split the specs into shards by measured time rather than by count, so that the
+# shards end together. Each spec's seconds come from DURATIONS_FILE; a spec not
+# in it is weighted at the file's median. Specs go longest first, ties by name,
+# each to the shard with the least time so far (lowest shard on a tie). The
+# order depends only on the spec list and the file, so every runner computes the
+# same split and the shards stay disjoint and exhaustive.
+DURATIONS_FILE="./test/sequentialtest/durations.tsv"
+declare -a SHARD_OF=()
+if [ -n "${TOTAL}" ]; then
+    durations_input="$DURATIONS_FILE"
+    [ -f "$durations_input" ] || durations_input=/dev/null
+    while IFS= read -r shard_line; do
+        SHARD_OF+=("$shard_line")
+    done < <(printf '%s\n' "${ALL_SPECS[@]}" | LC_ALL=C awk -F'\t' -v total="$TOTAL" '
+        NR == FNR {
+            if ($0 !~ /^#/ && NF >= 2) { known[$1] = $2 + 0; vals[nv++] = $2 + 0 }
+            next
+        }
+        { spec[n] = $3; n++ }
+        END {
+            for (i = 1; i < nv; i++) {
+                v = vals[i]
+                for (j = i - 1; j >= 0 && vals[j] > v; j--) vals[j + 1] = vals[j]
+                vals[j + 1] = v
+            }
+            fallback = nv > 0 ? vals[int(nv / 2)] : 1
+            for (i = 0; i < n; i++) {
+                w[i] = (spec[i] in known) ? known[spec[i]] : fallback
+                order[i] = i
+            }
+            for (i = 1; i < n; i++) {
+                k = order[i]
+                for (j = i - 1; j >= 0; j--) {
+                    o = order[j]
+                    if (w[o] > w[k] || (w[o] == w[k] && spec[o] <= spec[k])) break
+                    order[j + 1] = o
+                }
+                order[j + 1] = k
+            }
+            for (s = 0; s < total; s++) load[s] = 0
+            for (i = 0; i < n; i++) {
+                k = order[i]
+                best = 0
+                for (s = 1; s < total; s++) if (load[s] < load[best]) best = s
+                load[best] += w[k]
+                shard[k] = best
+            }
+            for (i = 0; i < n; i++) print shard[i]
+        }
+    ' "$durations_input" -)
+    if [ "${#SHARD_OF[@]}" -ne "${#ALL_SPECS[@]}" ]; then
+        echo "Error: shard assignment covered ${#SHARD_OF[@]} of ${#ALL_SPECS[@]} specs" >&2
+        exit 1
+    fi
+fi
 
-    total_lines=$(wc -l < "$test_file")
-
-    for ((fi=0; fi<${#test_functions[@]}; fi++)); do
-        line_info="${test_functions[fi]}"
-        line_num=$(echo "$line_info" | cut -d: -f1)
-        line=$(echo "$line_info" | cut -d: -f2-)
-
-        test_func=$(echo "$line" | awk '{print $2}' | cut -d'(' -f1)
-
-        # Find the end boundary (next function or EOF)
-        if [ $((fi + 1)) -lt "${#test_functions[@]}" ]; then
-            next_line_num=$(echo "${test_functions[$((fi + 1))]}" | cut -d: -f1)
-        else
-            next_line_num=$total_lines
-        fi
-
-        # Collect subtests in this function's body
-        has_subtests=false
-        while IFS= read -r subtest_line; do
-            if echo "$subtest_line" | grep -q 't\.Run('; then
-                subtest_name=$(echo "$subtest_line" | sed -n 's/.*t\.Run("\([^"]*\)".*/\1/p')
-                if [ -n "$subtest_name" ]; then
-                    has_subtests=true
-                    ALL_SPECS+=("${test_dir}"$'\t'"${test_binary}"$'\t'"${test_func}/${subtest_name}")
-                fi
-            fi
-        done < <(sed -n "${line_num},${next_line_num}p" "$test_file")
-
-        if [ "$has_subtests" = false ]; then
-            ALL_SPECS+=("${test_dir}"$'\t'"${test_binary}"$'\t'"${test_func}")
-        fi
-    done
-done
-
-# Apply even shard partitioning (on the full list index) then optional --db filter.
-# The shard index runs over ALL specs regardless of --db, so the disjoint/exhaustive
+# Keep this shard's specs, then apply the optional --db filter.
+# The shard split runs over ALL specs regardless of --db, so the disjoint/exhaustive
 # property holds for the self-test even when --db is not set.
 declare -a RUN_SPECS=()
 idx=0
 for spec in "${ALL_SPECS[@]}"; do
     testspec="${spec##*$'\t'}"
 
-    # Shard filter: only keep entries whose position mod TOTAL == SHARD
+    # Shard filter: only keep entries assigned to this shard
     if [ -n "${TOTAL}" ]; then
-        if [ $(( idx % TOTAL )) -ne "${SHARD:-0}" ]; then
+        if [ "${SHARD_OF[$idx]}" -ne "${SHARD:-0}" ]; then
             idx=$((idx+1))
             continue
         fi
@@ -167,19 +224,26 @@ start_time=$(date +%s)
 echo -e "\nStarting test execution at $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 echo "----------------------------------------------------------"
 
-# Compile each package this run needs, once. Linking a -race test binary takes
-# about 10 s and is never cached, so a shard skips the packages it does not run.
+# Compile every package this run needs in one go command, which builds and links
+# them in parallel. Linking a -race test binary takes about 10 s and is never
+# cached, so one package at a time cost a shard 40 to 80 s. A shard still skips
+# the packages it does not run, and the tags and -race match the e2e build cache.
 echo "Compiling test packages..."
-for test_dir in $(for spec in "${RUN_SPECS[@]}"; do echo "${spec%%$'\t'*}"; done | sort -u); do
-    cd "$test_dir"
-    echo "Compiling tests in ${test_dir}..."
-    if ! go test -c -tags aerospike,native,memory,postgres,sqlite -race; then
-        echo "Failed to compile tests in ${test_dir}"
-        cd "$ORIGINAL_DIR"
+test_dirs=$(for spec in "${RUN_SPECS[@]}"; do echo "${spec%%$'\t'*}"; done | LC_ALL=C sort -u)
+if [ -n "$test_dirs" ]; then
+    echo "Compiling tests in:" $test_dirs
+    bin_dir=$(mktemp -d)
+    # shellcheck disable=SC2086 # one argument per package directory
+    if ! go test -c -tags aerospike,native,memory,postgres,sqlite -race -o "$bin_dir/" $test_dirs; then
+        echo "Failed to compile tests in:" $test_dirs
+        rm -rf "$bin_dir"
         exit 1
     fi
-    cd "$ORIGINAL_DIR"
-done
+    for test_dir in $test_dirs; do
+        mv "$bin_dir/$(basename "$test_dir").test" "$test_dir/"
+    done
+    rm -rf "$bin_dir"
+fi
 echo "----------------------------------------------------------"
 
 # Initialize counters
@@ -248,6 +312,10 @@ run_test() {
 
 any_test_failed=0
 
+# Seconds each spec took, retries included, printed at the end as TIMING lines
+# from which test/sequentialtest/durations.tsv can be refreshed.
+declare -a TIMINGS=()
+
 # Run each spec from the pre-built list
 for spec in "${RUN_SPECS[@]}"; do
     # Parse the three tab-separated fields
@@ -257,9 +325,13 @@ for spec in "${RUN_SPECS[@]}"; do
 
     echo -e "\nRunning: $testspec"
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
+    spec_start=$SECONDS
     if ! run_test "${testspec}" "${test_binary}"; then
         any_test_failed=1
     fi
+    spec_seconds=$((SECONDS - spec_start))
+    echo "⏱️  ${spec_seconds}s"
+    TIMINGS+=("TIMING"$'\t'"${testspec}"$'\t'"${spec_seconds}")
 
     echo -e "\n"
     cd "$ORIGINAL_DIR"
@@ -307,6 +379,12 @@ if [ "$FAILED_TESTS" -gt 0 ]; then
     for test in "${FAILED_TEST_NAMES[@]}"; do
         echo "  - $test"
     done
+fi
+
+# Per-spec seconds, one tab-separated line each, for refreshing durations.tsv
+if [ "${#TIMINGS[@]}" -gt 0 ]; then
+    echo ""
+    printf '%s\n' "${TIMINGS[@]}"
 fi
 
 # Print end time and duration

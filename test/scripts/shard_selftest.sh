@@ -2,7 +2,7 @@
 # Verifies --shard/--total produce an exhaustive, disjoint partition of the full test list.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-TOTAL=4  # arbitrary partition count for the self-test; need not match the CI matrix
+TOTAL=${1:-4}  # partition count to check; defaults to 4, need not match the CI matrix
 SCRIPT=test/scripts/run_tests_sequentially.sh
 
 full=$("$SCRIPT" --list-only | sort)
