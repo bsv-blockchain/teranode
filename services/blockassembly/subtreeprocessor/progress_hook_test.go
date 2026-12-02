@@ -11,9 +11,12 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -330,13 +333,19 @@ func TestProgressHookBeatsThroughAReset(t *testing.T) {
 // branch of Reset, which replaces the per-block moveForward loop with
 // concurrent coinbase processing. Two blocks each through the conflicting-node
 // read, the moveBack loop, the processed_at clear, the coinbase goroutines and the processed_at loop.
+// At shadow each coinbase it creates takes its block's ID in the coinbase lane.
 func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
-	stp, _ := newProgressTestProcessor(t, resetBlockchainMock())
+	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)
 
 	moveBack, moveForward := resetFixture()
+	for i, b := range moveForward {
+		b.ID = uint32(70 + i) //nolint:gosec // two blocks
+	}
+
 	stp.InitCurrentBlockHeader(moveBack[0].Header)
 
 	response := stp.Reset(moveBack[0].Header, moveBack, moveForward, true, func() error { return nil })
@@ -345,6 +354,12 @@ func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
 
 	require.Equal(t, 5*len(moveBack), counter.count(),
 		"one beat per block in each of: conflicting-node read, moveBack, processed_at clear, coinbase processing, processed_at")
+
+	for _, b := range moveForward {
+		md, err := utxoStore.Get(t.Context(), b.CoinbaseTx.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.Equal(t, lane.CoinbasePosition(b.ID), md.LanePosition, "the coinbase of block %d", b.ID)
+	}
 }
 
 // TestProgressHookSkipsReorgBeatsOnceCancelled pins the shutdown guard on the

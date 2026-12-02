@@ -22,7 +22,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/null"
@@ -32,7 +31,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
-	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -5128,27 +5126,4 @@ func TestProcessedBatchesAreReleasedAfterABurst(t *testing.T) {
 	}
 
 	require.Zero(t, retained, "%d of the %d oldest processed batches are still reachable", retained, steady/2)
-}
-
-// At shadow a fast-forward reset creates each block's coinbase at its block's ID in the coinbase
-// lane, the position that block's row lists.
-func TestFastForwardResetGivesEachCoinbaseItsCoinbaseLanePosition(t *testing.T) {
-	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-
-	moveBack, moveForward := resetFixture()
-	for i, b := range moveForward {
-		b.ID = uint32(70 + i) //nolint:gosec // two blocks
-	}
-
-	stp.InitCurrentBlockHeader(moveBack[0].Header)
-
-	response := stp.Reset(moveBack[0].Header, moveBack, moveForward, true, func() error { return nil })
-	require.NoError(t, response.Err)
-
-	for _, b := range moveForward {
-		md, err := utxoStore.Get(t.Context(), b.CoinbaseTx.TxIDChainHash(), fields.LanePosition)
-		require.NoError(t, err)
-		require.Equal(t, lane.CoinbasePosition(b.ID), md.LanePosition, "the coinbase of block %d", b.ID)
-	}
 }

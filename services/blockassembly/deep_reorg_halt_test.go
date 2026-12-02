@@ -560,6 +560,12 @@ func TestDeepReorgHaltCountsOnlyBlocksMovedBack(t *testing.T) {
 	require.Greater(t, len(back), 14, "the locators must start below the fork for this test to mean anything")
 	require.Equal(t, 14, movedBackCount(back, forward))
 
+	// Fast-forward reset creates each coinbase at its block's ID, so the blocks must carry the stored ID.
+	for _, f := range forward {
+		require.NotZero(t, f.block.ID)
+		require.Equal(t, f.meta.ID, f.block.ID, "block %s", f.block.Hash())
+	}
+
 	_, err = ba.resetToBlockWithResponse(t.Context(), b[13], 44)
 	require.NoError(t, err)
 	require.False(t, ba.DeepReorgHalted())
