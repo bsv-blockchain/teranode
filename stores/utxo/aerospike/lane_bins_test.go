@@ -175,11 +175,16 @@ func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 
+			const used = 500 * time.Millisecond
+
+			time.Sleep(used)
+
 			require.NoError(t, send(ctx))
 			require.NotNil(t, sent)
 			require.Positive(t, sent.TotalTimeout)
-			require.LessOrEqual(t, sent.TotalTimeout, 2*time.Second)
-			require.LessOrEqual(t, sent.SocketTimeout, 2*time.Second)
+			require.Positive(t, sent.SocketTimeout, "zero would be no socket timeout at all")
+			require.LessOrEqual(t, sent.TotalTimeout, 2*time.Second-used, "the time left when sent, not the whole deadline")
+			require.LessOrEqual(t, sent.SocketTimeout, 2*time.Second-used)
 		})
 	}
 }

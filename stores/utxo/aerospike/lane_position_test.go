@@ -859,10 +859,8 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(202, 3)))}, copied, "repaired to the parent's real position")
 }
 
-// Every spend answers the spent record's own lane position, so a child written from its spends can
-// store a copy of each parent's position without reading the parent: a fresh spend, a repeat by the
-// same spender, a refused spend, and a spend of an output on a page record. A spend of a record with
-// no position answers none.
+// A spend that carries a spender position answers the spent record's own position, fresh, repeated,
+// refused or on a page, so a child can copy its parents' positions without reading them.
 func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 	t.Parallel()
 

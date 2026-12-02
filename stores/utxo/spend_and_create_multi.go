@@ -691,11 +691,18 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		}
 
 		// A child an earlier attempt stored may hold a copy that attempt could not confirm, or none:
-		// its repeated spends answer the real positions.
+		// its repeated spends answer the real positions. When they ran and answered none, nothing
+		// confirms a copy built from an earlier attempt's positions, so it is removed.
 		if stored, read := l.stored[i]; read && results[i].Status == MultiTxExisted {
-			if want := SpendLanePositions(l.txs[i], results[i].Spends); want != nil && !slices.Equal(want, stored) {
+			want := SpendLanePositions(l.txs[i], results[i].Spends)
+
+			switch {
+			case want != nil && !slices.Equal(want, stored):
 				txids = append(txids, l.list.TxIDs[i])
 				parents = append(parents, want)
+			case want == nil && stored != nil && results[i].Spends != nil:
+				txids = append(txids, l.list.TxIDs[i])
+				parents = append(parents, nil)
 			}
 		}
 
@@ -894,10 +901,20 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 		copies = make(map[int][]uint64, len(existing))
 	}
 
-	for start := 0; start < len(existing) && readCtx.Err() == nil; start += existingLaneReadChunk {
+	var read, failed int
+
+	defer func() { CountLaneListStoredReads(read, failed) }()
+
+	for start := 0; start < len(existing); start += existingLaneReadChunk {
 		chunk := existing[start:min(start+existingLaneReadChunk, len(existing))]
 
-		// A failed chunk leaves its records without a position, and the rest are still read.
+		// A chunk past the deadline, or one whose read failed, leaves its records without a
+		// position, and the rest are still read until the deadline.
+		if readCtx.Err() != nil {
+			failed += len(existing) - start
+			break
+		}
+
 		if withCopies {
 			ids := make([]chainhash.Hash, len(chunk))
 			for k, i := range chunk {
@@ -906,13 +923,17 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 
 			stored, err := listReader.ReadListLanes(readCtx, ids)
 			if err != nil || len(stored) != len(chunk) {
+				failed += len(chunk)
 				continue
 			}
 
 			for k, i := range chunk {
 				if !stored[k].Read {
+					failed++
 					continue
 				}
+
+				read++
 
 				if lane.Valid(stored[k].Own) {
 					positions[i] = stored[k].Own
@@ -930,11 +951,19 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 		}
 
 		if err := reader.BatchDecorate(readCtx, items, fields.LanePosition); err != nil {
+			failed += len(chunk)
 			continue
 		}
 
 		for _, item := range items {
-			if item.Err == nil && item.Data != nil && lane.Valid(item.Data.LanePosition) {
+			if item.Err != nil || item.Data == nil {
+				failed++
+				continue
+			}
+
+			read++
+
+			if lane.Valid(item.Data.LanePosition) {
 				positions[item.Idx] = item.Data.LanePosition
 			}
 		}

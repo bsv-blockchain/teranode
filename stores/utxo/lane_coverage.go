@@ -42,8 +42,14 @@ var (
 		Namespace: "teranode",
 		Subsystem: "lane",
 		Name:      "parent_copy_repairs_total",
-		Help:      "Repair writes of a child's copy of its parents' lane positions, at utxostore_laneMigration shadow, by store and result (written, failed, unsupported: a store with no repair write). A below-checkpoint list creates a chained child before its spends from the positions it took for its parents; it repairs the copy only when a parent turned out already stored, with an older position, or the child also spends a parent from outside the list",
+		Help:      "Repair writes of a child's copy of its parents' lane positions, at utxostore_laneMigration shadow, by store and result (written, failed). A below-checkpoint list creates a chained child before its spends from the positions it took for its parents; it rewrites the copy when the child's spends answered different positions, and removes it when they answered none and a parent was not written by that attempt",
 	}, []string{"store", "result"})
+	prometheusLaneListStoredReads = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "lane",
+		Name:      "list_stored_reads_total",
+		Help:      "Records a below-checkpoint list found already stored and read back for their own lane position, at utxostore_laneMigration shadow, by result (read, failed). A failed one is spent without its own position and its copy of its parents' positions is left as it is",
+	}, []string{"result"})
 	prometheusLaneSpendPositions = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -106,6 +112,17 @@ func CountLaneParentCopyRepairs(store string, written, failed int) {
 
 	if failed > 0 {
 		prometheusLaneParentCopyRepairs.WithLabelValues(store, "failed").Add(float64(failed))
+	}
+}
+
+// CountLaneListStoredReads counts the stored records a below-checkpoint list read back, by result.
+func CountLaneListStoredReads(read, failed int) {
+	if read > 0 {
+		prometheusLaneListStoredReads.WithLabelValues("read").Add(float64(read))
+	}
+
+	if failed > 0 {
+		prometheusLaneListStoredReads.WithLabelValues("failed").Add(float64(failed))
 	}
 }
 

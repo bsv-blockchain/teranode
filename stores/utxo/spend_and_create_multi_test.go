@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -313,4 +314,83 @@ func (s *optionRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.T
 	}
 
 	return s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, blockHeight, opts...)
+}
+
+// listLaneReadingFake is listLaneFakeStore with the read of a list's stored records: each one's own
+// position from real, and its copy from copies.
+type listLaneReadingFake struct {
+	*listLaneFakeStore
+	copies     map[chainhash.Hash][]uint64
+	readErr    error
+	unreadable bool
+}
+
+func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash.Hash) ([]StoredListLanes, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+
+	stored := make([]StoredListLanes, len(txids))
+	for i, h := range txids {
+		stored[i] = StoredListLanes{Own: s.real[h], Parents: s.copies[h], Read: !s.unreadable}
+	}
+
+	return stored, nil
+}
+
+// A chained child an earlier attempt of the list stored holds a copy built from that attempt's
+// positions. Its repeated spends rewrite it when they answer other positions and remove it when they
+// answer none; a failed read leaves it, counted.
+func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
+	stale := []uint64{lane.Pack(9, 9)}
+
+	for _, tc := range []struct {
+		name       string
+		answered   bool
+		stored     []uint64
+		readErr    error
+		unreadable bool
+		wantRepair bool
+		want       []uint64
+		failed     float64
+	}{
+		{name: "the spends answer other positions", answered: true, stored: stale, wantRepair: true, want: []uint64{lane.Pack(4, 1)}},
+		{name: "the spends answer none", answered: false, stored: stale, wantRepair: true, want: nil},
+		{name: "the spends answer the same", answered: true, stored: []uint64{lane.Pack(4, 1)}},
+		{name: "the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1},
+		{name: "the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := multiTx(t, 1, 1, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(parent, 0))
+
+			real := map[chainhash.Hash]uint64{*child.TxIDChainHash(): lane.Pack(1, 5)}
+			if tc.answered {
+				real[*parent.TxIDChainHash()] = lane.Pack(4, 1)
+			}
+
+			store := &listLaneReadingFake{
+				listLaneFakeStore: newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child),
+				copies:            map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored},
+				readErr:           tc.readErr,
+				unreadable:        tc.unreadable,
+			}
+
+			failedBefore := testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Equal(t, MultiTxExisted, results[1].Status)
+
+			got, repaired := store.repairs[*child.TxIDChainHash()]
+			require.Equal(t, tc.wantRepair, repaired)
+			require.Equal(t, tc.want, got)
+			require.InDelta(t, tc.failed, testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))-failedBefore, 0)
+
+			if tc.readErr == nil && !tc.unreadable {
+				require.Equal(t, lane.Pack(1, 5), store.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
+			}
+		})
+	}
 }
