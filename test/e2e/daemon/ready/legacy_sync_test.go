@@ -45,8 +45,9 @@ var legacySyncTestLock sync.Mutex
 // multistreamArgs are the flags needed to enable multistream on SV Node 1.2.0
 var multistreamArgs = []string{"-multistreams=1", "-multistreampolicies=BlockPriority,Default"}
 
-// svNodeOptions returns svnode options on ports picked free at start, so tests in
-// separate processes on one host do not collide on 18332/18333.
+// svNodeOptions returns svnode options on ports picked free at start instead of the
+// fixed 18332/18333, for tests run in several processes on one host. Another process
+// can still take a picked port before the bind; svnode then retries on new ports.
 func svNodeOptions() svnode.Options {
 	opts := svnode.DefaultOptions()
 	opts.FreePorts = true
