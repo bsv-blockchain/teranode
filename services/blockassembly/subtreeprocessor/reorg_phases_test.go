@@ -640,7 +640,7 @@ func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
 			inject: func(sc *reorgScenario) {
 				sc.stp.utxoStore = markFailingStore{Store: sc.stp.utxoStore}
 			},
-			completed: []string{"move_back_finish", "forward_snapshot", "mark_sets"},
+			completed: []string{"move_back_finish", "forward_snapshot", "mark_sets", "store_wait"}, // the stores come before the marks
 			absent:    "marks",
 		},
 	}
