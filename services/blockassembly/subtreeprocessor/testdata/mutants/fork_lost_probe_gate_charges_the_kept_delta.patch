@@ -1,20 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
-index 7874e4c72..2484319dd 100644
+index c9b4ff2497..ede165bc72 100644
 --- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
 +++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
-@@ -127,13 +127,14 @@ const forkLostNodeBytes = 32 + 3*8
- func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkPrepared, lost *model.Block) error {
- 	l := e.lost
- 
- 	// Worst case: every lost node is D1 and every competitor hash is D2. The per-subtree D1
+@@ -131,7 +131,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
  	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
- 	// partition appends and their flat copy can each hold nearly twice their length.
--	if !stp.forkSetFits(3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
-+	// mutant: the gate charges only the kept delta, not the peak while it is built
+ 	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
+ 	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
+-	if !stp.forkSetFits(e.txCount*fastPathSetBytesPerHash + 3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
 +	if !stp.forkSetFits(lost.TransactionCount*forkLostNodeBytes + e.txCount*32) {
  		return errors.NewProcessingError("not enough memory to keep the lost block's delta")
  	}
  
- 	delta, err := stp.computeReorgDelta(ctx, []*model.Block{lost}, e.txMap, forkPrepareWorkers())
- 	if err != nil {
- 		return err

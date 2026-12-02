@@ -129,8 +129,9 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 
 	// Worst case: every lost node is D1 and every competitor hash is D2. The per-subtree D1
 	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
-	// partition appends and their flat copy can each hold nearly twice their length.
-	if !stp.forkSetFits(3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
+	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
+	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
+	if !stp.forkSetFits(e.txCount*fastPathSetBytesPerHash + 3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
 		return errors.NewProcessingError("not enough memory to keep the lost block's delta")
 	}
 
