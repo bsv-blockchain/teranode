@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"runtime"
@@ -365,11 +366,24 @@ func TestForkPrepareWorkers_IsAQuarterOfTheCores(t *testing.T) {
 }
 
 // A subtree that is only in the to-check state is verified before it goes into a set: a body whose
-// leaf was changed, under the right root, is not prepared. The bind, which reads the first and last
-// subtree, goes by the root at the head of the file and does not see it.
+// leaf was changed, under the right root, is not prepared. The bind hashes the first and last subtree
+// and not the middle one, which is the one changed here.
 func TestPrepareForkBlock_ToCheckSubtreeWithChangedLeafIsRejected(t *testing.T) {
 	f := newForkFixture(t)
 	ctx := context.Background()
+
+	// a block of three subtrees, so that the one changed is neither the first nor the last
+	root0, err := f.subtrees[0].RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+
+	left := chainhash.DoubleHashH(append(root0.CloneBytes(), f.subtrees[1].RootHash().CloneBytes()...))
+	right := chainhash.DoubleHashH(append(f.spare.RootHash().CloneBytes(), f.spare.RootHash().CloneBytes()...))
+	merkleRoot := chainhash.DoubleHashH(append(left.CloneBytes(), right.CloneBytes()...))
+	header := *f.block.Header
+	header.HashMerkleRoot = &merkleRoot
+
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx, []*chainhash.Hash{f.subtrees[0].RootHash(), f.subtrees[1].RootHash(), f.spare.RootHash()}, 12, 1000, 1, 0)
+	require.NoError(t, err)
 
 	key := f.subtrees[1].RootHash().CloneBytes()
 	body, err := f.store.Get(ctx, key, fileformat.FileTypeSubtree)
@@ -380,7 +394,7 @@ func TestPrepareForkBlock_ToCheckSubtreeWithChangedLeafIsRejected(t *testing.T) 
 	require.NoError(t, f.store.Del(ctx, key, fileformat.FileTypeSubtree))
 	require.NoError(t, f.store.Set(ctx, key, fileformat.FileTypeSubtreeToCheck, body))
 
-	f.stp.PrepareBlock(f.block)
+	f.stp.PrepareBlock(block)
 
 	require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
 
@@ -388,7 +402,7 @@ func TestPrepareForkBlock_ToCheckSubtreeWithChangedLeafIsRejected(t *testing.T) 
 	require.NoError(t, f.store.Del(ctx, key, fileformat.FileTypeSubtreeToCheck))
 	require.NoError(t, f.store.Set(ctx, key, fileformat.FileTypeSubtree, body))
 
-	f.stp.PrepareBlock(f.block)
+	f.stp.PrepareBlock(block)
 	entries := waitForkDone(t, f.stp, 1)
 	require.NoError(t, entries[0].err)
 }
@@ -413,6 +427,45 @@ func TestVerifyToCheckSubtree_HeaderRootMustBeTheKey(t *testing.T) {
 
 	_, err = verifyToCheckSubtree(io.NopCloser(bytes.NewReader(body)), hash, 1<<20)
 	require.Error(t, err)
+}
+
+// Root verification during fork preparation must stay within the worker budget even for
+// a large subtree: the default go-subtree builder fans out one goroutine per 1,024 nodes.
+func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
+	const leaves = 1 << 18
+
+	subtree, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	subtree.Nodes = make([]subtreepkg.Node, leaves)
+	for i := range subtree.Nodes {
+		binary.LittleEndian.PutUint64(subtree.Nodes[i].Hash[:8], uint64(i)+1)
+	}
+	key := *subtree.RootHash()
+	body, err := subtree.Serialize()
+	require.NoError(t, err)
+
+	baseline := runtime.NumGoroutine()
+	peak := baseline
+	done := make(chan error, 1)
+	go func() {
+		reader, verifyErr := verifyToCheckSubtree(io.NopCloser(bytes.NewReader(body)), key, int64(len(body)))
+		if verifyErr == nil {
+			verifyErr = reader.Close()
+		}
+		done <- verifyErr
+	}()
+
+	for {
+		select {
+		case err = <-done:
+			require.NoError(t, err)
+			require.LessOrEqual(t, peak-baseline, 32, "Merkle verification spawned workers outside the fork budget")
+			return
+		default:
+			peak = max(peak, runtime.NumGoroutine())
+			runtime.Gosched()
+		}
+	}
 }
 
 // The child's gate counts the competitor's set as freed, since the union is built from the store and the
@@ -502,6 +555,95 @@ func TestPrepareForkBlock_HintForTheCompetitorAgainKeepsTheChildsSet(t *testing.
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 	require.Same(t, union, entries[0])
+}
+
+// A hint for the competitor with a list its header does not commit to does not keep the real list
+// out of the slot: the unbound one fails to bind, and the hint for the real list is prepared.
+func TestPrepareForkBlock_HintWithTheRealListReplacesAnUnboundOne(t *testing.T) {
+	f := newForkFixture(t)
+	doctored := f.withSubtrees(t, f.subtrees[0].RootHash(), f.spare.RootHash())
+
+	f.gated.hold()
+
+	f.stp.PrepareBlock(doctored)
+	f.stp.PrepareBlock(f.block)
+	f.gated.release()
+
+	require.Eventually(t, func() bool {
+		e := forkEntries(f.stp)
+		return len(e) == 1 && sameSubtrees(e[0].subtrees[0], f.block.Subtrees)
+	}, 10*time.Second, 5*time.Millisecond)
+	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
+}
+
+// Hints for one block hash with other subtree lists do not each start a bind: one runs at a time, and
+// the last list heard is the next one bound.
+func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
+	f := newForkFixture(t)
+	doctored := f.withSubtrees(t, f.subtrees[0].RootHash(), f.spare.RootHash())
+
+	f.gated.hold()
+	f.stp.PrepareBlock(doctored) // in the slot, its bind waiting on the store
+
+	for i := 0; i < 50; i++ {
+		bogus := chainhash.HashH([]byte(fmt.Sprintf("bogus-%d", i)))
+		f.stp.PrepareBlock(f.withSubtrees(t, f.subtrees[0].RootHash(), &bogus))
+	}
+
+	f.stp.PrepareBlock(f.block)
+
+	// the slot's bind and one replacement bind have each read once and wait at the gate
+	require.Eventually(t, func() bool { return f.gated.reads.Load() >= 2 }, 10*time.Second, time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, int32(2), f.gated.reads.Load(), "one replacement bind at a time")
+
+	f.gated.release()
+
+	// the last list heard is the real one, and it is prepared
+	require.Eventually(t, func() bool {
+		e := forkEntries(f.stp)
+		return len(e) == 1 && sameSubtrees(e[0].subtrees[0], f.block.Subtrees)
+	}, 10*time.Second, 5*time.Millisecond)
+	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
+}
+
+// The child keeps the competitor's set for the first-winner mask only if the child's set and the
+// competitor's both fit. The child's own gate has passed by then.
+func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		limitHashes uint64 // memory the gate allows, in hashes: the child's set is 16, with the competitor's 24
+		kept        bool
+	}{
+		{"the competitor's set does not fit beside the child's", 20, false},
+		{"both fit", 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			f.serveTip(f.child(t, model.GenesisBlockHeader.Hash()))
+			f2 := f.child(t, f.block.Hash())
+
+			f.stp.PrepareBlock(f.block)
+			competitor := waitForkDone(t, f.stp, 1)[0]
+			waitLostDelta(t, competitor.lost)
+			require.True(t, competitor.lost.ready())
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) {
+				return 0, int64(tc.limitHashes * fastPathSetBytesPerHash / 3 * 4)
+			}
+
+			defer func() { reorgMemoryStats = old }()
+
+			f.stp.PrepareBlock(f2)
+			require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
+
+			child := waitForkDone(t, f.stp, 1)[0]
+			require.NoError(t, child.err)
+			require.Equal(t, tc.kept, child.firstMask != nil)
+			require.Equal(t, tc.kept, child.lost != nil)
+		})
+	}
 }
 
 // A second child of the competitor does not get a set of its own: the slot holds the competitor and one

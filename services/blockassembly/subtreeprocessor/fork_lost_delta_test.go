@@ -84,7 +84,7 @@ func TestReorgScenario_ForkLostDeltaMatchesComputeReorgDelta(t *testing.T) {
 
 						got := pre
 						if winners == 2 {
-							mask, ok := markFirstSet(first, union, 4)
+							mask, ok := markFirstSet(ctx, first, union, 4)
 							require.True(t, ok)
 
 							got = deriveForkDelta(pre, mask, union, 4)
@@ -207,7 +207,13 @@ func TestReorgScenario_ForkLostDeltaIgnoredForOtherWinners(t *testing.T) {
 		l.lost, l.first = *sc.lost.Hash(), chainhash.Hash{2}
 		require.Nil(t, e.lostDelta(sc.lost, e.txMap, 2), "another first winner")
 
-		l.first, e.firstMask = e.blocks[0], nil
+		// the same lost block under another subtree list: the probe read other subtrees
+		l.first = e.blocks[0]
+		other, err := model.NewBlock(sc.lost.Header, sc.lost.CoinbaseTx, sc.lost.Subtrees[:len(sc.lost.Subtrees)-1], sc.lost.TransactionCount, sc.lost.SizeInBytes, sc.lost.Height, 0)
+		require.NoError(t, err)
+		require.Nil(t, e.lostDelta(other, e.txMap, 2), "another subtree list for the lost block")
+
+		e.firstMask = nil
 		require.Nil(t, e.lostDelta(sc.lost, e.txMap, 2), "a second winner without the mask")
 
 		return fastReorgPath(t, sc)
@@ -366,28 +372,36 @@ func TestForkLostDelta_NotProbedWhenTheMemoryGateFails(t *testing.T) {
 	require.Nil(t, competitor.lostDelta(f.block, competitor.txMap, 2))
 }
 
-// The gate charges the probe's peak, not its kept result: computeReorgDelta holds the per-subtree D1 slices
-// and the combined one at once, so a room for the kept delta alone is not enough.
+// The gate charges append capacity and both copies of D2 while the probe runs, not only the
+// exact-sized D1 copies or the kept result.
 func TestReorgScenario_ForkLostDeltaMemoryGateChargesThePeakOfTheDelta(t *testing.T) {
-	f := newForkFixture(t)
-	lost := f.child(t, model.GenesisBlockHeader.Hash())
-	f.serveTip(lost)
+	for _, tc := range []struct {
+		name   string
+		budget func(uint64) uint64
+	}{
+		{"kept result", func(n uint64) uint64 { return n*56 + 8*32 }},
+		{"D1 append capacity", func(n uint64) uint64 { return 2*n*56 + 4*8*32 }},
+		{"D2 append and flat copies", func(n uint64) uint64 { return 3*n*56 + 8*32 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			lost := f.child(t, model.GenesisBlockHeader.Hash())
+			f.serveTip(lost)
 
-	// the budget holds the delta once and not twice
-	kept := lost.TransactionCount*forkLostNodeBytes + 8*32 + f.stp.TxCount()*fastPathBytesPerPending
+			budget := tc.budget(lost.TransactionCount) + f.stp.TxCount()*fastPathBytesPerPending
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return 0, int64(budget/3*4 + 8) }
+			t.Cleanup(func() { reorgMemoryStats = old })
 
-	old := reorgMemoryStats
-	reorgMemoryStats = func() (uint64, int64) { return 0, int64(kept/3*4 + 8) }
+			f.stp.PrepareBlock(f.block)
 
-	defer func() { reorgMemoryStats = old }()
-
-	f.stp.PrepareBlock(f.block)
-
-	competitor := waitForkDone(t, f.stp, 1)[0]
-	require.NoError(t, competitor.err)
-	waitLostDelta(t, competitor.lost)
-	require.False(t, competitor.lost.ready())
-	require.ErrorContains(t, competitor.lost.err, "not enough memory")
+			competitor := waitForkDone(t, f.stp, 1)[0]
+			require.NoError(t, competitor.err)
+			waitLostDelta(t, competitor.lost)
+			require.False(t, competitor.lost.ready())
+			require.ErrorContains(t, competitor.lost.err, "not enough memory")
+		})
+	}
 }
 
 // debugLogger records Debugf lines; everything else is dropped as by TestLogger.
@@ -460,7 +474,13 @@ func TestReorgScenario_ForkLostDeltaRefusesWhenTheUnionMissesAHash(t *testing.T)
 	secondOnly, _, err := stp.buildUnionSet(ctx, []*model.Block{second})
 	require.NoError(t, err)
 
-	mask, ok := markFirstSet(firstSet, secondOnly, 2)
+	mask, ok := markFirstSet(ctx, firstSet, secondOnly, 2)
+	require.False(t, ok)
+	require.Nil(t, mask)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	mask, ok = markFirstSet(cancelled, firstSet, firstSet, 2)
 	require.False(t, ok)
 	require.Nil(t, mask)
 
@@ -470,6 +490,32 @@ func TestReorgScenario_ForkLostDeltaRefusesWhenTheUnionMissesAHash(t *testing.T)
 
 	// pre.D2 holds hashes of the first block, which this union lacks
 	require.Nil(t, deriveForkDelta(pre, make([]atomic.Uint64, (secondOnly.Positions()+63)/64), secondOnly, 2))
+}
+
+type cancelDuringMaskScanContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int32
+}
+
+func (c *cancelDuringMaskScanContext) Err() error {
+	if c.checks.Add(1) == 3 {
+		c.cancel()
+	}
+
+	return c.Context.Err()
+}
+
+// Cancellation after the scan starts stops it without returning a partial mask.
+func TestReorgScenario_ForkLostDeltaStopsFirstSetScanOnCancellation(t *testing.T) {
+	set := buildSet(t, randHashes(128, 17), 128, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	scanCtx := &cancelDuringMaskScanContext{Context: ctx, cancel: cancel}
+	mask, ok := markFirstSet(scanCtx, set, set, 1)
+	require.False(t, ok)
+	require.Nil(t, mask)
 }
 
 // The tests run the derivation over several chunks of candidates: the concatenation keeps the order.
@@ -533,7 +579,7 @@ func requireDerivedMatches(t *testing.T, stp *SubtreeProcessor, lost *model.Bloc
 	want, err := stp.computeReorgDelta(ctx, []*model.Block{lost}, union, 4)
 	require.NoError(t, err)
 
-	mask, ok := markFirstSet(first, union, 4)
+	mask, ok := markFirstSet(ctx, first, union, 4)
 	require.True(t, ok)
 
 	got := deriveForkDelta(pre, mask, union, 4)

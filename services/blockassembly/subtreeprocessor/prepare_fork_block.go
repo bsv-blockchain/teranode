@@ -64,8 +64,16 @@ func (stp *SubtreeProcessor) forkSetFits(setBytes uint64) bool {
 // of the tip, which has the tip's parent, or a child of a competitor that is prepared. Anything
 // else is ignored. One fork is prepared at a time: a competitor other than the prepared one
 // replaces it. A block already in the slot is not started again; one that fails is taken out of the
-// slot, so the next hint for it starts over.
+// slot, so the next hint for it starts over. A hint for a block in the slot with another subtree
+// list is bound to its header first, off the hint's path, and replaces the prepared one only if it
+// binds: the header, not the order of the hints, says which list is the block's.
 func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
+	stp.startForkBlock(block, false)
+}
+
+// startForkBlock is prepareForkBlock; bound is true when the block's list is known to be the one its
+// header commits to.
+func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 	tip := stp.currentBlockHeader.Load()
 	if tip == nil {
 		return
@@ -83,6 +91,24 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 
 	stp.preparedMu.Lock()
 	stp.dropStaleForkLocked(tipHash)
+
+	if stp.replaceForkWithOtherListLocked(hash, subtrees, bound) {
+		// one bind runs for a hash at a time, and the last list heard is the next to be bound: a flood
+		// of hints for one hash costs neither goroutines nor store reads
+		if stp.forkBinding == nil {
+			stp.forkBinding = make(map[chainhash.Hash]*model.Block)
+		}
+
+		_, running := stp.forkBinding[hash]
+		stp.forkBinding[hash] = block
+		stp.preparedMu.Unlock()
+
+		if !running {
+			go stp.bindThenPrepareFork(hash)
+		}
+
+		return
+	}
 
 	var parent *forkPrepared
 
@@ -153,6 +179,84 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 	stp.preparedMu.Unlock()
 
 	go stp.runForkPrepare(ctx, e, parent, block)
+}
+
+// replaceForkWithOtherListLocked handles a hint for a block that the slot holds, as a block or as the
+// competitor of a child, with another subtree list. It reports true when the hint must be bound before
+// it can replace those entries: they are kept meanwhile. Once bound, they are let go and the hint
+// goes on. Entries that are built are already bound, so a hint for another list leaves them be.
+// preparedMu is held.
+func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash, subtrees []chainhash.Hash, bound bool) bool {
+	var other []*forkPrepared
+
+	for _, e := range stp.preparedFork {
+		for i, h := range e.blocks {
+			if h == hash && !slices.Equal(e.subtrees[i], subtrees) {
+				other = append(other, e)
+				break
+			}
+		}
+	}
+
+	if len(other) == 0 {
+		return false
+	}
+
+	if !bound {
+		for _, e := range other {
+			select {
+			case <-e.done:
+				if e.err == nil {
+					return false
+				}
+			default:
+			}
+		}
+
+		return true
+	}
+
+	kept := stp.preparedFork[:0]
+
+	for _, e := range stp.preparedFork {
+		if slices.Contains(other, e) {
+			e.cancel()
+			continue
+		}
+
+		kept = append(kept, e)
+	}
+
+	clear(stp.preparedFork[len(kept):])
+	stp.preparedFork = kept
+
+	return false
+}
+
+// bindThenPrepareFork binds the candidates for hash, one after another, and prepares each that binds:
+// a list other than the one prepared for the block is used once it is bound to the header.
+func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
+	for {
+		stp.preparedMu.Lock()
+
+		block := stp.forkBinding[hash]
+		if block == nil {
+			delete(stp.forkBinding, hash)
+			stp.preparedMu.Unlock()
+
+			return
+		}
+
+		stp.forkBinding[hash] = nil
+		stp.preparedMu.Unlock()
+
+		if _, err := stp.bindPreparedBlock(context.Background(), block); err != nil {
+			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
+			continue
+		}
+
+		stp.startForkBlock(block, true)
+	}
 }
 
 // runForkPrepare binds the block, checks the memory gate and builds the set of e, over the blocks of
@@ -235,7 +339,10 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		return err
 	}
 
-	e.firstMask, _ = markFirstSet(first, e.txMap, forkPrepareWorkers())
+	e.firstMask, _ = markFirstSet(ctx, first, e.txMap, forkPrepareWorkers())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return nil
 }

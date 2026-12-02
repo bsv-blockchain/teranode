@@ -204,7 +204,8 @@ func (stp *SubtreeProcessor) dropIfTipMovedPast(p *preparedTxMap, block *model.B
 
 // bindPreparedBlock binds the block's subtree list to its header, as block validation does
 // before it loads the rest of a block: the first and last subtrees are read from the subtree
-// store and bound to their keys, and the merkle root over the list, with the coinbase in the
+// store and bound to their keys (the first by the merkle check below, the last by hashing its
+// nodes, serially so as not to exceed the preparation width), and the merkle root over the list, with the coinbase in the
 // first subtree, must be the header's. It returns the tx count of the bound body: every
 // subtree but the last is as long as the first, which block validation checks before the
 // block can be added.
@@ -224,6 +225,12 @@ func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model
 	if last > 0 {
 		if lastSubtree, err = stp.readBoundSubtree(ctx, block.Subtrees[last]); err != nil {
 			return 0, err
+		}
+
+		// the header's merkle check composes the last subtree's cached root and never hashes its
+		// nodes, and the length that sizes the map comes from them
+		if err = model.ValidateSubtreeNodesMatchKeySerial(lastSubtree, block.Subtrees[last]); err != nil {
+			return 0, errors.NewProcessingError("subtree %s does not hash to its key", block.Subtrees[last].String(), err)
 		}
 	}
 

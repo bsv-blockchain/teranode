@@ -127,10 +127,10 @@ const forkLostNodeBytes = 32 + 3*8
 func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkPrepared, lost *model.Block) error {
 	l := e.lost
 
-	// worst case: every node of the lost block is D1 (a node with its position), and every hash of the
-	// competitor is D2. D1 is charged twice: computeReorgDelta holds the per-subtree slices, with the spare
-	// capacity of their appends, while it allocates the combined one.
-	if !stp.forkSetFits(2*lost.TransactionCount*forkLostNodeBytes + e.txCount*32) {
+	// Worst case: every lost node is D1 and every competitor hash is D2. The per-subtree D1
+	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
+	// partition appends and their flat copy can each hold nearly twice their length.
+	if !stp.forkSetFits(3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32) {
 		return errors.NewProcessingError("not enough memory to keep the lost block's delta")
 	}
 
@@ -154,26 +154,45 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 }
 
 // markFirstSet is one bit for every position of union, set for the hashes of first. A hash of first that
-// union lacks cannot be: it returns false then, and the mask is not to be used.
-func markFirstSet(first, union *SortedHashSet, workers int) ([]atomic.Uint64, bool) {
+// union lacks cannot be: it returns false then, and the mask is not to be used. Cancellation stops the scan.
+func markFirstSet(ctx context.Context, first, union *SortedHashSet, workers int) ([]atomic.Uint64, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+
+	if !first.frozen.Load() {
+		panic(errNotFrozen)
+	}
+
 	mask := make([]atomic.Uint64, (union.Positions()+63)/64)
 
 	var missed atomic.Bool
 
-	first.IterPositions(workers, func(_ int, _ uint64, h *chainhash.Hash) {
-		pos, ok := union.Find(*h)
-		if !ok {
-			missed.Store(true)
-			return
-		}
+	// Iterate here so cancellation can end each partition's scan, not just skip its callback.
+	parallelFor(len(first.parts), workers, func(p int) {
+		keys := first.parts[p].keys
+		for i := range keys {
+			if ctx.Err() != nil {
+				return
+			}
+			if i > 0 && keys[i] == keys[i-1] {
+				continue
+			}
 
-		word, bit := &mask[pos/64], uint64(1)<<(pos%64)
-		if word.Load()&bit == 0 {
-			word.Or(bit)
+			pos, ok := union.Find(keys[i])
+			if !ok {
+				missed.Store(true)
+				continue
+			}
+
+			word, bit := &mask[pos/64], uint64(1)<<(pos%64)
+			if word.Load()&bit == 0 {
+				word.Or(bit)
+			}
 		}
 	})
 
-	if missed.Load() {
+	if missed.Load() || ctx.Err() != nil {
 		return nil, false
 	}
 

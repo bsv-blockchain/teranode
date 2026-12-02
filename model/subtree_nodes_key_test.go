@@ -129,6 +129,24 @@ func TestValidateSubtreeNodesMatchKey_SingleLeaf(t *testing.T) {
 	require.NoError(t, ValidateSubtreeNodesMatchKey(st, st.RootHash()))
 }
 
+// The serial path must produce the same root across group boundaries and odd tails.
+func TestValidateSubtreeNodesMatchKeySerial_MatchesParallelRoot(t *testing.T) {
+	for _, leaves := range []int{1, 2, 3, 1023, 1024, 1025, 1026, 2047, 2048, 2049, 4097} {
+		t.Run(fmt.Sprint(leaves), func(t *testing.T) {
+			st := &subtreepkg.Subtree{Nodes: make([]subtreepkg.Node, leaves)}
+			for i := range st.Nodes {
+				binary.LittleEndian.PutUint64(st.Nodes[i].Hash[:8], uint64(i)+1)
+			}
+
+			key := *st.RootHash()
+			require.NoError(t, ValidateSubtreeNodesMatchKeySerial(st, &key))
+
+			wrongKey := chainhash.Hash{0xff}
+			require.Error(t, ValidateSubtreeNodesMatchKeySerial(st, &wrongKey))
+		})
+	}
+}
+
 // BenchmarkValidateSubtreeNodesMatchKey sizes the anchor the quick-validation route
 // now performs per subtree read. The 1 048 576-leaf case is a whole large block's
 // worth of leaves in one subtree, which bounds the per-pass cost from above.

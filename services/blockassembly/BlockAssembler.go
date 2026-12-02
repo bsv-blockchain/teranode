@@ -4106,7 +4106,8 @@ func (b *BlockAssembler) validateParentChain(
 						b.unminedDropHashes[tx.Hash] = struct{}{}
 					}
 				} else {
-					// Filtering disabled (default) - keep transaction despite invalid parents
+					// Filtering disabled (blockassembly_onRestartRemoveInvalidParentChainTxs = false;
+					// the default is true) - keep transaction despite invalid parents
 					validTxs = append(validTxs, tx)
 				}
 			}
