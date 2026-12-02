@@ -2626,6 +2626,21 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			return
 		}
 
+		// Check persistent (addnode) peers: a ban covers them too. The connection
+		// manager redials a permanent request after its retry delay; the first
+		// redial that connects is refused by outboundPeerConnected, which retires
+		// the request, so a banned addnode peer does not reconnect in a loop.
+		found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+		if found {
+			for found {
+				found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+			}
+
+			msg.reply <- nil
+
+			return
+		}
+
 		msg.reply <- errors.NewProcessingError("peer not found")
 	}
 }
@@ -4185,9 +4200,10 @@ func (s *server) handleBanEvent(ctx context.Context, event p2p.BanEvent) {
 		return s.banList.IsBanned(sp.Addr())
 	}
 
-	// One request disconnects one inbound peer, or every matching outbound
-	// peer, and answers "peer not found" once nothing matches. A subnet ban can
-	// cover several peers, so ask until nothing is left. Most bans cover no
+	// One request disconnects every matching peer in the first of the inbound,
+	// outbound and persistent (addnode) lists that has one, and answers "peer
+	// not found" once nothing matches. A ban can cover peers in more than one
+	// list, so ask until nothing is left. Most bans cover no
 	// connected peer at all (the feeler bans hosts it only probed), so running
 	// out of matches is the normal outcome, not an error. Each round that
 	// matches removes its peers from the lists, so the loop ends.

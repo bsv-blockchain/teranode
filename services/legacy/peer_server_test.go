@@ -1681,30 +1681,42 @@ func TestHandleBanEvent_DisconnectsIPv6PeersInTheBannedSubnet(t *testing.T) {
 	require.Len(t, state.inboundPeers.Range(), 1)
 }
 
-// One disconnect request removes every inbound peer it matches, not only the first, and answers
+// One disconnect request removes every peer it matches in a list, not only the first, and answers
 // nil. handleBanEvent asks again until nothing matches, so this is only visible on a single request.
-func TestHandleQuery_DisconnectNodeRemovesEveryMatchingInboundPeer(t *testing.T) {
-	srv := &server{logger: ulogger.TestLogger{}}
-	state := newTestPeerState()
+func TestHandleQuery_DisconnectNodeRemovesEveryMatchingPeerInAList(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list func(*peerState) *txmap.SyncedMap[int32, *serverPeer]
+	}{
+		{name: "inbound", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.inboundPeers }},
+		{name: "outbound", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.outboundPeers }},
+		{name: "persistent (addnode)", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.persistentPeers }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &server{logger: ulogger.TestLogger{}}
+			state := newTestPeerState()
+			list := tc.list(state)
 
-	for i, addr := range []string{"10.0.0.5:8333", "10.0.0.9:51234", "192.168.1.1:8333"} {
-		state.inboundPeers.Set(int32(i), newTestOutboundPeer(t, srv, addr))
-	}
+			for i, addr := range []string{"10.0.0.5:8333", "10.0.0.9:51234", "192.168.1.1:8333"} {
+				list.Set(int32(i), newTestOutboundPeer(t, srv, addr))
+			}
 
-	msg := disconnectNodeMsg{
-		cmp:   func(sp *serverPeer) bool { return sp.Addr() != "192.168.1.1:8333" },
-		reply: make(chan error, 1),
-	}
+			msg := disconnectNodeMsg{
+				cmp:   func(sp *serverPeer) bool { return sp.Addr() != "192.168.1.1:8333" },
+				reply: make(chan error, 1),
+			}
 
-	srv.handleQuery(state, msg)
+			srv.handleQuery(state, msg)
 
-	require.NoError(t, <-msg.reply)
+			require.NoError(t, <-msg.reply)
 
-	remaining := state.inboundPeers.Range()
-	require.Len(t, remaining, 1, "both matching inbound peers go on one request")
+			remaining := list.Range()
+			require.Len(t, remaining, 1, "both matching peers go on one request")
 
-	for _, sp := range remaining {
-		require.Equal(t, "192.168.1.1:8333", sp.Addr())
+			for _, sp := range remaining {
+				require.Equal(t, "192.168.1.1:8333", sp.Addr())
+			}
+		})
 	}
 }
 
@@ -1781,6 +1793,7 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 		ban           string
 		banned        []string // outbound peers
 		bannedInbound []string
+		bannedAddnode []string // persistent peers
 		spared        []string
 	}{
 		{
@@ -1802,14 +1815,20 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 			spared: []string{"[2001:db8::2]:8333"},
 		},
 		{
-			// The peer loop answers one request by disconnecting one inbound
-			// peer and stops there, so the outbound peer at the same host is
-			// only reached by asking again.
+			// The peer loop answers one request by disconnecting the matching
+			// inbound peers and stops there, so the outbound peer at the same
+			// host is only reached by asking again.
 			name:          "a host ban disconnects both the inbound and the outbound peer at that host",
 			ban:           "10.0.0.1",
 			banned:        []string{"10.0.0.1:8333"},
 			bannedInbound: []string{"10.0.0.1:50000"},
 			spared:        []string{"10.0.0.2:8333"},
+		},
+		{
+			name:          "a subnet ban disconnects an addnode peer inside it",
+			ban:           "10.0.3.0/24",
+			bannedAddnode: []string{"10.0.3.4:8333"},
+			spared:        []string{"10.0.4.4:8333"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1836,6 +1855,10 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 
 			for i, addr := range tc.bannedInbound {
 				state.inboundPeers.Set(int32(i), newTestInboundPeer(t, s, addr))
+			}
+
+			for i, addr := range tc.bannedAddnode {
+				state.persistentPeers.Set(int32(i), newTestOutboundPeer(t, s, addr))
 			}
 
 			// Serve the peer loop's query channel, as peerHandler does.
@@ -1870,6 +1893,13 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 					_, still := state.inboundPeers.Get(int32(i))
 					return !still
 				}, 5*time.Second, 10*time.Millisecond, "the inbound peer at %s is banned and must be disconnected", addr)
+			}
+
+			for i, addr := range tc.bannedAddnode {
+				require.Eventually(t, func() bool {
+					_, still := state.persistentPeers.Get(int32(i))
+					return !still
+				}, 5*time.Second, 10*time.Millisecond, "the addnode peer at %s is banned and must be disconnected", addr)
 			}
 
 			for _, addr := range tc.spared {
