@@ -1219,20 +1219,6 @@ func TestServerWaitForShutdown(t *testing.T) {
 	}, "WaitForShutdown method should exist")
 }
 
-// TestBanPeerForDurationMsgStruct tests the banPeerForDurationMsg structure
-func TestBanPeerForDurationMsgStruct(t *testing.T) {
-	sp := &serverPeer{}
-	banUntil := int64(1234567890)
-
-	msg := banPeerForDurationMsg{
-		peer:  sp,
-		until: banUntil,
-	}
-
-	assert.Equal(t, sp, msg.peer)
-	assert.Equal(t, banUntil, msg.until)
-}
-
 // TestServerTransactionConfirmed tests the TransactionConfirmed method
 func TestServerTransactionConfirmed(t *testing.T) {
 	s := &server{}
@@ -2024,12 +2010,6 @@ func TestBanHandlers_DoNotBlockThePeerLoopWhenTheBanListenerIsBehind(t *testing.
 		{
 			name: "a misbehaving peer",
 			ban:  func(s *server, state *peerState, sp *serverPeer) { s.handleBanPeerMsg(state, sp) },
-		},
-		{
-			name: "a ban for a set duration",
-			ban: func(s *server, state *peerState, sp *serverPeer) {
-				s.handleBanPeerForDurationMsg(state, sp, time.Now().Add(time.Hour).Unix())
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

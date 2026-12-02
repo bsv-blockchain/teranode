@@ -186,11 +186,6 @@ type updatePeerHeightsMsg struct {
 	originPeer *peer.Peer
 }
 
-type banPeerForDurationMsg struct {
-	peer  *serverPeer
-	until int64
-}
-
 // a custom type for banned peer addresses
 type bannedPeerAddr string
 
@@ -445,7 +440,6 @@ type server struct {
 	newPeers             chan *serverPeer
 	donePeers            chan *serverPeer
 	banPeers             chan *serverPeer
-	banPeerForDuration   chan *banPeerForDurationMsg
 	unbanPeer            chan unbanPeerReq
 	query                chan interface{}
 	relayInv             chan relayMsg
@@ -2258,31 +2252,6 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 	}
 }
 
-// handleBanPeerForDurationMsg deals with banning peers for a specific duration.  It is invoked from the
-// peerHandler goroutine.
-func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, banUntil int64) {
-	host, _, err := net.SplitHostPort(sp.Addr())
-	if err != nil {
-		sp.server.logger.Debugf(cantSplitBanPeerMsg, sp.Addr(), err)
-		return
-	}
-
-	direction := directionString(sp.Inbound())
-
-	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, banUntil)
-
-	// convert int64 to time.Time
-	banUntilTime := time.Unix(banUntil, 0)
-
-	state.banned.Set(bannedHostKey(host), banUntilTime)
-
-	// banList.Add publishes the ban event; see handleBanPeerMsg.
-	err = s.banList.Add(sp.ctx, host, banUntilTime)
-	if err != nil {
-		s.logger.Errorf("Failed to add ban for peer %s: %v", host, err)
-	}
-}
-
 // handleUnbanPeerMsg lifts a host from the peer loop's own ban list. It is invoked from the
 // peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
@@ -2994,9 +2963,6 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
-		// Peer to ban for duration.
-		case p := <-s.banPeerForDuration:
-			s.handleBanPeerForDurationMsg(state, p.peer, p.until)
 
 		// Peer to unban.
 		case p := <-s.unbanPeer:
@@ -3600,7 +3566,6 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		newPeers:             make(chan *serverPeer, cfg.MaxPeers),
 		donePeers:            make(chan *serverPeer, cfg.MaxPeers),
 		banPeers:             make(chan *serverPeer, cfg.MaxPeers),
-		banPeerForDuration:   make(chan *banPeerForDurationMsg, cfg.MaxPeers),
 		unbanPeer:            make(chan unbanPeerReq, cfg.MaxPeers),
 		query:                make(chan interface{}),
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
