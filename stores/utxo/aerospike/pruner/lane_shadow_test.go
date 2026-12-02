@@ -612,21 +612,39 @@ func TestLaneCountRuleMatchesTheUtxosRule(t *testing.T) {
 func TestLaneShadowJudgesAChunkTodayKeepsWhole(t *testing.T) {
 	installLaneIndex(t, laneIndexForTests(t))
 
-	svc := newTestService(t)
-	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
-	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return nil }
+	for _, pages := range []int{0, 1} {
+		svc := newTestService(t)
+		svc.fieldConflicting = fields.Conflicting.String()
+		svc.laneRetention = 288
 
-	chunk := pagedMasterChunk(t, svc)
-	chunk[0].Record.Bins[svc.fieldTotalExtraRecs] = 0
-	chunk[0].Record.Bins[svc.fieldUnminedSince] = 3
+		var pageReads int
 
-	lanesOnly := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled)
+		svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+			for _, r := range records {
+				if read, ok := r.(*aerospike.BatchRead); ok && len(read.BinNames) == 2 && read.BinNames[1] == fields.SpendingLanePositions.String() {
+					pageReads++
+					read.Record = &aerospike.Record{Key: read.Key, Bins: aerospike.BinMap{
+						fields.SpentUtxos.String():            1,
+						fields.SpendingLanePositions.String(): slotPositions(laneSettled),
+					}}
+				}
+			}
 
-	processed, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
-	require.NoError(t, err)
-	require.Zero(t, processed, "today keeps the unmined record")
-	require.Equal(t, lanesOnly+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled))
+			return nil
+		}
+
+		chunk := pagedMasterChunk(t, svc)
+		chunk[0].Record.Bins[svc.fieldTotalExtraRecs] = pages
+		chunk[0].Record.Bins[svc.fieldUnminedSince] = 3
+
+		lanesOnly := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled)
+
+		processed, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
+		require.NoError(t, err)
+		require.Zero(t, processed, "today keeps the unmined record")
+		require.Equal(t, pages, pageReads, "a paged master's pages are read though nothing is deleted")
+		require.Equal(t, lanesOnly+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled), "pages %d", pages)
+	}
 }
 
 // TestLaneShadowCountsAFailedChunkUnjudged: a chunk that fails before its delete batch, here on an

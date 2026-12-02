@@ -198,19 +198,23 @@ var lanesNames = [3]string{PruneDelete, PruneKeep, PruneCannotJudge}
 
 // pruneDecider is the position that decided a verdict, for the disagreement log.
 type pruneDecider struct {
+	who string
 	// spender is the spender that decided, nil for the parent.
 	spender *PruneSpender
 	pos     uint64
 	answer  lane.Answer
 }
 
-// names says who decided and names them, for the log.
-func (d pruneDecider) names(c *PruneCandidate) (who, name string) {
-	if d.spender == nil {
-		return "parent", c.Parent.String()
+// name names who decided, for the log: a settled verdict has no decider.
+func (d pruneDecider) name(c *PruneCandidate) string {
+	switch {
+	case d.who == "":
+		return chainhash.Hash{}.String()
+	case d.spender == nil:
+		return c.Parent.String()
+	default:
+		return d.spender.name()
 	}
-
-	return "spender", d.spender.name()
 }
 
 // PruneJudge judges one batch of pruning decisions against one snapshot of the index, so a batch is
@@ -299,16 +303,17 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	// s is the spender judged; the parent's verdict passes nil.
 	judge := func(s *PruneSpender, pos uint64, coinbase bool) {
 		reason, a := j.position(s != nil, pos, coinbase)
+		who := whoName(s != nil)
 
 		switch {
 		case reason == reasonNone:
 		case reason.cannotJudge():
 			if cannot == reasonNone {
-				cannot, cannotBy = reason, pruneDecider{s, pos, a}
+				cannot, cannotBy = reason, pruneDecider{who, s, pos, a}
 			}
 		default:
 			if keep == reasonNone {
-				keep, keepBy = reason, pruneDecider{s, pos, a}
+				keep, keepBy = reason, pruneDecider{who, s, pos, a}
 			}
 		}
 	}
@@ -346,6 +351,14 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	default:
 		return lanesDelete, reasonSettled, pruneDecider{}
 	}
+}
+
+func whoName(spender bool) string {
+	if spender {
+		return "spender"
+	}
+
+	return "parent"
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
@@ -484,7 +497,6 @@ func (j *PruneJudge) logDisagreement(which int, c *PruneCandidate, v PruneVerdic
 	direction := [2]string{directionTodayOnly, directionLanesOnly}[which]
 
 	pl, pp := lane.Unpack(c.ParentPos)
-	who, name := d.names(c)
 	dl, dp := lane.Unpack(d.pos)
 
 	var spenders strings.Builder
@@ -502,6 +514,6 @@ func (j *PruneJudge) logDisagreement(which int, c *PruneCandidate, v PruneVerdic
 
 	j.r.logger.Warnf("[lanereader] pruner %s %s (log line %d): parent %s at lane %d position %d, conflicting=%t; lanes %s (%s), decided by %s %s at lane %d position %d: mined=%t via %s block %d height %d; spenders:%s; index tip %d anchor %d start %d, depth %d",
 		j.store, direction, n, c.Parent.String(), pl, pp, c.Conflicting, v.Lanes, v.Reason,
-		who, name, dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
+		d.who, d.name(c), dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
 		spenders.String(), j.snap.TipHeight(), j.snap.AnchorHeight(), j.snap.StartHeight(), j.depth)
 }

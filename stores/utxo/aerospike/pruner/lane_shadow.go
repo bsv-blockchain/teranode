@@ -56,8 +56,10 @@ type laneShadow struct {
 	// deleted are the records today deletes, in chunk order: processRecordChunk keeps the chunk's
 	// order through every step, so run walks both lists together instead of hashing each record.
 	deleted []*aerospike.Result
-	// paged are the chunk's paged masters with their pages, read before the delete batch (readPages).
-	paged map[*aerospike.Result]*lanePaged
+	// paged are the chunk's paged masters with their pages, read before the delete batch (readPages);
+	// pagesRead is whether readPages ran.
+	paged     map[*aerospike.Result]*lanePaged
+	pagesRead bool
 }
 
 // lanePaged is one paged master's pages as readPages left them.
@@ -149,7 +151,13 @@ var (
 // batch, which deletes them with their master. It reads nothing at off, before the index's first
 // snapshot (every verdict is then not_ready) and once the pass's budget is spent.
 func (l *laneShadow) readPages() {
-	if l == nil || !l.judge.Ready() || l.overBudget() {
+	if l == nil || l.pagesRead {
+		return
+	}
+
+	l.pagesRead = true
+
+	if !l.judge.Ready() || l.overBudget() {
 		return
 	}
 
@@ -308,13 +316,16 @@ func markPagedUnread(paged []*lanePaged) {
 }
 
 // run judges every master record and counts deleted pages without a master as unjudged. It runs
-// after the chunk's delete batch, with the pages readPages read before it.
+// after the chunk's delete batch, with the pages readPages read before it; for a chunk that deleted
+// nothing, it reads them itself.
 func (l *laneShadow) run() {
 	if l == nil {
 		return
 	}
 
 	defer l.judge.Done()
+
+	l.readPages()
 
 	if l.overBudget() {
 		l.judge.Unjudged("budget", len(l.records))

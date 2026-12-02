@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,19 +10,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	astore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	apruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,6 +56,13 @@ import (
 // Without a delay the container's round trip is well under a millisecond,
 // which hides exactly the cost of extra serial batches, so compare wall times
 // with a delay set. The batch counts compare the same either way.
+//
+// TERANODE_PRUNER_BENCH_LANES (off or shadow) runs the lane_shapes workload
+// instead, at that utxostore_laneMigration with retention 10, as on the scale
+// environment: children of one to three outputs, every 50th paged, each fully
+// spent by one grandchild, with lane positions on every create and spend at
+// shadow. It also reports the bytes the server sent, the test process's CPU
+// time and the lane rule's own time, per child deleted.
 func TestPrunerThroughput(t *testing.T) {
 	t.Parallel()
 
@@ -59,14 +73,20 @@ func TestPrunerThroughput(t *testing.T) {
 	children := pruneEnvInt(t, "TERANODE_PRUNER_BENCH_CHILDREN", 5000)
 	runs := pruneEnvInt(t, "TERANODE_PRUNER_BENCH_RUNS", 3)
 
-	for _, w := range []pruneWorkload{
+	workloads := []pruneWorkload{
 		// Every child spends one output of its own parent.
 		{name: "one_parent", parentsPerChild: 1, inputsPerParent: 1},
 		// Every child spends one output of each of four parents.
 		{name: "four_parents", parentsPerChild: 4, inputsPerParent: 1},
 		// Every child spends eight outputs of one parent, a consolidation.
 		{name: "consolidation", parentsPerChild: 1, inputsPerParent: 8},
-	} {
+	}
+
+	if lanes := os.Getenv("TERANODE_PRUNER_BENCH_LANES"); lanes != "" {
+		workloads = []pruneWorkload{{name: "lane_shapes_" + lanes, parentsPerChild: 1, inputsPerParent: 1, lanes: lanes}}
+	}
+
+	for _, w := range workloads {
 		t.Run(w.name, func(t *testing.T) {
 			results := make([]pruneResult, 0, runs)
 
@@ -83,12 +103,22 @@ type pruneWorkload struct {
 	name            string
 	parentsPerChild int
 	inputsPerParent int
+	// lanes is the lane_shapes workload's utxostore_laneMigration, empty for the others.
+	lanes string
 }
 
 type pruneResult struct {
 	deleted  int64
 	elapsed  time.Duration
 	counters map[string]int64
+	// The lane_shapes workload's extras: bytes the container sent, the test process's CPU time,
+	// the lane rule's time, the records it judged and those it judged settled, which shows the
+	// spends carried their positions and each was looked up.
+	sentBytes int64
+	cpu       time.Duration
+	judge     time.Duration
+	judged    float64
+	settled   float64
 }
 
 // pruneCounters are the server statistics read around a pass: batch requests
@@ -114,12 +144,26 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 		s.Pruner.UTXOChunkSize = chunk
 	}
 
+	if w.lanes != "" {
+		s.GlobalBlockHeightRetention = 10
+		s.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+		if w.lanes == "shadow" {
+			s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		}
+	}
+
 	client, store, ctx, cleanup := initAerospikeOwnServer(t, s, logger)
 	defer cleanup()
 
 	require.NoError(t, store.SetBlockHeight(1000))
 
-	seedPruneWorkload(t, ctx, store, w, children)
+	if w.lanes != "" {
+		seedLaneShapes(t, ctx, store, children)
+		startLaneReader(t, s, w.lanes == "shadow", children)
+	} else {
+		seedPruneWorkload(t, ctx, store, w, children)
+	}
 
 	astore.UsePrunerServiceForTest(t)
 
@@ -144,6 +188,15 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 	}
 
 	before := readPruneCounters(t, client, store.GetNamespace())
+
+	var sentBefore int64
+
+	cpuBefore, judgeBefore, judgedBefore, settledBefore := processCPU(t), laneJudgeSeconds(t), laneJudged(t, ""), laneJudged(t, "settled")
+
+	if w.lanes != "" {
+		sentBefore = containerSentBytes(t, client)
+	}
+
 	start := time.Now()
 
 	deleted, err := pruner.Prune(ctx, 1300, "pruner-throughput")
@@ -152,14 +205,286 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 	elapsed := time.Since(start)
 	after := readPruneCounters(t, client, store.GetNamespace())
 
-	require.Equal(t, int64(children), deleted, "every seeded child must be pruned and nothing else")
+	result := pruneResult{deleted: deleted, elapsed: elapsed}
 
-	delta := make(map[string]int64, len(pruneCounters))
-	for _, name := range pruneCounters {
-		delta[name] = after[name] - before[name]
+	if w.lanes != "" {
+		// A paged child's pages are deleted with it, and counted as records of their own.
+		require.GreaterOrEqual(t, deleted, int64(children), "every seeded child must be pruned")
+
+		result.sentBytes = containerSentBytes(t, client) - sentBefore
+		result.cpu = processCPU(t) - cpuBefore
+		result.judge = time.Duration((laneJudgeSeconds(t) - judgeBefore) * float64(time.Second))
+		result.judged = laneJudged(t, "") - judgedBefore
+		result.settled = laneJudged(t, "settled") - settledBefore
+	} else {
+		require.Equal(t, int64(children), deleted, "every seeded child must be pruned and nothing else")
 	}
 
-	return pruneResult{deleted: deleted, elapsed: elapsed, counters: delta}
+	result.counters = make(map[string]int64, len(pruneCounters))
+	for _, name := range pruneCounters {
+		result.counters[name] = after[name] - before[name]
+	}
+
+	return result
+}
+
+// laneShapeOutputs is the lane_shapes child's output count by its number: one to three, and every
+// 50th a paged child, one output past a record.
+func laneShapeOutputs(n, batch int) int {
+	if n%50 == 49 {
+		return batch + 1
+	}
+
+	return 1 + n%3
+}
+
+// laneShapePosition is the lane position of child n (spender false) or its grandchild, all in lane 9.
+func laneShapePosition(n int, spender bool) uint64 {
+	p := uint64(2*n + 1) //nolint:gosec // a small test index
+	if spender {
+		p++
+	}
+
+	return lane.Pack(9, p)
+}
+
+// seedLaneShapes writes children parents, each child spending its parent's first output, with one to
+// three outputs of its own (laneShapeOutputs), all spent by one grandchild (a paged child by several). Parents keep an unspent
+// output and survive; parents and children are mined at 1000, grandchildren at 1001, so only the
+// children become due. At shadow every create and spend carries a lane position.
+func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, children int) {
+	t.Helper()
+
+	const workers = 32
+
+	batch := store.GetUtxoBatchSize()
+
+	var (
+		mu       sync.Mutex
+		mined    []*chainhash.Hash
+		minedTop []*chainhash.Hash
+		wg       sync.WaitGroup
+	)
+
+	jobs := make(chan int)
+	errs := make(chan error, workers)
+
+	seed := func(n int) error {
+		parent := bt.NewTx()
+
+		seed := chainhash.HashH([]byte(fmt.Sprintf("pruner-lane-shapes-%d", n)))
+		if err := parent.From(seed.String(), 0, "51", 1_000_000); err != nil {
+			return err
+		}
+
+		for range 2 {
+			if err := parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 400_000); err != nil {
+				return err
+			}
+		}
+
+		if _, err := store.Create(ctx, parent, 1000); err != nil {
+			return err
+		}
+
+		child := bt.NewTx()
+		if err := child.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis); err != nil {
+			return err
+		}
+
+		outputs := laneShapeOutputs(n, batch)
+		for range outputs {
+			if err := child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000); err != nil {
+				return err
+			}
+		}
+
+		if _, _, err := store.SpendAndCreate(ctx, child, 1000, utxo.WithLanePosition(laneShapePosition(n, false))); err != nil {
+			return err
+		}
+
+		// A paged child is spent eight outputs a grandchild: one spend of every output would send
+		// them all to one record at once, which the server refuses as a hot key.
+		var grandchildren []*chainhash.Hash
+
+		for first := 0; first < outputs; first += 8 {
+			grandchild := bt.NewTx()
+
+			for o := first; o < min(first+8, outputs); o++ {
+				if err := grandchild.From(child.TxID(), uint32(o), child.Outputs[o].LockingScript.String(), child.Outputs[o].Satoshis); err != nil { //nolint:gosec // a small test index
+					return err
+				}
+			}
+
+			if err := grandchild.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500); err != nil {
+				return err
+			}
+
+			if _, _, err := store.SpendAndCreate(ctx, grandchild, 1001, utxo.WithLanePosition(laneShapePosition(n, true))); err != nil {
+				return err
+			}
+
+			grandchildren = append(grandchildren, grandchild.TxIDChainHash())
+		}
+
+		mu.Lock()
+		mined = append(mined, parent.TxIDChainHash(), child.TxIDChainHash())
+		minedTop = append(minedTop, grandchildren...)
+		mu.Unlock()
+
+		return nil
+	}
+
+	for range workers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for n := range jobs {
+				if err := seed(n); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+
+	for n := 0; n < children; n++ {
+		select {
+		case jobs <- n:
+		case err := <-errs:
+			close(jobs)
+			wg.Wait()
+			require.NoError(t, err)
+		}
+	}
+
+	close(jobs)
+	wg.Wait()
+
+	select {
+	case err := <-errs:
+		require.NoError(t, err)
+	default:
+	}
+
+	setMinedInBatches(t, ctx, store, mined, 1000)
+	setMinedInBatches(t, ctx, store, minedTop, 1001)
+}
+
+// startLaneReader gives the process the lane reader shadow needs: an index of a main chain of heights
+// 1 to 300 in which block 250 took every child's and grandchild's position, 50 blocks deep, so with
+// retention 10 each is settled by a row, the lookup the scale environment's pruner makes. At off it
+// leaves the process without a reader.
+func startLaneReader(t *testing.T, s *settings.Settings, shadow bool, children int) {
+	t.Helper()
+
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	if !shadow {
+		lanereader.Start(context.Background(), nil, s, nil)
+		require.Nil(t, lanereader.Current())
+
+		return
+	}
+
+	hash := func(id uint32) chainhash.Hash {
+		var h chainhash.Hash
+		binary.LittleEndian.PutUint32(h[:], id)
+		h[31] = 7
+
+		return h
+	}
+
+	idx := lane.NewIndex(100)
+
+	for h := uint32(1); h <= 300; h++ {
+		taken := roaring64.BitmapOf(uint64(h))
+		laneID := uint8(250)
+
+		if h == 250 {
+			taken = roaring64.New()
+			taken.AddRange(1, uint64(2*children+1)) //nolint:gosec // a small test count
+			laneID = 9
+		}
+
+		rows, err := lane.BuildMapRows(laneID, taken)
+		require.NoError(t, err)
+
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)}, rows))
+	}
+
+	require.NoError(t, idx.SetTip(hash(300)))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	require.NotNil(t, lanereader.Current())
+}
+
+// containerSentBytes is the bytes the Aerospike container has sent on its interface.
+func containerSentBytes(t *testing.T, client *uaerospike.Client) int64 {
+	t.Helper()
+
+	port := client.GetNodes()[0].GetHost().Port
+
+	id, err := exec.Command("docker", "ps", "-q", "--filter", fmt.Sprintf("publish=%d", port)).Output()
+	require.NoError(t, err)
+
+	out, err := exec.Command("docker", "exec", strings.TrimSpace(string(id)), "cat", "/sys/class/net/eth0/statistics/tx_bytes").Output()
+	require.NoError(t, err)
+
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	require.NoError(t, err)
+
+	return n
+}
+
+// processCPU is the test process's user and system CPU time so far.
+func processCPU(t *testing.T) time.Duration {
+	t.Helper()
+
+	var ru syscall.Rusage
+	require.NoError(t, syscall.Getrusage(syscall.RUSAGE_SELF, &ru))
+
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// laneJudgeSeconds and laneJudged read the Aerospike pruner's lane rule time and verdict count.
+func laneJudgeSeconds(t *testing.T) float64 {
+	return laneCounterSum(t, "teranode_lane_pruner_judge_seconds_total", "")
+}
+
+// laneJudged is the verdicts counted with reason, every reason when empty.
+func laneJudged(t *testing.T, reason string) float64 {
+	return laneCounterSum(t, "teranode_lane_pruner_verdicts_total", reason)
+}
+
+func laneCounterSum(t *testing.T, name, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["store"] == lanereader.PruneStoreAerospike && (reason == "" || labels["reason"] == reason) {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return sum
 }
 
 // seedPruneWorkload writes `children` chains. For each child it creates its
@@ -354,6 +679,21 @@ func reportPruneResults(t *testing.T, w pruneWorkload, results []pruneResult) {
 	}
 
 	fmt.Fprintf(&b, " batches_per_1000_children=%.1f", 1000*float64(results[0].counters["batch_index_initiate"])/float64(deleted))
+
+	if w.lanes != "" {
+		var sent, cpu, judge, judged, settled float64
+
+		for _, r := range results {
+			per := float64(r.deleted) * float64(len(results))
+			sent += float64(r.sentBytes) / per
+			cpu += float64(r.cpu.Nanoseconds()) / per
+			judge += float64(r.judge.Nanoseconds()) / per
+			judged += r.judged / float64(len(results))
+			settled += r.settled / float64(len(results))
+		}
+
+		fmt.Fprintf(&b, " sent_bytes_per_record=%.0f cpu_ns_per_record=%.0f judge_ns_per_record=%.0f judged_per_pass=%.0f settled_per_pass=%.0f", sent, cpu, judge, judged, settled)
+	}
 
 	t.Log(b.String())
 }
