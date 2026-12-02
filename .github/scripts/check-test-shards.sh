@@ -79,12 +79,19 @@ for wf in "${workflows[@]}"; do
     fi
   done
   # A shard that runs part of a package needs a shard that skips that part, so the rest
-  # runs. TEST_SKIP covers every package of its shard: a package no shard runs the
+  # runs, and its pattern must match one of the package's top-level tests. TEST_SKIP covers every package of its shard: a package no shard runs the
   # pattern for must have no top-level test the pattern matches, or that test runs nowhere.
   while read -r q shard runp skipp; do
     # Patterns reach awk through the environment, which keeps their backslashes as written.
     if [ "$runp" != - ] && ! P="$q" R="$runp" awk '$1 == ENVIRON["P"] && $4 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard runs only TEST_RUN=$runp of $q, and no shard skips it to run the rest"
+    fi
+    if [ "$runp" != - ]; then
+      if ! hit="$("$test_names" "$runp" "$q")"; then
+        err "$wf: could not list the tests of $q that TEST_RUN=$runp matches"
+      elif [ -z "$hit" ]; then
+        err "$wf: shard $shard runs TEST_RUN=$runp in $q, which matches none of its tests"
+      fi
     fi
     [ "$skipp" != - ] || continue
     if ! R="$skipp" awk '$3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then

@@ -14,18 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestMain stops the containers the tests share. CI turns off the testcontainers reaper, so
-// nothing else would remove them when this process exits.
+// TestMain stops the containers the tests share, and fails the run if it cannot. CI turns off
+// the testcontainers reaper, so nothing else would remove them when this process exits.
 func TestMain(m *testing.M) {
 	code := m.Run()
 
+	failed := func(what string, err error) {
+		fmt.Fprintf(os.Stderr, "terminate shared %s container: %v\n", what, err)
+
+		if code == 0 {
+			code = 1
+		}
+	}
+
 	if err := tpostgres.TerminateSharedContainer(); err != nil {
-		fmt.Fprintf(os.Stderr, "terminate shared postgres container: %v\n", err)
+		failed("postgres", err)
 	}
 
 	if sharedAerospike.cleanup != nil {
 		if err := sharedAerospike.cleanup(); err != nil {
-			fmt.Fprintf(os.Stderr, "terminate shared aerospike container: %v\n", err)
+			failed("aerospike", err)
 		}
 	}
 
