@@ -518,6 +518,60 @@ func TestReaderWaitsForTheRowOfACoinbaseOnlyBlockMinedAgainDuringItsLoad(t *test
 	}
 }
 
+// A load that cannot read a coinbase-only block's mined_set before or after its rows fails, so the
+// block is not taken as complete on a mined_set it never saw.
+func TestReaderFailsALoadThatCannotReadACoinbaseOnlyBlocksMinedSet(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		failOn  int
+		nilMeta bool
+	}{
+		{name: "before its rows", failOn: 1},
+		{name: "after its rows", failOn: 2},
+		{name: "no metadata", failOn: 1, nilMeta: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				ctx := t.Context()
+				ch := newChain(t, store)
+
+				b1 := ch.add(nil, takes(t, 3, 1))
+				old := ch.addCoinbaseOnly(b1)
+				tip := ch.add(old, takes(t, 3, 2))
+				require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
+
+				r := newReader(ulogger.TestLogger{}, &failMetaRead{Store: store, hash: old.hash, failOn: c.failOn, nilMeta: c.nilMeta}, 100)
+
+				_, err := r.step(ctx, chainhash.Hash{})
+				require.Error(t, err)
+			})
+		})
+	}
+}
+
+// failMetaRead fails the failOn-th GetBlockHeader of block hash, or answers it with no metadata.
+type failMetaRead struct {
+	blockchainstore.Store
+	hash    chainhash.Hash
+	failOn  int
+	nilMeta bool
+	calls   int
+}
+
+func (f *failMetaRead) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if *hash == f.hash {
+		if f.calls++; f.calls == f.failOn {
+			if f.nilMeta {
+				return nil, nil, nil
+			}
+
+			return nil, nil, errors.NewStorageError("metadata read failed")
+		}
+	}
+
+	return f.Store.GetBlockHeader(ctx, hash)
+}
+
 // clearOnRowRead clears the mined_set of block clear when the reader reads its rows, after taking
 // the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would.
 type clearOnRowRead struct {
