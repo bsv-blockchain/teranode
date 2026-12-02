@@ -102,8 +102,9 @@ type IndexBlock struct {
 	// only its coinbase stored before coinbases took the coinbase lane has no row, and its empty rows
 	// are complete; one stored since has its coinbase's row in the coinbase lane.
 	TxCount uint64
-	// RowsPending is set for a block loaded before its mined step finished: its rows can still come,
-	// so a block of only its coinbase loaded with none has no rows until FillRows gives them.
+	// RowsPending is set for a block whose rows can still come: loaded before its mined step finished,
+	// or mined again during the load. A block of only its coinbase loaded with none then has no rows
+	// until FillRows gives them.
 	RowsPending bool
 }
 
@@ -456,9 +457,8 @@ const (
 	// BlockNotLoaded is a block the index never loaded, or has forgotten.
 	BlockNotLoaded BlockState = iota
 	// BlockNoRows is a loaded block the map holds no row for: one taken by quick validation, or one
-	// of our own before block assembly writes rows. A block of only its coinbase loaded with its
-	// mined step finished, and not mined again during the load, is not one: it has no row from before
-	// the coinbase lane, or its row was loaded (IndexBlock.TxCount and RowsPending).
+	// of our own before block assembly writes rows. A block of only its coinbase loaded without
+	// RowsPending is not one: it has no row from before the coinbase lane, or its row was loaded.
 	BlockNoRows
 	// BlockHasRows is a loaded block with rows.
 	BlockHasRows
@@ -642,8 +642,8 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 // took: a block re-including a mined transaction. byRow counts those an ancestor's row took and
 // byFloor those below the floor. hasRows is false when the index does not hold the block's rows
 // complete: not loaded, folded, or loaded with no rows while they can still come. A block of only its
-// coinbase loaded after its mined step finished has complete rows: none from before the coinbase
-// lane, or its coinbase's row since.
+// coinbase loaded without RowsPending has complete rows: none from before the coinbase lane, or its
+// coinbase's row since.
 func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows bool) {
 	b, ok := v.snap.blocks[id]
 	if !ok || !b.hasRows || b.folded {
@@ -790,9 +790,9 @@ func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
 
 // MainBlocksWithoutRows counts the loaded main-chain blocks the map holds no rows for: blocks taken
 // by quick validation and our own blocks before block assembly writes rows. A position no row takes
-// may be in one of them, so a reader cannot call it unmined. A block of only its coinbase whose
-// mined step had finished when loaded is not counted: one from before the coinbase lane has no row
-// to be missing, since no row then listed a coinbase. One loaded before is, until its row is read.
+// may be in one of them, so a reader cannot call it unmined. A block of only its coinbase loaded
+// without RowsPending is not counted: one from before the coinbase lane has no row to be missing,
+// since no row then listed a coinbase. One loaded with RowsPending is, until its row is read.
 func (s *IndexSnapshot) MainBlocksWithoutRows() int { return s.mainNoRows }
 
 // Folded reports whether block id's rows were folded into the floors and left memory.

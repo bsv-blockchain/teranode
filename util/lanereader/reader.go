@@ -11,8 +11,7 @@
 // main chain: once a second it reads the best block, walks back along the chain until it meets a
 // block it holds, loads the rows of every block on the way, one call per block by ID, and moves
 // its index's tip. Rows enter the index only by ID, along the chain or, for a block loaded before
-// its mined step, on the follower's later reads of it until its rows land or a minute passes
-// (rereadRows), so the rows of a block
+// its mined step, on the follower's later reads of it (rereadRows), so the rows of a block
 // deleted before the index read its header, which name an ID no chain reaches, never enter. A block deleted between the header read and the row read, or after it was loaded,
 // keeps its rows in use until the next tip move, and is then off the main chain (counted off_chain
 // where a height names it) until the floors pass it; a rewind runs with the node stopped.
