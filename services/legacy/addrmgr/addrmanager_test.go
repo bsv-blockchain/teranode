@@ -432,26 +432,29 @@ func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
 				<-updated
 			}
 
-			// Writers running while GetAddress itself runs, so a copy made after the
-			// lock is released is likely, though not certain, to be caught too.
-			started := make(chan struct{})
+			// A writer kept running for the whole loop of GetAddress calls, so a copy
+			// made after the lock is released is likely, though not certain, to be caught.
+			stop := make(chan struct{})
 			writing := make(chan struct{})
 
 			go func() {
 				defer close(writing)
-				close(started)
 
-				for i := 0; i < 2000; i++ {
-					refresh()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						refresh()
+					}
 				}
 			}()
-
-			<-started
 
 			for i := 0; i < 2000; i++ {
 				require.NotNil(t, n.GetAddress())
 			}
 
+			close(stop)
 			<-writing
 		})
 	}
