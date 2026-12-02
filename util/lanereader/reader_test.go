@@ -2,6 +2,7 @@ package lanereader
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"runtime"
 	"sync"
@@ -475,50 +476,78 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 }
 
 // A block of only its coinbase loaded as mined, whose mined_set is cleared while the reader reads its
-// rows, is mined again and gets its coinbase's row: the reader waits for that row and takes it.
+// rows, is mined again and gets its coinbase's row: the reader waits for that row and takes it,
+// also when the block is mined again before the reader's second read of its mined_set.
 func TestReaderWaitsForTheRowOfACoinbaseOnlyBlockMinedAgainDuringItsLoad(t *testing.T) {
-	engines(t, func(t *testing.T, store blockchainstore.Store) {
-		ctx := t.Context()
-		c := newChain(t, store)
+	for _, mineAgain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mined again during the load=%t", mineAgain), func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				ctx := t.Context()
+				c := newChain(t, store)
 
-		b1 := c.add(nil, takes(t, 3, 1))
-		old := c.addCoinbaseOnly(b1)
-		tip := c.add(old, takes(t, 3, 2))
-		require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
+				b1 := c.add(nil, takes(t, 3, 1))
+				old := c.addCoinbaseOnly(b1)
+				tip := c.add(old, takes(t, 3, 2))
+				require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
 
-		source := &clearOnRowRead{Store: store, clear: old}
-		r := newReader(ulogger.TestLogger{}, source, 100)
-		h := chainhash.Hash{1}
+				row := takes(t, lane.CoinbaseLane, uint64(old.id))
+				source := &clearOnRowRead{Store: store, clear: old}
 
-		follow(t, r)
+				if mineAgain {
+					source.mine = row
+				}
 
-		state, _ := r.Snapshot().Block(old.id)
-		require.Equal(t, lane.BlockNoRows, state, "its mined_set was cleared during the load")
+				r := newReader(ulogger.TestLogger{}, source, 100)
+				h := chainhash.Hash{1}
 
-		require.NoError(t, store.InsertLaneMapRows(ctx, old.id, takes(t, lane.CoinbaseLane, uint64(old.id))))
-		require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
+				follow(t, r)
 
-		r.rereadRows(ctx)
-		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
-			r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(old.id), true, old.height)
+				state, _ := r.Snapshot().Block(old.id)
+				require.Equal(t, lane.BlockNoRows, state, "its mined_set was cleared during the load")
+
+				if !mineAgain {
+					require.NoError(t, store.InsertLaneMapRows(ctx, old.id, row))
+					require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
+				}
+
+				r.rereadRows(ctx)
+				requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+					r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(old.id), true, old.height)
+				})
+			})
 		})
-	})
+	}
 }
 
-// clearOnRowRead clears the mined_set of block clear when the reader reads its rows.
+// clearOnRowRead clears the mined_set of block clear when the reader reads its rows, after taking
+// the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would.
 type clearOnRowRead struct {
 	blockchainstore.Store
 	clear *stored
+	mine  []lane.MapRow
 }
 
 func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
-	if id == c.clear.id {
-		if err := c.Store.ClearBlockMinedSet(ctx, &c.clear.hash); err != nil {
+	rows, err := c.Store.LaneMapRows(ctx, id)
+	if err != nil || id != c.clear.id {
+		return rows, err
+	}
+
+	if err = c.Store.ClearBlockMinedSet(ctx, &c.clear.hash); err != nil {
+		return nil, err
+	}
+
+	if c.mine != nil {
+		if err = c.Store.InsertLaneMapRows(ctx, id, c.mine); err != nil {
+			return nil, err
+		}
+
+		if err = c.Store.SetBlockMinedSet(ctx, &c.clear.hash, nil); err != nil {
 			return nil, err
 		}
 	}
 
-	return c.Store.LaneMapRows(ctx, id)
+	return rows, nil
 }
 
 // countingRows counts each block's successful row reads, and fails every read while failing is set.
