@@ -65,10 +65,11 @@ const (
 	KindOffChain = "off_chain"
 	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
 	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
-	// seeder imported. No row lists such a position, so lanes cannot say it is mined. Counted for a
-	// coinbase parent whose read gives the coinbase flag, whatever the index holds, and never looked
-	// up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared like any other parent,
-	// since its block's mined step writes its row. The validator's store answer gives the flag only
+	// seeder imported. The mined step does not list such a position (a backfill row can), so the
+	// reader counts it for a coinbase parent whose read gives the coinbase flag, whatever the index
+	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
+	// like any other parent: its block's mined step lists it, unless the block kept rows stored
+	// before coinbases took the coinbase lane. The validator's store answer gives the flag only
 	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike). Not a disagreement.
 	KindCoinbase = "coinbase"
 	// KindMinedPending: lanes says a row of the best block took the position and today says not

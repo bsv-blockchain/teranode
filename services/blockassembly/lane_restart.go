@@ -92,9 +92,10 @@ const (
 	// laneRecNotMaster: an Aerospike pagination record.
 	laneRecNotMaster = "not_master"
 	// laneRecCoinbase: a coinbase no row takes, which the window never keeps: one stored before
-	// coinbases took the coinbase lane, with an ordinary leased position no row lists, or one in the
-	// coinbase lane whose block's row is not loaded. A coinbase a row does take, as its block's mined
-	// step writes for a coinbase in the coinbase lane, is judged as mined like any other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
+	// coinbases took the coinbase lane, with an ordinary leased position the mined step does not
+	// list, or one in the coinbase lane whose block's row is not loaded. A coinbase a row does take,
+	// as its block's mined step normally writes for one in the coinbase lane, is judged as mined like
+	// any other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
 	laneRecCoinbase = "coinbase"
 )
 

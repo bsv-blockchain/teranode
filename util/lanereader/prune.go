@@ -107,8 +107,8 @@ type PruneCandidate struct {
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
 	// keeps, since no main-chain block takes it.
 	Conflicting bool
-	// Coinbase is a coinbase parent. Outside the coinbase lane no row lists it (ReasonCoinbase); in
-	// the coinbase lane its block's row does.
+	// Coinbase is a coinbase parent. Outside the coinbase lane the judge does not look it up
+	// (ReasonCoinbase); in the coinbase lane it is judged by its block's row.
 	Coinbase bool
 	// Unread is set when some of the parent's slots could not be read, such as an Aerospike page
 	// another worker deleted first: the lane rule cannot say every spender is settled.
@@ -329,7 +329,7 @@ func whoName(spender bool) string {
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
-// coinbase is set for a coinbase parent; outside the coinbase lane no row lists it.
+// coinbase is set for a coinbase parent; outside the coinbase lane it is not looked up.
 func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
 	if !lane.Valid(pos) {
 		return reasonNoPosition, lane.Answer{}
