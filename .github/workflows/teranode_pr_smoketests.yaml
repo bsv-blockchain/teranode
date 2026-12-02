@@ -149,7 +149,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: legacy-sync-results
-          path: /tmp/teranode-test-results/legacy-sync-results.txt
+          path: |
+            /tmp/teranode-test-results/legacy-sync-results.txt
+            /tmp/teranode-test-results/legacy-sync.json
           retention-days: 2
 
   chainintegrity:
