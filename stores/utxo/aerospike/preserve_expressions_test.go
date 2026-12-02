@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -206,4 +207,124 @@ func TestPreserveTransactionsWithExpressions_LuaParity(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A preserve larger than one chunk must go out as several bounded BatchOperate calls, never one
+// request sized by the input: the client refuses any request over its MaxBufferSize, and a caller
+// can pass any number of transactions.
+func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
+	t.Parallel()
+
+	logger := ulogger.NewErrorTestLogger(t)
+
+	const chunkSize = 3
+
+	cases := []struct {
+		name          string
+		txCount       int
+		failCall      int // 1-based preserve BatchOperate that fails without writing; 0 for none
+		cancelCall    int // 1-based preserve BatchOperate after which the context is cancelled; 0 for none
+		wantSizes     []int
+		wantPreserved int // the first wantPreserved txs are preserved, the rest untouched
+	}{
+		{name: "empty input sends nothing", txCount: 0, wantSizes: nil},
+		{name: "exactly one full chunk", txCount: 3, wantSizes: []int{3}, wantPreserved: 3},
+		{name: "partial last chunk", txCount: 7, wantSizes: []int{3, 3, 1}, wantPreserved: 7},
+		{name: "a failed chunk stops the rest", txCount: 7, failCall: 2, wantSizes: []int{3, 3}, wantPreserved: 3},
+		{name: "a cancelled context stops the rest", txCount: 7, cancelCall: 1, wantSizes: []int{3}, wantPreserved: 3},
+	}
+
+	for _, useExpressions := range []bool{false, true} {
+		path := "lua"
+		if useExpressions {
+			path = "expressions"
+		}
+
+		t.Run(path, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnablePreserveFilterExpressions = useExpressions
+			tSettings.Pruner.UTXOChunkSize = chunkSize
+
+			client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+			defer deferFn()
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					txIDs := make([]chainhash.Hash, 0, tc.txCount)
+					keys := make([]*aerospike.Key, 0, tc.txCount)
+
+					wp := util.GetAerospikeWritePolicy(tSettings, 0)
+					wp.RecordExistsAction = aerospike.UPDATE
+
+					for i := 0; i < tc.txCount; i++ {
+						tx := newTxFixtures(t).tx
+
+						_, err := store.Create(ctx, tx, 0)
+						require.NoError(t, err)
+
+						key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+						require.NoError(t, err)
+
+						// a deleteAtHeight stamp makes the record prune-eligible, so the gate lets the preserve through
+						require.NoError(t, client.PutBins(wp, key, aerospike.NewBin(fields.DeleteAtHeight.String(), 200)))
+
+						txIDs = append(txIDs, *tx.TxIDChainHash())
+						keys = append(keys, key)
+					}
+
+					var (
+						mu    sync.Mutex
+						sizes []int
+					)
+
+					callCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+
+					store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+						// the page-count read that follows each preserve is a BatchRead; count only the preserve writes
+						if len(records) > 0 {
+							if _, isRead := records[0].(*aerospike.BatchRead); !isRead {
+								mu.Lock()
+								sizes = append(sizes, len(records))
+								failNow := len(sizes) == tc.failCall
+								if len(sizes) == tc.cancelCall {
+									cancel()
+								}
+								mu.Unlock()
+
+								if failNow {
+									return aerospike.ErrTimeout
+								}
+							}
+						}
+
+						return client.BatchOperate(policy, records)
+					})
+					defer store.SetBatchOperateFn(nil)
+
+					err := store.PreserveTransactions(callCtx, txIDs, 999)
+					if tc.failCall > 0 || tc.cancelCall > 0 {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+					}
+
+					require.Equal(t, tc.wantSizes, sizes)
+
+					for i, key := range keys {
+						record, err := client.Get(util.GetAerospikeReadPolicy(tSettings), key)
+						require.NoError(t, err)
+
+						if i < tc.wantPreserved {
+							require.Equal(t, 999, record.Bins[fields.PreserveUntil.String()], "tx %d of %d not preserved", i, tc.txCount)
+							require.Nil(t, record.Bins[fields.DeleteAtHeight.String()], "tx %d of %d kept its deleteAtHeight", i, tc.txCount)
+						} else {
+							require.Nil(t, record.Bins[fields.PreserveUntil.String()], "tx %d of %d preserved after the failed chunk", i, tc.txCount)
+							require.Equal(t, 200, record.Bins[fields.DeleteAtHeight.String()], "tx %d of %d lost its deleteAtHeight", i, tc.txCount)
+						}
+					}
+				})
+			}
+		})
+	}
 }

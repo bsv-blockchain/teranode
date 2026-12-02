@@ -409,6 +409,7 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_validator_dah_grace_blessed_total` | Counter | Number of transactions accepted without re-validation because their parent record was gone and they are mined on the current chain |
 | `teranode_validator_dah_grace_fault_total` | Counter | Number of DAH-evicted-parent grace decisions aborted by a store or blockchain fault, by `stage` (`meta_read`, `chain_check`). The validator still returns missing-parent, with the node fault (STORAGE_ERROR or SERVICE_UNAVAILABLE) wrapped inside it. A non-zero value means the UTXO store or the blockchain service failed, so check them |
 | `teranode_validator_kafka_backpressure_paused`     | Gauge     | 1 while the backpressure controller has the tx Kafka consumer paused, 0 otherwise |
+| `teranode_validator_kafka_checkpoint_paused` | Gauge | 1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise |
 | `teranode_validator_kafka_backpressure_pause_total`  | Counter | Number of pause transitions made by the backpressure controller               |
 | `teranode_validator_kafka_backpressure_resume_total` | Counter | Number of resume transitions, including fail-open and max-pause resumes       |
 | `teranode_validator_kafka_backpressure_paused_seconds_total` | Counter | Total seconds the tx consumer has spent paused by the controller      |
