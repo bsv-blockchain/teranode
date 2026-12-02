@@ -38,12 +38,49 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	}
 
 	if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows); err != nil {
+		if u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows) {
+			return nil
+		}
+
 		lane.CountRowInsertFailure(lane.BlockPeer)
 
 		return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
 	}
 
 	return nil
+}
+
+// rowsStoredBeforeCoinbaseLane reports whether block already has rows that are rows without its
+// coinbase's: a block whose mined step stored rows before coinbases took the coinbase lane and runs
+// again, after an upgrade between that insert and mined_set or after the block is validated again.
+// Rows are insert-only, so the block keeps them. The insert of rows less the coinbase's checks them
+// against the stored ones and, since some are stored, writes nothing.
+func (u *BlockValidation) rowsStoredBeforeCoinbaseLane(ctx context.Context, block *model.Block, blockID uint32, rows []lane.MapRow) bool {
+	withoutCoinbase := make([]lane.MapRow, 0, len(rows))
+
+	for _, r := range rows {
+		if r.Lane != lane.CoinbaseLane {
+			withoutCoinbase = append(withoutCoinbase, r)
+		}
+	}
+
+	if len(withoutCoinbase) == len(rows) || len(withoutCoinbase) == 0 {
+		return false
+	}
+
+	// With nothing stored the first insert failed for another reason, and this one must not write.
+	stored, err := u.blockchainClient.LaneMapRows(ctx, blockID)
+	if err != nil || len(stored) == 0 {
+		return false
+	}
+
+	if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), withoutCoinbase); err != nil {
+		return false
+	}
+
+	u.logger.Warnf("[setTxMined][%s] block %d keeps the lane map rows stored before coinbases took the coinbase lane, which do not list its coinbase", block.Hash().String(), blockID)
+
+	return true
 }
 
 // rewriteSubtreeLaneBitmaps writes the lane bitmaps file of the subtree at index i of block, whose

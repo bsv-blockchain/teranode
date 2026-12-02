@@ -614,12 +614,23 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 		rows  bool
 		// onlyCoinbase is a block whose one row is its coinbase's.
 		onlyCoinbase bool
+		// stored are rows already stored for the block before the step runs; wantErr is whether
+		// the step then fails.
+		stored  func(t *testing.T, f quickLaneCommitFixture) []lane.MapRow
+		wantErr bool
 	}{
 		{name: "a block that takes rows", rows: true},
 		{name: "a run that unmarks the block", unset: true},
 		{name: "a block stored as invalid", alter: func(_ quickLaneCommitFixture, _ *model.Block, meta *model.BlockHeaderMeta) { meta.Invalid = true }},
 		{name: "a block of only its coinbase", rows: true, onlyCoinbase: true, alter: func(_ quickLaneCommitFixture, block *model.Block, _ *model.BlockHeaderMeta) {
 			block.Subtrees, block.TransactionCount = nil, 1
+		}},
+		// An upgrade between the old step's row insert and mined_set, or a block validated again.
+		{name: "rows stored before the coinbase lane", rows: true, stored: func(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
+			return rowsOf(t, distinctPositions(t, f))
+		}},
+		{name: "different rows stored", rows: true, wantErr: true, stored: func(t *testing.T, _ quickLaneCommitFixture) []lane.MapRow {
+			return rowsOf(t, []uint64{lane.Pack(3, 999)})
 		}},
 		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
@@ -644,10 +655,25 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				c.alter(f, block, meta)
 			}
 
-			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0))
+			var stored []lane.MapRow
+			if c.stored != nil {
+				stored = c.stored(t, f)
+				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), stored))
+			}
+
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0)
+			if c.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 
 			rows := storedRows(t, f)
 			require.Equal(t, c.rows, len(rows) > 0)
+
+			if stored != nil {
+				require.Equal(t, stored, rows, "rows are insert-only: the stored ones stay")
+			}
 
 			if c.onlyCoinbase {
 				require.Equal(t, []lane.MapRow{coinbaseRowOf(t, f)}, rows)
