@@ -1020,6 +1020,26 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.True(t, ok)
 		require.Equal(t, []uint64{lane.CheckpointSpender}, slotLanes(t, v))
+
+		// The spend-only call quick validation makes for a transaction it stores no record for.
+		quickParent, plainParent := laneParent(t, 18, 1), laneParent(t, 19, 1)
+		for _, p := range []*bt.Tx{quickParent, plainParent} {
+			_, err = store.Create(ctx, p, 100, utxo.WithLanePosition(parentPosition))
+			require.NoError(t, err)
+		}
+
+		quickOpts := []utxo.CreateOption{utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true)}
+		_, _, err = store.SpendAndCreate(ctx, laneChild(t, quickParent, 0), 101, append(quickOpts, utxo.WithLanePosition(lane.CheckpointSpender))...)
+		require.NoError(t, err)
+		_, _, err = store.SpendAndCreate(ctx, laneChild(t, plainParent, 0), 101, quickOpts...)
+		require.NoError(t, err)
+
+		v, ok = recordBin(t, client, store, quickParent, 0, fields.SpendingLanePositions)
+		require.True(t, ok)
+		require.Equal(t, []uint64{lane.CheckpointSpender}, slotLanes(t, v))
+
+		_, ok = recordBin(t, client, store, plainParent, 0, fields.SpendingLanePositions)
+		require.False(t, ok, "without the marker the slot stays empty")
 	})
 
 	t.Run("a repair rewrites the copy and never creates a record", func(t *testing.T) {

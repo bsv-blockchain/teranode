@@ -175,7 +175,8 @@ func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {
 			return err
 		},
 	} {
-		for _, deadline := range []time.Duration{300 * time.Millisecond, 2 * time.Second} {
+		// 10 s is the deadline the list's read and repair run under.
+		for _, deadline := range []time.Duration{300 * time.Millisecond, 2 * time.Second, 10 * time.Second} {
 			t.Run(name+" "+deadline.String(), func(t *testing.T) {
 				sent = nil
 
