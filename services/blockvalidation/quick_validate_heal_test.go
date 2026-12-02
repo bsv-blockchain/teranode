@@ -3,7 +3,6 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +30,6 @@ import (
 	aerospikestore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -1594,12 +1592,10 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 type crashMode struct {
 	backend  string
 	skipLock bool
-	url      *url.URL
-	sets     *atomic.Int64
 }
 
-// forEachCrashMode runs fn on SQLite and on one Aerospike container, each with the UTXO lock taken
-// and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
+// forEachCrashMode runs fn on SQLite and on the shared Aerospike container, each with the UTXO lock
+// taken and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
 // transactions.
 func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 	forEachCrashModeOn(t, []string{"sqlite", "aerospike"}, fn)
@@ -1607,33 +1603,10 @@ func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 
 // forEachCrashModeOn is forEachCrashMode on the named backends only.
 func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, mode crashMode)) {
-	var aerospikeURL *url.URL
-
-	parent := t
-	sets := &atomic.Int64{}
-
 	for _, backend := range backends {
 		for _, skipLock := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s skip lock %t", backend, skipLock), func(t *testing.T) {
-				mode := crashMode{backend: backend, skipLock: skipLock, sets: sets}
-
-				if backend == "aerospike" {
-					if aerospikeURL == nil {
-						raw, cleanup, err := aerospiketest.InitAerospikeContainer()
-						if err != nil {
-							t.Skipf("Aerospike container not available: %v", err)
-						}
-
-						parent.Cleanup(func() { _ = cleanup() })
-
-						aerospikeURL, err = url.Parse(raw)
-						require.NoError(t, err)
-					}
-
-					mode.url = aerospikeURL
-				}
-
-				fn(t, mode)
+				fn(t, crashMode{backend: backend, skipLock: skipLock})
 			})
 		}
 	}
@@ -1649,12 +1622,7 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 		return h
 	}
 
-	u := *mode.url
-	q := u.Query()
-	q.Set("set", fmt.Sprintf("crash%d", mode.sets.Add(1)))
-	u.RawQuery = q.Encode()
-
-	store, err := aerospikestore.New(h.ctx, ulogger.TestLogger{}, h.bv.settings, &u)
+	store, err := aerospikestore.New(h.ctx, ulogger.TestLogger{}, h.bv.settings, sharedAerospikeSet(t, "crash"))
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
@@ -1901,7 +1869,7 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 
 					for _, name := range inner {
 						for _, lostReply := range []bool{false, true} {
-							// One kill that leaves the lock waits out its real TTL; the rest delete it.
+							// One kill that leaves the lock waits out a short TTL of its own; the rest delete it.
 							waitTTL := name == "aerospike create record 0" && lostReply && !mode.skipLock && wide.tx == 0 && order[0] == 0
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
@@ -1931,6 +1899,9 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 	f := h.interruptedBlockWidening(wideTx)
 	k := &killSwitch{target: target, lostReply: lostReply}
 	w := armWideCreateKill(t, store, f.txs[wideTx], order, k)
+	if waitTTL {
+		w.heldTTL = 3
+	}
 
 	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
 		h.bv.spendRetryBackoff = 10 * time.Millisecond
@@ -1973,6 +1944,10 @@ type wideCreateKill struct {
 	lockBins []*aerospike.Bin
 	lockTTL  uint32
 	inFlight bool // the lock is taken and the master's clear has not returned
+
+	// heldTTL, when set, is the TTL in seconds the dead process's lock is put back with, so a test
+	// that waits the lock out waits seconds rather than the store's own TTL.
+	heldTTL uint32
 }
 
 func armWideCreateKill(t *testing.T, store *aerospikestore.Store, tx *bt.Tx, order []int, k *killSwitch) *wideCreateKill {
@@ -2132,7 +2107,7 @@ func (w *wideCreateKill) disarm() bool {
 		bins = append(bins, bin)
 	}
 
-	policy := aerospike.NewWritePolicy(0, w.lockTTL)
+	policy := aerospike.NewWritePolicy(0, w.heldLockTTL())
 	policy.RecordExistsAction = aerospike.REPLACE
 	require.NoError(w.t, w.store.GetClient().PutBins(policy, w.lockKey, bins...))
 
@@ -2154,7 +2129,16 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
 		return err == nil && !exists
-	}, time.Duration(w.lockTTL+15)*time.Second, time.Second, "the lock must expire with its TTL")
+	}, time.Duration(w.heldLockTTL()+15)*time.Second, 250*time.Millisecond, "the lock must expire with its TTL")
+}
+
+// heldLockTTL is the TTL in seconds disarm puts the dead process's lock back with.
+func (w *wideCreateKill) heldLockTTL() uint32 {
+	if w.heldTTL > 0 {
+		return w.heldTTL
+	}
+
+	return w.lockTTL
 }
 
 // recordsAndSpends describes each of f's records, and who spends each of its outputs, in a form

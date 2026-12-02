@@ -74,6 +74,10 @@ type minedKillUtxoStore struct {
 	k *minedKill
 }
 
+// NetsBelowCheckpoint forwards the wrapped store's answer, which utxo.NetsBelowCheckpoint reads by
+// type assertion: without it the killed process would take a netting store off the netted route.
+func (s *minedKillUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
 func (s *minedKillUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	run, err := s.k.gate("SetMinedMulti")
 	if !run {
@@ -145,22 +149,27 @@ func (c *minedKillChain) SetBlockMinedSet(ctx context.Context, hash *chainhash.H
 // A process killed at any write of the mined step, before it or after it with the reply lost,
 // leaves the block not yet mined or mined with its rows; the mined-not-set retry then ends with the
 // block mined and the rows a clean run stores, whether its lane bitmaps files were there or not.
+// Stored under a new id, the records name an unstored id, so on Aerospike the step heals them first.
 func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 	for _, kind := range quickLaneStores()[:2] {
 		for _, files := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/lane bitmaps files=%t", kind.name, files), func(t *testing.T) {
-				clean := minedKillRun(t, kind, files, &minedKill{})
-				require.Empty(t, clean.failure, "the clean run")
+			for _, reservedID := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/lane bitmaps files=%t/stored under its reserved id=%t", kind.name, files, reservedID), func(t *testing.T) {
+					clean := minedKillRun(t, kind, files, reservedID, &minedKill{})
+					require.Empty(t, clean.failure, "the clean run")
 
-				t.Logf("a clean run makes %d writes: %v", len(clean.names), clean.names)
+					t.Logf("a clean run makes %d writes: %v", len(clean.names), clean.names)
 
-				for at := 1; at <= len(clean.names); at++ {
-					for _, lostReply := range []bool{false, true} {
-						run := minedKillRun(t, kind, files, &minedKill{at: at, lostReply: lostReply})
-						require.Empty(t, run.failure, "killed at write %d (%s), reply lost %t", at, clean.names[at-1], lostReply)
+					for at := 1; at <= len(clean.names); at++ {
+						for _, lostReply := range []bool{false, true} {
+							t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
+								run := minedKillRun(t, kind, files, reservedID, &minedKill{at: at, lostReply: lostReply})
+								require.Empty(t, run.failure)
+							})
+						}
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }
@@ -171,13 +180,14 @@ type minedKillResult struct {
 }
 
 // minedKillRun stores a quick-validated block's records and then the block, by full validation,
-// not yet mined and without rows, with its lane bitmaps files when files is set. It runs the mined
-// step on stores that die as k says, checks the state the kill left, restarts and runs the
-// mined-not-set retry, and reports the first broken property.
-func minedKillRun(t *testing.T, kind quickLaneStore, files bool, k *minedKill) minedKillResult {
+// not yet mined and without rows, with its lane bitmaps files when files is set, under the id the
+// records carry when reservedID is set and a new one otherwise. It runs the mined step on stores
+// that die as k says, checks the state the kill left, restarts and runs the mined-not-set retry,
+// and reports the first broken property.
+func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *minedKill) minedKillResult {
 	t.Helper()
 
-	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("MINED_KILL_%s_%t_%d_%t", kind.name, files, k.at, k.lostReply))
+	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("MINED_KILL_%s_%t_%t_%d_%t", kind.name, files, reservedID, k.at, k.lostReply))
 	withSubtreeFiles(t, f)
 
 	ctx := context.Background()
@@ -187,7 +197,11 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files bool, k *minedKill) m
 		require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
 	}
 
-	storeByFullValidation(t, f)
+	if reservedID {
+		storeUnderReservedID(t, f)
+	} else {
+		storeByFullValidation(t, f)
+	}
 
 	want := rowsOf(t, distinctPositions(t, f))
 
@@ -247,6 +261,15 @@ func storeByFullValidation(t *testing.T, f quickLaneCommitFixture) {
 
 	full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
 	require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true)))
+}
+
+// storeUnderReservedID stores the block as storeByFullValidation does, but under the id quick
+// validation reserved and tagged the records with, so no record names an unstored id.
+func storeUnderReservedID(t *testing.T, f quickLaneCommitFixture) {
+	t.Helper()
+
+	full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+	require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true), blockchainoptions.WithID(uint64(f.block.ID))))
 }
 
 // blockMined is the stored block's mined_set.
@@ -363,8 +386,10 @@ func TestQuickCommitKilledAtEveryWrite(t *testing.T) {
 
 			for at := 1; at <= len(clean.names); at++ {
 				for _, lostReply := range []bool{false, true} {
-					run := quickCommitKillRun(t, kind, &minedKill{at: at, lostReply: lostReply})
-					require.Empty(t, run.failure, "killed at write %d (%s), reply lost %t", at, clean.names[at-1], lostReply)
+					t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
+						run := quickCommitKillRun(t, kind, &minedKill{at: at, lostReply: lostReply})
+						require.Empty(t, run.failure)
+					})
 				}
 			}
 		})
