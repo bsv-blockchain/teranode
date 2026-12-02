@@ -852,7 +852,7 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 }
 
 // TestLaneShadowCountsAFailedPageBatch: when the page-read batch fails, its master cannot be judged
-// settled, and the failure is counted apart and warned about at most once a minute.
+// settled, and the failure is counted apart; a second failure within the minute logs no second warning.
 func TestLaneShadowCountsAFailedPageBatch(t *testing.T) {
 	svc := laneShadowTestService(t)
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return aerospike.ErrTimeout }
@@ -872,7 +872,7 @@ func TestLaneShadowCountsAFailedPageBatch(t *testing.T) {
 
 	_, _, err = svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
 	require.NoError(t, err)
-	require.Len(t, log.warns, 1, "a failed page read warns at most once a minute")
+	require.Len(t, log.warns, 1, "a second failure within the minute does not warn")
 	require.Contains(t, log.warns[0], "reading 1 pages failed")
 }
 
