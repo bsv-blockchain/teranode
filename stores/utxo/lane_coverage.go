@@ -126,8 +126,9 @@ func CountLaneListStoredReads(read, failed int) {
 	}
 }
 
-// CountLaneCheckpointSpends counts n spent outputs whose spend recorded lane.CheckpointSpender in
-// the parent's slot, as carried=checkpoint.
+// CountLaneCheckpointSpends counts n spent outputs of a successful spend that sent
+// lane.CheckpointSpender, as carried=checkpoint. A same-spender repeat counts too, though it writes
+// nothing to the slot.
 func CountLaneCheckpointSpends(store string, n int) {
 	if n > 0 {
 		prometheusLaneSpendPositions.WithLabelValues(store, "checkpoint").Add(float64(n))
