@@ -464,7 +464,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	// A record that already existed came back with no Meta, so its own position is read back, one
 	// read for all of them, only with lane positions on and only on a repeat of the list.
 	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
-	lanes.storedCopiesOf(storedCopies)
+	lanes.storedCopiesOf(existing, storedCopies)
 
 	notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
 		spent[i] = true
@@ -526,11 +526,13 @@ type listLaneStore interface {
 
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
 // records it already holds: txids[i] gets parents[i]. A below-checkpoint list calls it for a child
-// whose copy turned out missing or wrong. A nil parents[i] removes the copy, and only while the
-// record still holds held[i], the copy the list wrote or read: a removal leaves a copy another
-// attempt rewrote in the meantime. A rewrite ignores held[i].
+// whose copy turned out missing or wrong. Each write goes through only while the record still holds
+// own[i] as its own lane position (lane.None: none), so a record deleted and created again since
+// the list saw it is left as it is. A nil parents[i] removes the copy, and only while the record
+// still holds held[i], the copy the list wrote or read: a removal leaves a copy another attempt
+// rewrote in the meantime. A rewrite ignores held[i].
 type ParentLanePositionsRepairer interface {
-	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents, held [][]uint64) error
+	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
 
 // listLaneRepairTimeout bounds the repair write of a list's copies. It runs on a context the
@@ -558,11 +560,15 @@ type listLanes struct {
 	// stored[i] is the copy of its parents' positions an already stored chained child was read
 	// with, for every one whose record was read.
 	stored map[int][]uint64
+	// storedOwn[i] is the own lane position such a child was read with, absent for none.
+	storedOwn map[int]uint64
 }
 
-// storedCopiesOf keeps the copies existingLanePositions read for already stored chained children.
-func (l *listLanes) storedCopiesOf(copies map[int][]uint64) {
+// storedCopiesOf keeps the own positions and copies existingLanePositions read for already stored
+// chained children.
+func (l *listLanes) storedCopiesOf(own map[int]uint64, copies map[int][]uint64) {
 	if l != nil {
+		l.storedOwn = own
 		l.stored = copies
 	}
 }
@@ -683,6 +689,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	var (
 		counts  map[string]int
 		txids   []chainhash.Hash
+		own     []uint64
 		parents [][]uint64
 		held    [][]uint64
 	)
@@ -695,10 +702,12 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				switch {
 				case want != nil && !slices.Equal(want, l.copies[i]):
 					txids = append(txids, l.list.TxIDs[i])
+					own = append(own, l.positions[i])
 					parents = append(parents, want)
 					held = append(held, l.copies[i])
 				case want == nil && l.copies[i] != nil && !l.parentsWritten(i):
 					txids = append(txids, l.list.TxIDs[i])
+					own = append(own, l.positions[i])
 					parents = append(parents, nil)
 					held = append(held, l.copies[i])
 				}
@@ -717,10 +726,12 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 			switch {
 			case want != nil && !slices.Equal(want, stored):
 				txids = append(txids, l.list.TxIDs[i])
+				own = append(own, l.storedOwn[i])
 				parents = append(parents, want)
 				held = append(held, stored)
 			case want == nil && stored != nil && parentHoldsNoLanePosition(results[i].Spends):
 				txids = append(txids, l.list.TxIDs[i])
+				own = append(own, l.storedOwn[i])
 				parents = append(parents, nil)
 				held = append(held, stored)
 			}
@@ -757,7 +768,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
 	defer cancel()
 
-	_ = l.store.RepairParentLanePositions(repairCtx, txids, parents, held)
+	_ = l.store.RepairParentLanePositions(repairCtx, txids, own, parents, held)
 }
 
 // listItems gives each transaction of a list the options it is written with: ItemOptions(i), with

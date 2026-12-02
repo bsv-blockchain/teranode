@@ -485,9 +485,8 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 
 // A create names its parents' positions on the master record, and the validator's parent read
 // gives back the parent's own position, at shadow only.
+// Not parallel: it reads the process-wide lane counters, which parallel tests' spends also move.
 func TestParentLanePositionsOnAerospike(t *testing.T) {
-	t.Parallel()
-
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -718,7 +717,7 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	require.Equal(t, carried, laneParentRecordsCounted(t, "yes"))
 
 	// A repair of the same list is left off too.
-	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()},
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
 		[][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}, nil))
 
 	_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
@@ -750,7 +749,7 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(9, 3))), int(lane.ToSigned(lane.Pack(9, 4)))}, v)
 
 	// So is a repair at the bound.
-	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*atBound.TxIDChainHash()},
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*atBound.TxIDChainHash()}, []uint64{lane.Pack(9, 51)},
 		[][]uint64{{lane.Pack(9, 5), lane.Pack(9, 6)}}, nil))
 
 	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
@@ -1107,13 +1106,14 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 	t.Run("a repair rewrites the copy and never creates a record", func(t *testing.T) {
 		parent := laneParent(t, 16, 1)
 		child := laneChild(t, parent, 0)
-		_, err := store.Create(ctx, child, 100, utxo.WithLanePosition(lane.Pack(9, 3)), utxo.WithParentLanePositions([]uint64{lane.Pack(1, 1)}))
+		childOwn := lane.Pack(9, 3)
+		_, err := store.Create(ctx, child, 100, utxo.WithLanePosition(childOwn), utxo.WithParentLanePositions([]uint64{lane.Pack(1, 1)}))
 		require.NoError(t, err)
 
 		missing := laneChild(t, laneParent(t, 17, 1), 0)
 
 		require.Error(t, store.RepairParentLanePositions(ctx,
-			[]chainhash.Hash{*child.TxIDChainHash(), *missing.TxIDChainHash()},
+			[]chainhash.Hash{*child.TxIDChainHash(), *missing.TxIDChainHash()}, []uint64{childOwn, childOwn},
 			[][]uint64{{parentPosition}, {parentPosition}}, nil), "the missing record's write fails")
 
 		v, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
@@ -1136,19 +1136,31 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 
 		childID := []chainhash.Hash{*child.TxIDChainHash()}
 
-		require.Error(t, store.RepairParentLanePositions(expired, childID, [][]uint64{nil}, [][]uint64{{parentPosition}}),
+		ownID := []uint64{childOwn}
+
+		require.Error(t, store.RepairParentLanePositions(expired, childID, ownID, [][]uint64{nil}, [][]uint64{{parentPosition}}),
 			"a repair with no time left sends nothing")
 
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok, "the copy is untouched")
 
 		// Another attempt rewrote the copy since this one read lane.Pack(1, 1): the removal leaves it.
-		require.NoError(t, store.RepairParentLanePositions(ctx, childID, [][]uint64{nil}, [][]uint64{{lane.Pack(1, 1)}}))
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, ownID, [][]uint64{nil}, [][]uint64{{lane.Pack(1, 1)}}))
 
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok, "a copy that changed since it was read stays")
 
-		require.NoError(t, store.RepairParentLanePositions(ctx, childID, [][]uint64{nil}, [][]uint64{{parentPosition}}))
+		// A record created again since the caller saw it holds another own position: neither a
+		// rewrite nor a removal touches it.
+		replaced := []uint64{lane.Pack(9, 4)}
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, replaced, [][]uint64{{lane.Pack(7, 7)}}, nil))
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, replaced, [][]uint64{nil}, [][]uint64{{parentPosition}}))
+
+		v, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok, "a replaced record keeps its copy")
+		require.Equal(t, []interface{}{int(lane.ToSigned(parentPosition))}, v)
+
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, ownID, [][]uint64{nil}, [][]uint64{{parentPosition}}))
 
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.False(t, ok, "a nil copy removes the bin it still holds")

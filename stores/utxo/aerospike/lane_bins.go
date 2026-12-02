@@ -190,6 +190,19 @@ func anyLaneList(v interface{}) []uint64 {
 	return out
 }
 
+// ownLanePosition is a filter that passes a record only while it holds own as its lane position,
+// or, for lane.None, no lane position.
+func ownLanePosition(own uint64) *aerospike.Expression {
+	if own == lane.None {
+		return aerospike.ExpNot(aerospike.ExpBinExists(fields.LanePosition.String()))
+	}
+
+	return aerospike.ExpAnd(
+		aerospike.ExpBinExists(fields.LanePosition.String()),
+		aerospike.ExpEq(aerospike.ExpIntBin(fields.LanePosition.String()), aerospike.ExpIntVal(lane.ToSigned(own))),
+	)
+}
+
 // heldParentLanePositions is a filter that passes a record only while its parent lane-position bin
 // is exactly held, as parentLanePositionsBin writes it.
 func heldParentLanePositions(held []uint64) *aerospike.Expression {
@@ -283,27 +296,27 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
 // parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
 // it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
-// created again. A removal carries a filter on held[i], so a copy that changed since the caller had
-// it is left, and not counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
+// created again. Each write carries a filter on own[i], the record's own lane position as the caller
+// saw it, so a record created again since is left; a removal also carries one on held[i], so a copy
+// that changed since the caller had it is left. Neither is counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
 // and not at all once it has passed. It is called only by a below-checkpoint list, for a child whose
 // copy turned out missing or wrong. A record whose write fails keeps the copy it had; the counter
 // says how many.
-func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents, held [][]uint64) error {
+func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
 	}
 
-	if len(parents) != len(txids) {
-		return errors.NewInvalidArgumentError("[RepairParentLanePositions] %d copies for %d records", len(parents), len(txids))
+	if len(parents) != len(txids) || len(own) != len(txids) {
+		return errors.NewInvalidArgumentError("[RepairParentLanePositions] %d copies and %d own positions for %d records", len(parents), len(own), len(txids))
 	}
-
-	policy := aerospike.NewBatchWritePolicy()
-	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 
 	records := make([]aerospike.BatchRecordIfc, 0, len(txids))
 
 	for i := range txids {
-		writePolicy := policy
+		// Every write goes through only while the record holds the own position the caller saw, so
+		// a record deleted and created again since is left as it is.
+		filter := ownLanePosition(own[i])
 
 		if parents[i] == nil {
 			// A removal goes through only while the record holds the copy the caller had.
@@ -311,10 +324,12 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 				continue
 			}
 
-			writePolicy = aerospike.NewBatchWritePolicy()
-			writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
-			writePolicy.FilterExpression = heldParentLanePositions(held[i])
+			filter = aerospike.ExpAnd(filter, heldParentLanePositions(held[i]))
 		}
+
+		writePolicy := aerospike.NewBatchWritePolicy()
+		writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
+		writePolicy.FilterExpression = filter
 
 		// A copy too long for the record is not written, as a create leaves it off (validParentLanes).
 		if len(parents[i]) > maxParentLanePositions {
@@ -358,7 +373,8 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		case err == nil && recErr == nil:
 			written++
 		case err == nil && errors.As(recErr, &aErr) && aErr.ResultCode == types.FILTERED_OUT:
-			// Another attempt changed the copy since it was read: it is left as that attempt wrote it.
+			// The record was replaced, or another attempt changed the copy, since it was read: it is
+			// left as it is.
 		default:
 			failed++
 		}
