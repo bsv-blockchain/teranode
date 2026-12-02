@@ -5127,3 +5127,46 @@ func TestProcessedBatchesAreReleasedAfterABurst(t *testing.T) {
 
 	require.Zero(t, retained, "%d of the %d oldest processed batches are still reachable", retained, steady/2)
 }
+
+// The deadline bounds the whole store pass, the sends included: a store nobody answers fails the pass
+// with the deadline's error, whether the sends fit the channel or block on a full one.
+func TestStoreAndAnnounceChainedSubtrees_StoreThatNeverAnswers_FailsAtTheDeadline(t *testing.T) {
+	const deadline = 150 * time.Millisecond
+
+	tests := []struct {
+		name   string
+		buffer int
+	}{
+		{name: "sends fit the channel", buffer: 16},
+		{name: "channel full, a send blocks", buffer: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+
+			// nobody reads newSubtreeChan: the stores hang
+			stp, err := NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, tSettings, nil, nil, nil, make(chan NewSubtreeRequest, tc.buffer))
+			require.NoError(t, err)
+
+			for range 3 {
+				st, err := stp.newSubtree(4)
+				require.NoError(t, err)
+
+				stp.chainedSubtrees = append(stp.chainedSubtrees, st)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			start := time.Now()
+			err = stp.storeAndAnnounceChainedSubtrees(ctx, "test", 3, true, deadline)
+			elapsed := time.Since(start)
+
+			require.ErrorContains(t, err, "did not finish storing within")
+			require.GreaterOrEqual(t, elapsed, deadline)
+			require.Less(t, elapsed, 10*deadline)
+		})
+	}
+}
