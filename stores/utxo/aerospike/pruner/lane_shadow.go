@@ -98,7 +98,7 @@ func (s *Service) startLanePass() {
 }
 
 // overBudget reports whether the pass's judging budget is spent, logging it once a pass. A chunk
-// processed outside a pass has no budget.
+// processed before the service's first pass has no budget; after that, the last pass's deadline holds.
 func (l *laneShadow) overBudget() bool {
 	deadline := l.s.laneJudgeDeadline.Load()
 	if deadline == 0 || time.Now().UnixNano() < deadline {
