@@ -370,17 +370,77 @@ func dahParityCreatePaginatedTx(ctx context.Context, t *testing.T, store *terano
 	return tx.TxIDChainHash()
 }
 
-// TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a batch where one tx's DAH must be
-// set, another's cleared, and a third does not exist. The missing tx makes the call return an
-// error, but the child (pagination record) DAH follow-ups for the other two must still run:
-// a retry would hit FILTERED_OUT (blockID already present) and never reconcile them, leaving a
-// stale DAH on children whose master is no longer prunable.
+// TestSetMinedDAHChildFollowUpsSurviveSiblingError mines a set, a clear and a missing tx in one batch:
+// the error for the missing tx must not stop the other two's signal-driven child-record DAH writes.
+// The lock-clear write, whose repair could also change the children, is held back.
 func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 	t.Parallel()
 
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
+
+	forEachSetMinedPath(t, func(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, retention int) {
+		const minedHeight = 1000
+
+		setHash := dahParityCreatePaginatedTx(ctx, t, store, 0)
+		clearHash := dahParityCreatePaginatedTx(ctx, t, store, 1)
+		missing := chainhash.HashH([]byte("missing"))
+
+		force := func(hash *chainhash.Hash, spent, spentExtra int, childDAH any) {
+			k0, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
+			require.NoError(t, err)
+			k1, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
+			require.NoError(t, err)
+			require.NoError(t, client.PutBins(nil, k0,
+				aerospike.NewBin(fields.External.String(), true),
+				aerospike.NewBin(fields.SpentUtxos.String(), spent),
+				aerospike.NewBin(fields.SpentExtraRecs.String(), spentExtra),
+				aerospike.NewBin(fields.BlockIDs.String(), []int{7}),
+				aerospike.NewBin(fields.UnminedSince.String(), nil),
+				aerospike.NewBin(fields.DeleteAtHeight.String(), 5),
+			))
+			require.NoError(t, client.PutBins(nil, k1, aerospike.NewBin(fields.DeleteAtHeight.String(), childDAH)))
+		}
+
+		force(setHash, 4, 1, nil) // eligible, lower DAH -> bumped, child must follow
+		force(clearHash, 1, 0, 5) // not eligible -> cleared, child must follow
+
+		// The lock-clear write with its repair is the only one with four operations per record.
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				if bw, isWrite := r.(*aerospike.BatchWrite); isWrite && len(bw.Ops) == 4 {
+					return nil
+				}
+			}
+
+			return client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{setHash, &missing, clearHash}, utxo.MinedBlockInfo{
+			BlockID: 100, BlockHeight: minedHeight, OnLongestChain: true,
+		})
+		require.Error(t, err, "the missing tx must surface as an error")
+
+		childDAH := func(hash *chainhash.Hash) *int {
+			k, kErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
+			require.NoError(t, kErr)
+			rec, gErr := client.Get(nil, k)
+			require.NoError(t, gErr)
+
+			return dahParityBinInt(rec, fields.DeleteAtHeight)
+		}
+
+		require.Equal(t, dahParityShow(dahParityInt(minedHeight+retention)), dahParityShow(childDAH(setHash)), "child DAH of the bumped master")
+		require.Equal(t, dahParityShow(nil), dahParityShow(childDAH(clearHash)), "child DAH of the cleared master")
+	})
+}
+
+// forEachSetMinedPath runs fn once on the Lua setMined path and once on the expressions path, each on
+// a store with utxoBatchSize 4, so a 6-output transaction has one extra record.
+func forEachSetMinedPath(t *testing.T, fn func(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, retention int)) {
+	t.Helper()
 
 	for _, useExpressions := range []bool{false, true} {
 		name := "lua"
@@ -389,57 +449,168 @@ func TestSetMinedDAHChildFollowUpsSurviveSiblingError(t *testing.T) {
 		}
 
 		t.Run(name, func(t *testing.T) {
-			logger := ulogger.NewErrorTestLogger(t)
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.Aerospike.EnableSetMinedFilterExpressions = useExpressions
 			tSettings.UtxoStore.UtxoBatchSize = 4
 
-			retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
-
-			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+			client, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
 			defer cleanup()
 
-			const minedHeight = 1000
+			fn(t, ctx, client, store, int(tSettings.GetUtxoStoreSpentDeleteRetention()))
+		})
+	}
+}
 
-			setHash := dahParityCreatePaginatedTx(ctx, t, store, 0)
-			clearHash := dahParityCreatePaginatedTx(ctx, t, store, 1)
-			missing := chainhash.HashH([]byte("missing"))
+// TestSetMinedRetryRepairsFailedChildDAH fails the pagination-record DAH write of a first setMined and
+// sends the same block again. The repeat must bring the page in line with the master in both
+// directions, and must not overwrite a page that a later transition of the master already wrote.
+func TestSetMinedRetryRepairsFailedChildDAH(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
 
-			force := func(hash *chainhash.Hash, spent, spentExtra int) {
+	const (
+		minedHeight = 1000
+		staleDAH    = 5
+		laterDAH    = 777
+	)
+
+	cases := []struct {
+		name              string
+		spent, spentExtra int
+		laterPageWrite    bool // a newer master version writes the page, and locks it, between the two calls
+		nextBlock         bool // the second call mines another block at the same height, which changes no DAH
+		wipedAtVersion    bool // a writer with no version clears the page's DAH at the master's version, as SetLocked(true) does
+		pageWithoutDAH    bool // the page starts with no DAH, as a lock or a failed first stamp leaves it
+		pageAboveMaster   bool // the page starts with a DAH above the master's, as a write the master's version missed leaves it
+		repaired          bool // the repeat repairs the page, so it ends at the master's version
+		wantChildDAH      dahValue
+	}{
+		{name: "raised DAH reaches the page", spent: 4, spentExtra: 1, repaired: true, wantChildDAH: dahParityFresh},
+		{name: "cleared DAH reaches the page", spent: 1, spentExtra: 0, repaired: true, wantChildDAH: dahParityAbsent},
+		{name: "a later page write is kept and the page still unlocked", spent: 4, spentExtra: 1, laterPageWrite: true, wantChildDAH: dahParityFixed(laterDAH)},
+		{name: "another block at the same height repairs the page", spent: 4, spentExtra: 1, nextBlock: true, wantChildDAH: dahParityFresh},
+		{name: "a page cleared at the master's version is left cleared", spent: 4, spentExtra: 1, wipedAtVersion: true, wantChildDAH: dahParityAbsent},
+		{name: "a page with no DAH is not given one", spent: 4, spentExtra: 1, pageWithoutDAH: true, wantChildDAH: dahParityAbsent},
+		{name: "a higher page DAH is not lowered", spent: 4, spentExtra: 1, pageAboveMaster: true, wantChildDAH: dahParityFixed(dahParityHighDAH)},
+	}
+
+	forEachSetMinedPath(t, func(t *testing.T, ctx context.Context, client *uaerospike.Client, store *teranode_aerospike.Store, retention int) {
+		retentionDAH := minedHeight + retention
+
+		for i, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				hash := dahParityCreatePaginatedTx(ctx, t, store, i)
+
 				k0, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
 				require.NoError(t, err)
 				k1, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
 				require.NoError(t, err)
+
 				require.NoError(t, client.PutBins(nil, k0,
 					aerospike.NewBin(fields.External.String(), true),
-					aerospike.NewBin(fields.SpentUtxos.String(), spent),
-					aerospike.NewBin(fields.SpentExtraRecs.String(), spentExtra),
+					aerospike.NewBin(fields.SpentUtxos.String(), c.spent),
+					aerospike.NewBin(fields.SpentExtraRecs.String(), c.spentExtra),
 					aerospike.NewBin(fields.BlockIDs.String(), []int{7}),
 					aerospike.NewBin(fields.UnminedSince.String(), nil),
-					aerospike.NewBin(fields.DeleteAtHeight.String(), 5),
+					aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH),
 				))
-				require.NoError(t, client.PutBins(nil, k1, aerospike.NewBin(fields.DeleteAtHeight.String(), 5)))
-			}
+				pageDAHBin := aerospike.NewBin(fields.DeleteAtHeight.String(), staleDAH)
+				if c.pageWithoutDAH {
+					pageDAHBin = aerospike.NewBin(fields.DeleteAtHeight.String(), nil)
+				}
 
-			force(setHash, 4, 1)   // eligible, lower DAH -> bumped, child must follow
-			force(clearHash, 1, 0) // not eligible -> cleared, child must follow
+				if c.pageAboveMaster {
+					pageDAHBin = aerospike.NewBin(fields.DeleteAtHeight.String(), dahParityHighDAH)
+				}
 
-			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{setHash, &missing, clearHash}, utxo.MinedBlockInfo{
-				BlockID: 100, BlockHeight: minedHeight, OnLongestChain: true,
-			})
-			require.Error(t, err, "the missing tx must surface as an error")
+				require.NoError(t, client.PutBins(nil, k1, pageDAHBin))
 
-			childDAH := func(hash *chainhash.Hash) *int {
-				k, kErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
-				require.NoError(t, kErr)
-				rec, gErr := client.Get(nil, k)
+				childDAH := func() *int {
+					rec, gErr := client.Get(nil, k1)
+					require.NoError(t, gErr)
+
+					return dahParityBinInt(rec, fields.DeleteAtHeight)
+				}
+
+				// Every batch that touches the page fails, so the first call's page write fails.
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					for _, r := range records {
+						if r.BatchRec().Key.String() == k1.String() {
+							return aerospike.ErrNetwork
+						}
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+				minedBlockInfo := utxo.MinedBlockInfo{BlockID: 100, BlockHeight: minedHeight, OnLongestChain: true}
+
+				_, mineErr := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, minedBlockInfo)
+				require.Error(t, mineErr, "the failed page write must fail the first call")
+				wantBefore := dahParityInt(staleDAH)
+				if c.pageWithoutDAH {
+					wantBefore = nil
+				}
+
+				if c.pageAboveMaster {
+					wantBefore = dahParityInt(dahParityHighDAH)
+				}
+
+				require.Equal(t, dahParityShow(wantBefore), dahParityShow(childDAH()), "the page keeps its DAH after the failed write")
+
+				store.SetBatchOperateFn(nil)
+
+				laterVersion := 0
+
+				if c.laterPageWrite {
+					master, gErr := client.Get(nil, k0)
+					require.NoError(t, gErr)
+
+					version, _ := master.Bins[fields.DAHVersion.String()].(int)
+					laterVersion = version + 1
+					require.NoError(t, client.PutBins(nil, k1,
+						aerospike.NewBin(fields.DeleteAtHeight.String(), laterDAH),
+						aerospike.NewBin(fields.DAHVersion.String(), laterVersion),
+						aerospike.NewBin(fields.Locked.String(), true),
+					))
+				}
+
+				if c.wipedAtVersion {
+					master, gErr := client.Get(nil, k0)
+					require.NoError(t, gErr)
+
+					version, _ := master.Bins[fields.DAHVersion.String()].(int)
+					require.NoError(t, client.PutBins(nil, k1,
+						aerospike.NewBin(fields.DeleteAtHeight.String(), nil),
+						aerospike.NewBin(fields.DAHVersion.String(), version),
+					))
+				}
+
+				if c.nextBlock {
+					minedBlockInfo = utxo.MinedBlockInfo{BlockID: 101, BlockHeight: minedHeight, OnLongestChain: true}
+				}
+
+				_, mineErr = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, minedBlockInfo)
+				require.NoError(t, mineErr)
+
+				page, gErr := client.Get(nil, k1)
 				require.NoError(t, gErr)
+				require.Equal(t, false, page.Bins[fields.Locked.String()], "the page is unlocked whatever its DAH version")
 
-				return dahParityBinInt(rec, fields.DeleteAtHeight)
-			}
+				require.Equal(t, dahParityShow(dahParityResolve(c.wantChildDAH, retentionDAH)), dahParityShow(childDAH()), "page DAH after the repeat of the block")
 
-			require.Equal(t, dahParityShow(dahParityInt(minedHeight+retention)), dahParityShow(childDAH(setHash)), "child DAH of the bumped master")
-			require.Equal(t, dahParityShow(nil), dahParityShow(childDAH(clearHash)), "child DAH of the cleared master")
-		})
-	}
+				if c.laterPageWrite {
+					require.Equal(t, laterVersion, page.Bins[fields.DAHVersion.String()], "the later write's version is kept")
+				}
+
+				if c.repaired {
+					master, gErr := client.Get(nil, k0)
+					require.NoError(t, gErr)
+					require.Equal(t, master.Bins[fields.DAHVersion.String()], page.Bins[fields.DAHVersion.String()], "the repaired page takes the master's version")
+				}
+			})
+		}
+	})
 }
