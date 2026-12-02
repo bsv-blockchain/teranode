@@ -109,7 +109,8 @@ func WithInvalid(b bool) StoreBlockOption {
 // is already stored, the id is not checked and StoreBlock returns ErrBlockExists.
 // Otherwise, for any block other than genesis, the id must not be one another
 // stored block has, and must be the id AssignBlockID reserved for the hash or,
-// once that reservation has been swept, an id the sequence has issued that no
+// once that reservation is gone (a rewind, an id-order drop, or an older build's age
+// sweep), an id the sequence has issued that no
 // other hash has reserved. Any other id is refused with a StorageError (see
 // blockchain.Store.StoreBlock).
 //

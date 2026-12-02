@@ -247,8 +247,9 @@ type Store struct {
 	// returned by GetOutpointsFromExternalStore. It MUST stay separate from
 	// externalTxCache: that reconstruction has its inputs stripped and its
 	// era-unspendable outputs nil'd, so sharing one cache under the txid key lets
-	// whichever reader arrives first hand the other the wrong shape.
-	externalOutpointsCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+	// whichever reader arrives first hand the other the wrong shape. It is keyed by
+	// txid and era, because the same parent rebuilt for each era keeps different outputs.
+	externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
 
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
@@ -410,7 +411,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// transaction and the outpoint-resolution reconstruction are different shapes
 	// for the same txid, and one cache would let either reader receive the other's
 	// value. See the field comments on Store.
-	var externalTxCache, externalOutpointsCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+	var (
+		externalTxCache        *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+		externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
+	)
 
 	// Bounded: these hold whole transactions, external storage is the path taken by
 	// the largest ones, and the two instances hold separate copies of the same
@@ -418,7 +422,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if tSettings.UtxoStore.UseExternalTxCache {
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
-		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
+		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
 	}
 
 	// Initialize external store semaphore if concurrency limit is set
