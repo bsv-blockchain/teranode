@@ -446,9 +446,11 @@ func (sm *SyncManager) unifiedRoute(height uint32) bool {
 // BIP68 parent-height lookup, and quick validation runs no BIP68 check below the
 // checkpoint; (2) blocks are applied one at a time and a block is dispatched only
 // once its parent has committed, so a parent's outputs are never spent before the
-// parent's create has committed; (3) quick validation stamps each record with the
-// block's mined information as it writes it (services/blockvalidation/quick_validate.go),
-// so GetBlockIsMined would only cost a gRPC round-trip per block. An unproven block
+// parent's create has committed; (3) quick validation's commitBlock
+// (services/blockvalidation/quick_validate.go) marks the block mined once it returns, after
+// stamping its transactions (at lane shadow through its own mined step, unless that step
+// fails and leaves the block to the setMined worker), so GetBlockIsMined would only cost a
+// gRPC round-trip per block. An unproven block
 // takes the wait, which is the safe direction: the wait costs latency, skipping it
 // wrongly costs ordering.
 func (sm *SyncManager) needsParentMinedWait(origin blockRequestOrigin, height uint32) bool {

@@ -2327,9 +2327,8 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 // legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute: the
 // block is legacy-sourced, at or below the highest HARDCODED checkpoint (never the
 // operator catch-up override), and quick validation is not switched off. It holds on
-// every UTXO store: quick validation spends by outpoint where the store supports it and
-// the operator opted in (model.OutpointOnlyEligible), and reads every parent output
-// otherwise, so the route does not depend on the spend mode. It says nothing about which
+// every UTXO store: quick validation chooses its spend mode separately
+// (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
 // chain the block is on; legacyUnifiedRoute adds that.
 //
 // blockvalidation_catchup_allow_quick_validation off forces full validation below the
