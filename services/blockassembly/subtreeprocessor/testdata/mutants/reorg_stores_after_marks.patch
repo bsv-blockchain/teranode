@@ -1,8 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index 0c61bbff8..e94689209 100644
+index 872d03c7a..23277bf25 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6648,16 +6648,12 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+@@ -6654,16 +6654,12 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  	// below, and a reset follows (failedForkReorgNeedsReset). At 0 the wait is on ErrChan as before:
  	// an error there still fails the reorg, a write that failed and went to the retry path does not.
  	// Most subtrees take the store's Exists path here, because the forward steps already sent
@@ -19,7 +19,7 @@ index 0c61bbff8..e94689209 100644
  	// (guaranteed by partitionLongestChainMarks above).
  	markGroup, markCtx := errgroup.WithContext(ctx)
  
-@@ -6677,12 +6673,17 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+@@ -6683,12 +6679,17 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  	}
  
  	if err = markGroup.Wait(); err != nil {
@@ -33,7 +33,7 @@ index 0c61bbff8..e94689209 100644
 +
  	stp.phases.done("marks")
  
- 	// Announce the subtrees stored above. They are in the store, so the store's Exists path
- 	// announces them; nothing waits for it. A failed announcing send (its retention update on the
+ 	// Announce the subtrees stored above. The awaited ones are in the store, so the store's Exists
+ 	// path announces them; with K0 the tail is tagged to announce when its queued store settles
+ 	// (announceChainedSubtrees). Nothing waits for it. A failed announcing send (its retention update on the
  	// Exists path, say) loses that one announcement and is only logged: the awaited send set the
- 	// same retention, and a reset is too high a price. Do not put the wait back.
