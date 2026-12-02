@@ -8,6 +8,8 @@ set -euo pipefail
 root="$PWD"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+go build -o "$tmp/test-names" .github/scripts/test-names.go
+export TEST_NAMES_BIN="$tmp/test-names"
 fails=0
 pr=teranode_pr_tests.yaml
 main=teranode_main_tests.yaml
@@ -25,16 +27,52 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
   rm -rf "$d" && mkdir -p "$d"
   for e in "$root"/*; do ln -s "$e" "$d/"; done
   cp -R "$root/.github" "$d/"
+  # EXTRA_TEST="<package dir>:<declaration>" adds a test file to a copy of that package, behind
+  # //go:build EXTRA_TAG when that is set.
+  if [ -n "${EXTRA_TEST:-}" ]; then
+    local pkg="${EXTRA_TEST%%:*}"
+    rm "$d/${pkg%%/*}" && cp -RL "$root/${pkg%%/*}" "$d/"
+    {
+      [ -z "${EXTRA_TAG:-}" ] || printf '//go:build %s\n\n' "$EXTRA_TAG"
+      printf 'package %s\n\nimport "testing"\n\n%s\n' "${pkg##*/}" "${EXTRA_TEST#*:}"
+    } >"$d/$pkg/zz_shard_check_test.go"
+  fi
   for wf in "$@"; do
     sed -E "$expr" "$d/.github/workflows/$wf" >"$d/edited" && mv "$d/edited" "$d/.github/workflows/$wf"
   done
-  (cd "$d" && bash .github/scripts/check-test-shards.sh >/dev/null 2>&1) || got=1
+  (cd "$d" && bash .github/scripts/check-test-shards.sh >"$tmp/out" 2>&1) || got=1
+  # WANT_MSG, when set, is text the check's output must hold, so the case fails for its own reason.
+  if [ -n "${WANT_MSG:-}" ] && ! grep -qF "$WANT_MSG" "$tmp/out"; then got="$got, but no \"$WANT_MSG\" in its output"; fi
   report "check-test-shards: $name" "$want" "$got"
 }
 
 shard_case "unedited workflows" 0 's/^//' "$pr"
 shard_case "package excluded from unit but in no shard" 1 '/make test-pkgs /s#services/blockvalidation ##' "$pr" "$main"
 shard_case "package in two shards" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS="stores/utxo/aerospike model" #' "$pr" "$main"
+shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x#' "$pr" "$main"
+shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
+WANT_MSG='sets both TEST_RUN and TEST_SKIP' shard_case "one shard runs and skips the same tests" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN="^TestFreezeUTXOsBasic" TEST_SKIP="^TestFreezeUTXOsBasic" #' "$pr" "$main"
+WANT_MSG='which matches none of its tests' shard_case "split pattern matching none of the package's tests" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestNoSuchTest"#g' "$pr" "$main"
+WANT_MSG='which matches none of its tests' shard_case "split pattern matching only TestMain, which is no test" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestMain"#g' "$pr" "$main"
+WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
+WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
+WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Model' EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
+  shard_case "skip pattern matches a test declared with a comment before its name" 1 's/^//' "$pr"
+tagged=$'model:func TestQuickValidate_KillAtEveryWrite_Tagged(t *testing.T) {}'
+WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=testtxmetacache EXTRA_TEST="$tagged" \
+  shard_case "skip pattern matches a test behind the shards' testtxmetacache tag" 1 's/^//' "$pr"
+WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=race EXTRA_TEST="$tagged" \
+  shard_case "skip pattern matches a test behind the race tag -race sets" 1 's/^//' "$pr"
+EXTRA_TAG=bvgaps EXTRA_TEST="$tagged" shard_case "skip pattern matches a test behind a tag the shards never set" 0 's/^//' "$pr"
+EXTRA_TAG=race EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
+  shard_case "split pattern matching only a test behind the race tag" 0 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
+WANT_MSG='which matches none of its tests' EXTRA_TAG=bvgaps EXTRA_TEST='services/blockvalidation:func TestTaggedOnly(t *testing.T) {}' \
+  shard_case "split pattern matching only a test behind a tag the shards never set" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestTaggedOnly"#g' "$pr" "$main"
+shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
+shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
+shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"
+shard_case "package shard filtered by a pattern of one hyphen" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN=- #' "$pr" "$main"
+shard_case "unit shard filtered by TEST_RUN" 1 's#run: make test TEST_EXCLUDE=#run: make test TEST_RUN=x TEST_EXCLUDE=#' "$pr" "$main"
 shard_case "shard missing from COVERAGE_SHARDS" 1 's#(COVERAGE_SHARDS: unit) aerospike#\1#' "$pr" "$main"
 shard_case "test-build-pkgs list drifts from TEST_EXCLUDE" 1 '/make test-build-pkgs /s#stores/utxo/aerospike ##' "$main"
 shard_case "workflows differ" 1 's#(coverage-|shard: |aerospike )slow#\1slower#g' "$pr"
@@ -49,6 +87,31 @@ unaero='s#TEST_EXCLUDE="stores/utxo/aerospike #TEST_EXCLUDE="#; /make test-build
 shard_case "shard with an empty TEST_PKGS" 1 "$unaero; s#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS= #" "$pr" "$main"
 shard_case "shard running neither make target" 1 "$unaero; s#make test-pkgs TEST_PKGS=stores/utxo/aerospike #make vet TEST_PKGS= #" "$pr" "$main"
 shard_case "two shards running make test" 1 "$unaero; s#make test-pkgs TEST_PKGS=stores/utxo/aerospike #make test #" "$pr" "$main"
+
+# test-names.go names tests as go test does: a lowercase letter after Test is a helper, and a
+# TestMain is the harness unless it takes a *T, whether testing is imported by name or dot-imported.
+names_case() { # <case> <want listing> <file body after the package clause>...; TAGS sets -tags
+  local name="$1" want="$2" n="$tmp/names" i=0 got=0
+  shift 2
+  rm -rf "$n" && mkdir -p "$n"
+  for body in "$@"; do
+    i=$((i + 1))
+    printf '%s\n' "$body" >"$n/f${i}_test.go"
+  done
+  [ "$("$TEST_NAMES_BIN" -tags "${TAGS:-}" '^Test' "$n")" = "$want" ] || got=1
+  report "test-names: $name" 0 "$got"
+}
+names_case "a lowercase letter after Test is a helper" "TestReal" \
+  $'package x\n\nimport "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}'
+names_case "TestMain(*testing.M) is the harness" "" $'package x\n\nimport "testing"\n\nfunc TestMain(m *testing.M) {}'
+names_case "TestMain(*M) on a dot import is the harness" "" $'package x\n\nimport . "testing"\n\nfunc TestMain(m *M) {}'
+names_case "TestMain(*testing.T) is a test" "TestMain" $'package x\n\nimport "testing"\n\nfunc TestMain(t *testing.T) {}'
+names_case "TestMain(*T) on a dot import is a test" "TestMain" $'package x\n\nimport . "testing"\n\nfunc TestMain(t *T) {}'
+TAGS=testtxmetacache names_case "a test behind a tag the build lacks is no test" "TestReal" \
+  $'//go:build bvgaps\n\npackage x\n\nimport "testing"\n\nfunc TestTagged(t *testing.T) {}' \
+  $'package x\n\nimport "testing"\n\nfunc TestReal(t *testing.T) {}'
+TAGS=testtxmetacache names_case "a test behind a tag the build has is a test" "TestTagged" \
+  $'//go:build testtxmetacache\n\npackage x\n\nimport "testing"\n\nfunc TestTagged(t *testing.T) {}'
 
 m="$tmp/coverage"
 profile() { printf 'mode: %s\n%s\n' "$2" "$3" >"$m/coverage-$1.out"; }

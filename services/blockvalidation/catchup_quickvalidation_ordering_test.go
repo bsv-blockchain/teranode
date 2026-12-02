@@ -138,8 +138,9 @@ func TestTryQuickValidation_LocalFaultPath_WaitsForDelayedWriteBeforeCleanup(t *
 		t.Fatal("tryQuickValidation did not return after the delayed write was released")
 	}
 
-	require.NoError(t, res.err, "a local commit fault falls back to normal validation rather than condemning the body")
-	require.True(t, res.tryNormal)
+	require.Error(t, res.err)
+	require.True(t, isLocalCatchupFault(res.err), "a local commit fault is retried rather than condemning the body, got %v", res.err)
+	require.False(t, res.tryNormal, "the block holds its reserved id, so quick validation retries it")
 	require.Empty(t, rec.struck(), "a local fault must not be charged to the serving peer")
 
 	// Cleanup ran AFTER the write landed (the <-waitDone case, not <-ctx.Done()): the
