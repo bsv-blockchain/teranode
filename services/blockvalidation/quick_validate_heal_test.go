@@ -1348,7 +1348,7 @@ func crashRun(t *testing.T, mode crashMode, at int, lostReply bool, recoverBlock
 // crashRunOf is crashRun, on a block with an unspendable transaction when unspendable, with quick
 // validation skipping such a transaction's record as blockvalidation_skipUnspendableTxStorageDuringCatchup does.
 func crashRunOf(t *testing.T, mode crashMode, unspendable bool, at int, lostReply bool, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = unspendable
 	h.openFileChain()
@@ -1457,6 +1457,8 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error { return h.recoverByCatchup(f.block) })
 					require.Empty(t, failure)
 				})
@@ -1469,7 +1471,7 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 // stored without the records its cut quick validation never wrote, then runs the step again in the
 // next process.
 func crashHealRun(t *testing.T, mode crashMode, leave func(h *preBindHarness, f interruptedBlock), at int, lostReply bool) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 
 	f := h.interruptedBlock()
 	leave(h, f)
@@ -1538,6 +1540,8 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 				for at := 1; at <= len(names); at++ {
 					for _, lostReply := range []bool{false, true} {
 						t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+							t.Parallel() // each kill run has stores of its own
+
 							_, failure := crashHealRun(t, mode, start.leave, at, lostReply)
 							require.Empty(t, failure)
 						})
@@ -1558,6 +1562,8 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
 						if stored, _ := h.chain.GetBlockExists(h.ctx, f.block.Hash()); !stored {
 							h.fullValidationCreates(f)
@@ -1614,11 +1620,22 @@ func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, m
 
 // newCrashHarness is a preBindHarness on mode's store and lock setting.
 func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
-	h := newPreBindHarness(t, nil)
+	h := newCrashHarnessWithoutChain(t, mode)
+	h.openMemoryChain()
+
+	return h
+}
+
+// newCrashHarnessWithoutChain is newCrashHarness with no blockchain store, for a kill run, which
+// opens its own in a file before it stores a block.
+func newCrashHarnessWithoutChain(t *testing.T, mode crashMode) *preBindHarness {
+	h := newPreBindHarnessWithoutStores(t, nil)
 	h.useCheckpointAbove()
 	h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = mode.skipLock
 
 	if mode.backend != "aerospike" {
+		h.useUtxoStore(h.openSQLUtxoStore())
+
 		return h
 	}
 
@@ -1628,8 +1645,7 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
-	h.utxoStore = store
-	h.bv.utxoStore = store
+	h.useUtxoStore(store)
 
 	return h
 }
@@ -1880,6 +1896,8 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 							}
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
+								t.Parallel() // each kill run has stores of its own
+
 								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
 								require.Empty(t, failure)
 								require.Equal(t, want, got, "every record and spend must match a clean run")
@@ -1899,7 +1917,7 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 // wideCrashRun is crashRun with txs[wideTx] three records long on an Aerospike store, killed at
 // the write named target, or never when target is "". It returns the recovered records and spends.
 func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target string, lostReply, waitTTL bool) (got map[string]string, names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.openFileChain()
 

@@ -165,6 +165,8 @@ func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 					for at := 1; at <= len(clean.names); at++ {
 						for _, lostReply := range []bool{false, true} {
 							t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
+								t.Parallel() // each kill run has stores of its own
+
 								run := minedKillRun(t, kind, files, reservedID, &minedKill{at: at, lostReply: lostReply})
 								require.Empty(t, run.failure)
 								require.True(t, run.died, "the process never reached write %d", at)
@@ -395,6 +397,8 @@ func TestQuickCommitKilledAtEveryWrite(t *testing.T) {
 			for at := 1; at <= len(clean.names); at++ {
 				for _, lostReply := range []bool{false, true} {
 					t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
+						t.Parallel() // each kill run has stores of its own
+
 						run := quickCommitKillRun(t, kind, &minedKill{at: at, lostReply: lostReply})
 						require.Empty(t, run.failure)
 						require.True(t, run.died, "the process never reached write %d", at)

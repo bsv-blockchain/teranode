@@ -900,6 +900,7 @@ func withQuickLaneBlockchain(t *testing.T, bv *BlockValidation) (blockchain_stor
 
 	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, bv.settings)
 	require.NoError(t, err)
+	startBlockIDsApart(t, blockChainStore)
 
 	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, bv.settings, blockChainStore, nil, nil)
 	require.NoError(t, err)
