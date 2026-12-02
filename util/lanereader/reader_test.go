@@ -482,12 +482,7 @@ func TestReaderWaitsForTheRowOfACoinbaseOnlyBlockMinedAgainDuringItsLoad(t *test
 		t.Run(fmt.Sprintf("mined again during the load=%t", mineAgain), func(t *testing.T) {
 			engines(t, func(t *testing.T, store blockchainstore.Store) {
 				ctx := t.Context()
-				c := newChain(t, store)
-
-				b1 := c.add(nil, takes(t, 3, 1))
-				old := c.addCoinbaseOnly(b1)
-				tip := c.add(old, takes(t, 3, 2))
-				require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
+				old := coinbaseOnlyBelowAMinedTip(t, store)
 
 				row := takes(t, lane.CoinbaseLane, uint64(old.id))
 				source := &clearOnRowRead{Store: store, clear: old}
@@ -533,12 +528,7 @@ func TestReaderFailsALoadThatCannotReadACoinbaseOnlyBlocksMinedSet(t *testing.T)
 		t.Run(c.name, func(t *testing.T) {
 			engines(t, func(t *testing.T, store blockchainstore.Store) {
 				ctx := t.Context()
-				ch := newChain(t, store)
-
-				b1 := ch.add(nil, takes(t, 3, 1))
-				old := ch.addCoinbaseOnly(b1)
-				tip := ch.add(old, takes(t, 3, 2))
-				require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
+				old := coinbaseOnlyBelowAMinedTip(t, store)
 
 				r := newReader(ulogger.TestLogger{}, &failMetaRead{Store: store, hash: old.hash, failOn: c.failOn, nilMeta: c.nilMeta}, 100)
 
@@ -547,6 +537,19 @@ func TestReaderFailsALoadThatCannotReadACoinbaseOnlyBlocksMinedSet(t *testing.T)
 			})
 		})
 	}
+}
+
+// coinbaseOnlyBelowAMinedTip stores a block with rows, a block of only its coinbase from before the
+// coinbase lane on it, and a mined tip on that, and returns the coinbase-only block.
+func coinbaseOnlyBelowAMinedTip(t *testing.T, store blockchainstore.Store) *stored {
+	t.Helper()
+
+	c := newChain(t, store)
+	old := c.addCoinbaseOnly(c.add(nil, takes(t, 3, 1)))
+	tip := c.add(old, takes(t, 3, 2))
+	require.NoError(t, store.SetBlockMinedSet(t.Context(), &tip.hash, nil))
+
+	return old
 }
 
 // failMetaRead fails the failOn-th GetBlockHeader of block hash, or answers it with no metadata.
