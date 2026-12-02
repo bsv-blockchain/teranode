@@ -40,7 +40,7 @@ func newCachedExternalStore(t *testing.T) (*Store, *bt.Tx, uint32) {
 		logger:        ulogger.TestLogger{},
 	}
 	s.SetExternalTxCache(util.NewExpiringConcurrentCache[chainhash.Hash, *bt.Tx](10 * time.Second))
-	s.SetExternalOutpointsCache(util.NewExpiringConcurrentCache[chainhash.Hash, *bt.Tx](10 * time.Second))
+	s.SetExternalOutpointsCache(10 * time.Second)
 
 	mkScript := func(b []byte) *bscript.Script {
 		sc := bscript.Script(b)
