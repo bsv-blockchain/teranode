@@ -1753,7 +1753,7 @@ func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.
 	return &emptypb.Empty{}, nil
 }
 
-// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 // lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
 // block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
@@ -1807,6 +1807,11 @@ func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings 
 
 	if len(holder) > maxLaneHolderBytes {
 		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder is %d bytes, above %d", len(holder), maxLaneHolderBytes)
+	}
+
+	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
+	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
 	}
 
 	_, meta, err := store.GetBestBlockHeader(ctx)

@@ -2,6 +2,11 @@ package lane
 
 import "time"
 
+// SeedHolderPrefix starts the holder of the seeder's lease and of no other: the blockchain service
+// refuses a lease whose holder starts with it. A hand-out row at height 0 with such a holder is a
+// seed's grant, which LaneCapGrants leaves out, because every record it numbers is mined.
+const SeedHolderPrefix = "seeder@"
+
 // CapGrant is where one lane's positions older than a height end, while the chain tip does not fall:
 // block assembly's restart window starts from it, but no earlier than the cap block (the lanes
 // design, "Job two: block assembly's restart"). It is the grant two before the lane's first grant
@@ -26,7 +31,7 @@ type CapGrant struct {
 	// no position is below, so the lane caps nothing.
 	First uint64
 	// Height is the lowest chain tip the blockchain service recorded on that grant and the lane's
-	// newer ones, or on all of the lane's grants when that grant does not exist.
+	// newer ones, or on all of the lane's grants when that grant does not exist, a seed's grant never among them.
 	Height uint32
 	// HandedAt is the earliest time the blockchain service recorded on the same grants, on the
 	// database's clock.
