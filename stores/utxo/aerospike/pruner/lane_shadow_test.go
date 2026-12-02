@@ -1047,6 +1047,34 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, shallow+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow),
 		"outside a pass a chunk is judged")
+
+	// The budget runs out during the delete batch: the pages were read, the chunk is counted budget.
+	svc.settings.Pruner.SkipDeletions = false
+	svc.startLanePass()
+
+	pageReads := 0
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+			pageReads++
+
+			return nil
+		}
+
+		svc.laneJudgeDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+
+		for _, r := range records {
+			r.BatchRec().ResultCode = types.OK
+		}
+
+		return nil
+	}
+
+	budget = laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"})
+
+	_, _, err = svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+	require.NoError(t, err)
+	require.Equal(t, 1, pageReads, "read before the budget ran out")
+	require.Equal(t, budget+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}))
 }
 
 // TestLaneShadowCountsAFailedDeleteBatchUnjudged: a chunk whose delete batch fails is not judged.

@@ -33,8 +33,9 @@ import (
 //
 // So a long pass stops adding judging between its deletes, no chunk starts judging once
 // laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget.
-// readPages checks the budget too and reads no page once it is spent; a chunk whose budget runs out
-// between its page read and its judging has read its pages and is still counted budget. A chunk that
+// readPages checks the budget too, before it builds the page read, and skips the read if the budget
+// is spent then; a chunk whose budget runs out after that check has read its pages and is still
+// counted budget. A chunk that
 // started judging before the budget ran out finishes. The budget bounds when judging
 // may start, not its CPU: chunks judged at once each spend their own.
 //
