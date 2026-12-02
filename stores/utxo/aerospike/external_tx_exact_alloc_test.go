@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"net/url"
+	"reflect"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -76,35 +80,173 @@ func newFileExternalStore(t *testing.T) *Store {
 	return &Store{logger: ulogger.TestLogger{}, externalStore: externalStore, settings: tSettings}
 }
 
-// allocatedBy returns the bytes the Go heap allocated while fn ran.
+// allocatedBy returns the bytes fn's own allocations came to.
 func allocatedBy(fn func()) uint64 {
-	var before, after runtime.MemStats
+	allocated, _ := heapUsedBy(func() any {
+		fn()
+		return nil
+	})
 
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-
-	fn()
-
-	runtime.ReadMemStats(&after)
-
-	return after.TotalAlloc - before.TotalAlloc
+	return uint64(allocated) //nolint:gosec // a sum of allocation sizes, never negative
 }
 
-// retainedBy returns how much more live heap there is, after GC, while the
-// value fn returns is still held.
+// retainedBy returns how many of the bytes fn allocated are still live, after
+// GC, while the value fn returns is still held.
 func retainedBy(fn func() any) int64 {
-	var before, after runtime.MemStats
+	_, retained := heapUsedBy(fn)
+
+	return retained
+}
+
+// heapUsedBy runs fn and returns, from a heap profile that samples every
+// allocation, the bytes allocated by calls made through fn: in total, and still
+// live after GC while fn's result is held. The global heap counters would also
+// count the other goroutines in the test binary, such as the Aerospike clients
+// earlier tests leave running, which moved these bounds by about 2MB in CI.
+func heapUsedBy(fn func() any) (allocated, retained int64) {
+	checkHeapAttribution()
+
+	return measureHeap(fn)
+}
+
+func measureHeap(fn func() any) (allocated, retained int64) {
+	rate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+
+	defer func() { runtime.MemProfileRate = rate }()
 
 	runtime.GC()
-	runtime.ReadMemStats(&before)
 
-	held := fn()
+	before, cutBefore := heapRecordsThrough(callMeasured)
+
+	held := callForHeapProfile(fn)
 
 	runtime.GC()
-	runtime.ReadMemStats(&after)
+
+	after, cutAfter := heapRecordsThrough(callMeasured)
+
 	runtime.KeepAlive(held)
 
-	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	for stack, record := range cutAfter {
+		if record.AllocBytes > cutBefore[stack].AllocBytes {
+			panic(fmt.Sprintf("the heap profile cut short a stack in the measured code, too deep to attribute: %s", innermostFrames(stack)))
+		}
+	}
+
+	for stack, record := range after {
+		was := before[stack]
+		allocated += record.AllocBytes - was.AllocBytes
+		retained += (record.AllocBytes - record.FreeBytes) - (was.AllocBytes - was.FreeBytes)
+	}
+
+	return allocated, retained
+}
+
+// callMeasured is callForHeapProfile's name in a stack trace.
+var callMeasured = runtime.FuncForPC(reflect.ValueOf(callForHeapProfile).Pointer()).Name()
+
+// checkHeapAttribution panics unless a known allocation made through
+// callForHeapProfile shows up in heapRecordsThrough, so that a measurement that
+// attributes nothing cannot pass a bound.
+var checkHeapAttribution = sync.OnceFunc(func() {
+	const probe = 1 << 20
+
+	_, retained := measureHeap(func() any { return make([]byte, probe) })
+	if retained < probe {
+		panic(fmt.Sprintf("heap profile attributes %d of a %d byte allocation to callForHeapProfile", retained, probe))
+	}
+})
+
+// callForHeapProfile calls fn, so that every allocation fn makes has this frame
+// in its stack and the snapshots heapUsedBy takes around it do not.
+//
+//go:noinline
+func callForHeapProfile(fn func() any) any {
+	return fn()
+}
+
+// measuredCode is the prefix of the functions a measured call runs: this
+// package's and go-bt's.
+var measuredCode = []string{strings.TrimSuffix(callMeasured, ".callForHeapProfile") + ".", "github.com/bsv-blockchain/go-bt/"}
+
+// heapRecordsThrough returns the heap profile's records whose allocation stack
+// passes through the function named fn, summed per stack: the profile keeps one
+// record per stack and allocation size. It returns separately the full-depth
+// stacks that run measured code without showing fn: the profile keeps only a
+// stack's innermost 32 frames, so such a record may belong to fn.
+func heapRecordsThrough(fn string) (through, cut map[[32]uintptr]runtime.MemProfileRecord) {
+	n, _ := runtime.MemProfile(nil, true)
+
+	var records []runtime.MemProfileRecord
+
+	for {
+		records = make([]runtime.MemProfileRecord, n+64)
+
+		var ok bool
+		if n, ok = runtime.MemProfile(records, true); ok {
+			records = records[:n]
+			break
+		}
+	}
+
+	through = make(map[[32]uintptr]runtime.MemProfileRecord)
+	cut = make(map[[32]uintptr]runtime.MemProfileRecord)
+
+	for _, record := range records {
+		var measured, found bool
+
+		frames := runtime.CallersFrames(record.Stack())
+
+		for {
+			frame, more := frames.Next()
+			if frame.Function == fn {
+				found = true
+				break
+			}
+
+			for _, prefix := range measuredCode {
+				measured = measured || strings.HasPrefix(frame.Function, prefix)
+			}
+
+			if !more {
+				break
+			}
+		}
+
+		sums := through
+		if !found {
+			if !measured || record.Stack0[len(record.Stack0)-1] == 0 {
+				continue
+			}
+
+			sums = cut
+		}
+
+		sum := sums[record.Stack0]
+		sum.AllocBytes += record.AllocBytes
+		sum.FreeBytes += record.FreeBytes
+		sums[record.Stack0] = sum
+	}
+
+	return through, cut
+}
+
+// innermostFrames names the first eight functions of stack, innermost first.
+func innermostFrames(stack [32]uintptr) string {
+	var names []string
+
+	frames := runtime.CallersFrames(stack[:])
+
+	for len(names) < 8 {
+		frame, more := frames.Next()
+		names = append(names, frame.Function)
+
+		if !more {
+			break
+		}
+	}
+
+	return strings.Join(names, " <- ")
 }
 
 const mib = 1024 * 1024
