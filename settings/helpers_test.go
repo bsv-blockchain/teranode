@@ -2,7 +2,9 @@ package settings
 
 import (
 	"bytes"
+	"io"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -345,10 +347,13 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 func TestGetBoolRenamed(t *testing.T) {
 	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
 
+	require.Equal(t, io.Writer(os.Stderr), warnOutput, "the deprecation warning goes to stderr unless a test redirects it")
+
 	tests := []struct {
 		name        string
 		newValue    string
 		oldValue    string
+		inContext   bool
 		want        bool
 		wantWarning bool
 	}{
@@ -358,16 +363,35 @@ func TestGetBoolRenamed(t *testing.T) {
 		{name: "both set: new key wins, still a warning", newValue: "true", oldValue: "false", want: true, wantWarning: true},
 		{name: "old key invalid: false, as before the rename", oldValue: "maybe", want: false, wantWarning: true},
 		{name: "new key invalid: false, the old key not consulted", newValue: "maybe", oldValue: "true", want: false, wantWarning: true},
+		{name: "new key under a context only", newValue: "false", inContext: true, want: false},
+		{name: "old key under a context only: still read, with a warning", oldValue: "false", inContext: true, want: false, wantWarning: true},
 	}
+
+	const altContext = "renamedkeytest"
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gocore.Config().Set(newKey, tt.newValue)
-			gocore.Config().Set(oldKey, tt.oldValue)
-			t.Cleanup(func() {
-				gocore.Config().Set(newKey, "")
-				gocore.Config().Set(oldKey, "")
-			})
+			var contexts []string
+
+			if tt.inContext {
+				// gocore caches a configuration per context, so a context value is set on that context's own copy.
+				contexts = []string{altContext}
+
+				for key, value := range map[string]string{newKey: tt.newValue, oldKey: tt.oldValue} {
+					if value != "" {
+						ctxKey := key + "." + altContext
+						gocore.Config(altContext).Set(ctxKey, value)
+						t.Cleanup(func() { gocore.Config(altContext).Unset(ctxKey) })
+					}
+				}
+			} else {
+				gocore.Config().Set(newKey, tt.newValue)
+				gocore.Config().Set(oldKey, tt.oldValue)
+				t.Cleanup(func() {
+					gocore.Config().Set(newKey, "")
+					gocore.Config().Set(oldKey, "")
+				})
+			}
 
 			var warnings bytes.Buffer
 
@@ -375,7 +399,7 @@ func TestGetBoolRenamed(t *testing.T) {
 			warnOutput = &warnings
 			t.Cleanup(func() { warnOutput = previous })
 
-			require.Equal(t, tt.want, NewSettings().BlockValidation.QuickValidateBelowCheckpoint)
+			require.Equal(t, tt.want, NewSettings(contexts...).BlockValidation.QuickValidateBelowCheckpoint)
 
 			if tt.wantWarning {
 				require.Contains(t, warnings.String(), "WARN: setting "+oldKey+" is deprecated")

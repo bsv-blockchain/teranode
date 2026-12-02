@@ -76,6 +76,7 @@ func TestSyncManager_unifiedRoute(t *testing.T) {
 		supporting   bool
 		nilChain     bool
 		noCheckpts   bool
+		nilSettings  bool
 		height       uint32
 		want         bool
 	}{
@@ -89,6 +90,7 @@ func TestSyncManager_unifiedRoute(t *testing.T) {
 		{name: "height 0 fail-closed", height: 0, want: false},
 		{name: "nil chain params", nilChain: true, height: below, want: false},
 		{name: "no checkpoints", noCheckpts: true, height: below, want: false},
+		{name: "nil settings fail closed", nilSettings: true, height: below, want: false},
 	}
 
 	for _, tt := range tests {
@@ -118,6 +120,10 @@ func TestSyncManager_unifiedRoute(t *testing.T) {
 				noCp.Checkpoints = nil
 				sm.chainParams = &noCp
 				sm.settings.ChainCfgParams = &noCp
+			}
+
+			if tt.nilSettings {
+				sm.settings = nil
 			}
 
 			require.Equal(t, tt.want, sm.unifiedRoute(tt.height), "unifiedRoute(%d)", tt.height)
