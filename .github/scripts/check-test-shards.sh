@@ -53,6 +53,9 @@ for wf in "${workflows[@]}"; do
       "make test-pkgs "*)
         p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n'
         runp="$(var TEST_RUN "$run")" skipp="$(var TEST_SKIP "$run")"
+        if [ -n "$runp" ] && [ -n "$skipp" ]; then
+          err "$wf: shard $shard sets both TEST_RUN and TEST_SKIP"
+        fi
         # Checked as written, before "-" stands for an absent filter below. Make expands a $,
         # and a slash would name subtests.
         for pat in "$runp" "$skipp"; do
