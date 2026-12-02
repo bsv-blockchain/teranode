@@ -3,12 +3,10 @@ package blockassembly
 import (
 	"context"
 	"sync"
-	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -20,11 +18,10 @@ import (
 // bitmaps when it seals the subtree, before a mining candidate can list it, and hands them to
 // ownLaneBitmaps, kept in memory by subtree hash (subtreeprocessor/lane_bitmaps.go). The storage
 // worker writes them as the subtree's lane bitmaps file before the subtree file, as subtree
-// validation does for a peer's subtree. When a block it mined is stored, its rows are merged from
-// the kept bitmaps of the block's own subtrees, the candidate that was cut, never from the pool,
-// which by then also holds transactions that arrived after the cut. Nothing reads the rows yet, so
-// nothing here can stop a block or a transaction: a transaction without a position is counted and
-// mined, and a subtree without bitmaps means the block is stored without rows.
+// validation does for a peer's subtree. Block validation's mined step builds a mined block's rows
+// from those files, as for any other block. Nothing reads the rows yet, so nothing here can stop a
+// block or a transaction: a transaction without a position is counted and mined, and a subtree
+// stored without its file has the file written again by the mined step from its records.
 
 // laneBitmapsService labels the transactions block assembly leaves out of a subtree's lane
 // bitmaps (teranode_lane_txs_without_position_total).
@@ -346,76 +343,4 @@ func (ba *BlockAssembly) keepCandidateLaneBitmaps(subtrees []*subtreepkg.Subtree
 	}
 
 	ba.ownLaneBitmaps.list(roots, ba.blockAssembler.utxoStore.GetBlockHeight())
-}
-
-// ownLaneRows builds the lane map rows of block, a block this node mined, from the kept lane
-// bitmaps of its subtrees, or returns nil when lanes are off or the rows cannot be built, which is
-// counted and logged.
-//
-// The subtree processor keeps a subtree's bitmaps before a mining candidate can list it, so nothing
-// waits here: a subtree of the block with none kept counts as absent in
-// teranode_lane_missing_bitmaps_total, and the block is stored without rows.
-func (ba *BlockAssembly) ownLaneRows(ctx context.Context, block *model.Block) []lane.MapRow {
-	if !ba.keepsLanePositions() || len(block.Subtrees) == 0 {
-		return nil
-	}
-
-	start := time.Now()
-
-	bitmaps := make([]lane.LaneBitmaps, len(block.Subtrees))
-	absent := 0
-
-	for i, root := range block.Subtrees {
-		lanes, kept := ba.ownLaneBitmaps.lookup(*root)
-		if !kept {
-			absent++
-			continue
-		}
-
-		bitmaps[i] = lanes
-	}
-
-	if absent > 0 {
-		lane.CountMissingBitmaps(lane.BlockOwn, lane.MissingBitmapsAbsent, absent)
-		ba.logger.Warnf("[ownLaneRows][%s] storing the block without lane rows: of its %d subtrees, %d have no lane bitmaps kept", block.Hash().String(), len(block.Subtrees), absent)
-
-		return nil
-	}
-
-	rows, err := lane.BuildBlockRows(bitmaps)
-	if err != nil {
-		lane.CountRowInsertFailure(lane.BlockOwn)
-		ba.logger.Warnf("[ownLaneRows][%s] storing the block without lane rows, which could not be built: %v", block.Hash().String(), err)
-
-		return nil
-	}
-
-	lane.ObserveGate(lane.BlockOwn, lane.GateStageBuild, time.Since(start))
-	lane.ObserveBlockRows(lane.BlockOwn, rows)
-	ba.checkOwnLaneRowCount(block, rows.Members)
-
-	return rows.Rows
-}
-
-// checkOwnLaneRowCount compares the members of a block's rows with its transactions less the
-// coinbase, and counts and logs a difference. The coinbase does take a position when its outputs
-// are created, but it is not in the bitmaps: a stored subtree holds its placeholder. A transaction
-// that reached block assembly without a position is one fewer member.
-func (ba *BlockAssembly) checkOwnLaneRowCount(block *model.Block, members uint64) {
-	var want uint64
-	if block.TransactionCount > 0 {
-		want = block.TransactionCount - 1
-	}
-
-	if members == want {
-		return
-	}
-
-	direction := lane.MismatchFewer
-	if members > want {
-		direction = lane.MismatchMore
-	}
-
-	lane.CountRowMismatch(lane.BlockOwn, direction)
-	ba.logger.Warnf("[ownLaneRows][%s] lane rows hold %d members, the block has %d transactions besides its coinbase", block.Hash().String(), members, want)
 }

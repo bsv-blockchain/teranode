@@ -1343,24 +1343,11 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
 
-	// The block's lane map rows, at utxostore_laneMigration shadow. They are measured, never
-	// acted on, so rows that do not even parse are dropped and the block is stored without them.
-	if len(request.LaneMapRows) > 0 {
-		laneBlock := lane.BlockPeer
-		if request.LaneMapRowsOwnBlock {
-			laneBlock = lane.BlockOwn
-		}
-
-		switch laneRows, laneErr := laneMapRowsFromProto(request.LaneMapRows); {
-		case laneErr != nil:
-			lane.CountRowInsertFailure(laneBlock)
-			b.logger.Warnf("[Blockchain][AddBlock][%s] dropping its lane map rows: %v", header.Hash().String(), laneErr)
-		case request.LaneMapRowsOwnBlock:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-		default:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithLaneMapRows(laneRows))
-		}
-	}
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {
@@ -1656,8 +1643,8 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 	return &blockchain_api.AssignBlockIDResponse{BlockId: id}, nil
 }
 
-// maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// maxLaneHolderBytes is the longest holder name a hand-out accepts. A hand-out keeps its holder in
+// lane_handout unless a handover replaces it untaken, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
@@ -1689,11 +1676,11 @@ func (b *Blockchain) RenewLaneLease(ctx context.Context, req *blockchain_api.Ren
 	}
 
 	res, err := renewLaneLease(ctx, b.store, b.settings, lane.Renewal{
-		Lease:     id,
-		Lane:      l,
-		Rate:      req.GetRate(),
-		WantGrant: req.GetWantGrant(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Lease:       id,
+		Lane:        l,
+		Rate:        req.GetRate(),
+		WantGrant:   req.GetWantGrant(),
+		CurrentLast: req.GetCurrentLast(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1718,7 +1705,7 @@ func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.R
 		Lease:     id,
 		Lane:      l,
 		LastTaken: req.GetLastTaken(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Handover:  req.GetHandover(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1742,8 +1729,33 @@ func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.Get
 	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
 }
 
-// GetLaneCapGrants returns, for each lane with one, the first grant handed out at or above a
-// height, for block assembly's restart dry run.
+// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only.
+func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, err := chainhash.NewHash(req.GetBlockHash())
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane map rows block hash", err))
+	}
+
+	rows, err := laneMapRowsFromProto(req.GetRows())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
+// block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),
@@ -1829,7 +1841,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		Lane:          r.Lane,
 		Rate:          r.Rate,
 		WantGrant:     r.WantGrant,
-		Settles:       r.Settles,
+		CurrentLast:   r.CurrentLast,
 		GrantMin:      tSettings.BlockChain.LaneGrantMin,
 		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
 	}
@@ -1843,12 +1855,13 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		req.Height = meta.Height
 	}
 
-	g, granted, closed, err := store.RenewLaneLease(ctx, req)
+	g, granted, recorded, closed, err := store.RenewLaneLease(ctx, req)
 	if err != nil {
 		return lane.RenewResult{}, err
 	}
 
-	if granted {
+	// A grant repeated after a lost reply writes no row, so it is not counted again.
+	if recorded {
 		prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
 	}
 
@@ -1858,7 +1871,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
 	initPrometheusMetrics()
 
-	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Settles: r.Settles})
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
 	if err != nil {
 		return false, err
 	}

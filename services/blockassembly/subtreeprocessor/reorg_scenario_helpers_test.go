@@ -150,6 +150,10 @@ type reorgScenarioConfig struct {
 	// creates no raw D1 records. The reorgscale suite sets it to time the processor's phases; the
 	// marks are measured on their own against Aerospike.
 	skipStoreMarks bool
+
+	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
+	// difference unless it is set, and a success as one when it is.
+	expectErr bool
 }
 
 type reorgScenario struct {
@@ -1049,6 +1053,8 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
 	listenerDone := make(chan struct{})
 
+	// The listener acknowledges each request without storing the subtree, so store_wait is a
+	// channel round trip here, not production's subtree writes (see storeSubtreeData).
 	go func() {
 		defer close(listenerDone)
 
