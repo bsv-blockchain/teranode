@@ -122,6 +122,11 @@ type listLaneFakeStore struct {
 	take     []uint64
 	real     map[chainhash.Hash]uint64
 	existing map[chainhash.Hash]bool
+	// What a listLaneReadingFake reads back for a stored record: its copy, a failed read, or a
+	// record it cannot read.
+	storedCopies map[chainhash.Hash][]uint64
+	readErr      error
+	unreadable   bool
 
 	mu        sync.Mutex
 	created   map[chainhash.Hash]*CreateOptions
@@ -316,13 +321,10 @@ func (s *optionRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.T
 	return s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, blockHeight, opts...)
 }
 
-// listLaneReadingFake is listLaneFakeStore with the read of a list's stored records: each one's own
-// position from real, and its copy from copies.
+// listLaneReadingFake is listLaneFakeStore with the read of a list's stored records, which answers
+// from the fixture's storedCopies, readErr and unreadable.
 type listLaneReadingFake struct {
 	*listLaneFakeStore
-	copies     map[chainhash.Hash][]uint64
-	readErr    error
-	unreadable bool
 }
 
 func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash.Hash) ([]StoredListLanes, error) {
@@ -332,7 +334,7 @@ func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash
 
 	stored := make([]StoredListLanes, len(txids))
 	for i, h := range txids {
-		stored[i] = StoredListLanes{Own: s.real[h], Parents: s.copies[h], Read: !s.unreadable}
+		stored[i] = StoredListLanes{Own: s.real[h], Parents: s.storedCopies[h], Read: !s.unreadable}
 	}
 
 	return stored, nil
@@ -369,12 +371,10 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 				real[*parent.TxIDChainHash()] = lane.Pack(4, 1)
 			}
 
-			store := &listLaneReadingFake{
-				listLaneFakeStore: newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child),
-				copies:            map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored},
-				readErr:           tc.readErr,
-				unreadable:        tc.unreadable,
-			}
+			fixture := newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child)
+			fixture.storedCopies = map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored}
+			fixture.readErr, fixture.unreadable = tc.readErr, tc.unreadable
+			store := &listLaneReadingFake{listLaneFakeStore: fixture}
 
 			failedBefore := testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))
 

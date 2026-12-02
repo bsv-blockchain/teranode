@@ -120,8 +120,8 @@ func (s *Store) deadlineBatchPolicy(ctx context.Context) (*aerospike.BatchPolicy
 
 // ReadListLanes implements utxo.ListLaneReader: one batch read of the master record of each of txids
 // for its own lane position and its copy of its parents' positions, under ctx's deadline. A record
-// that is missing or cannot be read comes back with Read false; a copy that does not decode comes
-// back nil, so a repair rewrites it.
+// that is missing or cannot be read comes back with Read false. A copy that does not decode comes
+// back nil: a repair rewrites it only when the child's spends answer every parent's position.
 func (s *Store) ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]utxo.StoredListLanes, error) {
 	stored := make([]utxo.StoredListLanes, len(txids))
 	if len(txids) == 0 {

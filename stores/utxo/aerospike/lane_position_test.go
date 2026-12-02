@@ -857,6 +857,38 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	copied, ok = recordBin(t, client, store, child2, 0, fields.ParentLanePositions)
 	require.True(t, ok)
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(202, 3)))}, copied, "repaired to the parent's real position")
+
+	// When the stored child's parent holds no position, its spends answer none, and the copy an
+	// earlier attempt wrote is removed.
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 6), lane.Pack(202, 7), lane.Pack(202, 8), lane.Pack(202, 10), lane.Pack(202, 11), lane.Pack(202, 12)))
+
+	grandparent3 := laneParent(t, 9, 1)
+	_, _, err = store.SpendAndCreate(ctx, grandparent3, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	parent3 := laneChild(t, grandparent3, 0)
+	require.NoError(t, parent3.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+	_, err = store.Create(ctx, parent3, 100)
+	require.NoError(t, err)
+
+	// The parent stands for a record written before lane positions: its position bin is removed.
+	parentKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parent3.TxIDChainHash(), 0))
+	require.NoError(t, err)
+	require.NoError(t, client.PutBins(nil, parentKey, aerospike.NewBin(fields.LanePosition.String(), nil)))
+
+	child3 := laneChild(t, parent3, 1)
+	_, err = store.Create(ctx, child3, 100, utxo.WithLanePosition(lane.Pack(202, 19)), utxo.WithParentLanePositions([]uint64{lane.Pack(202, 98)}))
+	require.NoError(t, err)
+
+	_, ok = recordBin(t, client, store, parent3, 0, fields.LanePosition)
+	require.False(t, ok, "the parent is stored without a position")
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{parent3, child3}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxExisted, results[1].Status)
+
+	_, ok = recordBin(t, client, store, child3, 0, fields.ParentLanePositions)
+	require.False(t, ok, "a copy nothing confirms is removed")
 }
 
 // A spend that carries a spender position answers the spent record's own position, fresh, repeated,
