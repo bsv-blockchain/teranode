@@ -31,13 +31,12 @@ import (
 // (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
 // judged again.
 //
-// So a long pass stops adding judging between its deletes, no chunk starts judging once
-// laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget.
-// readPages checks the budget too, before it builds the page read, and skips the read if the budget
-// is spent then; a chunk whose budget runs out after that check is still counted budget, whether its
-// page read ran, was skipped as stale or failed. A chunk that
-// started judging before the budget ran out finishes. The budget bounds when judging
-// may start, not its CPU: chunks judged at once each spend their own.
+// So a long pass stops adding judging between its deletes, the budget laneJudgePassBudget runs from
+// the pass's start and is checked twice per chunk. readPages checks it before it builds the page read
+// and skips the read if it is spent. run checks it after a successful delete batch and, if it is
+// spent, counts the chunk's records unjudged budget, whatever became of the page read. A chunk past
+// run's check finishes. The budget bounds when judging may start, not its CPU: chunks judged at once
+// each spend their own.
 //
 // A page today deletes whose master the chunk does not hold is
 // counted unjudged page_without_master; a page's key hashes apart from its master's, so the master is
