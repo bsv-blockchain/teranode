@@ -48,6 +48,7 @@ shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x
 shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
 WANT_MSG='sets both TEST_RUN and TEST_SKIP' shard_case "one shard runs and skips the same tests" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS=stores/utxo/aerospike TEST_RUN="^TestFreezeUTXOsBasic" TEST_SKIP="^TestFreezeUTXOsBasic" #' "$pr" "$main"
 WANT_MSG='which matches none of its tests' shard_case "split pattern matching none of the package's tests" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestNoSuchTest"#g' "$pr" "$main"
+WANT_MSG='which matches none of its tests' shard_case "split pattern matching only TestMain, which is no test" 1 's#(TEST_RUN|TEST_SKIP)="[^"]*"#\1="^TestMain"#g' "$pr" "$main"
 WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
 WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Model' EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \

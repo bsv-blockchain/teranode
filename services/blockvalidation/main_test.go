@@ -8,36 +8,82 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	testutil "github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
-// TestMain stops the containers the tests share, and fails the run if it cannot. CI turns off
-// the testcontainers reaper, so nothing else would remove them when this process exits.
+// TestMain stops the containers the tests share. CI turns off the testcontainers reaper, so
+// nothing else would remove them when this process exits.
 func TestMain(m *testing.M) {
-	code := m.Run()
+	os.Exit(stopSharedContainers(m.Run(), []sharedContainerStop{
+		{name: "postgres", stop: tpostgres.TerminateSharedContainer},
+		{name: "aerospike", stop: func() error {
+			if sharedAerospike.cleanup == nil {
+				return nil
+			}
 
-	failed := func(what string, err error) {
-		fmt.Fprintf(os.Stderr, "terminate shared %s container: %v\n", what, err)
+			return sharedAerospike.cleanup()
+		}},
+	}))
+}
 
-		if code == 0 {
-			code = 1
+type sharedContainerStop struct {
+	name string
+	stop func() error
+}
+
+// stopSharedContainers stops every container and returns the exit code for a run that ended with
+// code: 1 if a passing run could not stop one, so a leaked container fails the job.
+func stopSharedContainers(code int, stops []sharedContainerStop) int {
+	for _, s := range stops {
+		if err := s.stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "terminate shared %s container: %v\n", s.name, err)
+
+			if code == 0 {
+				code = 1
+			}
 		}
 	}
 
-	if err := tpostgres.TerminateSharedContainer(); err != nil {
-		failed("postgres", err)
-	}
+	return code
+}
 
-	if sharedAerospike.cleanup != nil {
-		if err := sharedAerospike.cleanup(); err != nil {
-			failed("aerospike", err)
-		}
-	}
+func TestStopSharedContainers(t *testing.T) {
+	ok := func() error { return nil }
+	broken := func() error { return errors.NewError("terminate failed") }
 
-	os.Exit(code)
+	for _, tc := range []struct {
+		name      string
+		code      int
+		postgres  func() error
+		aerospike func() error
+		wantCode  int
+	}{
+		{name: "both stop", code: 0, postgres: ok, aerospike: ok, wantCode: 0},
+		{name: "postgres fails", code: 0, postgres: broken, aerospike: ok, wantCode: 1},
+		{name: "aerospike fails", code: 0, postgres: ok, aerospike: broken, wantCode: 1},
+		{name: "failed run keeps its code", code: 2, postgres: broken, aerospike: broken, wantCode: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stopped []string
+
+			stop := func(name string, fn func() error) sharedContainerStop {
+				return sharedContainerStop{name: name, stop: func() error {
+					stopped = append(stopped, name)
+					return fn()
+				}}
+			}
+
+			code := stopSharedContainers(tc.code, []sharedContainerStop{
+				stop("postgres", tc.postgres), stop("aerospike", tc.aerospike),
+			})
+			require.Equal(t, tc.wantCode, code)
+			require.Equal(t, []string{"postgres", "aerospike"}, stopped, "every container is stopped, even after one fails")
+		})
+	}
 }
 
 // sharedAerospike is the one Aerospike container the package's tests share, started by the first
