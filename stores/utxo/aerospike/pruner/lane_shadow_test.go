@@ -1118,10 +1118,17 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 }
 
 // TestLaneShadowCountsThePageKeyBuildAsTheRulesTime: readPages's scan and page keys are the lane
-// rule's work, so they count in teranode_lane_pruner_judge_seconds_total.
+// rule's work, so they count in teranode_lane_pruner_judge_seconds_total; the page read's wait does not.
 func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 	svc := laneShadowTestService(t)
-	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return nil }
+
+	const readWait = 200 * time.Millisecond
+
+	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
+		time.Sleep(readWait)
+
+		return nil
+	}
 
 	lanes := svc.newLaneShadow(pagedMasterChunk(t, svc))
 	before := lanes.judge.Elapsed()
@@ -1129,6 +1136,7 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 	lanes.readPages()
 
 	require.Greater(t, lanes.judge.Elapsed(), before)
+	require.Less(t, lanes.judge.Elapsed()-before, readWait, "the page read's wait is not the rule's time")
 	lanes.abandon()
 }
 
