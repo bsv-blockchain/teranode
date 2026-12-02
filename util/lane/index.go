@@ -792,7 +792,8 @@ func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
 // by quick validation and our own blocks before block assembly writes rows. A position no row takes
 // may be in one of them, so a reader cannot call it unmined. A block of only its coinbase loaded
 // without RowsPending is not counted: one from before the coinbase lane has no row to be missing,
-// since no row then listed a coinbase. One loaded with RowsPending is, until its row is read.
+// since no row then listed a coinbase. One loaded with RowsPending and no rows is, until FillRows
+// gives its row.
 func (s *IndexSnapshot) MainBlocksWithoutRows() int { return s.mainNoRows }
 
 // Folded reports whether block id's rows were folded into the floors and left memory.
