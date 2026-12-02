@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/mocklogger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -47,7 +48,12 @@ func Test_txMetaCache_GetMeta(t *testing.T) {
 	t.Run("test empty", func(t *testing.T) {
 		ctx := context.Background()
 
-		c, _ := NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, utxoStore, Unallocated)
+		logger := mocklogger.NewTestLogger()
+		c, _ := NewTxMetaCache(ctx, settings.NewSettings(), logger, utxoStore, Unallocated)
+		// The cache config line goes to the caller's logger, so a silenced caller keeps it off
+		// stdout, where it split benchmark result lines.
+		logger.AssertNumberOfCalls(t, "Infof", 1)
+
 		metaGet := &meta.Data{}
 		err := c.GetMeta(ctx, &chainhash.Hash{}, metaGet)
 		require.Error(t, err)

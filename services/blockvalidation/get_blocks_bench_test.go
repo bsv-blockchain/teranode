@@ -366,6 +366,9 @@ func benchmarkCatchupPrefetchCell(b *testing.B, fixtures []benchPrefetchBlock, b
 		elapsed       time.Duration
 	)
 
+	// One per cell: no fixture block is ever stored, so the chain stays empty across iterations.
+	blockValidation := newBenchPrefetchBlockValidation(b, test.CreateBaseTestSettings(b))
+
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
@@ -412,7 +415,7 @@ func benchmarkCatchupPrefetchCell(b *testing.B, fixtures []benchPrefetchBlock, b
 			subtreeStore:    store,
 			stats:           gocore.NewStat("bench-catchup-prefetch"),
 			adaptiveFetch:   af,
-			blockValidation: newBenchPrefetchBlockValidation(b, tSettings),
+			blockValidation: blockValidation,
 		}
 		server.fetchSubtreeDataForBlockFn = server.fetchSubtreeDataForBlock
 
@@ -506,6 +509,8 @@ func newBenchPrefetchBlockValidation(b *testing.B, tSettings *settings.Settings)
 	if err != nil {
 		b.Fatalf("failed to create blockchain store: %v", err)
 	}
+
+	b.Cleanup(func() { _ = chainStore.Close(context.Background()) })
 
 	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
 	if err != nil {
@@ -606,9 +611,11 @@ func BenchmarkCatchupSubtreeDataPrefetchLatency(b *testing.B) {
 		b.Run("latency="+latency.String(), func(b *testing.B) {
 			var off, on time.Duration
 
+			blockValidation := newBenchPrefetchBlockValidation(b, test.CreateBaseTestSettings(b))
+
 			for i := 0; i < b.N; i++ {
-				off += runBenchLatencyCell(b, fixture, 0, latency)
-				on += runBenchLatencyCell(b, fixture, budgetBytes, latency)
+				off += runBenchLatencyCell(b, fixture, blockValidation, 0, latency)
+				on += runBenchLatencyCell(b, fixture, blockValidation, budgetBytes, latency)
 			}
 
 			b.ReportMetric(off.Seconds()*1000/float64(b.N), "ms_budget_off")
@@ -693,8 +700,8 @@ func benchLatencyResponder(body []byte, latency time.Duration) httpmock.Responde
 // runBenchLatencyCell runs the one block through the real catch-up worker once and returns the
 // wall clock it took. Both /subtree and /subtree_data sleep: a block parsing its subtrees one
 // at a time pays both round trips per subtree.
-func runBenchLatencyCell(b *testing.B, fixture benchPrefetchBlock, budgetBytes int64,
-	latency time.Duration) time.Duration {
+func runBenchLatencyCell(b *testing.B, fixture benchPrefetchBlock, blockValidation *BlockValidation,
+	budgetBytes int64, latency time.Duration) time.Duration {
 	b.Helper()
 
 	b.StopTimer()
@@ -746,7 +753,7 @@ func runBenchLatencyCell(b *testing.B, fixture benchPrefetchBlock, budgetBytes i
 		subtreeStore:    store,
 		stats:           gocore.NewStat("bench-catchup-prefetch-latency"),
 		adaptiveFetch:   af,
-		blockValidation: newBenchPrefetchBlockValidation(b, tSettings),
+		blockValidation: blockValidation,
 	}
 	server.fetchSubtreeDataForBlockFn = server.fetchSubtreeDataForBlock
 
