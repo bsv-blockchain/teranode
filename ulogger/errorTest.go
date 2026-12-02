@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync"
 	"sync/atomic"
 )
 
@@ -21,20 +22,27 @@ type ErrorTestLogger struct {
 	t                TestingT
 	skipCancelOnFail atomic.Bool
 	cancelFn         func()
-	shutdown         atomic.Bool // Prevents logging after test cleanup
+	shutdown         atomic.Bool  // Prevents logging after test cleanup
+	logging          sync.RWMutex // Held for reading across each use of t, for writing by Shutdown
 }
 
+// NewErrorTestLogger returns a logger that writes errors through t.Logf. When t can register a
+// cleanup, the logger shuts down in it: a goroutine the test leaves running then cannot reach t
+// after the test ends, which the race detector reports against the testing package.
 func NewErrorTestLogger(t TestingT, cancelFn ...func()) *ErrorTestLogger {
-	if len(cancelFn) == 0 {
-		return &ErrorTestLogger{
-			t: t,
-		}
+	l := &ErrorTestLogger{
+		t: t,
 	}
 
-	return &ErrorTestLogger{
-		t:        t,
-		cancelFn: cancelFn[0],
+	if len(cancelFn) > 0 {
+		l.cancelFn = cancelFn[0]
 	}
+
+	if c, ok := t.(interface{ Cleanup(func()) }); ok {
+		c.Cleanup(l.Shutdown)
+	}
+
+	return l
 }
 
 func (l *ErrorTestLogger) SetCancelFn(cancelFn func()) {
@@ -52,9 +60,12 @@ func (l *ErrorTestLogger) SkipCancelOnFail(skip bool) {
 	l.skipCancelOnFail.Store(skip)
 }
 
-// Shutdown marks the logger as shutdown, preventing further access to testing.T
-// This should be called before test cleanup to avoid race conditions
+// Shutdown marks the logger as shutdown, preventing further access to testing.T. It waits for a
+// log in progress, so no use of t follows its return.
 func (l *ErrorTestLogger) Shutdown() {
+	l.logging.Lock()
+	defer l.logging.Unlock()
+
 	l.shutdown.Store(true)
 }
 
@@ -93,6 +104,9 @@ func (l *ErrorTestLogger) Warnf(format string, args ...interface{}) {
 }
 
 func (l *ErrorTestLogger) Errorf(format string, args ...interface{}) {
+	l.logging.RLock()
+	defer l.logging.RUnlock()
+
 	// Don't access testing.T if logger is shutdown (test is cleaning up)
 	if l.shutdown.Load() {
 		return
@@ -120,6 +134,9 @@ func (l *ErrorTestLogger) Errorf(format string, args ...interface{}) {
 }
 
 func (l *ErrorTestLogger) Fatalf(format string, args ...interface{}) {
+	l.logging.RLock()
+	defer l.logging.RUnlock()
+
 	// Don't access testing.T if logger is shutdown (test is cleaning up)
 	if l.shutdown.Load() {
 		return
