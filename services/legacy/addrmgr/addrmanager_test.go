@@ -398,7 +398,17 @@ func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
 				n.Good(na)
 			}
 
-			for round := 1; round <= 20; round++ {
+			// A strictly newer timestamp each time is what makes updateAddress swap ka.na.
+			minutes := 0
+			refresh := func() {
+				minutes++
+				refreshed := *na
+				refreshed.Timestamp = na.Timestamp.Add(time.Duration(minutes) * time.Minute)
+				n.AddAddresses([]*wire.NetAddress{&refreshed}, src)
+				n.Attempt(&refreshed, true)
+			}
+
+			for round := 0; round < 20; round++ {
 				ka := n.GetAddress()
 				require.NotNil(t, ka)
 				require.Equal(t, tc.tried, addrmgr.TstKnownAddressTried(ka))
@@ -409,12 +419,7 @@ func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
 				go func() {
 					defer close(updated)
 					<-handedOut
-
-					// A strictly newer timestamp is what makes updateAddress swap ka.na.
-					refreshed := *na
-					refreshed.Timestamp = na.Timestamp.Add(time.Duration(round) * time.Minute)
-					n.AddAddresses([]*wire.NetAddress{&refreshed}, src)
-					n.Attempt(&refreshed, true)
+					refresh()
 				}()
 
 				close(handedOut)
@@ -425,6 +430,24 @@ func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
 
 				<-updated
 			}
+
+			// Writers running while GetAddress itself runs, so a copy made after the
+			// lock is released is caught as well as a live entry handed out.
+			writing := make(chan struct{})
+
+			go func() {
+				defer close(writing)
+
+				for i := 0; i < 2000; i++ {
+					refresh()
+				}
+			}()
+
+			for i := 0; i < 2000; i++ {
+				require.NotNil(t, n.GetAddress())
+			}
+
+			<-writing
 		})
 	}
 }
