@@ -3,6 +3,7 @@ package pruner
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -354,7 +355,7 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 
 // TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter: at shadow the query adds the lane bins and
 // not the utxos bin, a paged master's page is read, once, before the delete batch, and the lane rule
-// judges only after the delete batch, so the batch never waits on it.
+// judges only after the delete batch, so the batch waits on nothing but the page read.
 func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	installLaneIndex(t, laneIndexForTests(t))
 
@@ -441,6 +442,54 @@ func TestLaneShadowUnreadPage(t *testing.T) {
 	_, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
 	require.NoError(t, err)
 	require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
+}
+
+// TestLaneShadowNamesAPageSpenderByItsTransactionOutput: a spender on page 1 is named by the
+// transaction's output index, past the master's utxoBatchSize outputs, in the disagreement log.
+func TestLaneShadowNamesAPageSpenderByItsTransactionOutput(t *testing.T) {
+	log := &laneWarnLogger{}
+	lanereader.InstallIndex(log, laneIndexForTests(t), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	svc := newTestService(t)
+	svc.fieldConflicting = fields.Conflicting.String()
+	svc.laneRetention = 288
+
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		for _, r := range records {
+			if read, ok := r.(*aerospike.BatchRead); ok {
+				read.Record = &aerospike.Record{Key: read.Key, Bins: aerospike.BinMap{
+					fields.SpentUtxos.String():            1,
+					fields.SpendingLanePositions.String(): slotPositions(lane.None, laneUnmined),
+				}}
+			}
+		}
+
+		return nil
+	}
+
+	chunk := pagedMasterChunk(t, svc)
+	chunk[0].Record.Bins[fields.SpentUtxos.String()] = 0
+	delete(chunk[0].Record.Bins, fields.SpendingLanePositions.String())
+
+	_, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
+	require.NoError(t, err)
+	require.NotEmpty(t, log.warns)
+	require.Contains(t, log.warns[len(log.warns)-1], fmt.Sprintf("decided by spender output %d at lane 9 position 99", svc.utxoBatchSize+1))
+}
+
+// laneWarnLogger keeps the lane reader's warnings.
+type laneWarnLogger struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	warns []string
+}
+
+func (l *laneWarnLogger) Warnf(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.warns = append(l.warns, fmt.Sprintf(format, args...))
 }
 
 // appendSlotSpendersFromUtxos is the rule's spender gather before it stopped reading the utxos bin,

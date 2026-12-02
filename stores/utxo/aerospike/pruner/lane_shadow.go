@@ -19,9 +19,9 @@ import (
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
 // defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
-// records after that delete batch, so the batch never waits on the rule. Only a paged parent's pages
-// are read before it, since the batch deletes them with their master. Nothing acts on the lane rule's
-// answer; it is counted beside today's decision.
+// records after that delete batch. The batch waits only for a paged parent's pages, read before it
+// within lanePageReadTimeout, since the batch deletes them with their master. Nothing acts on the
+// lane rule's answer; it is counted beside today's decision.
 //
 // One verdict per transaction. A master record is judged with every page's slots: its own lanePos
 // bin is the parent's position, and each spendLanePos entry, on the master or the page holding the
@@ -31,10 +31,10 @@ import (
 // (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
 // judged again.
 //
-// The judging must not slow the deletes, so a pass spends at most laneJudgePassBudget judging, from
-// its start: past it, a chunk's records are counted unjudged budget and its pages are not read. The
-// budget bounds the pass's wall time spent judging, not its CPU: chunks judged at once each spend
-// their own. A page today deletes whose master the chunk does not hold is
+// So the judging cannot hold a long pass's deletes, no chunk starts judging once laneJudgePassBudget
+// has passed since the pass started: its records are counted unjudged budget and its pages are not
+// read. A chunk that started before then finishes. The budget bounds when judging may start, not
+// its CPU: chunks judged at once each spend their own. A page today deletes whose master the chunk does not hold is
 // counted unjudged page_without_master; a page's key hashes apart from its master's, so the master is
 // often in another chunk and judged there, which makes that count an upper bound. A page
 // another worker has already deleted makes the master cannot_judge spender_unread. Outside defensive
