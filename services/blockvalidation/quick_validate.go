@@ -3029,8 +3029,9 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 	// Quick validation creates no record for these transactions, so they have no lane position from
 	// it (full validation may have stored one earlier; a spend it already made is repeated here,
-	// and a repeat writes nothing to the slot). At shadow their spends write the checkpoint marker into each
-	// parent's slot instead. Quick validation takes only blocks of a
+	// and a repeat writes nothing to the slot). At shadow their spends send the checkpoint marker,
+	// which the Lua and native routes write into each parent's slot; the expression route, like
+	// every spend it makes, writes no slot, so its slots stay empty. Quick validation takes only blocks of a
 	// header chain proven against a hardcoded checkpoint (catchup's verifyCheckpointsAgainstHeaders,
 	// legacy sync's header proof), so a block at or below the highest checkpoint here is an ancestor
 	// of it and cannot be reorged, and the pruner's lane rule can take the spender as settled. An

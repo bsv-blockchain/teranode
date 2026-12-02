@@ -694,6 +694,14 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
 	require.True(t, ok, "a list at the bound is kept")
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(9, 3))), int(lane.ToSigned(lane.Pack(9, 4)))}, v)
+
+	// So is a repair at the bound.
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*atBound.TxIDChainHash()},
+		[][]uint64{{lane.Pack(9, 5), lane.Pack(9, 6)}}, nil))
+
+	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(9, 5))), int(lane.ToSigned(lane.Pack(9, 6)))}, v, "a repair at the bound is written")
 }
 
 // Through SpendAndCreate, the route the validator takes, a store with a position source spends with
