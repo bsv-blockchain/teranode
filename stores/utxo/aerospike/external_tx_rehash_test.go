@@ -473,7 +473,7 @@ func TestGetOutpointsFromExternalStoreNeverCachesMismatch(t *testing.T) {
 		logger:                 ulogger.TestLogger{},
 		settings:               tSettings,
 		externalStore:          memory.New(),
-		externalOutpointsCache: util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, 128),
+		externalOutpointsCache: util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, 128),
 	}
 	t.Cleanup(s.externalOutpointsCache.Stop)
 
