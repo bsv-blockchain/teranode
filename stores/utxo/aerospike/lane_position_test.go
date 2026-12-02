@@ -663,6 +663,13 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	require.Equal(t, notCarried+1, laneParentRecordsCounted(t, "no"), "the parents count as not carried")
 	require.Equal(t, carried, laneParentRecordsCounted(t, "yes"))
 
+	// A repair of the same list is left off too.
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()},
+		[][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}, nil))
+
+	_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+	require.False(t, ok, "the repair wrote no list")
+
 	// A list exactly at the bound is written whole.
 	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(2))
 

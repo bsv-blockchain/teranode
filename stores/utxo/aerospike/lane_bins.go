@@ -312,6 +312,12 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 			writePolicy.FilterExpression = heldParentLanePositions(held[i])
 		}
 
+		// A copy too long for the record is not written, as a create leaves it off (validParentLanes).
+		if len(parents[i]) > maxParentLanePositions {
+			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
+			continue
+		}
+
 		bin, err := repairParentLanePositionsBin(parents[i])
 		if err != nil {
 			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
