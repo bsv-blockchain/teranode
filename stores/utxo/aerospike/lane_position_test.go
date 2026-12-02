@@ -153,6 +153,60 @@ func TestLanePositionBin(t *testing.T) {
 		require.Equal(t, position, got.LanePosition)
 	})
 
+	// A create that failed part way leaves its records for the next attempt, which takes a fresh
+	// position. A page must never hold a position other than its master's.
+	recordKey := func(t *testing.T, tx *bt.Tx, recordIdx uint32) *aerospike.Key {
+		t.Helper()
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+		require.NoError(t, err)
+
+		return key
+	}
+
+	retryPosition := lane.Pack(200, 54321)
+
+	t.Run("a retry that finds the master stored leaves the page it writes without a position", func(t *testing.T) {
+		tx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+
+		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		_, err = client.Delete(nil, recordKey(t, tx, 1))
+		require.NoError(t, err)
+
+		_, err = store.Create(ctx, tx, 100, utxo.WithLanePosition(retryPosition))
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		v, ok := rawBin(t, tx, 0)
+		require.True(t, ok)
+		require.Equal(t, int(lane.ToSigned(position)), v, "the master keeps the first attempt's position")
+
+		_, ok = rawBin(t, tx, 1)
+		require.False(t, ok, "the retry does not know the master's position, so its page holds none")
+	})
+
+	t.Run("a retry that writes the master gives a page an earlier attempt left its position", func(t *testing.T) {
+		tx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+
+		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		// The earlier attempt wrote the page and failed on the master, so the page is still creating.
+		_, err = client.Delete(nil, recordKey(t, tx, 0))
+		require.NoError(t, err)
+		require.NoError(t, client.PutBins(nil, recordKey(t, tx, 1), aerospike.NewBin(fields.Creating.String(), true)))
+
+		_, err = store.Create(ctx, tx, 100, utxo.WithLanePosition(retryPosition))
+		require.NoError(t, err)
+
+		for _, recordIdx := range []uint32{0, 1} {
+			v, ok := rawBin(t, tx, recordIdx)
+			require.True(t, ok)
+			require.Equal(t, int(lane.ToSigned(retryPosition)), v, "record %d holds the master's position", recordIdx)
+		}
+	})
+
 	// The size limits above are the store's own. This is the server's: a record under them that
 	// the namespace still refuses is rebuilt as external by a separate call, which must pass the
 	// lane position again. No configuration in the repo makes the server refuse one, so the batch

@@ -1722,7 +1722,8 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 // the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
 // in the same batch that carried none asked for none and gets none. When the server that answered
 // says the record holds none (LuaMapResponse.NoLanePosition), a spend of a master record learns it
-// (ParentHasNoLanePosition); a page written before pages carried the position cannot say. A server
+// (ParentHasNoLanePosition); a page record may hold none while its master holds one, so it cannot
+// say. A server
 // that does not report positions sends neither. It runs before any of the items is completed, so the
 // spender reads it once its spend is answered.
 func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend,

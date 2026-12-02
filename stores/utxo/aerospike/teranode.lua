@@ -30,7 +30,7 @@ local BIN_LAST_SPENT_STATE = "lastSpentState"  -- Tracks last signaled state: "A
 local BIN_DELETED_CHILDREN = "deletedChildren"  -- Tracks which child transactions have already been deleted
 local BIN_SPEND_HEIGHTS = "spendHeights"  -- 4 little-endian bytes per output: the block height of its spend
 local BIN_SPEND_LANE_POS = "spendLanePos"  -- 8 little-endian bytes per output: the lane position of its spender
-local BIN_LANE_POS = "lanePos"  -- the transaction's own lane position, an integer; on the master and on every page record
+local BIN_LANE_POS = "lanePos"  -- the transaction's own lane position, an integer; on the master, and on a page record its create finished
 
 -- Status constants
 local STATUS_OK = "OK"
@@ -441,8 +441,8 @@ end
 -- or 0 when the record has no such bin, so the spender learns the record holds none. It is sent only
 -- when a spend item of the call carries a non-zero lanePos, which teranode sends only with
 -- utxostore_laneMigration at shadow, so with lane positions off the reply is exactly as before. It
--- goes on every reply after the record was found, errors included. A page record written before
--- pages carried lanePos has none, so its reply carries 0.
+-- goes on every reply after the record was found, errors included. A page record can hold no
+-- lanePos while its master holds one, so a 0 from a page says nothing about the transaction.
 local function reportLanePos(response, rec, spends)
     local lanePos = rec[BIN_LANE_POS]
     if lanePos == nil then

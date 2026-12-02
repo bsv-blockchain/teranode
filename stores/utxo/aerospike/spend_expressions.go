@@ -37,7 +37,7 @@ type SpendState struct {
 	// DAHVersion is the master's deleteAtHeight version after the write
 	DAHVersion dahVersion
 	// LanePosition is the record's own lane position (util/lane), read at shadow; 0 when the record
-	// has none, as a page record written before page records carried it does not, or the value is not a valid position.
+	// has none, or the value is not a valid position.
 	LanePosition uint64
 }
 

@@ -394,7 +394,7 @@ func (s *Store) countLaneCheckpointSpends(n int) {
 // marked ParentHasNoLanePosition counts as a record that holds none. Of the rest, the Lua and native
 // routes report it only when the spend carried the spender's position (carriedPosition) and the
 // start-up probe found the server reporting it, and an output past the first utxoBatchSize lives on
-// a page record, which holds no position when it was written before page records carried one.
+// a page record, which may hold no position (see fields.LanePosition).
 func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition bool) {
 	var reported, page, unasked, server, record int
 
