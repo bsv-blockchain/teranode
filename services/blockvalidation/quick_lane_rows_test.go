@@ -119,11 +119,13 @@ func openQuickLaneAerospike(t *testing.T, tSettings *settings.Settings, native b
 
 	tSettings.Aerospike.UseNativeTeranodeOps = native
 
-	store, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
 	if err != nil {
 		// The namespace can refuse writes for a few seconds after the port opens.
 		require.Eventually(t, func() bool {
-			store, err = utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+			store, err = utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
 
 			return err == nil
 		}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)

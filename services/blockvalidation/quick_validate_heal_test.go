@@ -1622,7 +1622,9 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 		return h
 	}
 
-	store, err := aerospikestore.New(h.ctx, ulogger.TestLogger{}, h.bv.settings, sharedAerospikeSet(t, "crash"))
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := aerospikestore.New(t.Context(), ulogger.TestLogger{}, h.bv.settings, sharedAerospikeSet(t, "crash"))
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
@@ -1846,6 +1848,8 @@ func TestQuickValidate_CombinedCallLandsInPart_RetryFinishes(t *testing.T) {
 // as catch-up does: the block must end as a clean run leaves it, with every record cleared to spend.
 func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *testing.T) {
 	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		waits := 0
+
 		for _, wide := range []struct {
 			name string
 			tx   int
@@ -1871,6 +1875,9 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 						for _, lostReply := range []bool{false, true} {
 							// One kill that leaves the lock waits out a short TTL of its own; the rest delete it.
 							waitTTL := name == "aerospike create record 0" && lostReply && !mode.skipLock && wide.tx == 0 && order[0] == 0
+							if waitTTL {
+								waits++
+							}
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
 								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
@@ -1881,6 +1888,10 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 					}
 				})
 			}
+		}
+
+		if !mode.skipLock {
+			require.Equal(t, 1, waits, "one kill must wait out the lock's TTL on the server")
 		}
 	})
 }
@@ -1903,6 +1914,8 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 		w.heldTTL = waitedLockTTL
 	}
 
+	waited := false
+
 	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
 		h.bv.spendRetryBackoff = 10 * time.Millisecond
 
@@ -1914,6 +1927,7 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 			}
 
 			w.expireLock(waitTTL)
+			waited = waitTTL
 		}
 
 		if err := h.recoverByCatchup(f.block); err != nil {
@@ -1924,6 +1938,10 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 
 		return spendFromEveryRecord(h, f.txs[wideTx], f.block.Height+1)
 	})
+
+	if waitTTL && failure == "" {
+		require.True(t, waited, "the kill must leave the lock held for the test to wait out")
+	}
 
 	return got, names, failure
 }
