@@ -426,35 +426,43 @@ func TestErrorf_CompleteCoverage(t *testing.T) {
 		require.False(t, mockT.LogCalled(), "Logf must not be called after the test's cleanup")
 	})
 
-	t.Run("cleanup waits for a log in progress", func(t *testing.T) {
-		mockT := &mockTWithCleanup{logging: make(chan struct{}), release: make(chan struct{})}
-		logger := ulogger.NewErrorTestLogger(mockT)
+	for _, log := range []struct {
+		name string
+		call func(*ulogger.ErrorTestLogger, string, ...interface{})
+	}{
+		{"Errorf", (*ulogger.ErrorTestLogger).Errorf},
+		{"Fatalf", (*ulogger.ErrorTestLogger).Fatalf},
+	} {
+		t.Run("cleanup waits for a log in progress from "+log.name, func(t *testing.T) {
+			mockT := &mockTWithCleanup{logging: make(chan struct{}), release: make(chan struct{})}
+			logger := ulogger.NewErrorTestLogger(mockT)
 
-		go logger.Errorf("error logged as the test ends")
-		<-mockT.logging
+			go log.call(logger, "logged as the test ends")
+			<-mockT.logging
 
-		cleaned := make(chan struct{})
+			cleaned := make(chan struct{})
 
-		go func() {
-			mockT.runCleanups()
-			close(cleaned)
-		}()
+			go func() {
+				mockT.runCleanups()
+				close(cleaned)
+			}()
 
-		deadline := time.After(10 * time.Second)
+			deadline := time.After(10 * time.Second)
 
-		for !shutdownWaitsForLog() {
-			select {
-			case <-cleaned:
-				t.Fatal("the test's cleanup returned while Logf was still running")
-			case <-deadline:
-				t.Fatal("the test's cleanup never reached Shutdown")
-			case <-time.After(time.Millisecond):
+			for !shutdownWaitsForLog() {
+				select {
+				case <-cleaned:
+					t.Fatal("the test's cleanup returned while Logf was still running")
+				case <-deadline:
+					t.Fatal("the test's cleanup never reached Shutdown")
+				case <-time.After(time.Millisecond):
+				}
 			}
-		}
 
-		close(mockT.release)
-		<-cleaned
-	})
+			close(mockT.release)
+			<-cleaned
+		})
+	}
 
 	t.Run("with formatted arguments", func(t *testing.T) {
 		mockT := &MockTestingT{}

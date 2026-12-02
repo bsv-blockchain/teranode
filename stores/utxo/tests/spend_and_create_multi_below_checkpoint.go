@@ -522,6 +522,13 @@ func (c *createUntilDone) Create(ctx context.Context, _ *bt.Tx, _ uint32, _ ...u
 	return nil, c.fail(ctx.Err())
 }
 
+// Spend runs past the call's bound, so the bound can only expire in Create, the
+// step these tests are about. Under load a 200ms bound otherwise cut the spend's
+// own transaction, and Create was never reached.
+func (c *createUntilDone) Spend(ctx context.Context, tx *bt.Tx, h uint32, ignoreFlags ...utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
+	return c.SequentialStore.Spend(context.WithoutCancel(ctx), tx, h, ignoreFlags...)
+}
+
 func (c *createUntilDone) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
 	return utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, c, tx, h, opts...)
 }
