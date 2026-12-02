@@ -1852,7 +1852,7 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 				ctx := context.Background()
 
 				tSettings := test.CreateBaseTestSettings(t)
-				stp, block := newMoveForwardCommitBoundaryProcessorOn(t, tSettings, store.open(t, tSettings))
+				stp, block := newMoveForwardCommitBoundaryProcessor(t, commitBoundaryStore{settings: tSettings, store: store.open(t, tSettings)})
 				block.ID = c.blockID
 
 				taker, ok := utxostore.As[utxostore.LanePositionTaker](stp.utxoStore)

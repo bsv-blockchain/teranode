@@ -25,33 +25,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// commitBoundaryStore gives newMoveForwardCommitBoundaryProcessor the caller's settings and UTXO store.
+type commitBoundaryStore struct {
+	settings *settings.Settings
+	store    utxostore.Store
+}
+
 // newMoveForwardCommitBoundaryProcessor builds a DiskTxMap-backed SubtreeProcessor
 // with the same fixture block/subtree used by TestMoveForwardBlock_LeftInQueue and
 // TestMoveForwardBlockDrainLoss_BatchesLostOnPostDrainError, but not started (no
 // dispatcher goroutine), so moveForwardBlock can be called directly and its
 // in-memory state inspected synchronously without racing anything.
-func newMoveForwardCommitBoundaryProcessor(t *testing.T) (*SubtreeProcessor, *model.Block) {
+// With on, the processor uses its settings and UTXO store instead of base settings and SQLite in memory.
+func newMoveForwardCommitBoundaryProcessor(t *testing.T, on ...commitBoundaryStore) (*SubtreeProcessor, *model.Block) {
 	t.Helper()
 
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///test")
-	require.NoError(t, err)
+	tSettings := test.CreateBaseTestSettings(t)
 
-	utxoStore, err := sql.New(ctx, logger, test.CreateBaseTestSettings(t), utxoStoreURL)
-	require.NoError(t, err)
+	var utxoStore utxostore.Store
 
-	return newMoveForwardCommitBoundaryProcessorOn(t, test.CreateBaseTestSettings(t), utxoStore)
-}
+	if len(on) > 0 {
+		tSettings, utxoStore = on[0].settings, on[0].store
+	} else {
+		utxoStoreURL, err := url.Parse("sqlitememory:///test")
+		require.NoError(t, err)
 
-// newMoveForwardCommitBoundaryProcessorOn is newMoveForwardCommitBoundaryProcessor with the caller's
-// settings and UTXO store.
-func newMoveForwardCommitBoundaryProcessorOn(t *testing.T, tSettings *settings.Settings, utxoStore utxostore.Store) (*SubtreeProcessor, *model.Block) {
-	t.Helper()
-
-	ctx := context.Background()
-	logger := ulogger.NewErrorTestLogger(t)
+		utxoStore, err = sql.New(ctx, logger, tSettings, utxoStoreURL)
+		require.NoError(t, err)
+	}
 
 	subtreeStore := blob_memory.New()
 	subtreeHash, _ := chainhash.NewHashFromStr("fd61a79793c4fb02ba14b85df98f5f60f727be359089d8fa125c4ce37945106b")
