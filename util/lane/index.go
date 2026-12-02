@@ -790,9 +790,9 @@ func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
 
 // MainBlocksWithoutRows counts the loaded main-chain blocks the map holds no rows for: blocks taken
 // by quick validation and our own blocks before block assembly writes rows. A position no row takes
-// may be in one of them, so a reader cannot call it unmined. A block of only its coinbase is not
-// counted: one from before the coinbase lane has no row to be missing, since no row then listed a
-// coinbase.
+// may be in one of them, so a reader cannot call it unmined. A block of only its coinbase whose
+// mined step had finished when loaded is not counted: one from before the coinbase lane has no row
+// to be missing, since no row then listed a coinbase. One loaded before is, until its row is read.
 func (s *IndexSnapshot) MainBlocksWithoutRows() int { return s.mainNoRows }
 
 // Folded reports whether block id's rows were folded into the floors and left memory.

@@ -14,7 +14,9 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -40,13 +42,23 @@ func newMoveForwardCommitBoundaryProcessor(t *testing.T) (*SubtreeProcessor, *mo
 	utxoStore, err := sql.New(ctx, logger, test.CreateBaseTestSettings(t), utxoStoreURL)
 	require.NoError(t, err)
 
+	return newMoveForwardCommitBoundaryProcessorOn(t, test.CreateBaseTestSettings(t), utxoStore)
+}
+
+// newMoveForwardCommitBoundaryProcessorOn is newMoveForwardCommitBoundaryProcessor with the caller's
+// settings and UTXO store.
+func newMoveForwardCommitBoundaryProcessorOn(t *testing.T, tSettings *settings.Settings, utxoStore utxostore.Store) (*SubtreeProcessor, *model.Block) {
+	t.Helper()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+
 	subtreeStore := blob_memory.New()
 	subtreeHash, _ := chainhash.NewHashFromStr("fd61a79793c4fb02ba14b85df98f5f60f727be359089d8fa125c4ce37945106b")
 	subtreeBytes, err := os.ReadFile("./testdata/fd61a79793c4fb02ba14b85df98f5f60f727be359089d8fa125c4ce37945106b.subtree")
 	require.NoError(t, err)
 	require.NoError(t, subtreeStore.Set(ctx, subtreeHash.CloneBytes(), fileformat.FileTypeSubtree, subtreeBytes))
 
-	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 32
 
 	blockchainClient := &blockchain.Mock{}

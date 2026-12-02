@@ -40,6 +40,30 @@ func lanePositions(positions ...uint64) *roaring64.Bitmap {
 // laneMetric sums a lane metric's samples for a peer's block (block="peer") whose labels include
 // the given pair, or all of them when label is "": a counter's value, or a histogram's
 // observation count.
+// coinbasesWithoutBlockID reads block validation's teranode_lane_coinbase_without_block_id_total.
+func coinbasesWithoutBlockID(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_coinbase_without_block_id_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "service" && l.GetValue() == laneBlockValidationService {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
+}
+
 func laneMetric(t *testing.T, metric, label, value string) float64 {
 	t.Helper()
 
@@ -186,6 +210,13 @@ func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 	require.Equal(t, matched, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
 	require.NoError(t, u.checkLaneRowCount(block, 7, 0, 1))
 	require.Error(t, u.checkLaneRowCount(block, 6, 0, 1), "the coinbase's row is missing")
+	require.NoError(t, u.checkLaneRowCount(block, 1, 0, 1), "rows of only the coinbase, as for subtrees with no positions")
+
+	// Block ID 0 has no coinbase position: the rows leave the coinbase out, and that is counted.
+	noID := coinbasesWithoutBlockID(t)
+
+	require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0, 0)), 2)
+	require.Equal(t, noID+1, coinbasesWithoutBlockID(t))
 
 	// More transactions without a record than the block holds besides its coinbase is no wrap
 	// past zero either.

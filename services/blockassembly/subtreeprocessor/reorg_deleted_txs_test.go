@@ -3,10 +3,12 @@ package subtreeprocessor
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -18,13 +20,18 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -1810,86 +1817,185 @@ func (s *countingLaneSource) Next(context.Context) (uint64, error) {
 }
 
 // At shadow a coinbase takes its block's ID in the coinbase lane, and a move back past coinbase
-// maturity and forward again gives it and the txs that spent it the positions their blocks' rows
-// list, taking none from the lease. At off nothing has a position. Block ID 0 has no coinbase
-// position, so that coinbase takes a leased one, as before the coinbase lane.
+// maturity and forward again, or a reorg's apply, gives it and the txs that spent it the positions
+// their blocks' rows list, taking none from the lease. At off nothing has a position, also when the
+// move back saved positions at shadow. Block ID 0 has no coinbase position, so its coinbase takes a
+// leased one, as before the coinbase lane.
 func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
+	shadow, off := settings.LaneMigrationShadow, settings.LaneMigrationOff
+	cb, none := lane.CoinbasePosition(42), lane.None
+
 	cases := []struct {
-		name    string
-		mode    settings.LaneMigration
-		blockID uint32
+		name string
+		// create, back and forward are the lane setting when the chain is created, moved back and
+		// moved forward again.
+		create, back, forward settings.LaneMigration
+		blockID               uint32
+		apply                 bool
+		before, after         []uint64
 	}{
-		{name: "shadow", mode: settings.LaneMigrationShadow, blockID: 42},
-		{name: "shadow, block ID 0", mode: settings.LaneMigrationShadow},
-		{name: "off", mode: settings.LaneMigrationOff, blockID: 42},
+		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "shadow, reorg apply", create: shadow, back: shadow, forward: shadow, blockID: 42, apply: true,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "shadow, block ID 0", create: shadow, back: shadow, forward: shadow,
+			before: []uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)}, after: []uint64{lane.Pack(3, 4), lane.Pack(3, 2), lane.Pack(3, 3)}},
+		{name: "off", create: off, back: off, forward: off, blockID: 42,
+			before: []uint64{none, none, none}, after: []uint64{none, none, none}},
+		{name: "created at off, reorged at shadow", create: off, back: shadow, forward: shadow, blockID: 42,
+			before: []uint64{none, none, none}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "saved at shadow, moved forward at off", create: shadow, back: shadow, forward: off, blockID: 42,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{none, none, none}},
 	}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			ctx := context.Background()
-			stp, block := newMoveForwardCommitBoundaryProcessor(t)
-			stp.settings.UtxoStore.LaneMigration = c.mode
-			block.ID = c.blockID
+	for _, store := range reorgLaneStores(t) {
+		for _, c := range cases {
+			t.Run(store.name+"/"+c.name, func(t *testing.T) {
+				ctx := context.Background()
 
-			source := &countingLaneSource{}
-			if c.mode.Stamps() {
+				tSettings := test.CreateBaseTestSettings(t)
+				stp, block := newMoveForwardCommitBoundaryProcessorOn(t, tSettings, store.open(t, tSettings))
+				block.ID = c.blockID
+
 				taker, ok := utxostore.As[utxostore.LanePositionTaker](stp.utxoStore)
 				require.True(t, ok)
-				taker.SetLanePositionSource(source)
-			}
 
-			first, second := createCoinbaseChain(t, ctx, stp, block)
-			txs := []*bt.Tx{block.CoinbaseTx, first, second}
+				source := &countingLaneSource{}
 
-			positions := func() []uint64 {
-				out := make([]uint64, len(txs))
+				// A store at shadow takes positions from its lease; one at off has no source.
+				setMode := func(mode settings.LaneMigration) {
+					stp.settings.UtxoStore.LaneMigration = mode
 
-				for i, tx := range txs {
-					md, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
-					require.NoError(t, err)
-
-					out[i] = md.LanePosition
+					if mode.Stamps() {
+						taker.SetLanePositionSource(source)
+					} else {
+						taker.SetLanePositionSource(nil)
+					}
 				}
 
-				return out
-			}
+				txs := make([]*bt.Tx, 0, 3)
+				txs = append(txs, block.CoinbaseTx)
+				positions := func() []uint64 {
+					out := make([]uint64, len(txs))
 
-			before := positions()
+					for i, tx := range txs {
+						md, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+						require.NoError(t, err)
 
-			switch {
-			case !c.mode.Stamps():
-				require.Equal(t, []uint64{lane.None, lane.None, lane.None}, before)
-			case c.blockID == 0:
-				require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)}, before, "the coinbase took a leased position")
-			default:
-				require.Equal(t, []uint64{lane.CoinbasePosition(c.blockID), lane.Pack(3, 1), lane.Pack(3, 2)}, before)
-			}
+						out[i] = md.LanePosition
+					}
 
-			taken := source.taken
-			noID := coinbasesWithoutBlockID(t)
+					return out
+				}
 
-			require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+				setMode(c.create)
 
-			_, _, err := stp.moveForwardBlock(ctx, block, true, map[chainhash.Hash]struct{}{}, false, true)
+				first, second := createCoinbaseChain(t, ctx, stp, block)
+				txs = append(txs, first, second)
+
+				require.Equal(t, c.before, positions())
+
+				setMode(c.back)
+
+				noID := coinbasesWithoutBlockID(t)
+
+				require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+				setMode(c.forward)
+
+				if c.apply {
+					require.NoError(t, stp.applyCoinbaseUtxos(ctx, block, false, true))
+				} else {
+					_, _, err := stp.moveForwardBlock(ctx, block, true, map[chainhash.Hash]struct{}{}, false, true)
+					require.NoError(t, err)
+				}
+
+				requireRecreatedChain(t, ctx, stp, first, second)
+				require.Equal(t, c.after, positions())
+
+				wantNoID := noID
+				if c.blockID == 0 && c.forward.Stamps() {
+					wantNoID++
+				}
+
+				require.Equal(t, wantNoID, coinbasesWithoutBlockID(t), "a coinbase recreated with block ID 0 is counted")
+			})
+		}
+	}
+}
+
+// reorgLaneStore opens a fresh UTXO store of one kind, with the given settings.
+type reorgLaneStore struct {
+	name string
+	open func(t *testing.T, tSettings *settings.Settings) utxostore.Store
+}
+
+// reorgLaneStores are SQLite and Aerospike, each Aerospike case on its own set of one container.
+// utxoset is not here: its move back cannot save a coinbase's children at any lane setting, since the
+// spent coinbase output it decorates them from is no longer in its UTXO set.
+func reorgLaneStores(t *testing.T) []reorgLaneStore {
+	t.Helper()
+
+	var (
+		aerospikeOnce sync.Once
+		aerospikeURL  *url.URL
+		aerospikeErr  error
+		aerospikeSets int
+		stopAerospike func() error
+	)
+
+	t.Cleanup(func() {
+		if stopAerospike != nil {
+			_ = stopAerospike()
+		}
+	})
+
+	return []reorgLaneStore{
+		{name: "sqlite", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			u, err := url.Parse("sqlitememory:///test")
 			require.NoError(t, err)
 
-			requireRecreatedChain(t, ctx, stp, first, second)
+			s, err := sql.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
 
-			after := positions()
-			require.Equal(t, before[1:], after[1:], "the txs that spent the coinbase keep their positions")
+			return s
+		}},
+		{name: "aerospike", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			aerospikeOnce.Do(func() {
+				var raw string
 
-			if c.blockID == 0 && c.mode.Stamps() {
-				require.Equal(t, lane.Pack(3, taken+1), after[0], "a coinbase with no coinbase position takes a fresh one")
-				require.Equal(t, noID+1, coinbasesWithoutBlockID(t), "and is counted")
+				raw, stopAerospike, aerospikeErr = testAerospike.InitAerospikeContainer()
+				if aerospikeErr == nil {
+					aerospikeURL, aerospikeErr = url.Parse(raw)
+				}
+			})
 
-				return
-			}
+			test.SkipIfContainerUnavailable(t, aerospikeErr)
+			require.NoError(t, aerospikeErr)
 
-			require.Equal(t, noID, coinbasesWithoutBlockID(t))
+			aerospikeSets++
 
-			require.Equal(t, before[0], after[0], "the coinbase takes its position again")
-			require.Equal(t, taken, source.taken, "the recreate takes no position from the lease")
-		})
+			u := *aerospikeURL
+			q := u.Query()
+			q.Set("set", fmt.Sprintf("reorglane%d", aerospikeSets))
+			u.RawQuery = q.Encode()
+
+			var (
+				s   *utxoaerospike.Store
+				err error
+			)
+
+			// The namespace can refuse writes for a few seconds after the port opens.
+			require.Eventually(t, func() bool {
+				s, err = utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, &u)
+
+				return err == nil
+			}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)
+
+			s.SetExternalStore(blob_memory.New())
+
+			return s
+		}},
 	}
 }
 
