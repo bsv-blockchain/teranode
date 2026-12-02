@@ -36,7 +36,10 @@ for wf in "${workflows[@]}"; do
     [ "$profile" = "coverage-$shard.out" ] || err "$wf: shard $shard has profile $profile, want coverage-$shard.out"
     [ "$(var TEST_COVERPROFILE "$run")" = "coverage-$shard.out" ] || err "$wf: shard $shard does not set TEST_COVERPROFILE=coverage-$shard.out"
     case "$run" in
-      "make test "*) units=$((units + 1)); excluded+="$(var TEST_EXCLUDE "$run")"$'\n' ;;
+      "make test "*)
+        units=$((units + 1)); excluded+="$(var TEST_EXCLUDE "$run")"$'\n'
+        [ -z "$(var TEST_RUN "$run")$(var TEST_SKIP "$run")" ] || err "$wf: shard $shard filters make test with TEST_RUN or TEST_SKIP, which no shard checks; split a package in make test-pkgs shards instead"
+        ;;
       "make test-pkgs "*)
         p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n'
         runp="$(var TEST_RUN "$run")" skipp="$(var TEST_SKIP "$run")"
@@ -56,13 +59,22 @@ for wf in "${workflows[@]}"; do
       err "$wf: package $d is in more than one shard, and not split by TEST_RUN and TEST_SKIP of one pattern"
     fi
   done
-  # A shard that runs part of a package needs a shard that runs the rest, and the reverse.
+  # A shard that runs part of a package needs a shard that skips that part, so the rest
+  # runs. TEST_SKIP covers every package of its shard: a package no shard runs the
+  # pattern for must have no top-level test the pattern matches, or that test runs nowhere.
+  # The check reads test names with grep -E, so a pattern must be plain ERE with no slash.
   while read -r q shard runp skipp; do
     if [ "$runp" != - ] && ! awk -v p="$q" -v r="$runp" '$1 == p && $4 == r { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard runs only TEST_RUN=$runp of $q, and no shard skips it to run the rest"
     fi
-    if [ "$skipp" != - ] && ! awk -v r="$skipp" '$3 == r { f = 1 } END { exit !f }' <<<"$entries"; then
+    [ "$skipp" != - ] || continue
+    if ! awk '$3 != "-" { f = 1 } END { exit !f }' <<<"$entries" || ! awk -v r="$skipp" '$3 == r { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard skips TEST_SKIP=$skipp, and no shard runs it"
+    elif [[ "$skipp" == */* ]]; then
+      err "$wf: shard $shard skips TEST_SKIP=$skipp, which names subtests; split by top-level tests only"
+    elif ! awk -v p="$q" -v r="$skipp" '$1 == p && $3 == r { f = 1 } END { exit !f }' <<<"$entries"; then
+      hit="$(cat "$q"/*_test.go 2>/dev/null | sed -nE 's/^func (Test[A-Za-z0-9_]*)\(.*/\1/p' | grep -E "$skipp" | xargs || true)"
+      [ -z "$hit" ] || err "$wf: shard $shard skips TEST_SKIP=$skipp in $q, where no shard runs it, and it matches $hit"
     fi
   done < <(sed '/^$/d' <<<"$entries")
   for p in $(sed '/^$/d' <<<"$pkgs$excluded" | sort -u); do

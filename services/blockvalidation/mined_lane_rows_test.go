@@ -149,7 +149,6 @@ func (c *minedKillChain) SetBlockMinedSet(ctx context.Context, hash *chainhash.H
 // A process killed at any write of the mined step, before it or after it with the reply lost,
 // leaves the block not yet mined or mined with its rows; the mined-not-set retry then ends with the
 // block mined and the rows a clean run stores, whether its lane bitmaps files were there or not.
-// Stored under a new id, the records name an unstored id, so on Aerospike the step heals them first.
 func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 	for _, kind := range quickLaneStores()[:2] {
 		for _, files := range []bool{true, false} {
@@ -157,6 +156,9 @@ func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/lane bitmaps files=%t/stored under its reserved id=%t", kind.name, files, reservedID), func(t *testing.T) {
 					clean := minedKillRun(t, kind, files, reservedID, &minedKill{})
 					require.Empty(t, clean.failure, "the clean run")
+					require.NoError(t, clean.firstErr, "the clean run's first pass")
+					require.Contains(t, clean.names, "InsertLaneMapRows")
+					require.Contains(t, clean.names, "SetBlockMinedSet")
 
 					t.Logf("a clean run makes %d writes: %v", len(clean.names), clean.names)
 
@@ -165,6 +167,7 @@ func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 							t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
 								run := minedKillRun(t, kind, files, reservedID, &minedKill{at: at, lostReply: lostReply})
 								require.Empty(t, run.failure)
+								require.True(t, run.died, "the process never reached write %d", at)
 							})
 						}
 					}
@@ -175,8 +178,10 @@ func TestMinedStepKilledAtEveryWrite(t *testing.T) {
 }
 
 type minedKillResult struct {
-	names   []string
-	failure string
+	names    []string
+	failure  string
+	firstErr error
+	died     bool
 }
 
 // minedKillRun stores a quick-validated block's records and then the block, by full validation,
@@ -208,14 +213,14 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	killed := restartedBlockValidation(t, f, &minedKillUtxoStore{Store: utxoStore, k: k}, &minedKillBlobStore{Store: subtreeStore, k: k}, &minedKillChain{ClientI: chain, k: k})
 
-	_ = killed.setTxMinedStatus(ctx, f.block.Hash())
+	firstErr := killed.setTxMinedStatus(ctx, f.block.Hash())
 
 	k.mu.Lock()
-	names := slices.Clone(k.names)
+	names, died := slices.Clone(k.names), k.dead
 	k.mu.Unlock()
 
 	if blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
-		return minedKillResult{names, "the block is mined without its rows"}
+		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
 	}
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
@@ -225,21 +230,21 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 
 	for _, b := range notMined {
 		if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
-			return minedKillResult{names, "the retry failed: " + err.Error()}
+			return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
 		}
 	}
 
 	if !blockMined(t, f) {
-		return minedKillResult{names, fmt.Sprintf("the block is not mined after the retry (%d blocks not mined listed)", len(notMined))}
+		return minedKillResult{names: names, failure: fmt.Sprintf("the block is not mined after the retry (%d blocks not mined listed)", len(notMined)), firstErr: firstErr, died: died}
 	}
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
-		return minedKillResult{names, fmt.Sprintf("rows %v, want %v", got, want)}
+		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
 	}
 
 	distinctPositions(t, f)
 
-	return minedKillResult{names: names}
+	return minedKillResult{names: names, firstErr: firstErr, died: died}
 }
 
 // restartedBlockValidation is the next process over f's stores: nothing in memory.
@@ -423,7 +428,7 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 	require.NoError(t, err)
 
 	if stored && blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
-		return minedKillResult{names, "the block is mined without its rows"}
+		return minedKillResult{names: names, failure: "the block is mined without its rows"}
 	}
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
@@ -431,7 +436,7 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 	if !stored {
 		redo := quickValidateAttempt(t, next, f.block, f.layout, f.kind, 0, len(f.layout))
 		if err = next.commitBlock(redo, f.block, "", "test"); err != nil {
-			return minedKillResult{names, "the redo failed: " + err.Error()}
+			return minedKillResult{names: names, failure: "the redo failed: " + err.Error()}
 		}
 	} else {
 		notMined, err := chain.GetBlocksMinedNotSet(ctx)
@@ -439,17 +444,17 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 
 		for _, b := range notMined {
 			if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
-				return minedKillResult{names, "the retry failed: " + err.Error()}
+				return minedKillResult{names: names, failure: "the retry failed: " + err.Error()}
 			}
 		}
 	}
 
 	if !blockMined(t, f) {
-		return minedKillResult{names, "the block is not mined after the restart"}
+		return minedKillResult{names: names, failure: "the block is not mined after the restart"}
 	}
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
-		return minedKillResult{names, fmt.Sprintf("rows %v, want %v", got, want)}
+		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want)}
 	}
 
 	distinctPositions(t, f)
