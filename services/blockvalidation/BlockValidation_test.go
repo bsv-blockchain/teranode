@@ -5629,7 +5629,7 @@ func BenchmarkSetTxMinedStatusOneSubtree(b *testing.B) {
 	}
 }
 
-// The commit-sequence crash test (test plan backlog 20): a workload over three blocks, one
+// The commit-sequence crash test (spec_test_plan.md, backlog 20): a workload over three blocks, one
 // fault at one call, a restart over the same stores when the fault was a crash, then the
 // section 8 invariants once the sweeps have run.
 const (
@@ -5852,7 +5852,8 @@ func (f *crashFixture) state(ctx context.Context, b int) (blockState, error) {
 	return st, err
 }
 
-// violations lists the section 8 invariants the stores break now; empty means they all hold.
+// violations lists the spec_test_plan.md section 8 invariants the stores break now; empty means
+// they all hold.
 func (f *crashFixture) violations(ctx context.Context) []string {
 	var out []string
 
@@ -6132,7 +6133,7 @@ var crashTargets = []struct{ method, store string }{
 
 // TestCommitSequenceConvergesAfterACrashOrFailure crashes or fails Block Validation at one write
 // of the commit sequence, restarts it over the same stores after a crash, and checks that the
-// sweeps bring the stores back to the section 8 invariants (backlog 20; BV-COMMIT-*, BV-NFR-004).
+// sweeps bring the stores back to spec_test_plan.md section 8 (backlog 20; BV-COMMIT-*, BV-NFR-004).
 func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
 	// A fault-free run counts each write, so every case targets a call the workload makes.
 	dry := fault.NewPlan()

@@ -240,7 +240,9 @@ func (r *Rule) Observe(fn func(Call)) *Rule {
 // Crash crashes the plan on this call, as if the process died before making it: this call
 // and every later call through the plan return ErrCrashed without reaching the wrapped
 // implementation. Calls already inside the wrapped implementation finish. Methods that return
-// no error pass through after a crash; none of them writes. The method must return an error.
+// no error still reach it after a crash: blob SetCurrentBlockHeight changes the store's DAH
+// height, and blockchain store GetDB returns a handle the plan does not see. A crash is not
+// undone by Reset. The method must return an error.
 func (r *Rule) Crash() *Rule {
 	r.requireErrorReturn("Crash")
 
@@ -322,8 +324,8 @@ func (p *Plan) Methods() []string {
 	return out
 }
 
-// Reset clears the log and every rule's match count; the rules stay. Calls already in flight
-// remain absent from the new log when they finish.
+// Reset clears the log and every rule's match count; the rules stay, and so does a crash.
+// Calls already in flight remain absent from the new log when they finish.
 func (p *Plan) Reset() {
 	p.matchMu.Lock()
 	defer p.matchMu.Unlock()
