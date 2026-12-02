@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks run_legacy_sync.sh on a stub test binary: every selected test runs once across
 # the groups, a failing test fails the runner, a regex matching nothing fails it, and
-# relative and absolute results paths both keep the artifacts.
+# relative and absolute results paths both keep the artifacts, and the duration table
+# names a test that took 20ms.
 set -euo pipefail
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/run_legacy_sync.sh"
 REAL_GO="$(go env GOROOT)/bin/go"
@@ -13,9 +14,13 @@ mkdir -p "$work/bin" "$work/repo/test/e2e/daemon/ready"
 cat > "$work/fixture_test.go" <<'EOF'
 package fixture
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
-func TestLegacySyncFixtureA(t *testing.T) {}
+// Sleeps so it shows in the runner's duration table, which leaves out tests under 1ms.
+func TestLegacySyncFixtureA(t *testing.T) { time.Sleep(20 * time.Millisecond) }
 
 func TestLegacySyncFixtureB(t *testing.T) {}
 
@@ -64,6 +69,8 @@ for results in "relative results" "$work/absolute results"; do
     esac
     test -s "$output/legacy-sync-group-0.txt" || fail "no group 0 log in $output"
     test -s "$output/legacy-sync-group-1.txt" || fail "no group 1 log in $output"
+    sed -n '/per-test durations/,$p' "$work/runner.log" | grep -q 'TestLegacySyncFixtureA' ||
+        fail "the duration table does not name TestLegacySyncFixtureA"
     for name in A B C; do
         passes=$(grep -c "\"Action\":\"pass\".*\"Test\":\"TestLegacySyncFixture$name\"" "$output/legacy-sync.json" || true)
         [ "$passes" = 1 ] || fail "TestLegacySyncFixture$name passed $passes times in $output/legacy-sync.json, want 1"
@@ -79,4 +86,4 @@ rc=$(run_runner "$work/empty" '^NoSuchTest$' 2)
 [ "$rc" != 0 ] || fail "a regex matching no tests exited 0"
 [ ! -e "$work/empty/legacy-sync.json" ] || fail "a regex matching no tests left merged results"
 
-echo "PASS: run_legacy_sync.sh runs each selected test once, fails on a failing or empty selection, and keeps artifacts on relative and absolute paths"
+echo "PASS: run_legacy_sync.sh runs each selected test once, fails on a failing or empty selection, and keeps artifacts on relative and absolute paths, and prints durations"
