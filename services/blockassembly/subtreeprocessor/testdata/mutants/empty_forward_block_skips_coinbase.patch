@@ -1,7 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index 6ba4e4cce..03fb7fd63 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -8427,16 +8427,13 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
+@@ -8415,16 +8415,13 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
  	}
  
  	if len(block.Subtrees) == 0 {
@@ -16,6 +17,6 @@ diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/servi
  
  		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
  		stp.keepMinedSet(block, nil)
+ 		stp.phases.skipRemainderCounts()
  
- 		return nil, nil, nil, nil
- 	}
+ 		stp.phases.done("forward_empty_block")
