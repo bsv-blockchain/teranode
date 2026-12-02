@@ -190,12 +190,16 @@ install-tools:
 # `make test`; CI sets it to run the slowest packages in jobs of their own via
 # `make test-pkgs`.
 # TEST_COVERPROFILE names the coverage file either target writes.
+# TEST_RUN and TEST_SKIP pass go test's -run and -skip, so CI can split one package
+# across two shards: one shard runs a pattern and another skips the same pattern.
 TEST_EXCLUDE ?=
 TEST_COVERPROFILE ?= coverage.out
+TEST_RUN ?=
+TEST_SKIP ?=
 # TEST_BUILD_FLAGS are the flags that shape the test build, so the build cache
 # entries `test-build-pkgs` writes are the ones `make test` reads.
 TEST_BUILD_FLAGS = -race -tags "testtxmetacache" -coverpkg=./...
-TEST_FLAGS = $(TEST_BUILD_FLAGS) -count=1 -timeout=20m -coverprofile=$(TEST_COVERPROFILE)
+TEST_FLAGS = $(TEST_BUILD_FLAGS) -count=1 -timeout=20m -coverprofile=$(TEST_COVERPROFILE) $(if $(TEST_RUN),-run '$(TEST_RUN)') $(if $(TEST_SKIP),-skip '$(TEST_SKIP)')
 UNIT_TEST_PKGS = $(filter-out $(addprefix github.com/bsv-blockchain/teranode/,$(TEST_EXCLUDE)),$(shell go list ./... | grep -v github.com/bsv-blockchain/teranode/test/ | sort))
 
 .PHONY: test
