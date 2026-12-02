@@ -533,6 +533,7 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 
 	// Channel to signal when server is ready
 	serverReady := make(chan struct{})
+	serverDone := make(chan struct{})
 
 	// Register function for the gRPC service
 	registerFunc := func(server *grpc.Server) {
@@ -542,6 +543,8 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 
 	// Start the gRPC server in a goroutine
 	go func() {
+		defer close(serverDone)
+
 		err := StartGRPCServer(ctx, logger, tSettings, "test-auth-service", "localhost:0", registerFunc, authOptions)
 		if err != nil {
 			t.Logf("Server error: %v", err)
@@ -570,6 +573,13 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 
 	// Clean up
 	CleanupListeners(tSettings.Context)
+
+	// The server goroutine logs to t, so it must return before the test does.
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Server did not stop within timeout")
+	}
 }
 
 // TestStartGRPCServerWithTLS tests gRPC server with TLS
@@ -593,6 +603,7 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 
 	// Channel to signal when server is ready
 	serverReady := make(chan struct{})
+	serverDone := make(chan struct{})
 
 	// Register function for the gRPC service
 	registerFunc := func(server *grpc.Server) {
@@ -602,6 +613,8 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 
 	// Start the gRPC server in a goroutine
 	go func() {
+		defer close(serverDone)
+
 		err := StartGRPCServer(ctx, logger, tSettings, "test-tls-service", "localhost:0", registerFunc, nil)
 		if err != nil {
 			t.Logf("TLS Server error: %v", err)
@@ -636,6 +649,13 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 
 	// Clean up
 	CleanupListeners(tSettings.Context)
+
+	// The server goroutine logs to t, so it must return before the test does.
+	select {
+	case <-serverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("TLS Server did not stop within timeout")
+	}
 }
 
 // TestStartGRPCServerGracefulShutdown tests graceful shutdown
