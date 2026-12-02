@@ -565,7 +565,14 @@ var _ utxo.LaneSpender = (*Store)(nil)
 func (s *Store) spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	spends, err := s.spendItems(ctx, tx, blockHeight, lanePos, ignoreFlags...)
 	if err == nil && s.laneShadow() {
+		// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
+		if lanePos == lane.CheckpointSpender {
+			s.countLaneCheckpointSpends(len(spends))
+			return spends, err
+		}
+
 		s.countLaneSpends(len(spends), lanePos != lane.None)
+		s.countLaneParentPositions(spends, lanePos != lane.None)
 	}
 
 	return spends, err
@@ -1684,6 +1691,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	setParentLanePositions(res, batchByKey, batch)
 
 	if res.Signal != "" {
 		s.handleSpendSignal(ctx, res, txID, thisBlockHeight)
@@ -1707,6 +1715,19 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 		}
 
 		s.releaseSlots(slots)
+	}
+}
+
+// setParentLanePositions gives every spend of one record the record's own lane position, when the
+// reply carries one (LuaMapResponse.LanePosition). It runs before any of the items is completed, so
+// the spender reads it once its spend is answered.
+func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
+	if !res.HasLanePosition {
+		return
+	}
+
+	for _, item := range batchByKey {
+		batch[item["idx"].(int)].spend.ParentLanePosition = res.LanePosition
 	}
 }
 

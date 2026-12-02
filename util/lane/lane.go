@@ -57,6 +57,14 @@ const (
 
 	// FirstPosition is the first position ever handed out in a lane.
 	FirstPosition uint64 = 1
+
+	// CheckpointSpender is what a parent's slot holds when quick validation spent the output for a
+	// transaction it stores no record for (blockvalidation_skipUnspendableTxStorageDuringCatchup),
+	// which happens only in a block at or below the highest checkpoint. Such a block cannot be
+	// reorged, so the pruner's lane rule takes that spender as settled without a row. It is lane 255
+	// at position 0, which no position ever is (Valid is false), so nothing reads it as one, and it
+	// is not None, so an empty slot still means a spend made without lanes.
+	CheckpointSpender uint64 = uint64(MaxLane) << positionBits
 )
 
 // Pack builds a lane position from a lane and a position. It panics if the

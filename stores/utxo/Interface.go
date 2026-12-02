@@ -182,6 +182,13 @@ type Spend struct {
 	// TxID is the transaction ID that created this UTXO
 	TxID *chainhash.Hash `json:"txId"`
 
+	// ParentLanePosition is the lane position (util/lane) of TxID's own record as the spend found
+	// it, 0 when the spend reported none: lane positions off, a route or server that does not
+	// report it, a record without a position, or an output kept on an Aerospike page record, which
+	// holds none. A store fills it only at utxostore_laneMigration shadow, for a spend that carried
+	// the spender's lane position, or on any spend of a route that reads it at shadow.
+	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -207,8 +214,9 @@ func (s *Spend) Clone() *Spend {
 	}
 
 	clone := &Spend{
-		Vout: s.Vout,
-		Err:  s.Err,
+		Vout:               s.Vout,
+		Err:                s.Err,
+		ParentLanePosition: s.ParentLanePosition,
 	}
 
 	if s.TxID != nil {

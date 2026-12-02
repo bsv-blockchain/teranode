@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -35,6 +36,9 @@ type SpendState struct {
 	SpentExtraRecs *int
 	// DAHVersion is the master's deleteAtHeight version after the write
 	DAHVersion dahVersion
+	// LanePosition is the record's own lane position (util/lane), read at shadow; 0 when the record
+	// has none, as a page record never does, or the value is not a valid position.
+	LanePosition uint64
 }
 
 // parseSpendState extracts the SpendState from Aerospike bins.
@@ -48,6 +52,12 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 			state.BlockIDs = s.parseBlockIDsFromSlice(v)
 		case []uint32:
 			state.BlockIDs = v
+		}
+	}
+
+	if p, ok := bins[fields.LanePosition.String()].(int); ok {
+		if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+			state.LanePosition = position
 		}
 	}
 
@@ -251,6 +261,12 @@ func (s *Store) buildSpendOperations(
 		aerospike.GetBinOp(fields.TotalExtraRecs.String()),
 		aerospike.GetBinOp(fields.SpentExtraRecs.String()),
 		aerospike.GetBinOp(fields.BlockIDs.String()),
+	}
+
+	// At shadow the spend reads the record's own lane position, so the spender gets it without a read
+	// of its own, as the Lua and native spends report it. A page record has no such bin.
+	if s.laneShadow() {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
 	}
 
 	// Create new UTXO bytes (32-byte hash + 36-byte spending data = 68 bytes)
@@ -494,6 +510,8 @@ func (s *Store) processSpendBatchResultsExpressions(
 
 			continue
 		}
+
+		bItem.spend.ParentLanePosition = state.LanePosition
 
 		// Check if all UTXOs are now spent (pagination record check)
 		if state.TotalExtraRecs == nil {

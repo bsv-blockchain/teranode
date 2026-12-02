@@ -413,7 +413,7 @@ func appendSlotSpenders(dst []lanereader.PruneSpender, utxos, positions interfac
 		copy(s.Hash[:], spender)
 
 		if valid && (i+1)*lane.PositionSize <= len(pos) {
-			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckPosition(p) == nil {
+			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckSpenderPosition(p) == nil {
 				s.Pos = p
 			}
 		}

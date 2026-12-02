@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -468,12 +469,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
-			laneCarried  bool
+			lanePosition *int64
 		)
 
 		var err error
 		if s.laneCoinColumn {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &laneCarried)
+			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &lanePosition)
 		} else {
 			err = rows.Scan(&k, &satoshis, &script, &hashOverride)
 		}
@@ -485,7 +486,7 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 		done[k] = struct{}{}
 
-		if laneCarried {
+		if lanePosition != nil {
 			lanesCarried++
 		} else {
 			lanesMissing++
@@ -495,6 +496,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		// nothing has to read the parent transaction for it.
 		item := p.owner[k]
 		vin := p.ownerVin[k]
+
+		// At shadow the spend answers its parent's lane position, the coin row's copy of it, so a
+		// child spending a parent it never read still gets its copy (utxo.SpendLanePositions).
+		if s.laneShadow && lanePosition != nil {
+			p.perItem[item][vin].ParentLanePosition = lane.FromSigned(*lanePosition)
+		}
 
 		// Before the overwrite, and it has to be: the overwrite is what destroys the claim this
 		// is checking. A recorded spend with no input is checked by its UTXO hash instead

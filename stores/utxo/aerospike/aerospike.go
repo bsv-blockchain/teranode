@@ -210,6 +210,11 @@ type Store struct {
 	// counted; a spend carries its position either way.
 	laneSlotWrites atomic.Bool
 
+	// laneParentReplies is whether the server reports the spent record's own lane position in a
+	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
+	// counted (countLaneParentPositions).
+	laneParentReplies atomic.Bool
+
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
 	// metric does for every store.
 	conflictWALScans atomic.Int64

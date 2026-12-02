@@ -30,6 +30,7 @@ local BIN_LAST_SPENT_STATE = "lastSpentState"  -- Tracks last signaled state: "A
 local BIN_DELETED_CHILDREN = "deletedChildren"  -- Tracks which child transactions have already been deleted
 local BIN_SPEND_HEIGHTS = "spendHeights"  -- 4 little-endian bytes per output: the block height of its spend
 local BIN_SPEND_LANE_POS = "spendLanePos"  -- 8 little-endian bytes per output: the lane position of its spender
+local BIN_LANE_POS = "lanePos"  -- the transaction's own lane position, an integer; on the master and on every page record
 
 -- Status constants
 local STATUS_OK = "OK"
@@ -96,6 +97,7 @@ local FIELD_CONFLICTING = "conflicting"
 local FIELD_SPENDING_DATA = "spendingData"
 local FIELD_IDEMPOTENT = "idempotent"      -- spend: indexes whose utxo already recorded exactly this spend (nothing written)
 local FIELD_IDEMPOTENT_HEIGHTS = "idempotentHeights" -- spend: index -> block height recorded with that spend; absent for an entry written without one
+local FIELD_LANE_POS = "lanePos"            -- spend: the spent record's own lane position; see reportLanePos
 
 -- Assigns the record's deleteAtHeight and bumps the master's version. Every writer of the bin
 -- goes through here so the version orders the writes; a nil height clears the bin. A pagination
@@ -434,6 +436,29 @@ end
 -- |___/ .__/ \___|_| |_|\__,_|
 --     |_|
 --
+-- Lane positions in the reply (util/lane in teranode). A spend reply carries the spent record's own
+-- lane position, the lanePos bin, so the spender can store a copy of it without reading the record.
+-- It is sent only when the record has the bin and a spend item of the call carries a non-zero
+-- lanePos, which teranode sends only with utxostore_laneMigration at shadow, so with lane positions
+-- off the reply is exactly as before. It goes on every reply after the record was found, errors
+-- included. A page record written before pages carried lanePos has none, so its reply has none.
+local function reportLanePos(response, rec, spends)
+    local lanePos = rec[BIN_LANE_POS]
+    if lanePos == nil or lanePos == 0 then
+        return response
+    end
+
+    for i = 1, #spends do
+        local spenderPos = spends[i]['lanePos']
+        if spenderPos ~= nil and spenderPos ~= 0 then
+            response[FIELD_LANE_POS] = lanePos
+            return response
+        end
+    end
+
+    return response
+end
+
 function spend(rec, offset, utxoHash, spendingData, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention)
     -- Create a single spend item for spendMulti
     local spend = map()
@@ -479,7 +504,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_CREATING
         response[FIELD_MESSAGE] = MSG_CREATING
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     if not ignoreConflicting then
@@ -488,7 +513,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
             response[FIELD_ERROR_CODE] = ERROR_CODE_CONFLICTING
             response[FIELD_MESSAGE] = MSG_CONFLICTING
 
-            return response
+            return reportLanePos(response, rec, spends)
         end
     end
 
@@ -498,7 +523,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
             response[FIELD_ERROR_CODE] = ERROR_CODE_LOCKED
             response[FIELD_MESSAGE] = MSG_LOCKED
 
-            return response
+            return reportLanePos(response, rec, spends)
         end
     end
 
@@ -508,7 +533,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_COINBASE_IMMATURE
         response[FIELD_MESSAGE] = MSG_COINBASE_IMMATURE .. ", spendable in block " .. coinbaseSpendingHeight .. " or greater. Current block height is " .. currentBlockHeight
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     local utxos = rec[BIN_UTXOS]
@@ -517,7 +542,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_UTXOS_NOT_FOUND
         response[FIELD_MESSAGE] = ERR_UTXOS_NOT_FOUND
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     local blockIDs = rec[BIN_BLOCK_IDS]
@@ -699,7 +724,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         end
     end
 
-    return response
+    return reportLanePos(response, rec, spends)
 end
 
 -- Reports a paginated master's page state and deleteAtHeight version so the caller can bring

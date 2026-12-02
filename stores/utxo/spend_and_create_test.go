@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -26,6 +28,8 @@ type fakeSequentialStore struct {
 	unspendCalls int
 	unspentWith  []*Spend
 	spendFlags   []IgnoreFlags
+	// createOptions are the options the last Create was given.
+	createOptions *CreateOptions
 }
 
 func (f *fakeSequentialStore) Spend(_ context.Context, _ *bt.Tx, _ uint32, ignoreFlags ...IgnoreFlags) ([]*Spend, error) {
@@ -35,8 +39,9 @@ func (f *fakeSequentialStore) Spend(_ context.Context, _ *bt.Tx, _ uint32, ignor
 	return f.spends, f.spendErr
 }
 
-func (f *fakeSequentialStore) Create(_ context.Context, _ *bt.Tx, _ uint32, _ ...CreateOption) (*meta.Data, error) {
+func (f *fakeSequentialStore) Create(_ context.Context, _ *bt.Tx, _ uint32, opts ...CreateOption) (*meta.Data, error) {
 	f.createCalls++
+	f.createOptions, _ = ParseCreateOptions(opts...)
 
 	return f.createMeta, f.createErr
 }
@@ -408,4 +413,108 @@ func TestSequentialSpendAndCreateRecordsTheSpenderPositionOnlyWithOne(t *testing
 		require.Equal(t, 1, f.spendCalls)
 		require.Zero(t, f.laneSpendCalls)
 	})
+}
+
+// childOf builds a transaction spending vouts[i] of parents[i], one input each.
+func childOf(t *testing.T, parents []chainhash.Hash, vouts []uint32) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+
+	for i := range parents {
+		in := &bt.Input{PreviousTxOutIndex: vouts[i]}
+		require.NoError(t, in.PreviousTxIDAdd(&parents[i]))
+		tx.Inputs = append(tx.Inputs, in)
+	}
+
+	return tx
+}
+
+// The parents' lane positions come out in the order subtree.TxInpoints lists the parents, which is
+// the order the lane txmeta encoding and the stores' parent position columns use.
+func TestParentLanePositionsFollowTxInpointsOrder(t *testing.T) {
+	parents := []chainhash.Hash{{3}, {1}, {3}, {2}, {1}}
+	tx := childOf(t, parents, []uint32{0, 0, 1, 0, 1})
+	inputLanes := []uint64{lane.Pack(3, 1), lane.Pack(1, 1), lane.Pack(3, 1), lane.Pack(2, 1), lane.Pack(1, 1)}
+
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{{3}, {1}, {2}}, inpoints.ParentTxHashes)
+
+	require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(1, 1), lane.Pack(2, 1)}, ParentLanePositions(tx, inputLanes))
+	require.Nil(t, ParentLanePositions(tx, nil), "lane positions off")
+	require.Nil(t, ParentLanePositions(bt.NewTx(), []uint64{}), "no inputs")
+
+	// A wide transaction takes the set, and must give the same order.
+	wide := make([]chainhash.Hash, 0, 3*parentLaneLinearMax)
+	vouts := make([]uint32, 0, cap(wide))
+	wideLanes := make([]uint64, 0, cap(wide))
+
+	for i := 0; i < cap(wide); i++ {
+		p := chainhash.Hash{byte(i % (parentLaneLinearMax + 3))}
+		wide = append(wide, p)
+		vouts = append(vouts, uint32(i)) //nolint:gosec // i is small
+		wideLanes = append(wideLanes, lane.Pack(1, uint64(p[0])+1))
+	}
+
+	wideTx := childOf(t, wide, vouts)
+	wideInpoints, err := subtree.NewTxInpointsFromTx(wideTx)
+	require.NoError(t, err)
+
+	want := make([]uint64, len(wideInpoints.ParentTxHashes))
+	for i, p := range wideInpoints.ParentTxHashes {
+		want[i] = lane.Pack(1, uint64(p[0])+1)
+	}
+
+	require.Equal(t, want, ParentLanePositions(wideTx, wideLanes))
+}
+
+// A bulk path spends parents it never read, so the child's copy of their positions comes from what
+// its spends answered: whole, in parent order, or not at all.
+func TestSequentialSpendAndCreateCopiesTheParentsPositionsFromItsSpends(t *testing.T) {
+	parentA, parentB := chainhash.Hash{0xa}, chainhash.Hash{0xb}
+	tx := childOf(t, []chainhash.Hash{parentB, parentA, parentB}, []uint32{0, 0, 1})
+	posA, posB := lane.Pack(2, 5), lane.Pack(200, 7)
+
+	answered := func(positions ...uint64) []*Spend {
+		spends := make([]*Spend, len(positions))
+		for i, p := range positions {
+			spends[i] = &Spend{ParentLanePosition: p}
+		}
+
+		return spends
+	}
+
+	tests := []struct {
+		name   string
+		spends []*Spend
+		lanes  bool
+		opts   []CreateOption
+		want   []uint64
+	}{
+		{name: "every parent answered", spends: answered(posB, posA, posB), lanes: true, want: []uint64{posB, posA}},
+		{name: "one parent answered none", spends: answered(posB, posA, lane.None), lanes: true},
+		{name: "fewer spends than inputs", spends: answered(posB, posA), lanes: true},
+		{name: "a nil spend", spends: []*Spend{{ParentLanePosition: posB}, nil, {ParentLanePosition: posB}}, lanes: true},
+		{name: "the caller's copy is kept", spends: answered(posB, posA, posB), lanes: true,
+			opts: []CreateOption{WithParentLanePositions([]uint64{lane.Pack(9, 9), lane.Pack(9, 8)})}, want: []uint64{lane.Pack(9, 9), lane.Pack(9, 8)}},
+		{name: "lane positions off", spends: answered(posB, posA, posB)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &laneSpenderStore{}
+			f.spends = tc.spends
+			f.createMeta = &meta.Data{}
+
+			if tc.lanes {
+				f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+			}
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, tc.opts...)
+			require.NoError(t, err)
+			require.Equal(t, 1, f.createCalls)
+			require.Equal(t, tc.want, f.createOptions.ParentLanePositions)
+		})
+	}
 }

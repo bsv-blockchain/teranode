@@ -1,12 +1,15 @@
 package aerospike
 
 import (
+	"context"
 	"encoding/binary"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -155,6 +158,107 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 	}
 
 	utxo.CountLaneSpends(laneStoreName, 0, n)
+}
+
+// RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
+// parentLanePos bin of each record in txids with parents[i], the copy its spends answered, in one
+// batch of update-only writes, so a record deleted meanwhile is not created again. It is called only
+// by a below-checkpoint list, for a child created before its spends whose copy turned out missing or
+// wrong. A record whose write fails keeps the copy it had; the counter says how many.
+func (s *Store) RepairParentLanePositions(_ context.Context, txids []chainhash.Hash, parents [][]uint64) error {
+	if len(txids) == 0 {
+		return nil
+	}
+
+	policy := aerospike.NewBatchWritePolicy()
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+
+	records := make([]aerospike.BatchRecordIfc, 0, len(txids))
+
+	for i := range txids {
+		bin, err := parentLanePositionsBin(parents[i])
+		if err != nil {
+			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
+			continue
+		}
+
+		key, err := aerospike.NewKey(s.namespace, s.setName, txids[i].CloneBytes())
+		if err != nil {
+			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
+			continue
+		}
+
+		records = append(records, aerospike.NewBatchWrite(policy, key, aerospike.PutOp(bin)))
+	}
+
+	if len(records) == 0 {
+		return nil
+	}
+
+	err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), records)
+
+	written, failed := 0, 0
+
+	for _, r := range records {
+		if err == nil && r.BatchRec().Err == nil {
+			written++
+		} else {
+			failed++
+		}
+	}
+
+	utxo.CountLaneParentCopyRepairs(laneStoreName, written, failed)
+
+	if err != nil {
+		return errors.NewStorageError("[RepairParentLanePositions] writing %d parent lane copies", len(records), err)
+	}
+
+	return nil
+}
+
+// countLaneCheckpointSpends counts the outputs of a spend that carried lane.CheckpointSpender, on a
+// server the start-up probe found writing the slot, as carried=checkpoint, and as not carried
+// otherwise.
+func (s *Store) countLaneCheckpointSpends(n int) {
+	if s.laneSlotWrites.Load() && !s.useExpressionSpend() {
+		utxo.CountLaneCheckpointSpends(laneStoreName, n)
+		return
+	}
+
+	utxo.CountLaneSpends(laneStoreName, 0, n)
+}
+
+// countLaneParentPositions counts, for the spends of one successful spend call, whether each answer
+// carried the spent record's own lane position, and why not. An output past the first
+// utxoBatchSize lives on a page record, which holds no position when it was written before page
+// records carried one. The Lua and native routes report
+// it only when the spend carried the spender's position (carriedPosition) and the start-up probe
+// found the server reporting it; the expression operate reads it itself.
+func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition bool) {
+	var reported, page, unasked, server, record int
+
+	expression := s.useExpressionSpend()
+
+	for _, sp := range spends {
+		switch {
+		case sp.ParentLanePosition != lane.None:
+			reported++
+		case s.utxoBatchSize > 0 && int(sp.Vout) >= s.utxoBatchSize:
+			page++
+		case !expression && !carriedPosition:
+			unasked++
+		case !expression && !s.laneParentReplies.Load():
+			server++
+		default:
+			record++
+		}
+	}
+
+	utxo.CountLaneSpendParentPositions(laneStoreName, "", reported)
+	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionPage, page)
+	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionUnasked, unasked)
+	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionServer, server)
+	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionRecord, record)
 }
 
 // laneStoreName labels this store's lane position counters.

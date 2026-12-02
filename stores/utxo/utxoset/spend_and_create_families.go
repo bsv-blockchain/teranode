@@ -987,6 +987,12 @@ func (w *nettedWrite) nettedInChunk(run *chunkRun) {
 				SpendingData: &spendpkg.SpendingData{TxID: &it.txid, Vin: vin}}
 			it.spends[vin] = rec
 
+			// A parent created in this chunk answers with the position it is created with, as a
+			// spent coin row answers with its own (runSpendPlan).
+			if w.s.laneShadow && w.positions != nil {
+				rec.ParentLanePosition = w.positions[parent.pos]
+			}
+
 			out := parent.tx.Outputs[in.PreviousTxOutIndex]
 			if out == nil || out.LockingScript == nil || !utxo.ShouldStoreOutputAsUTXO(out, w.blockHeight, genesis) {
 				rec.Err = errors.NewTxNotFoundError("[utxoset][SpendAndCreateMulti] output %d of %s is not a spendable output", in.PreviousTxOutIndex, parent.txid.String())
@@ -1118,7 +1124,15 @@ func (w *nettedWrite) createInChunk(ctx context.Context, dbTx pgx.Tx, run *chunk
 	items := make([]*createItem, len(planned))
 	for i, k := range planned {
 		it := run.its[k]
-		items[i] = &createItem{tx: it.tx, blockHeight: w.blockHeight, options: listItemOptions(w.list, w.positions, it.pos)}
+		options := listItemOptions(w.list, w.positions, it.pos)
+
+		// The child's copy of its parents' lane positions, from what its spends answered: the
+		// outside coins spent above and the parents netted in this chunk.
+		if w.s.laneShadow {
+			options.ParentLanePositions = utxo.SpendLanePositions(it.tx, it.spends)
+		}
+
+		items[i] = &createItem{tx: it.tx, blockHeight: w.blockHeight, options: options}
 	}
 
 	plan := w.s.planCreates(items)

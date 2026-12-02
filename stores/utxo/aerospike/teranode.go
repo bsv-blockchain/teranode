@@ -67,14 +67,19 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
+
+// responseLanePos is the spendMulti reply key carrying the spent record's own lane position, an
+// Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned).
+const responseLanePos = "lanePos"
 
 //go:embed teranode.lua
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v72" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v73" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -292,6 +297,12 @@ type LuaMapResponse struct {
 	// which never counts as historical (utxo.IsHistoricalSpend). A native-op server that does not
 	// report it fails probeNativeReplayProtection.
 	IdempotentHeights map[int]uint32 `json:"-"`
+	// LanePosition is the spent record's own lane position (util/lane), set (HasLanePosition) only
+	// on a spendMulti reply that carries one: the server reports it for a record with a lanePos bin
+	// when a spend item of the call carried the spender's lane position. A value that is not a
+	// valid position is dropped, so the spends get no position rather than a wrong one.
+	LanePosition    uint64 `json:"lanePos,omitempty"`
+	HasLanePosition bool   `json:"-"`
 	// DeleteAtHeight is the master record's stamped delete-at-height, present only with a DAHSET signal from a Lua package that reports it.
 	DeleteAtHeight    int  `json:"deleteAtHeight,omitempty"`
 	HasDeleteAtHeight bool `json:"-"`
@@ -330,6 +341,8 @@ func (r *LuaMapResponse) Reset() {
 	r.Status = ""
 	r.Idempotent = nil
 	r.IdempotentHeights = nil
+	r.LanePosition = 0
+	r.HasLanePosition = false
 	r.ErrorCode = ""
 	r.Message = ""
 	r.Signal = ""
@@ -517,6 +530,15 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 			}
 
 			result.IdempotentHeights[idx] = uint32(height)
+		}
+	}
+
+	if v, ok := respMap[responseLanePos]; ok {
+		if p, ok := luaResponseInt(v); ok {
+			if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+				result.LanePosition = position
+				result.HasLanePosition = true
+			}
 		}
 	}
 

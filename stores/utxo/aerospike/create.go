@@ -1088,11 +1088,16 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	// add the created at bin in milliseconds to the first record
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(time.Now().UnixMilli()))))
 
-	// The lane position goes on the master record only, in the same write that
-	// creates it. lane.None writes no bin, so a record created without one is
-	// identical to what it was before lane positions existed.
+	// The lane position goes on the master record and on every page record, in the
+	// same write that creates each: a spend of an output on a page answers its
+	// transaction's position from the page it writes (teranode.lua reportLanePos).
+	// Every record of a transaction holds the same position. lane.None writes no bin,
+	// so a record created without one is identical to what it was before lane
+	// positions existed.
 	if lanePosition != lane.None {
-		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
+		for i := range batches {
+			batches[i] = append(batches[i], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
+		}
 	}
 
 	if len(batches) > 1 {

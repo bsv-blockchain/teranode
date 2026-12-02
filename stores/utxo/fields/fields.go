@@ -94,6 +94,8 @@ const (
 	// migration off, before it existed, or a tool that opens its own store), and
 	// on utxoset unreadable once the row carrying it has aged out; see
 	// meta.Data.LanePosition. At shadow the daemon refuses unsupported stores.
+	// On Aerospike every record of the transaction, the master and each page,
+	// holds the same position, so a spend on a page can answer it.
 	// Not part of utxo.MetaFields: a caller names it.
 	LanePosition FieldName = "lanePos"
 	// SpendingLanePositions is the slot lane-position bin: a byte string on the

@@ -3025,9 +3025,18 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 	limit := u.settings.UtxoStore.SpendBatcherSize * u.settings.UtxoStore.SpendBatcherConcurrency * 2
 
+	opts := []utxo.CreateOption{utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)}
+
+	// These transactions have no record and so no lane position. At shadow their spends write the
+	// checkpoint marker into each parent's slot instead: they run only for a block at or below the
+	// highest checkpoint (shouldSkipUnspendableCreate), which cannot be reorged, so the pruner's lane
+	// rule can take the spender as settled. An empty slot then still means a spend made without lanes.
+	if u.settings.UtxoStore.LaneMigration.Stamps() && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
+	}
+
 	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(ctx context.Context, item txApply) error {
-		if _, _, err := u.utxoStore.SpendAndCreate(ctx, item.tx, block.Height, utxo.WithSpendOnly(),
-			utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)); err != nil {
+		if _, _, err := u.utxoStore.SpendAndCreate(ctx, item.tx, block.Height, opts...); err != nil {
 			if errors.IsRetryableError(err) {
 				return err
 			}

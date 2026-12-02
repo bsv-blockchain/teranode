@@ -28,12 +28,28 @@ var (
 		[]string{"store", "kind", "carried"},
 	)
 
+	prometheusLaneSpendParentPositions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "spend_parent_positions_total",
+			Help:      "Spent outputs a UTXO store answered at utxostore_laneMigration shadow, by store, reported (yes when the spend's answer carried the lane position of the spent output's own transaction, which the spender stores as its copy of its parents' positions) and reason, empty for yes. For no, reason page is an output on an Aerospike page record, which holds no position; server is a spend on a route whose server the start-up probe found not reporting it; unasked is a spend that sent no spender position, which the Lua and native routes need before they report it; record is a parent record with no position, written before lane positions were on",
+		},
+		[]string{"store", "reported", "reason"},
+	)
+
+	prometheusLaneParentCopyRepairs = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "lane",
+		Name:      "parent_copy_repairs_total",
+		Help:      "Repair writes of a child's copy of its parents' lane positions, at utxostore_laneMigration shadow, by store and result (written, failed, unsupported: a store with no repair write). A below-checkpoint list creates a chained child before its spends from the positions it took for its parents; it repairs the copy only when a parent turned out already stored, with an older position, or the child also spends a parent from outside the list",
+	}, []string{"store", "result"})
 	prometheusLaneSpendPositions = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "spend_positions_total",
-			Help:      "Spent outputs a UTXO store recorded at utxostore_laneMigration shadow, by store and carried. The label means different things on the two stores. On utxoset, yes when the spend's journal row copies a lane_position from the spent output's coin row, the position of the transaction that created the output; no means that output was created before lane positions were on, or this database lacks the lane_position columns on utxo and spend_journal (teranode-cli prepare-lane-schema adds them), in which case every spend counts no. The spender's own position is not what it counts there: utxoset keeps it on the spender's record, reached through the journal row's spending_txid, and teranode_lane_record_positions_total with kind own counts it. On Aerospike, yes when the spend sent the spender's lane position on the Lua or native route of a server the start-up probe found recording it (a same-spender repeat writes nothing and still counts yes). It covers spends that leave a spent record, a spend-journal row on utxoset or a parent slot on Aerospike; a below-checkpoint netted list on utxoset deletes its spent coins outright, writes neither, and is not counted",
+			Help:      "Spent outputs a UTXO store recorded at utxostore_laneMigration shadow, by store and carried. The label means different things on the two stores. On utxoset, yes when the spend's journal row copies a lane_position from the spent output's coin row, the position of the transaction that created the output; no means that output was created before lane positions were on, or this database lacks the lane_position columns on utxo and spend_journal (teranode-cli prepare-lane-schema adds them), in which case every spend counts no. The spender's own position is not what it counts there: utxoset keeps it on the spender's record, reached through the journal row's spending_txid, and teranode_lane_record_positions_total with kind own counts it. On Aerospike, yes when the spend sent the spender's lane position on the Lua or native route of a server the start-up probe found recording it (a same-spender repeat writes nothing and still counts yes), and checkpoint when it sent lane.CheckpointSpender instead, for a transaction quick validation stores no record for in a checkpointed block. It covers spends that leave a spent record, a spend-journal row on utxoset or a parent slot on Aerospike; a below-checkpoint netted list on utxoset deletes its spent coins outright, writes neither, and is not counted",
 		},
 		[]string{"store", "carried"},
 	)
@@ -54,6 +70,50 @@ func CountLaneRecord(store string, own bool, hasParents, parents bool) {
 
 	if hasParents {
 		prometheusLaneRecordPositions.WithLabelValues(store, LaneCoverageParents, carriedLabel(parents)).Inc()
+	}
+}
+
+// Reasons a spend's answer carried no lane position for the spent output's transaction; see
+// teranode_lane_spend_parent_positions_total.
+const (
+	LaneParentPositionPage    = "page"
+	LaneParentPositionServer  = "server"
+	LaneParentPositionUnasked = "unasked"
+	LaneParentPositionRecord  = "record"
+)
+
+// CountLaneSpendParentPositions counts n spent outputs of store whose answer carried the spent
+// output's transaction's lane position, with reason "", or did not, with the reason why.
+func CountLaneSpendParentPositions(store, reason string, n int) {
+	if n <= 0 {
+		return
+	}
+
+	if reason == "" {
+		prometheusLaneSpendParentPositions.WithLabelValues(store, "yes", "").Add(float64(n))
+		return
+	}
+
+	prometheusLaneSpendParentPositions.WithLabelValues(store, "no", reason).Add(float64(n))
+}
+
+// CountLaneParentCopyRepairs counts the repair writes of a child's copy of its parents' lane
+// positions (ParentLanePositionsRepairer), written and failed.
+func CountLaneParentCopyRepairs(store string, written, failed int) {
+	if written > 0 {
+		prometheusLaneParentCopyRepairs.WithLabelValues(store, "written").Add(float64(written))
+	}
+
+	if failed > 0 {
+		prometheusLaneParentCopyRepairs.WithLabelValues(store, "failed").Add(float64(failed))
+	}
+}
+
+// CountLaneCheckpointSpends counts n spent outputs whose spend recorded lane.CheckpointSpender in
+// the parent's slot, as carried=checkpoint.
+func CountLaneCheckpointSpends(store string, n int) {
+	if n > 0 {
+		prometheusLaneSpendPositions.WithLabelValues(store, "checkpoint").Add(float64(n))
 	}
 }
 

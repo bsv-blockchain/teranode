@@ -199,8 +199,11 @@ type PruneJudge struct {
 	// verdicts counts by today, lanes and reason.
 	verdicts [3][3][numReasons]uint64
 	vias     [3]uint64
-	reads    map[string]uint64
-	unjudged map[string]uint64
+	// checkpointSpenders counts spenders taken as settled by lane.CheckpointSpender, a lookup that
+	// needs no index.
+	checkpointSpenders uint64
+	reads              map[string]uint64
+	unjudged           map[string]uint64
 	// elapsed is the time the store reported in the lane rule (Time).
 	elapsed time.Duration
 	// gateKeys are the disagreement log's keys for this store, today-only then lanes-only.
@@ -329,6 +332,13 @@ func whoName(spender bool) string {
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
 // coinbase is set for a coinbase parent, which no row lists.
 func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
+	// A spender quick validation stored no record for, in a block at or below the highest
+	// checkpoint, which cannot be reorged (lane.CheckpointSpender).
+	if spender && pos == lane.CheckpointSpender {
+		j.checkpointSpenders++
+		return reasonNone, lane.Answer{}
+	}
+
 	if !lane.Valid(pos) {
 		return reasonNoPosition, lane.Answer{}
 	}
@@ -438,6 +448,10 @@ func (j *PruneJudge) Done() {
 		if n > 0 {
 			prometheusLanePrunerLookups.WithLabelValues(j.store, lane.Via(via).String()).Add(float64(n)) //nolint:gosec // via is 0 to 2
 		}
+	}
+
+	if j.checkpointSpenders > 0 {
+		prometheusLanePrunerLookups.WithLabelValues(j.store, lanePrunerViaCheckpoint).Add(float64(j.checkpointSpenders))
 	}
 
 	for kind, n := range j.reads {

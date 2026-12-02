@@ -21,6 +21,10 @@ import (
 // server that stored anything but the full 64 bits fails the probe.
 var probeLaneSlotPosition = lane.Pack(200, 1)
 
+// probeLaneRecordPosition is the probe record's own lane position, which a server that reports the
+// spent record's position echoes in the spend reply. Lane 201 also sets the top bit.
+var probeLaneRecordPosition = lane.Pack(201, 1)
+
 // probeLaneSlotWrites reports whether the server records a spend's lane position in the parent's
 // slot, the spendLanePos bin. It writes a one-output probe record, spends it with a lane position
 // through spendMulti (the native sub-op when that is in use, the Lua UDF otherwise), reads the bin
@@ -30,6 +34,11 @@ var probeLaneSlotPosition = lane.Pack(200, 1)
 // through Lua that does write the bin. It runs only with lane positions on, and its answer only
 // decides how spends are counted: a spend carries its position either way, and a server that
 // predates the lanePos key ignores it. Every failure answers false, with a warning.
+//
+// The same spend also checks the reply: the probe record carries its own lane position, and a
+// server that reports the spent record's position echoes it (laneParentReplies). A server that does
+// not leaves every spend on that route without the parent's position, which only means the child
+// gets no copy of it; countLaneParentPositions counts those spends under reason server.
 //
 // Like probeConflictingIndex, the probe record is no transaction anything else reads: it carries no
 // txID, unminedSince or createdAt bin, so block assembly's unmined iterator and the pruner's
@@ -67,7 +76,7 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 		return warn("utxo hash: %v", err)
 	}
 
-	bins, err := s.GetBinsToStore(tx, 1, nil, nil, nil, false, txHash, false, false, false, lane.None, nil)
+	bins, err := s.GetBinsToStore(tx, 1, nil, nil, nil, false, txHash, false, false, false, probeLaneRecordPosition, nil)
 	if err != nil || len(bins) != 1 {
 		return warn("record: %v", err)
 	}
@@ -120,6 +129,14 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 
 	if res.Status != LuaStatusOK || len(res.Errors) != 0 {
 		return warn("spend not accepted (%+v)", res)
+	}
+
+	if res.HasLanePosition && res.LanePosition == probeLaneRecordPosition {
+		s.laneParentReplies.Store(true)
+		s.logger.Infof("[lane] slot position probe: the server reports the spent record's lane position in the spend reply")
+	} else {
+		s.logger.Warnf("[lane] slot position probe: the spend reply carried %#x (present %t) for a record at %#x; this server does not report the spent record's lane position, so children written by spends on this route get no copy of their parents' positions",
+			res.LanePosition, res.HasLanePosition, probeLaneRecordPosition)
 	}
 
 	rec, err := s.client.Get(nil, key, fields.SpendingLanePositions.String())
