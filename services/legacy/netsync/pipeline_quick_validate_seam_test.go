@@ -2,6 +2,8 @@ package netsync
 
 import (
 	"bytes"
+	"context"
+	"net/url"
 	"testing"
 	"time"
 
@@ -15,8 +17,11 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
 	"github.com/bsv-blockchain/teranode/settings"
+	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -69,7 +74,9 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 	// at height 0 would be a hundred blocks too young to spend.
 	for seed := byte(1); seed <= 4; seed++ {
 		parent := bt.NewTx()
-		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+		// Extended with the value it spends, so a store that computes the parent's fee on
+		// create (Aerospike) can; the txid does not cover these fields.
+		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
 		require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
 		parent.Inputs = append(parent.Inputs, in)
 		parent.Outputs = append(parent.Outputs,
@@ -167,6 +174,38 @@ func newSettingsForSeam(t *testing.T, route seamRoute) *settingsForSeam {
 // default) or spending by outpoint (the SQL stores' opt-in).
 type seamRoute struct {
 	quick, outpointOnly bool
+
+	// aerospike runs the stack on an Aerospike UTXO store instead of the SQL one.
+	aerospike bool
+}
+
+// openSeamAerospike opens an Aerospike UTXO store on a fresh container, over the seam's settings.
+// It skips the test when no container runtime is available.
+func openSeamAerospike(t *testing.T, s *settings.Settings) utxo.Store {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	var store *utxoaerospike.Store
+
+	// The namespace can refuse writes for a few seconds after the port opens.
+	require.Eventually(t, func() bool {
+		store, err = utxoaerospike.New(context.Background(), ulogger.TestLogger{}, s, u)
+
+		return err == nil
+	}, time.Minute, time.Second, "open the aerospike store")
+
+	store.SetExternalStore(blobmemory.New())
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	return store
 }
 
 // TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation is the
@@ -190,6 +229,9 @@ type seamRoute struct {
 //     commits with mined_set.
 //   - "quick validation, outpoint-only": the SQL stores' opt-in. As above, but it
 //     spends by outpoint and records fee 0.
+//   - "quick validation on aerospike": the same block on an Aerospike UTXO store with
+//     outpoint-only spends switched on, which Aerospike does not support, so it reads
+//     the parents and records real fees as in the second subtest.
 //
 // Each subtest asserts which route the server took, by the quick-validation commit
 // histogram, and which spend mode, by the outpoint-only blocks counter. All assert
@@ -205,6 +247,7 @@ func TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation(t *te
 	t.Run("full validation", func(t *testing.T) { runSeam(t, seamRoute{}) })
 	t.Run("quick validation reading parents", func(t *testing.T) { runSeam(t, seamRoute{quick: true}) })
 	t.Run("quick validation, outpoint-only", func(t *testing.T) { runSeam(t, seamRoute{quick: true, outpointOnly: true}) })
+	t.Run("quick validation on aerospike", func(t *testing.T) { runSeam(t, seamRoute{quick: true, outpointOnly: true, aerospike: true}) })
 }
 
 func runSeam(t *testing.T, route seamRoute) {
@@ -218,14 +261,20 @@ func runSeam(t *testing.T, route seamRoute) {
 	// the blockvalidation server reads it on every route decision.
 	cfg.params.Checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: &f.hash}}
 
-	stack := newLegacyValidationStack(t, cfg.settings)
+	var stack *legacyValidationStack
+	if route.aerospike {
+		stack = newLegacyValidationStack(t, cfg.settings, openSeamAerospike(t, cfg.settings))
+	} else {
+		stack = newLegacyValidationStack(t, cfg.settings)
+	}
+
 	ctx := stack.ctx
 
 	// The parents are stamped as mined in genesis, block id 0. The full route's
 	// parent-on-chain check (model.Block.checkParentExistsOnChain) takes the
 	// genesis shortcut for that id; a parent with no block id at all fails it.
 	for _, parent := range f.parents {
-		_, err := stack.utxos.Create(ctx, parent, 0,
+		_, _, err := stack.utxos.SpendAndCreate(ctx, parent, 0, utxo.WithCreateOnly(),
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: model.GenesisBlockID, BlockHeight: 0}),
 			utxo.WithSkipExtendedInputs(true))
 		require.NoError(t, err)
@@ -269,7 +318,7 @@ func runSeam(t *testing.T, route seamRoute) {
 		wantQuick = 1
 	}
 
-	if route.quick && route.outpointOnly {
+	if route.quick && route.outpointOnly && !route.aerospike {
 		wantOutpointOnly = 1
 	}
 
@@ -304,7 +353,7 @@ func runSeam(t *testing.T, route seamRoute) {
 		require.NoError(t, err, "%s must have been created by block validation", tx.TxIDChainHash())
 		require.Contains(t, md.BlockIDs, meta.ID, "%s must be stamped with the block that mined it", tx.TxIDChainHash())
 
-		if route.quick && route.outpointOnly {
+		if route.quick && route.outpointOnly && !route.aerospike {
 			require.Zero(t, md.Fee, "%s: the outpoint-only mode reads no parent, so it records fee 0", tx.TxIDChainHash())
 		} else {
 			require.NotZero(t, md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())

@@ -487,7 +487,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 - CORRUPT: SHALL abort the catchup for re-download;
 - INCOMPLETE: SHALL abort the catchup and keep the files.
 
-**BV-QUICK-028.** `blockvalidation_catchup_allow_quick_validation` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Any disagreement MUST degrade to full validation, never to an unproven quick route. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+**BV-QUICK-028.** `blockvalidation_catchup_allow_quick_validation` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Block Validation SHALL decide the route from its own copy of the setting, so a proven legacy block MAY be quick-validated when only Block Validation has it on. Whatever the copies say, a block without `header_proven` MUST NOT be quick-validated. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
 
 **BV-QUICK-029.** Every below-checkpoint decision in this service SHALL derive its boundary from the single shared definition of the highest hardcoded checkpoint.
 
