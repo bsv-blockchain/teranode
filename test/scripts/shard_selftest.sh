@@ -34,7 +34,7 @@ loads=$(for i in $(seq 0 $((TOTAL-1))); do
         if (f[2] + 0 > max) max = f[2] + 0
       }
       for (i = 1; i < n; i++) { x = v[i]; for (j = i - 1; j >= 0 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
-      median = v[int(n / 2)]
+      median = n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2
     }
     { load += ($0 in w) ? w[$0] : median }
     END { print load + 0, max + 0 }'
@@ -46,22 +46,24 @@ if [ "$TOTAL" -gt 1 ] && [ "${spread% *}" -gt "${spread#* }" ]; then
   exit 1
 fi
 
-# Known answer at two shards: one heavy spec, two listed at 1 s, and every other spec
-# missing from the file, so weighed at the file's median (1). The heavy spec is 10 s
-# lighter than all the 1 s specs together, so shard 1 fills to its weight and the last
-# 10 alternate, starting on shard 0: shard 0 holds the heavy spec and 5 more. A wrong
-# fallback weight (0, or the heavy spec's) gives a different shard 0.
+# Known answer at two shards. The fixture lists four specs: a heavy one, and three at
+# 4, 2 and 1 s, so the median of its rows is 3 s (upper middle 4, lower 2). Every other
+# spec is missing from it, so weighs 3. The heavy spec equals the 4 s spec plus all but
+# 10 of the 3 s specs, so shard 1 fills to its weight, the last 10 alternate from
+# shard 0, and the 2 s spec breaks the tie onto shard 0: it holds 7 specs. A fallback
+# of 0, 1, the upper or lower middle, or the heavy weight gives a different count.
 if [ "$TOTAL" -eq 2 ]; then
   count=$(echo "$full" | grep -c .)
   heavy=$(echo "$full" | head -1)
-  heavy_seconds=$((count - 1 - 10))
+  heavy_seconds=$((4 + 3 * (count - 4 - 10)))
   fixture=$(mktemp)
   trap 'rm -f "$fixture"' EXIT
-  printf '%s\t%s\n%s\t1\n%s\t1\n' "$heavy" "$heavy_seconds" "$(echo "$full" | sed -n 2p)" "$(echo "$full" | sed -n 3p)" > "$fixture"
+  printf '%s\t%s\n%s\t4\n%s\t2\n%s\t1\n' "$heavy" "$heavy_seconds" \
+    "$(echo "$full" | sed -n 2p)" "$(echo "$full" | sed -n 3p)" "$(echo "$full" | sed -n 4p)" > "$fixture"
   shard0=$(SEQUENTIAL_DURATIONS_FILE=$fixture "$SCRIPT" --shard 0 --total 2 --list-only)
-  if ! echo "$shard0" | grep -qxF "$heavy" || [ "$(echo "$shard0" | grep -c .)" -ne 6 ]; then
-    echo "FAIL: with one $heavy_seconds s spec, shard 0 should hold it and 5 one-second specs, got:"
-    echo "$shard0"
+  if ! echo "$shard0" | grep -qxF "$heavy" || [ "$(echo "$shard0" | grep -c .)" -ne 7 ]; then
+    echo "FAIL: with one $heavy_seconds s spec, shard 0 should hold it and 6 more, got $(echo "$shard0" | grep -c .):"
+    echo "$shard0" | head -20
     exit 1
   fi
 fi
