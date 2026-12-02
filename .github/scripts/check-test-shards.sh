@@ -43,6 +43,11 @@ for wf in "${workflows[@]}"; do
       "make test-pkgs "*)
         p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n'
         runp="$(var TEST_RUN "$run")" skipp="$(var TEST_SKIP "$run")"
+        # Checked as written, before "-" stands for an absent filter below. Make expands a $.
+        for pat in "$runp" "$skipp"; do
+          [ -z "$pat" ] || [[ "$pat" =~ ^[A-Za-z0-9_^|()]+$ ]] ||
+            err "$wf: shard $shard splits by $pat; a split pattern may use only letters, digits and _ ^ | ( ), and names top-level tests only"
+        done
         for q in $p; do entries+="$q $shard ${runp:--} ${skipp:--}"$'\n'; done
         ;;
       *) err "$wf: shard $shard runs neither make test nor make test-pkgs" ;;
@@ -63,12 +68,8 @@ for wf in "${workflows[@]}"; do
   # runs. TEST_SKIP covers every package of its shard: a package no shard runs the
   # pattern for must have no top-level test the pattern matches, or that test runs nowhere.
   # The check matches with grep -E, so a split pattern may use only letters, digits and
-  # _ ^ $ | ( ), where grep -E and go test's regular expressions agree, and no slash.
+  # _ ^ | ( ), where grep -E and go test's regular expressions agree, and no slash.
   while read -r q shard runp skipp; do
-    for pat in "$runp" "$skipp"; do
-      [ "$pat" = - ] || [[ "$pat" =~ ^[A-Za-z0-9_^$|()]+$ ]] ||
-        err "$wf: shard $shard splits $q by $pat; a split pattern may use only letters, digits and _ ^ \$ | ( ), and names top-level tests only"
-    done
     # Patterns reach awk through the environment, which keeps their backslashes as written.
     if [ "$runp" != - ] && ! P="$q" R="$runp" awk '$1 == ENVIRON["P"] && $4 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard runs only TEST_RUN=$runp of $q, and no shard skips it to run the rest"
