@@ -618,6 +618,8 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 		// the step then fails.
 		stored  func(t *testing.T, f quickLaneCommitFixture) []lane.MapRow
 		wantErr bool
+		// failFirstInsert fails the step's first row insert, as a transient store error would.
+		failFirstInsert bool
 	}{
 		{name: "a block that takes rows", rows: true},
 		{name: "a run that unmarks the block", unset: true},
@@ -632,6 +634,7 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 		{name: "different rows stored", rows: true, wantErr: true, stored: func(t *testing.T, _ quickLaneCommitFixture) []lane.MapRow {
 			return rowsOf(t, []uint64{lane.Pack(3, 999)})
 		}},
+		{name: "a failed insert with nothing stored", wantErr: true, failFirstInsert: true},
 		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		}},
@@ -661,6 +664,10 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), stored))
 			}
 
+			if c.failFirstInsert {
+				f.bv.blockchainClient = &failFirstInsertChain{ClientI: f.bv.blockchainClient}
+			}
+
 			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0)
 			if c.wantErr {
 				require.Error(t, err)
@@ -680,6 +687,22 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			}
 		})
 	}
+}
+
+// failFirstInsertChain fails the first InsertLaneMapRows and passes every later call through.
+type failFirstInsertChain struct {
+	blockchain.ClientI
+	failed bool
+}
+
+func (c *failFirstInsertChain) InsertLaneMapRows(ctx context.Context, hash *chainhash.Hash, rows []lane.MapRow) error {
+	if !c.failed {
+		c.failed = true
+
+		return errors.NewStorageError("insert failed")
+	}
+
+	return c.ClientI.InsertLaneMapRows(ctx, hash, rows)
 }
 
 // BenchmarkMinedStep times the setMined worker's run over a stored 511-transaction block, record and
