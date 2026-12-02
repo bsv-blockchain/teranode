@@ -99,30 +99,50 @@ func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *test
 	mockUtxoStore.AssertNumberOfCalls(t, "ParentOutputsForValidation", 1)
 }
 
-// Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange guards the extend
-// path against an out-of-range PreviousTxOutIndex. The vout comes from the
-// (untrusted) child transaction; a raw tx that references a real parent but a
-// vout beyond that parent's output count must be rejected as invalid, the
-// verdict the store path gives for NoSuchIndex, rather than panicking on the
-// parent's Outputs[vout] or being reported as a processing error to retry.
+// A child spending a vout past the prefetched parent's outputs, or a nil output slot, must
+// get TX_INVALID, the store path's NoSuchIndex verdict, not a panic or a retried
+// processing error.
 func Test_getUtxoBlockHeightsAndExtendTx_PrefetchedVoutOutOfRange(t *testing.T) {
 	ctx := context.Background()
 
 	parentHash := chainhash.Hash{}
-	childTx := &bt.Tx{Inputs: []*bt.Input{{PreviousTxOutIndex: 99}}}
-	require.NoError(t, childTx.Inputs[0].PreviousTxIDAdd(&parentHash))
+	spendable := bscript.NewFromBytes([]byte{0x51})
 
-	// Parent exists and is confirmed, but has only 2 outputs (vouts 0 and 1).
-	prefetched := map[chainhash.Hash]*meta.Data{
-		parentHash: {BlockHeights: []uint32{100}, Tx: &bt.Tx{Outputs: []*bt.Output{{}, {}}}},
+	// Parent exists and is confirmed, with 2 output slots. Slot 0 is nil, as the
+	// external outputs read leaves an output it classes as unspendable.
+	for _, tc := range []struct {
+		name    string
+		vout    uint32
+		invalid string
+	}{
+		{"vout past the parent's outputs", 99, "has no output 99"},
+		{"vout at a nil output slot", 0, "has no output 0"},
+		{"vout at a spendable output", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			childTx := &bt.Tx{Inputs: []*bt.Input{{PreviousTxOutIndex: tc.vout}}}
+			require.NoError(t, childTx.Inputs[0].PreviousTxIDAdd(&parentHash))
+
+			prefetched := map[chainhash.Hash]*meta.Data{
+				parentHash: {BlockHeights: []uint32{100}, Tx: &bt.Tx{Outputs: []*bt.Output{nil, {Satoshis: 7, LockingScript: spendable}}}},
+			}
+
+			v := &Validator{}
+
+			_, err := v.getUtxoBlockHeightsAndExtendTx(ctx, childTx, "child", prefetched)
+			if tc.invalid == "" {
+				require.NoError(t, err)
+				require.Equal(t, uint64(7), childTx.Inputs[0].PreviousTxSatoshis)
+				require.Equal(t, spendable, childTx.Inputs[0].PreviousTxScript)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrTxInvalid)
+			require.NotErrorIs(t, err, errors.ErrProcessing)
+			require.Contains(t, err.Error(), tc.invalid)
+		})
 	}
-
-	v := &Validator{}
-
-	_, err := v.getUtxoBlockHeightsAndExtendTx(ctx, childTx, "child", prefetched)
-	require.ErrorIs(t, err, errors.ErrTxInvalid)
-	require.NotErrorIs(t, err, errors.ErrProcessing)
-	require.Contains(t, err.Error(), "has no output 99")
 }
 
 // prefetchParentTx builds the minimal parent metadata the unconditional

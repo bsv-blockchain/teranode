@@ -2166,46 +2166,7 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	if unifiedRoute {
 		u.logger.Debugf("[processBlockFound][%s] unified route: quick-validating legacy block at height %d", block.Hash().String(), block.Height)
 
-		// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
-		// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
-		// the record is dropped and downloaded again, with no strike and no mark, because the
-		// body was verified against the header at the pipeline sink before the record existed.
-		qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
-		u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
-
-		// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
-		// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
-		// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
-		// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
-		// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
-		// block, and deletes the parked record, blames the peer and marks the hash failed. A
-		// ServiceError is its retry-later row, which keeps the record and blames no one.
-		if isLocalPanic(qErr) {
-			attempts := u.recordPanicAttempt(hash, peerID)
-			u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
-
-			return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
-		}
-
-		// A structure or data file that does not hash to the key it is stored under comes back
-		// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
-		// cannot key on and would read as a judgement on the block. The route is legacy here
-		// (legacyUnifiedEligible requires it), so the file is this node's own and the sink has
-		// already verified the bytes it was written from. When the quarantine confirmed the blob
-		// removed, the record is corrupt and a re-download rewrites the file, so say so with the
-		// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
-		// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
-		// corrupt drop would loop every wanted-range pass, so that case is a local fault to
-		// retry later, which the caller reads as keep.
-		if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
-			if isUnquarantinedLocalSubtree(qErr) {
-				return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
-			}
-
-			return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
-		}
-
-		return qErr
+		return u.quickValidateLegacyBlock(ctx, block, peerID, baseURL)
 	}
 
 	if u.blockValidation.mustStayOnQuickValidation(block) {
@@ -2240,6 +2201,17 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	err = u.blockValidation.ValidateBlockWithOptions(ctx, block, baseURL, opts)
 	u.accountCorruptAttempt(hash, peerID, baseURL, err)
 
+	if err != nil && baseURL == "legacy" && headerProven && errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
+		// An id reservation for this block is held and it is not stored, so the store refused full
+		// validation, which would trust the records a cut quick validation left. Finish it the way
+		// the unified route does, which also needs the header proven to a checkpoint: catch-up, the
+		// other route that can, may not come back. Without the proof the refusal goes back to legacy,
+		// which keeps the block, because the blockchain AssignBlockID RPC can reserve any hash.
+		u.logger.Warnf("[processBlockFound][%s] an id reservation for this block is held; finishing it with quick validation", hash.String())
+
+		return u.quickValidateLegacyBlock(ctx, blockForQuickValidationRetry(block), peerID, baseURL)
+	}
+
 	if err != nil {
 		// A verdict on the block goes back as itself. The ServiceError wrap below is for
 		// everything else (a store that did not answer, a fetch that failed), which a caller
@@ -2254,6 +2226,68 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	}
 
 	return nil
+}
+
+// blockForQuickValidationRetry copies the parts of block that quick validation reads and stores,
+// without the id or state full validation's attempt left on it. SizeInBytes is stored with the
+// block and never written again, so it must travel too.
+func blockForQuickValidationRetry(block *model.Block) *model.Block {
+	return &model.Block{
+		Header:           block.Header,
+		CoinbaseTx:       block.CoinbaseTx,
+		Height:           block.Height,
+		Subtrees:         block.Subtrees,
+		TransactionCount: block.TransactionCount,
+		SizeInBytes:      block.SizeInBytes,
+	}
+}
+
+// quickValidateLegacyBlock quick-validates a legacy block and maps the result to the errors the
+// legacy caller's park reads. The unified route calls it, and so does a legacy block whose full
+// validation the store refused because an id reservation for the block is held.
+func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Block, peerID, baseURL string) error {
+	hash := block.Hash()
+
+	// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
+	// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
+	// the record is dropped and downloaded again, with no strike and no mark, because the
+	// body was verified against the header at the pipeline sink before the record existed.
+	qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
+	u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
+
+	// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
+	// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
+	// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
+	// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
+	// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
+	// block, and deletes the parked record, blames the peer and marks the hash failed. A
+	// ServiceError is its retry-later row, which keeps the record and blames no one.
+	if isLocalPanic(qErr) {
+		attempts := u.recordPanicAttempt(hash, peerID)
+		u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
+
+		return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
+	}
+
+	// A structure or data file that does not hash to the key it is stored under comes back
+	// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
+	// cannot key on and would read as a judgement on the block. The route is legacy here
+	// (both callers require it), so the file is this node's own and the sink has
+	// already verified the bytes it was written from. When the quarantine confirmed the blob
+	// removed, the record is corrupt and a re-download rewrites the file, so say so with the
+	// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
+	// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
+	// corrupt drop would loop every wanted-range pass, so that case is a local fault to
+	// retry later, which the caller reads as keep.
+	if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
+		if isUnquarantinedLocalSubtree(qErr) {
+			return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
+		}
+
+		return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
+	}
+
+	return qErr
 }
 
 // legacyUnifiedRoute reports whether this block takes the unified
