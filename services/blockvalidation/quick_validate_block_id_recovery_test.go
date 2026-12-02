@@ -177,9 +177,9 @@ func (h *preBindHarness) openFileChain() blockchainstore.Store {
 	return store
 }
 
-// blockIDBases hands each blockchain store a test opens block ids of its own. model.UpdateTxMinedStatus
-// refuses a block id it is already marking anywhere in the process, so kill runs side by side must
-// not issue the same ids.
+// blockIDBases spaces the id sequences of the stores openFileChain and withQuickLaneBlockchain open
+// 1,000 ids apart. model.UpdateTxMinedStatus refuses a block id it is already marking anywhere in the
+// process, so kill runs side by side must not issue the same ids.
 var blockIDBases atomic.Uint64
 
 // startBlockIDsApart moves the id sequence of store, while it has issued no id, to a base no other
