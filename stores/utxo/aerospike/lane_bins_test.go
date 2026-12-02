@@ -3,6 +3,7 @@ package aerospike
 import (
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -114,6 +115,32 @@ func TestCountLaneSpendsOnlyOnARouteThatRecords(t *testing.T) {
 			s.countLaneSpends(2, true)
 			require.InDelta(t, yes+tc.carried, laneSpendCount(t, "yes"), 0)
 			require.InDelta(t, no+2-tc.carried, laneSpendCount(t, "no"), 0)
+		})
+	}
+}
+
+// A spend that did not answer the parent's position is counted under the first reason that
+// explains it: no spender position sent, a server that does not report it, then an old page.
+func TestCountLaneParentPositionsReasons(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	pageVout := uint32(130) //nolint:gosec // past the batch size below
+
+	for _, tc := range []struct {
+		name           string
+		carried, reply bool
+		want           string
+	}{
+		{name: "no spender position sent", carried: false, reply: true, want: utxo.LaneParentPositionUnasked},
+		{name: "a server that does not report it", carried: true, reply: false, want: utxo.LaneParentPositionServer},
+		{name: "a page that answered none", carried: true, reply: true, want: utxo.LaneParentPositionPage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Store{settings: tSettings, utxoBatchSize: 128}
+			s.laneParentReplies.Store(tc.reply)
+
+			before := laneParentReasonCount(t, tc.want)
+			s.countLaneParentPositions([]*utxo.Spend{{Vout: pageVout}}, tc.carried)
+			require.InDelta(t, 1, laneParentReasonCount(t, tc.want)-before, 0)
 		})
 	}
 }

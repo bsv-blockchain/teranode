@@ -304,11 +304,11 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 // ParentLanePositions turns one lane position per input into one per distinct parent, in the order
 // subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
-// returns nil for nil, and for a transaction with no inputs. The validator builds the list from its
-// parent reads, SequentialSpendAndCreate from its spends' answers (Spend.ParentLanePosition), and the
-// shadow check of block validation compares by the same order.
+// returns nil for nil, for a transaction with no inputs, and for a list that does not have one
+// position per input. The validator builds the list from its parent reads, and the stores from
+// their spends' answers (Spend.ParentLanePosition).
 func ParentLanePositions(tx *bt.Tx, inputLanes []uint64) []uint64 {
-	if inputLanes == nil || len(tx.Inputs) == 0 {
+	if inputLanes == nil || len(tx.Inputs) == 0 || len(inputLanes) != len(tx.Inputs) {
 		return nil
 	}
 

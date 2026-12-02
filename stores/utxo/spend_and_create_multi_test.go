@@ -122,15 +122,17 @@ type listLaneFakeStore struct {
 	real     map[chainhash.Hash]uint64
 	existing map[chainhash.Hash]bool
 
-	mu      sync.Mutex
-	created map[chainhash.Hash]*CreateOptions
-	burns   map[string]int
-	repairs map[chainhash.Hash][]uint64
+	mu        sync.Mutex
+	created   map[chainhash.Hash]*CreateOptions
+	spendLane map[chainhash.Hash]uint64
+	burns     map[string]int
+	repairs   map[chainhash.Hash][]uint64
 }
 
 func newListLaneFakeStore(take []uint64, real map[chainhash.Hash]uint64, existing ...*bt.Tx) *listLaneFakeStore {
 	s := &listLaneFakeStore{take: take, real: real, existing: map[chainhash.Hash]bool{},
-		created: map[chainhash.Hash]*CreateOptions{}, burns: map[string]int{}, repairs: map[chainhash.Hash][]uint64{}}
+		created: map[chainhash.Hash]*CreateOptions{}, spendLane: map[chainhash.Hash]uint64{}, burns: map[string]int{},
+		repairs: map[chainhash.Hash][]uint64{}}
 
 	for _, tx := range existing {
 		s.existing[*tx.TxIDChainHash()] = true
@@ -159,6 +161,10 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 	txid := *tx.TxIDChainHash()
 
 	if o.SpendOnly {
+		s.mu.Lock()
+		s.spendLane[txid] = o.LanePosition
+		s.mu.Unlock()
+
 		return nil, s.answers(tx), nil
 	}
 
@@ -208,10 +214,10 @@ func (s *listLaneFakeStore) BatchDecorate(_ context.Context, items []*Unresolved
 	return nil
 }
 
-// A below-checkpoint list creates a child with a parent in the list before its spends. The child's
-// create carries the positions the list took for its parents; when a parent was already stored, or
-// the child also spends a parent from outside the list, the child's own spends answer the real
-// positions and the list repairs the copy once. No other child is written twice.
+// A below-checkpoint list creates a child with a parent in the list before its spends, with the
+// positions the list took for its parents. When a parent was already stored, or the child also
+// spends an outside parent, the list repairs the copy from the spends' answers, or removes it when
+// they gave none. A stored transaction is spent with the position its record holds.
 func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	outside := outsideOutpoint(1)
 	parent := multiTx(t, 1, 3, outsideOutpoint(2))
@@ -219,20 +225,30 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	mixed := multiTx(t, 3, 1, outside, outOf(parent, 1))
 	stored := multiTx(t, 4, 1, outsideOutpoint(3))
 	orphan := multiTx(t, 5, 1, outOf(stored, 0))
+	unplaced := multiTx(t, 6, 1, outsideOutpoint(4)) // stored before lane positions
+	stray := multiTx(t, 7, 1, outOf(unplaced, 0))
+	repeat := multiTx(t, 8, 1, outOf(parent, 2)) // stored by an earlier attempt of this list
+	quietParent := multiTx(t, 9, 1, outsideOutpoint(5))
+	quietChild := multiTx(t, 10, 1, outOf(quietParent, 0)) // its spend answers no position, as on an older server
 
-	taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3), lane.Pack(4, 4), lane.Pack(4, 5)}
+	taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3), lane.Pack(4, 4), lane.Pack(4, 5), lane.Pack(4, 6), lane.Pack(4, 7), lane.Pack(4, 8),
+		lane.Pack(4, 9), lane.Pack(4, 10)}
 	real := map[chainhash.Hash]uint64{
 		*parent.TxIDChainHash(): taken[0],
 		outside.TxID:            lane.Pack(2, 77),
 		*stored.TxIDChainHash(): lane.Pack(1, 9), // stored earlier, with an older position
+		*repeat.TxIDChainHash(): lane.Pack(1, 11),
 	}
 
-	store := newListLaneFakeStore(taken, real, stored)
+	store := newListLaneFakeStore(taken, real, stored, unplaced, repeat)
 
 	results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-		[]*bt.Tx{parent, child, mixed, stored, orphan}, 100, WithBelowCheckpoint())
+		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild}, 100, WithBelowCheckpoint())
 	require.NoError(t, err)
 	require.Equal(t, MultiTxExisted, results[3].Status)
+	require.Equal(t, MultiTxExisted, results[5].Status)
+	require.Equal(t, MultiTxExisted, results[7].Status)
+	require.Equal(t, lane.Pack(1, 11), store.spendLane[*repeat.TxIDChainHash()], "a stored chained child spends with its record's own position")
 
 	for i, tx := range []*bt.Tx{parent, child, mixed, orphan} {
 		o := store.created[*tx.TxIDChainHash()]
@@ -247,9 +263,12 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	require.Equal(t, map[chainhash.Hash][]uint64{
 		*mixed.TxIDChainHash():  {lane.Pack(2, 77), taken[0]},
 		*orphan.TxIDChainHash(): {lane.Pack(1, 9)},
-	}, store.repairs, "only the two children whose copy the spends contradict are written again")
+		*stray.TxIDChainHash():  nil,
+	}, store.repairs, "only the children whose copy the spends contradict or cannot confirm are written again")
+	require.Equal(t, []uint64{taken[8]}, store.created[*quietChild.TxIDChainHash()].ParentLanePositions,
+		"a copy of a parent this list wrote stands without an answer to confirm it")
 
-	require.Equal(t, map[string]int{LaneBurnExists: 1}, store.burns, "the stored transaction's taken position burns; every created one is on its record")
+	require.Equal(t, map[string]int{LaneBurnExists: 3}, store.burns, "the stored transactions' taken positions burn; every created one is on its record")
 }
 
 // Without a store that takes a list's positions, a list runs as before: no create names a position

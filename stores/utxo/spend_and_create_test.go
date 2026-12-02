@@ -464,6 +464,8 @@ func TestParentLanePositionsFollowTxInpointsOrder(t *testing.T) {
 
 	require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(1, 1), lane.Pack(2, 1)}, ParentLanePositions(tx, inputLanes))
 	require.Nil(t, ParentLanePositions(tx, nil), "lane positions off")
+	require.Nil(t, ParentLanePositions(tx, inputLanes[:2]), "one position per input, or none")
+	require.Nil(t, ParentLanePositions(tx, []uint64{}))
 	require.Nil(t, ParentLanePositions(bt.NewTx(), []uint64{}), "no inputs")
 
 	// A wide transaction takes the set, and must give the same order.

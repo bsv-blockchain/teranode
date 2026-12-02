@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -90,6 +91,15 @@ func parentLanePositionsBin(parents []uint64) (*aerospike.Bin, error) {
 	return aerospike.NewBin(fields.ParentLanePositions.String(), list), nil
 }
 
+// repairParentLanePositionsBin is parentLanePositionsBin for a repair, where nil removes the bin.
+func repairParentLanePositionsBin(parents []uint64) (*aerospike.Bin, error) {
+	if parents == nil {
+		return aerospike.NewBin(fields.ParentLanePositions.String(), nil), nil
+	}
+
+	return parentLanePositionsBin(parents)
+}
+
 // decodeParentLanePositions parses a child's parent lane-position bin for a transaction with
 // parentCount distinct parents. Every position is required and must be valid.
 func decodeParentLanePositions(v interface{}, parentCount int) ([]uint64, error) {
@@ -161,13 +171,33 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 }
 
 // RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
-// parentLanePos bin of each record in txids with parents[i], the copy its spends answered, in one
-// batch of update-only writes, so a record deleted meanwhile is not created again. It is called only
-// by a below-checkpoint list, for a child created before its spends whose copy turned out missing or
-// wrong. A record whose write fails keeps the copy it had; the counter says how many.
-func (s *Store) RepairParentLanePositions(_ context.Context, txids []chainhash.Hash, parents [][]uint64) error {
+// parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
+// it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
+// created again. The batch runs under ctx's deadline. It is called only by a below-checkpoint list,
+// for a child created before its spends whose copy turned out missing or wrong. A record whose
+// write fails keeps the copy it had; the counter says how many.
+func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
+	}
+
+	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
+
+	// The batch runs under ctx's deadline, not only the configured batch timeout.
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, len(txids))
+			return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d parent lane copies", len(txids))
+		}
+
+		if batchPolicy.TotalTimeout == 0 || batchPolicy.TotalTimeout > remaining {
+			batchPolicy.TotalTimeout = remaining
+		}
+
+		if batchPolicy.SocketTimeout == 0 || batchPolicy.SocketTimeout > remaining {
+			batchPolicy.SocketTimeout = remaining
+		}
 	}
 
 	policy := aerospike.NewBatchWritePolicy()
@@ -176,7 +206,7 @@ func (s *Store) RepairParentLanePositions(_ context.Context, txids []chainhash.H
 	records := make([]aerospike.BatchRecordIfc, 0, len(txids))
 
 	for i := range txids {
-		bin, err := parentLanePositionsBin(parents[i])
+		bin, err := repairParentLanePositionsBin(parents[i])
 		if err != nil {
 			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, 1)
 			continue
@@ -195,7 +225,7 @@ func (s *Store) RepairParentLanePositions(_ context.Context, txids []chainhash.H
 		return nil
 	}
 
-	err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), records)
+	err := s.client.BatchOperate(batchPolicy, records)
 
 	written, failed := 0, 0
 
@@ -233,11 +263,11 @@ func (s *Store) countLaneCheckpointSpends(n int) {
 }
 
 // countLaneParentPositions counts, for the spends of one successful spend call, whether each answer
-// carried the spent record's own lane position, and why not. An output past the first
-// utxoBatchSize lives on a page record, which holds no position when it was written before page
-// records carried one. The Lua and native routes report
-// it only when the spend carried the spender's position (carriedPosition) and the start-up probe
-// found the server reporting it; the expression operate reads it itself.
+// carried the spent record's own lane position, and why not. The Lua and native routes report it
+// only when the spend carried the spender's position (carriedPosition) and the start-up probe found
+// the server reporting it; the expression operate reads it itself. Of the rest, an output past the
+// first utxoBatchSize lives on a page record, which holds no position when it was written before
+// page records carried one.
 func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition bool) {
 	var reported, page, unasked, server, record int
 
@@ -247,12 +277,12 @@ func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition b
 		switch {
 		case sp.ParentLanePosition != lane.None:
 			reported++
-		case s.utxoBatchSize > 0 && int(sp.Vout) >= s.utxoBatchSize:
-			page++
 		case !expression && !carriedPosition:
 			unasked++
 		case !expression && !s.laneParentReplies.Load():
 			server++
+		case s.utxoBatchSize > 0 && int(sp.Vout) >= s.utxoBatchSize:
+			page++
 		default:
 			record++
 		}

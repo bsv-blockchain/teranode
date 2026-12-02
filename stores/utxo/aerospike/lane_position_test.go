@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -957,6 +958,20 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		exists, err := client.Exists(nil, key)
 		require.NoError(t, err)
 		require.False(t, exists, "an update-only write creates nothing")
+
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+
+		require.Error(t, store.RepairParentLanePositions(expired, []chainhash.Hash{*child.TxIDChainHash()}, [][]uint64{nil}),
+			"a repair with no time left sends nothing")
+
+		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok, "the copy is untouched")
+
+		require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]uint64{nil}))
+
+		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.False(t, ok, "a nil copy removes the bin")
 	})
 }
 
