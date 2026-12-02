@@ -506,6 +506,7 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	j.Judge(TodayKeep, settled)
 
 	require.Len(t, log.warns, disagreementsLogged+1, "the alarm direction logs under its own gate")
+	require.Contains(t, log.last(), "decided by  "+chainhash.Hash{}.String(), "a settled verdict has no decider")
 	require.True(t, strings.Contains(log.warns[disagreementsLogged], "%s %s (log line %d)"))
 
 	j.Judge(TodayKeepUndo, settled)
