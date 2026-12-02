@@ -35,6 +35,8 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
 shard_case "unedited workflows" 0 's/^//' "$pr"
 shard_case "package excluded from unit but in no shard" 1 '/make test-pkgs /s#services/blockvalidation ##' "$pr" "$main"
 shard_case "package in two shards" 1 's#TEST_PKGS=stores/utxo/aerospike #TEST_PKGS="stores/utxo/aerospike model" #' "$pr" "$main"
+shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x#' "$pr" "$main"
+shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
 shard_case "shard missing from COVERAGE_SHARDS" 1 's#(COVERAGE_SHARDS: unit) aerospike#\1#' "$pr" "$main"
 shard_case "test-build-pkgs list drifts from TEST_EXCLUDE" 1 '/make test-build-pkgs /s#stores/utxo/aerospike ##' "$main"
 shard_case "workflows differ" 1 's#(coverage-|shard: |aerospike )slow#\1slower#g' "$pr"

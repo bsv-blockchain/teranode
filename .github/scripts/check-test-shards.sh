@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks the hand-kept lists of the Go test matrix in the PR and main workflows:
 # the unit shard's TEST_EXCLUDE is exactly the other shards' TEST_PKGS, with each
-# package in one shard only; every shard writes coverage-<shard>.out; COVERAGE_SHARDS
+# package in one shard only, unless two shards split it, one with TEST_RUN=<pattern>
+# and the other with TEST_SKIP=<the same pattern>; every shard writes coverage-<shard>.out; COVERAGE_SHARDS
 # names every shard; and both workflows define the same shards. Otherwise a package
 # left in TEST_EXCLUDE but in no shard's TEST_PKGS stops running with every job
 # green, and one in both runs twice.
@@ -24,10 +25,11 @@ matrix() {
 }
 
 # The value of make variable $1 in run line $2, quoted or not, one word per line.
+# A TEST_RUN or TEST_SKIP pattern has no spaces, so it comes back as one word.
 var() { sed -nE "s/.*(^|[[:space:]])$1=(\"[^\"]*\"|[^ ]*).*/\2/p" <<<"$2" | tr -d '"' | tr ' ' '\n' | sed '/^$/d'; }
 
 for wf in "${workflows[@]}"; do
-  shards="" excluded="" pkgs="" coverage="" units=0
+  shards="" excluded="" pkgs="" coverage="" units=0 entries=""
   while read -r shard profile run; do
     if [ "$shard" = coverage ]; then coverage="$profile $run"; continue; fi
     shards+="$shard"$'\n'
@@ -35,14 +37,34 @@ for wf in "${workflows[@]}"; do
     [ "$(var TEST_COVERPROFILE "$run")" = "coverage-$shard.out" ] || err "$wf: shard $shard does not set TEST_COVERPROFILE=coverage-$shard.out"
     case "$run" in
       "make test "*) units=$((units + 1)); excluded+="$(var TEST_EXCLUDE "$run")"$'\n' ;;
-      "make test-pkgs "*) p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n' ;;
+      "make test-pkgs "*)
+        p="$(var TEST_PKGS "$run")"; [ -n "$p" ] || err "$wf: shard $shard has no TEST_PKGS"; pkgs+="$p"$'\n'
+        runp="$(var TEST_RUN "$run")" skipp="$(var TEST_SKIP "$run")"
+        for q in $p; do entries+="$q $shard ${runp:--} ${skipp:--}"$'\n'; done
+        ;;
       *) err "$wf: shard $shard runs neither make test nor make test-pkgs" ;;
     esac
   done < <(matrix "$wf")
 
   [ "$units" -eq 1 ] || err "$wf: want one shard running make test, found $units"
-  dups="$(sed '/^$/d' <<<"$pkgs" | sort | uniq -d)"
-  [ -z "$dups" ] || err "$wf: packages in more than one shard: $(echo $dups)"
+  # A package may be in two shards only when one runs a pattern and the other skips it.
+  for d in $(sed '/^$/d' <<<"$pkgs" | sort | uniq -d); do
+    lines="$(awk -v p="$d" '$1 == p' <<<"$entries")"
+    runs="$(awk '$3 != "-" && $4 == "-" { print $3 }' <<<"$lines")"
+    skips="$(awk '$3 == "-" && $4 != "-" { print $4 }' <<<"$lines")"
+    if [ "$(wc -l <<<"$lines")" -ne 2 ] || [ -z "$runs" ] || [ "$runs" != "$skips" ]; then
+      err "$wf: package $d is in more than one shard, and not split by TEST_RUN and TEST_SKIP of one pattern"
+    fi
+  done
+  # A shard that runs part of a package needs a shard that runs the rest, and the reverse.
+  while read -r q shard runp skipp; do
+    if [ "$runp" != - ] && ! awk -v p="$q" -v r="$runp" '$1 == p && $4 == r { f = 1 } END { exit !f }' <<<"$entries"; then
+      err "$wf: shard $shard runs only TEST_RUN=$runp of $q, and no shard skips it to run the rest"
+    fi
+    if [ "$skipp" != - ] && ! awk -v r="$skipp" '$3 == r { f = 1 } END { exit !f }' <<<"$entries"; then
+      err "$wf: shard $shard skips TEST_SKIP=$skipp, and no shard runs it"
+    fi
+  done < <(sed '/^$/d' <<<"$entries")
   for p in $(sed '/^$/d' <<<"$pkgs$excluded" | sort -u); do
     [ -d "$p" ] || err "$wf: package $p does not exist"
   done
