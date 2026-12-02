@@ -76,10 +76,10 @@ const (
 	ReasonNotLoaded       = "not_loaded"
 	ReasonNoRows          = "no_rows"
 	ReasonSpenderUnread   = "spender_unread"
-	// ReasonCoinbase is a coinbase parent whose position is not in the coinbase lane: one stored
-	// before coinbases took the coinbase lane, with an ordinary leased position, or one the seeder
-	// imported. No row lists it, so the rule cannot say it is settled. It keeps, as any cannot_judge
-	// does. A coinbase in the coinbase lane is judged like any other parent, from its block's row.
+	// ReasonCoinbase is a coinbase parent with a valid position outside the coinbase lane that no
+	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one the
+	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
+	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
 )
 
@@ -107,8 +107,7 @@ type PruneCandidate struct {
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
 	// keeps, since no main-chain block takes it.
 	Conflicting bool
-	// Coinbase is a coinbase parent. One outside the coinbase lane that no row or floor takes, on or
-	// off the main chain, is answered ReasonCoinbase rather than unmined.
+	// Coinbase is a coinbase parent, for the parent's ReasonCoinbase (see position).
 	Coinbase bool
 	// Unread is set when some of the parent's slots could not be read, such as an Aerospike page
 	// another worker deleted first: the lane rule cannot say every spender is settled.
@@ -329,8 +328,8 @@ func whoName(spender bool) string {
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
-// coinbase is set for a coinbase parent: one outside the coinbase lane that nothing takes is
-// answered reasonCoinbase.
+// coinbase is set for a coinbase parent: a valid position outside the coinbase lane that no row
+// or the floor takes, on or off the main chain, is answered reasonCoinbase rather than unmined.
 func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
 	if !lane.Valid(pos) {
 		return reasonNoPosition, lane.Answer{}
