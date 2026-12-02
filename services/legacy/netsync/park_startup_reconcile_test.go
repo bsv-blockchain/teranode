@@ -55,7 +55,7 @@ func recoveredParkHarness(t *testing.T, proven bool) (*SyncManager, *recoveredPa
 	sm.rejectedTxns = txmap.NewSyncedMap[chainhash.Hash, struct{}](100)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
+	sm.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	// With a chain, so a commit stores the block where HandleConvertedBlock's

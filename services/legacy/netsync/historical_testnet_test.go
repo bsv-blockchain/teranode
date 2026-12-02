@@ -40,9 +40,9 @@ import (
 // production Wantable would not have asked for it before then, and this test
 // hands it over unasked to pin that refusal.
 //
-// Three subtests, each over its own stack:
+// Four subtests, each over its own stack:
 //
-//   - "full-validation": quick validation off (blockvalidation_catchup_allow_quick_validation
+//   - "full-validation": quick validation off (blockvalidation_quick_validate_below_checkpoint
 //     false, as svnode's -assumevalid=0). Every block takes ValidateBlockWithOptions, which is the route PR
 //     1732 wrote this test for: the expected-nBits rule it added lives there and
 //     nowhere on the quick route, so this subtest is the one that exercises it
@@ -57,6 +57,8 @@ import (
 //   - "quick-reading-parents": quick validation on, outpoint-only off, the default and
 //     Aerospike's only mode. The same heights, reading every parent output and
 //     recording real fees, with the parent-mined wait skipped for proven blocks.
+//   - "quick-on-aerospike": the same on an Aerospike UTXO store, with outpoint-only
+//     spends switched on, which Aerospike cannot honour, so it reads the parents.
 //
 // Each committed height asserts which route block validation took, by its quick
 // commit histogram (quickCommits), and which spend mode, by its outpoint-only
@@ -83,6 +85,9 @@ func TestLegacyHistoricalTestnetSync(t *testing.T) {
 	t.Run("full-validation", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{}) })
 	t.Run("unified-below-checkpoint", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{quick: true, outpointOnly: true}) })
 	t.Run("quick-reading-parents", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{quick: true}) })
+	t.Run("quick-on-aerospike", func(t *testing.T) {
+		runHistoricalTestnetSync(t, seamRoute{quick: true, outpointOnly: true, aerospike: true})
+	})
 }
 
 func runHistoricalTestnetSync(t *testing.T, route seamRoute) {
@@ -98,9 +103,15 @@ func runHistoricalTestnetSync(t *testing.T, route seamRoute) {
 	s.BlockAssembly.Disabled = true
 	s.GlobalBlockHeightRetention = 1000
 	s.BlockValidation.OutpointOnlyBelowCheckpoint = route.outpointOnly
-	s.BlockValidation.CatchupAllowQuickValidation = route.quick
+	s.BlockValidation.QuickValidateBelowCheckpoint = route.quick
 
-	stack := newLegacyValidationStack(t, s)
+	var stack *legacyValidationStack
+	if route.aerospike {
+		stack = newLegacyValidationStack(t, s, openSeamAerospike(t, s))
+	} else {
+		stack = newLegacyValidationStack(t, s)
+	}
+
 	ctx := stack.ctx
 	sm := newLegacySyncManager(t, stack, s, &params)
 
@@ -219,7 +230,7 @@ func runHistoricalTestnetSync(t *testing.T, route seamRoute) {
 			wantQuick = 1
 		}
 
-		if route.quick && route.outpointOnly {
+		if route.quick && route.outpointOnly && !route.aerospike {
 			wantOutpointOnly = 1
 		}
 

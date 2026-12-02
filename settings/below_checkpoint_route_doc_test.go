@@ -61,7 +61,7 @@ func TestBelowCheckpointRouteDocNoStalePhrases(t *testing.T) {
 		}
 	}
 
-	for _, key := range []string{"blockvalidation_outpoint_only_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"} {
+	for _, key := range []string{"blockvalidation_outpoint_only_below_checkpoint", "blockvalidation_quick_validate_below_checkpoint"} {
 		require.True(t, strings.Contains(blockvalidationMd, key), "the settings reference must have a row for the route key %s", key)
 		require.True(t, strings.Contains(settingsConf, key+" "), "settings.conf must carry the route key %s so an operator can see it exists", key)
 	}

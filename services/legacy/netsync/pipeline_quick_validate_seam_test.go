@@ -167,7 +167,7 @@ func newSettingsForSeam(t *testing.T, route seamRoute) *settingsForSeam {
 	s.BlockAssembly.MaximumMerkleItemsPerSubtree = 4
 	s.GlobalBlockHeightRetention = 1000
 	s.BlockValidation.OutpointOnlyBelowCheckpoint = route.outpointOnly
-	s.BlockValidation.CatchupAllowQuickValidation = route.quick
+	s.BlockValidation.QuickValidateBelowCheckpoint = route.quick
 
 	return &settingsForSeam{settings: s, params: &params}
 }

@@ -1743,7 +1743,7 @@ func (u *Server) verifyCheckpointsInHeaderChain(catchupCtx *CatchupContext) erro
 	// A store that nets below the checkpoint (utxoset) takes those blocks only through quick
 	// validation, so it ignores the setting. With the setting off the checkpoints are still
 	// verified, so a block whose quick validation already started can be finished.
-	allowed := u.settings.BlockValidation.CatchupAllowQuickValidation || utxo.NetsBelowCheckpoint(u.utxoStore)
+	allowed := u.settings.BlockValidation.QuickValidateBelowCheckpoint || utxo.NetsBelowCheckpoint(u.utxoStore)
 
 	// Get checkpoints from catchup context
 	if len(catchupCtx.checkpoints) == 0 {
@@ -2734,7 +2734,7 @@ func (c *CatchupContext) canFinishStartedQuickValidation(block *model.Block, err
 }
 
 // finishStartedQuickValidation finishes by quick validation a block whose quick validation started
-// and did not finish, with blockvalidation_catchup_allow_quick_validation off. Full validation would
+// and did not finish, with blockvalidation_quick_validate_below_checkpoint off. Full validation would
 // skip the records the cut run wrote and leave inputs it never spent unspent, so only quick validation
 // can finish the block. If quick validation falls back to full validation, the refusal is returned
 // and the block is retried.

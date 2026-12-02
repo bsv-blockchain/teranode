@@ -418,7 +418,7 @@ func (sm *SyncManager) quickValidationAllowed(origin blockRequestOrigin, blockHe
 // unifiedRoute reports whether a block at height takes block validation's quick-validation
 // route below the checkpoint, the route native catch-up takes for the same blocks. It holds at
 // or below the highest hardcoded checkpoint on every UTXO store, unless
-// blockvalidation_catchup_allow_quick_validation is off, which sends legacy and catch-up blocks
+// blockvalidation_quick_validate_below_checkpoint is off, which sends legacy and catch-up blocks
 // below the checkpoint to full validation, as svnode's -assumevalid=0 does (a block whose quick
 // validation started and did not finish is still finished by it). A store that
 // nets below the checkpoint (utxoset) is always on the route, because it takes those blocks only
@@ -435,7 +435,7 @@ func (sm *SyncManager) quickValidationAllowed(origin blockRequestOrigin, blockHe
 // it again before it takes the route (Server.legacyUnifiedRoute).
 func (sm *SyncManager) unifiedRoute(height uint32) bool {
 	return sm.settings != nil &&
-		(sm.settings.BlockValidation.CatchupAllowQuickValidation || utxostore.NetsBelowCheckpoint(sm.utxoStore)) &&
+		(sm.settings.BlockValidation.QuickValidateBelowCheckpoint || utxostore.NetsBelowCheckpoint(sm.utxoStore)) &&
 		sm.chainParams != nil &&
 		model.BelowCheckpoint(sm.chainParams.Checkpoints, height)
 }

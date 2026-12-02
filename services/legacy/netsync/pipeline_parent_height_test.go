@@ -210,7 +210,7 @@ func TestPipelineSink_NotUnifiedRouteStillConverts(t *testing.T) {
 	ctx := t.Context()
 	store := memory.New()
 	sm := newPipelineParkManager(t, store, 8)
-	sm.settings.BlockValidation.CatchupAllowQuickValidation = false
+	sm.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 
 	blk := wireBlockWithTxs(t, 20, false)
 	pipelineHeaderFixture(t, sm, blk)

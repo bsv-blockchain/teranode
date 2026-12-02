@@ -33,7 +33,7 @@ func newUnifiedRouteSettings(t *testing.T, allowQuick, outpointOnly bool, checkp
 	t.Helper()
 
 	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.BlockValidation.CatchupAllowQuickValidation = allowQuick
+	tSettings.BlockValidation.QuickValidateBelowCheckpoint = allowQuick
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = outpointOnly
 
 	u, err := url.Parse("sqlitememory:///test")

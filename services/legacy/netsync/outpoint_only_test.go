@@ -94,7 +94,7 @@ func TestSyncManager_unifiedRoute(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tSettings, params := newOutpointOnlySettings(t, tt.outpointOnly, tt.supporting, checkpointHeight)
-			tSettings.BlockValidation.CatchupAllowQuickValidation = !tt.quickOff
+			tSettings.BlockValidation.QuickValidateBelowCheckpoint = !tt.quickOff
 
 			sm := &SyncManager{
 				settings:    tSettings,
@@ -151,7 +151,7 @@ func TestSyncManager_needsParentMinedWait(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tSettings, params := newOutpointOnlySettings(t, false, tt.supporting, checkpointHeight)
-			tSettings.BlockValidation.CatchupAllowQuickValidation = !tt.quickOff
+			tSettings.BlockValidation.QuickValidateBelowCheckpoint = !tt.quickOff
 
 			sm := &SyncManager{
 				settings:    tSettings,
@@ -187,7 +187,7 @@ func TestSyncManager_unifiedRouteIgnoresTheRouteSettingsOnANettingStore(t *testi
 
 	for _, flags := range []struct{ allowQuick, outpointOnly bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 		tSettings, params := newOutpointOnlySettings(t, flags.outpointOnly, true, checkpointHeight)
-		tSettings.BlockValidation.CatchupAllowQuickValidation = flags.allowQuick
+		tSettings.BlockValidation.QuickValidateBelowCheckpoint = flags.allowQuick
 
 		sm := &SyncManager{settings: tSettings, chainParams: params, utxoStore: &nettingSpyStore{outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}}}
 		require.True(t, sm.unifiedRoute(500), "netting store, allowQuick=%v outpointOnly=%v: below the checkpoint", flags.allowQuick, flags.outpointOnly)

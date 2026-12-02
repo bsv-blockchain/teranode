@@ -372,7 +372,7 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
 
-**BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_catchup_allow_quick_validation`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
+**BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_quick_validate_below_checkpoint`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
 
 **BV-CATCHUP-015.** Before fetching or validating any catchup block, the service MUST request the `CATCHUPBLOCKS` transition from the Blockchain service. A refusal (`ERR_STATE`, including refusal from `IDLE`) MUST end the catchup without charging any peer and without counting an attempt against the block.
 
@@ -417,7 +417,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition, and the unfinished case below does not need it):
 
-- `blockvalidation_catchup_allow_quick_validation` is `true`, except in the unfinished case below;
+- `blockvalidation_quick_validate_below_checkpoint` is `true`, except in the unfinished case below;
 - fork depth is 0;
 - at least one checkpoint was hash-matched against the fetched header run in this catchup;
 - the block's height is ≤ the highest checkpoint height matched in this catchup.
@@ -428,7 +428,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 
 **BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold, on every UTXO store (on the netted route, BV-QUICK-032 overrides the setting condition; BV-QUICK-004a is the one other exception):
 
-- `blockvalidation_catchup_allow_quick_validation` is `true`;
+- `blockvalidation_quick_validate_below_checkpoint` is `true`;
 - the base URL is `legacy`;
 - 0 < height ≤ the highest hardcoded checkpoint;
 - `header_proven` is `true`.
@@ -487,7 +487,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 - CORRUPT: SHALL abort the catchup for re-download;
 - INCOMPLETE: SHALL abort the catchup and keep the files.
 
-**BV-QUICK-028.** `blockvalidation_catchup_allow_quick_validation` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Block Validation SHALL decide the route from its own copy of the setting, so a proven legacy block MAY be quick-validated when only Block Validation has it on. Whatever the copies say, a block without `header_proven` MUST NOT be quick-validated. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+**BV-QUICK-028.** `blockvalidation_quick_validate_below_checkpoint` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Block Validation SHALL decide the route from its own copy of the setting, so a proven legacy block MAY be quick-validated when only Block Validation has it on. Whatever the copies say, a block without `header_proven` MUST NOT be quick-validated. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
 
 **BV-QUICK-029.** Every below-checkpoint decision in this service SHALL derive its boundary from the single shared definition of the highest hardcoded checkpoint.
 
@@ -497,7 +497,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 
 **BV-QUICK-032.** The netted route is the below-checkpoint write of a UTXO store that nets below the checkpoint (`utxoset`): a block at or below the highest hardcoded checkpoint on such a store may only be written through quick validation, because the store keeps no spend-journal rows that full validation would read (`model.NettedRouteAt`). On it:
 
-- the setting condition of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_catchup_allow_quick_validation`) SHALL be treated as satisfied, and `blockvalidation_outpoint_only_below_checkpoint` as `true`;
+- the setting condition of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_quick_validate_below_checkpoint`) SHALL be treated as satisfied, and `blockvalidation_outpoint_only_below_checkpoint` as `true`;
 - a block MUST NOT fall back to full validation for any reason. Block Assembly not ready, a missing header proof, a block above the verified checkpoint in catchup, or a failed quick validation SHALL end the attempt as a LOCAL `ERR_SERVICE_ERROR`, charge no peer, and be retried through quick validation only;
 - a catchup fork whose first block is on the route MUST be refused (BV-CATCHUP-029), and a header window on the route that holds no verified checkpoint MUST be refused as LOCAL;
 - the catchup header window SHALL run to the next hardcoded checkpoint (BV-CATCHUP-006);
@@ -579,6 +579,8 @@ In catchup, a peer past its decline budget SHALL be skipped and alternative peer
 **BV-CONFIG-006.** Every setting documented under the `BlockValidation` category MUST have the effect its documentation describes. A setting with no effect MUST be removed or have its documentation corrected.
 
 **BV-CONFIG-007.** `blockvalidation_max_corrupt_attempts_per_block` and `blockvalidation_catchup_max_attempts_per_block` set to 0 SHALL disable their respective caps.
+
+**BV-CONFIG-008.** `blockvalidation_quick_validate_below_checkpoint` SHALL default to `true`. When it is not set, the value of `blockvalidation_catchup_allow_quick_validation`, the key it replaced, SHALL apply. Whenever the old key is set, the settings loader MUST print a startup warning naming the new key.
 
 ### Observability Contract (`BV-OBSERVABILITY-NNN`)
 
@@ -818,7 +820,7 @@ stateDiagram-v2
 
 **AC-BV-INGRESS-015.1.** Given parent P at height 100, when a peer claims height 150 for P's child, then validation MUST fail with `ERR_BLOCK_INVALID` containing `peer-inconsistent height`.
 
-**AC-BV-INGRESS-017.1.** Given `blockvalidation_catchup_allow_quick_validation = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
+**AC-BV-INGRESS-017.1.** Given `blockvalidation_quick_validate_below_checkpoint = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
 
 **AC-BV-QUEUE-002.1.** Given `CoinbaseMaturity = 100`, `blockvalidation_near_fork_threshold = 0` and best height 10, when a block whose stored parent is at height 5 is announced, then its priority MUST be NearFork.
 

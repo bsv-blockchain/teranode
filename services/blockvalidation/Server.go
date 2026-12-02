@@ -2142,7 +2142,7 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	// Reaching full validation for an eligible block is meant to be rare: netsync refuses to
 	// commit an unproven eligible record before it makes this call (HandleConvertedBlock), so
 	// this is the cache-replace race, a direct RPC, or a netsync whose copy of
-	// blockvalidation_catchup_allow_quick_validation disagrees with this service's. It is logged because it is the slow, correct path, and an operator
+	// blockvalidation_quick_validate_below_checkpoint disagrees with this service's. It is logged because it is the slow, correct path, and an operator
 	// seeing it at volume has a provenance problem to look at, not a validation one.
 	if !unifiedRoute && !headerProven && u.legacyUnifiedEligible(block, baseURL) {
 		u.logger.Warnf("[processBlockFound][%s] legacy block at height %d is eligible for the unified route but carries no header proof; taking full validation", hash.String(), block.Height)
@@ -2331,7 +2331,7 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 // (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
 // chain the block is on; legacyUnifiedRoute adds that.
 //
-// blockvalidation_catchup_allow_quick_validation off sends legacy blocks below the checkpoint
+// blockvalidation_quick_validate_below_checkpoint off sends legacy blocks below the checkpoint
 // to full validation, as it does catch-up blocks; a block whose quick validation started and
 // did not finish is still finished by quick validation (processBlockFound). A store that nets below the
 // checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
@@ -2342,7 +2342,7 @@ func (u *Server) legacyUnifiedEligible(block *model.Block, baseURL string) bool 
 		return false
 	}
 
-	if !u.settings.BlockValidation.CatchupAllowQuickValidation && !utxo.NetsBelowCheckpoint(u.utxoStore) {
+	if !u.settings.BlockValidation.QuickValidateBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
 		return false
 	}
 

@@ -83,7 +83,7 @@ func buildTruncatedBody(t *testing.T, tSettings *settings.Settings, txCount uint
 // exists to prevent, arrived at from the other side.
 //
 // Both entry points are covered deliberately. quickValidateBlockAsync is the catch-up path and is on
-// by default (blockvalidation_catchup_allow_quick_validation); quickValidateBlock is a separate
+// by default (blockvalidation_quick_validate_below_checkpoint); quickValidateBlock is a separate
 // wired call site (Server.go, the unified below-checkpoint route). Patching one would leave the
 // other open.
 //

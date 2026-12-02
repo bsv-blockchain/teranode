@@ -101,7 +101,7 @@ var pipelineEquivalenceStoreCounter atomic.Int64
 // newManagerWithSubtreeStore builds a SyncManager the same way
 // runInlinePipeline (unified_parity_test.go) does — real settings, a real
 // sqlitememory UTXO store, the caller's real in-memory blob store — except
-// CatchupAllowQuickValidation is forced true, not false.
+// QuickValidateBelowCheckpoint is forced true, not false.
 //
 // That flip is the entire point of this file: on the unified route, below the
 // hard-coded checkpoint, prepareSubtrees never calls AssignBlockID and never
@@ -116,7 +116,7 @@ func newManagerWithSubtreeStore(t *testing.T, subtreeStore blob.Store, maxItems 
 	const checkpointHeight = int32(1000) // block height 500 below sits well under this
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, checkpointHeight)
-	tSettings.BlockValidation.CatchupAllowQuickValidation = true
+	tSettings.BlockValidation.QuickValidateBelowCheckpoint = true
 	tSettings.BlockAssembly.MaximumMerkleItemsPerSubtree = maxItems
 
 	dbName := fmt.Sprintf("pipeline_equivalence_%d", pipelineEquivalenceStoreCounter.Add(1))

@@ -19,7 +19,7 @@ import (
 // task 13's required end-to-end test (task-13-brief.md Step 2), driving a
 // block above the chain's final checkpoint through the real pipelineBlockSink
 // and the real HandleConvertedBlock, with NEITHER
-// BlockValidation.CatchupAllowQuickValidation NOR
+// BlockValidation.QuickValidateBelowCheckpoint NOR
 // BlockValidation.OutpointOnlyBelowCheckpoint set — unlike every other test in
 // handle_converted_block_test.go, which sets both so their below-checkpoint
 // fixtures are eligible for the (now-removed) legacyUnified gate. This is the
@@ -75,7 +75,7 @@ func TestHandleConvertedBlock_CommitsAboveTheCheckpointWithoutTheUnifiedFlag(t *
 	// them: every block converts, the sink reads neither flag, and the flags
 	// only pick the commit route (unifiedRoute), which above the checkpoint is
 	// full validation whatever they say.
-	sm.settings.BlockValidation.CatchupAllowQuickValidation = false
+	sm.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = false
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 

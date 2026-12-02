@@ -437,11 +437,11 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 }
 
 // finishByCatchupWithQuickValidationOff runs block through catch-up's block loop with
-// blockvalidation_catchup_allow_quick_validation off and a checkpoint proven at the block's height.
+// blockvalidation_quick_validate_below_checkpoint off and a checkpoint proven at the block's height.
 func (h *preBindHarness) finishByCatchupWithQuickValidationOff(block *model.Block) error {
 	h.t.Helper()
 
-	h.bv.settings.BlockValidation.CatchupAllowQuickValidation = false
+	h.bv.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 	h.bv.settings.BlockValidation.OptimisticMining = false
 	subtrees := &subtreevalidation.MockSubtreeValidation{}
 	subtrees.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)

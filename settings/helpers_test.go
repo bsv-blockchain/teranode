@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"bytes"
 	"net/url"
 	"testing"
 	"time"
@@ -336,4 +337,49 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 		require.NotNil(t, poolSettings, "setting only retryEnabled must not be treated as unconfigured")
 		require.True(t, poolSettings.RetryEnabled)
 	})
+}
+
+// TestGetBoolRenamed pins the rename of blockvalidation_catchup_allow_quick_validation: the new key
+// wins, the old key still applies when the new one is unset, and setting the old key always warns.
+func TestGetBoolRenamed(t *testing.T) {
+	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
+
+	tests := []struct {
+		name        string
+		newValue    string
+		oldValue    string
+		want        bool
+		wantWarning bool
+	}{
+		{name: "neither set: default", want: true},
+		{name: "new key only", newValue: "false", want: false},
+		{name: "old key only: still read, with a warning", oldValue: "false", want: false, wantWarning: true},
+		{name: "both set: new key wins, still a warning", newValue: "true", oldValue: "false", want: true, wantWarning: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gocore.Config().Set(newKey, tt.newValue)
+			gocore.Config().Set(oldKey, tt.oldValue)
+			t.Cleanup(func() {
+				gocore.Config().Set(newKey, "")
+				gocore.Config().Set(oldKey, "")
+			})
+
+			var warnings bytes.Buffer
+
+			previous := warnOutput
+			warnOutput = &warnings
+			t.Cleanup(func() { warnOutput = previous })
+
+			require.Equal(t, tt.want, NewSettings().BlockValidation.QuickValidateBelowCheckpoint)
+
+			if tt.wantWarning {
+				require.Contains(t, warnings.String(), "WARN: setting "+oldKey+" is deprecated")
+				require.Contains(t, warnings.String(), "rename it to "+newKey)
+			} else {
+				require.NotContains(t, warnings.String(), oldKey)
+			}
+		})
+	}
 }

@@ -71,7 +71,7 @@ func TestBlockPark_RecoveryAdoptsAConvertedRecord(t *testing.T) {
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.MaximumMerkleItemsPerSubtree = 8
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	tSettings.BlockValidation.CatchupAllowQuickValidation = true
+	tSettings.BlockValidation.QuickValidateBelowCheckpoint = true
 	tSettings.Legacy.TempStore = storeURL
 
 	bcStoreURL, err := url.Parse("sqlitememory:///pipeline_park_recovery")
@@ -174,7 +174,7 @@ func TestBlockPark_RecoveryDiscardsAConvertedRecordWhoseSubtreeFilesAreGone(t *t
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.MaximumMerkleItemsPerSubtree = 8
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	tSettings.BlockValidation.CatchupAllowQuickValidation = true
+	tSettings.BlockValidation.QuickValidateBelowCheckpoint = true
 	tSettings.Legacy.TempStore = storeURL
 
 	bcStoreURL, err := url.Parse("sqlitememory:///pipeline_park_recovery_gone_subtree")

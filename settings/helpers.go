@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -140,6 +141,29 @@ func getBoolPtr(key string, alternativeContext ...string) *bool {
 	}
 
 	return &b
+}
+
+// warnOutput is where getBoolRenamed reports a deprecated key; tests replace it to read the warning.
+var warnOutput io.Writer = os.Stderr
+
+// getBoolRenamed reads a bool setting whose key was renamed from oldKey. key wins when it is set;
+// otherwise oldKey is read, so a configuration written before the rename keeps working. Setting
+// oldKey prints a warning naming key, whether or not key is also set.
+func getBoolRenamed(key, oldKey string, defaultValue bool, alternativeContext ...string) bool {
+	oldValue := getBoolPtr(oldKey, alternativeContext...)
+	if oldValue != nil {
+		fmt.Fprintf(warnOutput, "WARN: setting %s is deprecated and is read only when %s is not set; rename it to %s\n", oldKey, key, key)
+	}
+
+	if value := getBoolPtr(key, alternativeContext...); value != nil {
+		return *value
+	}
+
+	if oldValue != nil {
+		return *oldValue
+	}
+
+	return defaultValue
 }
 
 func getFloat64(key string, defaultValue float64, alternativeContext ...string) float64 {

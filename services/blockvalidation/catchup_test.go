@@ -3727,7 +3727,7 @@ func TestCheckpointValidationHeightCalculation(t *testing.T) {
 	}
 
 	// Enable quick validation for this test
-	suite.Server.settings.BlockValidation.CatchupAllowQuickValidation = true
+	suite.Server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 
 	// Create catchup context simulating the scenario
 	catchupCtx := &CatchupContext{
@@ -3788,7 +3788,7 @@ func TestQuickValidationBoundToActuallyVerifiedCheckpoint(t *testing.T) {
 			{Height: 50, Hash: blocks[50].Header.Hash()},
 		},
 	}
-	suite.Server.settings.BlockValidation.CatchupAllowQuickValidation = true
+	suite.Server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 
 	catchupCtx := &CatchupContext{
 		blockUpTo: &model.Block{

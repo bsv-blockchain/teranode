@@ -136,7 +136,7 @@ func TestNettedRoute_CatchupSettingsRefusedAtStartup(t *testing.T) {
 
 	s := bv.settings
 	s.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 400}, {Height: 1000}}
-	s.BlockValidation.CatchupAllowQuickValidation = true
+	s.BlockValidation.QuickValidateBelowCheckpoint = true
 	s.BlockValidation.CatchupMaxAccumulatedHeaders = 1
 
 	require.NoError(t, model.CheckNettedRouteCatchupSettings(s, bv.utxoStore), "a small window is raised, not refused")
@@ -153,7 +153,7 @@ func TestNettedRoute_CatchupSettingsRefusedAtStartup(t *testing.T) {
 
 	s.BlockValidation.CatchupCheckpointHash = ""
 	s.BlockValidation.CatchupCheckpointHeight = 0
-	s.BlockValidation.CatchupAllowQuickValidation = false
+	s.BlockValidation.QuickValidateBelowCheckpoint = false
 	require.NoError(t, model.CheckNettedRouteCatchupSettings(s, bv.utxoStore), "quick validation off is ignored, not refused")
 
 	// A net range the store would not use as configured is refused, not replaced with the default.
@@ -185,7 +185,7 @@ func TestNettedRoute_RouteSettingsAreIgnoredOnANettingStore(t *testing.T) {
 	s := bv.settings
 	s.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 400}, {Height: 1000}}
 	s.BlockValidation.OutpointOnlyBelowCheckpoint = false
-	s.BlockValidation.CatchupAllowQuickValidation = false
+	s.BlockValidation.QuickValidateBelowCheckpoint = false
 
 	require.True(t, model.NettedRouteAt(s, bv.utxoStore, 500), "a netting store nets below the checkpoint with the setting off")
 	require.True(t, bv.mustStayOnQuickValidationAt(500))
@@ -198,7 +198,7 @@ func TestNettedRoute_RouteSettingsAreIgnoredOnANettingStore(t *testing.T) {
 }
 
 // Catch-up quick validates a window on a netting store with
-// blockvalidation_catchup_allow_quick_validation off, because the store takes the blocks below
+// blockvalidation_quick_validate_below_checkpoint off, because the store takes the blocks below
 // the checkpoint through no other route.
 func TestNettedRoute_CatchupQuickValidatesWithTheSettingOff(t *testing.T) {
 	bv, _, cleanup := newNetRangeHarness(t, "netted_route_allow_quick_off", 65536)
@@ -211,7 +211,7 @@ func TestNettedRoute_CatchupQuickValidatesWithTheSettingOff(t *testing.T) {
 
 	checkpoints := []chaincfg.Checkpoint{{Height: 400, Hash: headers[399].Hash()}}
 	bv.settings.ChainCfgParams.Checkpoints = checkpoints
-	bv.settings.BlockValidation.CatchupAllowQuickValidation = false
+	bv.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 
 	newCtx := func() *CatchupContext {
 		return &CatchupContext{
