@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -180,7 +181,7 @@ func TestRenewLaneLeaseSizesTheGrantByRate(t *testing.T) {
 		r := leaseRenew(id, g)
 		r.Rate, r.WantGrant = 90_000, true
 
-		g2, granted, closed, err := s.RenewLaneLease(t.Context(), r)
+		g2, granted, _, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, granted)
 		require.False(t, closed)
@@ -188,7 +189,7 @@ func TestRenewLaneLeaseSizesTheGrantByRate(t *testing.T) {
 
 		r.Rate = 50
 
-		g3, granted, _, err := s.RenewLaneLease(t.Context(), r)
+		g3, granted, _, _, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, granted)
 		require.Equal(t, uint64(leaseTestGrantMin), g3.Len())
@@ -206,7 +207,7 @@ func TestRenewLaneLeaseWithoutAGrantWritesNoHandoutRow(t *testing.T) {
 		r := leaseRenew(id, g)
 		r.Rate = 100
 
-		_, granted, closed, err := s.RenewLaneLease(t.Context(), r)
+		_, granted, _, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.False(t, granted)
 		require.False(t, closed)
@@ -214,141 +215,185 @@ func TestRenewLaneLeaseWithoutAGrantWritesNoHandoutRow(t *testing.T) {
 	})
 }
 
-func TestRenewLaneLeaseRecordsTheSettlesPairOnTheNextHandoutRow(t *testing.T) {
-	t.Parallel() // a database of its own on the shared server
-
-	runLaneHandoutTests(t, "settles", func(t *testing.T, s *SQL) {
+// A grant request that names the last position of the holder's current grant, repeated after a lost
+// reply, gets the grant the first one recorded, adds no hand-out row and reports none recorded.
+func TestRenewLaneLeaseRepeatsAGrantWhoseReplyWasLost(t *testing.T) {
+	runLaneHandoutTests(t, "repeat", func(t *testing.T, s *SQL) {
 		id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
 		require.NoError(t, err)
 
 		r := leaseRenew(id, g)
-		r.WantGrant = true
+		r.WantGrant, r.CurrentLast = true, g.Last
 
-		g2, _, _, err := s.RenewLaneLease(t.Context(), r)
+		first, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
+		require.True(t, granted)
+		require.True(t, recorded)
+		require.False(t, closed)
+		require.Equal(t, g.Last+1, first.First)
+		require.Equal(t, 2, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
 
-		r.Settles = lane.Settles{First: g.First, LastTaken: 9_000}
-
-		g3, _, _, err := s.RenewLaneLease(t.Context(), r)
+		again, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
+		require.True(t, granted)
+		require.False(t, recorded, "a repeat writes no row")
+		require.False(t, closed)
+		require.Equal(t, first, again, "the repeat gets the grant the lost reply carried")
+		require.Equal(t, 2, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
 
-		var first, lastTaken sql.NullInt64
+		r.CurrentLast = first.Last
 
-		require.NoError(t, s.db.QueryRowContext(t.Context(),
-			`SELECT settles_first, settles_last_taken FROM lane_handout WHERE lane = $1 AND first = $2`, int(g3.Lane), int64(g3.First)).Scan(&first, &lastTaken)) //nolint:gosec // test positions are small
-		require.Equal(t, int64(g.First), first.Int64) //nolint:gosec // test positions are small
-		require.Equal(t, int64(9_000), lastTaken.Int64)
+		next, _, _, _, err := s.RenewLaneLease(t.Context(), r)
+		require.NoError(t, err)
+		require.Equal(t, first.Last+1, next.First, "a request for the grant after the repeated one is a new grant")
+		require.Equal(t, 3, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
 
-		require.NoError(t, s.db.QueryRowContext(t.Context(),
-			`SELECT settles_first, settles_last_taken FROM lane_handout WHERE lane = $1 AND first = $2`, int(g2.Lane), int64(g2.First)).Scan(&first, &lastTaken)) //nolint:gosec // test positions are small
-		require.False(t, first.Valid, "a grant asked for with nothing to settle carries no pair")
+		checkLaneInvariants(t, s)
 	})
 }
 
-// A grant request whose settles pair settles the lane's newest hand-out, its own lease's, starts
-// right after the pair's last taken position, so an aged-out grant leaves no unused tail. Any other
-// pair starts above the newest hand-out, as before.
-func TestRenewLaneLeaseContinuesTheNewestHandout(t *testing.T) {
-	t.Parallel() // a database of its own on the shared server
-
+// A request with no current last, or one the newest hand-out does not follow, is a new grant above
+// the newest hand-out, even when that hand-out is the holder's own.
+func TestRenewLaneLeaseAppendsWhenNothingIsRepeated(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		settles func(g, spare lane.Grant) lane.Settles
-		spare   bool // the request follows a spare, so the newest hand-out is the spare
-		cont    bool
+		name        string
+		currentLast func(g, newest lane.Grant) uint64
 	}{
-		{"aged out", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.First + 287} }, false, true},
-		{"one taken", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.First} }, false, true},
-		{"used up", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.Last} }, false, false},
-		{"no pair", func(lane.Grant, lane.Grant) lane.Settles { return lane.Settles{} }, false, false},
-		{"older grant", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.First + 287} }, true, false},
-		{"spare aged out", func(_, sp lane.Grant) lane.Settles { return lane.Settles{First: sp.First, LastTaken: sp.First + 5} }, true, true},
-		{"taken below the grant", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.First - 1} }, false, false},
-		{"taken past the grant", func(g, _ lane.Grant) lane.Settles { return lane.Settles{First: g.First, LastTaken: g.Last + 5} }, false, false},
+		{"no current last", func(lane.Grant, lane.Grant) uint64 { return 0 }},
+		{"the newest's own last", func(_, newest lane.Grant) uint64 { return newest.Last }},
+		{"below the newest's first", func(g, _ lane.Grant) uint64 { return g.Last - 1 }},
+		{"far above the newest", func(_, newest lane.Grant) uint64 { return newest.Last + 5 }},
 	} {
 		runLaneHandoutTests(t, c.name, func(t *testing.T, s *SQL) {
 			id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
 			require.NoError(t, err)
 
 			r := leaseRenew(id, g)
-			r.WantGrant = true
-			newest, spare := g, lane.Grant{}
+			r.WantGrant, r.CurrentLast = true, g.Last
 
-			if c.spare {
-				spare, _, _, err = s.RenewLaneLease(t.Context(), r)
-				require.NoError(t, err)
-				newest = spare
-			}
+			newest, _, _, _, err := s.RenewLaneLease(t.Context(), r)
+			require.NoError(t, err)
 
-			r.Settles = c.settles(g, spare)
+			r.CurrentLast = c.currentLast(g, newest)
 
-			got, granted, _, err := s.RenewLaneLease(t.Context(), r)
+			got, granted, _, _, err := s.RenewLaneLease(t.Context(), r)
 			require.NoError(t, err)
 			require.True(t, granted)
+			require.Equal(t, newest.Last+1, got.First, "the grant starts above the newest hand-out")
 			require.Equal(t, uint64(leaseTestGrantMin), got.Len())
-
-			if c.cont {
-				require.Equal(t, r.Settles.LastTaken+1, got.First, "the grant starts right after the last taken position")
-			} else {
-				require.Equal(t, newest.Last+1, got.First, "the grant starts above the newest hand-out")
-			}
+			require.Equal(t, 3, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
 
 			checkLaneInvariants(t, s)
 		})
 	}
+}
 
-	// A pair that used its grant to the end does not continue it: on a lane whose newest hand-out ends
-	// at the last position, the request is refused as having no positions left.
-	runLaneHandoutTests(t, "used up the lane's last hand-out", func(t *testing.T, s *SQL) {
-		id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
-		require.NoError(t, err)
+// RetryTx running a grant request again after a commit whose reply was lost returns one grant and
+// leaves one new hand-out row. After a commit that rolled back and a close, it returns only the close.
+func TestRenewLaneLeaseRetryAfterALostCommitReturnsOneGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// first ends the first attempt's transaction and does what happens before the retry.
+		first  func(t *testing.T, s *SQL, tx *sql.Tx, l uint8)
+		closed bool
+		rows   int
+	}{
+		{"lost commit", func(t *testing.T, _ *SQL, tx *sql.Tx, _ uint8) { require.NoError(t, tx.Commit()) }, false, 2},
+		{"rolled back, then closed", func(t *testing.T, s *SQL, tx *sql.Tx, l uint8) {
+			require.NoError(t, tx.Rollback())
 
-		top := lane.MaxPosition - 9
-		_, err = s.db.ExecContext(t.Context(),
-			`INSERT INTO lane_handout (lane, first, last, holder, height, handed_at, lease_id) VALUES ($1, $2, $3, 'a', 7, $4, $5)`,
-			int(g.Lane), lane.ToSigned(top), lane.ToSigned(lane.MaxPosition), time.Now().UTC(), s.leaseParam(id))
-		require.NoError(t, err)
+			_, err := s.db.ExecContext(t.Context(), `UPDATE lane_lease SET closed_at = renewed_at WHERE lane = $1`, int(l))
+			require.NoError(t, err)
+		}, true, 1},
+	} {
+		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
+			// Postgres retries are off unless postgres_retryEnabled is set; this is the retrying case.
+			s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
 
-		r := leaseRenew(id, g)
-		r.WantGrant, r.Settles = true, lane.Settles{First: top, LastTaken: lane.MaxPosition}
+			id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
+			require.NoError(t, err)
 
-		_, _, _, err = s.RenewLaneLease(t.Context(), r)
-		require.ErrorIs(t, err, errors.ErrServiceError, "the lane has no positions left")
+			attempts := 0
+			renewLeaseAttemptHook = func(tx *sql.Tx) error {
+				attempts++
+				if attempts > 1 {
+					return nil
+				}
 
-		r.Settles.LastTaken = lane.MaxPosition - 5
+				tc.first(t, s, tx, g.Lane)
 
-		got, granted, _, err := s.RenewLaneLease(t.Context(), r)
-		require.NoError(t, err)
-		require.True(t, granted)
-		require.Equal(t, lane.Grant{Lane: g.Lane, First: lane.MaxPosition - 4, Last: lane.MaxPosition}, got, "an aged grant on that lane still continues")
-	})
+				return errors.NewServiceError("connection reset by peer")
+			}
 
-	// Another lease's pair never continues a hand-out, even one that names it. The lease calls cannot
-	// reach this, since any open or grant of the requesting lease is newer, so it is checked directly.
+			defer func() { renewLeaseAttemptHook = nil }()
+
+			r := leaseRenew(id, g)
+			r.WantGrant, r.CurrentLast = true, g.Last
+
+			got, granted, recorded, closed, err := s.RenewLaneLease(t.Context(), r)
+			require.NoError(t, err)
+			require.Equal(t, tc.closed, closed)
+			require.Equal(t, !tc.closed, granted)
+			require.Equal(t, !tc.closed, recorded, "the row is this call's, though the retry found it already written")
+			require.Equal(t, tc.rows, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)), "the retry added no row")
+
+			if tc.closed {
+				// The test closed the lease without its close row, so the invariants do not hold.
+				require.Equal(t, lane.Grant{}, got, "nothing from the attempt that rolled back")
+
+				return
+			}
+
+			require.Equal(t, 2, attempts, "the lost commit must be retried")
+			require.Equal(t, g.Last+1, got.First)
+			checkLaneInvariants(t, s)
+		})
+	}
+}
+
+// A repeat never returns another lease's hand-out, nor one from before the lease system, even when
+// currentLast + 1 is the newest row's first.
+func TestRecordGrantNeverRepeatsAnotherLeasesHandout(t *testing.T) {
 	runLaneHandoutTests(t, "another lease", func(t *testing.T, s *SQL) {
-		mine, err := lane.NewLeaseID()
+		mine, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen("a"))
 		require.NoError(t, err)
+
+		r := leaseRenew(mine, g)
+		r.WantGrant = true
+
+		newest, _, _, _, err := s.RenewLaneLease(t.Context(), r)
+		require.NoError(t, err)
+
 		theirs, err := lane.NewLeaseID()
 		require.NoError(t, err)
 
-		param := func(id lane.LeaseID) []byte {
-			if s.engine == util.Postgres {
-				return []byte(id.String())
-			}
+		record := func(id lane.LeaseID, currentLast uint64) lane.Grant {
+			tx, err := s.db.BeginTx(t.Context(), nil)
+			require.NoError(t, err)
 
-			return id[:]
+			got, _, err := s.recordGrant(t.Context(), tx, id, g.Lane, 50, "b", 7, currentLast, 0)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+
+			return got
 		}
 
-		st := laneState{used: true, first: 1, last: 10_000, leaseID: param(theirs)}
-		pair := lane.Settles{First: 1, LastTaken: 288}
+		other := record(theirs, g.Last)
+		require.Equal(t, newest.Last+1, other.First, "a grant above the newest row, not that row")
+		require.Equal(t, 3, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
 
-		require.False(t, s.continues(st, mine, pair))
+		// The newest row is now theirs, so my own repeat of the one before it is not a repeat either.
+		again := record(mine, newest.Last)
+		require.Equal(t, other.Last+1, again.First)
 
-		st.leaseID = param(mine)
-		require.True(t, s.continues(st, mine, pair))
+		// A row from before the lease system has no lease at all.
+		recordTestGrant(t, s, g.Lane, again.Last+1, again.Last+100, 7)
 
-		st.leaseID = nil // a hand-out from before the lease
-		require.False(t, s.continues(st, mine, pair))
+		old := record(mine, again.Last)
+		require.Equal(t, again.Last+101, old.First)
+		require.Equal(t, 6, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = $1`, int(g.Lane)))
+
+		checkLaneInvariants(t, s)
 	})
 }
 
@@ -361,9 +406,8 @@ func TestSweepRecordsTheNewestHandoutOnALapsedClose(t *testing.T) {
 
 		r := leaseRenew(id, g)
 		r.WantGrant = true
-		r.Settles = lane.Settles{First: 1, LastTaken: 10}
 
-		g2, _, _, err := s.RenewLaneLease(t.Context(), r)
+		g2, _, _, _, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 
 		// A second lease on another lane takes a grant after this one, so "newest" must mean this
@@ -378,17 +422,14 @@ func TestSweepRecordsTheNewestHandoutOnALapsedClose(t *testing.T) {
 		require.Equal(t, 2, n)
 
 		var (
-			kind                       string
-			last                       int64
-			settlesFirst, settlesTaken sql.NullInt64
+			kind string
+			last int64
 		)
 
 		require.NoError(t, s.db.QueryRowContext(t.Context(),
-			`SELECT kind, last, settles_first, settles_last_taken FROM lane_close WHERE lease_id = $1`, s.leaseParam(id)).Scan(&kind, &last, &settlesFirst, &settlesTaken))
+			`SELECT kind, last FROM lane_close WHERE lease_id = $1`, s.leaseParam(id)).Scan(&kind, &last))
 		require.Equal(t, "lapsed", kind)
 		require.Equal(t, int64(g2.Last), last, "the lease's newest hand-out") //nolint:gosec // test positions are small
-		require.False(t, settlesFirst.Valid, "a lapsed close has no settles pair")
-		require.False(t, settlesTaken.Valid)
 	})
 }
 
@@ -473,7 +514,7 @@ func TestRenewAndReleaseOfAClosedLeaseAreRefused(t *testing.T) {
 		r := leaseRenew(id, g)
 		r.WantGrant = true
 
-		_, granted, closed, err := s.RenewLaneLease(t.Context(), r)
+		_, granted, _, closed, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, closed)
 		require.False(t, granted)
@@ -481,7 +522,7 @@ func TestRenewAndReleaseOfAClosedLeaseAreRefused(t *testing.T) {
 
 		r.WantGrant = false
 
-		_, _, closed, err = s.RenewLaneLease(t.Context(), r)
+		_, _, _, closed, err = s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, closed)
 
@@ -578,9 +619,9 @@ func TestTwoLeasesOnOneLaneNeverSharePosition(t *testing.T) {
 					for k := 0; k < 2+rng.IntN(2); k++ {
 						r := leaseRenew(id, cur)
 						r.WantGrant, r.Rate = true, 100
-						r.Settles = lane.Settles{First: cur.First, LastTaken: taken}
+						r.CurrentLast = cur.Last
 
-						next, granted, closed, err := s.RenewLaneLease(ctx, r)
+						next, granted, _, closed, err := s.RenewLaneLease(ctx, r)
 						if err != nil {
 							errs <- err
 							return
@@ -734,10 +775,17 @@ func TestOpenLaneLeaseSkipsAnExhaustedLane(t *testing.T) {
 		r := leaseRenew(id, g)
 		r.WantGrant, r.Rate = true, lane.MaxPosition
 
-		last, _, _, err := s.RenewLaneLease(t.Context(), r)
+		last, _, _, _, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.Equal(t, lane.MaxPosition-9, last.First)
 		require.Equal(t, lane.MaxPosition, last.Last, "a grant is capped at the last position")
+
+		// With no position left, the next grant request is refused and records nothing.
+		rows := countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = 0`)
+		r.CurrentLast = last.Last
+		_, _, _, _, err = s.RenewLaneLease(t.Context(), r)
+		require.ErrorIs(t, err, errors.ErrServiceError)
+		require.Equal(t, rows, countRows(t, s, `SELECT COUNT(*) FROM lane_handout WHERE lane = 0`))
 
 		_, err = s.ReleaseLaneLease(t.Context(), options.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First})
 		require.NoError(t, err)
@@ -820,7 +868,7 @@ func TestRenewAndReleaseOfAnOldLeaseLeaveTheLaneNewLeaseAlone(t *testing.T) {
 		r := leaseRenew(oldID, oldGrant)
 		r.WantGrant = true
 
-		_, granted, closedLease, err := s.RenewLaneLease(t.Context(), r)
+		_, granted, _, closedLease, err := s.RenewLaneLease(t.Context(), r)
 		require.NoError(t, err)
 		require.True(t, closedLease, "the old lease is not the lane's current one")
 		require.False(t, granted)
@@ -869,36 +917,312 @@ func TestOpenLaneLeaseTakesTheLaneClosedLongestAgo(t *testing.T) {
 	})
 }
 
+// openFor opens a lease for holder.
+func openFor(t *testing.T, s *SQL, holder string) (lane.LeaseID, lane.Grant) {
+	t.Helper()
+
+	id, g, _, err := s.OpenLaneLease(t.Context(), leaseOpen(holder))
+	require.NoError(t, err)
+
+	return id, g
+}
+
+// grantAfter asks lease id for the grant after cur at rate.
+func grantAfter(t *testing.T, s *SQL, id lane.LeaseID, cur lane.Grant, rate uint64) lane.Grant {
+	t.Helper()
+
+	req := leaseRenew(id, cur)
+	req.WantGrant, req.CurrentLast, req.Rate = true, cur.Last, rate
+
+	g, granted, _, closed, err := s.RenewLaneLease(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, granted)
+	require.False(t, closed)
+
+	return g
+}
+
+// releaseWith releases lease id on lane l, reporting lastTaken, and returns alreadyClosed.
+func releaseWith(t *testing.T, s *SQL, id lane.LeaseID, l uint8, lastTaken uint64, handover bool) bool {
+	t.Helper()
+
+	already, err := s.ReleaseLaneLease(t.Context(), options.LaneLeaseRelease{Lease: id, Lane: l, LastTaken: lastTaken, Handover: handover})
+	require.NoError(t, err)
+
+	return already
+}
+
+// laneRanges is lane l's hand-out rows as first and last, by first.
+func laneRanges(t *testing.T, s *SQL, l uint8) [][2]uint64 {
+	t.Helper()
+
+	rows, err := s.db.QueryContext(t.Context(), `SELECT first, last FROM lane_handout WHERE lane = $1 ORDER BY first`, int(l))
+	require.NoError(t, err)
+
+	var out [][2]uint64
+
+	for rows.Next() {
+		var first, last int64
+
+		require.NoError(t, rows.Scan(&first, &last))
+		out = append(out, [2]uint64{lane.FromSigned(first), lane.FromSigned(last)})
+	}
+
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+
+	return out
+}
+
+// A lease opened on a lane whose previous lease released cleanly with a handover starts right after
+// that lease's last taken position, sized like its last grant, and replaces its untaken grants. Every
+// other close appends above the lane's newest hand-out, and no position goes to two leases.
+func TestOpenLaneLeaseHandsOver(t *testing.T) {
+	runLaneHandoutTests(t, "inside a grant, on the holder's own lane", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		g2 := grantAfter(t, s, id, g1, 0)
+		require.Equal(t, lane.Grant{Lane: 0, First: 10_001, Last: 20_000}, g2)
+		spare := grantAfter(t, s, id, g2, 1000) // two minutes at 1,000 a second
+		require.Equal(t, lane.Grant{Lane: 0, First: 20_001, Last: 140_000}, spare)
+		require.False(t, releaseWith(t, s, id, 0, 15_000, true))
+
+		// Lanes 1 to 253 were never used, and lane 0 still comes first: it is the holder's.
+		next, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: 15_001, Last: 135_000}, h, "right after the last taken, sized like the last grant")
+		require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}, {15_001, 135_000}}, laneRanges(t, s, 0), "the untaken spare is replaced")
+		require.Equal(t, uint64(135_001), grantAfter(t, s, next, h, 0).First, "the next grant appends above the handover's")
+	})
+
+	runLaneHandoutTests(t, "at a used-up grant, where the spare starts", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		spare := grantAfter(t, s, id, g1, 0)
+		require.False(t, releaseWith(t, s, id, 0, g1.Last, true))
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: spare.First, Last: spare.Last}, h)
+		require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}}, laneRanges(t, s, 0))
+	})
+
+	runLaneHandoutTests(t, "a lease that took nothing continues from its own first", func(t *testing.T, s *SQL) {
+		id, _ := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		empty, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: 401, Last: 10_400}, h)
+		require.False(t, releaseWith(t, s, empty, 0, 0, true))
+
+		_, again := openFor(t, s, "pod")
+		require.Equal(t, h, again, "not from position 1, and not above its unused grant")
+		require.Equal(t, [][2]uint64{{1, 10_000}, {401, 10_400}}, laneRanges(t, s, 0))
+	})
+
+	runLaneHandoutTests(t, "a lapsed lease appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		spare := grantAfter(t, s, id, g1, 0)
+		ageLeases(t, s, 10*time.Minute)
+
+		closed, err := s.CloseStaleLaneLeases(t.Context(), 3*time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, 1, closed)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: spare.Last + 1, Last: spare.Last + 10_000}, h)
+	})
+
+	runLaneHandoutTests(t, "a release without handover appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, 400, false))
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "an older build reports no handover")
+	})
+
+	runLaneHandoutTests(t, "a close row with a settles pair appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		// A build with settles pairs wrote settles_last_taken only beside settles_first.
+		_, err := s.db.ExecContext(t.Context(), `UPDATE lane_close SET settles_first = 1`)
+		require.NoError(t, err)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h)
+	})
+
+	runLaneHandoutTests(t, "a release with nothing taken and no handover does not bring its holder back", func(t *testing.T, s *SQL) {
+		// The allocator releases a lease whose first grant it refused this way, so each retry
+		// takes another lane rather than a grant above the refused one on the same lane.
+		for want := range uint8(3) {
+			id, g := openFor(t, s, "pod")
+			require.Equal(t, lane.Grant{Lane: want, First: 1, Last: 10_000}, g)
+			require.False(t, releaseWith(t, s, id, want, 0, false))
+		}
+	})
+
+	runLaneHandoutTests(t, "a last taken outside the lease's grants appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, g1.Last+1, true))
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, g1.Last+1, h.First)
+	})
+
+	runLaneHandoutTests(t, "a newer lease on the lane since the release appends", func(t *testing.T, s *SQL) {
+		id, _ := openFor(t, s, "pod")
+		useUpLanesFrom(t, s, 1)
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		// Another holder takes the only free lane, and the handover applies to it.
+		_, other := openFor(t, s, "other")
+		require.Equal(t, lane.Grant{Lane: 0, First: 401, Last: 10_400}, other)
+
+		ageLeases(t, s, 10*time.Minute)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, uint8(0), h.Lane)
+		require.Equal(t, other.Last+1, h.First, "the lapsed lease in between is appended above, not the old release")
+	})
+
+	runLaneHandoutTests(t, "a release retried after a lost reply changes nothing", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		g2 := grantAfter(t, s, id, g1, 0)
+		require.False(t, releaseWith(t, s, id, 0, 15_000, true))
+		require.True(t, releaseWith(t, s, id, 0, 15_000, true), "the retry finds the lease closed")
+		require.True(t, releaseWith(t, s, id, 0, 12_000, true), "a lower last taken changes nothing")
+
+		next, h := openFor(t, s, "pod")
+		require.Equal(t, uint64(15_001), h.First)
+		require.True(t, releaseWith(t, s, id, 0, g2.Last, true), "a retry after the lane moved on is refused")
+		require.False(t, releaseWith(t, s, next, 0, 15_500, true))
+
+		_, again := openFor(t, s, "pod")
+		require.Equal(t, uint64(15_501), again.First)
+	})
+
+	runLaneHandoutTests(t, "a last taken below the lease's own grants appends", func(t *testing.T, s *SQL) {
+		id, _ := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		next, h := openFor(t, s, "pod")
+		require.Equal(t, uint64(401), h.First)
+		require.False(t, releaseWith(t, s, next, 0, 300, true), "300 lies in the older lease's grant")
+
+		_, again := openFor(t, s, "pod")
+		require.Equal(t, h.Last+1, again.First)
+	})
+
+	runLaneHandoutTests(t, "a row of another lease above the last taken appends", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		g2 := grantAfter(t, s, id, g1, 0)
+		require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+		_, err := s.db.ExecContext(t.Context(), `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES (0, 5000, 5000, 'old', 1, $1)`, time.Now())
+		require.NoError(t, err)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, g2.Last+1, h.First, "the handover would replace a row that is not the lease's")
+	})
+
+	runLaneHandoutTests(t, "the holder's own exhausted lane is skipped", func(t *testing.T, s *SQL) {
+		id, g1 := openFor(t, s, "pod")
+		require.False(t, releaseWith(t, s, id, 0, g1.Last, true))
+
+		_, err := s.db.ExecContext(t.Context(), `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES (0, $1, $2, 'old', 1, $3)`,
+			lane.ToSigned(g1.Last+1), lane.ToSigned(lane.MaxPosition), time.Now())
+		require.NoError(t, err)
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, uint8(1), h.Lane)
+	})
+
+	runLaneHandoutTests(t, "a holder whose lane is still open takes another", func(t *testing.T, s *SQL) {
+		openFor(t, s, "pod")
+
+		_, h := openFor(t, s, "pod")
+		require.Equal(t, lane.Grant{Lane: 1, First: 1, Last: 10_000}, h)
+	})
+}
+
+// A database role granted only SELECT and INSERT on lane_handout, as the lane tables needed before the
+// handover, may not delete the released lease's untaken grants. Its open then appends, as before the
+// handover, rather than failing every start.
+func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	// Cleanups run in reverse: the role's store closes, the role goes, then the owner's store and
+	// the database.
+	u, _ := newSchemaTestDB(t)
+
+	owner, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = owner.Close(context.Background()) })
+
+	role := testRoleName("lane_no_delete", u)
+	for _, q := range []string{
+		`CREATE ROLE ` + role + ` LOGIN PASSWORD 'lane'`,
+		`GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO ` + role,
+		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ` + role,
+		// Every start of the store alters blocks, so the node's role owns it; the lane tables stay
+		// the owner's, as when the database owner created them for a role without CREATE.
+		`ALTER TABLE blocks OWNER TO ` + role,
+	} {
+		_, err := owner.db.ExecContext(t.Context(), q)
+		require.NoError(t, err, q)
+	}
+
+	t.Cleanup(func() {
+		_, _ = owner.db.ExecContext(context.Background(), `REASSIGN OWNED BY `+role+` TO CURRENT_USER`)
+		_, _ = owner.db.ExecContext(context.Background(), `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM `+role)
+		_, _ = owner.db.ExecContext(context.Background(), `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM `+role)
+		_, _ = owner.db.ExecContext(context.Background(), `DROP ROLE `+role)
+	})
+
+	roleURL := *u
+	roleURL.User = url.UserPassword(role, "lane")
+
+	s, err := New(ulogger.TestLogger{}, &roleURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	id, g1 := openFor(t, s, "pod")
+	require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+	_, h := openFor(t, s, "pod")
+	require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "appends above the untaken grant it may not replace")
+	require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}}, laneRanges(t, s, 0))
+}
+
 // checkLaneInvariants checks what must hold however the lease calls interleave: every hand-out in a
-// lane starts above every position an earlier one may have given out, which for a hand-out its own
-// lease's settles pair continues ends at that pair's last taken position, a later hand-out never
-// starts below an earlier one, a lease has at most one close row and its last lies inside the
-// lease's own grants, and a lane's lease row has a close row exactly when it is closed.
+// lane starts above every position an earlier one may have given out, which is its last, or, for a
+// lease that handed over, the last taken position its release reported; a later hand-out never
+// starts below an earlier one; a lease has at most one close row and a last taken it reports lies
+// inside the lease's own grants; and a lane's lease row has a close row exactly when it is closed.
 func checkLaneInvariants(t *testing.T, s *SQL) {
 	t.Helper()
 
 	type row struct {
-		first, last          int64
-		handedAt             time.Time
-		lease                string
-		settlesFirst, settTk sql.NullInt64
+		first, last int64
+		handedAt    time.Time
+		handover    sql.NullInt64
 	}
 
-	rows, err := s.db.QueryContext(t.Context(), `SELECT lane, first, last, handed_at, lease_id, settles_first, settles_last_taken FROM lane_handout`)
+	rows, err := s.db.QueryContext(t.Context(), `
+		SELECT h.lane, h.first, h.last, h.handed_at, c.settles_last_taken FROM lane_handout h
+		LEFT JOIN lane_close c ON c.lease_id = h.lease_id AND c.kind = 'clean' AND c.settles_first IS NULL`)
 	require.NoError(t, err)
 
 	byLane := map[int][]row{}
 
 	for rows.Next() {
 		var (
-			l  int
-			r  row
-			id []byte
+			l int
+			r row
 		)
 
-		require.NoError(t, rows.Scan(&l, &r.first, &r.last, &r.handedAt, &id, &r.settlesFirst, &r.settTk))
+		require.NoError(t, rows.Scan(&l, &r.first, &r.last, &r.handedAt, &r.handover))
 		require.Less(t, l, leasableLanes)
-		r.lease = string(id)
 		byLane[l] = append(byLane[l], r)
 	}
 
@@ -908,27 +1232,17 @@ func checkLaneInvariants(t *testing.T, s *SQL) {
 	for l, rs := range byLane {
 		sort.Slice(rs, func(i, j int) bool { return rs[i].first < rs[j].first })
 
-		// continues reports whether c starts right after the last position its own lease reported
-		// taken from p, inside p.
-		continues := func(c, p row) bool {
-			return c.lease != "" && c.lease == p.lease && c.settlesFirst.Valid && c.settlesFirst.Int64 == p.first &&
-				c.first == c.settTk.Int64+1 && c.first <= p.last
-		}
-
-		// reach is the highest position any hand-out below may have given out: its last, or, for one
-		// the next hand-out continues, the position before the continuation. A short continuation can
-		// leave a later grant inside an older, longer hand-out, above what that one gave out.
 		var reach int64
 
 		for i := range rs {
 			require.Greater(t, rs[i].first, reach, "lane %d: hand-out at %d starts at or below position %d, which an earlier hand-out may have given out", l, rs[i].first, reach)
 
-			end := rs[i].last
-			if i+1 < len(rs) && continues(rs[i+1], rs[i]) {
-				end = rs[i+1].first - 1
+			given := rs[i].last
+			if rs[i].handover.Valid {
+				given = min(given, max(rs[i].handover.Int64, rs[i].first-1))
 			}
 
-			reach = max(reach, end)
+			reach = max(reach, given)
 		}
 
 		sort.SliceStable(rs, func(i, j int) bool { return rs[i].handedAt.Before(rs[j].handedAt) })
@@ -938,7 +1252,7 @@ func checkLaneInvariants(t *testing.T, s *SQL) {
 		}
 	}
 
-	require.Zero(t, countRows(t, s, `SELECT COUNT(*) FROM lane_close c WHERE NOT EXISTS (SELECT 1 FROM lane_handout h WHERE h.lease_id = c.lease_id AND c.last BETWEEN h.first AND h.last)`),
+	require.Zero(t, countRows(t, s, `SELECT COUNT(*) FROM lane_close c WHERE c.last <> 0 AND NOT EXISTS (SELECT 1 FROM lane_handout h WHERE h.lease_id = c.lease_id AND c.last BETWEEN h.first AND h.last)`),
 		"a close row's last lies outside its own lease's grants")
 	require.Zero(t, countRows(t, s, `SELECT COUNT(*) - COUNT(DISTINCT lease_id) FROM lane_close`), "a lease has two close rows")
 	require.Zero(t, countRows(t, s, `SELECT COUNT(*) FROM lane_lease l WHERE (l.closed_at IS NOT NULL) <> EXISTS (SELECT 1 FROM lane_close c WHERE c.lease_id = l.lease_id)`),
@@ -963,25 +1277,31 @@ type modelLease struct {
 	lane   uint8
 	holder string
 	closed bool
-	age    time.Duration // how far ageLeases has moved its last renewal back
-	grants []lane.Grant
+	// lapsed is set when the lease closed as lapsed, and handover by a clean release with Handover,
+	// which reported lastTaken. An open skips its holder's own lane only after a clean release with
+	// neither a handover nor a position taken.
+	lapsed    bool
+	handover  bool
+	lastTaken uint64
+	age       time.Duration // how far ageLeases has moved its last renewal back
+	grants    []lane.Grant
 }
 
 type modelHandout struct {
-	lane                     uint8
-	first, last              int64
-	holder                   string
-	height                   int64
-	lease                    string
-	settlesFirst, settlesTkn sql.NullInt64
+	lane        uint8
+	first, last int64
+	holder      string
+	height      int64
+	lease       string
 }
 
 type modelClose struct {
-	lease                    string
-	lane                     uint8
-	kind                     string
-	last                     int64
-	settlesFirst, settlesTkn sql.NullInt64
+	lease string
+	lane  uint8
+	kind  string
+	last  int64
+	// handover is settles_last_taken, -1 for NULL.
+	handover int64
 }
 
 type modelLeaseRow struct {
@@ -1008,32 +1328,21 @@ type modelNewest struct {
 	lease *modelLease
 }
 
-// continues reports whether ls's grant request with settles pair st starts right after the pair's
-// last taken position: the pair settles the lane's newest hand-out, ls's own, short of its last.
-func (m *leaseModel) continues(ls *modelLease, st lane.Settles) bool {
+// repeats reports whether ls's grant request naming currentLast repeats one whose reply was lost:
+// the lane's newest hand-out is ls's own and starts right after currentLast.
+func (m *leaseModel) repeats(ls *modelLease, currentLast uint64) bool {
 	n := m.newest[ls.lane]
 
-	return st.First != 0 && n.lease == ls && st.First == n.first && st.LastTaken >= n.first && st.LastTaken < m.high[ls.lane]
-}
-
-// renewGrant is the grant ls's request gets: size positions from one above the lane's newest
-// hand-out, or from one above st's last taken position when the request continues that hand-out.
-func (m *leaseModel) renewGrant(ls *modelLease, size uint64, st lane.Settles) lane.Grant {
-	if !m.continues(ls, st) {
-		return m.grant(ls.lane, size)
-	}
-
-	g := lane.Grant{Lane: ls.lane, First: st.LastTaken + 1, Last: lane.MaxPosition}
-	if size-1 < lane.MaxPosition-g.First {
-		g.Last = g.First + size - 1
-	}
-
-	return g
+	return currentLast != 0 && n.lease == ls && n.first == currentLast+1
 }
 
 // grant is the next grant in lane l: size positions from one above the lane's newest hand-out.
 func (m *leaseModel) grant(l uint8, size uint64) lane.Grant {
-	g := lane.Grant{Lane: l, First: m.high[l] + 1, Last: lane.MaxPosition}
+	return m.grantFrom(l, m.high[l]+1, size)
+}
+
+func (m *leaseModel) grantFrom(l uint8, first, size uint64) lane.Grant {
+	g := lane.Grant{Lane: l, First: first, Last: lane.MaxPosition}
 	if size-1 < lane.MaxPosition-g.First {
 		g.Last = g.First + size - 1
 	}
@@ -1041,11 +1350,55 @@ func (m *leaseModel) grant(l uint8, size uint64) lane.Grant {
 	return g
 }
 
-func (m *leaseModel) record(ls *modelLease, g lane.Grant, height uint32, st lane.Settles) {
+// openSize is the first grant's size on lane l: the lane's newest hand-out's size, or grantMin when
+// that is larger or the lane has none, at most settings.MaxLaneGrant.
+func (m *leaseModel) openSize(l uint8, grantMin uint64) uint64 {
+	size := min(grantMin, settings.MaxLaneGrant)
+	if m.high[l] != 0 {
+		size = max(size, min(m.high[l]-m.newest[l].first+1, settings.MaxLaneGrant))
+	}
+
+	return size
+}
+
+// handoverFrom is where a new lease on lane l starts after its previous lease handed over, 0 when
+// it did not: the lane's lease row is a clean release with Handover, the lane's newest hand-out is
+// that lease's, and its last taken lies in its own grants (its own first when it took nothing, found
+// within handoverEmptyWalk rows).
+func (m *leaseModel) handoverFrom(l uint8) uint64 {
+	ls := m.current[l]
+	if ls == nil || !ls.handover || m.newest[l].lease != ls {
+		return 0
+	}
+
+	switch first := ls.grants[0].First; {
+	case ls.lastTaken == 0:
+		if len(ls.grants) > handoverEmptyWalk {
+			return 0
+		}
+
+		return first
+	case ls.lastTaken > m.high[l] || ls.lastTaken >= lane.MaxPosition || ls.lastTaken < first:
+		return 0
+	default:
+		return ls.lastTaken + 1
+	}
+}
+
+// replace drops lane l's hand-outs at and above from, as a handover does.
+func (m *leaseModel) replace(l uint8, from uint64) {
+	m.handouts = slices.DeleteFunc(m.handouts, func(h modelHandout) bool { return h.lane == l && lane.FromSigned(h.first) >= from })
+
+	if ls := m.current[l]; ls != nil {
+		ls.grants = slices.DeleteFunc(ls.grants, func(g lane.Grant) bool { return g.First >= from })
+	}
+}
+
+func (m *leaseModel) record(ls *modelLease, g lane.Grant, height uint32) {
 	m.high[g.Lane] = g.Last
 	m.newest[g.Lane] = modelNewest{g.First, ls}
 	ls.grants = append(ls.grants, g)
-	m.handouts = append(m.handouts, modelHandout{g.Lane, lane.ToSigned(g.First), lane.ToSigned(g.Last), ls.holder, int64(height), m.key(ls.id), settlesFirst(st), settlesLastTaken(st)})
+	m.handouts = append(m.handouts, modelHandout{g.Lane, lane.ToSigned(g.First), lane.ToSigned(g.Last), ls.holder, int64(height), m.key(ls.id)})
 }
 
 // lapsing is the open leases a sweep with close time closeAfter closes.
@@ -1063,16 +1416,17 @@ func (m *leaseModel) lapsing(closeAfter time.Duration) []*modelLease {
 
 func (m *leaseModel) lapse(swept []*modelLease) {
 	for _, ls := range swept {
-		ls.closed = true
+		ls.closed, ls.lapsed = true, true
 		last := ls.grants[len(ls.grants)-1].Last
-		m.closes = append(m.closes, modelClose{m.key(ls.id), ls.lane, closeLapsed, lane.ToSigned(last), sql.NullInt64{}, sql.NullInt64{}})
+		m.closes = append(m.closes, modelClose{m.key(ls.id), ls.lane, closeLapsed, lane.ToSigned(last), -1})
 	}
 }
 
-// choose is the lanes an open may take: the lowest never-used lane, else the lane closed longest
-// ago, skipping exhausted lanes. Leases the open's own sweep closes share one close time, so any of
-// them may come first; closedAt is the close time the store recorded for each earlier close.
-func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time) []uint8 {
+// choose is the lanes an open may take: the holder's own lane closed most recently, unless clean
+// with nothing taken and no handover, else the lowest never-used lane, else the lane closed longest ago, skipping exhausted
+// lanes. Leases the open's own sweep closes share one close time, so any of them may come first;
+// closedAt is the close time the store recorded for each earlier close.
+func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time, holder string) []uint8 {
 	type candidate struct {
 		lane  uint8
 		since time.Time
@@ -1081,6 +1435,32 @@ func (m *leaseModel) choose(swept []*modelLease, closedAt map[uint8]time.Time) [
 	justClosed := map[uint8]bool{}
 	for _, ls := range swept {
 		justClosed[ls.lane] = true
+	}
+
+	var own []candidate
+
+	for l, ls := range m.current {
+		switch {
+		case ls.holder != holder || m.exhausted(l):
+		case justClosed[l]:
+			own = append(own, candidate{l, time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)})
+		case ls.closed && (ls.lapsed || ls.handover || ls.lastTaken != 0):
+			own = append(own, candidate{l, closedAt[l]})
+		}
+	}
+
+	if len(own) > 0 {
+		sort.SliceStable(own, func(a, b int) bool { return own[a].since.After(own[b].since) })
+
+		var out []uint8
+
+		for _, c := range own {
+			if c.since.Equal(own[0].since) {
+				out = append(out, c.lane)
+			}
+		}
+
+		return out
 	}
 
 	var cands []candidate
@@ -1154,16 +1534,16 @@ func (m *leaseModel) checkTables(t *testing.T) {
 	t.Helper()
 
 	require.ElementsMatch(t, m.handouts, scanAll(t, m.s,
-		`SELECT lane, first, last, holder, height, lease_id, settles_first, settles_last_taken FROM lane_handout WHERE lease_id IS NOT NULL`,
+		`SELECT lane, first, last, holder, height, lease_id FROM lane_handout WHERE lease_id IS NOT NULL`,
 		func(rows *sql.Rows, h *modelHandout, id *[]byte) error {
-			return rows.Scan(&h.lane, &h.first, &h.last, &h.holder, &h.height, id, &h.settlesFirst, &h.settlesTkn)
+			return rows.Scan(&h.lane, &h.first, &h.last, &h.holder, &h.height, id)
 		},
 		func(h *modelHandout, id []byte) { h.lease = string(id) }), "lane_handout")
 
 	require.ElementsMatch(t, m.closes, scanAll(t, m.s,
-		`SELECT lease_id, lane, kind, last, settles_first, settles_last_taken FROM lane_close`,
+		`SELECT lease_id, lane, kind, last, COALESCE(settles_last_taken, -1) FROM lane_close`,
 		func(rows *sql.Rows, c *modelClose, id *[]byte) error {
-			return rows.Scan(id, &c.lane, &c.kind, &c.last, &c.settlesFirst, &c.settlesTkn)
+			return rows.Scan(id, &c.lane, &c.kind, &c.last, &c.handover)
 		},
 		func(c *modelClose, id []byte) { c.lease = string(id) }), "lane_close")
 
@@ -1237,22 +1617,30 @@ func TestLaneLeaseStoreKeepsItsInvariants(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	runLaneHandoutTests(t, "invariants", func(t *testing.T, s *SQL) {
+		handovers := 0
+
 		for seed := uint64(1); seed <= 6; seed++ {
 			for _, table := range []string{"lane_close", "lane_handout", "lane_lease"} {
 				_, err := s.db.ExecContext(t.Context(), `DELETE FROM `+table)
 				require.NoError(t, err)
 			}
 
-			runLeaseModel(t, s, seed, 150)
+			handovers += runLeaseModel(t, s, seed, 150)
 		}
+
+		require.Positive(t, handovers, "some open hands over")
 	})
 }
 
-func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
+// runLeaseModel returns how many opens handed over.
+func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) int {
 	rng := rand.New(rand.NewPCG(seed, seed)) //nolint:gosec // test randomness
 	m := &leaseModel{s: s, current: map[uint8]*modelLease{}, high: map[uint8]uint64{}, newest: map[uint8]modelNewest{}, prefillAt: map[uint8]time.Time{}}
 
-	var ops []string
+	var (
+		ops       []string
+		handovers int
+	)
 
 	defer func() {
 		if t.Failed() {
@@ -1285,15 +1673,13 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 		return m.leases[rng.IntN(len(m.leases))]
 	}
 
-	// pair is a settles pair inside one of the lease's grants, or none.
-	pair := func(ls *modelLease) lane.Settles {
-		if rng.IntN(3) == 0 {
-			return lane.Settles{}
+	// currentLast is the last position of one of the lease's grants, or none.
+	currentLast := func(ls *modelLease) uint64 {
+		if rng.IntN(3) == 0 || len(ls.grants) == 0 {
+			return 0
 		}
 
-		g := ls.grants[rng.IntN(len(ls.grants))]
-
-		return lane.Settles{First: g.First, LastTaken: g.First + rng.Uint64N(g.Len())}
+		return ls.grants[rng.IntN(len(ls.grants))].Last
 	}
 
 	for step := 0; step < steps; step++ {
@@ -1304,12 +1690,17 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 
 		switch {
 		case op < 20:
+			holder := fmt.Sprintf("h%d", step)
+			if rng.IntN(2) == 0 {
+				holder = fmt.Sprintf("pod-%d", rng.IntN(3)) // a process that restarts under its own name
+			}
+
 			req := options.LaneLeaseOpen{
-				Holder: fmt.Sprintf("h%d", step), Height: rng.Uint32N(1000), GrantMin: []uint64{1, 7, leaseTestGrantMin}[rng.IntN(3)],
+				Holder: holder, Height: rng.Uint32N(1000), GrantMin: []uint64{1, 7, leaseTestGrantMin}[rng.IntN(3)],
 				CloseAfter: closeAfters[rng.IntN(len(closeAfters))],
 			}
 			swept := m.lapsing(req.CloseAfter)
-			allowed := m.choose(swept, m.closeTimes(t))
+			allowed := m.choose(swept, m.closeTimes(t), req.Holder)
 			ops = append(ops, fmt.Sprintf("%d open %+v -> lanes %v", step, req, allowed))
 
 			id, g, lapsed, err := s.OpenLaneLease(ctx, req)
@@ -1320,27 +1711,36 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 
 			require.NoError(t, err)
 			require.Contains(t, allowed, g.Lane)
-			require.Equal(t, m.grant(g.Lane, req.GrantMin), g)
 			require.Equal(t, len(swept), lapsed)
 			m.lapse(swept)
+
+			size := m.openSize(g.Lane, req.GrantMin)
+			if from := m.handoverFrom(g.Lane); from != 0 {
+				handovers++
+				ops[len(ops)-1] += fmt.Sprintf(", hands over at %d", from)
+				m.replace(g.Lane, from)
+				require.Equal(t, m.grantFrom(g.Lane, from, size), g, "a handover starts right after the last taken")
+			} else {
+				require.Equal(t, m.grant(g.Lane, size), g)
+			}
 
 			ls := &modelLease{id: id, lane: g.Lane, holder: req.Holder}
 			m.leases = append(m.leases, ls)
 			m.current[g.Lane] = ls
-			m.record(ls, g, req.Height, lane.Settles{})
+			m.record(ls, g, req.Height)
 
 		case op < 55:
 			ls := pick()
 			req := options.LaneLeaseRenew{
-				Lease: ls.id, Lane: ls.lane, Rate: rates[rng.IntN(len(rates))], WantGrant: rng.IntN(3) > 0, Settles: pair(ls),
+				Lease: ls.id, Lane: ls.lane, Rate: rates[rng.IntN(len(rates))], WantGrant: rng.IntN(3) > 0, CurrentLast: currentLast(ls),
 				Height: rng.Uint32N(1000), GrantMin: []uint64{1, leaseTestGrantMin}[rng.IntN(2)], GrantDuration: 2 * time.Minute,
 			}
 			ops = append(ops, fmt.Sprintf("%d renew lane %d %+v", step, ls.lane, req))
 
 			stale := m.stale(ls)
 
-			g, granted, closed, err := s.RenewLaneLease(ctx, req)
-			if !stale && req.WantGrant && m.exhausted(ls.lane) && !m.continues(ls, req.Settles) {
+			g, granted, _, closed, err := s.RenewLaneLease(ctx, req)
+			if !stale && req.WantGrant && m.exhausted(ls.lane) && !m.repeats(ls, req.CurrentLast) {
 				require.ErrorIs(t, err, errors.ErrServiceError, "an exhausted lane grants nothing")
 				break
 			}
@@ -1363,14 +1763,21 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 					size = max(size, req.Rate*120)
 				}
 
-				require.Equal(t, m.renewGrant(ls, size, req.Settles), g)
-				m.record(ls, g, req.Height, req.Settles)
+				if m.repeats(ls, req.CurrentLast) {
+					require.Equal(t, lane.Grant{Lane: ls.lane, First: m.newest[ls.lane].first, Last: m.high[ls.lane]}, g, "a repeated request gets the newest hand-out")
+				} else {
+					require.Equal(t, m.grant(ls.lane, size), g)
+					m.record(ls, g, req.Height)
+				}
 			}
 
 		case op < 70:
 			ls := pick()
-			g := ls.grants[rng.IntN(len(ls.grants))]
-			req := options.LaneLeaseRelease{Lease: ls.id, Lane: ls.lane, LastTaken: g.First + rng.Uint64N(g.Len()), Settles: pair(ls)}
+			req := options.LaneLeaseRelease{Lease: ls.id, Lane: ls.lane, Handover: rng.IntN(3) > 0}
+			if len(ls.grants) > 0 && rng.IntN(4) > 0 {
+				g := ls.grants[rng.IntN(len(ls.grants))]
+				req.LastTaken = g.First + rng.Uint64N(g.Len())
+			}
 			ops = append(ops, fmt.Sprintf("%d release lane %d %+v", step, ls.lane, req))
 
 			stale := m.stale(ls)
@@ -1380,8 +1787,14 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 			require.Equal(t, stale, already, "a release is refused exactly when its lease is stale")
 
 			if !stale {
-				ls.closed = true
-				m.closes = append(m.closes, modelClose{m.key(ls.id), ls.lane, closeClean, lane.ToSigned(req.LastTaken), settlesFirst(req.Settles), settlesLastTaken(req.Settles)})
+				ls.closed, ls.handover, ls.lastTaken = true, req.Handover, req.LastTaken
+
+				handover := int64(-1)
+				if req.Handover {
+					handover = lane.ToSigned(req.LastTaken)
+				}
+
+				m.closes = append(m.closes, modelClose{m.key(ls.id), ls.lane, closeClean, lane.ToSigned(req.LastTaken), handover})
 			}
 
 		case op < 85:
@@ -1412,6 +1825,8 @@ func runLeaseModel(t *testing.T, s *SQL, seed uint64, steps int) {
 		// SQLite keeps times to the millisecond, and two closes in one would tie on their close time.
 		time.Sleep(2 * time.Millisecond)
 	}
+
+	return handovers
 }
 
 // grantSize sizes on whole seconds of the duration, so under one second every grant is the minimum
@@ -1499,7 +1914,7 @@ func TestARenewalThatGetsTheRowFirstKeepsItsLease(t *testing.T) {
 		renewDone := make(chan renewed, 1)
 
 		go func() {
-			_, _, closed, err := s.RenewLaneLease(context.Background(), leaseRenew(id, g))
+			_, _, _, closed, err := s.RenewLaneLease(context.Background(), leaseRenew(id, g))
 			renewDone <- renewed{closed, err}
 		}()
 
@@ -1531,4 +1946,152 @@ func TestARenewalThatGetsTheRowFirstKeepsItsLease(t *testing.T) {
 		require.Equal(t, 1, countRows(t, s, `SELECT COUNT(*) FROM lane_lease WHERE lease_id = $1 AND closed_at IS NULL`, s.leaseParam(id)))
 		require.Equal(t, 0, countRows(t, s, `SELECT COUNT(*) FROM lane_close WHERE lease_id = $1`, s.leaseParam(id)))
 	})
+}
+
+// The standalone sweep and a lease open's sweep each close stale leases in one UPDATE, which locks
+// rows in the order it meets them. A row moved by an update is met in another order by a scan that
+// starts later, so the two can wait on each other. Staged with held locks, neither may deadlock.
+func TestCloseStaleLaneLeasesNeverDeadlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	for _, tc := range []struct {
+		name string
+		// second is the other sweep: one that finds F fresh and so does not wait for it.
+		second func(ctx context.Context, s *SQL) error
+	}{
+		{"a lease open", func(ctx context.Context, s *SQL) error {
+			req := leaseOpen("opener")
+			req.CloseAfter = time.Hour
+
+			_, _, _, err := s.OpenLaneLease(ctx, req)
+
+			return err
+		}},
+		{"another sweep", func(ctx context.Context, s *SQL) error {
+			_, err := s.CloseStaleLaneLeases(ctx, time.Hour)
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cleanup := setupLanePostgresStore(t)
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+
+			lanes := make([]uint8, 3)
+
+			for i := range lanes {
+				_, g, _, err := s.OpenLaneLease(ctx, leaseOpen(fmt.Sprintf("held-%d", i)))
+				require.NoError(t, err)
+
+				lanes[i] = g.Lane
+			}
+
+			x, f, y := lanes[0], lanes[1], lanes[2]
+
+			exec := func(q string, args ...any) {
+				t.Helper()
+
+				_, err := s.db.ExecContext(ctx, q, args...)
+				require.NoError(t, err)
+			}
+
+			// X and Y are two hours stale, F is fresh, and the table holds them in the order X, F, Y.
+			exec(`UPDATE lane_lease SET renewed_at = renewed_at - interval '2 hours' WHERE lane = $1`, int(x))
+			exec(`UPDATE lane_lease SET holder = holder WHERE lane = $1`, int(f))
+			exec(`UPDATE lane_lease SET renewed_at = renewed_at - interval '2 hours' WHERE lane = $1`, int(y))
+			require.Equal(t, []int{int(x), int(f), int(y)}, laneLeaseOrder(ctx, t, s))
+
+			// k2 holds F; k moves X to the end of the table and holds the new row until it commits.
+			k2, k2pid := laneLeaseHoldingTx(ctx, t, s, `SELECT lane FROM lane_lease WHERE lane = $1 FOR UPDATE`, int(f))
+			k, kpid := laneLeaseHoldingTx(ctx, t, s, `UPDATE lane_lease SET holder = holder WHERE lane = $1`, int(x))
+
+			sweepErr := make(chan error, 1)
+
+			go func() {
+				_, err := s.CloseStaleLaneLeases(ctx, 0)
+				sweepErr <- err
+			}()
+
+			// The sweep waits for k at X's old row; once k commits it locks X's new row and waits for F.
+			laneLeaseBlockedBy(ctx, t, s, kpid)
+			require.NoError(t, k.Commit())
+
+			sweepPid := laneLeaseBlockedBy(ctx, t, s, k2pid)
+
+			secondErr := make(chan error, 1)
+
+			go func() { secondErr <- tc.second(ctx, s) }()
+
+			// Without the hand-out lock the second sweep would lock Y and wait for X, closing the cycle.
+			// With it, the second call waits on the lock the sweep holds and locks no row until it commits.
+			laneLeaseBlockedBy(ctx, t, s, sweepPid)
+			require.NoError(t, k2.Rollback())
+
+			require.NoError(t, <-sweepErr, "the sweep")
+			require.NoError(t, <-secondErr, "the %s", tc.name)
+		})
+	}
+}
+
+// laneLeaseOrder returns the lanes of lane_lease in the order a sequential scan meets them.
+func laneLeaseOrder(ctx context.Context, t *testing.T, s *SQL) []int {
+	t.Helper()
+
+	rows, err := s.db.QueryContext(ctx, `SELECT lane FROM lane_lease ORDER BY ctid`)
+	require.NoError(t, err)
+
+	defer func() { _ = rows.Close() }()
+
+	var order []int
+
+	for rows.Next() {
+		var l int
+
+		require.NoError(t, rows.Scan(&l))
+
+		order = append(order, l)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return order
+}
+
+// laneLeaseHoldingTx runs q in a transaction it leaves open, and returns it with its backend's pid.
+func laneLeaseHoldingTx(ctx context.Context, t *testing.T, s *SQL, q string, args ...any) (*sql.Tx, int) {
+	t.Helper()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = tx.Rollback() })
+
+	var pid int
+
+	require.NoError(t, tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid))
+
+	_, err = tx.ExecContext(ctx, q, args...)
+	require.NoError(t, err)
+
+	return tx, pid
+}
+
+// laneLeaseBlockedBy waits until a backend is blocked by pid, and returns that backend's pid.
+func laneLeaseBlockedBy(ctx context.Context, t *testing.T, s *SQL, pid int) int {
+	t.Helper()
+
+	var blocked int
+
+	require.Eventually(t, func() bool {
+		err := s.db.QueryRowContext(ctx, `SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1`, pid).Scan(&blocked)
+
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "no backend blocked by %d", pid)
+
+	return blocked
 }
