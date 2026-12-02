@@ -768,8 +768,8 @@ func TestReorgScenario_SlowPathReversesAConflictWonInTheLostBlock(t *testing.T) 
 
 // C is in the moved-back block and spends X, which the move-back keeps at its pending position, but
 // X never comes out of the pending loops: it is in no subtree, or keepPrevious drops it. C and its
-// child D must not be emitted without X, so flush drops them from the assembly and the tx map.
-func TestReorgScenario_SlowPathFlushDropsLostChildOfAParentThatIsNotEmitted(t *testing.T) {
+// child D must not be emitted without X, so the move-back drops them (dropStrandedHeld) from the assembly and the tx map.
+func TestReorgScenario_SlowPathDropsStrandedLostChildOfAParentThatIsNotEmitted(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		// setup puts X in the tx map and returns the previous current subtree, if any.
