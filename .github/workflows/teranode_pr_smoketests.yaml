@@ -152,6 +152,7 @@ jobs:
           path: |
             /tmp/teranode-test-results/legacy-sync-results.txt
             /tmp/teranode-test-results/legacy-sync.json
+            /tmp/teranode-test-results/legacy-sync-group-*
           retention-days: 2
 
   chainintegrity:
