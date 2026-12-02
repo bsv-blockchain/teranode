@@ -437,15 +437,16 @@ end
 --     |_|
 --
 -- Lane positions in the reply (util/lane in teranode). A spend reply carries the spent record's own
--- lane position, the lanePos bin, so the spender can store a copy of it without reading the record.
--- It is sent only when the record has the bin and a spend item of the call carries a non-zero
--- lanePos, which teranode sends only with utxostore_laneMigration at shadow, so with lane positions
--- off the reply is exactly as before. It goes on every reply after the record was found, errors
--- included. A page record written before pages carried lanePos has none, so its reply has none.
+-- lane position, the lanePos bin, so the spender can store a copy of it without reading the record,
+-- or 0 when the record has no such bin, so the spender learns the record holds none. It is sent only
+-- when a spend item of the call carries a non-zero lanePos, which teranode sends only with
+-- utxostore_laneMigration at shadow, so with lane positions off the reply is exactly as before. It
+-- goes on every reply after the record was found, errors included. A page record written before
+-- pages carried lanePos has none, so its reply carries 0.
 local function reportLanePos(response, rec, spends)
     local lanePos = rec[BIN_LANE_POS]
-    if lanePos == nil or lanePos == 0 then
-        return response
+    if lanePos == nil then
+        lanePos = 0
     end
 
     for i = 1, #spends do

@@ -512,8 +512,9 @@ func (s *Store) processSpendBatchResultsExpressions(
 		}
 
 		bItem.spend.ParentLanePosition = state.LanePosition
-		// The operate read the record's bin itself, so on a master record no position is an answer.
-		bItem.spend.ParentHasNoLanePosition = state.LanePosition == lane.None && s.onMasterRecord(bItem.spend.Vout)
+		// At shadow the operate reads the record's bin itself, so on a master record no position is
+		// an answer; with lane positions off it does not read it.
+		bItem.spend.ParentHasNoLanePosition = s.laneShadow() && state.LanePosition == lane.None && s.onMasterRecord(bItem.spend.Vout)
 
 		// Check if all UTXOs are now spent (pagination record check)
 		if state.TotalExtraRecs == nil {

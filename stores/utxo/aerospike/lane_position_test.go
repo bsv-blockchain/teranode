@@ -1139,4 +1139,21 @@ func TestExpressionSpendAnswersTheParentsLanePosition(t *testing.T) {
 	spends, err = store.Spend(ctx, laneChild(t, bare, 0), 101)
 	require.NoError(t, err)
 	require.True(t, spends[0].ParentHasNoLanePosition)
+
+	// With lane positions off the operate reads no position, so it answers nothing either way.
+	offSettings := test.CreateBaseTestSettings(t)
+	offSettings.UtxoStore.UtxoBatchSize = 1
+	offSettings.Aerospike.EnableSpendFilterExpressions = true
+	offSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+	_, offStore, _, offDefer := initAerospike(t, offSettings, logger)
+	t.Cleanup(offDefer)
+
+	offParent := laneParent(t, 23, 1)
+	_, err = offStore.Create(ctx, offParent, 100)
+	require.NoError(t, err)
+
+	spends, err = offStore.Spend(ctx, laneChild(t, offParent, 0), 101)
+	require.NoError(t, err)
+	require.False(t, spends[0].ParentHasNoLanePosition, "off asks nothing")
 }

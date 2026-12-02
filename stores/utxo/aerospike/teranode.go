@@ -72,7 +72,8 @@ import (
 )
 
 // responseLanePos is the spendMulti reply key carrying the spent record's own lane position, an
-// Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned).
+// Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned), or 0 when the
+// record has no such bin.
 const responseLanePos = "lanePos"
 
 //go:embed teranode.lua
@@ -303,6 +304,9 @@ type LuaMapResponse struct {
 	// valid position is dropped, so the spends get no position rather than a wrong one.
 	LanePosition    uint64 `json:"lanePos,omitempty"`
 	HasLanePosition bool   `json:"-"`
+	// NoLanePosition is set when the reply carries lanePos 0: the server reports positions and the
+	// spent record has none. A server that does not report them sends no lanePos at all.
+	NoLanePosition bool `json:"-"`
 	// DeleteAtHeight is the master record's stamped delete-at-height, present only with a DAHSET signal from a Lua package that reports it.
 	DeleteAtHeight    int  `json:"deleteAtHeight,omitempty"`
 	HasDeleteAtHeight bool `json:"-"`
@@ -343,6 +347,7 @@ func (r *LuaMapResponse) Reset() {
 	r.IdempotentHeights = nil
 	r.LanePosition = 0
 	r.HasLanePosition = false
+	r.NoLanePosition = false
 	r.ErrorCode = ""
 	r.Message = ""
 	r.Signal = ""
@@ -534,7 +539,9 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 	}
 
 	if v, ok := respMap[responseLanePos]; ok {
-		if p, ok := luaResponseInt(v); ok {
+		if p, ok := luaResponseInt(v); ok && p == 0 {
+			result.NoLanePosition = true
+		} else if ok {
 			if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
 				result.LanePosition = position
 				result.HasLanePosition = true

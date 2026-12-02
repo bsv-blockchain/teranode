@@ -92,29 +92,28 @@ func TestParentLanePositionsBinFitsTheDefaultBound(t *testing.T) {
 }
 
 // Spends of one record batched together share one reply; only a spend that carried the spender's
-// position asked for the record's. A reply without one says the record holds none only from a
-// server that reports positions, and only for a master record.
+// position asked for the record's. Only a reply that says the record holds none, from a master
+// record, tells the spend so; a reply that says nothing tells it nothing.
 func TestSetParentLanePositionsOnlyForSpendsThatAsked(t *testing.T) {
 	master := func(uint32) bool { return true }
 
 	for _, tc := range []struct {
 		name     string
 		reply    *LuaMapResponse
-		replies  bool
 		onMaster func(uint32) bool
 		position uint64
 		none     bool
 	}{
-		{name: "a reply with the position", reply: &LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, replies: true, onMaster: master, position: lane.Pack(7, 7)},
-		{name: "none from a server that reports", reply: &LuaMapResponse{}, replies: true, onMaster: master, none: true},
-		{name: "none from a server that does not report", reply: &LuaMapResponse{}, onMaster: master},
-		{name: "none from a page", reply: &LuaMapResponse{}, replies: true, onMaster: func(uint32) bool { return false }},
+		{name: "a reply with the position", reply: &LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, onMaster: master, position: lane.Pack(7, 7)},
+		{name: "a reply that the record holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: master, none: true},
+		{name: "a reply that says nothing", reply: &LuaMapResponse{}, onMaster: master},
+		{name: "a page that holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: func(uint32) bool { return false }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
 			byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
 
-			setParentLanePositions(tc.reply, byKey, []*batchSpend{asked, quiet}, tc.replies, tc.onMaster)
+			setParentLanePositions(tc.reply, byKey, []*batchSpend{asked, quiet}, tc.onMaster)
 
 			require.Equal(t, tc.position, asked.spend.ParentLanePosition)
 			require.Equal(t, tc.none, asked.spend.ParentHasNoLanePosition)
