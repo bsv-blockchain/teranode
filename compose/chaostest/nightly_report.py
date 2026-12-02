@@ -284,12 +284,29 @@ def main(argv):
     aud = audits(out)
     meta = json.load(open(os.path.join(out, "meta.json"))) if os.path.exists(os.path.join(out, "meta.json")) else {}
 
-    timed_out = []
+    timed_out, phase_exit = [], {}
     if os.path.exists(os.path.join(out, "phases.txt")):
         for line in open(os.path.join(out, "phases.txt")):
             n, _, st = line.strip().partition("=")
+            phase_exit[n] = st
             if st == "124":
                 timed_out.append(n)
+
+    # A scenario a phase was meant to run but that left no run record fails the night: the phase
+    # stopped before it (a reset or funding failure, a scenario not loaded). A phase out of time
+    # already fails it. Without expected.txt (an older run), a phase that exited non-zero with no
+    # record at all stands in.
+    ran = {(r["phase"], r["scenario"]) for r in runs}
+    not_run = []
+    if os.path.exists(os.path.join(out, "expected.txt")):
+        for line in open(os.path.join(out, "expected.txt")):
+            n, _, sid = line.strip().partition(" ")
+            if sid and n not in timed_out and ("phase" + n, sid) not in ran:
+                not_run.append((n, sid))
+    else:
+        for n, st in phase_exit.items():
+            if st not in ("", "0", "124") and not any(r["phase"] == "phase" + n for r in runs):
+                not_run.append((n, "phase %s, exit %s" % (n, st)))
 
     rows, new_failures, recovered = [], [], []
     integrity = []
@@ -331,9 +348,11 @@ def main(argv):
         cases.append('<testcase classname="%s" name=%s time="%.1f">%s</testcase>' % (r["phase"], name, seconds(r), body))
     for n in timed_out:
         cases.append('<testcase classname="phase%s" name="phase time box"><failure message="phase %s ran out of its time box"/></testcase>' % (n, n))
+    for n, sid in not_run:
+        cases.append('<testcase classname="phase%s" name=%s><failure message=%s/></testcase>' % (n, quoteattr(sid), quoteattr("did not run: phase %s exited %s first" % (n, phase_exit.get(n, "?")))))
     if error:
         cases.append('<testcase classname="setup" name="setup"><failure message=%s/></testcase>' % quoteattr(error))
-    failures = len(new_failures) + len(timed_out) + (1 if error else 0)
+    failures = len(new_failures) + len(timed_out) + len(not_run) + (1 if error else 0)
     skipped = sum(1 for _, v in rows if v == "known")
     with open(os.path.join(out, "junit.xml"), "w") as f:
         f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
@@ -356,8 +375,9 @@ def main(argv):
             else "**%d height(s) where nodes held different blocks.**" % divergences,
             "%d of %d wallet transactions got a merkle proof%s." % (proven, checked, ", all of them correct" if mismatched == 0 else ""),
             "" if mismatched == 0 else "**%d proof(s) did not match the chain.**" % mismatched)).rstrip())
-        if new_failures or timed_out:
-            md.append("Failed: %s." % ", ".join([r["scenario"] for r in new_failures] + ["phase %s time box" % n for n in timed_out]))
+    if new_failures or timed_out or not_run:
+        md.append("Failed: %s." % ", ".join([r["scenario"] for r in new_failures] + ["phase %s time box" % n for n in timed_out] + ["%s (did not run)" % sid for _, sid in not_run]))
+    if (integrity and not error) or new_failures or timed_out or not_run:
         md.append("")
     md.append("Run `%s` on %s. teranode `%s`%s, chaos-test `%s`, blaster %s%s." % (
         meta.get("run", "?"), meta.get("host") or "?", (meta.get("teranode") or "?")[:12],

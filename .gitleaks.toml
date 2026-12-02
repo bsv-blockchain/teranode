@@ -69,5 +69,8 @@ paths = [
   # Generated dev libp2p peer keys for local multi-node docker setups, and the
   # tooling that emits them. Test fixtures only.
   '''compose/cmd/gennodes/peer_keys\.json''',
+  # Throwaway regtest Ed25519 keys for the chaos-test layout's alert plane
+  # (gennodes -chaostest), on a private docker network. Test fixtures only.
+  '''compose/cmd/gennodes/alert_keys\.json''',
   '''compose/cmd/genpeerkeys/main\.go''',
 ]
