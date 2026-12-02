@@ -1,6 +1,8 @@
 package ulogger_test
 
 import (
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -43,6 +45,21 @@ func (m *MockTestingT) Helper() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.helper = true
+}
+
+// shutdownWaitsForLog reports whether a goroutine is blocked taking ErrorTestLogger's lock in
+// Shutdown, which it may only be while a log is in progress.
+func shutdownWaitsForLog() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(stack, "sync.(*RWMutex).Lock") && strings.Contains(stack, "ulogger.(*ErrorTestLogger).Shutdown") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // mockTWithCleanup is a MockTestingT that registers cleanups, as *testing.T does. With
@@ -416,20 +433,23 @@ func TestErrorf_CompleteCoverage(t *testing.T) {
 		go logger.Errorf("error logged as the test ends")
 		<-mockT.logging
 
-		started, cleaned := make(chan struct{}), make(chan struct{})
+		cleaned := make(chan struct{})
 
 		go func() {
-			close(started)
 			mockT.runCleanups()
 			close(cleaned)
 		}()
 
-		<-started
+		deadline := time.After(10 * time.Second)
 
-		select {
-		case <-cleaned:
-			t.Fatal("the test's cleanup returned while Logf was still running")
-		case <-time.After(100 * time.Millisecond):
+		for !shutdownWaitsForLog() {
+			select {
+			case <-cleaned:
+				t.Fatal("the test's cleanup returned while Logf was still running")
+			case <-deadline:
+				t.Fatal("the test's cleanup never reached Shutdown")
+			case <-time.After(time.Millisecond):
+			}
 		}
 
 		close(mockT.release)

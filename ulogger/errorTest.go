@@ -23,7 +23,7 @@ type ErrorTestLogger struct {
 	skipCancelOnFail atomic.Bool
 	cancelFn         func()
 	shutdown         atomic.Bool  // Prevents logging after test cleanup
-	logging          sync.RWMutex // Held for reading across each use of t, for writing by Shutdown
+	logging          sync.RWMutex // Held for reading across Errorf's and Fatalf's use of t, for writing by Shutdown
 }
 
 // NewErrorTestLogger returns a logger that writes errors through t.Logf. When t can register a
