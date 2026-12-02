@@ -456,9 +456,9 @@ const (
 	// BlockNotLoaded is a block the index never loaded, or has forgotten.
 	BlockNotLoaded BlockState = iota
 	// BlockNoRows is a loaded block the map holds no row for: one taken by quick validation, or one
-	// of our own before block assembly writes rows. A block of only its coinbase whose mined step had
-	// finished when loaded is not one: it has no row from before the coinbase lane, or its row was
-	// loaded (IndexBlock.TxCount and RowsPending).
+	// of our own before block assembly writes rows. A block of only its coinbase loaded with its
+	// mined step finished, and not mined again during the load, is not one: it has no row from before
+	// the coinbase lane, or its row was loaded (IndexBlock.TxCount and RowsPending).
 	BlockNoRows
 	// BlockHasRows is a loaded block with rows.
 	BlockHasRows
