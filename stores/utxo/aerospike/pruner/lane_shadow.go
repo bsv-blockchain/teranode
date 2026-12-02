@@ -32,10 +32,9 @@ import (
 // judged again.
 //
 // So a long pass stops adding judging between its deletes, the budget laneJudgePassBudget runs from
-// the pass's start and is checked twice per chunk. readPages checks it before it builds the page read
-// and skips the read if it is spent. run checks it after a successful delete batch and, if it is
-// spent, counts the chunk's records unjudged budget, whatever became of the page read. A chunk past
-// run's check finishes. The budget bounds when judging may start, not its CPU: chunks judged at once
+// the pass's start. readPages, once the index is ready, checks it before it builds the page read and
+// skips the read if it is spent. run checks it before judging and, if it is spent, counts the chunk's
+// records unjudged budget, whatever became of the page read. A chunk past run's check finishes. The budget bounds when judging may start, not its CPU: chunks judged at once
 // each spend their own.
 //
 // A page today deletes whose master the chunk does not hold is
