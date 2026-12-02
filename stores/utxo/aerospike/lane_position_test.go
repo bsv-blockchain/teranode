@@ -750,7 +750,7 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 
 	// So is a repair at the bound.
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*atBound.TxIDChainHash()}, []uint64{lane.Pack(9, 51)},
-		[][]uint64{{lane.Pack(9, 5), lane.Pack(9, 6)}}, nil))
+		[][]uint64{{lane.Pack(9, 5), lane.Pack(9, 6)}}, [][]uint64{{lane.Pack(9, 3), lane.Pack(9, 4)}}))
 
 	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
 	require.True(t, ok)
@@ -1114,7 +1114,7 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 
 		require.Error(t, store.RepairParentLanePositions(ctx,
 			[]chainhash.Hash{*child.TxIDChainHash(), *missing.TxIDChainHash()}, []uint64{childOwn, childOwn},
-			[][]uint64{{parentPosition}, {parentPosition}}, nil), "the missing record's write fails")
+			[][]uint64{{parentPosition}, {parentPosition}}, [][]uint64{{lane.Pack(1, 1)}, nil}), "the missing record's write fails")
 
 		v, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok)
@@ -1150,10 +1150,23 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok, "a copy that changed since it was read stays")
 
+		// A rewrite from an attempt that read a copy rewritten since leaves the newer copy.
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, ownID, [][]uint64{{lane.Pack(7, 7)}}, [][]uint64{{lane.Pack(1, 1)}}))
+
+		v, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok)
+		require.Equal(t, []interface{}{int(lane.ToSigned(parentPosition))}, v, "a rewrite of a copy that changed since it was read leaves it")
+
+		// So does one from an attempt that read no copy.
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, ownID, [][]uint64{{lane.Pack(7, 7)}}, [][]uint64{nil}))
+
+		v, _ = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.Equal(t, []interface{}{int(lane.ToSigned(parentPosition))}, v, "a copy written since an attempt read none stays")
+
 		// A record created again since the caller saw it holds another own position: neither a
 		// rewrite nor a removal touches it.
 		replaced := []uint64{lane.Pack(9, 4)}
-		require.NoError(t, store.RepairParentLanePositions(ctx, childID, replaced, [][]uint64{{lane.Pack(7, 7)}}, nil))
+		require.NoError(t, store.RepairParentLanePositions(ctx, childID, replaced, [][]uint64{{lane.Pack(7, 7)}}, [][]uint64{{parentPosition}}))
 		require.NoError(t, store.RepairParentLanePositions(ctx, childID, replaced, [][]uint64{nil}, [][]uint64{{parentPosition}}))
 
 		v, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)

@@ -336,6 +336,37 @@ func (s *optionRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.T
 	return s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, blockHeight, opts...)
 }
 
+// A list builds a child's copy from its in-list parents only when they are all of its parents, so
+// it counts the distinct parents its inputs name, in place for a few inputs and with a set past that.
+func TestDistinctParentCount(t *testing.T) {
+	parent, other := multiTx(t, 1, 20), multiTx(t, 2, 20)
+
+	spending := func(perParent int, parents ...*bt.Tx) []Outpoint {
+		ops := make([]Outpoint, 0, perParent*len(parents))
+		for _, p := range parents {
+			for vout := range perParent {
+				ops = append(ops, outOf(p, uint32(vout))) //nolint:gosec // a test's small output index
+			}
+		}
+
+		return ops
+	}
+
+	for _, tc := range []struct {
+		name   string
+		inputs []Outpoint
+		want   int
+	}{
+		{"two outputs of one parent", spending(2, parent), 1},
+		{"two parents", spending(1, parent, other), 2},
+		{"twenty inputs over two parents", spending(10, parent, other), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, distinctParentCount(multiTx(t, 3, 1, tc.inputs...)))
+		})
+	}
+}
+
 // listLaneReadingFake is listLaneFakeStore with the read of a list's stored records, which answers
 // from the fixture's storedCopies, readErr and unreadable.
 type listLaneReadingFake struct {

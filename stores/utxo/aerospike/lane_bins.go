@@ -204,8 +204,12 @@ func ownLanePosition(own uint64) *aerospike.Expression {
 }
 
 // heldParentLanePositions is a filter that passes a record only while its parent lane-position bin
-// is exactly held, as parentLanePositionsBin writes it.
+// is exactly held, as parentLanePositionsBin writes it, or, for nil, while it has no such bin.
 func heldParentLanePositions(held []uint64) *aerospike.Expression {
+	if held == nil {
+		return aerospike.ExpNot(aerospike.ExpBinExists(fields.ParentLanePositions.String()))
+	}
+
 	values := make([]aerospike.Value, len(held))
 	for i, p := range held {
 		values[i] = aerospike.NewLongValue(lane.ToSigned(p))
@@ -297,8 +301,8 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
 // it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
 // created again. Each write carries a filter on own[i], the record's own lane position as the caller
-// saw it, so a record created again since is left; a removal also carries one on held[i], so a copy
-// that changed since the caller had it is left. Neither is counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
+// saw it, so a record created again since is left, and one on held[i], the copy the caller had (nil:
+// none), so a copy that changed since is left. Neither is counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
 // and not at all once it has passed. It is called only by a below-checkpoint list, for a child whose
 // copy turned out missing or wrong. A record whose write fails keeps the copy it had; the counter
 // says how many.
@@ -315,17 +319,19 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 
 	for i := range txids {
 		// Every write goes through only while the record holds the own position the caller saw, so
-		// a record deleted and created again since is left as it is.
-		filter := ownLanePosition(own[i])
-
-		if parents[i] == nil {
-			// A removal goes through only while the record holds the copy the caller had.
-			if i >= len(held) || held[i] == nil {
-				continue
-			}
-
-			filter = aerospike.ExpAnd(filter, heldParentLanePositions(held[i]))
+		// a record deleted and created again since is left as it is, and only while it holds the
+		// copy the caller had, so a copy another attempt wrote since is left as that attempt wrote it.
+		var had []uint64
+		if i < len(held) {
+			had = held[i]
 		}
+
+		// A removal of a copy the caller never saw has nothing to remove.
+		if parents[i] == nil && had == nil {
+			continue
+		}
+
+		filter := aerospike.ExpAnd(ownLanePosition(own[i]), heldParentLanePositions(had))
 
 		writePolicy := aerospike.NewBatchWritePolicy()
 		writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY

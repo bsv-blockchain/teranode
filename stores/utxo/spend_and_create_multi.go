@@ -526,11 +526,10 @@ type listLaneStore interface {
 
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
 // records it already holds: txids[i] gets parents[i]. A below-checkpoint list calls it for a child
-// whose copy turned out missing or wrong. Each write goes through only while the record still holds
-// own[i] as its own lane position (lane.None: none), so a record deleted and created again since
-// the list saw it is left as it is. A nil parents[i] removes the copy, and only while the record
-// still holds held[i], the copy the list wrote or read: a removal leaves a copy another attempt
-// rewrote in the meantime. A rewrite ignores held[i].
+// whose copy turned out missing or wrong. A nil parents[i] removes the copy. Each write goes
+// through only while the record still holds own[i] as its own lane position (lane.None: none) and
+// held[i] as its copy (nil: none), the ones the list wrote or read, so a record deleted and created
+// again, or a copy another attempt wrote, since the list saw it is left as it is.
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
@@ -590,41 +589,53 @@ func takeListLanes(ctx context.Context, s SpendAndCreateMultiStore, list *SpendA
 	l := &listLanes{store: store, list: list, txs: txs, positions: positions,
 		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs))}
 
-	var index map[chainhash.Hash]int
-
 	for i, parents := range list.ParentsInList {
-		if len(parents) == 0 {
-			continue
-		}
-
-		if index == nil {
-			index = make(map[chainhash.Hash]int, len(list.TxIDs))
-			for k := range list.TxIDs {
-				index[list.TxIDs[k]] = k
-			}
-		}
-
-		l.copies[i] = inListParentLanes(txs[i], index, positions)
+		l.copies[i] = inListParentLanes(txs[i], parents, positions)
 	}
 
 	return l, nil
 }
 
 // inListParentLanes is the copy of tx's parents' positions when every parent is in the list, from
-// the positions the list took, and nil when one is not.
-func inListParentLanes(tx *bt.Tx, index map[chainhash.Hash]int, positions []uint64) []uint64 {
-	inputLanes := make([]uint64, len(tx.Inputs))
-
-	for vin, in := range tx.Inputs {
-		p, inList := index[*in.PreviousTxIDChainHash()]
-		if !inList {
-			return nil
-		}
-
-		inputLanes[vin] = positions[p]
+// the positions the list took, and nil when one is not. parents is the list's ParentsInList entry
+// for tx: its distinct parents in the list, in the order its inputs first name them, which is the
+// copy's order, so every parent is in the list exactly when there are as many as tx has.
+func inListParentLanes(tx *bt.Tx, parents []int, positions []uint64) []uint64 {
+	if len(parents) == 0 || len(parents) != distinctParentCount(tx) {
+		return nil
 	}
 
-	return ParentLanePositions(tx, inputLanes)
+	copied := make([]uint64, len(parents))
+	for k, p := range parents {
+		copied[k] = positions[p]
+	}
+
+	return copied
+}
+
+// distinctParentCount is the number of distinct transactions tx's inputs spend from. A few inputs
+// are compared in place; a wide transaction uses a set so the cost stays linear in its inputs.
+func distinctParentCount(tx *bt.Tx) int {
+	if len(tx.Inputs) <= parentLaneLinearMax {
+		n := 0
+
+		for i, in := range tx.Inputs {
+			if !slices.ContainsFunc(tx.Inputs[:i], func(prior *bt.Input) bool {
+				return prior.PreviousTxIDChainHash().IsEqual(in.PreviousTxIDChainHash())
+			}) {
+				n++
+			}
+		}
+
+		return n
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+	for _, in := range tx.Inputs {
+		seen[*in.PreviousTxIDChainHash()] = struct{}{}
+	}
+
+	return len(seen)
 }
 
 // options returns opts with transaction i's position and, for a chained child, its copy. Without
