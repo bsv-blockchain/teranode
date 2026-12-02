@@ -31,10 +31,12 @@ import (
 // (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
 // judged again.
 //
-// So the judging cannot hold a long pass's deletes, no chunk starts judging once laneJudgePassBudget
-// has passed since the pass started: its records are counted unjudged budget and its pages are not
-// read. A chunk that started before then finishes. The budget bounds when judging may start, not
-// its CPU: chunks judged at once each spend their own. A page today deletes whose master the chunk does not hold is
+// So a long pass stops adding judging between its deletes, no chunk starts judging once
+// laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget and
+// its pages are not read. A chunk that started before then finishes. The budget bounds when judging
+// may start, not its CPU: chunks judged at once each spend their own.
+//
+// A page today deletes whose master the chunk does not hold is
 // counted unjudged page_without_master; a page's key hashes apart from its master's, so the master is
 // often in another chunk and judged there, which makes that count an upper bound. A page
 // another worker has already deleted makes the master cannot_judge spender_unread. Outside defensive
@@ -44,8 +46,8 @@ import (
 // At off no Reader exists, newLaneShadow returns nil, the query asks for exactly the bins it asked
 // for before, and every method below does nothing.
 
-// laneJudgePassBudget bounds the time one pruner pass spends judging, from the pass's start, as
-// utxoset's pruner bounds its own (stores/utxo/utxoset/lane_prune.go).
+// laneJudgePassBudget is how long after a pruner pass starts a chunk may still start judging, as
+// utxoset's pruner bounds its own (stores/utxo/utxoset/lane_prune.go). A chunk already judging finishes.
 var laneJudgePassBudget = 2 * time.Minute
 
 // laneShadow judges one chunk's decisions.
@@ -206,9 +208,9 @@ func (l *laneShadow) readPages() {
 }
 
 // readPageBins reads the slot positions and spent output count of every paged master's pages in one
-// batch. A page that cannot be read leaves its master unread. The read is bounded by
-// lanePageReadTimeout, so it cannot hold the chunk's delete batch; a read past the bound, and every
-// read while one past it still runs, leaves its masters unread.
+// batch. A page that cannot be read leaves its master unread. The read can delay the chunk's delete
+// batch by up to lanePageReadTimeout; a read past the bound, and every read while one past it still
+// runs, leaves its masters unread.
 func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
@@ -400,7 +402,8 @@ func (l *laneShadow) run() {
 
 			switch {
 			case p == nil || p.unread || len(p.bins) != n:
-				// Not read: before the index's first snapshot, where every verdict is not_ready.
+				// Its pages were not all read: before the index's first snapshot, where every verdict is
+				// not_ready, or a page read that failed or was skipped.
 				m.c.Unread = true
 			default:
 				for num, pageBins := range p.bins {
