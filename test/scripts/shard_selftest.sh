@@ -20,6 +20,17 @@ check_partition() {
 }
 
 full=$("$SCRIPT" --list-only | sort)
+
+# The runner's parser must find every test function. A plain grep of the files,
+# independent of that parser, names the functions; the list must name the same.
+funcs=$(find ./test/sequentialtest -name '*_test.go' -exec grep -h '^func Test' {} + |
+  grep -v '^func TestMain' | sed 's/^func \(Test[A-Za-z0-9_]*\).*/\1/' | LC_ALL=C sort -u)
+listed=$(echo "$full" | sed 's|/.*||' | LC_ALL=C sort -u)
+if [ "$funcs" != "$listed" ]; then
+  echo "FAIL: the test functions in the files and in the spec list differ"
+  diff <(echo "$funcs") <(echo "$listed") || true
+  exit 1
+fi
 check_partition "durations.tsv"
 SEQUENTIAL_DURATIONS_FILE=/nonexistent check_partition "no durations file"
 
