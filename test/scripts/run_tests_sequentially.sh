@@ -138,6 +138,7 @@ if [ -n "${TOTAL}" ]; then
         SHARD_OF+=("$shard_line")
     done < <(printf '%s\n' "${ALL_SPECS[@]}" | LC_ALL=C awk -F'\t' -v total="$TOTAL" -v durations="$DURATIONS_FILE" '
         BEGIN {
+            n = 0
             while ((getline row < durations) > 0) {
                 if (row ~ /^#/) continue
                 if (split(row, field, "\t") < 2) continue

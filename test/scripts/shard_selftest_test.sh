@@ -12,12 +12,12 @@ printf 'UnusedSpec\t1\n' > "$work/test/sequentialtest/durations.tsv"
 
 # Keep each name below command argument limits, but make the list exceed 512 KiB.
 # An echo | head -1 extraction then fails under pipefail without a scheduling race.
-# Start with an unmeasured spec; the known-answer rows use the first four sorted names.
+# Start with the measured heavy spec so losing its duration fails the known answer.
 awk 'BEGIN {
   padding = sprintf("%512s", ""); gsub(/ /, "x", padding)
   print "package sequentialtest\nimport \"testing\"\nfunc TestLargeList(t *testing.T) {"
   for (i = 0; i < 1024; i++)
-    printf "  t.Run(\"%04d_%s\", func(t *testing.T) {})\n", (i + 4) % 1024, padding
+    printf "  t.Run(\"%04d_%s\", func(t *testing.T) {})\n", i, padding
   print "}"
 }' > "$work/test/sequentialtest/large_test.go"
 
