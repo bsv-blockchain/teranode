@@ -228,8 +228,9 @@ func (stp *SubtreeProcessor) wantRestored(chained []*subtreepkg.Subtree) {
 // runDroppedCleanups runs the deletedTxs cleanups of the requests the queue dropped. It runs on the
 // processor goroutine, which is the one that unmaps a retired subtree, and closeRetiredSubtrees takes
 // a subtree's queued requests out, and runs their cleanups, before it unmaps it: a request that no
-// worker has taken holds no callback for a closed subtree. A request a worker has taken can still
-// read its subtree after the close; that is the mmap hazard of bsv-blockchain/teranode#2287.
+// worker has taken holds no callback for a closed subtree. A request a worker has taken keeps its
+// subtree mapped through its pin (Release) until Done, and closeRetiredSubtrees leaves a pinned subtree
+// open. Announce-only requests read no nodes, and a snapshot is a heap copy, never mapped.
 func (stp *SubtreeProcessor) runDroppedCleanups() {
 	for _, cleanup := range stp.storeQueue.takeCleanups() {
 		cleanup()
