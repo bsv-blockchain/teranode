@@ -3028,9 +3028,11 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	opts := []utxo.CreateOption{utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)}
 
 	// These transactions have no record and so no lane position. At shadow their spends write the
-	// checkpoint marker into each parent's slot instead: they run only for a block at or below the
-	// highest checkpoint (shouldSkipUnspendableCreate), which cannot be reorged, so the pruner's lane
-	// rule can take the spender as settled. An empty slot then still means a spend made without lanes.
+	// checkpoint marker into each parent's slot instead. Quick validation takes only blocks of a
+	// header chain proven against a hardcoded checkpoint (catchup's verifyCheckpointsAgainstHeaders,
+	// legacy sync's header proof), so a block at or below the highest checkpoint here is an ancestor
+	// of it and cannot be reorged, and the pruner's lane rule can take the spender as settled. An
+	// empty slot then still means a spend made without lanes.
 	if u.settings.UtxoStore.LaneMigration.Stamps() && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
 		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
 	}

@@ -90,3 +90,16 @@ func TestParentLanePositionsBinFitsTheDefaultBound(t *testing.T) {
 	require.NoError(t, sizeErr)
 	require.LessOrEqual(t, size, parentLanePositionsBinLimit, "the encoded bin fits the limit")
 }
+
+// Spends of one record batched together share one reply; only a spend that carried the spender's
+// position asked for the record's, so only it gets it.
+func TestSetParentLanePositionsOnlyForSpendsThatAsked(t *testing.T) {
+	asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
+	batch := []*batchSpend{asked, quiet}
+	byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
+
+	setParentLanePositions(&LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, byKey, batch)
+
+	require.Equal(t, lane.Pack(7, 7), asked.spend.ParentLanePosition)
+	require.Equal(t, lane.None, quiet.spend.ParentLanePosition)
+}

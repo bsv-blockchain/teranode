@@ -1718,16 +1718,19 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	}
 }
 
-// setParentLanePositions gives every spend of one record the record's own lane position, when the
-// reply carries one (LuaMapResponse.LanePosition). It runs before any of the items is completed, so
-// the spender reads it once its spend is answered.
+// setParentLanePositions gives each spend of one record that carried the spender's lane position
+// the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
+// in the same batch that carried none asked for none and gets none. It runs before any of the items
+// is completed, so the spender reads it once its spend is answered.
 func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
 	if !res.HasLanePosition {
 		return
 	}
 
 	for _, item := range batchByKey {
-		batch[item["idx"].(int)].spend.ParentLanePosition = res.LanePosition
+		if b := batch[item["idx"].(int)]; b.lanePos != lane.None {
+			b.spend.ParentLanePosition = res.LanePosition
+		}
 	}
 }
 
