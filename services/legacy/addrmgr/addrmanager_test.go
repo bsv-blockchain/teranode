@@ -235,7 +235,9 @@ func TestAttempt(t *testing.T) {
 
 	// The last-attempt time is recorded whether or not the failure is counted
 	// against the address: it paces retries rather than judging the peer.
+	beforeAttempt := time.Now()
 	n.Attempt(na, false)
+	afterAttempt := time.Now()
 
 	// GetAddress hands out a copy, so ask again for the state after Attempt. The
 	// book holds one address, so the second call returns the same one.
@@ -244,10 +246,10 @@ func TestAttempt(t *testing.T) {
 		t.Errorf("Address should have an attempt, but does not")
 	}
 
-	// A copy carries the entry's own time, not a fresh one: the dialler skips
-	// addresses attempted in the last ten minutes on its first 30 tries.
-	time.Sleep(time.Millisecond)
-	require.Equal(t, attempted, n.GetAddress().LastAttempt())
+	// A copy carries the time Attempt recorded, not one of its own: the dialler
+	// skips addresses attempted in the last ten minutes on its first 30 tries.
+	require.False(t, attempted.Before(beforeAttempt) || attempted.After(afterAttempt),
+		"copied attempt time %v is outside the Attempt call [%v, %v]", attempted, beforeAttempt, afterAttempt)
 }
 
 func TestConnected(t *testing.T) {
