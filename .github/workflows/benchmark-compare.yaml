@@ -21,10 +21,10 @@ jobs:
         # 60 to 120 s of benchmarks each, so with the 75 to 100 s of setup every job pays,
         # each job ends near 3 minutes. Each benchmark still runs with its group's benchtime
         # and count, PR and base alternating on one runner. A named part lists whole top-level
-        # benchmarks, anchored, and each list is written once; the group's -rest part keeps the
-        # group's filter and skips those lists, so a benchmark no part names, a new one
-        # included, runs there. The seconds above each part are the time its benchmarks took
-        # in the run step, worst of four runs on 2026-12-02.
+        # benchmarks, anchored, and each list is written once. The group's -rest part keeps
+        # the group's filter and skips those lists, so a benchmark that matches the filter
+        # and no list, a new one included, runs there. The seconds above each part are the
+        # time its benchmarks took in the run step, worst of four runs on 2026-12-02.
         include:
           # 105 s
           - group: model-1
@@ -251,9 +251,10 @@ jobs:
             echo "::endgroup::"
           done
 
-          # A part whose list names only benchmarks that were renamed or deleted runs nothing.
-          if ! grep -q '^Benchmark' "pr-${{ matrix.group }}.txt"; then
-            echo "::error::no benchmark matched in group ${{ matrix.group }}"
+          # Fail when no benchmark on the PR side finished a timed run, for example a part
+          # whose list names only benchmarks that were renamed or deleted.
+          if ! grep -q ' ns/op' "pr-${{ matrix.group }}.txt"; then
+            echo "::error::no benchmark result in group ${{ matrix.group }}"
             exit 1
           fi
 

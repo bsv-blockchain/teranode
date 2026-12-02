@@ -130,17 +130,11 @@ func parseBenchstat(output string, threshold, alpha float64) []comparison {
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		// Detect metric headers (sec/op, B/op, allocs/op)
-		if strings.Contains(line, secOpUnit) && strings.Contains(line, vsBaseLabel) {
-			currentMetric = secOpUnit
-			continue
-		}
-		if strings.Contains(line, "B/op") && strings.Contains(line, vsBaseLabel) {
-			currentMetric = "B/op"
-			continue
-		}
-		if strings.Contains(line, "allocs/op") && strings.Contains(line, vsBaseLabel) {
-			currentMetric = "allocs/op"
+		// Each table's unit header (sec/op, B/op, allocs/op or a custom unit such as Mtx/s)
+		// names the metric of the rows below it, so a custom-unit table is never read as
+		// the table before it.
+		if strings.Contains(line, vsBaseLabel) {
+			currentMetric = headerMetric(line)
 			continue
 		}
 
@@ -351,6 +345,17 @@ func generateReport(comparisons []comparison, threshold, alpha float64, baseline
 		threshold, alpha, time.Now().UTC().Format("2006-01-02 15:04 UTC")))
 
 	return sb.String()
+}
+
+// headerMetric returns the unit a benchstat table header names, such as
+// "│  sec/op  │  sec/op  vs base  │".
+func headerMetric(line string) string {
+	fields := strings.Fields(strings.ReplaceAll(line, "│", " "))
+	if len(fields) == 0 {
+		return ""
+	}
+
+	return fields[0]
 }
 
 func formatName(name string) string {
