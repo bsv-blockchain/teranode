@@ -1643,6 +1643,31 @@ func TestHandleBanEvent_DisconnectsEveryPeerTheBanCovers(t *testing.T) {
 	require.Empty(t, state.inboundPeers.Range())
 }
 
+// The peer loop's own ban list finds a host however the reconnecting peer spells its IP. Lifted
+// from the shared list only (as a p2p-side unban does), the host is still refused by this one.
+func TestHandleAddPeerMsg_RefusesABannedHostInAnySpelling(t *testing.T) {
+	origCfg := cfg
+	cfg = &config{BanDuration: time.Hour, MaxPeers: 8, MaxPeersPerIP: 8}
+
+	t.Cleanup(func() { cfg = origCfg })
+
+	srv := &server{ctx: t.Context(), logger: ulogger.TestLogger{}, banList: emptyWritableBanList(t)}
+	state := newTestPeerState()
+
+	admitted := newTestOutboundPeer(t, srv, "10.0.0.6:8333")
+	admitted.ctx = t.Context()
+	require.True(t, srv.handleAddPeerMsg(state, admitted), "a host that is not banned is admitted")
+
+	banned := newTestOutboundPeer(t, srv, "10.0.0.5:8333")
+	banned.ctx = t.Context()
+	srv.handleBanPeerMsg(state, banned)
+	require.NoError(t, srv.banList.Remove(t.Context(), "10.0.0.5"))
+
+	reconnecting := newTestOutboundPeer(t, srv, "[::ffff:10.0.0.5]:8333")
+	reconnecting.ctx = t.Context()
+	require.False(t, srv.handleAddPeerMsg(state, reconnecting), "the IPv4-mapped spelling of a banned host is refused")
+}
+
 // The same with IPv6: a peer's Addr() is "[addr]:port" and a ban is an address or a CIDR prefix.
 func TestHandleBanEvent_DisconnectsIPv6PeersInTheBannedSubnet(t *testing.T) {
 	srv := &server{logger: ulogger.TestLogger{}, query: make(chan interface{}), banList: emptyWritableBanList(t)}

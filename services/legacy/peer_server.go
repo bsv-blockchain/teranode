@@ -2059,7 +2059,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
-	if banEnd, ok := state.banned.Get(host); ok {
+	if banEnd, ok := state.banned.Get(bannedHostKey(host)); ok {
 		if time.Now().Before(banEnd) {
 			reason := fmt.Sprintf("Peer %s is banned for another %v", host, time.Until(banEnd))
 			sp.DisconnectWithWarning(reason)
@@ -2068,7 +2068,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		}
 
 		s.logger.Infof("Peer %s is no longer banned", host)
-		state.banned.Delete(host)
+		state.banned.Delete(bannedHostKey(host))
 	}
 
 	// check whether we are already connected to this peer
@@ -2247,7 +2247,7 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 
 	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, cfg.BanDuration)
 
-	state.banned.Set(host, time.Now().Add(cfg.BanDuration))
+	state.banned.Set(bannedHostKey(host), time.Now().Add(cfg.BanDuration))
 
 	// banList.Add publishes the ban event itself, without blocking. Never send
 	// one from here as well: this runs on the peer loop, and a blocking send on
@@ -2274,7 +2274,7 @@ func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, b
 	// convert int64 to time.Time
 	banUntilTime := time.Unix(banUntil, 0)
 
-	state.banned.Set(host, banUntilTime)
+	state.banned.Set(bannedHostKey(host), banUntilTime)
 
 	// banList.Add publishes the ban event; see handleBanPeerMsg.
 	err = s.banList.Add(sp.ctx, host, banUntilTime)
@@ -2287,7 +2287,7 @@ func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, b
 // peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
 	// setban sends an IP or a subnet, an IP:port is also accepted; only a bare host has an entry in
-	// state.banned, a subnet only in the ban list
+	// state.banned, so deleting a subnet's key does nothing
 	host := string(spAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -2295,9 +2295,18 @@ func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
 
 	s.logger.Infof("Un-banned peer %s ", host)
 
-	if !strings.Contains(host, "/") {
-		state.banned.Delete(host)
+	state.banned.Delete(bannedHostKey(host))
+}
+
+// bannedHostKey is the key state.banned holds a host under: the IP's canonical text, so every
+// spelling of one IP (case, zero compression, an IPv4-mapped IPv6 form) finds the same entry.
+// Anything that is not an IP is used as given.
+func bannedHostKey(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
+
+	return host
 }
 
 // handleRelayInvMsg deals with relaying inventory to peers that are not already

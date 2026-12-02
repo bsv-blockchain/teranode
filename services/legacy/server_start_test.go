@@ -119,6 +119,24 @@ func TestServerUnbanPeer_LiftsAnIPOrSubnetBeforeItReturns(t *testing.T) {
 	_, held = state.banned.Get("9.9.9.9")
 	require.False(t, held, "the port is stripped before the host is lifted")
 
+	// a misbehaviour ban keys the host as the peer connected from it; setban may spell it otherwise
+	origCfg := cfg
+	cfg = &config{BanDuration: time.Hour}
+
+	t.Cleanup(func() { cfg = origCfg })
+
+	for _, addr := range []string{"[2001:db8::1]:8333", "[::ffff:10.0.0.5]:8333"} {
+		sp := newTestOutboundPeer(t, srv, addr)
+		sp.ctx = t.Context()
+		srv.handleBanPeerMsg(state, sp)
+	}
+
+	require.Equal(t, 2, state.banned.Length())
+
+	unban("2001:DB8::1")
+	unban("10.0.0.5")
+	require.Zero(t, state.banned.Length(), "any spelling of the IP lifts the peer loop's entry")
+
 	// setban remove, then setban add, while the peer loop is busy
 	_, err := s.UnbanPeer(t.Context(), &peer_api.UnbanPeerRequest{Addr: "10.0.0.1"})
 	require.NoError(t, err)
