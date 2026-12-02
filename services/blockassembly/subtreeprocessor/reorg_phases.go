@@ -17,10 +17,9 @@ import (
 // The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
 // (only when the request carries when the announcement pass started), pending, tx_map, queue;
 // then for each forward step: remainder, hits, last_hit_position (-1 when none of the nodes the
-// block mined is among them) and drain_queue (unless the step skips the drain), all four only when
-// the step's block mined a transaction block assembly holds, then d2, recorded on every step; then
-// mark_true and mark_false. A step whose block mined none logs d2 alone, so match d2 to steps by
-// position, not the other counts.
+// block mined is among them) and drain_queue (unless the step skips the drain), then d2; then
+// mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
+// last_hit_position, so every d2 has a preceding count group in the same order.
 //
 // The fast path's final drain runs after the reorg has answered and has its own timer, op
 // "reorgDrain", with one phase fast_drain and one count, fast_drain_queue (the queue length when the
@@ -38,6 +37,7 @@ type phaseTimer struct {
 	start, last time.Time
 	counts      []phaseCount
 	timings     []phaseTiming
+	failed      bool
 }
 
 type phaseCount struct {
@@ -67,6 +67,13 @@ func (p *phaseTimer) count(name string, value int) {
 	p.counts = append(p.counts, phaseCount{name, value})
 }
 
+// skipRemainderCounts keeps forward-step count groups aligned when there is no remainder pass.
+func (p *phaseTimer) skipRemainderCounts() {
+	p.count("remainder", -1)
+	p.count("hits", -1)
+	p.count("last_hit_position", -1)
+}
+
 // done ends the phase that started when the previous phase ended (or the timer started).
 func (p *phaseTimer) done(phase string) {
 	if p == nil {
@@ -83,6 +90,18 @@ func (p *phaseTimer) done(phase string) {
 	prometheusSubtreeProcessorReorgPhase.WithLabelValues(p.op, phase).Observe(d.Seconds())
 }
 
+// fail records the time since the last phase as after_last_phase, once. A failed operation calls
+// it before cleanup that runs inside the timed span, so the cleanup does not count as the phase
+// that failed.
+func (p *phaseTimer) fail() {
+	if p == nil || p.failed {
+		return
+	}
+
+	p.failed = true
+	p.done("after_last_phase")
+}
+
 // finish logs the summary line: the total, the counts, and every phase in order. When the operation
 // failed it first records the time since the last phase as after_last_phase, which is the phase
 // that failed. A success records no such phase: the tail to the deferred call is not a phase, and
@@ -93,7 +112,7 @@ func (p *phaseTimer) finish(failed bool) {
 	}
 
 	if failed {
-		p.done("after_last_phase")
+		p.fail()
 	}
 
 	var b strings.Builder

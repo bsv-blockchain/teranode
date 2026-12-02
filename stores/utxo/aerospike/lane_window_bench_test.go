@@ -20,7 +20,7 @@ import (
 )
 
 // laneWindowShape is the store a restart window read is measured against, scaled down: oldRecords
-// written before the window, a margin of marginRecords, windowBlocks of perBlock records of which
+// written before the window, windowBlocks of perBlock records of which
 // the last unminedBlocks are waiting to be mined (what today's reload reads), and touchedOld of the
 // old records updated inside the window, as a spend of an old parent updates it.
 type laneWindowShape struct {
@@ -34,7 +34,7 @@ type laneWindowShape struct {
 
 // The mainnet shape: 84,000 transactions a block, scaled by 1/84 to 1,000; a cap of 144 blocks;
 // four windows of older records; and, as an upper bound, one older parent spent per window
-// transaction. The five-minute margin is about half a block at a steady rate. The design-rate
+// transaction. The design-rate
 // shape: a cap of 8 blocks against a retention of 10, scaled to 25,000 a block, its parents inside
 // the window.
 var laneWindowShapes = []laneWindowShape{
@@ -129,12 +129,6 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 
 	time.Sleep(1100 * time.Millisecond)
 
-	marginStart := time.Now()
-
-	time.Sleep(10 * time.Millisecond)
-	benchLaneWindowWrite(b, store, &seed, shape.perBlock/2, false)
-	time.Sleep(1100 * time.Millisecond)
-
 	from := time.Now()
 
 	time.Sleep(10 * time.Millisecond)
@@ -149,7 +143,7 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 		require.NoError(b, client.Touch(policy, key))
 	}
 
-	total := shape.oldRecords + shape.perBlock/2 + shape.windowBlocks*shape.perBlock
+	total := shape.oldRecords + shape.windowBlocks*shape.perBlock
 	b.Logf("%s: loaded %d records in %s", shape.name, total, time.Since(load))
 
 	b.ResetTimer()
@@ -176,10 +170,7 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 
 	todayTook := time.Since(todayStart)
 
-	st, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from, Margin: from.Sub(marginStart)}, func([]utxo.LaneWindowRecord) error { return nil })
-	require.NoError(b, err)
-
-	noMargin, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from}, func([]utxo.LaneWindowRecord) error { return nil })
+	st, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: from}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
 	walk, err := store.ReadLaneWindow(ctx, utxo.LaneWindow{From: time.Now().Add(time.Hour)}, func([]utxo.LaneWindowRecord) error { return nil })
@@ -188,8 +179,7 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	b.StopTimer()
 
 	require.Equal(b, shape.unminedBlocks*shape.perBlock, today)
-	require.Equal(b, uint64(shape.perBlock/2+shape.windowBlocks*shape.perBlock+shape.touchedOld), st.Records)
-	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock+shape.touchedOld), noMargin.Records)
+	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock+shape.touchedOld), st.Records)
 	require.Zero(b, walk.Records)
 
 	b.ReportMetric(float64(today), "today_records")
@@ -197,12 +187,11 @@ func benchLaneWindow(b *testing.B, client *uaerospike.Client, store *teranodeaer
 	b.ReportMetric(float64(st.Records), "window_records")
 	b.ReportMetric(st.Duration.Seconds(), "window_s")
 	b.ReportMetric(float64(st.Bytes)/float64(st.Records), "window_bytes/record")
-	b.ReportMetric(float64(st.Records-noMargin.Records), "margin_records")
 	b.ReportMetric(float64(st.Records)/float64(today), "read_ratio")
 	b.ReportMetric(walk.Duration.Seconds(), "index_walk_s")
 	b.ReportMetric(float64(total)/walk.Duration.Seconds(), "index_entries/s")
 
-	b.Logf("%s: %d records; today read %d in %s; window read %d (%d by the margin, %d old parents touched), %d bytes, in %s: ratio %.1f, %.0f records/s; empty window (index walk) %s, %.0f entries/s",
-		shape.name, total, today, todayTook, st.Records, st.Records-noMargin.Records, shape.touchedOld, st.Bytes, st.Duration,
+	b.Logf("%s: %d records; today read %d in %s; window read %d (%d old parents touched), %d bytes, in %s: ratio %.1f, %.0f records/s; empty window (index walk) %s, %.0f entries/s",
+		shape.name, total, today, todayTook, st.Records, shape.touchedOld, st.Bytes, st.Duration,
 		float64(st.Records)/float64(today), float64(st.Records)/st.Duration.Seconds(), walk.Duration, float64(total)/walk.Duration.Seconds())
 }

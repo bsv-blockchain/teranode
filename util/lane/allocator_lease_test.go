@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,6 +74,32 @@ func localLeaseService(t *testing.T, grantMin uint64, closeAfter time.Duration) 
 	return client, store
 }
 
+// recording is a lease source that keeps every grant request answered and its answer.
+type recording struct {
+	lane.LeaseSource
+	mu   sync.Mutex
+	sent []lane.Renewal
+	got  []lane.RenewResult
+}
+
+func (r *recording) RenewLaneLease(ctx context.Context, req lane.Renewal) (lane.RenewResult, error) {
+	res, err := r.LeaseSource.RenewLaneLease(ctx, req)
+	if err == nil && req.WantGrant {
+		r.mu.Lock()
+		r.sent, r.got = append(r.sent, req), append(r.got, res)
+		r.mu.Unlock()
+	}
+
+	return res, err
+}
+
+func (r *recording) grants() ([]lane.Renewal, []lane.RenewResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return append([]lane.Renewal(nil), r.sent...), append([]lane.RenewResult(nil), r.got...)
+}
+
 // sqliteTime reads a time the SQLite blockchain store wrote, whichever form the driver returns.
 func sqliteTime(t *testing.T, v any) time.Time {
 	t.Helper()
@@ -91,6 +118,103 @@ func sqliteTime(t *testing.T, v any) time.Time {
 	}
 }
 
+// lossy drops the reply to a grant request once lose is set, after the service has recorded the
+// grant, as a connection that fails after the commit would.
+type lossy struct {
+	lane.LeaseSource
+	lose atomic.Bool
+}
+
+func (l *lossy) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	res, err := l.LeaseSource.RenewLaneLease(ctx, r)
+	if err == nil && r.WantGrant && l.lose.CompareAndSwap(true, false) {
+		return lane.RenewResult{}, errors.NewServiceUnavailableError("reply lost")
+	}
+
+	return res, err
+}
+
+// laneWaits is teranode_lane_waits_total.
+func laneWaits(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() == "teranode_lane_waits_total" {
+			return f.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+
+	return 0
+}
+
+// A grant never ages: after a quiet spell longer than blockchain_laneGrantDuration, the take after
+// the grant's last position gets the spare's first, right after it, with no take waiting. A grant
+// request whose reply was lost gets the same grant on its retry, so the lane's rows stay contiguous.
+func TestAllocatorMovesToTheSpareRightAfterAQuietGrant(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		t.Run(map[bool]string{false: "quiet", true: "reply lost"}[lose], func(t *testing.T) {
+			client, store := localLeaseService(t, 100, time.Minute) // grants sized to 1 s of the rate
+			src := &lossy{LeaseSource: client}
+			src.lose.Store(lose)
+
+			a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: time.Hour, Stop: time.Minute}, nil)
+			t.Cleanup(func() { _ = a.Close() })
+
+			waits := laneWaits(t)
+			require.NoError(t, a.AwaitGrant(t.Context(), 5*time.Second))
+
+			var l uint8
+
+			for want := uint64(1); want <= 60; want++ {
+				v, err := a.Next(t.Context())
+				require.NoError(t, err)
+
+				var p uint64
+				l, p = lane.Unpack(v)
+				require.Equal(t, want, p)
+			}
+
+			rows := func() [][2]int64 {
+				r, err := store.GetDB().Query(`SELECT first, last FROM lane_handout WHERE lane = $1 ORDER BY first`, int(l))
+				require.NoError(t, err)
+
+				defer func() { _ = r.Close() }()
+
+				var out [][2]int64
+
+				for r.Next() {
+					var fl [2]int64
+					require.NoError(t, r.Scan(&fl[0], &fl[1]))
+					out = append(out, fl)
+				}
+
+				require.NoError(t, r.Err())
+
+				return out
+			}
+
+			require.Eventually(t, func() bool { return len(rows()) == 2 }, 5*time.Second, time.Millisecond, "the spare is recorded at half")
+			time.Sleep(1200 * time.Millisecond) // longer than the grant duration, and the retry's backoff
+
+			for want := uint64(61); want <= 101; want++ {
+				v, err := a.Next(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, lane.Pack(l, want), v, "position %d after the quiet spell", want)
+			}
+
+			require.Equal(t, waits, laneWaits(t), "no take waited, the first one included")
+
+			got := rows()
+			require.Len(t, got, 2, "a lost reply leaves no row nobody uses")
+			require.Equal(t, [2]int64{1, 100}, got[0])
+			require.Equal(t, got[0][1]+1, got[1][0], "the spare starts right after the grant")
+		})
+	}
+}
+
 // TestAllocatorStopsBeforeTheServiceCloses: an allocator cut off from the service gives out its
 // last position before the service closes its lease, so the lane cannot pass to another holder
 // while this one still uses it.
@@ -100,7 +224,7 @@ func TestAllocatorStopsBeforeTheServiceCloses(t *testing.T) {
 	client, store := localLeaseService(t, 1_000_000, closeAfter)
 	src := &cuttable{LeaseSource: client}
 
-	a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: 50 * time.Millisecond, Stop: 300 * time.Millisecond, GrantDuration: time.Hour}, nil)
+	a := lane.NewAllocator(src, "pod-3", lane.Timings{Renew: 50 * time.Millisecond, Stop: 300 * time.Millisecond}, nil)
 	t.Cleanup(func() { _ = a.Close() })
 
 	_, err := a.Next(context.Background())
@@ -160,7 +284,7 @@ func TestTwoAllocatorsOnOneLaneNeverSharePosition(t *testing.T) {
 	const closeAfter = 180 * time.Millisecond
 
 	client, store := localLeaseService(t, 200, closeAfter)
-	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 120 * time.Millisecond, GrantDuration: time.Second}
+	timings := lane.Timings{Renew: 20 * time.Millisecond, Stop: 120 * time.Millisecond}
 
 	newAllocator := func() (*lane.Allocator, *cuttable) {
 		src := &cuttable{LeaseSource: client}
