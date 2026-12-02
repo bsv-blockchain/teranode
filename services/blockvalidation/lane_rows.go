@@ -14,9 +14,10 @@ import (
 // A block's lane map rows from its subtrees' lane bitmaps files, at utxostore_laneMigration shadow
 // (lanes Phase 1). Every route that creates a subtree's records writes the subtree's file: subtree
 // validation before the subtree file, quick validation before it stores the block. The mined step
-// reads the block's files, merges them lane by lane into the block's rows and inserts them before
-// mined_set goes true (storeMinedLaneRows). A failure leaves mined_set false, and the retry for
-// blocks not yet mined runs the step again. A block whose files hold no position has no rows.
+// reads the block's files, merges them lane by lane with the coinbase's position in the coinbase
+// lane into the block's rows and inserts them before mined_set goes true (storeMinedLaneRows). A
+// failure leaves mined_set false, and the retry for blocks not yet mined runs the step again. A
+// block whose files hold no position has only its coinbase's row.
 
 // laneBitmapReadConcurrency bounds the subtree bitmap reads in flight across every block, not per
 // block, and a read a block stopped waiting for keeps its slot until it returns. The file subtree
@@ -26,25 +27,70 @@ import (
 // permits: a later block finds no free slot, times out and is retried.
 const laneBitmapReadConcurrency = 16
 
+// laneBlockValidationService is the service label the mined step counts a coinbase without a
+// coinbase-lane position under (lane.CountCoinbaseWithoutBlockID).
+const laneBlockValidationService = "blockvalidation"
+
 // laneBitmapReadTimeout bounds how long the reads of one block's lane bitmaps files may hold up the
 // mined step, which marks blocks one at a time: past the deadline the step fails and is retried,
 // even if a read is still stuck in the store (readSubtreeLaneBitmaps). A variable so a test can
 // shorten it.
 var laneBitmapReadTimeout = 5 * time.Second
 
-// laneRows builds block's lane map rows from its subtrees' lane bitmaps files, for the mined
-// step. It returns no rows when lanes are off or the block has no subtrees. A missing or unreadable
-// file is written again from its subtree's records (rewriteSubtreeLaneBitmaps), and the subtree's
-// other files are kept, since the block is stored. A file not read in time, or rows that cannot be
-// built, is an error, which leaves the block not yet mined for the retry. withoutRecord is the
-// number of the block's transactions stored without a record, as catch-up stores one it skipped as
-// unspendable, which the member count leaves out.
-func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, withoutRecord uint64) ([]lane.MapRow, error) {
-	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil || len(block.Subtrees) == 0 {
+// laneRows builds block's lane map rows from its subtrees' lane bitmaps files and its coinbase's
+// position, for the mined step. It returns no rows when lanes are off. A missing or unreadable file
+// is written again from its subtree's records (rewriteSubtreeLaneBitmaps), and the subtree's other
+// files are kept, since the block is stored. A file not read in time, or rows that cannot be built,
+// is an error, which leaves the block not yet mined for the retry. blockID is the stored block's ID:
+// the block's coinbase takes it in the coinbase lane (lane.CoinbasePosition), as block assembly
+// gives it when it creates the coinbase record, so the rows list the coinbase whether or not its
+// record exists yet. Block ID 0 has no coinbase position. withoutRecord is the number of the
+// block's transactions stored without a record, as catch-up stores one it skipped as unspendable,
+// which the member count leaves out.
+func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) ([]lane.MapRow, error) {
+	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
 		return nil, nil
 	}
 
 	start := time.Now()
+
+	bitmaps, err := u.subtreeLaneBitmaps(ctx, block)
+	if err != nil {
+		return nil, err
+	}
+
+	var coinbaseMembers uint64
+
+	if coinbase := lane.CoinbaseLaneBitmaps(blockID); coinbase != nil {
+		bitmaps = append(bitmaps, coinbase)
+		coinbaseMembers = 1
+	} else {
+		lane.CountCoinbaseWithoutBlockID(laneBlockValidationService)
+	}
+
+	rows, err := lane.BuildBlockRows(bitmaps)
+	if err != nil {
+		lane.CountRowInsertFailure(lane.BlockPeer)
+
+		return nil, errors.NewProcessingError("[laneRows][%s] building the block's lane map rows", block.Hash().String(), err)
+	}
+
+	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
+	lane.ObserveBlockRows(lane.BlockPeer, rows)
+	// A mismatch is counted and logged, and the rows still go in (plan P2 and P2b): in Phase 1 a
+	// transaction can lack a position, and every retry would find the same count. Step 5's strict
+	// gate returns this error instead, once every member has a position.
+	_ = u.checkLaneRowCount(block, rows.Members, withoutRecord, coinbaseMembers)
+
+	return rows.Rows, nil
+}
+
+// subtreeLaneBitmaps reads the lane bitmaps file of each of block's subtrees, writing a missing or
+// unreadable one again from its subtree's records. A block with no subtrees has none.
+func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.Block) ([]lane.LaneBitmaps, error) {
+	if len(block.Subtrees) == 0 {
+		return nil, nil
+	}
 
 	bitmaps, outcomes := u.readSubtreeLaneBitmaps(ctx, block)
 
@@ -80,35 +126,24 @@ func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, with
 		}
 	}
 
-	rows, err := lane.BuildBlockRows(bitmaps)
-	if err != nil {
-		lane.CountRowInsertFailure(lane.BlockPeer)
-
-		return nil, errors.NewProcessingError("[laneRows][%s] building the block's lane map rows", block.Hash().String(), err)
-	}
-
-	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
-	lane.ObserveBlockRows(lane.BlockPeer, rows)
-	// A mismatch is counted and logged, and the rows still go in (plan P2 and P2b): in Phase 1 a
-	// transaction can lack a position, and every retry would find the same count. Step 5's strict
-	// gate returns this error instead, once every member has a position.
-	_ = u.checkLaneRowCount(block, rows.Members, withoutRecord)
-
-	return rows.Rows, nil
+	return bitmaps, nil
 }
 
-// checkLaneRowCount compares the members of a block's rows with its transactions less the
-// coinbase, which the rows leave out, and less withoutRecord, the transactions the block was stored
-// without a record for, and counts and logs a difference. It returns a difference as an error, for
-// Step 5's strict gate, except for rows with no member at all: a block whose records hold no
-// position, as one stored before shadow, has no rows by rule.
-func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, withoutRecord uint64) error {
+// checkLaneRowCount compares the members of a block's rows with its transactions less withoutRecord,
+// the transactions the block was stored without a record for, and counts and logs a difference.
+// coinbaseMembers is 1 when the rows list the coinbase, in the coinbase lane, and 0 when the block
+// has no coinbase position (block ID 0), so the coinbase is left out of both sides. It returns a
+// difference as an error, for Step 5's strict gate, except for rows with no member besides the
+// coinbase: a block whose other records hold no position, as one stored before shadow, has only the
+// coinbase's row by rule.
+func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, withoutRecord, coinbaseMembers uint64) error {
 	var want uint64
 	if block.TransactionCount > 0 {
 		want = block.TransactionCount - 1
 	}
 
 	want -= min(want, withoutRecord)
+	want += coinbaseMembers
 
 	if members == want {
 		return nil
@@ -120,13 +155,13 @@ func (u *BlockValidation) checkLaneRowCount(block *model.Block, members, without
 	}
 
 	lane.CountRowMismatch(lane.BlockPeer, direction)
-	u.logger.Warnf("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
+	u.logger.Warnf("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record and a position the rows can list", block.Hash().String(), members, want)
 
-	if members == 0 {
+	if members <= coinbaseMembers {
 		return nil
 	}
 
-	return errors.NewProcessingError("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record besides its coinbase", block.Hash().String(), members, want)
+	return errors.NewProcessingError("[laneRows][%s] lane rows hold %d members, the block has %d transactions with a record and a position the rows can list", block.Hash().String(), members, want)
 }
 
 // Outcomes of one subtree's lane bitmaps read.

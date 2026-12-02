@@ -321,6 +321,23 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	byRow, byFloor, hasRows := c.main().TakenBefore(3)
 	require.True(t, hasRows)
 	require.Zero(t, byRow+byFloor)
+
+	// One loaded before its mined step finished waits for its coinbase row like any other block.
+	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 4, Height: 4, Hash: blockHash(4), Parent: blockHash(3), TxCount: 1, RowsPending: true}, nil))
+	c.tip(4)
+
+	state, _ = c.idx.Snapshot().Block(4)
+	require.Equal(t, BlockNoRows, state)
+	require.Equal(t, 3, c.idx.Snapshot().MainBlocksWithoutRows())
+
+	got, err := c.idx.FillRows(4, rowsOf(t, CoinbaseLane, 4))
+	require.NoError(t, err)
+	require.True(t, got)
+	c.idx.Publish()
+
+	state, _ = c.idx.Snapshot().Block(4)
+	require.Equal(t, BlockHasRows, state)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 4, Height: 4}, c.main().Lookup(CoinbasePosition(4)))
 }
 
 func TestIndexTakenBefore(t *testing.T) {
@@ -908,4 +925,44 @@ func TestIndexBeforeStartAfterAFold(t *testing.T) {
 	require.False(t, s.BeforeStart(Pack(7, 10)), "settled below the first folded row by a later block")
 	require.True(t, s.BeforeStart(Pack(7, 11)))
 	require.False(t, s.BeforeStart(Pack(7, 50)))
+}
+
+// Coinbase-lane rows: each block's coinbase takes its block's ID, and IDs need not rise with height.
+// Rival blocks at one height list different positions, and the floor settles only the coinbases of
+// folded main-chain blocks, so a fork block's coinbase stays listed however far the floor passes it.
+func TestIndexCoinbaseLaneWithForksAndOutOfOrderIDs(t *testing.T) {
+	c := newTestChain(t, 3)
+	coinbase := func(id uint32) []MapRow { return rowsOf(t, CoinbaseLane, uint64(id)) }
+
+	// Main chain by height: IDs 10, 12, 11, 13, 15, 17; block 14 is a rival of 15 at height 5.
+	c.add(10, 0, 1, coinbase(10))
+	c.add(12, 10, 2, coinbase(12))
+	c.add(11, 12, 3, coinbase(11))
+	c.add(13, 11, 4, coinbase(13))
+	c.add(15, 13, 5, coinbase(15))
+	c.add(14, 13, 5, coinbase(14))
+	c.add(17, 15, 6, coinbase(17))
+	c.tip(17) // heights 1 to 3 are 3 deep: folded
+
+	v := c.main()
+	for _, id := range []uint32{10, 11, 12} {
+		require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(CoinbasePosition(id)), "block %d's coinbase", id)
+	}
+
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 13, Height: 4}, v.Lookup(CoinbasePosition(13)))
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 15, Height: 5}, v.Lookup(CoinbasePosition(15)))
+	require.Equal(t, Answer{}, v.Lookup(CoinbasePosition(14)), "the rival block's coinbase is not on the main chain")
+
+	fork, ok := c.idx.Snapshot().ViewFrom(blockHash(14))
+	require.True(t, ok)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 14, Height: 5}, fork.Lookup(CoinbasePosition(14)))
+	require.Equal(t, Answer{}, fork.Lookup(CoinbasePosition(15)), "the main block's coinbase is not on the fork")
+
+	c.add(18, 17, 7, coinbase(18))
+	c.add(19, 18, 8, coinbase(19))
+	c.tip(19) // heights 4 and 5 fold, and the floor passes ID 14
+
+	v = c.main()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(CoinbasePosition(15)))
+	require.Equal(t, Answer{}, v.Lookup(CoinbasePosition(14)), "below the floor, the rival block's coinbase stays listed")
 }

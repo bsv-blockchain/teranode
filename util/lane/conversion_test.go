@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,4 +46,29 @@ func TestCheckConversionBlocks(t *testing.T) {
 	}
 
 	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 3}, nil), "no prefix, no blocks")
+}
+
+// A coinbase's position is its block's ID in the coinbase lane, for every 32-bit ID; block ID 0 has
+// none.
+func TestCoinbasePosition(t *testing.T) {
+	for _, id := range []uint32{1, 977_151, math.MaxUint32} {
+		v := CoinbasePosition(id)
+		l, p := Unpack(v)
+		require.Equal(t, CoinbaseLane, l)
+		require.Equal(t, uint64(id), p)
+		require.True(t, InCoinbaseLane(v))
+
+		bm := CoinbaseLaneBitmaps(id)
+		require.Len(t, bm, 1)
+		require.Equal(t, []uint64{uint64(id)}, bm[CoinbaseLane].ToArray())
+	}
+
+	require.Equal(t, None, CoinbasePosition(0))
+	require.Nil(t, CoinbaseLaneBitmaps(0))
+	require.NotEqual(t, CoinbasePosition(7), CoinbasePosition(8), "two blocks' coinbases never share a position")
+
+	require.False(t, InCoinbaseLane(None))
+	require.False(t, InCoinbaseLane(Pack(CoinbaseLane, 0)))
+	require.False(t, InCoinbaseLane(Pack(9, 7)), "a leased position")
+	require.False(t, InCoinbaseLane(Pack(BackfillLane, 7)))
 }

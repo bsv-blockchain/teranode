@@ -15,6 +15,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // keepReorgDeletedTxs saves the txs that removeCoinbaseUtxos is about to delete, so that moving the
@@ -56,7 +57,7 @@ func (stp *SubtreeProcessor) keepReorgDeletedTxs(ctx context.Context, block *mod
 			continue
 		}
 
-		txMeta, getErr := stp.utxoStore.Get(ctx, &txHashes[i], fields.Tx, fields.BlockIDs, fields.BlockHeights, fields.SubtreeIdxs, fields.UnminedSince)
+		txMeta, getErr := stp.utxoStore.Get(ctx, &txHashes[i], stp.reorgDeletedTxFields()...)
 		if getErr != nil {
 			if errors.Is(getErr, errors.ErrTxNotFound) {
 				if saved, ok := savedByHash[txHashes[i]]; ok {
@@ -121,6 +122,20 @@ func (stp *SubtreeProcessor) keepReorgDeletedTxs(ctx context.Context, block *mod
 	}
 
 	return kept, nil
+}
+
+// reorgDeletedTxFields are the fields keepReorgDeletedTxs saves of each tx: at
+// utxostore_laneMigration shadow its lane position too, so the recreate gives the record back the
+// position its block's rows list. At off the position is not read, since a store may have no lane
+// column then.
+func (stp *SubtreeProcessor) reorgDeletedTxFields() []fields.FieldName {
+	read := []fields.FieldName{fields.Tx, fields.BlockIDs, fields.BlockHeights, fields.SubtreeIdxs, fields.UnminedSince}
+
+	if stp.settings != nil && stp.settings.UtxoStore.LaneMigration.Stamps() {
+		read = append(read, fields.LanePosition)
+	}
+
+	return read
 }
 
 // readReorgDeletedTxs returns the txs saved for the block, or nil when none were saved.
@@ -215,6 +230,12 @@ func (stp *SubtreeProcessor) restoreReorgDeletedTxs(ctx context.Context, block *
 		onLongestChain := false
 
 		createOpts := []utxostore.CreateOption{utxostore.WithCaller(utxostore.CallerBlockAssembly)}
+
+		// The record keeps the lane position its block's rows list, rather than taking a fresh one.
+		if lane.Valid(saved.lanePosition) && stp.settings != nil && stp.settings.UtxoStore.LaneMigration.Stamps() {
+			createOpts = append(createOpts, utxostore.WithLanePosition(saved.lanePosition))
+		}
+
 		if len(saved.mined) > 0 {
 			blockIDs := make([]uint32, len(saved.mined))
 			for i := range saved.mined {
@@ -411,14 +432,23 @@ func parentsFirst(entries []*reorgDeletedTx) []*reorgDeletedTx {
 }
 
 // reorgDeletedTx is a tx saved before it was deleted, with the state to give it back: the blocks it
-// was mined in and whether it was off the longest chain. mined is empty for a tx that was never mined.
+// was mined in, whether it was off the longest chain and its lane position. mined is empty for a tx
+// that was never mined, and lanePosition is lane.None for a record without one or one saved at off.
 type reorgDeletedTx struct {
-	tx      *bt.Tx
-	mined   []utxostore.MinedBlockInfo
-	unmined bool
+	tx           *bt.Tx
+	mined        []utxostore.MinedBlockInfo
+	unmined      bool
+	lanePosition uint64
 }
 
 const minedBlockInfoSize = 12
+
+// Flag bits of a saved entry. A file written before lane positions were saved has only the unmined
+// bit, so it reads back with no position.
+const (
+	reorgDeletedUnmined     byte = 1
+	reorgDeletedHasPosition byte = 2
+)
 
 func newReorgDeletedTx(txMeta *meta.Data) (*reorgDeletedTx, error) {
 	if len(txMeta.BlockHeights) != len(txMeta.BlockIDs) || len(txMeta.SubtreeIdxs) != len(txMeta.BlockIDs) {
@@ -437,18 +467,23 @@ func newReorgDeletedTx(txMeta *meta.Data) (*reorgDeletedTx, error) {
 		}
 	}
 
-	return &reorgDeletedTx{tx: txMeta.Tx, mined: mined, unmined: unmined}, nil
+	return &reorgDeletedTx{tx: txMeta.Tx, mined: mined, unmined: unmined, lanePosition: txMeta.LanePosition}, nil
 }
 
 // encodeReorgDeletedTxs writes each entry as a flag byte, the count of block infos, the block infos
-// (block ID, height, subtree index, each a little-endian uint32) and the tx in extended format.
+// (block ID, height, subtree index, each a little-endian uint32), the lane position as a
+// little-endian uint64 when the flag byte says it has one, and the tx in extended format.
 func encodeReorgDeletedTxs(entries []*reorgDeletedTx) []byte {
 	var buf []byte
 
 	for _, e := range entries {
 		flags := byte(0)
 		if e.unmined {
-			flags = 1
+			flags |= reorgDeletedUnmined
+		}
+
+		if e.lanePosition != lane.None {
+			flags |= reorgDeletedHasPosition
 		}
 
 		buf = append(buf, flags)
@@ -458,6 +493,10 @@ func encodeReorgDeletedTxs(entries []*reorgDeletedTx) []byte {
 			buf = binary.LittleEndian.AppendUint32(buf, m.BlockID)
 			buf = binary.LittleEndian.AppendUint32(buf, m.BlockHeight)
 			buf = binary.LittleEndian.AppendUint32(buf, uint32(m.SubtreeIdx)) //nolint:gosec // subtree index is small and non-negative
+		}
+
+		if e.lanePosition != lane.None {
+			buf = binary.LittleEndian.AppendUint64(buf, e.lanePosition)
 		}
 
 		if e.tx.IsExtended() {
@@ -485,7 +524,7 @@ func decodeReorgDeletedTxs(b []byte) ([]*reorgDeletedTx, error) {
 			return nil, errors.NewProcessingError("[decodeReorgDeletedTxs] entry claims %d block infos, %d bytes remain", count, reader.Len())
 		}
 
-		entry := &reorgDeletedTx{unmined: head[0]&1 == 1, mined: make([]utxostore.MinedBlockInfo, count)}
+		entry := &reorgDeletedTx{unmined: head[0]&reorgDeletedUnmined != 0, mined: make([]utxostore.MinedBlockInfo, count)}
 
 		for i := range entry.mined {
 			var info [minedBlockInfoSize]byte
@@ -499,6 +538,15 @@ func decodeReorgDeletedTxs(b []byte) ([]*reorgDeletedTx, error) {
 				SubtreeIdx:     int(binary.LittleEndian.Uint32(info[8:])),
 				OnLongestChain: !entry.unmined,
 			}
+		}
+
+		if head[0]&reorgDeletedHasPosition != 0 {
+			var position [8]byte
+			if _, err := io.ReadFull(reader, position[:]); err != nil {
+				return nil, errors.NewProcessingError("[decodeReorgDeletedTxs] truncated lane position", err)
+			}
+
+			entry.lanePosition = binary.LittleEndian.Uint64(position[:])
 		}
 
 		entry.tx = &bt.Tx{}

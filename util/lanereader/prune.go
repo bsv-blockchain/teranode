@@ -76,9 +76,10 @@ const (
 	ReasonNotLoaded       = "not_loaded"
 	ReasonNoRows          = "no_rows"
 	ReasonSpenderUnread   = "spender_unread"
-	// ReasonCoinbase is a coinbase parent no row takes. In Phase 1 a coinbase takes an ordinary
-	// leased position after its block's rows are committed, so no row lists it and the rule cannot
-	// say it is settled; the reserved coinbase lane is Phase 2. It keeps, as any cannot_judge does.
+	// ReasonCoinbase is a coinbase parent whose position is not in the coinbase lane: one stored
+	// before coinbases took the coinbase lane, with an ordinary leased position, or one the seeder
+	// imported. No row lists it, so the rule cannot say it is settled. It keeps, as any cannot_judge
+	// does. A coinbase in the coinbase lane is judged like any other parent, from its block's row.
 	ReasonCoinbase = "coinbase"
 )
 
@@ -106,7 +107,8 @@ type PruneCandidate struct {
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
 	// keeps, since no main-chain block takes it.
 	Conflicting bool
-	// Coinbase is a coinbase parent, which no Phase 1 row lists (ReasonCoinbase).
+	// Coinbase is a coinbase parent. Outside the coinbase lane no row lists it (ReasonCoinbase); in
+	// the coinbase lane its block's row does.
 	Coinbase bool
 	// Unread is set when some of the parent's slots could not be read, such as an Aerospike page
 	// another worker deleted first: the lane rule cannot say every spender is settled.
@@ -327,7 +329,7 @@ func whoName(spender bool) string {
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
-// coinbase is set for a coinbase parent, which no row lists.
+// coinbase is set for a coinbase parent; outside the coinbase lane no row lists it.
 func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
 	if !lane.Valid(pos) {
 		return reasonNoPosition, lane.Answer{}
@@ -353,7 +355,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		return unsettledBase(spender) + kindOffChain, a
 	}
 
-	if coinbase {
+	if UnjudgedCoinbase(coinbase, pos) {
 		return reasonCoinbase, a
 	}
 

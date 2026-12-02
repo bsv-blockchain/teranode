@@ -104,10 +104,15 @@ func (c *chain) add(parent *stored, rows ...[]lane.MapRow) *stored {
 }
 
 // addCoinbaseOnly stores a block of only its coinbase on parent, which has no rows to hold.
+// addCoinbaseOnly stores a block of only its coinbase from before the coinbase lane: no rows, and
+// its mined step finished.
 func (c *chain) addCoinbaseOnly(parent *stored) *stored {
 	c.t.Helper()
 
-	return c.addBlock(parent, 1)
+	b := c.addBlock(parent, 1)
+	require.NoError(c.t, c.store.SetBlockMinedSet(context.Background(), &b.hash, nil))
+
+	return b
 }
 
 func (c *chain) addBlock(parent *stored, txCount uint64, rows ...[]lane.MapRow) *stored {
@@ -363,9 +368,8 @@ func TestReaderCountsEachKind(t *testing.T) {
 			{KindAgree, lane.ViaRow, lane.Pack(3, 5), []uint32{b2.id, b1.id}},
 			{KindNoRows, lane.ViaNone, lane.Pack(3, 99), []uint32{b3.id, b2.id}},
 			{KindTodayOnly, lane.ViaNone, lane.Pack(3, 99), []uint32{b2.id, b3.id}},
-			// A block of only its coinbase has complete rows, so a position no row takes is
-			// judged, not no_rows. Only its coinbase can hold one, which the parent-check
-			// coinbase kind counts apart once it lands.
+			// A block of only its coinbase from before the coinbase lane has complete rows, so a
+			// position no row takes is judged, not no_rows.
 			{KindTodayOnly, lane.ViaNone, lane.Pack(3, 99), []uint32{b4.id}},
 		}
 
@@ -382,8 +386,8 @@ func TestReaderCountsEachKind(t *testing.T) {
 }
 
 // A block loaded with no rows before its mined step is read once more after a poll finds the best
-// block mined, and takes the rows its mined step inserted. A block loaded mined, one of only its
-// coinbase and one with rows are not read again; a failed read is tried on the next poll.
+// block mined, and takes the rows its mined step inserted, a block of only its coinbase included. A
+// block loaded mined and one with rows are not read again; a failed read is tried on the next poll.
 func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()
@@ -395,7 +399,7 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 
 		late := c.add(minedEmpty)
 		never := c.add(late)
-		coinbaseOnly := c.addCoinbaseOnly(never)
+		coinbaseOnly := c.addBlock(never, 1)
 
 		source := &countingRows{Store: store, reads: map[uint32]int{}}
 		r := newReader(ulogger.TestLogger{}, source, 100)
@@ -406,7 +410,12 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		r.rereadRows(ctx)
 		require.Equal(t, 1, source.of(late.id), "not read again while the best block is not mined")
 
+		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
+			r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(coinbaseOnly.id), true, coinbaseOnly.height)
+		})
+
 		require.NoError(t, store.InsertLaneMapRows(ctx, late.id, takes(t, 3, 7, 8)))
+		require.NoError(t, store.InsertLaneMapRows(ctx, coinbaseOnly.id, takes(t, lane.CoinbaseLane, uint64(coinbaseOnly.id))))
 		require.NoError(t, store.SetBlockMinedSet(ctx, &coinbaseOnly.hash, nil))
 		follow(t, r)
 
@@ -418,9 +427,13 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		r.rereadRows(ctx)
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 2, source.of(never.id))
-		require.InDelta(t, lateRows+1, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
+		require.Equal(t, 2, source.of(coinbaseOnly.id))
+		require.InDelta(t, lateRows+2, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
 		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 7), true, late.height)
+		})
+		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+			r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(coinbaseOnly.id), true, coinbaseOnly.height)
 		})
 
 		r.rereadRows(ctx)
@@ -428,7 +441,7 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
 		require.Equal(t, 1, source.of(minedEmpty.id), "a block loaded mined is not read again")
-		require.Equal(t, 1, source.of(coinbaseOnly.id), "a block of only its coinbase is not read again")
+		require.Equal(t, 2, source.of(coinbaseOnly.id), "read again once only")
 		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
 		})
@@ -769,7 +782,8 @@ func TestReaderPrepareLoadsAnAncestryTheFollowerHasNotSeen(t *testing.T) {
 			r.compareDuplicates(v, KindNotReady, b4.hash, b4.id, false)
 		})
 
-		// A block of only its coinbase has complete, empty rows: it re-takes nothing.
+		// A block of only its coinbase from before the coinbase lane has complete, empty rows: it
+		// re-takes nothing.
 		b5 := c.addCoinbaseOnly(b4)
 
 		v, ok = prepareView(r, context.Background(), b5.hash)
@@ -804,7 +818,11 @@ func TestBlockParentsAnswersHeldParentsOnceTheChainIsIn(t *testing.T) {
 		r := newReader(ulogger.TestLogger{}, store, 100)
 		follow(t, r)
 
-		b2 := c.add(b1, takes(t, 8, 9))
+		// The mined step lists b2's coinbase at b2's ID in the coinbase lane; a new store hands out
+		// IDs in order, so b2 takes the one after b1's.
+		b2ID := b1.id + 1
+		b2 := c.add(b1, takes(t, 8, 9), takes(t, lane.CoinbaseLane, uint64(b2ID)))
+		require.Equal(t, b2ID, b2.id)
 
 		before := answers(ReaderBlockParent, KindAgree, lane.ViaRow)
 
@@ -818,8 +836,13 @@ func TestBlockParentsAnswersHeldParentsOnceTheChainIsIn(t *testing.T) {
 		bp.ObserveParent(chainhash.Hash{3}, lane.Pack(8, 9), []uint32{b2.id}, false)
 		require.Equal(t, before+2, answers(ReaderBlockParent, KindAgree, lane.ViaRow))
 
-		// Block rows leave the coinbase out, so its position is in no row: a coinbase parent counts
-		// coinbase, where an ordinary parent at such a position counts today_only.
+		// A coinbase in the coinbase lane is compared like any other parent: its block's row lists it.
+		requireCounted(t, ReaderBlockParent, KindAgree, lane.ViaRow, func() {
+			bp.ObserveParent(chainhash.Hash{7}, lane.CoinbasePosition(b2.id), []uint32{b2.id}, true)
+		})
+
+		// A coinbase outside the coinbase lane, from before it, is in no row: it counts coinbase,
+		// where an ordinary parent at such a position counts today_only.
 		requireCounted(t, ReaderBlockParent, KindCoinbase, lane.ViaNone, func() {
 			bp.ObserveParent(chainhash.Hash{4}, lane.Pack(8, 10), []uint32{b2.id}, true)
 		})

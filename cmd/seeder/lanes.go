@@ -35,8 +35,9 @@ import (
 // at height 9, coinbase D at height 7 and E at height 8, in that order, with a grant from 100. The
 // stretches are height 7 at 100 to 101, height 8 at 102 and height 9 at 103, so A takes 100, B
 // 103, C 101 and E 102. Coinbases come after every height, in file order: D takes 104. Each block
-// then has one range row, 100 to 101 for height 7, and no row lists a coinbase, as no Phase 1 row
-// does. A position follows from the grant and the file alone, so a seed run again over the same
+// then has one range row, 100 to 101 for height 7, and no row lists a seeded coinbase: its
+// position is in the seed's lane, not the coinbase lane, so readers count it as a coinbase they
+// cannot judge. A position follows from the grant and the file alone, so a seed run again over the same
 // file gives each record the position it already has.
 
 // The blockchain store state keys of one snapshot's seed, each the prefix and the first 14 bytes of

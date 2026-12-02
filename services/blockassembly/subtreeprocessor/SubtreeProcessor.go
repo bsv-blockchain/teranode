@@ -8717,12 +8717,8 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 	}
 
 	stp.logger.Debugf("[SubtreeProcessor][%s] height %d storeCoinbaseTx %s blockID %d", block.Header.Hash().String(), blockHeight, block.CoinbaseTx.TxIDChainHash().String(), block.ID)
-	// we pass in the block height we are working on here, since the utxo store will recognize the tx as
-	// a coinbase and add the correct spending height, which should be + 99
-	if _, _, err = stp.utxoStore.SpendAndCreate(
-		ctx,
-		block.CoinbaseTx,
-		blockHeight,
+
+	createOpts := []utxostore.CreateOption{
 		utxostore.WithCreateOnly(),
 		utxostore.WithMinedBlockInfo(
 			utxostore.MinedBlockInfo{
@@ -8731,7 +8727,13 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 				SubtreeIdx:  0, // Coinbase is always the first transaction in the first subtree
 			}),
 		utxostore.WithCaller(utxostore.CallerBlockAssembly),
-	); err != nil {
+	}
+
+	createOpts = stp.withCoinbaseLanePosition(createOpts, block.ID)
+
+	// we pass in the block height we are working on here, since the utxo store will recognize the tx as
+	// a coinbase and add the correct spending height, which should be + 99
+	if _, _, err = stp.utxoStore.SpendAndCreate(ctx, block.CoinbaseTx, blockHeight, createOpts...); err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
 			// This will also be called for the 2 coinbase transactions that are duplicated on the network
 			// These transactions were created twice:
@@ -8747,6 +8749,28 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 	prometheusSubtreeProcessorProcessCoinbaseTxDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
 
 	return nil
+}
+
+// withCoinbaseLanePosition adds the coinbase-lane position of the coinbase of block blockID to
+// opts, at utxostore_laneMigration shadow: the block's ID in the coinbase lane, never a leased one,
+// so the record carries the position its block's mined step lists in the block's rows whichever of
+// the two runs first, and a coinbase recreated after a reorg takes the same position again. A
+// coinbase that already exists keeps the position it has. Block ID 0 has no coinbase position: it
+// is counted and the coinbase takes an ordinary position, as before the coinbase lane. At off,
+// opts are returned as they are.
+func (stp *SubtreeProcessor) withCoinbaseLanePosition(opts []utxostore.CreateOption, blockID uint32) []utxostore.CreateOption {
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.Stamps() {
+		return opts
+	}
+
+	position := lane.CoinbasePosition(blockID)
+	if position == lane.None {
+		lane.CountCoinbaseWithoutBlockID("blockassembly")
+
+		return opts
+	}
+
+	return append(opts, utxostore.WithLanePosition(position))
 }
 
 // remainderWorkers is how many goroutines the lookup phase of the leftover

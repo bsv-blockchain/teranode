@@ -1,6 +1,7 @@
 package lane
 
 import (
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 )
@@ -21,6 +22,35 @@ const (
 	// BackfillFirstPosition is the lowest position the conversion assigns to a transaction.
 	BackfillFirstPosition uint64 = 2
 )
+
+// CoinbasePosition is the lane position of the coinbase of the block with blockID: its block's ID
+// in the coinbase lane. Every block ID fits, since an ID is 32 bits and a position 56. Block ID 0,
+// the genesis block's, is not a valid position, so it has none (None).
+func CoinbasePosition(blockID uint32) uint64 {
+	if blockID == 0 {
+		return None
+	}
+
+	return Pack(CoinbaseLane, uint64(blockID))
+}
+
+// InCoinbaseLane reports whether v is a valid position in the coinbase lane. A coinbase stored
+// before coinbases took the coinbase lane, or one the seeder imported, has a position in another
+// lane, which no row lists.
+func InCoinbaseLane(v uint64) bool {
+	return Valid(v) && Lane(v) == CoinbaseLane
+}
+
+// CoinbaseLaneBitmaps is the lane bitmaps of the coinbase of the block with blockID: its one
+// position in the coinbase lane, which the block's mined step adds to its subtrees' bitmaps. Nil
+// for block ID 0, which has no coinbase position.
+func CoinbaseLaneBitmaps(blockID uint32) LaneBitmaps {
+	if blockID == 0 {
+		return nil
+	}
+
+	return LaneBitmaps{CoinbaseLane: roaring64.BitmapOf(uint64(blockID))}
+}
 
 // BlockMapRow is a map row with the block it belongs to.
 type BlockMapRow struct {

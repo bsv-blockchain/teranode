@@ -294,7 +294,7 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			want:  PruneVerdict{PruneCannotJudge, ReasonSpenderUnread},
 		},
 		{
-			name:  "a coinbase parent no row takes cannot be judged",
+			name:  "a coinbase parent outside the coinbase lane, which no row takes, cannot be judged",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)).at(190, laneRows(t, 9, 40)) },
 			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneCannotJudge, ReasonCoinbase},
@@ -310,6 +310,31 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)) },
 			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name: "a coinbase in the coinbase lane is settled by its block's row",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(150, laneRows(t, lane.CoinbaseLane, 150)).at(190, laneRows(t, 9, 40))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(150), Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name: "a coinbase in the coinbase lane whose block has no coinbase row is unmined, not unjudged",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(149, laneRows(t, lane.CoinbaseLane, 149)).at(151, laneRows(t, lane.CoinbaseLane, 151)).at(190, laneRows(t, 9, 40))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(150), Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			want: PruneVerdict{PruneKeep, ReasonParentUnmined},
+		},
+		{
+			name: "of two coinbases at one height, the fork block's is off the chain",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(250, laneRows(t, lane.CoinbaseLane, 250)).at(190, laneRows(t, 9, 40)).
+					fork(5000, 249, 250, laneRows(t, lane.CoinbaseLane, 5000))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(5000), Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			want: PruneVerdict{PruneKeep, ReasonParentOffChain},
 		},
 		{
 			name:  "two spenders, the second unmined",

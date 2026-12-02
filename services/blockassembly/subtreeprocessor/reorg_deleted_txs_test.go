@@ -25,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -318,10 +319,14 @@ func TestReorgDeletedTxsEncodingRoundTripsMinedState(t *testing.T) {
 	neverMined := spendingTx(t, unminedTx, 0, 6000)
 
 	entries := []*reorgDeletedTx{
-		{tx: mined, mined: []utxostore.MinedBlockInfo{{BlockID: 7, BlockHeight: 101, SubtreeIdx: 2, OnLongestChain: true}, {BlockID: 9, BlockHeight: 103, SubtreeIdx: 0, OnLongestChain: true}}},
-		{tx: unminedTx, unmined: true, mined: []utxostore.MinedBlockInfo{{BlockID: 8, BlockHeight: 102, SubtreeIdx: 1}}},
+		{tx: mined, lanePosition: lane.Pack(3, 77), mined: []utxostore.MinedBlockInfo{{BlockID: 7, BlockHeight: 101, SubtreeIdx: 2, OnLongestChain: true}, {BlockID: 9, BlockHeight: 103, SubtreeIdx: 0, OnLongestChain: true}}},
+		{tx: unminedTx, unmined: true, lanePosition: lane.CoinbasePosition(4), mined: []utxostore.MinedBlockInfo{{BlockID: 8, BlockHeight: 102, SubtreeIdx: 1}}},
 		{tx: neverMined, unmined: true},
 	}
+
+	// An entry with no position is written as before positions were saved, so a file from then reads
+	// back the same.
+	require.Equal(t, []byte{reorgDeletedUnmined, 0, 0, 0, 0}, encodeReorgDeletedTxs(entries[2:])[:5])
 
 	got, err := decodeReorgDeletedTxs(encodeReorgDeletedTxs(entries))
 	require.NoError(t, err)
@@ -330,6 +335,7 @@ func TestReorgDeletedTxsEncodingRoundTripsMinedState(t *testing.T) {
 	for i := range entries {
 		require.Equal(t, entries[i].tx.TxIDChainHash().String(), got[i].tx.TxIDChainHash().String())
 		require.Equal(t, entries[i].unmined, got[i].unmined)
+		require.Equal(t, entries[i].lanePosition, got[i].lanePosition)
 
 		if len(entries[i].mined) == 0 {
 			require.Empty(t, got[i].mined)
@@ -345,6 +351,9 @@ func TestDecodeReorgDeletedTxsRejectsTruncatedData(t *testing.T) {
 
 	_, err = decodeReorgDeletedTxs([]byte{0, 1})
 	require.Error(t, err, "a header cut short is truncated")
+
+	_, err = decodeReorgDeletedTxs([]byte{reorgDeletedHasPosition, 0, 0, 0, 0, 1, 2, 3})
+	require.Error(t, err, "an entry that claims a lane position the data does not hold is truncated")
 }
 
 // A tx that was mined when it was deleted must come back with its block IDs and without unmined_since,
@@ -1789,4 +1798,121 @@ func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) 
 
 	require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
 	require.Equal(t, position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+}
+
+// countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.
+type countingLaneSource struct{ taken uint64 }
+
+func (s *countingLaneSource) Next(context.Context) (uint64, error) {
+	s.taken++
+
+	return lane.Pack(3, s.taken), nil
+}
+
+// At shadow a coinbase takes its block's ID in the coinbase lane, and a move back past coinbase
+// maturity and forward again gives it and the txs that spent it the positions their blocks' rows
+// list, taking none from the lease. At off nothing has a position. Block ID 0 has no coinbase
+// position, so that coinbase takes a leased one, as before the coinbase lane.
+func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    settings.LaneMigration
+		blockID uint32
+	}{
+		{name: "shadow", mode: settings.LaneMigrationShadow, blockID: 42},
+		{name: "shadow, block ID 0", mode: settings.LaneMigrationShadow},
+		{name: "off", mode: settings.LaneMigrationOff, blockID: 42},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			stp, block := newMoveForwardCommitBoundaryProcessor(t)
+			stp.settings.UtxoStore.LaneMigration = c.mode
+			block.ID = c.blockID
+
+			source := &countingLaneSource{}
+			if c.mode.Stamps() {
+				taker, ok := utxostore.As[utxostore.LanePositionTaker](stp.utxoStore)
+				require.True(t, ok)
+				taker.SetLanePositionSource(source)
+			}
+
+			first, second := createCoinbaseChain(t, ctx, stp, block)
+			txs := []*bt.Tx{block.CoinbaseTx, first, second}
+
+			positions := func() []uint64 {
+				out := make([]uint64, len(txs))
+
+				for i, tx := range txs {
+					md, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+					require.NoError(t, err)
+
+					out[i] = md.LanePosition
+				}
+
+				return out
+			}
+
+			before := positions()
+
+			switch {
+			case !c.mode.Stamps():
+				require.Equal(t, []uint64{lane.None, lane.None, lane.None}, before)
+			case c.blockID == 0:
+				require.Equal(t, []uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)}, before, "the coinbase took a leased position")
+			default:
+				require.Equal(t, []uint64{lane.CoinbasePosition(c.blockID), lane.Pack(3, 1), lane.Pack(3, 2)}, before)
+			}
+
+			taken := source.taken
+			noID := coinbasesWithoutBlockID(t)
+
+			require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+			_, _, err := stp.moveForwardBlock(ctx, block, true, map[chainhash.Hash]struct{}{}, false, true)
+			require.NoError(t, err)
+
+			requireRecreatedChain(t, ctx, stp, first, second)
+
+			after := positions()
+			require.Equal(t, before[1:], after[1:], "the txs that spent the coinbase keep their positions")
+
+			if c.blockID == 0 && c.mode.Stamps() {
+				require.Equal(t, lane.Pack(3, taken+1), after[0], "a coinbase with no coinbase position takes a fresh one")
+				require.Equal(t, noID+1, coinbasesWithoutBlockID(t), "and is counted")
+
+				return
+			}
+
+			require.Equal(t, noID, coinbasesWithoutBlockID(t))
+
+			require.Equal(t, before[0], after[0], "the coinbase takes its position again")
+			require.Equal(t, taken, source.taken, "the recreate takes no position from the lease")
+		})
+	}
+}
+
+// coinbasesWithoutBlockID reads block assembly's teranode_lane_coinbase_without_block_id_total.
+func coinbasesWithoutBlockID(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_coinbase_without_block_id_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "service" && l.GetValue() == "blockassembly" {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
 }

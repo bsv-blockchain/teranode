@@ -48,8 +48,8 @@ func knownBlock(block string) bool {
 	return block == BlockPeer || block == BlockOwn
 }
 
-// Directions of a count mismatch: the rows hold fewer members than the block has transactions
-// besides its coinbase, or more.
+// Directions of a count mismatch: the rows hold fewer members than the block has transactions with
+// a record, its coinbase included, or more.
 const (
 	MismatchFewer = "fewer"
 	MismatchMore  = "more"
@@ -63,6 +63,7 @@ var (
 	prometheusLaneMissingBitmaps   *prometheus.CounterVec
 	prometheusLaneTxsNoPosition    *prometheus.CounterVec
 	prometheusLaneRowInsertFailure *prometheus.CounterVec
+	prometheusLaneCoinbaseNoID     *prometheus.CounterVec
 
 	rowsMetricsInitOnce sync.Once
 )
@@ -94,7 +95,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "row_count_mismatches_total",
-			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less its coinbase and less the transactions stored without a record; counted and logged, and the rows still go in. A block whose bitmaps hold no position has no rows and, with transactions besides its coinbase, counts as fewer. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. The bitmaps are the block's subtrees' lane bitmaps files, for a block this node mined too, which counts under peer. block is peer or own",
+			Help:      "Blocks whose map rows hold fewer or more members than the block's transaction count less the transactions stored without a record; the coinbase counts, since the mined step adds its coinbase-lane position to the rows, except for a block with ID 0, whose coinbase has none and is left out of both. Counted and logged, and the rows still go in. A block whose bitmaps hold no position has only its coinbase's row and, with transactions besides its coinbase, counts as fewer. A block with any subtree's bitmaps not read in time builds no rows and is not counted here. The bitmaps are the block's subtrees' lane bitmaps files, for a block this node mined too, which counts under peer. block is peer or own",
 		}, []string{"block", "direction"})
 		prometheusLaneMissingBitmaps = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -114,6 +115,12 @@ func initRowsMetrics() {
 			Name:      "row_insert_failures_total",
 			Help:      "Blocks whose lane map rows were not stored, under block peer. Block validation's mined step counts each block whose rows it could not build or insert: the block stays not yet mined and the step runs again, which counts again. A quick-validation attempt counts one when it could not read every existing record's position, and then does not store the block",
 		}, []string{"block"})
+		prometheusLaneCoinbaseNoID = promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "coinbase_without_block_id_total",
+			Help:      "Coinbases left without a coinbase-lane position because their block's ID is 0, which is no position, by service: blockassembly when it creates the coinbase record, which then takes an ordinary position as it did before the coinbase lane, and blockvalidation when the mined step builds the block's rows, which then leave the coinbase out. Only the genesis block has ID 0, and its coinbase is never stored, so any count here is unexpected",
+		}, []string{"service"})
 	})
 }
 
@@ -146,8 +153,8 @@ func ObserveBlockRows(block string, rows BlockRows) {
 	}
 }
 
-// CountRowMismatch counts a block whose rows hold members other than its transactions less the
-// coinbase, in direction MismatchFewer or MismatchMore; block is BlockPeer or BlockOwn.
+// CountRowMismatch counts a block whose rows hold members other than its transactions with a
+// record, in direction MismatchFewer or MismatchMore; block is BlockPeer or BlockOwn.
 func CountRowMismatch(block, direction string) {
 	if !knownBlock(block) {
 		return
@@ -179,6 +186,13 @@ func CountTxsWithoutPosition(service string, n int) {
 
 	initRowsMetrics()
 	prometheusLaneTxsNoPosition.WithLabelValues(service).Add(float64(n))
+}
+
+// CountCoinbaseWithoutBlockID counts a coinbase that got no coinbase-lane position, in service,
+// because its block's ID is 0.
+func CountCoinbaseWithoutBlockID(service string) {
+	initRowsMetrics()
+	prometheusLaneCoinbaseNoID.WithLabelValues(service).Inc()
 }
 
 // CountRowInsertFailure counts a block whose lane map rows were not stored. Block validation's

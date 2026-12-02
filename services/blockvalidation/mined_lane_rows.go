@@ -15,19 +15,20 @@ import (
 
 // storeMinedLaneRows is the mined step's lane part, at utxostore_laneMigration shadow: it inserts the
 // block's rows from its lane bitmaps files (laneRows) before setTxMinedStatus sets mined_set, for
-// every block, one this node mined included. The insert is insert-only and takes the same rows
-// twice, so a retry after a kill changes nothing. A block of only its coinbase, an invalid block, a
-// run that unmarks a block, and a block whose files hold no position take no rows, and none of them
-// holds mined_set back. A failure returns an error, which leaves mined_set false for the retry.
+// every block, one this node mined included. The rows list the block's coinbase in the coinbase
+// lane at the block's ID (meta.ID), so a block of only its coinbase takes one row. The insert is
+// insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
+// block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
+// returns an error, which leaves mined_set false for the retry.
 // withoutRecord is the number of the block's transactions stored without a record (laneRows):
 // quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
 // as a mismatch there, and the rows still go in.
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64) error {
-	if unsetMined || meta.Invalid || block.TransactionCount <= 1 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
 
-	rows, err := u.laneRows(ctx, block, withoutRecord)
+	rows, err := u.laneRows(ctx, block, meta.ID, withoutRecord)
 	if err != nil {
 		return err
 	}

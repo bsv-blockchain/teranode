@@ -63,11 +63,13 @@ const (
 	// chain took the position, such as one a reorg replaced: the store's height is the lowest it
 	// recorded, from any chain. Not a disagreement.
 	KindOffChain = "off_chain"
-	// KindCoinbase: the parent is a coinbase. It takes a lane position like any record, but block
-	// rows leave the coinbase out, so no row holds its position and lanes cannot say it is mined.
-	// Counted for a coinbase parent whose read gives the coinbase flag, whatever the index holds,
-	// and never looked up. The validator's store answer gives it only on the stores that fill
-	// utxo.ParentOutput.IsCoinbase (utxoset, Aerospike). Not a disagreement.
+	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
+	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
+	// seeder imported. No row lists such a position, so lanes cannot say it is mined. Counted for a
+	// coinbase parent whose read gives the coinbase flag, whatever the index holds, and never looked
+	// up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared like any other parent,
+	// since its block's mined step writes its row. The validator's store answer gives the flag only
+	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike). Not a disagreement.
 	KindCoinbase = "coinbase"
 	// KindMinedPending: lanes says a row of the best block took the position and today says not
 	// mined, while today's mined write of that block has not finished: the block's rows commit
@@ -124,6 +126,13 @@ func (r *Reader) lookup(v *lane.ChainView, pos uint64) lane.Answer {
 // lookupSampleEvery is how often a lookup is timed: two clock reads and a histogram observation
 // cost about what a lookup does.
 const lookupSampleEvery = 64
+
+// UnjudgedCoinbase reports whether a parent is a coinbase no row can list: one with the coinbase
+// flag whose position pos is not in the coinbase lane. Such a parent is counted (CountCoinbase) in
+// place of a comparison; a coinbase in the coinbase lane is compared like any other parent.
+func UnjudgedCoinbase(coinbase bool, pos uint64) bool {
+	return coinbase && !lane.InCoinbaseLane(pos)
+}
 
 // CountCoinbase counts a coinbase parent under reader, in place of a comparison (KindCoinbase).
 func (r *Reader) CountCoinbase(reader string) {

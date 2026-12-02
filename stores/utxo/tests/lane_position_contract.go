@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -291,6 +292,37 @@ func LanePositionFromSource(t *testing.T, db utxostore.Store) {
 		require.NoError(t, err)
 
 		requireLanePosition(t, db, w.Roots[0], widest)
+		require.Equal(t, 1, source.Remaining(), "the source is not asked")
+	})
+
+	t.Run("a coinbase takes its block's coinbase-lane position, and keeps it", func(t *testing.T) {
+		coinbase := bt.NewTx()
+		require.NoError(t, coinbase.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+		coinbase.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte("lanes coinbase lane contract"))
+		require.NoError(t, coinbase.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+		require.True(t, coinbase.IsCoinbase())
+
+		source := NewScriptedLanePositions(lanePositionsFrom(13, 1)...)
+		useLanePositionSource(t, db, source)
+
+		create := func(blockID uint32) error {
+			_, _, err := db.SpendAndCreate(ctx, coinbase, 930, utxostore.WithCreateOnly(),
+				utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: blockID, BlockHeight: 930, SubtreeIdx: 0}),
+				utxostore.WithLanePosition(lane.CoinbasePosition(blockID)), utxostore.WithCaller(utxostore.CallerBlockAssembly))
+
+			return err
+		}
+
+		require.NoError(t, create(77))
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
+
+		md, err := db.Get(ctx, coinbase.TxIDChainHash(), fields.IsCoinbase)
+		require.NoError(t, err)
+		require.True(t, md.IsCoinbase)
+
+		// A duplicate coinbase in a later block exists already: the record keeps its first position.
+		require.ErrorIs(t, create(78), errors.ErrTxExists)
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
 		require.Equal(t, 1, source.Remaining(), "the source is not asked")
 	})
 

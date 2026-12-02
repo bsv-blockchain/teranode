@@ -528,7 +528,7 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 	}
 
 	for i, h := range headers {
-		b := lane.IndexBlock{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), TxCount: metas[i].TxCount}
+		b := lane.IndexBlock{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), TxCount: metas[i].TxCount, RowsPending: !metas[i].MinedSet}
 		if h.HashPrevBlock != nil {
 			b.Parent = *h.HashPrevBlock
 		}
@@ -537,7 +537,7 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 			return err
 		}
 
-		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 1 {
+		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 0 {
 			if r.rowsDue == nil {
 				r.rowsDue = map[uint32]struct{}{}
 			}

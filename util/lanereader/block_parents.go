@@ -76,13 +76,14 @@ func (r *Reader) BlockParents(ctx context.Context, parent chainhash.Hash) *Block
 }
 
 // ObserveParent answers one parent, or holds it until the chain's rows are in. A coinbase parent
-// is counted at once, with no lookup (KindCoinbase). On a nil BlockParents it does nothing.
+// outside the coinbase lane is counted at once, with no lookup (KindCoinbase); one in the coinbase
+// lane is answered like any other. On a nil BlockParents it does nothing.
 func (b *BlockParents) ObserveParent(parentHash chainhash.Hash, lanePosition uint64, blockIDs []uint32, coinbase bool) {
 	if b == nil {
 		return
 	}
 
-	if coinbase {
+	if UnjudgedCoinbase(coinbase, lanePosition) {
 		b.r.CountCoinbase(ReaderBlockParent)
 
 		return

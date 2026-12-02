@@ -98,7 +98,12 @@ func startLaneReader(t *testing.T, lane9 ...uint64) uint32 {
 
 		rows, err := lane.BuildMapRows(9, taken)
 		require.NoError(t, err)
-		require.NoError(t, store.InsertLaneMapRows(context.Background(), uint32(blockID), rows)) //nolint:gosec // the first stored block's ID
+
+		// The mined step also lists the block's coinbase, at its ID in the coinbase lane.
+		coinbaseRows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(blockID))) //nolint:gosec // the first stored block's ID
+		require.NoError(t, err)
+
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), uint32(blockID), append(rows, coinbaseRows...))) //nolint:gosec // the first stored block's ID
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -200,8 +205,9 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 	})
 }
 
-// A coinbase parent counts coinbase under validator and subtree_prefetch. Block rows leave the
-// coinbase out, so it would otherwise count today_only, as an ordinary parent at its position does.
+// A coinbase parent outside the coinbase lane counts coinbase under validator and subtree_prefetch:
+// no row lists it, so it would otherwise count today_only, as an ordinary parent at its position
+// does. A coinbase in the coinbase lane is compared like any other parent and agrees.
 func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 	ctx := context.Background()
 	base := parentOutputsStore(t)
@@ -210,12 +216,16 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 	coinbase := storedParent(t, base, 1, 1, s0, s0)
 	ordinary := storedParent(t, base, 2, 1, s0)
 	held := storedParent(t, base, 3, 1, s0)
+	laneCoinbase := storedParent(t, base, 4, 1, s0)
 
-	// The block at height 1 takes lane 9 position 1 only.
+	// The block at height 1 takes lane 9 position 1 and its coinbase's position.
+	blockID := startLaneReader(t, 1)
+
 	answers := map[chainhash.Hash]utxostore.ParentOutput{
-		*coinbase.TxIDChainHash(): {LanePosition: lane.Pack(9, 50_112), IsCoinbase: true},
-		*ordinary.TxIDChainHash(): {LanePosition: lane.Pack(9, 50_113)},
-		*held.TxIDChainHash():     {LanePosition: lane.Pack(9, 1)},
+		*coinbase.TxIDChainHash():     {LanePosition: lane.Pack(9, 50_112), IsCoinbase: true},
+		*ordinary.TxIDChainHash():     {LanePosition: lane.Pack(9, 50_113)},
+		*held.TxIDChainHash():         {LanePosition: lane.Pack(9, 1)},
+		*laneCoinbase.TxIDChainHash(): {LanePosition: lane.CoinbasePosition(blockID), IsCoinbase: true},
 	}
 
 	store := &countingParentStore{Store: base}
@@ -228,10 +238,9 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 		return got, nil
 	}
 
-	blockID := startLaneReader(t, 1)
 	// The coinbase is spent twice, and counted once.
-	tx := parentOutputsChild(t, []chainhash.Hash{*coinbase.TxIDChainHash(), *coinbase.TxIDChainHash(), *ordinary.TxIDChainHash(), *held.TxIDChainHash()},
-		[]uint32{0, 1, 0, 0})
+	tx := parentOutputsChild(t, []chainhash.Hash{*coinbase.TxIDChainHash(), *coinbase.TxIDChainHash(), *ordinary.TxIDChainHash(), *held.TxIDChainHash(), *laneCoinbase.TxIDChainHash()},
+		[]uint32{0, 1, 0, 0, 0})
 
 	for _, tc := range []struct {
 		reader     string
@@ -240,7 +249,7 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 		{reader: lanereader.ReaderValidator},
 		{reader: lanereader.ReaderSubtreePrefetch, prefetched: map[chainhash.Hash]*meta.Data{}},
 	} {
-		for _, p := range []*bt.Tx{coinbase, ordinary, held} {
+		for _, p := range []*bt.Tx{coinbase, ordinary, held, laneCoinbase} {
 			if tc.prefetched != nil {
 				a := answers[*p.TxIDChainHash()]
 				tc.prefetched[*p.TxIDChainHash()] = &meta.Data{Tx: p, BlockIDs: []uint32{blockID}, BlockHeights: []uint32{1},
@@ -261,7 +270,7 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedParents: tc.prefetched})
 		require.NoError(t, err)
 
-		require.Equal(t, [4]float64{before[0] + 3, before[1] + 1, before[2] + 1, before[3] + 1}, counts(),
+		require.Equal(t, [4]float64{before[0] + 4, before[1] + 1, before[2] + 1, before[3] + 2}, counts(),
 			"%s: [all, coinbase, today_only, agree]", tc.reader)
 	}
 }

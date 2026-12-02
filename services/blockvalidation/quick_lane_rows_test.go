@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -258,6 +259,17 @@ func rowsOf(t *testing.T, positions []uint64) []lane.MapRow {
 	return rows.Rows
 }
 
+// storedRowsWant is the rows the mined step stores for f's block whose records hold positions:
+// theirs, and the block's coinbase at its stored ID in the coinbase lane.
+func storedRowsWant(t *testing.T, f quickLaneCommitFixture, positions []uint64) []lane.MapRow {
+	t.Helper()
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	return rowsOf(t, append(slices.Clone(positions), lane.CoinbasePosition(meta.ID)))
+}
+
 // A block stored by quick validation at shadow gets rows listing exactly the positions its
 // records were written with, and a redone block, cut off after its first subtree, gets the same
 // rows and gives no record a second position.
@@ -362,9 +374,9 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), rows)
 
 	// The count the mined step checks leaves the transaction without a record out, and only that one.
-	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord))
+	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
-	require.Error(t, bv.checkLaneRowCount(block, 2, 0))
+	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -737,7 +749,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 		stored, err := client.LaneMapRows(ctx, block.ID)
 		require.NoError(t, err)
-		require.Equal(t, rowsOf(t, positions), stored, "the rows went with the block")
+		require.Equal(t, storedRowsWant(t, f, positions), stored, "the rows went with the block")
 
 		// The reader settles a block once it is the coinbase maturity deep (1 in the test settings);
 		// three more blocks put it past that.
@@ -806,7 +818,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 				require.Error(t, storeInFull(), "the block is stored already")
 			}
 
-			want := rowsOf(t, storedLanePositions(t, store, txs))
+			want := storedRowsWant(t, f, storedLanePositions(t, store, txs))
 
 			require.Equal(t, !fullFirst, blockMined(t, f), "quick validation's own store is mined by its own mined step")
 
@@ -860,7 +872,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.NoError(t, bv.commitBlock(again, block, "", "test"))
 
 		require.True(t, blockMined(t, f))
-		require.Equal(t, rowsOf(t, storedLanePositions(t, store, txs)), storedRows(t, f))
+		require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, store, txs)), storedRows(t, f))
 	})
 
 	t.Run("a lane bitmaps file not written stores nothing, counted as write_failed", func(t *testing.T) {
