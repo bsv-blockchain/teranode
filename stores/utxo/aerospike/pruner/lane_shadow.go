@@ -21,8 +21,9 @@ import (
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
 // defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
 // records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
-// delete batch waits on the judging. The batch waits only for a paged parent's pages, read before it
-// within lanePageReadTimeout, since the batch deletes them with their master. Nothing acts on the
+// delete batch waits on the judging. The batch waits only for readPages: its scan of the chunk for
+// paged parents, their page keys, and the page read within lanePageReadTimeout when there are pages,
+// since the batch deletes them with their master. Nothing acts on the
 // lane rule's answer; it is counted beside today's decision.
 //
 // One verdict per transaction. A master record is judged with every page's slots: its own lanePos
