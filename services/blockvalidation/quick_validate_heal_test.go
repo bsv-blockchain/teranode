@@ -1963,7 +1963,9 @@ type wideCreateKill struct {
 	// heldTTL, when set, is the TTL in seconds the dead process's lock is put back with, so a test
 	// that waits the lock out waits seconds rather than the store's own TTL.
 	heldTTL uint32
-	// expiredByTTL is set once a lock still held when expireLock began has expired on the server.
+	// heldAt is when disarm put the lock back.
+	heldAt time.Time
+	// expiredByTTL is set once the lock has expired on the server and no earlier.
 	expiredByTTL bool
 }
 
@@ -2130,6 +2132,7 @@ func (w *wideCreateKill) disarm() bool {
 
 	policy := aerospike.NewWritePolicy(0, w.heldLockTTL())
 	policy.RecordExistsAction = aerospike.REPLACE
+	w.heldAt = time.Now()
 	require.NoError(w.t, w.store.GetClient().PutBins(policy, w.lockKey, bins...))
 
 	if w.heldTTL > 0 {
@@ -2153,9 +2156,15 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 		return
 	}
 
+	// A slow run can get here after the TTL has run out. The server counts it in whole seconds, so
+	// a lock gone sooner than one second short of it was removed by something else.
 	held, err := client.Exists(nil, w.lockKey)
 	require.NoError(w.t, err)
-	require.True(w.t, held, "the lock must still be held when the wait for its TTL begins")
+
+	if !held {
+		require.GreaterOrEqual(w.t, time.Since(w.heldAt), (waitedLockTTL-1)*time.Second,
+			"the lock went before its %d s TTL could end it", waitedLockTTL)
+	}
 
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
