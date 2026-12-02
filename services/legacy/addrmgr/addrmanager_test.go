@@ -239,9 +239,15 @@ func TestAttempt(t *testing.T) {
 
 	// GetAddress hands out a copy, so ask again for the state after Attempt. The
 	// book holds one address, so the second call returns the same one.
-	if n.GetAddress().LastAttempt().IsZero() {
+	attempted := n.GetAddress().LastAttempt()
+	if attempted.IsZero() {
 		t.Errorf("Address should have an attempt, but does not")
 	}
+
+	// A copy carries the entry's own time, not a fresh one: the dialler skips
+	// addresses attempted in the last ten minutes on its first 30 tries.
+	time.Sleep(time.Millisecond)
+	require.Equal(t, attempted, n.GetAddress().LastAttempt())
 }
 
 func TestConnected(t *testing.T) {
