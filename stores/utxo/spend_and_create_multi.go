@@ -28,11 +28,12 @@ const (
 	// MultiTxCreated means this call spent the transaction's inputs and created
 	// its record.
 	MultiTxCreated
-	// MultiTxExisted means a record for the transaction already existed. Nothing
-	// was written to it, and its children in the list spend it as an outside
+	// MultiTxExisted means a record for the transaction already existed. It was
+	// not created again, and its children in the list spend it as an outside
 	// parent. For a WithBelowCheckpoint list its inputs were spent again, or,
-	// with no parent in the list, by its own combined call; see
-	// writeCreateThenSpend.
+	// with no parent in the list, by its own combined call, and with lane
+	// positions on its copy of its parents' positions may be rewritten or
+	// removed; see writeCreateThenSpend.
 	MultiTxExisted
 	// MultiTxFailed means the transaction's SpendAndCreate failed; Err says why,
 	// and Spends is what SpendAndCreate returned alongside the error.
