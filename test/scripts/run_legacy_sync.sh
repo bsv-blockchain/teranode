@@ -96,6 +96,7 @@ done > "$OUT_DIR/legacy-sync.json"
 
 echo
 echo "=== per-test durations, slowest first"
-gotestsum tool slowest --jsonfile "$OUT_DIR/legacy-sync.json" --threshold 0s || true
+# --threshold 0s prints nothing in gotestsum v1.13; 1ms lists every test that ran.
+gotestsum tool slowest --jsonfile "$OUT_DIR/legacy-sync.json" --threshold 1ms || true
 
 exit "$status"
