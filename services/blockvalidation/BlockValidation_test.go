@@ -19,10 +19,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,6 +45,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
@@ -51,6 +56,7 @@ import (
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -58,6 +64,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/jarcoal/httpmock"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/assert"
@@ -5619,5 +5626,589 @@ func BenchmarkSetTxMinedStatusOneSubtree(b *testing.B) {
 		if err := bv.setTxMinedStatus(ctx, block.Hash()); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// The commit-sequence crash test (test plan backlog 20): a workload over three blocks, one
+// fault at one call, a restart over the same stores when the fault was a crash, then the
+// section 8 invariants once the sweeps have run.
+const (
+	crashTxsPerBlock   = 3 // with the coinbase, four leaves; two SetMinedMulti batches of two
+	crashInterval      = 100 * time.Millisecond
+	crashSettleLimit   = 15 * time.Second
+	crashStepAttempts  = 5
+	crashCasesEnv      = "BV_CRASH_CASES" // "all", or a number of shuffled cases
+	crashSeedEnv       = "BV_CRASH_SEED"
+	crashFundingAmount = uint64(100000000)
+)
+
+// crashFixture holds the stores that outlive every Block Validation instance of one case,
+// and the three chained blocks the workload commits.
+type crashFixture struct {
+	stack  *testhelpers.Stack
+	blocks []*model.Block
+	txs    [][]*bt.Tx // each block's transactions, without the coinbase
+}
+
+func newCrashFixture(t *testing.T) *crashFixture {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	stack := testhelpers.NewStack(t, testhelpers.WithSettings(func(s *settings.Settings) {
+		s.BlockValidation.PeriodicProcessingInterval = crashInterval
+		s.BlockValidation.OptimisticMining = false
+		s.UtxoStore.MaxMinedBatchSize = 2
+	}))
+
+	ctx := stack.Ctx
+	f := &crashFixture{stack: stack}
+
+	privateKey, err := bec.NewPrivateKey()
+	require.NoError(t, err)
+	address, err := bscript.NewAddressFromPublicKey(privateKey.PubKey(), true)
+	require.NoError(t, err)
+
+	const blockCount = 3
+
+	funding := bt.NewTx()
+	require.NoError(t, funding.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+	funding.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x64, 0x00, 0x00, 0x00, '/', 'C', 'r', 'a', 's', 'h'})
+
+	for range blockCount * crashTxsPerBlock {
+		require.NoError(t, funding.AddP2PKHOutputFromAddress(address.AddressString, crashFundingAmount))
+	}
+
+	_, _, err = stack.InnerUTXOStore.SpendAndCreate(ctx, funding, 0,
+		utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 0, BlockHeight: 0}), utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	// The store writes genesis unmined, and ValidateBlock waits for the parent to be mined.
+	require.NoError(t, stack.InnerBlockchain.SetBlockMinedSet(ctx, stack.Settings.ChainCfgParams.GenesisHash, 0))
+
+	prev := stack.Settings.ChainCfgParams.GenesisHash
+	timestamp := uint32(time.Now().Unix()) //nolint:gosec
+
+	for b := range blockCount {
+		height := uint32(b + 1) //nolint:gosec
+
+		subtree, err := subtreepkg.NewTreeByLeafCount(crashTxsPerBlock + 1)
+		require.NoError(t, err)
+		require.NoError(t, subtree.AddCoinbaseNode())
+
+		txs := make([]*bt.Tx, 0, crashTxsPerBlock)
+
+		for i := range crashTxsPerBlock {
+			vout := uint32(b*crashTxsPerBlock + i) //nolint:gosec
+
+			tx := bt.NewTx()
+			require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+				TxIDHash:      funding.TxIDChainHash(),
+				Vout:          vout,
+				LockingScript: funding.Outputs[vout].LockingScript,
+				Satoshis:      crashFundingAmount,
+			}))
+			require.NoError(t, tx.AddP2PKHOutputFromAddress(address.AddressString, crashFundingAmount-1000))
+			require.NoError(t, tx.FillAllInputs(ctx, &unlocker.Getter{PrivateKey: privateKey}))
+
+			// Subtree validation has created the transaction, unmined, before the block arrives.
+			_, _, err = stack.InnerUTXOStore.SpendAndCreate(ctx, tx, 0, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+			require.NoError(t, subtree.AddNode(*tx.TxIDChainHash(), uint64(tx.Size()), 1000)) //nolint:gosec
+
+			txs = append(txs, tx)
+		}
+
+		subtreeMeta := subtreepkg.NewSubtreeMeta(subtree)
+		for _, tx := range txs {
+			require.NoError(t, subtreeMeta.SetTxInpointsFromTx(tx))
+		}
+
+		subtreeBytes, err := subtree.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, stack.InnerSubtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+		subtreeMetaBytes, err := subtreeMeta.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, stack.InnerSubtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, subtreeMetaBytes))
+
+		coinbaseTx := coinbaseAtHeight(t, height)
+
+		replicated := subtree.Duplicate()
+		replicated.ReplaceRootNode(coinbaseTx.TxIDChainHash(), 0, uint64(coinbaseTx.Size())) //nolint:gosec
+
+		header := minedBIP34Header(t, minedTagBlockVersion, prev, replicated.RootHash())
+		header.Timestamp = timestamp + uint32(b) //nolint:gosec
+
+		for ok, _, _ := header.HasMetTargetDifficulty(); !ok; ok, _, _ = header.HasMetTargetDifficulty() {
+			header.Nonce++
+		}
+
+		size := uint64(coinbaseTx.Size()) //nolint:gosec
+		for _, tx := range txs {
+			size += uint64(tx.Size()) //nolint:gosec
+		}
+
+		block, err := model.NewBlock(header, coinbaseTx, []*chainhash.Hash{subtree.RootHash()}, uint64(subtree.Length()), size, height, 0) //nolint:gosec
+		require.NoError(t, err)
+
+		f.blocks = append(f.blocks, block)
+		f.txs = append(f.txs, txs)
+		prev = block.Hash()
+	}
+
+	return f
+}
+
+// crashInstance is one run of Block Validation: a process that a crash ends. Its client and
+// stores are fault decorators on plan over the fixture's stores, so after a crash nothing it
+// still runs reaches them.
+type crashInstance struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	plan   *fault.Plan
+	bv     *BlockValidation
+}
+
+func (f *crashFixture) start(t *testing.T, plan *fault.Plan) *crashInstance {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(f.stack.Ctx)
+
+	// A process has its own blockchain client; the blockchain service and its store outlive it.
+	local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, f.stack.Settings, f.stack.InnerBlockchainStore, nil, nil)
+	require.NoError(t, err)
+
+	chain := testhelpers.NotifyingClient{ClientI: fault.NewBlockchainClient(local, plan)}
+
+	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+	subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, f.stack.Settings, chain,
+		fault.NewBlobStore(f.stack.InnerSubtreeStore, plan), fault.NewBlobStore(f.stack.InnerTxStore, plan),
+		fault.NewUTXOStore(f.stack.InnerUTXOStore, plan), nil, subtreeValidation)
+
+	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
+
+	go func() {
+		select {
+		case <-plan.Crashed():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return inst
+}
+
+func (inst *crashInstance) crashed() bool {
+	select {
+	case <-inst.plan.Crashed():
+		return true
+	default:
+		return false
+	}
+}
+
+func (inst *crashInstance) stop() {
+	inst.cancel()
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	inst.bv.Wait(waitCtx)
+	inst.bv.StopCaches()
+}
+
+// blockState is one block's flags and the IDs its transactions carry, read from the stores.
+type blockState struct {
+	meta   *model.BlockHeaderMeta
+	tagged []bool // per transaction: it carries the block's ID
+	files  bool   // the subtree file exists
+	ids    [][]uint32
+}
+
+// state reads block b's state; meta is nil while the block is not stored.
+func (f *crashFixture) state(ctx context.Context, b int) (blockState, error) {
+	_, meta, err := f.stack.InnerBlockchain.GetBlockHeader(ctx, f.blocks[b].Hash())
+	if err != nil && !errors.Is(err, errors.ErrBlockNotFound) {
+		return blockState{}, err
+	}
+
+	st := blockState{meta: meta}
+
+	for _, tx := range f.txs[b] {
+		data, err := f.stack.InnerUTXOStore.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		if err != nil {
+			return blockState{}, err
+		}
+
+		st.tagged = append(st.tagged, meta != nil && slices.Contains(data.BlockIDs, meta.ID))
+		st.ids = append(st.ids, data.BlockIDs)
+	}
+
+	st.files, err = f.stack.InnerSubtreeStore.Exists(ctx, f.blocks[b].Subtrees[0][:], fileformat.FileTypeSubtree)
+
+	return st, err
+}
+
+// violations lists the section 8 invariants the stores break now; empty means they all hold.
+func (f *crashFixture) violations(ctx context.Context) []string {
+	var out []string
+
+	states := make([]blockState, len(f.blocks))
+
+	for b := range f.blocks {
+		st, err := f.state(ctx, b)
+		if err != nil {
+			return []string{fmt.Sprintf("block %d: %v", b+1, err)}
+		}
+
+		states[b] = st
+	}
+
+	for b, st := range states {
+		name := fmt.Sprintf("block %d", b+1)
+		m := st.meta
+
+		if m == nil {
+			for i, ids := range st.ids {
+				if len(ids) > 0 {
+					out = append(out, fmt.Sprintf("N0 %s: not stored but transaction %d is tagged in blocks %v", name, i, ids))
+				}
+			}
+
+			continue
+		}
+
+		if m.SubtreesSet && !m.Invalid && !st.files {
+			out = append(out, "I-1 "+name+": subtrees_set but its subtree file is missing")
+		}
+
+		for i, tagged := range st.tagged {
+			switch {
+			case m.MinedSet && !m.Invalid && !tagged:
+				out = append(out, fmt.Sprintf("I-2 %s: mined_set but transaction %d is untagged", name, i))
+			case m.MinedSet && m.Invalid && tagged:
+				out = append(out, fmt.Sprintf("I-3 %s: invalid with mined_set but transaction %d is tagged", name, i))
+			case !m.SubtreesSet && tagged:
+				out = append(out, fmt.Sprintf("I-4 %s: not subtrees_set but transaction %d is tagged", name, i))
+			}
+
+			if len(st.ids[i]) > 1 {
+				out = append(out, fmt.Sprintf("I-8 %s: transaction %d is tagged in blocks %v", name, i, st.ids[i]))
+			}
+		}
+
+		if m.MinedSet && !m.SubtreesSet {
+			out = append(out, "I-5 "+name+": mined_set without subtrees_set")
+		}
+
+		if b > 0 && m.MinedSet && !states[b-1].meta.MinedSet {
+			out = append(out, "I-7 "+name+": mined_set before its parent")
+		}
+
+		if b > 0 && states[b-1].meta.Invalid && !m.Invalid {
+			out = append(out, "I-10 "+name+": valid child of an invalid block")
+		}
+	}
+
+	if blocks, err := f.stack.InnerBlockchain.GetBlocksMinedNotSet(ctx); err != nil || len(blocks) > 0 {
+		out = append(out, fmt.Sprintf("I-6: %d blocks await mined-tagging (err %v)", len(blocks), err))
+	}
+
+	if blocks, err := f.stack.InnerBlockchain.GetBlocksSubtreesNotSet(ctx); err != nil || len(blocks) > 0 {
+		out = append(out, fmt.Sprintf("I-6: %d blocks await subtrees_set (err %v)", len(blocks), err))
+	}
+
+	return out
+}
+
+// crashStep is one step of the workload: a peer announcing a block or an operator call. A
+// step whose call fails is retried, as a peer re-announces and an operator retries; a step is
+// done when its effect has settled.
+type crashStep struct {
+	name    string
+	run     func(ctx context.Context, f *crashFixture, inst *crashInstance) error
+	settled func(sts []blockState) bool
+}
+
+func crashValidate(b int) crashStep {
+	return crashStep{
+		name: fmt.Sprintf("validate block %d", b+1),
+		run: func(ctx context.Context, f *crashFixture, inst *crashInstance) error {
+			block, err := model.NewBlockFromBytes(mustBytes(f.blocks[b]))
+			if err != nil {
+				return err
+			}
+
+			return inst.bv.ValidateBlock(ctx, block, "test")
+		},
+		settled: func(sts []blockState) bool { return sts[b].meta != nil && sts[b].meta.MinedSet },
+	}
+}
+
+func crashInvalidate(b int) crashStep {
+	return crashStep{
+		name: fmt.Sprintf("invalidate block %d", b+1),
+		run: func(ctx context.Context, f *crashFixture, inst *crashInstance) error {
+			_, err := inst.bv.blockchainClient.InvalidateBlock(ctx, f.blocks[b].Hash())
+			return err
+		},
+		settled: func(sts []blockState) bool {
+			for _, st := range sts[b:] {
+				if st.meta == nil || !st.meta.Invalid || !st.meta.MinedSet {
+					return false
+				}
+			}
+
+			return true
+		},
+	}
+}
+
+func crashRevalidate(b int) crashStep {
+	return crashStep{
+		name: fmt.Sprintf("revalidate block %d", b+1),
+		run: func(ctx context.Context, f *crashFixture, inst *crashInstance) error {
+			return inst.bv.blockchainClient.RevalidateBlock(ctx, f.blocks[b].Hash())
+		},
+		settled: func(sts []blockState) bool { return sts[b].meta != nil && !sts[b].meta.Invalid && sts[b].meta.MinedSet },
+	}
+}
+
+func mustBytes(block *model.Block) []byte {
+	b, err := block.Bytes()
+	if err != nil {
+		panic(err)
+	}
+
+	return b
+}
+
+// crashWorkload commits three blocks, invalidates and revalidates the tip, then invalidates the
+// middle block, so the end state holds a valid block and two invalid ones whose tags were reverted.
+var crashWorkload = []crashStep{
+	crashValidate(0), crashValidate(1), crashValidate(2),
+	crashInvalidate(2), crashRevalidate(2), crashInvalidate(1),
+}
+
+// do runs one step on inst until it settles. It returns early, with no error, if inst crashed.
+func (f *crashFixture) do(inst *crashInstance, step crashStep) error {
+	var err error
+
+	for attempt := 0; attempt < crashStepAttempts; attempt++ {
+		if err = step.run(inst.ctx, f, inst); err == nil || inst.crashed() {
+			break
+		}
+
+		time.Sleep(crashInterval)
+	}
+
+	if inst.crashed() {
+		return nil
+	}
+
+	if err != nil {
+		return errors.NewProcessingError("%s failed %d times", step.name, crashStepAttempts, err)
+	}
+
+	deadline := time.Now().Add(crashSettleLimit)
+
+	for time.Now().Before(deadline) {
+		if inst.crashed() {
+			return nil
+		}
+
+		sts := make([]blockState, len(f.blocks))
+		ok := true
+
+		for b := range f.blocks {
+			if sts[b], err = f.state(inst.ctx, b); err != nil {
+				ok = false
+				break
+			}
+		}
+
+		if ok && step.settled(sts) {
+			return nil
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return errors.NewProcessingError("%s did not settle within %s", step.name, crashSettleLimit)
+}
+
+// run runs the workload, restarting Block Validation over the same stores after a crash and
+// repeating the step the crash interrupted. It returns the number of restarts.
+func (f *crashFixture) run(t *testing.T, plan *fault.Plan) int {
+	t.Helper()
+
+	inst := f.start(t, plan)
+	restarts := 0
+
+	for i := 0; i < len(crashWorkload); {
+		err := f.do(inst, crashWorkload[i])
+
+		if inst.crashed() {
+			inst.stop()
+
+			inst = f.start(t, fault.NewPlan())
+			restarts++
+
+			continue
+		}
+
+		require.NoError(t, err)
+
+		i++
+	}
+
+	// Two processing intervals after the last step, every invariant holds and the end state is
+	// the workload's: block 1 valid and tagged, blocks 2 and 3 invalid with their tags reverted.
+	var last []string
+
+	require.Eventually(t, func() bool {
+		last = f.violations(inst.ctx)
+
+		sts := make([]blockState, len(f.blocks))
+		for b := range f.blocks {
+			sts[b], _ = f.state(inst.ctx, b)
+		}
+
+		if sts[0].meta == nil || sts[1].meta == nil || sts[2].meta == nil ||
+			sts[0].meta.Invalid || !sts[1].meta.Invalid || !sts[2].meta.Invalid {
+			last = append(last, "the end state is not block 1 valid, blocks 2 and 3 invalid")
+		}
+
+		return len(last) == 0
+	}, crashSettleLimit, crashInterval, "invariants broken after the workload: %v", &last)
+
+	time.Sleep(2 * crashInterval)
+	require.Empty(t, f.violations(inst.ctx), "invariants broken two intervals after converging")
+
+	inst.stop()
+
+	return restarts
+}
+
+// crashCase is one fault: a mode applied to the nth call of a method.
+type crashCase struct {
+	method string
+	store  string
+	nth    int
+	mode   string
+}
+
+func (c crashCase) name() string { return fmt.Sprintf("%s_%d_%s", c.method, c.nth, c.mode) }
+
+func (c crashCase) inject(plan *fault.Plan) {
+	rule := plan.On(c.method).In(c.store).Nth(c.nth)
+	injected := errors.NewServiceError("injected %s failure", c.method)
+
+	switch c.mode {
+	case "crash":
+		rule.Crash()
+	case "apply_then_crash":
+		rule.ApplyThenCrash()
+	case "fail":
+		rule.Fail(injected)
+	case "apply_then_fail":
+		rule.ApplyThenFail(injected)
+	}
+}
+
+// crashTargets are the commit sequence's writes, with the interface the fault is placed on.
+var crashTargets = []struct{ method, store string }{
+	{"AddBlock", fault.StoreBlockchain},
+	{"SetBlockSubtreesSet", fault.StoreBlockchain},
+	{"SendNotification", fault.StoreBlockchain},
+	{"SetMinedMulti", fault.StoreUTXO},
+	{"SetBlockMinedSet", fault.StoreBlockchain},
+	{"InvalidateBlock", fault.StoreBlockchain},
+	{"RevalidateBlock", fault.StoreBlockchain},
+}
+
+// TestCommitSequenceConvergesAfterACrashOrFailure crashes or fails Block Validation at one write
+// of the commit sequence, restarts it over the same stores after a crash, and checks that the
+// sweeps bring the stores back to the section 8 invariants (backlog 20; BV-COMMIT-*, BV-NFR-004).
+func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
+	// A fault-free run counts each write, so every case targets a call the workload makes.
+	dry := fault.NewPlan()
+	require.Zero(t, newCrashFixture(t).run(t, dry), "the fault-free run restarted")
+
+	var cases []crashCase
+
+	for _, target := range crashTargets {
+		n := 0
+
+		for _, call := range dry.CallsTo(target.method) {
+			if call.Store == target.store {
+				n++
+			}
+		}
+
+		require.Positive(t, n, "the workload never calls %s", target.method)
+
+		for nth := 1; nth <= n; nth++ {
+			for _, mode := range []string{"crash", "apply_then_crash", "fail", "apply_then_fail"} {
+				cases = append(cases, crashCase{target.method, target.store, nth, mode})
+			}
+		}
+	}
+
+	// By default one case per write, from a fixed seed, so a PR run is repeatable; the
+	// nightly run sets BV_CRASH_CASES=all.
+	seed := int64(1)
+	if s := os.Getenv(crashSeedEnv); s != "" {
+		parsed, err := strconv.ParseInt(s, 10, 64)
+		require.NoError(t, err)
+
+		seed = parsed
+	}
+
+	rand.New(rand.NewSource(seed)).Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] }) //nolint:gosec
+
+	selected := cases
+
+	switch s := os.Getenv(crashCasesEnv); s {
+	case "all":
+	case "":
+		seen := map[string]bool{}
+		selected = nil
+
+		for _, c := range cases {
+			if !seen[c.method] {
+				seen[c.method] = true
+				selected = append(selected, c)
+			}
+		}
+	default:
+		parsed, err := strconv.Atoi(s)
+		require.NoError(t, err)
+
+		selected = cases[:min(parsed, len(cases))]
+	}
+
+	t.Logf("running %d of %d cases, %s=%d", len(selected), len(cases), crashSeedEnv, seed)
+
+	for _, c := range selected {
+		t.Run(c.name(), func(t *testing.T) {
+			plan := fault.NewPlan()
+			c.inject(plan)
+
+			restarts := newCrashFixture(t).run(t, plan)
+
+			injected := 0
+			for _, call := range plan.Calls() {
+				if call.Injected {
+					injected++
+				}
+			}
+
+			require.Equal(t, 1, injected, "the fault never fired")
+			require.Equal(t, strings.Contains(c.mode, "crash"), restarts == 1, "restarts: %d", restarts)
+		})
 	}
 }

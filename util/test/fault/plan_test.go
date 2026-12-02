@@ -85,7 +85,7 @@ func TestProbabilityIsReproducibleFromItsSeed(t *testing.T) {
 	require.Contains(t, first, false)
 }
 
-func TestFailAndApplyThenFail(t *testing.T) {
+func TestFailAndCrashActions(t *testing.T) {
 	innerErr := errors.NewProcessingError("inner store failed")
 
 	tests := []struct {
@@ -93,13 +93,16 @@ func TestFailAndApplyThenFail(t *testing.T) {
 		configure func(outer, inner *fault.Plan)
 		wantErr   error
 		landed    bool
+		crashes   bool
 	}{
-		{"fail does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Fail(errInjected) }, errInjected, false},
-		{"apply then fail applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenFail(errInjected) }, errInjected, true},
+		{"fail does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Fail(errInjected) }, errInjected, false, false},
+		{"apply then fail applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenFail(errInjected) }, errInjected, true, false},
 		{"apply then fail keeps the wrapped call's own error", func(outer, inner *fault.Plan) {
 			outer.On("Set").ApplyThenFail(errInjected)
 			inner.On("Set").Fail(innerErr)
-		}, innerErr, false},
+		}, innerErr, false, false},
+		{"crash does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Crash() }, fault.ErrCrashed, false, true},
+		{"apply then crash applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenCrash() }, fault.ErrCrashed, true, true},
 	}
 
 	for _, tt := range tests {
@@ -117,6 +120,27 @@ func TestFailAndApplyThenFail(t *testing.T) {
 			exists, err := store.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
 			require.NoError(t, err)
 			require.Equal(t, tt.landed, exists)
+
+			select {
+			case <-outer.Crashed():
+				require.True(t, tt.crashes, "the plan crashed")
+			default:
+				require.False(t, tt.crashes, "the plan did not crash")
+			}
+
+			if !tt.crashes {
+				return
+			}
+
+			// After a crash no later call reaches the store, whatever method it is.
+			err = s.Set(context.Background(), key("c"), fileformat.FileTypeSubtree, []byte("C"))
+			require.ErrorIs(t, err, fault.ErrCrashed)
+			_, err = s.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
+			require.ErrorIs(t, err, fault.ErrCrashed)
+
+			exists, err = store.Exists(context.Background(), key("c"), fileformat.FileTypeSubtree)
+			require.NoError(t, err)
+			require.False(t, exists, "a call after the crash reached the store")
 		})
 	}
 }
