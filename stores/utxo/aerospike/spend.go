@@ -1691,7 +1691,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
-	setParentLanePositions(res, batchByKey, batch)
+	setParentLanePositions(res, batchByKey, batch, s.laneParentReplies.Load(), s.onMasterRecord)
 
 	if res.Signal != "" {
 		s.handleSpendSignal(ctx, res, txID, thisBlockHeight)
@@ -1720,16 +1720,23 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 
 // setParentLanePositions gives each spend of one record that carried the spender's lane position
 // the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
-// in the same batch that carried none asked for none and gets none. It runs before any of the items
-// is completed, so the spender reads it once its spend is answered.
-func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
-	if !res.HasLanePosition {
-		return
-	}
-
+// in the same batch that carried none asked for none and gets none. When the reply carries none
+// from a server that reports positions (replies), a spend of a master record learns that the record
+// holds none (ParentHasNoLanePosition); a page written before pages carried the position cannot say.
+// It runs before any of the items is completed, so the spender reads it once its spend is answered.
+func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend, replies bool,
+	onMaster func(vout uint32) bool) {
 	for _, item := range batchByKey {
-		if b := batch[item["idx"].(int)]; b.lanePos != lane.None {
+		b := batch[item["idx"].(int)]
+		if b.lanePos == lane.None {
+			continue
+		}
+
+		switch {
+		case res.HasLanePosition:
 			b.spend.ParentLanePosition = res.LanePosition
+		case replies && onMaster(b.spend.Vout):
+			b.spend.ParentHasNoLanePosition = true
 		}
 	}
 }

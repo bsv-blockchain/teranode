@@ -390,30 +390,28 @@ func (s *Store) countLaneCheckpointSpends(n int) {
 }
 
 // countLaneParentPositions counts, for the spends of one successful spend call, whether each answer
-// carried the spent record's own lane position, and why not. The Lua and native routes report it
-// only when the spend carried the spender's position (carriedPosition) and the start-up probe found
-// the server reporting it; the expression operate reads it itself. Of the rest, an output past the
-// first utxoBatchSize lives on a page record, which holds no position when it was written before
-// page records carried one. The rest are records that hold none, and each such spend is marked
-// ParentHasNoLanePosition.
+// carried the spent record's own lane position, and why not. A spend the route that answered it
+// marked ParentHasNoLanePosition counts as a record that holds none. Of the rest, the Lua and native
+// routes report it only when the spend carried the spender's position (carriedPosition) and the
+// start-up probe found the server reporting it, and an output past the first utxoBatchSize lives on
+// a page record, which holds no position when it was written before page records carried one.
 func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition bool) {
 	var reported, page, unasked, server, record int
-
-	expression := s.useExpressionSpend()
 
 	for _, sp := range spends {
 		switch {
 		case sp.ParentLanePosition != lane.None:
 			reported++
-		case !expression && !carriedPosition:
+		case sp.ParentHasNoLanePosition:
+			record++
+		case !carriedPosition:
 			unasked++
-		case !expression && !s.laneParentReplies.Load():
+		case !s.laneParentReplies.Load():
 			server++
-		case s.utxoBatchSize > 0 && int(sp.Vout) >= s.utxoBatchSize:
+		case !s.onMasterRecord(sp.Vout):
 			page++
 		default:
-			sp.ParentHasNoLanePosition = true
-			record++
+			server++
 		}
 	}
 
@@ -422,6 +420,12 @@ func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition b
 	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionUnasked, unasked)
 	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionServer, server)
 	utxo.CountLaneSpendParentPositions(laneStoreName, utxo.LaneParentPositionRecord, record)
+}
+
+// onMasterRecord reports whether output vout lives on the transaction's master record rather than
+// on a page record.
+func (s *Store) onMasterRecord(vout uint32) bool {
+	return s.utxoBatchSize <= 0 || int(vout) < s.utxoBatchSize
 }
 
 // laneStoreName labels this store's lane position counters.

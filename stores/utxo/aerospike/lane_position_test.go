@@ -1104,7 +1104,7 @@ func TestExpressionSpendAnswersTheParentsLanePosition(t *testing.T) {
 	tSettings.Aerospike.EnableSpendFilterExpressions = true
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
-	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
 
 	parentPosition := lane.Pack(201, 8_000)
@@ -1113,8 +1113,30 @@ func TestExpressionSpendAnswersTheParentsLanePosition(t *testing.T) {
 	_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(parentPosition))
 	require.NoError(t, err)
 
-	spends, err := store.Spend(ctx, laneChild(t, parent, 0), 101)
+	child := laneChild(t, parent, 0)
+
+	spends, err := store.Spend(ctx, child, 101)
 	require.NoError(t, err)
 	require.Len(t, spends, 1)
 	require.Equal(t, parentPosition, spends[0].ParentLanePosition)
+
+	// A repeat is filtered out of the expression and answered by Lua, which reports nothing for a
+	// spend that carried no position: that says nothing about the parent's record.
+	spends, err = store.Spend(ctx, child, 101)
+	require.NoError(t, err)
+	require.Len(t, spends, 1)
+	require.False(t, spends[0].ParentHasNoLanePosition, "the parent holds a position")
+
+	// On the expression itself, a master record without a position answers that it holds none.
+	bare := laneParent(t, 22, 1)
+	_, err = store.Create(ctx, bare, 100)
+	require.NoError(t, err)
+
+	bareKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(bare.TxIDChainHash(), 0))
+	require.NoError(t, err)
+	require.NoError(t, client.PutBins(nil, bareKey, aerospike.NewBin(fields.LanePosition.String(), nil)))
+
+	spends, err = store.Spend(ctx, laneChild(t, bare, 0), 101)
+	require.NoError(t, err)
+	require.True(t, spends[0].ParentHasNoLanePosition)
 }

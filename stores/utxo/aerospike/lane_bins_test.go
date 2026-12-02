@@ -132,18 +132,20 @@ func TestCountLaneParentPositionsReasons(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		carried, reply bool
+		noPosition     bool
 		want           string
 	}{
 		{name: "no spender position sent", carried: false, reply: true, want: utxo.LaneParentPositionUnasked},
 		{name: "a server that does not report it", carried: true, reply: false, want: utxo.LaneParentPositionServer},
 		{name: "a page that answered none", carried: true, reply: true, want: utxo.LaneParentPositionPage},
+		{name: "a record that holds none", carried: true, reply: true, noPosition: true, want: utxo.LaneParentPositionRecord},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Store{settings: tSettings, utxoBatchSize: 128}
 			s.laneParentReplies.Store(tc.reply)
 
 			before := laneParentReasonCount(t, tc.want)
-			s.countLaneParentPositions([]*utxo.Spend{{Vout: pageVout}}, tc.carried)
+			s.countLaneParentPositions([]*utxo.Spend{{Vout: pageVout, ParentHasNoLanePosition: tc.noPosition}}, tc.carried)
 			require.InDelta(t, 1, laneParentReasonCount(t, tc.want)-before, 0)
 		})
 	}

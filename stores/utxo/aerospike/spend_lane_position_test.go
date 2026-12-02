@@ -92,14 +92,34 @@ func TestParentLanePositionsBinFitsTheDefaultBound(t *testing.T) {
 }
 
 // Spends of one record batched together share one reply; only a spend that carried the spender's
-// position asked for the record's, so only it gets it.
+// position asked for the record's. A reply without one says the record holds none only from a
+// server that reports positions, and only for a master record.
 func TestSetParentLanePositionsOnlyForSpendsThatAsked(t *testing.T) {
-	asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
-	batch := []*batchSpend{asked, quiet}
-	byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
+	master := func(uint32) bool { return true }
 
-	setParentLanePositions(&LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, byKey, batch)
+	for _, tc := range []struct {
+		name     string
+		reply    *LuaMapResponse
+		replies  bool
+		onMaster func(uint32) bool
+		position uint64
+		none     bool
+	}{
+		{name: "a reply with the position", reply: &LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, replies: true, onMaster: master, position: lane.Pack(7, 7)},
+		{name: "none from a server that reports", reply: &LuaMapResponse{}, replies: true, onMaster: master, none: true},
+		{name: "none from a server that does not report", reply: &LuaMapResponse{}, onMaster: master},
+		{name: "none from a page", reply: &LuaMapResponse{}, replies: true, onMaster: func(uint32) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
+			byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
 
-	require.Equal(t, lane.Pack(7, 7), asked.spend.ParentLanePosition)
-	require.Equal(t, lane.None, quiet.spend.ParentLanePosition)
+			setParentLanePositions(tc.reply, byKey, []*batchSpend{asked, quiet}, tc.replies, tc.onMaster)
+
+			require.Equal(t, tc.position, asked.spend.ParentLanePosition)
+			require.Equal(t, tc.none, asked.spend.ParentHasNoLanePosition)
+			require.Equal(t, lane.None, quiet.spend.ParentLanePosition, "a spend that asked nothing learns nothing")
+			require.False(t, quiet.spend.ParentHasNoLanePosition)
+		})
+	}
 }
