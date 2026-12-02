@@ -568,9 +568,14 @@ func (s *Service) partitionWorker(
 	chunkGroup := &errgroup.Group{}
 	util.SafeSetLimit(s.logger, chunkGroup, s.chunkGroupLimit)
 
+	// At shadow the lane rule judges this worker's chunks on a goroutine of its own, so no delete
+	// batch waits on it; the pass ends once it has judged them.
+	judger := s.newLaneJudger()
+	defer judger.close()
+
 	submitChunk := func(chunkToProcess []*aerospike.Result) {
 		chunkGroup.Go(func() error {
-			processed, skipped, err := s.processRecordChunk(ctx, blockHeight, chunkToProcess)
+			processed, skipped, err := s.processRecordChunkWith(ctx, blockHeight, chunkToProcess, judger)
 			if err != nil {
 				return err
 			}
@@ -843,9 +848,15 @@ func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr st
 	return s.PruneWithPartitions(ctx, blockHeight, blockHashStr, numWorkers)
 }
 
-// processRecordChunk processes a chunk of parent records with batched child verification
-// Returns: (processedCount, skippedCount, error)
+// processRecordChunk processes a chunk of parent records with batched child verification, judging
+// the lane rule inline. Returns: (processedCount, skippedCount, error)
 func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result) (int, int, error) {
+	return s.processRecordChunkWith(ctx, blockHeight, chunk, nil)
+}
+
+// processRecordChunkWith is processRecordChunk handing the lane rule's judging to judger, inline when
+// judger is nil.
+func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result, judger *laneJudger) (int, int, error) {
 	if len(chunk) == 0 {
 		return 0, 0, nil
 	}
@@ -860,7 +871,7 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 	s.clearUnminedDAH(ctx, clears)
 
 	if len(chunk) == 0 {
-		lanes.run()
+		judger.judge(lanes)
 
 		return 0, 0, nil
 	}
@@ -1069,7 +1080,7 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 		return 0, 0, err
 	}
 
-	lanes.run()
+	judger.judge(lanes)
 
 	// Report record-level errors once per chunk (avoid log flooding)
 	if recordErrorCount > 0 {

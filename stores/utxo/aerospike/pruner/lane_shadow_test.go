@@ -1153,6 +1153,79 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 	lanes.abandon()
 }
 
+// TestLaneJudgerJudgesOffTheDeletePath: with a judger, a chunk returns once its delete batch is sent,
+// before it is judged; a chunk handed to a full or closed judger counts unjudged behind.
+func TestLaneJudgerJudgesOffTheDeletePath(t *testing.T) {
+	svc := laneShadowTestService(t)
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		for _, r := range records {
+			br := r.BatchRec()
+			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
+				fields.SpentUtxos.String():            1,
+				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
+			}}
+		}
+
+		return nil
+	}
+
+	shallow := func() float64 {
+		return laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+	}
+	behind := func() float64 {
+		return laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "behind"})
+	}
+
+	// A judger whose goroutine has not started, holding one chunk.
+	judger := &laneJudger{chunks: make(chan *laneShadow, 1), done: make(chan struct{})}
+	judged, missed := shallow(), behind()
+
+	for range 2 {
+		processed, _, err := svc.processRecordChunkWith(context.Background(), 1000, pagedMasterChunk(t, svc), judger)
+		require.NoError(t, err)
+		require.Equal(t, 1, processed)
+	}
+
+	require.Equal(t, judged, shallow(), "nothing judged on the delete path")
+	require.Equal(t, missed+1, behind(), "the chunk the full queue could not take")
+
+	(<-judger.chunks).run()
+	require.Equal(t, judged+1, shallow(), "the queued chunk is judged by the judger")
+
+	close(judger.done)
+	judger.close()
+
+	_, _, err := svc.processRecordChunkWith(context.Background(), 1000, pagedMasterChunk(t, svc), judger)
+	require.NoError(t, err)
+	require.Equal(t, missed+2, behind(), "a closed judger takes nothing")
+
+	// A started judger judges what it was handed before close returns, here a chunk with nothing to
+	// delete, whose slow page read the judger makes itself.
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		time.Sleep(100 * time.Millisecond)
+
+		for _, r := range records {
+			br := r.BatchRec()
+			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
+				fields.SpentUtxos.String():            1,
+				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
+			}}
+		}
+
+		return nil
+	}
+
+	unmined := pagedMasterChunk(t, svc)
+	unmined[0].Record.Bins[svc.fieldUnminedSince] = 3
+	todayKeeps := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+
+	judger = svc.newLaneJudger()
+	_, _, err = svc.processRecordChunkWith(context.Background(), 1000, unmined, judger)
+	require.NoError(t, err)
+	judger.close()
+	require.Equal(t, todayKeeps+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
+}
+
 // TestLaneShadowCountsAFailedDeleteBatchUnjudged: a chunk whose delete batch fails is not judged.
 func TestLaneShadowCountsAFailedDeleteBatchUnjudged(t *testing.T) {
 	svc := laneShadowTestService(t)

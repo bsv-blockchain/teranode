@@ -3,6 +3,7 @@ package pruner
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,7 +20,8 @@ import (
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
 // defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
-// records after that delete batch. The batch waits only for a paged parent's pages, read before it
+// records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
+// delete batch waits on the judging. The batch waits only for a paged parent's pages, read before it
 // within lanePageReadTimeout, since the batch deletes them with their master. Nothing acts on the
 // lane rule's answer; it is counted beside today's decision.
 //
@@ -31,11 +33,11 @@ import (
 // (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
 // judged again.
 //
-// So a long pass stops adding judging between its deletes, the budget laneJudgePassBudget runs from
-// the pass's start. readPages, once the index is ready, checks it before it builds the page read and
-// skips the read if it is spent. run checks it before judging and, if it is spent, counts the chunk's
-// records unjudged budget, whatever became of the page read. A chunk past run's check finishes. The budget bounds when judging may start, not its CPU: chunks judged at once
-// each spend their own.
+// So a long pass stops spending CPU on judging, the budget laneJudgePassBudget runs from the pass's
+// start. readPages, once the index is ready, checks it before it builds the page read and skips the
+// read if it is spent. run checks it before judging and, if it is spent, counts the chunk's records
+// unjudged budget, whatever became of the page read. A chunk past run's check finishes. The budget
+// bounds when judging may start, not its CPU: each worker's judger spends its own.
 //
 // A page today deletes whose master the chunk does not hold is
 // counted unjudged page_without_master; a page's key hashes apart from its master's, so the master is
@@ -110,6 +112,82 @@ func (l *laneShadow) overBudget() bool {
 	}
 
 	return true
+}
+
+// laneJudgerQueue is how many chunks a partition worker's judger holds; a chunk handed to a full
+// queue is counted unjudged behind rather than wait.
+const laneJudgerQueue = 8
+
+// laneJudger judges a partition worker's chunks after their delete batches on a goroutine of its own,
+// so judging one chunk never holds the worker's next delete batch.
+type laneJudger struct {
+	mu     sync.Mutex
+	closed bool
+	chunks chan *laneShadow
+	done   chan struct{}
+}
+
+// newLaneJudger starts a partition worker's judger, nil at off.
+func (s *Service) newLaneJudger() *laneJudger {
+	if lanereader.Current() == nil {
+		return nil
+	}
+
+	j := &laneJudger{chunks: make(chan *laneShadow, laneJudgerQueue), done: make(chan struct{})}
+
+	go func() {
+		defer close(j.done)
+
+		for l := range j.chunks {
+			l.run()
+		}
+	}()
+
+	return j
+}
+
+// judge judges l: on the judger's goroutine, inline with no judger, or not at all, counted unjudged
+// behind, when the judger's queue is full or closed.
+func (j *laneJudger) judge(l *laneShadow) {
+	if l == nil {
+		return
+	}
+
+	if j == nil {
+		l.run()
+
+		return
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	if !j.closed {
+		select {
+		case j.chunks <- l:
+			return
+		default:
+		}
+	}
+
+	l.judge.Unjudged("behind", len(l.records))
+	l.judge.Done()
+}
+
+// close waits for the judger to judge every chunk handed to it.
+func (j *laneJudger) close() {
+	if j == nil {
+		return
+	}
+
+	j.mu.Lock()
+	if !j.closed {
+		j.closed = true
+		close(j.chunks)
+	}
+	j.mu.Unlock()
+
+	<-j.done
 }
 
 // abandon counts the chunk's records unjudged, for a chunk whose processing failed before or in its
