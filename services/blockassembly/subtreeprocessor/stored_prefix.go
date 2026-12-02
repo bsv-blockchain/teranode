@@ -68,6 +68,7 @@ func (stp *SubtreeProcessor) maintainStoredPrefix(now time.Time) {
 
 	if stp.storeQueue != nil {
 		stp.storeQueue.retainAnnounceFailed(keep)
+		stp.storeQueue.retainAnnouncements(keep)
 	}
 
 	if stp.storeQueue != nil {

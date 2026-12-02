@@ -16,10 +16,14 @@ import (
 // longer in the queue is looked up in the stored set, which a settled store fills; one that was
 // never sent, or was dropped, is sent now, once. With a deadline the wait is for each request's
 // typed result and a store that did not finish within it, failed, or left the meta unwritten fails
-// the reorg; without one the wait is for ErrChan, as it always was, which a failed write answers
-// with nil, and a store never fails the reorg. A request dropped while the reorg waits for it is sent
-// again, once. Only the first wait subtrees are waited for (reorgAwaitedSubtrees): the others are
-// already queued, and announceChainedSubtrees sees to the ones that are not.
+// the reorg; without one the wait is for ErrChan, as it always was. A failed subtree write sent to
+// retry answers it with nil. A failed retention update or serialization error on the first attempt
+// fails the reorg only if the reorg still finds the request in the queue: a worker settles it, which
+// removes it and marks its root failed, before it answers ErrChan, and a reorg that looks after that
+// continues to the marks, as for a write sent to retry (the watcher sends the root again). A request
+// dropped while the reorg waits for it is sent again, once. Only the first wait subtrees are waited
+// for (reorgAwaitedSubtrees): the others are already queued, and announceChainedSubtrees sees to the
+// ones that are not.
 func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller string, wait int, deadline time.Duration) error {
 	q := stp.storeQueue
 	waits := make([]*storeItem, min(wait, len(stp.chainedSubtrees)))
@@ -53,7 +57,7 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 			return errors.NewStorageError("[%s] subtree %d was not stored", caller, i)
 		}
 
-		waits[i] = stp.sendForAwait(st)
+		waits[i] = stp.sendForAwait(st, q.Push)
 	}
 
 	for i, it := range waits {
@@ -81,7 +85,7 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 
 			resent = true
 
-			it = stp.sendForAwait(stp.chainedSubtrees[i])
+			it = stp.sendForAwait(stp.chainedSubtrees[i], q.Push)
 		}
 	}
 
@@ -90,8 +94,8 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 
 // sendForAwait sends st to the store, silently, for a reorg that waits for it, and returns the
 // request it sent: a lookup after the send could miss a request a worker already settled.
-func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree) *storeItem {
-	return stp.storeQueue.Push(NewSubtreeRequest{
+func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewSubtreeRequest) *storeItem) *storeItem {
+	return push(NewSubtreeRequest{
 		Subtree:           st,
 		ParentTxMap:       stp.currentTxMap,
 		superseded:        stp.supersedeToken(),

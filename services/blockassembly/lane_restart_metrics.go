@@ -25,7 +25,6 @@ const (
 	laneLastReadRecords          = "read_records"
 	laneLastReadBytes            = "read_bytes"
 	laneLastReadSeconds          = "read_seconds"
-	laneLastMarginRecords        = "margin_records"
 	laneLastExternalRecords      = "external_records"
 	laneLastTodayReadRecords     = "today_read_records"
 	laneLastTodayKept            = "today_kept"
@@ -115,13 +114,6 @@ func publishLaneRestart(res laneRestartResult) {
 		laneLastCapBlocks:            float64(res.capBlocks),
 		laneLastCapBlocksWithoutRows: float64(res.capBlocksWithoutRows),
 		laneLastSampleRate:           float64(res.sampleRate),
-	}
-
-	// A store that cannot tell which records the margin added (Aerospike) has no margin count.
-	if res.stats.MarginKnown {
-		last[laneLastMarginRecords] = float64(res.stats.MarginRecords)
-	} else {
-		prometheusLaneRestartLast.DeleteLabelValues(laneLastMarginRecords)
 	}
 
 	// With nothing read by today's reload there is no ratio; the raw counts above stand.

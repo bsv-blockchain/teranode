@@ -233,29 +233,68 @@ func TestSubtreeStoreResult_BothWritesFailOnce_OneResultAndOneAnnouncement(t *te
 	p.requireAnnounced(t, subtree.RootHash())
 }
 
+// A write that fails until the retries run out fails the store, counted once whichever parts failed.
 func TestSubtreeStoreResult_SetAlwaysFails_FailedAfterExhaustionAndCounted(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 4)
+	tests := []struct {
+		name        string
+		failSubtree bool
+		failMeta    bool
+		wantSubtree bool
+		wantMeta    bool
+	}{
+		{name: "subtree write", failSubtree: true, wantMeta: true},
+		{name: "meta write", failMeta: true, wantSubtree: true},
+		{name: "both writes, counted once", failSubtree: true, failMeta: true},
+	}
 
-	fault := blobfault.New(store)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: blobfault.Always})
-	server.subtreeStore = fault
-	setForTest(t, &subtreeRetryLimit, 2)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 4)
 
-	initPrometheusMetrics()
+			fault := blobfault.New(store)
 
-	before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+			if tc.failSubtree {
+				fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: blobfault.Always})
+			}
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, false))
+			if tc.failMeta {
+				fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: blobfault.Always})
+			}
 
-	require.Error(t, result.Err)
-	require.False(t, result.OK())
-	require.False(t, result.SubtreeStored)
-	require.False(t, result.Cancelled)
-	require.Equal(t, subtreeRetryLimit+3, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "the first try and every retry")
-	require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
-	p.requireNoAnnouncement(t)
+			server.subtreeStore = fault
+			setForTest(t, &subtreeRetryLimit, 2)
+
+			initPrometheusMetrics()
+
+			before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.Error(t, result.Err)
+			require.False(t, result.OK())
+			require.Equal(t, tc.wantSubtree, result.SubtreeStored)
+			require.Equal(t, tc.wantMeta, result.MetaStored)
+			require.False(t, result.Cancelled)
+
+			if tc.failSubtree {
+				require.Equal(t, subtreeRetryLimit+3, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtree), "the first try and every retry")
+			}
+
+			if tc.failMeta {
+				require.Equal(t, subtreeRetryLimit+3, fault.SetCalls(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta), "the first try and every retry")
+			}
+
+			require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+
+			if tc.wantSubtree {
+				p.requireAnnounced(t, subtree.RootHash())
+			} else {
+				p.requireNoAnnouncement(t)
+			}
+		})
+	}
 }
 
 // A refused lane bitmaps write holds the subtree file back, as a failed subtree write does: the
@@ -624,16 +663,17 @@ func TestSubtreeStoreResult_ParentNotFound_FailsAtOnceWithoutARetry(t *testing.T
 	require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
 }
 
-// landsThenFails writes the subtree and reports the first write as failed, as a write that
+// landsThenFails writes a file and reports the first write of failType as failed, as a write that
 // completed after its caller was told it failed.
 type landsThenFails struct {
 	*blobfault.Store
 
-	once sync.Once
+	failType fileformat.FileType
+	once     sync.Once
 }
 
 func (s *landsThenFails) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
-	if fileType != fileformat.FileTypeSubtree {
+	if fileType != s.failType {
 		return s.Store.Set(ctx, key, fileType, value, opts...)
 	}
 
@@ -649,18 +689,106 @@ func (s *landsThenFails) Set(ctx context.Context, key []byte, fileType fileforma
 	return err
 }
 
-func TestSubtreeStoreResult_RetryFindsTheSubtreeAlreadyStored_ReportsExistedAndStaysSilent(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 16)
+// A retry that finds its file already stored settles it as stored: a subtree reports ExistedAlready and
+// stays silent, a meta is stored.
+func TestSubtreeStoreResult_RetryFindsTheFileAlreadyStored_SettlesItAsStored(t *testing.T) {
+	tests := []struct {
+		name          string
+		failType      fileformat.FileType
+		wantExisted   bool
+		wantAnnounced bool
+	}{
+		{name: "subtree reports existed and stays silent", failType: fileformat.FileTypeSubtree, wantExisted: true},
+		{name: "meta is stored", failType: fileformat.FileTypeSubtreeMeta, wantAnnounced: true},
+	}
 
-	server.subtreeStore = &landsThenFails{Store: blobfault.New(store)}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 16+100*i)
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, false))
+			server.subtreeStore = &landsThenFails{Store: blobfault.New(store), failType: tc.failType}
 
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, result.ExistedAlready)
-	p.requireNoAnnouncement(t)
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.True(t, result.OK(), "%+v", result)
+			require.Equal(t, tc.wantExisted, result.ExistedAlready)
+
+			if tc.wantAnnounced {
+				p.requireAnnounced(t, subtree.RootHash())
+			} else {
+				p.requireNoAnnouncement(t)
+			}
+		})
+	}
+}
+
+// outcomeWithResult is an outcome of a request with a subtree part and a meta part, and its result channel.
+func outcomeWithResult() (*subtreeStoreOutcome, chan subtreeprocessor.StoreResult) {
+	result := make(chan subtreeprocessor.StoreResult, 4)
+
+	return newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Result: result}, true, nil), result
+}
+
+// A request is counted failed once however many parts fail, and a part settled after the result was
+// posted changes nothing.
+func TestSubtreeStoreOutcome_FailureCountedOncePerRequestAndNothingSettlesAfterTheResult(t *testing.T) {
+	initPrometheusMetrics()
+
+	first, second := errors.NewStorageError("first"), errors.NewStorageError("second")
+
+	tests := []struct {
+		name    string
+		settle  func(o *subtreeStoreOutcome)
+		wantErr error
+		wantNew float64
+	}{
+		{name: "two failed parts", settle: func(o *subtreeStoreOutcome) { o.fail(first); o.fail(second) }, wantErr: first, wantNew: 1},
+		{name: "abort fails every open part", settle: func(o *subtreeStoreOutcome) { o.abort(first) }, wantErr: first, wantNew: 1},
+		{name: "a failure after both parts settled", settle: func(o *subtreeStoreOutcome) { o.subtreeStored(false); o.metaStored(); o.fail(first) }, wantNew: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, result := outcomeWithResult()
+			before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+			tc.settle(outcome)
+
+			require.Len(t, result, 1, "the result is posted once")
+
+			r := <-result
+
+			require.Equal(t, tc.wantErr == nil, r.OK(), "%+v", r)
+			require.Equal(t, tc.wantErr, r.Err)
+			require.Equal(t, before+tc.wantNew, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+		})
+	}
+}
+
+// Shutdown during a retry's backoff settles the part as cancelled instead of leaving the result open.
+func TestSubtreeStoreResult_ShutdownDuringRetryBackoff_Cancelled(t *testing.T) {
+	server, _, _, _ := setup(t)
+	setForTest(t, &subtreeRetryBackoffUnit, time.Hour)
+
+	outcome, resultChan := outcomeWithResult()
+	outcome.subtreeStored(false)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	retryChan := make(chan *subtreeRetrySend, 1)
+	entry := &subtreeRetrySend{subtreeMetaBytes: []byte{1}, outcome: outcome, lastErr: errors.NewStorageError("write failed")}
+
+	server.handleRetryLogic(ctx, entry, retryChan, "subtree meta")
+	cancel()
+
+	result := awaitResult(t, resultChan)
+
+	require.True(t, result.Cancelled, "%+v", result)
+	require.Error(t, result.Err)
+	require.Empty(t, retryChan, "a cancelled entry is not queued again")
 }
 
 // A reset clears the tx map that the store requests of the state it retires were built from. A meta
