@@ -415,16 +415,18 @@ A breaker MUST always be able to return to closed.
 
 ### Quick Validation Contract (`BV-QUICK-NNN`)
 
-**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition):
+**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition, and the unfinished case below does not need it):
 
-- `blockvalidation_catchup_allow_quick_validation` is `true`;
+- `blockvalidation_catchup_allow_quick_validation` is `true`, except in the unfinished case below;
 - fork depth is 0;
 - at least one checkpoint was hash-matched against the fetched header run in this catchup;
 - the block's height is ≤ the highest checkpoint height matched in this catchup.
 
-**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
+The unfinished case: with the setting `false`, catchup still matches the checkpoints, and a block whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL then be finished by quick validation when the other three conditions hold. If Block Assembly is not ready for it, the refusal SHALL be returned and the block retried; it MUST NOT fall back to full validation as BV-QUICK-002 allows for other blocks.
 
-**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions):
+**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account, except when the block's ID reservation is held: the store then refuses full validation, and the catchup SHALL end with that refusal as a LOCAL error and retry the block. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
+
+**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions; BV-QUICK-004a is the one other exception):
 
 - `blockvalidation_legacy_unified_below_checkpoint` is `true`;
 - `blockvalidation_outpoint_only_below_checkpoint` is `true`;
@@ -434,6 +436,8 @@ A breaker MUST always be able to return to closed.
 - `header_proven` is `true`.
 
 **BV-QUICK-004.** A legacy block that meets every condition of BV-QUICK-003 except `header_proven` MUST take full validation, except on the netted route, where it MUST be refused with a LOCAL `ERR_SERVICE_ERROR` (retry once the header proof arrives) and never fully validated (BV-QUICK-032).
+
+**BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting and store conditions of BV-QUICK-003 say. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
 
 **BV-QUICK-005.** A legacy block meeting the setting, store and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
 
@@ -453,9 +457,9 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-013.** In outpoint-only mode, quick validation SHALL skip parent-output reads and fee computation, and SHALL record subtree fees as 0. Outpoint-only creates and spends MUST be refused above the highest hardcoded checkpoint.
 
-**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked and unlocked only after the block has been added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
+**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked, and unlocked after every record of the block is written and before the block is added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
 
-**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked even if the process stops between adding the block and unlocking its outputs.
+**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked, and the block stored, even if the process stops between unlocking its outputs and adding the block.
 
 **BV-QUICK-016.** A transaction's spends MUST NOT be issued before the creation of every in-block parent has been committed.
 
@@ -463,7 +467,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-018.** A UTXO-store call already started MUST NOT be abandoned mid-call because of a sibling failure or shutdown. No new store call may start after cancellation.
 
-**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height, and nothing is created twice. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: swept after an hour without a commit (`sweepStaleReservations`), or cleared on a rewind and then refused because the ID is not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184). The retry then restamps every existing transaction with the new ID. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
+**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height as on the longest chain, which clears an unmined mark full validation left on them, and nothing is created twice. A skipped record with no spendable outputs (BV-QUICK-023) is restamped only in a batch that found a listed record already written. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps the existing transactions with the new ID, as above. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
 
 **BV-QUICK-020.** A quick-validated block SHALL be added to the Blockchain store with `subtrees_set` and `mined_set` true and its assigned ID in a single insert. It MUST NOT emit a separate `BlockSubtreesSet` notification.
 
@@ -471,7 +475,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-022.** Quick validation SHALL write each subtree file with delete-at-height = block height + the subtree retention, and MUST NOT write subtree-meta files.
 
-**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent.
+**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent. When a batch finds records already written, a skipped transaction that has a record, which full validation writes, SHALL be restamped as BV-QUICK-019 says.
 
 **BV-QUICK-024.** The service MUST refuse to start when `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true` and the node runs the Block Persister, because the Block Persister reads transactions back from the UTXO store.
 
@@ -950,7 +954,7 @@ stateDiagram-v2
 
 **AC-BV-QUICK-009.1.** Given a quick-route body whose merkle root does not match, then no block ID MUST be assigned and no UTXO record MUST be created or spent.
 
-**AC-BV-QUICK-015.1.** Given the process stops after AddBlock and before unlock for a quick-validated block, then after restart every output the block created MUST be unlocked.
+**AC-BV-QUICK-015.1.** Given the process stops after the unlock and before AddBlock for a quick-validated block, then after restart quick validation MUST store the block and every output it created MUST be unlocked.
 
 **AC-BV-QUICK-017.1.** Given the UTXO store returns a retryable error on the chained create wave, then the create MUST be retried before the block fails.
 
@@ -1159,6 +1163,7 @@ flowchart TD
 - `unified_route_server_test.go`, `Server_unified_route_test.go`, `checkpoint_boundary_test.go` (`TestOperatorOverrideFence`): BV-QUICK-003 through BV-QUICK-006
 - `quick_validate_prebind_test.go`, `quick_validate_list_test.go` (`TestBatchList_ReplayStampsAndCreatesNothingTwice`, `TestBatchList_CancelStopsTheBackoff`, `TestBatchList_CallBoundExpiryIsARetryNotAVerdict`): BV-QUICK-009, BV-QUICK-019, BV-QUICK-018
 - `TestCheckSecretMiningWorkGating`, `TestQuickValidationBoundToActuallyVerifiedCheckpoint`: BV-CATCHUP-012, BV-QUICK-001
+- `TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff`, `TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock`: BV-QUICK-001 with the setting off
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
 
@@ -1328,6 +1333,7 @@ After 3 failed `RUN` attempts the node stays in `CATCHINGBLOCKS` (`catchup.go` ~
 *Affects:* BV-QUICK-015.
 A crash between AddBlock and unlock leaves the block's outputs locked, and the block is then known, so the unlock is never re-run. Block Assembly's startup unlock covers only unmined transactions. Not verified end-to-end.
 *Work required:* unlock in a sweep, or make the unlock part of the block's commit record.
+*Resolved:* by bsv-blockchain/teranode#2372, which unlocks before AddBlock; the block's id reservation then holds it for quick validation's retry (`TestQuickValidate_KillAtEveryWrite_CatchupRecovers`). The text above describes the behaviour before the fix.
 
 **GAP-BV-031.** Chained create wave has no retry. **Resolved** by bsv-blockchain/teranode#1909.
 *Affects:* BV-QUICK-017.
@@ -1568,7 +1574,7 @@ These are unresolved design questions, distinct from Conformance Gaps.
     | BV-INGRESS-017 | Synchronous callers get `ERR_SERVICE_ERROR` when the parent is missing | Mirrors the unified-route behaviour |
     | BV-BODY-018 (second half) | Re-check the size recomputed from the loaded body against `excessiveblocksize` | Comment says the authoritative size is recomputed; nothing re-checks it |
     | BV-OPTIMISTIC-008 | Revalidate an optimistically added block after restart, before `subtrees_set` | Code documents the crash case as a known limitation only |
-    | BV-QUICK-015 | Outputs must end up unlocked after a crash between AddBlock and unlock | No recovery path found |
+    | BV-QUICK-015 | Outputs must end up unlocked after a crash between the unlock and AddBlock | Resolved by bsv-blockchain/teranode#2372 |
     | BV-QUICK-024 | Refuse to start with unspendable-skip plus Block Persister | Setting doc warns but does not require enforcement |
     | BV-CATCHUP-024 | Peer-switch numbers (30 s warm-up, 3 switches, 60 s apart) | Defaults of a monitor that production never calls |
     | BV-STARTUP-006 | Readiness fails if the invalid-block producer cannot be created | Setting doc: "must not be disabled in production" |

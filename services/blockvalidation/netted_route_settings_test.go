@@ -226,9 +226,11 @@ func TestNettedRoute_CatchupQuickValidatesWithTheSettingOff(t *testing.T) {
 	c := newCtx()
 	require.NoError(t, u.verifyCheckpointsInHeaderChain(c))
 	require.True(t, c.useQuickValidation, "a netting store quick validates with the setting off")
+	require.False(t, c.provenWithQuickValidationOff)
 
 	u.utxoStore = bv.utxoStore.(nettingRecorder).applyRecorder
 	c = newCtx()
 	require.NoError(t, u.verifyCheckpointsInHeaderChain(c))
 	require.False(t, c.useQuickValidation, "a store that does not net follows the setting")
+	require.True(t, c.provenWithQuickValidationOff, "the checkpoint is still proven, so a started quick validation can be finished")
 }
