@@ -1123,13 +1123,13 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 	svc := laneShadowTestService(t)
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return nil }
 
-	seconds := laneMetric(t, "teranode_lane_pruner_judge_seconds_total", map[string]string{"store": lanereader.PruneStoreAerospike})
-
 	lanes := svc.newLaneShadow(pagedMasterChunk(t, svc))
-	lanes.readPages()
-	lanes.abandon()
+	before := lanes.judge.Elapsed()
 
-	require.Greater(t, laneMetric(t, "teranode_lane_pruner_judge_seconds_total", map[string]string{"store": lanereader.PruneStoreAerospike}), seconds)
+	lanes.readPages()
+
+	require.Greater(t, lanes.judge.Elapsed(), before)
+	lanes.abandon()
 }
 
 // TestLaneShadowCountsAFailedDeleteBatchUnjudged: a chunk whose delete batch fails is not judged.
