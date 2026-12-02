@@ -237,7 +237,8 @@ func TestAttempt(t *testing.T) {
 	// against the address: it paces retries rather than judging the peer.
 	n.Attempt(na, false)
 
-	// GetAddress hands out a copy, so ask again for the state after Attempt.
+	// GetAddress hands out a copy, so ask again for the state after Attempt. The
+	// book holds one address, so the second call returns the same one.
 	if n.GetAddress().LastAttempt().IsZero() {
 		t.Errorf("Address should have an attempt, but does not")
 	}

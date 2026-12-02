@@ -934,11 +934,12 @@ func NetAddressKey(na *wire.NetAddress) string {
 // have not been used recently and should not pick 'close' addresses
 // consecutively.
 //
-// The result is a copy of the entry, taken under a.mtx, and belongs to the
-// caller. The caller reads it after the lock is released while peer goroutines
-// go on updating the entry itself (AddAddresses, Attempt, Good), so handing out
-// the entry would race them. The copy does not follow later updates: call
-// GetAddress again for fresh state.
+// The result is a copy of the entry, taken under a.mtx. The caller reads it
+// after the lock is released while peer goroutines go on updating the entry
+// itself (AddAddresses, Attempt, Good), so handing out the entry would race
+// them. The copy shares the entry's wire.NetAddress, which the caller must not
+// change. The copy does not follow later updates, and a later call may pick a
+// different address.
 func (a *AddrManager) GetAddress() *KnownAddress {
 	// Protect concurrent access.
 	a.mtx.Lock()

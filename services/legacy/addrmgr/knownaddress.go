@@ -38,8 +38,9 @@ func (ka *KnownAddress) NetAddress() *wire.NetAddress {
 // three failures and no success.
 //
 // Like every accessor on this type it takes no lock. That is safe on what
-// GetAddress returns, which is a copy the caller owns. Entries inside the
-// manager are written under a.mtx and must only be read under it.
+// GetAddress returns, which is a copy made under a.mtx that the manager never
+// writes. Entries inside the manager are written under a.mtx and must only be
+// read under it.
 func (ka *KnownAddress) Attempts() int {
 	return ka.attempts
 }
