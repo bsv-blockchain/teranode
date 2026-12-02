@@ -519,4 +519,8 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 		Spenders: []PruneSpender{{Output: UnknownOutput, Pos: lane.None}, {Output: 3, Pos: lane.Pack(9, 41)}}})
 	require.Contains(t, log.last(), "decided by spender output 3 at lane 9 position 41")
 	require.Contains(t, log.last(), "spenders: an output with no position at lane 0 position 0 output 3 at lane 9 position 41;")
+
+	parent := &PruneCandidate{Parent: chainhash.Hash{0x42}, ParentPos: lane.Pack(9, 41)}
+	j.Judge(TodayDelete, parent)
+	require.Contains(t, log.last(), "decided by parent "+parent.Parent.String())
 }
