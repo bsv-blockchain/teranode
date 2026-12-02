@@ -416,17 +416,20 @@ func TestErrorf_CompleteCoverage(t *testing.T) {
 		go logger.Errorf("error logged as the test ends")
 		<-mockT.logging
 
-		cleaned := make(chan struct{})
+		started, cleaned := make(chan struct{}), make(chan struct{})
 
 		go func() {
+			close(started)
 			mockT.runCleanups()
 			close(cleaned)
 		}()
 
+		<-started
+
 		select {
 		case <-cleaned:
 			t.Fatal("the test's cleanup returned while Logf was still running")
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		}
 
 		close(mockT.release)

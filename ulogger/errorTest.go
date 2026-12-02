@@ -27,7 +27,7 @@ type ErrorTestLogger struct {
 }
 
 // NewErrorTestLogger returns a logger that writes errors through t.Logf. When t can register a
-// cleanup, the logger shuts down in it: a goroutine the test leaves running then cannot reach t
+// cleanup, the logger shuts down in it: a goroutine the test leaves running then cannot log to t
 // after the test ends, which the race detector reports against the testing package.
 func NewErrorTestLogger(t TestingT, cancelFn ...func()) *ErrorTestLogger {
 	l := &ErrorTestLogger{
@@ -60,8 +60,8 @@ func (l *ErrorTestLogger) SkipCancelOnFail(skip bool) {
 	l.skipCancelOnFail.Store(skip)
 }
 
-// Shutdown marks the logger as shutdown, preventing further access to testing.T. It waits for a
-// log in progress, so no use of t follows its return.
+// Shutdown marks the logger as shutdown, so Errorf and Fatalf no longer log to testing.T. It
+// waits for a log in progress, so no log reaches t after it returns.
 func (l *ErrorTestLogger) Shutdown() {
 	l.logging.Lock()
 	defer l.logging.Unlock()

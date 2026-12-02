@@ -103,6 +103,8 @@ func retainedBy(fn func() any) int64 {
 // live after GC while fn's result is held. The global heap counters would also
 // count the other goroutines in the test binary, such as the Aerospike clients
 // earlier tests leave running, which moved these bounds by about 2MB in CI.
+// Allocations made on a goroutine that fn starts are not counted; the paths
+// measured here start none.
 func heapUsedBy(fn func() any) (allocated, retained int64) {
 	checkHeapAttribution()
 
