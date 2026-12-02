@@ -533,7 +533,7 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 
 	// Channel to signal when server is ready
 	serverReady := make(chan struct{})
-	serverDone := make(chan struct{})
+	serverErr := make(chan error, 1)
 
 	// Register function for the gRPC service
 	registerFunc := func(server *grpc.Server) {
@@ -542,23 +542,20 @@ func TestStartGRPCServerWithAuth(t *testing.T) {
 	}
 
 	// Start the gRPC server in a goroutine
+	// The goroutine never touches t, which it could otherwise do after the test ends.
 	go func() {
-		defer close(serverDone)
-
-		err := StartGRPCServer(ctx, logger, tSettings, "test-auth-service", "localhost:0", registerFunc, authOptions)
-		if err != nil {
-			t.Logf("Server error: %v", err)
-		}
+		serverErr <- StartGRPCServer(ctx, logger, tSettings, "test-auth-service", "localhost:0", registerFunc, authOptions)
 	}()
 
-	// The server goroutine logs to t, so it must return before the test does, on
-	// every exit path.
 	defer func() {
 		cancel()
 		CleanupListeners(tSettings.Context)
 
 		select {
-		case <-serverDone:
+		case err := <-serverErr:
+			if err != nil {
+				t.Logf("Server error: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("Server did not stop within timeout")
 		}
@@ -606,7 +603,7 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 
 	// Channel to signal when server is ready
 	serverReady := make(chan struct{})
-	serverDone := make(chan struct{})
+	serverErr := make(chan error, 1)
 
 	// Register function for the gRPC service
 	registerFunc := func(server *grpc.Server) {
@@ -615,23 +612,20 @@ func TestStartGRPCServerWithTLS(t *testing.T) {
 	}
 
 	// Start the gRPC server in a goroutine
+	// The goroutine never touches t, which it could otherwise do after the test ends.
 	go func() {
-		defer close(serverDone)
-
-		err := StartGRPCServer(ctx, logger, tSettings, "test-tls-service", "localhost:0", registerFunc, nil)
-		if err != nil {
-			t.Logf("TLS Server error: %v", err)
-		}
+		serverErr <- StartGRPCServer(ctx, logger, tSettings, "test-tls-service", "localhost:0", registerFunc, nil)
 	}()
 
-	// The server goroutine logs to t, so it must return before the test does, on
-	// every exit path.
 	defer func() {
 		cancel()
 		CleanupListeners(tSettings.Context)
 
 		select {
-		case <-serverDone:
+		case err := <-serverErr:
+			if err != nil {
+				t.Logf("TLS Server error: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("TLS Server did not stop within timeout")
 		}
