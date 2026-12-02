@@ -96,7 +96,7 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 	genesisHash := tSettings.ChainCfgParams.GenesisHash
 	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: genesisHash}}
 
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	tSettings.BlockValidation.CatchupAllowQuickValidation = true
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = true
 	tSettings.BlockValidation.QuickValidateSkipUtxoLock = true
 
@@ -729,7 +729,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			// The route is off now, so the block takes full validation. Real subtree validation
 			// would reuse the child's stored fee of 0; the mock writes the .subtree file it would.
-			us.s.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
+			us.s.settings.BlockValidation.CatchupAllowQuickValidation = false
 
 			baseURL := "legacy"
 			if tc.baseURL != "" {

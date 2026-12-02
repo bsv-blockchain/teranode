@@ -11,9 +11,9 @@ import (
 // The netted route is the below-checkpoint write of a UTXO store that nets (utxoset). Such a store
 // writes a block below the highest hardcoded checkpoint without spend-journal rows, so that block
 // can then only be written through quick validation. The route depends on the store, the
-// checkpoint table and the height alone: blockvalidation_outpoint_only_below_checkpoint,
-// blockvalidation_legacy_unified_below_checkpoint and blockvalidation_catchup_allow_quick_validation
-// are treated as on for such a store (model.OutpointOnlyEligible, netsync's unifiedRoute and
+// checkpoint table and the height alone: blockvalidation_outpoint_only_below_checkpoint and
+// blockvalidation_catchup_allow_quick_validation are treated as on for such a store
+// (model.OutpointOnlyEligible, netsync's unifiedRoute, block validation's legacyUnifiedEligible and
 // catch-up's verifyCheckpointsInHeaderChain). Each service then reaches the same answer, even when
 // its copy of a setting differs from another service's. The one setting that can still keep a
 // block away from quick validation is refused at startup below.

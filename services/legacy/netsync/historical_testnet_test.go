@@ -32,7 +32,7 @@ import (
 // Height 547 is the one the two routes treat differently. It sits above the
 // checkpoint the run matched and below testnet's last pinned checkpoint, so
 // unifiedRoute(547) is true while the 546-header run proves nothing above 546.
-// With the route flags off it takes full validation, unproven, and no
+// With quick validation off it takes full validation, unproven, and no
 // checkpoint proof travels on that RPC: the historical difficulty calculator
 // must work with release/v0.15's stricter proof gate too. On the unified route
 // HandleConvertedBlock refuses to commit it, the retry-later shape that keeps
@@ -40,15 +40,15 @@ import (
 // production Wantable would not have asked for it before then, and this test
 // hands it over unasked to pin that refusal.
 //
-// Two subtests, the shipped default first, each over its own stack:
+// Two subtests, each over its own stack:
 //
-//   - "default-settings": both route flags false, the configuration an unmodified
-//     node runs. Every block takes ValidateBlockWithOptions, which is the route PR
+//   - "full-validation": quick validation off (blockvalidation_catchup_allow_quick_validation
+//     false, as svnode's -assumevalid=0). Every block takes ValidateBlockWithOptions, which is the route PR
 //     1732 wrote this test for: the expected-nBits rule it added lives there and
 //     nowhere on the quick route, so this subtest is the one that exercises it
 //     over real testnet headers. Ends at height 547.
-//   - "unified-below-checkpoint": both true, the configuration the Hetzner nodes
-//     soak. Heights 1 to 546 take quickValidateBlock on real testnet shapes for
+//   - "unified-below-checkpoint": quick validation on, in outpoint-only mode, the
+//     configuration the Hetzner SQL nodes soak. Heights 1 to 546 take quickValidateBlock on real testnet shapes for
 //     the first time in a test: 380 coinbase-only bodies through the zero-subtree
 //     AssignBlockID branch, then 112 blocks of two to forty-nine
 //     transactions from height 381 on, through bindSubtreeBodyToHeader over
@@ -57,7 +57,7 @@ import (
 //
 // Each committed height asserts which route block validation took, by its
 // outpoint-only blocks counter (outpointOnlyBlocks): one more on the unified
-// subtest, none on the default one. Without it both subtests passed with the
+// subtest, none on the full-validation one. Without it both subtests passed with the
 // server's unified route switched off, because a block that commits looks the
 // same in the chain on either route.
 //
@@ -77,7 +77,7 @@ import (
 // block's parent-mined wait on the default route reads that flag, and its spends
 // of this block's transactions need the stamps.
 func TestLegacyHistoricalTestnetSync(t *testing.T) {
-	t.Run("default-settings", func(t *testing.T) { runHistoricalTestnetSync(t, false) })
+	t.Run("full-validation", func(t *testing.T) { runHistoricalTestnetSync(t, false) })
 	t.Run("unified-below-checkpoint", func(t *testing.T) { runHistoricalTestnetSync(t, true) })
 }
 
@@ -94,7 +94,7 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 	s.BlockAssembly.Disabled = true
 	s.GlobalBlockHeightRetention = 1000
 	s.BlockValidation.OutpointOnlyBelowCheckpoint = unified
-	s.BlockValidation.LegacyUnifiedBelowCheckpoint = unified
+	s.BlockValidation.CatchupAllowQuickValidation = unified
 
 	stack := newLegacyValidationStack(t, s)
 	ctx := stack.ctx
@@ -102,7 +102,7 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 
 	// The route netsync's own gates will take below the checkpoint; the server
 	// reads the same settings and store, so this pins which subtest proves what.
-	require.Equal(t, unified, sm.unifiedRoute(1), "the route flags must select the route this subtest names")
+	require.Equal(t, unified, sm.unifiedRoute(1), "the settings must select the route this subtest names")
 
 	// Outbound and asked: below the last checkpoint only a peer this node sent
 	// a getheaders to may fill the header cache, and only outbound peers are
@@ -212,7 +212,7 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 		if unified {
 			require.Equal(t, quickBefore+1, outpointOnlyBlocks(t), "height %d must take quickValidateBlock on the unified route", height)
 		} else {
-			require.Equal(t, quickBefore, outpointOnlyBlocks(t), "height %d must not take quickValidateBlock on the default route", height)
+			require.Equal(t, quickBefore, outpointOnlyBlocks(t), "height %d must not take quickValidateBlock with quick validation off", height)
 		}
 
 		_, meta, err := stack.chain.GetBlockHeader(ctx, &hash)

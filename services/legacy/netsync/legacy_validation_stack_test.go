@@ -274,10 +274,10 @@ func requireBlockMinedByValidation(t *testing.T, stack *legacyValidationStack, h
 }
 
 // outpointOnlyBlocksMetric is block validation's count of blocks that entered the
-// below-checkpoint quick route (services/blockvalidation quickValidateBlock and
-// quickValidateBlockAsync, the only two places it is incremented). The full route
-// never touches it, which is what lets a test tell the two routes apart: a block
-// that commits on either route looks the same in the chain.
+// below-checkpoint quick route in outpoint-only mode (services/blockvalidation
+// quickValidateBlock and quickValidateBlockAsync, the only two places it is
+// incremented). Quick validation reading parent outputs and the full route never
+// touch it; quickCommits tells the quick route from the full one in every mode.
 const outpointOnlyBlocksMetric = "teranode_blockvalidation_outpoint_only_blocks_total"
 
 // outpointOnlyBlocks reads outpointOnlyBlocksMetric from the default Prometheus
@@ -301,6 +301,28 @@ func outpointOnlyBlocks(t *testing.T) float64 {
 	}
 
 	require.Failf(t, "metric not registered", "%s is not in the default registry; a blockvalidation server must be built first", outpointOnlyBlocksMetric)
+
+	return 0
+}
+
+// quickCommits is the number of blocks block validation has committed through quick validation in
+// any spend mode: the sample count of its commit histogram, which only commitBlock, the quick
+// route's final commit, observes. Process-wide, so callers compare readings.
+func quickCommits(t *testing.T) uint64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_blockvalidation_quick_commit_add_block_seconds" {
+			require.Len(t, family.GetMetric(), 1, "the quick commit histogram has one series")
+
+			return family.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+
+	require.Fail(t, "the quick commit histogram is not in the default registry; a blockvalidation server must be built first")
 
 	return 0
 }

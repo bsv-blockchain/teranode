@@ -261,15 +261,15 @@ func (sm *SyncManager) convertStreamedBlock(hash chainhash.Hash, header *wire.Bl
 	var writer *subtreeWriter
 	if resolved {
 		// The structure files are .subtreeToCheck whatever the header proof and
-		// the route flags say. This sink has checked the merkle root and nothing
+		// the route say. This sink has checked the merkle root and nothing
 		// else, so that is the only claim it can make; block validation promotes
 		// the file to .subtree after it validates the block, on both routes
 		// (quick_validate.go writeSubtreeFilesFromTxs writes it with overwrite
 		// allowed whenever the structure it read was not already a .subtree;
 		// SubtreeValidation.go writes it on the full route). It used to be
 		// stamped .subtree here from the proof alone, and a block that then took
-		// full validation (unified flag off, or a store without outpoint-only
-		// spends) had every subtree skipped by CheckBlockSubtrees' Exists(
+		// full validation (quick validation switched off, or no header proof)
+		// had every subtree skipped by CheckBlockSubtrees' Exists(
 		// FileTypeSubtree) gate, so none of its transactions was ever created.
 		//
 		// On the unified route the .subtreeToCheck written here stays beside the

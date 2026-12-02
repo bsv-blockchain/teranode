@@ -255,7 +255,7 @@ func TestHandleConvertedBlock_CommitsWithoutTheBlock(t *testing.T) {
 	// guard's comment for why a converted record is only ever correct on this
 	// route.
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}
@@ -329,7 +329,7 @@ func TestHandleConvertedBlock_RefusesAnUnprovenBlockOnTheUnifiedRoute(t *testing
 	sm := newPipelineParkManager(t, store, 8)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}
@@ -393,7 +393,7 @@ func TestHandleConvertedBlock_ForwardsTheHeaderProof(t *testing.T) {
 			// Off the unified route for the unproven case, so the refusal does
 			// not apply and the record reaches the spy with the cache's answer.
 			sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = tc.proven
-			sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = tc.proven
+			sm.settings.BlockValidation.CatchupAllowQuickValidation = tc.proven
 			sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 			spy := &convertedRouteSpyValidation{}
@@ -481,7 +481,7 @@ func TestHandleConvertedBlock_AHeightDisagreementIsTransientNotBlockInvalid(t *t
 	sm := newPipelineParkManager(t, store, 8)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}
@@ -536,7 +536,7 @@ func TestCommitParkedBlock_RoutesAConvertedEntryWithoutReadingAWholeBlock(t *tes
 	sm.rejectedTxns = txmap.NewSyncedMap[chainhash.Hash, struct{}](100)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}
@@ -599,7 +599,7 @@ func TestBlockDispatcher_ParkedRunRoutesAConvertedEntryWithoutReadingAWholeBlock
 	sm.rejectedTxns = txmap.NewSyncedMap[chainhash.Hash, struct{}](100)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}
@@ -662,7 +662,7 @@ func TestBlockDispatcher_ParkedRunNeverConsultsTheStoreToRoute(t *testing.T) {
 	sm.rejectedTxns = txmap.NewSyncedMap[chainhash.Hash, struct{}](100)
 
 	sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	sm.settings.BlockValidation.CatchupAllowQuickValidation = true
 	sm.utxoStore = &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}}
 
 	spy := &convertedRouteSpyValidation{}

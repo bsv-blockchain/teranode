@@ -145,7 +145,7 @@ type settingsForSeam struct {
 	params   *chaincfg.Params
 }
 
-func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
+func newSettingsForSeam(t *testing.T, route seamRoute) *settingsForSeam {
 	t.Helper()
 
 	s := test.CreateBaseTestSettings(t)
@@ -156,10 +156,17 @@ func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
 	s.BlockAssembly.Disabled = true
 	s.BlockAssembly.MaximumMerkleItemsPerSubtree = 4
 	s.GlobalBlockHeightRetention = 1000
-	s.BlockValidation.OutpointOnlyBelowCheckpoint = unified
-	s.BlockValidation.LegacyUnifiedBelowCheckpoint = unified
+	s.BlockValidation.OutpointOnlyBelowCheckpoint = route.outpointOnly
+	s.BlockValidation.CatchupAllowQuickValidation = route.quick
 
 	return &settingsForSeam{settings: s, params: &params}
+}
+
+// seamRoute is one way block validation can take a proven legacy block below the checkpoint:
+// full validation, or quick validation reading parent outputs (Aerospike's only mode, and the
+// default) or spending by outpoint (the SQL stores' opt-in).
+type seamRoute struct {
+	quick, outpointOnly bool
 }
 
 // TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation is the
@@ -169,22 +176,24 @@ func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
 // blockvalidation server over gRPC against the same store and a real SQL UTXO
 // store. Nothing on the path is a mock or a spy.
 //
-// Two subtests, one per route, and the shipped default first:
+// Three subtests, one per route:
 //
-//   - "default route flags": both route flags false, which is what an unmodified
-//     node runs. legacyUnifiedRoute is false and the block takes
+//   - "full validation": blockvalidation_catchup_allow_quick_validation false, as
+//     svnode's -assumevalid=0. legacyUnifiedRoute is false and the block takes
 //     ValidateBlockWithOptions, so CheckBlockSubtrees must find the subtrees
 //     missing (the files are .subtreeToCheck, never .subtree), validate every
 //     transaction through the validator, and write the promoted .subtree with
 //     fees rebuilt from transaction meta before the block reward is checked.
-//   - "unified route flags": both true, the configuration the Hetzner nodes soak.
-//     The block takes quickValidateBlock, which reads the .subtreeToCheck files,
-//     spends by outpoint, promotes the .subtree itself and commits with
-//     mined_set.
+//   - "quick validation reading parents": the default, and Aerospike's only mode.
+//     The block takes quickValidateBlock, which reads the .subtreeToCheck files and
+//     every parent output, records real fees, promotes the .subtree itself and
+//     commits with mined_set.
+//   - "quick validation, outpoint-only": the SQL stores' opt-in. As above, but it
+//     spends by outpoint and records fee 0.
 //
-// Both subtests assert which route the server took, by block validation's
-// outpoint-only blocks counter: one entry to the quick route on the unified
-// subtest, none on the default one. Both also assert the same end state, because
+// Each subtest asserts which route the server took, by the quick-validation commit
+// histogram, and which spend mode, by the outpoint-only blocks counter. All assert
+// the same end state, because
 // "the chain has the block" is not the claim. On the default route a .subtree written by netsync makes
 // CheckBlockSubtrees skip every subtree, so no transaction is created and the
 // reward check reads the zero fees netsync wrote: with this fixture's coinbase,
@@ -193,14 +202,15 @@ func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
 // block. The transactions in the store, stamped with the block, and the parents'
 // spends are what say the block was validated.
 func TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation(t *testing.T) {
-	t.Run("default route flags", func(t *testing.T) { runSeam(t, false) })
-	t.Run("unified route flags", func(t *testing.T) { runSeam(t, true) })
+	t.Run("full validation", func(t *testing.T) { runSeam(t, seamRoute{}) })
+	t.Run("quick validation reading parents", func(t *testing.T) { runSeam(t, seamRoute{quick: true}) })
+	t.Run("quick validation, outpoint-only", func(t *testing.T) { runSeam(t, seamRoute{quick: true, outpointOnly: true}) })
 }
 
-func runSeam(t *testing.T, unified bool) {
+func runSeam(t *testing.T, route seamRoute) {
 	t.Helper()
 
-	cfg := newSettingsForSeam(t, unified)
+	cfg := newSettingsForSeam(t, route)
 	f := newSeamFixture(t, cfg)
 
 	// Pin the block as the checkpoint, before the stack and the manager read the
@@ -227,7 +237,7 @@ func runSeam(t *testing.T, unified bool) {
 	// pinned hash, so the block is header-proven the way production proves it.
 	require.True(t, sm.headerCache.Fill(*cfg.params.GenesisHash, 1, []*wire.BlockHeader{&f.block.MsgBlock().Header}))
 	require.True(t, sm.blockOrigin(f.hash).headerProven, "the fixture must be proven, or neither route is the one under test")
-	require.Equal(t, unified, sm.unifiedRoute(1), "the route flags must select the route this subtest names")
+	require.Equal(t, route.quick, sm.unifiedRoute(1), "the settings must select the route this subtest names")
 
 	body := blockBodyBytes(t, f.block)
 
@@ -245,7 +255,8 @@ func runSeam(t *testing.T, unified bool) {
 		requireSeamFile(t, stack, *root, fileformat.FileTypeSubtree, false, "only block validation promotes a subtree")
 	}
 
-	quickBefore := outpointOnlyBlocks(t)
+	quickBefore := quickCommits(t)
+	outpointOnlyBefore := outpointOnlyBlocks(t)
 
 	require.True(t, sm.commitParkedBlock(parkedBlock{hash: f.hash, prevBlock: *cfg.params.GenesisHash}),
 		"the converted record must commit through the real server")
@@ -253,13 +264,17 @@ func runSeam(t *testing.T, unified bool) {
 	// The route the server actually took. Both routes end with the block in the
 	// chain, so that alone cannot say which one ran; only the quick route counts
 	// the block on entry.
-	wantQuick := 0.0
-	if unified {
+	wantQuick, wantOutpointOnly := uint64(0), 0.0
+	if route.quick {
 		wantQuick = 1
 	}
 
-	require.Equal(t, quickBefore+wantQuick, outpointOnlyBlocks(t),
-		"the unified route must take quickValidateBlock exactly once, and the default route never")
+	if route.quick && route.outpointOnly {
+		wantOutpointOnly = 1
+	}
+
+	require.Equal(t, quickBefore+wantQuick, quickCommits(t), "the quick route must commit through quick validation once, and full validation never")
+	require.Equal(t, outpointOnlyBefore+wantOutpointOnly, outpointOnlyBlocks(t), "only the outpoint-only mode spends by outpoint")
 
 	// End state on the chain.
 	exists, err := stack.chain.GetBlockExists(ctx, &f.hash)
@@ -285,9 +300,15 @@ func runSeam(t *testing.T, unified bool) {
 	// End state in the UTXO store: every transaction created and stamped with
 	// this block, every input spent by the transaction that carries it.
 	for _, tx := range f.spends {
-		md, err := stack.utxos.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		md, err := stack.utxos.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.Fee)
 		require.NoError(t, err, "%s must have been created by block validation", tx.TxIDChainHash())
 		require.Contains(t, md.BlockIDs, meta.ID, "%s must be stamped with the block that mined it", tx.TxIDChainHash())
+
+		if route.quick && route.outpointOnly {
+			require.Zero(t, md.Fee, "%s: the outpoint-only mode reads no parent, so it records fee 0", tx.TxIDChainHash())
+		} else {
+			require.NotZero(t, md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())
+		}
 	}
 
 	for outpoint, spender := range f.spentBy {

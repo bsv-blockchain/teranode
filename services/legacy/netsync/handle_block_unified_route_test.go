@@ -35,7 +35,7 @@ func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.
 	const blockHeight = parentHeight + 1 // 500, below checkpointHeight
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, checkpointHeight)
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	tSettings.BlockValidation.CatchupAllowQuickValidation = true
 
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)

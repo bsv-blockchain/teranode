@@ -20,7 +20,7 @@ func TestProcessBlock_LegacyBlockWithMissingParentReturnsServiceError(t *testing
 	defer cancel()
 
 	s, store, block := newProcessBlockFoundHarness(ctx, t)
-	require.False(t, s.settings.BlockValidation.LegacyUnifiedBelowCheckpoint, "test assumes the default (non-unified) route")
+	s.settings.BlockValidation.CatchupAllowQuickValidation = false // AC-BV-INGRESS-017.1: the full-validation route
 	s.catchupCh = make(chan processBlockCatchup, 1)
 
 	// The harness stores the parent; remove it so the parent is genuinely missing.

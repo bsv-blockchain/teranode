@@ -185,7 +185,7 @@ func TestNettedRoute_RouteSettingsAreIgnoredOnANettingStore(t *testing.T) {
 	s := bv.settings
 	s.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 400}, {Height: 1000}}
 	s.BlockValidation.OutpointOnlyBelowCheckpoint = false
-	s.BlockValidation.LegacyUnifiedBelowCheckpoint = false
+	s.BlockValidation.CatchupAllowQuickValidation = false
 
 	require.True(t, model.NettedRouteAt(s, bv.utxoStore, 500), "a netting store nets below the checkpoint with the setting off")
 	require.True(t, bv.mustStayOnQuickValidationAt(500))

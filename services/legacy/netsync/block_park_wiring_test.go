@@ -173,8 +173,11 @@ func newParkWiringHarnessInState(t *testing.T, parkOn bool, fsmState blockchain2
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.Legacy.TempStore = storeURL
 
-	// The harness has no utxoStore, so legacyOutpointOnly is false and every
-	// block above height 1 waits on its parent's mined_set before it commits.
+	// These tests drive the full-validation route: the fixture heights sit below
+	// mainnet's checkpoints, but the header cache proves none of them, so with quick
+	// validation on, netsync would hold every block back for a proof. With it off,
+	// every block above height 1 waits on its parent's mined_set before it commits.
+	tSettings.BlockValidation.CatchupAllowQuickValidation = false
 	// chainHolds and the spy both store with mined_set, so the wait is one
 	// lookup; a test that stores a parent WITHOUT it (chainHoldsUnmined) wants
 	// the wait to give up in milliseconds, not the default 45 retries.

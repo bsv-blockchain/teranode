@@ -319,7 +319,7 @@ func newPipelineManager(t *testing.T, store blob.Store, maxItems int) *SyncManag
 	// package (handle_converted_block_test.go) exercise the unified commit route
 	// on top of a converted record, and unifiedRoute reads both.
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = true
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	tSettings.BlockValidation.CatchupAllowQuickValidation = true
 
 	dbName := fmt.Sprintf("pipeline_sink_%d", pipelineManagerStoreCounter.Add(1))
 

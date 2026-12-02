@@ -426,18 +426,16 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 
 **BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account, except when the block's ID reservation is held: the store then refuses full validation, and the catchup SHALL end with that refusal as a LOCAL error and retry the block. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
 
-**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions; BV-QUICK-004a is the one other exception):
+**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold, on every UTXO store (on the netted route, BV-QUICK-032 overrides the setting condition; BV-QUICK-004a is the one other exception):
 
-- `blockvalidation_legacy_unified_below_checkpoint` is `true`;
-- `blockvalidation_outpoint_only_below_checkpoint` is `true`;
-- the UTXO store reports support for outpoint-only spends;
+- `blockvalidation_catchup_allow_quick_validation` is `true`;
 - the base URL is `legacy`;
 - 0 < height ≤ the highest hardcoded checkpoint;
 - `header_proven` is `true`.
 
 **BV-QUICK-004.** A legacy block that meets every condition of BV-QUICK-003 except `header_proven` MUST take full validation, except on the netted route, where it MUST be refused with a LOCAL `ERR_SERVICE_ERROR` (retry once the header proof arrives) and never fully validated (BV-QUICK-032).
 
-**BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting and store conditions of BV-QUICK-003 say. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
+**BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting condition of BV-QUICK-003 says. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
 
 **BV-QUICK-005.** A legacy block meeting the setting, store and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
 
@@ -489,7 +487,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 - CORRUPT: SHALL abort the catchup for re-download;
 - INCOMPLETE: SHALL abort the catchup and keep the files.
 
-**BV-QUICK-028.** `blockvalidation_legacy_unified_below_checkpoint`, `blockvalidation_outpoint_only_below_checkpoint` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Any disagreement MUST degrade to full validation, never to an unproven quick route. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+**BV-QUICK-028.** `blockvalidation_catchup_allow_quick_validation` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Any disagreement MUST degrade to full validation, never to an unproven quick route. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
 
 **BV-QUICK-029.** Every below-checkpoint decision in this service SHALL derive its boundary from the single shared definition of the highest hardcoded checkpoint.
 
@@ -499,7 +497,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 
 **BV-QUICK-032.** The netted route is the below-checkpoint write of a UTXO store that nets below the checkpoint (`utxoset`): a block at or below the highest hardcoded checkpoint on such a store may only be written through quick validation, because the store keeps no spend-journal rows that full validation would read (`model.NettedRouteAt`). On it:
 
-- the settings conditions of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_catchup_allow_quick_validation`, `blockvalidation_legacy_unified_below_checkpoint`, `blockvalidation_outpoint_only_below_checkpoint`) SHALL be treated as satisfied;
+- the setting condition of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_catchup_allow_quick_validation`) SHALL be treated as satisfied, and `blockvalidation_outpoint_only_below_checkpoint` as `true`;
 - a block MUST NOT fall back to full validation for any reason. Block Assembly not ready, a missing header proof, a block above the verified checkpoint in catchup, or a failed quick validation SHALL end the attempt as a LOCAL `ERR_SERVICE_ERROR`, charge no peer, and be retried through quick validation only;
 - a catchup fork whose first block is on the route MUST be refused (BV-CATCHUP-029), and a header window on the route that holds no verified checkpoint MUST be refused as LOCAL;
 - the catchup header window SHALL run to the next hardcoded checkpoint (BV-CATCHUP-006);
@@ -820,7 +818,7 @@ stateDiagram-v2
 
 **AC-BV-INGRESS-015.1.** Given parent P at height 100, when a peer claims height 150 for P's child, then validation MUST fail with `ERR_BLOCK_INVALID` containing `peer-inconsistent height`.
 
-**AC-BV-INGRESS-017.1.** Given `blockvalidation_legacy_unified_below_checkpoint = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
+**AC-BV-INGRESS-017.1.** Given `blockvalidation_catchup_allow_quick_validation = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
 
 **AC-BV-QUEUE-002.1.** Given `CoinbaseMaturity = 100`, `blockvalidation_near_fork_threshold = 0` and best height 10, when a block whose stored parent is at height 5 is announced, then its priority MUST be NearFork.
 

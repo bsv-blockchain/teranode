@@ -248,7 +248,7 @@ func (sm *SyncManager) HandleConvertedBlock(ctx context.Context, peer *peer.Peer
 	// does not hold, above all one recovered after a restart, when the cache is
 	// empty again.
 	//
-	// Above the last checkpoint, or with the route flags off, there is nothing
+	// Above the last checkpoint, or with quick validation switched off, there is nothing
 	// to refuse: the block takes full validation whether or not it is proven,
 	// and an unprovable record there simply takes the mined wait below.
 	if sm.unifiedRoute(blockHeight) && !origin.headerProven {
@@ -298,9 +298,9 @@ func (sm *SyncManager) HandleConvertedBlock(ctx context.Context, peer *peer.Peer
 	}
 
 	// Wait for the previous block's setTxMined to complete — see
-	// needsParentMinedWait for the redundancy argument. Below the checkpoint,
-	// on the outpoint-only fast path, that wait is skipped as redundant. Above
-	// the checkpoint outpoint-only is not active, so the wait runs.
+	// needsParentMinedWait for the redundancy argument. A proven block on the
+	// quick-validation route skips the wait as redundant. Above the checkpoint,
+	// or with quick validation switched off, the wait runs.
 	//
 	// An unprovable record takes the wait, which is the safe direction: the
 	// wait costs latency, skipping it wrongly costs ordering.
@@ -372,9 +372,10 @@ func (sm *SyncManager) ProcessBlock(ctx context.Context, teranodeBlock *model.Bl
 	return nil
 }
 
-// quickValidationAllowed reports whether this block may skip script validation,
-// subtree re-validation and the per-UTXO setTxMined cross-check because it
-// belongs to the checkpoint-certified prefix of the chain.
+// quickValidationAllowed reports whether this block's provenance lets it skip script validation,
+// subtree re-validation and the per-UTXO setTxMined cross-check because it belongs to the
+// checkpoint-certified prefix of the chain. needsParentMinedWait reads it with unifiedRoute, which
+// adds the setting and the store.
 //
 // It requires TWO things, and height is the weaker of them:
 //
@@ -414,72 +415,44 @@ func (sm *SyncManager) quickValidationAllowed(origin blockRequestOrigin, blockHe
 	return model.BelowCheckpoint(sm.chainParams.Checkpoints, blockHeight)
 }
 
-// legacyOutpointOnly reports whether this block may use the below-checkpoint
-// outpoint-only fast path on the legacy netsync route: skip the bulk decorate,
-// stamp subtree fees as 0, do a minimal (inputs-only) UTXO create, and spend
-// using the validator's outpoint-only mode. Default OFF — every conjunct must
-// hold for the path to engage, so when the setting is off, the store does not
-// support the fast path, or the block is above the highest hard-coded checkpoint,
-// the legacy path behaves exactly as before (byte-identical, invariant I2).
+// unifiedRoute reports whether a block at height takes block validation's quick-validation
+// route below the checkpoint, the route native catch-up takes for the same blocks. It holds at
+// or below the highest hardcoded checkpoint on every UTXO store, unless
+// blockvalidation_catchup_allow_quick_validation is off, which forces full validation below the
+// checkpoint for legacy and catch-up blocks alike, as svnode's -assumevalid=0 does. A store that
+// nets below the checkpoint (utxoset) is always on the route, because it takes those blocks only
+// through quick validation.
 //
-// Boundary and eligibility live in model.BelowCheckpoint / model.OutpointOnlyEligible — one definition for every path.
-func (sm *SyncManager) legacyOutpointOnly(origin blockRequestOrigin, height uint32) bool {
-	if sm.settings == nil {
-		return false
-	}
-
-	// Same requirement as quickValidationAllowed: this path skips the decorate,
-	// stamps fees as 0 and spends by outpoint alone, all of which are only sound
-	// for a block proven to be in the certified prefix. model.OutpointOnlyEligible
-	// supplies the settings/store/height conjuncts; provenance is the one it
-	// cannot know about.
-	if !origin.headerProven {
-		return false
-	}
-
-	return model.OutpointOnlyEligible(sm.settings, sm.utxoStore, sm.chainParams, height)
-}
-
-// unifiedRoute reports whether a block at height takes block validation's unified
-// below-checkpoint route, where a block-assembly gate that is not ready is a local
-// condition: the caller must neither reject the block nor rotate the peer for it.
-//
-// Deliberately provenance-free. It answers "would block validation route this
-// height through quickValidateBlock if it could", which is a function of the
-// settings, the store and the checkpoint table alone. Whether a particular block
-// IS proven is blockOrigin's question, and HandleConvertedBlock asks both: an
-// eligible block the cache cannot prove is refused before the RPC, and a parked
-// block-assembly gate is a local condition for every eligible block whether or
+// Deliberately provenance-free. It answers "would block validation route this height through
+// quickValidateBlock if the block were proven", which is a function of the setting, the store and
+// the checkpoint table alone. Whether a particular block IS proven is blockOrigin's question, and
+// HandleConvertedBlock asks both: an eligible block the cache cannot prove is refused before the
+// RPC, and a parked block-assembly gate is a local condition for every eligible block whether or
 // not it is proven, so the ServiceError wrap there must not depend on the proof.
 //
-// A store that nets below the checkpoint (utxoset) is always on this route, whatever the two
-// route settings say, because it takes those blocks only through quick validation.
+// The proof (quickValidationAllowed) is the fix for GHSA-gggq-8f59-4jm9; block validation requires
+// it again before it takes the route (Server.legacyUnifiedRoute).
 func (sm *SyncManager) unifiedRoute(height uint32) bool {
 	return sm.settings != nil &&
-		((sm.settings.BlockValidation.LegacyUnifiedBelowCheckpoint &&
-			sm.settings.BlockValidation.OutpointOnlyBelowCheckpoint) ||
-			utxostore.NetsBelowCheckpoint(sm.utxoStore)) &&
-		sm.utxoStore != nil && sm.utxoStore.SupportsOutpointOnlySpend() &&
+		(sm.settings.BlockValidation.CatchupAllowQuickValidation || utxostore.NetsBelowCheckpoint(sm.utxoStore)) &&
 		sm.chainParams != nil &&
 		model.BelowCheckpoint(sm.chainParams.Checkpoints, height)
 }
 
 // needsParentMinedWait reports whether HandleConvertedBlock must block on the
 // parent's mined_set before processing a block at this height. Heights 0 and 1
-// never wait (pre-existing behaviour). On the below-checkpoint outpoint-only
-// fast path the wait is redundant three ways: (1) its documented purpose is
-// BIP68 parent-height lookup, and BIP68 is skipped below the checkpoint;
-// (2) blocks are applied one at a time and a block is dispatched only once its
-// parent has committed, so a parent's outputs are never spent before the
-// parent's create has committed; (3) below the checkpoint the block goes
-// through quick validation, whose commitBlock (services/blockvalidation/quick_validate.go)
-// marks it mined once it returns, after stamping its transactions (at lane shadow
-// through its own mined step, unless that step fails and leaves the block to the
-// setMined worker), so GetBlockIsMined would only cost a gRPC round-trip per block.
-// A block that falls back to full validation is tagged later by the
-// setMinedChan worker; (1) and (2) still hold for it.
+// never wait (pre-existing behaviour). A proven block on the quick-validation route
+// does not wait, for three reasons: (1) the wait's documented purpose is the
+// BIP68 parent-height lookup, and quick validation runs no BIP68 check below the
+// checkpoint; (2) blocks are applied one at a time and a block is dispatched only
+// once its parent has committed, so a parent's outputs are never spent before the
+// parent's create has committed; (3) quick validation stamps each record with the
+// block's mined information as it writes it (services/blockvalidation/quick_validate.go),
+// so GetBlockIsMined would only cost a gRPC round-trip per block. An unproven block
+// takes the wait, which is the safe direction: the wait costs latency, skipping it
+// wrongly costs ordering.
 func (sm *SyncManager) needsParentMinedWait(origin blockRequestOrigin, height uint32) bool {
-	return height > 1 && !sm.legacyOutpointOnly(origin, height)
+	return height > 1 && !(sm.quickValidationAllowed(origin, height) && sm.unifiedRoute(height))
 }
 func calculateTransactionFee(tx *bt.Tx) (uint64, error) {
 	// Calculate the fees of this transaction

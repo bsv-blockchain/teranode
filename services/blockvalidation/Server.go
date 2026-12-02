@@ -2135,14 +2135,14 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	block.Height = settledHeight
 
 	// Unified below-checkpoint route: legacy blocks go through the same quick-validation
-	// machinery as native catchup (default off). Re-evaluated on the settled height, which is
-	// what every consumer downstream reads.
+	// machinery as native catchup. Re-evaluated on the settled height, which is what every
+	// consumer downstream reads.
 	unifiedRoute := u.legacyUnifiedRoute(block, baseURL, headerProven)
 
 	// Reaching full validation for an eligible block is meant to be rare: netsync refuses to
 	// commit an unproven eligible record before it makes this call (HandleConvertedBlock), so
-	// this is the cache-replace race, a direct RPC, or a netsync whose route flags disagree
-	// with this service's. It is logged because it is the slow, correct path, and an operator
+	// this is the cache-replace race, a direct RPC, or a netsync whose copy of
+	// blockvalidation_catchup_allow_quick_validation disagrees with this service's. It is logged because it is the slow, correct path, and an operator
 	// seeing it at volume has a provenance problem to look at, not a validation one.
 	if !unifiedRoute && !headerProven && u.legacyUnifiedEligible(block, baseURL) {
 		u.logger.Warnf("[processBlockFound][%s] legacy block at height %d is eligible for the unified route but carries no header proof; taking full validation", hash.String(), block.Height)
@@ -2308,8 +2308,8 @@ func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Bloc
 // computed by netsync's header cache (headerCache.Proven: the hash sits in an
 // internally linked header run at or below a height a matched pinned checkpoint
 // commits) and carried on the request because block bytes cannot carry it. This
-// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's
-// quickValidationAllowed is the other half.
+// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's refusal of an
+// unproven record before this RPC (HandleConvertedBlock) is the other half.
 //
 // An eligible block without the proof falls to ValidateBlockWithOptions. That is
 // correct for a legacy record because netsync writes its structure files as
@@ -2324,32 +2324,29 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 	return headerProven && u.legacyUnifiedEligible(block, baseURL)
 }
 
-// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute:
-// legacy-sourced, operator opted into both the outpoint-only fast path and the
-// unified route, and the shared eligibility gate holds (store capability +
-// hardcoded checkpoint boundary via model.OutpointOnlyEligible, never the
-// operator catchup override). It says nothing about which chain the block is on;
-// legacyUnifiedRoute adds that. The parent-missing guard in processBlockFound
-// reads this one on purpose, so an unproven legacy orphan is refused rather than
-// diverted to catch-up.
+// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute: the
+// block is legacy-sourced, at or below the highest HARDCODED checkpoint (never the
+// operator catch-up override), and quick validation is not switched off. It holds on
+// every UTXO store: quick validation spends by outpoint where the store supports it and
+// the operator opted in (model.OutpointOnlyEligible), and reads every parent output
+// otherwise, so the route does not depend on the spend mode. It says nothing about which
+// chain the block is on; legacyUnifiedRoute adds that.
 //
-// On a store that nets below the checkpoint (model.NettedRouteAt) this service's own copy of
-// blockvalidation_legacy_unified_below_checkpoint is not read: full validation of such a block
-// is not possible. Netsync's unifiedRoute and model.OutpointOnlyEligible ignore both route
-// settings on such a store too, so legacy and block validation agree on the route whatever
-// either service's copies say (per-service overrides or split pods).
+// blockvalidation_catchup_allow_quick_validation off forces full validation below the
+// checkpoint for legacy blocks as for catch-up blocks. A store that nets below the
+// checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
+// possible; netsync's unifiedRoute ignores it there too, so legacy and block validation agree
+// on the route whatever either service's copy says.
 func (u *Server) legacyUnifiedEligible(block *model.Block, baseURL string) bool {
-	// The return below requires model.OutpointOnlyEligible, so "the store nets" alone here is
-	// model.NettedRouteAt.
-	if !u.settings.BlockValidation.LegacyUnifiedBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
-		return false
-	}
-
 	if baseURL != "legacy" {
 		return false
 	}
 
-	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
+	if !u.settings.BlockValidation.CatchupAllowQuickValidation && !utxo.NetsBelowCheckpoint(u.utxoStore) {
+		return false
+	}
+
+	return u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height)
 }
 
 // checkParentProcessingComplete ensures that a block's parent has completed validation

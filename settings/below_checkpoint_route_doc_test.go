@@ -61,9 +61,13 @@ func TestBelowCheckpointRouteDocNoStalePhrases(t *testing.T) {
 		}
 	}
 
-	for _, key := range []string{"blockvalidation_outpoint_only_below_checkpoint", "blockvalidation_legacy_unified_below_checkpoint"} {
+	for _, key := range []string{"blockvalidation_outpoint_only_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"} {
 		require.True(t, strings.Contains(blockvalidationMd, key), "the settings reference must have a row for the route key %s", key)
 		require.True(t, strings.Contains(settingsConf, key+" "), "settings.conf must carry the route key %s so an operator can see it exists", key)
+	}
+
+	for name, text := range map[string]string{"blockvalidation_settings.go": blockvalidationGo, "blockvalidation_settings.md": blockvalidationMd, "settings.conf": settingsConf} {
+		require.False(t, strings.Contains(text, "blockvalidation_legacy_unified_below_checkpoint"), "the removed legacy route key is back in %s", name)
 	}
 
 	require.True(t, strings.Contains(legacyGo, "parkBackstopBytes"), "the depth longdesc must name the disk backstop that actually brakes the download")
