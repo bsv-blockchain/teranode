@@ -359,9 +359,6 @@ func (c *Client) AddBlock(ctx context.Context, block *model.Block, peerID string
 		OptionInvalid:     storeBlockOptions.Invalid,
 		OptionID:          storeBlockOptions.ID,
 		CoinbaseBump:      block.CoinbaseBUMP,
-		LaneMapRows:       laneMapRowsToProto(storeBlockOptions.LaneMapRows),
-		// Sent only with rows, so a block stored without lanes is the same on the wire.
-		LaneMapRowsOwnBlock: storeBlockOptions.LaneMapRowsOwnBlock && len(storeBlockOptions.LaneMapRows) > 0,
 	}
 
 	for _, subtreeHash := range block.Subtrees {
@@ -506,12 +503,11 @@ func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID
 // RenewLaneLease renews a lane lease and, if asked, takes the next grant.
 func (c *Client) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
 	resp, err := c.client.RenewLaneLease(ctx, &blockchain_api.RenewLaneLeaseRequest{
-		LeaseId:          r.Lease[:],
-		Lane:             uint32(r.Lane),
-		Rate:             r.Rate,
-		WantGrant:        r.WantGrant,
-		SettlesFirst:     r.Settles.First,
-		SettlesLastTaken: r.Settles.LastTaken,
+		LeaseId:     r.Lease[:],
+		Lane:        uint32(r.Lane),
+		Rate:        r.Rate,
+		WantGrant:   r.WantGrant,
+		CurrentLast: r.CurrentLast,
 	})
 	if err != nil {
 		return lane.RenewResult{}, errors.UnwrapGRPC(err)
@@ -527,11 +523,10 @@ func (c *Client) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.Renew
 // ReleaseLaneLease closes a lane lease cleanly.
 func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
 	resp, err := c.client.ReleaseLaneLease(ctx, &blockchain_api.ReleaseLaneLeaseRequest{
-		LeaseId:          r.Lease[:],
-		Lane:             uint32(r.Lane),
-		LastTaken:        r.LastTaken,
-		SettlesFirst:     r.Settles.First,
-		SettlesLastTaken: r.Settles.LastTaken,
+		LeaseId:   r.Lease[:],
+		Lane:      uint32(r.Lane),
+		LastTaken: r.LastTaken,
+		Handover:  r.Handover,
 	})
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)
@@ -550,7 +545,16 @@ func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow
 	return laneMapRowsFromProto(resp.GetRows())
 }
 
-// LaneCapGrants returns, for each lane with one, the first grant handed out at or above height.
+// InsertLaneMapRows stores the lane map rows of a block already stored.
+func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
+}
+
+// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
 func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})
 	if err != nil {
