@@ -52,6 +52,9 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 		return false
 	}
 
+	// Each probe answers for the server it reaches: a failed or older one leaves this false.
+	s.laneParentReplies.Store(false)
+
 	if s.utxoBatchSize <= 0 {
 		return warn("invalid utxoBatchSize %d", s.utxoBatchSize)
 	}
