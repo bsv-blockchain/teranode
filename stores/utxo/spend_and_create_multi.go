@@ -462,7 +462,8 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 
 	// A record that already existed came back with no Meta, so its own position is read back, one
 	// read for all of them, only with lane positions on and only on a repeat of the list.
-	existing := existingLanePositions(ctx, s, txids, results, toSpend)
+	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
+	lanes.storedCopiesOf(storedCopies)
 
 	notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
 		spent[i] = true
@@ -553,6 +554,16 @@ type listLanes struct {
 	copies [][]uint64
 	// wrote[i] is whether the first wave created record i, which then holds positions[i].
 	wrote []bool
+	// stored[i] is the copy of its parents' positions an already stored chained child was read
+	// with, for every one whose record was read.
+	stored map[int][]uint64
+}
+
+// storedCopiesOf keeps the copies existingLanePositions read for already stored chained children.
+func (l *listLanes) storedCopiesOf(copies map[int][]uint64) {
+	if l != nil {
+		l.stored = copies
+	}
 }
 
 // takeListLanes takes the list's positions and builds each chained child's copy from them. It
@@ -646,7 +657,8 @@ func (l *listLanes) created(i int, ok bool) {
 
 // settle runs once the list has ended. It records as burned every position no record holds, by
 // the transaction's result, and repairs the copy of every child the first wave created whose
-// spends answered a copy different from the one it was written with. A copy written from the
+// spends answered a copy different from the one it was written with, and of every already stored
+// chained child whose spends answered a copy different from the one it was read with. A copy written from the
 // position the list took for a parent that was already stored names a position that parent never
 // held; when the child's spends did not answer the real ones, the copy is removed.
 func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiResult) {
@@ -676,6 +688,15 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 			}
 
 			continue
+		}
+
+		// A child an earlier attempt stored may hold a copy that attempt could not confirm, or none:
+		// its repeated spends answer the real positions.
+		if stored, read := l.stored[i]; read && results[i].Status == MultiTxExisted {
+			if want := SpendLanePositions(l.txs[i], results[i].Spends); want != nil && !slices.Equal(want, stored) {
+				txids = append(txids, l.list.TxIDs[i])
+				parents = append(parents, want)
+			}
 		}
 
 		reason := LaneBurnListFailed
@@ -815,58 +836,111 @@ type laneExistingReader interface {
 	BatchDecorate(ctx context.Context, unresolvedMetaDataSlice []*UnresolvedMetaData, fields ...fields.FieldName) error
 }
 
-// existingLaneReadChunk bounds the records one BatchDecorate of existingLanePositions reads. No
-// chunk starts after existingLaneReadTimeout; a chunk already sent is bounded by the store's own
-// batch timeout. A read that runs out leaves the rest without a position: the read only decides
+// existingLaneReadChunk bounds the records one read of existingLanePositions asks for. No chunk
+// starts after existingLaneReadTimeout; a ListLaneReader bounds a chunk already sent by it too, and
+// BatchDecorate by the store's own batch timeout. A read that runs out leaves the rest without a position: the read only decides
 // whether their repeated spends carry one.
 const (
 	existingLaneReadChunk   = 1024
 	existingLaneReadTimeout = 10 * time.Second
 )
 
+// StoredListLanes is what ListLaneReader read for one record: its own lane position and its copy of
+// its parents' positions, nil when it holds none. Read is false when the record could not be read.
+type StoredListLanes struct {
+	Own     uint64
+	Parents []uint64
+	Read    bool
+}
+
+// ListLaneReader is a store that reads, for records a below-checkpoint list found already stored,
+// each record's own lane position and its copy of its parents' positions, in one read bounded by
+// ctx's deadline (Aerospike).
+type ListLaneReader interface {
+	ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]StoredListLanes, error)
+}
+
 // existingLanePositions reads the own lane position of each transaction of toSpend that results
-// report existing, by list index. It returns nil when the store has lane positions off or cannot
-// read them, and leaves out a record the read failed for or found without a valid position: its
-// spends then go without one, as they did before the read.
-func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txids []chainhash.Hash, results []SpendAndCreateMultiResult, toSpend []int) map[int]uint64 {
+// report existing, by list index, and, from a ListLaneReader, the copy of its parents' positions
+// it holds. It returns nil when the store has lane positions off or cannot read them, and leaves
+// out a record the read failed for: its spends then go without a position, as they did before the
+// read, and its copy is left as it is.
+func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txids []chainhash.Hash, results []SpendAndCreateMultiResult,
+	toSpend []int) (positions map[int]uint64, copies map[int][]uint64) {
 	reader, ok := s.(laneExistingReader)
 	if !ok || !reader.LanePositionsOn() {
-		return nil
+		return nil, nil
 	}
 
-	var unresolved []*UnresolvedMetaData
+	var existing []int
 
 	for _, i := range toSpend {
 		if results[i].Status == MultiTxExisted {
-			unresolved = append(unresolved, &UnresolvedMetaData{Hash: txids[i], Idx: i})
+			existing = append(existing, i)
 		}
 	}
 
-	if len(unresolved) == 0 {
-		return nil
+	if len(existing) == 0 {
+		return nil, nil
 	}
 
 	readCtx, cancel := context.WithTimeout(ctx, existingLaneReadTimeout)
 	defer cancel()
 
-	positions := make(map[int]uint64, len(unresolved))
+	positions = make(map[int]uint64, len(existing))
+	listReader, withCopies := s.(ListLaneReader)
 
-	for start := 0; start < len(unresolved) && readCtx.Err() == nil; start += existingLaneReadChunk {
-		chunk := unresolved[start:min(start+existingLaneReadChunk, len(unresolved))]
+	if withCopies {
+		copies = make(map[int][]uint64, len(existing))
+	}
+
+	for start := 0; start < len(existing) && readCtx.Err() == nil; start += existingLaneReadChunk {
+		chunk := existing[start:min(start+existingLaneReadChunk, len(existing))]
 
 		// A failed chunk leaves its records without a position, and the rest are still read.
-		if err := reader.BatchDecorate(readCtx, chunk, fields.LanePosition); err != nil {
+		if withCopies {
+			ids := make([]chainhash.Hash, len(chunk))
+			for k, i := range chunk {
+				ids[k] = txids[i]
+			}
+
+			stored, err := listReader.ReadListLanes(readCtx, ids)
+			if err != nil || len(stored) != len(chunk) {
+				continue
+			}
+
+			for k, i := range chunk {
+				if !stored[k].Read {
+					continue
+				}
+
+				if lane.Valid(stored[k].Own) {
+					positions[i] = stored[k].Own
+				}
+
+				copies[i] = stored[k].Parents
+			}
+
 			continue
 		}
 
-		for _, item := range chunk {
+		items := make([]*UnresolvedMetaData, len(chunk))
+		for k, i := range chunk {
+			items[k] = &UnresolvedMetaData{Hash: txids[i], Idx: i}
+		}
+
+		if err := reader.BatchDecorate(readCtx, items, fields.LanePosition); err != nil {
+			continue
+		}
+
+		for _, item := range items {
 			if item.Err == nil && item.Data != nil && lane.Valid(item.Data.LanePosition) {
 				positions[item.Idx] = item.Data.LanePosition
 			}
 		}
 	}
 
-	return positions
+	return positions, copies
 }
 
 // SpendAndCreateMultiList is a list SpendAndCreateMulti has accepted: its

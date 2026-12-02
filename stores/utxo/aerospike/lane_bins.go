@@ -91,6 +91,104 @@ func parentLanePositionsBin(parents []uint64) (*aerospike.Bin, error) {
 	return aerospike.NewBin(fields.ParentLanePositions.String(), list), nil
 }
 
+// deadlineBatchPolicy is the configured batch policy with its timeouts cut to ctx's deadline, for a
+// batch sent at once. It fails when ctx has ended.
+func (s *Store) deadlineBatchPolicy(ctx context.Context) (*aerospike.BatchPolicy, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	policy := util.GetAerospikeBatchPolicy(s.settings)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+
+		if policy.TotalTimeout == 0 || policy.TotalTimeout > remaining {
+			policy.TotalTimeout = remaining
+		}
+
+		if policy.SocketTimeout == 0 || policy.SocketTimeout > remaining {
+			policy.SocketTimeout = remaining
+		}
+	}
+
+	return policy, nil
+}
+
+// ReadListLanes implements utxo.ListLaneReader: one batch read of the master record of each of txids
+// for its own lane position and its copy of its parents' positions, under ctx's deadline. A record
+// that is missing or cannot be read comes back with Read false; a copy that does not decode comes
+// back nil, so a repair rewrites it.
+func (s *Store) ReadListLanes(ctx context.Context, txids []chainhash.Hash) ([]utxo.StoredListLanes, error) {
+	stored := make([]utxo.StoredListLanes, len(txids))
+	if len(txids) == 0 {
+		return stored, nil
+	}
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	bins := []string{fields.LanePosition.String(), fields.ParentLanePositions.String()}
+	records := make([]aerospike.BatchRecordIfc, len(txids))
+
+	for i := range txids {
+		key, err := aerospike.NewKey(s.namespace, s.setName, txids[i].CloneBytes())
+		if err != nil {
+			return nil, errors.NewProcessingError("[ReadListLanes] key for %s", txids[i], err)
+		}
+
+		records[i] = aerospike.NewBatchRead(readPolicy, key, bins)
+	}
+
+	policy, err := s.deadlineBatchPolicy(ctx)
+	if err != nil {
+		return nil, errors.NewContextCanceledError("[ReadListLanes] no time left for %d records", len(txids), err)
+	}
+
+	if err := s.batchOperate(policy, records); err != nil {
+		return nil, errors.NewStorageError("[ReadListLanes] reading %d records", len(txids), err)
+	}
+
+	for i, r := range records {
+		rec := r.BatchRec()
+		if rec.Err != nil || rec.Record == nil {
+			continue
+		}
+
+		stored[i].Read = true
+
+		if p, ok := rec.Record.Bins[fields.LanePosition.String()].(int); ok {
+			stored[i].Own = lane.FromSigned(int64(p))
+		}
+
+		stored[i].Parents = anyLaneList(rec.Record.Bins[fields.ParentLanePositions.String()])
+	}
+
+	return stored, nil
+}
+
+// anyLaneList decodes a parent lane-position bin of any length, nil when it is absent or malformed.
+func anyLaneList(v interface{}) []uint64 {
+	list, ok := v.([]interface{})
+	if !ok {
+		return nil
+	}
+
+	out := make([]uint64, len(list))
+
+	for i, e := range list {
+		p, err := laneListElement(e, fields.ParentLanePositions, i)
+		if err != nil {
+			return nil
+		}
+
+		out[i] = p
+	}
+
+	return out
+}
+
 // repairParentLanePositionsBin is parentLanePositionsBin for a repair, where nil removes the bin.
 func repairParentLanePositionsBin(parents []uint64) (*aerospike.Bin, error) {
 	if parents == nil {
@@ -173,31 +271,13 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 // RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
 // parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
 // it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
-// created again. The batch runs under ctx's deadline. It is called only by a below-checkpoint list,
+// created again. The batch is sent with its timeouts cut to ctx's deadline, and not at all once it
+// has passed. It is called only by a below-checkpoint list,
 // for a child created before its spends whose copy turned out missing or wrong. A record whose
 // write fails keeps the copy it had; the counter says how many.
 func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents [][]uint64) error {
 	if len(txids) == 0 {
 		return nil
-	}
-
-	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
-
-	// The batch runs under ctx's deadline, not only the configured batch timeout.
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			utxo.CountLaneParentCopyRepairs(laneStoreName, 0, len(txids))
-			return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d parent lane copies", len(txids))
-		}
-
-		if batchPolicy.TotalTimeout == 0 || batchPolicy.TotalTimeout > remaining {
-			batchPolicy.TotalTimeout = remaining
-		}
-
-		if batchPolicy.SocketTimeout == 0 || batchPolicy.SocketTimeout > remaining {
-			batchPolicy.SocketTimeout = remaining
-		}
 	}
 
 	policy := aerospike.NewBatchWritePolicy()
@@ -225,7 +305,13 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		return nil
 	}
 
-	err := s.client.BatchOperate(batchPolicy, records)
+	batchPolicy, err := s.deadlineBatchPolicy(ctx)
+	if err != nil {
+		utxo.CountLaneParentCopyRepairs(laneStoreName, 0, len(records))
+		return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d parent lane copies", len(records), err)
+	}
+
+	err = s.batchOperate(batchPolicy, records)
 
 	written, failed := 0, 0
 

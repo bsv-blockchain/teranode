@@ -829,6 +829,34 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 	require.True(t, ok, "the child's create carried its parent's position")
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(202, 1)))}, copied)
+
+	// A chained child an earlier attempt stored, with a copy that attempt could not confirm, is
+	// spent with its own position, and its copy is repaired from its spends.
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 5), lane.Pack(202, 3), lane.Pack(202, 4)))
+
+	grandparent2 := laneParent(t, 8, 1)
+	_, _, err = store.SpendAndCreate(ctx, grandparent2, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	parent2 := laneChild(t, grandparent2, 0)
+	require.NoError(t, parent2.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+	child2 := laneChild(t, parent2, 1)
+	storedPosition := lane.Pack(202, 9)
+	_, err = store.Create(ctx, child2, 100, utxo.WithLanePosition(storedPosition), utxo.WithParentLanePositions([]uint64{lane.Pack(202, 99)}))
+	require.NoError(t, err)
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{parent2, child2}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxExisted, results[1].Status)
+
+	v, ok = recordBin(t, client, store, parent2, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []uint64{0, storedPosition}, slotLanes(t, v), "the stored child's own position")
+
+	copied, ok = recordBin(t, client, store, child2, 0, fields.ParentLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(202, 3)))}, copied, "repaired to the parent's real position")
 }
 
 // Every spend answers the spent record's own lane position, so a child written from its spends can

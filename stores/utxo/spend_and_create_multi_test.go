@@ -214,10 +214,9 @@ func (s *listLaneFakeStore) BatchDecorate(_ context.Context, items []*Unresolved
 	return nil
 }
 
-// A below-checkpoint list creates a child with a parent in the list before its spends, with the
-// positions the list took for its parents. When a parent was already stored, or the child also
-// spends an outside parent, the list repairs the copy from the spends' answers, or removes it when
-// they gave none. A stored transaction is spent with the position its record holds.
+// A below-checkpoint list creates a chained child from the positions it took for its parents, and
+// repairs that copy from the spends' answers when a parent was already stored or outside the list,
+// or removes it when they gave none to confirm it.
 func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	outside := outsideOutpoint(1)
 	parent := multiTx(t, 1, 3, outsideOutpoint(2))

@@ -1,8 +1,12 @@
 package aerospike
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -141,6 +145,41 @@ func TestCountLaneParentPositionsReasons(t *testing.T) {
 			before := laneParentReasonCount(t, tc.want)
 			s.countLaneParentPositions([]*utxo.Spend{{Vout: pageVout}}, tc.carried)
 			require.InDelta(t, 1, laneParentReasonCount(t, tc.want)-before, 0)
+		})
+	}
+}
+
+// The repair and the read of a list's stored records are sent with their batch timeouts cut to the
+// caller's deadline, so a stalled server cannot hold a list past it.
+func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {
+	var sent *aerospike.BatchPolicy
+
+	s := &Store{settings: test.CreateBaseTestSettings(t), namespace: "test", setName: "txs",
+		batchOperateFn: func(policy *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) aerospike.Error {
+			sent = policy
+			return nil
+		}}
+
+	for name, send := range map[string]func(ctx context.Context) error{
+		"repair": func(ctx context.Context) error {
+			return s.RepairParentLanePositions(ctx, []chainhash.Hash{{1}}, [][]uint64{{lane.Pack(1, 1)}})
+		},
+		"read": func(ctx context.Context) error {
+			_, err := s.ReadListLanes(ctx, []chainhash.Hash{{1}})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent = nil
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+
+			require.NoError(t, send(ctx))
+			require.NotNil(t, sent)
+			require.Positive(t, sent.TotalTimeout)
+			require.LessOrEqual(t, sent.TotalTimeout, 2*time.Second)
+			require.LessOrEqual(t, sent.SocketTimeout, 2*time.Second)
 		})
 	}
 }
