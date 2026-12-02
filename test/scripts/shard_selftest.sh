@@ -34,13 +34,14 @@ loads=$(for i in $(seq 0 $((TOTAL-1))); do
         if (f[2] + 0 > max) max = f[2] + 0
       }
       for (i = 1; i < n; i++) { x = v[i]; for (j = i - 1; j >= 0 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
-      median = n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2
+      median = (v[int((n - 1) / 2)] + v[int(n / 2)]) / 2
     }
     { load += ($0 in w) ? w[$0] : median }
     END { print load + 0, max + 0 }'
 done)
-spread=$(echo "$loads" | awk '{ if (NR == 1 || $1 > hi) hi = $1; if (NR == 1 || $1 < lo) lo = $1; max = $2 } END { print hi - lo, max }')
-if [ "$TOTAL" -gt 1 ] && [ "${spread% *}" -gt "${spread#* }" ]; then
+if ! spread=$(echo "$loads" | awk '
+    { if (NR == 1 || $1 > hi) hi = $1; if (NR == 1 || $1 < lo) lo = $1; max = $2 }
+    END { print hi - lo, max; exit (hi - lo > max) }'); then
   echo "FAIL: shard loads differ by ${spread% *} s, more than the heaviest spec (${spread#* } s)"
   echo "$loads"
   exit 1

@@ -152,9 +152,7 @@ if [ -n "${TOTAL}" ]; then
                 for (j = i - 1; j >= 0 && vals[j] > v; j--) vals[j + 1] = vals[j]
                 vals[j + 1] = v
             }
-            if (nv == 0) fallback = 1
-            else if (nv % 2) fallback = vals[(nv - 1) / 2]
-            else fallback = (vals[nv / 2 - 1] + vals[nv / 2]) / 2
+            fallback = nv > 0 ? (vals[int((nv - 1) / 2)] + vals[int(nv / 2)]) / 2 : 1
             for (i = 0; i < n; i++) {
                 w[i] = (spec[i] in known) ? known[spec[i]] : fallback
                 order[i] = i
