@@ -433,16 +433,20 @@ func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
 			}
 
 			// Writers running while GetAddress itself runs, so a copy made after the
-			// lock is released is caught as well as a live entry handed out.
+			// lock is released is likely, though not certain, to be caught too.
+			started := make(chan struct{})
 			writing := make(chan struct{})
 
 			go func() {
 				defer close(writing)
+				close(started)
 
 				for i := 0; i < 2000; i++ {
 					refresh()
 				}
 			}()
+
+			<-started
 
 			for i := 0; i < 2000; i++ {
 				require.NotNil(t, n.GetAddress())
