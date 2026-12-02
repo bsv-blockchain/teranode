@@ -522,10 +522,11 @@ func (c *createUntilDone) Create(ctx context.Context, _ *bt.Tx, _ uint32, _ ...u
 	return nil, c.fail(ctx.Err())
 }
 
-// Spend runs past the call's bound, so Create is always reached and fails with
-// the context's error: the bound expires while Create waits, or before it starts
-// when the spend outlasts the bound. Under load a 200ms bound otherwise cut the
-// spend's own transaction, and Create was never reached.
+// Spend runs past the call's bound, so a spend that succeeds is followed by
+// Create, which returns only once the context is done: the bound expires while
+// Create waits, or before it starts when the spend outlasts the bound. Under load
+// a 200ms bound otherwise cut the spend's own transaction, and Create was never
+// reached.
 func (c *createUntilDone) Spend(ctx context.Context, tx *bt.Tx, h uint32, ignoreFlags ...utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
 	return c.SequentialStore.Spend(context.WithoutCancel(ctx), tx, h, ignoreFlags...)
 }
