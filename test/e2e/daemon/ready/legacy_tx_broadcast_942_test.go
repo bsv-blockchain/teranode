@@ -70,8 +70,8 @@ func TestLegacyTxBroadcast942_TeranodeRPCToSVMempool(t *testing.T) {
 	sv := svnode.New(opts)
 	require.NoError(t, sv.Start(ctx), errStartSVNode)
 	// Use a fresh context for the cleanup Stop: t.Context() is cancelled
-	// at end-of-test BEFORE deferred functions run, which would force the
-	// SV container shutdown rather than letting it stop gracefully.
+	// at end-of-test BEFORE deferred functions run, and Stop needs a live
+	// context for the Docker calls that remove the container.
 	defer func() { _ = sv.Stop(context.Background()) }()
 
 	_, err := sv.Generate(initialHeight)
