@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/services/legacy/addrmgr"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/stretchr/testify/require"
 )
 
 // naTest is used to describe a test to be performed against the NetAddressKey
@@ -236,7 +237,8 @@ func TestAttempt(t *testing.T) {
 	// against the address: it paces retries rather than judging the peer.
 	n.Attempt(na, false)
 
-	if ka.LastAttempt().IsZero() {
+	// GetAddress hands out a copy, so ask again for the state after Attempt.
+	if n.GetAddress().LastAttempt().IsZero() {
 		t.Errorf("Address should have an attempt, but does not")
 	}
 }
@@ -257,7 +259,7 @@ func TestConnected(t *testing.T) {
 
 	n.Connected(na)
 
-	if !ka.NetAddress().Timestamp.After(na.Timestamp) {
+	if !n.GetAddress().NetAddress().Timestamp.After(na.Timestamp) {
 		t.Errorf("Address should have a new timestamp, but does not")
 	}
 }
@@ -372,6 +374,58 @@ func TestGetAddress(t *testing.T) {
 	numAddrs := n.NumAddresses()
 	if numAddrs != 1 {
 		t.Errorf("Wrong number of addresses: got %d, want %d", numAddrs, 1)
+	}
+}
+
+// TestGetAddressDoesNotRaceUpdates pins that what GetAddress returns can be read
+// after the lock is released, as nextConnectAddress does, while peers refresh the
+// same entry. The channel orders neither side's reads against the other's writes.
+func TestGetAddressDoesNotRaceUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tried bool
+	}{
+		{name: "entry in the new table"},
+		{name: "entry in the tried table", tried: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := addrmgr.New(ulogger.TestLogger{}, "testgetaddressrace", lookupFunc)
+			src := wire.NewNetAddressIPPort(net.ParseIP("173.194.115.1"), 8333, wire.SFNodeNetwork)
+			na := wire.NewNetAddressIPPort(net.ParseIP(someIP), 8333, wire.SFNodeNetwork)
+			n.AddAddress(na, src)
+
+			if tc.tried {
+				n.Good(na)
+			}
+
+			for round := 1; round <= 20; round++ {
+				ka := n.GetAddress()
+				require.NotNil(t, ka)
+				require.Equal(t, tc.tried, addrmgr.TstKnownAddressTried(ka))
+
+				handedOut := make(chan struct{})
+				updated := make(chan struct{})
+
+				go func() {
+					defer close(updated)
+					<-handedOut
+
+					// A strictly newer timestamp is what makes updateAddress swap ka.na.
+					refreshed := *na
+					refreshed.Timestamp = na.Timestamp.Add(time.Duration(round) * time.Minute)
+					n.AddAddresses([]*wire.NetAddress{&refreshed}, src)
+					n.Attempt(&refreshed, true)
+				}()
+
+				close(handedOut)
+
+				require.Equal(t, someIP, ka.NetAddress().IP.String())
+				_ = ka.LastAttempt()
+				_ = ka.Attempts()
+
+				<-updated
+			}
+		})
 	}
 }
 
@@ -522,11 +576,11 @@ func TestAttemptCountsOnlyBlameworthyFailures(t *testing.T) {
 			n.Attempt(na, false)
 		}
 
-		if got := ka.Attempts(); got != 0 {
+		if got := n.GetAddress().Attempts(); got != 0 {
 			t.Errorf("failures the node cannot blame on the peer must not count: got %d attempts, want 0", got)
 		}
 
-		if ka.LastAttempt().IsZero() {
+		if n.GetAddress().LastAttempt().IsZero() {
 			t.Error("the attempt time should still be recorded, so retries stay paced")
 		}
 	})
@@ -546,7 +600,7 @@ func TestAttemptCountsOnlyBlameworthyFailures(t *testing.T) {
 
 		n.Attempt(na, true)
 
-		if got := ka.Attempts(); got != 1 {
+		if got := n.GetAddress().Attempts(); got != 1 {
 			t.Fatalf("a blameworthy failure should count: got %d attempts, want 1", got)
 		}
 
@@ -557,7 +611,7 @@ func TestAttemptCountsOnlyBlameworthyFailures(t *testing.T) {
 			n.Attempt(na, true)
 		}
 
-		if got := ka.Attempts(); got != 1 {
+		if got := n.GetAddress().Attempts(); got != 1 {
 			t.Errorf("repeated failures between successes should count once: got %d attempts, want 1", got)
 		}
 
@@ -566,7 +620,7 @@ func TestAttemptCountsOnlyBlameworthyFailures(t *testing.T) {
 		n.Good(na)
 		n.Attempt(na, true)
 
-		if got := ka.Attempts(); got != 1 {
+		if got := n.GetAddress().Attempts(); got != 1 {
 			t.Errorf("Good resets the count, so the next failure is the first again: got %d attempts, want 1", got)
 		}
 	})
@@ -593,7 +647,7 @@ func TestAttemptCountsFromColdStart(t *testing.T) {
 	// has not yet completed a handshake with anybody.
 	n.Attempt(ka.NetAddress(), true)
 
-	if got := ka.Attempts(); got != 1 {
+	if got := n.GetAddress().Attempts(); got != 1 {
 		t.Errorf("a blameworthy failure before the first success must still count: got %d attempts, want 1", got)
 	}
 
@@ -602,7 +656,7 @@ func TestAttemptCountsFromColdStart(t *testing.T) {
 		n.Attempt(ka.NetAddress(), true)
 	}
 
-	if got := ka.Attempts(); got != 1 {
+	if got := n.GetAddress().Attempts(); got != 1 {
 		t.Errorf("repeated failures between successes should count once: got %d attempts, want 1", got)
 	}
 }

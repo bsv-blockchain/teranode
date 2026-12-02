@@ -933,6 +933,12 @@ func NetAddressKey(na *wire.NetAddress) string {
 // random one from the possible addresses with preference given to ones that
 // have not been used recently and should not pick 'close' addresses
 // consecutively.
+//
+// The result is a copy of the entry, taken under a.mtx, and belongs to the
+// caller. The caller reads it after the lock is released while peer goroutines
+// go on updating the entry itself (AddAddresses, Attempt, Good), so handing out
+// the entry would race them. The copy does not follow later updates: call
+// GetAddress again for fresh state.
 func (a *AddrManager) GetAddress() *KnownAddress {
 	// Protect concurrent access.
 	a.mtx.Lock()
@@ -967,21 +973,22 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 
 			if float64(randval) < (factor * ka.chance() * float64(large)) {
 				a.logger.Debugf("Selected %v from tried bucket", NetAddressKey(ka.na))
-				return ka
+				return ka.snapshot()
 			}
 
 			factor *= 1.2
 		}
 	}
 
-	return a.selectNew()
+	return a.selectNew().snapshot()
 }
 
 // UnverifiedAddress is what one new-table entry looks like from outside the
 // address manager: the fields that decide whether an address is worth dialling,
 // copied out under a.mtx.
 //
-// It exists because *KnownAddress cannot safely leave the manager. None of its
+// It exists because a live *KnownAddress cannot safely leave the manager (which
+// is why GetAddress hands out a copy instead). None of its
 // accessors takes a lock (knownaddress.go), while Attempt and Good write the
 // same fields under a.mtx from peer goroutines, so a caller that held the entry
 // and read it afterwards would race them. Handing back values read inside the

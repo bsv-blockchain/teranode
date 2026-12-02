@@ -37,10 +37,9 @@ func (ka *KnownAddress) NetAddress() *wire.NetAddress {
 // selection weight by 1.5 per attempt, and isBad condemns an address with
 // three failures and no success.
 //
-// NOT safe for concurrent access: ka.attempts is written by AddrManager under
-// its own mutex, which this does not take (the same is true of every other
-// accessor on this type). Read it from a goroutine that is not racing the
-// address manager — in practice, tests.
+// Like every accessor on this type it takes no lock. That is safe on what
+// GetAddress returns, which is a copy the caller owns. Entries inside the
+// manager are written under a.mtx and must only be read under it.
 func (ka *KnownAddress) Attempts() int {
 	return ka.attempts
 }
@@ -48,6 +47,16 @@ func (ka *KnownAddress) Attempts() int {
 // LastAttempt returns the last time the known address was attempted.
 func (ka *KnownAddress) LastAttempt() time.Time {
 	return ka.lastattempt
+}
+
+// snapshot returns a copy of the entry for a caller outside the manager, and
+// must be called under a.mtx. The copy shares na and srcAddr, which is safe
+// because the manager never changes a published wire.NetAddress in place: every
+// update copies it, changes the copy and swaps the pointer.
+func (ka *KnownAddress) snapshot() *KnownAddress {
+	kaCopy := *ka
+
+	return &kaCopy
 }
 
 // chance returns the selection probability for a known address.  The priority
