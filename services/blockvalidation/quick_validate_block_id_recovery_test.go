@@ -165,7 +165,6 @@ func (h *preBindHarness) openFileChain() blockchainstore.Store {
 
 	store, err := blockchainstore.NewStore(logger, &url.URL{Scheme: "sqlite", Path: "/blockchain"}, h.bv.settings)
 	require.NoError(h.t, err)
-	h.t.Cleanup(func() { _ = store.Close(context.Background()) })
 	startBlockIDsApart(h.t, store)
 
 	localClient, err := blockchain.NewLocalClient(logger, h.bv.settings, store, nil, nil)
