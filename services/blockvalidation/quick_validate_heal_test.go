@@ -3,7 +3,6 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +30,6 @@ import (
 	aerospikestore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -1594,12 +1592,10 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 type crashMode struct {
 	backend  string
 	skipLock bool
-	url      *url.URL
-	sets     *atomic.Int64
 }
 
-// forEachCrashMode runs fn on SQLite and on one Aerospike container, each with the UTXO lock taken
-// and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
+// forEachCrashMode runs fn on SQLite and on the shared Aerospike container, each with the UTXO lock
+// taken and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
 // transactions.
 func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 	forEachCrashModeOn(t, []string{"sqlite", "aerospike"}, fn)
@@ -1607,33 +1603,10 @@ func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 
 // forEachCrashModeOn is forEachCrashMode on the named backends only.
 func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, mode crashMode)) {
-	var aerospikeURL *url.URL
-
-	parent := t
-	sets := &atomic.Int64{}
-
 	for _, backend := range backends {
 		for _, skipLock := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s skip lock %t", backend, skipLock), func(t *testing.T) {
-				mode := crashMode{backend: backend, skipLock: skipLock, sets: sets}
-
-				if backend == "aerospike" {
-					if aerospikeURL == nil {
-						raw, cleanup, err := aerospiketest.InitAerospikeContainer()
-						if err != nil {
-							t.Skipf("Aerospike container not available: %v", err)
-						}
-
-						parent.Cleanup(func() { _ = cleanup() })
-
-						aerospikeURL, err = url.Parse(raw)
-						require.NoError(t, err)
-					}
-
-					mode.url = aerospikeURL
-				}
-
-				fn(t, mode)
+				fn(t, crashMode{backend: backend, skipLock: skipLock})
 			})
 		}
 	}
@@ -1649,12 +1622,9 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 		return h
 	}
 
-	u := *mode.url
-	q := u.Query()
-	q.Set("set", fmt.Sprintf("crash%d", mode.sets.Add(1)))
-	u.RawQuery = q.Encode()
-
-	store, err := aerospikestore.New(h.ctx, ulogger.TestLogger{}, h.bv.settings, &u)
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := aerospikestore.New(t.Context(), ulogger.TestLogger{}, h.bv.settings, sharedAerospikeSet(t, "crash"))
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
@@ -1878,6 +1848,8 @@ func TestQuickValidate_CombinedCallLandsInPart_RetryFinishes(t *testing.T) {
 // as catch-up does: the block must end as a clean run leaves it, with every record cleared to spend.
 func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *testing.T) {
 	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		waits := 0
+
 		for _, wide := range []struct {
 			name string
 			tx   int
@@ -1901,8 +1873,11 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 
 					for _, name := range inner {
 						for _, lostReply := range []bool{false, true} {
-							// One kill that leaves the lock waits out its real TTL; the rest delete it.
+							// One kill that leaves the lock waits out a short TTL of its own; the rest delete it.
 							waitTTL := name == "aerospike create record 0" && lostReply && !mode.skipLock && wide.tx == 0 && order[0] == 0
+							if waitTTL {
+								waits++
+							}
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
 								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
@@ -1913,6 +1888,10 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 					}
 				})
 			}
+		}
+
+		if !mode.skipLock {
+			require.Equal(t, 1, waits, "one kill must wait out the lock's TTL on the server")
 		}
 	})
 }
@@ -1954,6 +1933,10 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 		return spendFromEveryRecord(h, f.txs[wideTx], f.block.Height+1)
 	})
 
+	if waitTTL && failure == "" {
+		require.True(t, w.expiredByTTL, "the kill must leave the lock held, and the server must expire it")
+	}
+
 	return got, names, failure
 }
 
@@ -1973,7 +1956,14 @@ type wideCreateKill struct {
 	lockBins []*aerospike.Bin
 	lockTTL  uint32
 	inFlight bool // the lock is taken and the master's clear has not returned
+
+	// expiredByTTL is set once a lock still held when expireLock began has expired on the server.
+	expiredByTTL bool
 }
+
+// waitedLockTTL is the TTL in seconds expireLock cuts a held lock to before waiting it out. Its
+// deadline is bound to it, so a wait that falls back to the store's own TTL fails.
+const waitedLockTTL = 3
 
 func armWideCreateKill(t *testing.T, store *aerospikestore.Store, tx *bt.Tx, order []int, k *killSwitch) *wideCreateKill {
 	w := &wideCreateKill{t: t, k: k, store: store, external: store.GetExternalStore(), order: order, records: map[string]int{}}
@@ -2151,10 +2141,24 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 		return
 	}
 
+	held, err := client.Exists(nil, w.lockKey)
+	require.NoError(w.t, err)
+	require.True(w.t, held, "the lock must still be held when the wait for its TTL begins")
+
+	// The lock kept the store's own TTL while quick validation ran against it; only now is it cut
+	// to seconds, so a slow run cannot see it expire early.
+	require.NoError(w.t, client.Touch(aerospike.NewWritePolicy(0, waitedLockTTL), w.lockKey))
+
+	lock, err := client.Get(nil, w.lockKey)
+	require.NoError(w.t, err)
+	require.LessOrEqual(w.t, lock.Expiration, uint32(waitedLockTTL), "the lock a test waits out must carry the short TTL")
+
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
 		return err == nil && !exists
-	}, time.Duration(w.lockTTL+15)*time.Second, time.Second, "the lock must expire with its TTL")
+	}, (waitedLockTTL+15)*time.Second, 250*time.Millisecond, "the lock must expire with its %d s TTL", waitedLockTTL)
+
+	w.expiredByTTL = true
 }
 
 // recordsAndSpends describes each of f's records, and who spends each of its outputs, in a form
