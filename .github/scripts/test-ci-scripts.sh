@@ -27,10 +27,14 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
   rm -rf "$d" && mkdir -p "$d"
   for e in "$root"/*; do ln -s "$e" "$d/"; done
   cp -R "$root/.github" "$d/"
-  # EXTRA_TEST="<top-level package dir>:<declaration>" adds a test file to a copy of that package.
+  # EXTRA_TEST="<top-level package dir>:<declaration>" adds a test file to a copy of that package,
+  # behind //go:build EXTRA_TAG when that is set.
   if [ -n "${EXTRA_TEST:-}" ]; then
     rm "$d/${EXTRA_TEST%%:*}" && cp -RL "$root/${EXTRA_TEST%%:*}" "$d/"
-    printf 'package %s\n\nimport "testing"\n\n%s\n' "${EXTRA_TEST%%:*}" "${EXTRA_TEST#*:}" >"$d/${EXTRA_TEST%%:*}/zz_shard_check_test.go"
+    {
+      [ -z "${EXTRA_TAG:-}" ] || printf '//go:build %s\n\n' "$EXTRA_TAG"
+      printf 'package %s\n\nimport "testing"\n\n%s\n' "${EXTRA_TEST%%:*}" "${EXTRA_TEST#*:}"
+    } >"$d/${EXTRA_TEST%%:*}/zz_shard_check_test.go"
   fi
   for wf in "$@"; do
     sed -E "$expr" "$d/.github/workflows/$wf" >"$d/edited" && mv "$d/edited" "$d/.github/workflows/$wf"
@@ -53,6 +57,12 @@ WANT_MSG='it matches TestNewBlock' shard_case "skip pattern matches a test of a 
 WANT_MSG='it matches FuzzNewBlockFromBytes' shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
 WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Model' EXTRA_TEST=$'model:func /* a comment\nover two lines */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
   shard_case "skip pattern matches a test declared with a comment before its name" 1 's/^//' "$pr"
+tagged=$'model:func TestQuickValidate_KillAtEveryWrite_Tagged(t *testing.T) {}'
+WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=testtxmetacache EXTRA_TEST="$tagged" \
+  shard_case "skip pattern matches a test behind the shards' testtxmetacache tag" 1 's/^//' "$pr"
+WANT_MSG='it matches TestQuickValidate_KillAtEveryWrite_Tagged' EXTRA_TAG=race EXTRA_TEST="$tagged" \
+  shard_case "skip pattern matches a test behind the race tag -race sets" 1 's/^//' "$pr"
+EXTRA_TAG=bvgaps EXTRA_TEST="$tagged" shard_case "skip pattern matches a test behind a tag the shards never set" 0 's/^//' "$pr"
 shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
 shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
 shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"

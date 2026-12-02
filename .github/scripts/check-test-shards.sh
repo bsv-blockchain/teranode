@@ -24,8 +24,11 @@ if [ -z "$test_names" ]; then
   go build -o "$test_names" .github/scripts/test-names.go
 fi
 # The tags the shards build tests with, so a test behind another tag counts as no test.
-test_tags="$(sed -nE 's/^TEST_BUILD_FLAGS = .*-tags "([^"]*)".*/\1/p' Makefile)"
+# -race sets the race tag.
+build_flags="$(sed -n 's/^TEST_BUILD_FLAGS = //p' Makefile)"
+test_tags="$(sed -nE 's/.*-tags "([^"]*)".*/\1/p' <<<"$build_flags")"
 [ -n "$test_tags" ] || err "could not read the test build tags from TEST_BUILD_FLAGS in Makefile"
+[[ " $build_flags " != *" -race "* ]] || test_tags+=" race"
 
 # One line per matrix shard, "<shard> <profile> <run>", then "coverage <shards>".
 matrix() {
