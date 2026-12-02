@@ -311,8 +311,7 @@ end
 -- item carries a non-zero lanePos, which teranode sends only with utxostore_laneMigration at shadow,
 -- so with lane positions off no record gains the bin. It grows with zeros to cover the output being
 -- spent and is never shrunk. Zero means no position. A spend repeated by the same spender writes
--- its position only into a slot that holds none, so a stored position never changes. Unspend zeroes
--- the output's 8 bytes.
+-- nothing, so a stored position never changes. Unspend zeroes the output's 8 bytes.
 local SLOT_LANE_POS_SIZE = 8
 
 -- Records position for the output at offset (0-based) and returns the bin to write back, which is
@@ -343,21 +342,6 @@ local function setSlotLanePos(lanes, offset, position)
     bytes_set_int64_le(lanes, base + 1, position)
 
     return lanes
-end
-
--- Returns the position recorded for the output at offset (0-based), 0 when there is none.
-local function getSlotLanePos(lanes, offset)
-    if lanes == nil then
-        return 0
-    end
-
-    local base = offset * SLOT_LANE_POS_SIZE
-
-    if bytes_size(lanes) < base + SLOT_LANE_POS_SIZE then
-        return 0
-    end
-
-    return bytes_get_int64_le(lanes, base + 1)
 end
 
 -- Zeroes the position recorded for the output at offset (0-based). Returns the bin to write back,
@@ -640,20 +624,6 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
                 local existingSpendHeight = getSpendHeight(spendHeights, offset)
                 if existingSpendHeight ~= nil then
                     idempotentHeights[idx] = existingSpendHeight
-                end
-
-                -- An earlier spend by this spender that carried no position left the slot empty;
-                -- the repeat fills it, and never overwrites a position already there.
-                local repeatLanePos = spend['lanePos']
-                if repeatLanePos ~= nil and repeatLanePos ~= 0 then
-                    if not slotLanesChanged then
-                        slotLanes = rec[BIN_SPEND_LANE_POS]
-                    end
-
-                    if getSlotLanePos(slotLanes, offset) == 0 then
-                        slotLanes = setSlotLanePos(slotLanes, offset, repeatLanePos)
-                        slotLanesChanged = true
-                    end
                 end
 
                 goto continue

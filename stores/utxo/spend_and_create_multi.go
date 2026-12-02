@@ -527,8 +527,8 @@ type listLaneStore interface {
 // ParentLanePositionsRepairer is a store that rewrites the copy of their parents' lane positions on
 // records it already holds: txids[i] gets parents[i]. A below-checkpoint list calls it for a child
 // whose copy turned out missing or wrong. A nil parents[i] removes the copy, and only while the
-// record still holds held[i], the copy the list wrote or read: a removal never undoes a copy
-// another attempt confirmed in the meantime. A rewrite ignores held[i].
+// record still holds held[i], the copy the list wrote or read: a removal leaves a copy another
+// attempt rewrote in the meantime. A rewrite ignores held[i].
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, parents, held [][]uint64) error
 }
@@ -637,6 +637,18 @@ func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 	return opts
 }
 
+// parentHoldsNoLanePosition reports whether any of spends was answered by a parent record that
+// holds no lane position.
+func parentHoldsNoLanePosition(spends []*Spend) bool {
+	for _, sp := range spends {
+		if sp != nil && sp.ParentHasNoLanePosition {
+			return true
+		}
+	}
+
+	return false
+}
+
 // parentsWritten reports whether the first wave wrote the record of every parent of transaction i
 // in the list, so each holds the position the list took for it.
 func (l *listLanes) parentsWritten(i int) bool {
@@ -661,7 +673,8 @@ func (l *listLanes) created(i int, ok bool) {
 // spends answered a copy different from the one it was written with, and of every already stored
 // chained child whose spends answered a copy different from the one it was read with. A copy written from the
 // position the list took for a parent that was already stored names a position that parent never
-// held; when the child's spends did not answer the real ones, the copy is removed.
+// held, which no other attempt's spends can answer either; when the child's spends did not answer
+// the real ones, the copy is removed.
 func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiResult) {
 	if l == nil {
 		return
@@ -695,8 +708,9 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		}
 
 		// A child an earlier attempt stored may hold a copy that attempt could not confirm, or none:
-		// its repeated spends answer the real positions. When they ran and answered none, nothing
-		// confirms a copy built from an earlier attempt's positions, so it is removed.
+		// its repeated spends answer the real positions. When a parent's record answered that it
+		// holds no position, no attempt can confirm any copy, so it is removed; an answer of none
+		// from a route or server that could not say leaves the copy as it is.
 		if stored, read := l.stored[i]; read && results[i].Status == MultiTxExisted {
 			want := SpendLanePositions(l.txs[i], results[i].Spends)
 
@@ -705,7 +719,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				txids = append(txids, l.list.TxIDs[i])
 				parents = append(parents, want)
 				held = append(held, stored)
-			case want == nil && stored != nil && results[i].Spends != nil:
+			case want == nil && stored != nil && parentHoldsNoLanePosition(results[i].Spends):
 				txids = append(txids, l.list.TxIDs[i])
 				parents = append(parents, nil)
 				held = append(held, stored)

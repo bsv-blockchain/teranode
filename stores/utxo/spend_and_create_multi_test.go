@@ -127,6 +127,8 @@ type listLaneFakeStore struct {
 	storedCopies map[chainhash.Hash][]uint64
 	readErr      error
 	unreadable   bool
+	// cannotSay makes every spend answer none the way a route or server that cannot report does.
+	cannotSay bool
 
 	mu        sync.Mutex
 	created   map[chainhash.Hash]*CreateOptions
@@ -153,7 +155,8 @@ func (s *listLaneFakeStore) answers(tx *bt.Tx) []*Spend {
 
 	for vin, in := range tx.Inputs {
 		parent := *in.PreviousTxIDChainHash()
-		spends[vin] = &Spend{TxID: &parent, Vout: in.PreviousTxOutIndex, ParentLanePosition: s.real[parent]}
+		spends[vin] = &Spend{TxID: &parent, Vout: in.PreviousTxOutIndex, ParentLanePosition: s.real[parent],
+			ParentHasNoLanePosition: s.real[parent] == lane.None && !s.cannotSay}
 	}
 
 	return spends
@@ -357,12 +360,14 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		stored     []uint64
 		readErr    error
 		unreadable bool
+		cannotSay  bool
 		wantRepair bool
 		want       []uint64
 		failed     float64
 	}{
 		{name: "the spends answer other positions", answered: true, stored: stale, wantRepair: true, want: []uint64{lane.Pack(4, 1)}},
-		{name: "the spends answer none", answered: false, stored: stale, wantRepair: true, want: nil},
+		{name: "the parent's record holds no position", answered: false, stored: stale, wantRepair: true, want: nil},
+		{name: "a route that cannot say answers none", answered: false, stored: stale, cannotSay: true},
 		{name: "the spends answer the same", answered: true, stored: []uint64{lane.Pack(4, 1)}},
 		{name: "the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1},
 		{name: "the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1},
@@ -378,7 +383,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 
 			fixture := newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child)
 			fixture.storedCopies = map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored}
-			fixture.readErr, fixture.unreadable = tc.readErr, tc.unreadable
+			fixture.readErr, fixture.unreadable, fixture.cannotSay = tc.readErr, tc.unreadable, tc.cannotSay
 			store := &listLaneReadingFake{listLaneFakeStore: fixture}
 
 			failedBefore := testutil.ToFloat64(prometheusLaneListStoredReads.WithLabelValues("failed"))

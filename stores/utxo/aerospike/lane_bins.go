@@ -384,7 +384,8 @@ func (s *Store) countLaneCheckpointSpends(n int) {
 // only when the spend carried the spender's position (carriedPosition) and the start-up probe found
 // the server reporting it; the expression operate reads it itself. Of the rest, an output past the
 // first utxoBatchSize lives on a page record, which holds no position when it was written before
-// page records carried one.
+// page records carried one. The rest are records that hold none, and each such spend is marked
+// ParentHasNoLanePosition.
 func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition bool) {
 	var reported, page, unasked, server, record int
 
@@ -401,6 +402,7 @@ func (s *Store) countLaneParentPositions(spends []*utxo.Spend, carriedPosition b
 		case s.utxoBatchSize > 0 && int(sp.Vout) >= s.utxoBatchSize:
 			page++
 		default:
+			sp.ParentHasNoLanePosition = true
 			record++
 		}
 	}

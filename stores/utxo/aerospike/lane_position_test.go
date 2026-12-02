@@ -328,8 +328,8 @@ func slotLanes(t *testing.T, v interface{}) []uint64 {
 }
 
 // A spend that carries the spender's lane position records it in each parent output's slot, in the
-// same write (teranode.lua). A repeat by the same spender fills only an empty slot, Unspend clears
-// the position, and a spend without one writes no slot bin at all.
+// same write (teranode.lua). A repeat by the same spender writes nothing, even into an empty slot,
+// Unspend clears the position, and a spend without one writes no slot bin at all.
 func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 	t.Parallel()
 
@@ -371,7 +371,9 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 		require.Equal(t, []uint64{0, 0, 0}, slotLanes(t, v), "Unspend clears the positions")
 	})
 
-	t.Run("a repeat fills a slot the first spend left empty", func(t *testing.T) {
+	// A repeat cannot tell the spender's own position from one taken afresh for a retried create, so
+	// it leaves an empty slot empty rather than name a position the spender may never hold.
+	t.Run("a repeat leaves a slot the first spend left empty", func(t *testing.T) {
 		parent := laneParent(t, 5, 2)
 		_, err := store.Create(ctx, parent, 100)
 		require.NoError(t, err)
@@ -387,15 +389,8 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 		_, err = store.SpendWithLanePosition(ctx, child, 101, position, utxo.IgnoreFlags{})
 		require.NoError(t, err)
 
-		v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
-		require.True(t, ok)
-		require.Equal(t, []uint64{position, position}, slotLanes(t, v), "the repeat filled both empty slots")
-
-		_, err = store.SpendWithLanePosition(ctx, child, 101, lane.Pack(3, 3), utxo.IgnoreFlags{})
-		require.NoError(t, err)
-
-		v, _ = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
-		require.Equal(t, []uint64{position, position}, slotLanes(t, v), "a filled slot is never overwritten")
+		_, ok = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.False(t, ok, "the repeat wrote no position")
 	})
 
 	t.Run("a spend without a position writes no slot bin", func(t *testing.T) {
@@ -731,8 +726,8 @@ func TestSpendAndCreateRecordsTheCreatesPositionInTheParentsSlot(t *testing.T) {
 
 // A spend that carried the spender's position and was refused partway keeps the position burned: a
 // parent spent before the refusal may keep it in its slot, because a rollback after a lock refusal is
-// skipped, a rollback after a double spend can fail, and a retry by the same spender never overwrites
-// it. Handing the position to the next create would leave that slot naming another transaction.
+// skipped, a rollback after a double spend can fail, and a retry by the same spender writes nothing
+// there. Handing the position to the next create would leave that slot naming another transaction.
 // A double spend of a single output, refused before any write, returns it (the shared contract).
 func TestRefusedLaneSpendKeepsItsPositionBurned(t *testing.T) {
 	t.Parallel()
@@ -817,6 +812,7 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 	client, store, _, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
@@ -925,6 +921,7 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 	client, store, _, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
@@ -973,6 +970,7 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		spends, err := store.Spend(ctx, laneChild(t, parent, 0), 101)
 		require.NoError(t, err)
 		requireAnswers(t, spends, lane.None)
+		require.False(t, spends[0].ParentHasNoLanePosition, "a spend that asked nothing learns nothing")
 	})
 
 	t.Run("a parent with no position answers none", func(t *testing.T) {
@@ -983,6 +981,7 @@ func TestSpendAnswersTheParentsLanePosition(t *testing.T) {
 		spends, err := store.SpendWithLanePosition(ctx, laneChild(t, parent, 0), 101, spender, utxo.IgnoreFlags{})
 		require.NoError(t, err)
 		requireAnswers(t, spends, lane.None)
+		require.True(t, spends[0].ParentHasNoLanePosition, "the parent's record answered that it holds none")
 	})
 
 	t.Run("an output on a page record answers from the page", func(t *testing.T) {

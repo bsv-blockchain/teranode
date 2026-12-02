@@ -190,6 +190,11 @@ type Spend struct {
 	// reads it at shadow.
 	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
 
+	// ParentHasNoLanePosition is true when the spend asked for TxID's lane position and its record
+	// answered that it holds none, as against a route, server or page that could not say. Only
+	// Aerospike sets it.
+	ParentHasNoLanePosition bool `json:"-"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -218,6 +223,8 @@ func (s *Spend) Clone() *Spend {
 		Vout:               s.Vout,
 		Err:                s.Err,
 		ParentLanePosition: s.ParentLanePosition,
+
+		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
 	}
 
 	if s.TxID != nil {

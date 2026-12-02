@@ -905,9 +905,8 @@ func (s *Store) probeNativeReplayProtection(ctx context.Context, policy *aerospi
 //     fully spent transaction with unspent outputs. The expression fast path does not save
 //     us: a re-spend there is FILTERED_OUT and re-issued through this same sub-op.
 //
-//  2. The idempotent report. A re-spend by the same spender spends nothing again
-//     (it only fills an empty lane-position slot), and the response says so in its
-//     idempotent list. Spend uses that to keep a
+//  2. The idempotent report. A re-spend by the same spender writes nothing, and
+//     the response says so in its idempotent list. Spend uses that to keep a
 //     historical confirmed spend out of the rollback set when another input of
 //     the same transaction fails; a dispatcher that omits the list makes the
 //     store unspend a confirmed output, which is a double-spend of it.

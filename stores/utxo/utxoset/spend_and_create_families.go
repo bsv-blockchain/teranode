@@ -1127,7 +1127,8 @@ func (w *nettedWrite) createInChunk(ctx context.Context, dbTx pgx.Tx, run *chunk
 		options := listItemOptions(w.list, w.positions, it.pos)
 
 		// The child's copy of its parents' lane positions, from what its spends answered: the
-		// outside coins spent above and the parents netted in this chunk.
+		// outside coins spent above and the parents netted in this chunk. A list names no copy of
+		// its own: ItemOptions clears ParentLanePositions.
 		if w.s.laneShadow {
 			options.ParentLanePositions = utxo.SpendLanePositions(it.tx, it.spends)
 		}
