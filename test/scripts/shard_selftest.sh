@@ -66,7 +66,7 @@ fi
 # of 0, 1, the upper or lower middle, or the heavy weight gives a different count.
 if [ "$TOTAL" -eq 2 ]; then
   count=$(echo "$full" | grep -c .)
-  heavy=$(echo "$full" | head -1)
+  heavy=${full%%$'\n'*}
   heavy_seconds=$((4 + 3 * (count - 4 - 10)))
   fixture=$(mktemp)
   trap 'rm -f "$fixture"' EXIT
