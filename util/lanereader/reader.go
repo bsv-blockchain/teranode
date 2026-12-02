@@ -499,12 +499,26 @@ func (r *Reader) walkLimit() int {
 // load reads the rows of each block and adds the blocks to idx.
 func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.BlockHeader, metas []*model.BlockHeaderMeta) error {
 	rows := make([][]lane.MapRow, len(headers))
+	// pending is whether a block's mined step may still insert rows: its mined_set was false, or
+	// for a block of only its coinbase, cleared while its rows were read (minedSetHeld).
+	pending := make([]bool, len(headers))
 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(loadConcurrency)
 
 	for i := range headers {
 		g.Go(func() error {
+			pending[i] = !metas[i].MinedSet
+
+			var before *model.BlockHeaderMeta
+
+			if metas[i].MinedSet && metas[i].TxCount == 1 {
+				var err error
+				if before, err = r.blockMeta(gCtx, headers[i]); err != nil {
+					return err
+				}
+			}
+
 			readCtx, cancel := context.WithTimeout(gCtx, readTimeout)
 			got, err := r.source.LaneMapRows(readCtx, metas[i].ID)
 
@@ -520,6 +534,15 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 
 			rows[i] = got
 
+			if before != nil && len(got) == 0 {
+				held, err := r.minedSetHeld(gCtx, headers[i], before)
+				if err != nil {
+					return err
+				}
+
+				pending[i] = !held
+			}
+
 			return nil
 		})
 	}
@@ -529,7 +552,7 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 	}
 
 	for i, h := range headers {
-		b := lane.IndexBlock{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), TxCount: metas[i].TxCount, RowsPending: !metas[i].MinedSet}
+		b := lane.IndexBlock{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), TxCount: metas[i].TxCount, RowsPending: pending[i]}
 		if h.HashPrevBlock != nil {
 			b.Parent = *h.HashPrevBlock
 		}
@@ -538,7 +561,7 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 			return err
 		}
 
-		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 0 {
+		if len(rows[i]) == 0 && pending[i] && metas[i].TxCount > 0 {
 			if r.rowsDue == nil {
 				r.rowsDue = map[uint32]time.Time{}
 			}
@@ -548,6 +571,35 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 	}
 
 	return nil
+}
+
+// blockMeta reads the metadata of the block with header h, its mined_set generation included.
+func (r *Reader) blockMeta(ctx context.Context, h *model.BlockHeader) (*model.BlockHeaderMeta, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	_, meta, err := r.source.GetBlockHeader(readCtx, h.Hash())
+	if err == nil && meta == nil {
+		err = errors.NewProcessingError("the blockchain service returned no metadata for block %s", h.Hash().String())
+	}
+
+	if err != nil {
+		return nil, errors.NewServiceError("reading the metadata of block %s", h.Hash().String(), err)
+	}
+
+	return meta, nil
+}
+
+// minedSetHeld reports whether the block with header h was mined, by the same write, both before
+// (before) and after its rows were read. A block of only its coinbase mined before the coinbase lane
+// has no rows; one whose mined_set was cleared in between is mined again and gets its coinbase's row.
+func (r *Reader) minedSetHeld(ctx context.Context, h *model.BlockHeader, before *model.BlockHeaderMeta) (bool, error) {
+	after, err := r.blockMeta(ctx, h)
+	if err != nil {
+		return false, err
+	}
+
+	return before.MinedSet && after.MinedSet && before.MinedSetGeneration == after.MinedSetGeneration, nil
 }
 
 // rereadRows reads the rows of each block in rowsDue, after a poll found the best block mined, and

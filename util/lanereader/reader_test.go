@@ -474,6 +474,53 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 	})
 }
 
+// A block of only its coinbase loaded as mined, whose mined_set is cleared while the reader reads its
+// rows, is mined again and gets its coinbase's row: the reader waits for that row and takes it.
+func TestReaderWaitsForTheRowOfACoinbaseOnlyBlockMinedAgainDuringItsLoad(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.add(nil, takes(t, 3, 1))
+		old := c.addCoinbaseOnly(b1)
+		tip := c.add(old, takes(t, 3, 2))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &tip.hash, nil))
+
+		source := &clearOnRowRead{Store: store, clear: old}
+		r := newReader(ulogger.TestLogger{}, source, 100)
+		h := chainhash.Hash{1}
+
+		follow(t, r)
+
+		state, _ := r.Snapshot().Block(old.id)
+		require.Equal(t, lane.BlockNoRows, state, "its mined_set was cleared during the load")
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, old.id, takes(t, lane.CoinbaseLane, uint64(old.id))))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
+
+		r.rereadRows(ctx)
+		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+			r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(old.id), true, old.height)
+		})
+	})
+}
+
+// clearOnRowRead clears the mined_set of block clear when the reader reads its rows.
+type clearOnRowRead struct {
+	blockchainstore.Store
+	clear *stored
+}
+
+func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
+	if id == c.clear.id {
+		if err := c.Store.ClearBlockMinedSet(ctx, &c.clear.hash); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.Store.LaneMapRows(ctx, id)
+}
+
 // countingRows counts each block's successful row reads, and fails every read while failing is set.
 type countingRows struct {
 	blockchainstore.Store
