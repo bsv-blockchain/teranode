@@ -287,10 +287,13 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	passStart := time.Now()
 	_, err = service.Prune(pruneCtx, pruneHeight, "<test-hash>")
 	require.NoError(t, err)
-	require.WithinDuration(t, time.Now().Add(2*time.Minute), time.Unix(0, service.laneJudgeDeadline.Load()), 30*time.Second,
-		"a pass starts a two-minute judging budget")
+
+	deadline := time.Unix(0, service.laneJudgeDeadline.Load())
+	require.False(t, deadline.Before(passStart.Add(2*time.Minute)), "a pass starts a two-minute judging budget")
+	require.False(t, deadline.After(time.Now().Add(2*time.Minute)), "a pass starts a two-minute judging budget")
 
 	require.Equal(t, before["both delete"]+2, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled), "settled and zero-output")
 	require.Equal(t, before["shallow"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
@@ -301,6 +304,29 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.Equal(t, before["fork"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderOffChain))
 	require.Equal(t, before["coinbase"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 	require.Equal(t, before["page reads"]+1, lanePageReads(t))
+
+	// A pass whose budget is spent still deletes a paged parent and its page, and judges nothing.
+	spend := laneJudgePassBudget
+	laneJudgePassBudget = -time.Second
+	t.Cleanup(func() { laneJudgePassBudget = spend })
+
+	master := put("past budget", 0, aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
+	page := put("past budget", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
+
+	budget := laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"})
+	pageReads := lanePageReads(t)
+
+	_, err = service.Prune(pruneCtx, pruneHeight, "<test-hash>")
+	require.NoError(t, err)
+
+	for _, key := range []*aerospike.Key{master, page} {
+		exists, eerr := client.Exists(nil, key)
+		require.NoError(t, eerr)
+		require.False(t, exists, "today's delete goes on past the budget")
+	}
+
+	require.Greater(t, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}), budget)
+	require.Equal(t, pageReads, lanePageReads(t), "no page read past the budget")
 }
 
 // pagedMasterChunk is a chunk of one mined master with one page, which today deletes.
@@ -1089,6 +1115,21 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, pageReads, "read before the budget ran out")
 	require.Equal(t, budget+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}))
+}
+
+// TestLaneShadowCountsThePageKeyBuildAsTheRulesTime: readPages's scan and page keys are the lane
+// rule's work, so they count in teranode_lane_pruner_judge_seconds_total.
+func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
+	svc := laneShadowTestService(t)
+	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return nil }
+
+	seconds := laneMetric(t, "teranode_lane_pruner_judge_seconds_total", map[string]string{"store": lanereader.PruneStoreAerospike})
+
+	lanes := svc.newLaneShadow(pagedMasterChunk(t, svc))
+	lanes.readPages()
+	lanes.abandon()
+
+	require.Greater(t, laneMetric(t, "teranode_lane_pruner_judge_seconds_total", map[string]string{"store": lanereader.PruneStoreAerospike}), seconds)
 }
 
 // TestLaneShadowCountsAFailedDeleteBatchUnjudged: a chunk whose delete batch fails is not judged.

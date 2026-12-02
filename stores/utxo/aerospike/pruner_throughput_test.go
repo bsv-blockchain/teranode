@@ -158,8 +158,10 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 
 	require.NoError(t, store.SetBlockHeight(1000))
 
+	var kids []*chainhash.Hash
+
 	if w.lanes != "" {
-		seedLaneShapes(t, ctx, store, children)
+		kids = seedLaneShapes(t, ctx, store, children)
 		startLaneReader(t, s, w.lanes == "shadow", children)
 	} else {
 		seedPruneWorkload(t, ctx, store, w, children)
@@ -233,6 +235,16 @@ func runPruneWorkload(t *testing.T, w pruneWorkload, children int) pruneResult {
 		} else {
 			require.Zero(t, result.judged, "nothing is judged at off")
 		}
+
+		// Read after the measurements, so the reads are not counted.
+		for _, kid := range kids {
+			key, kerr := aerospike.NewKey(store.GetNamespace(), store.GetSet(), uaerospike.CalculateKeySourceInternal(kid, 0))
+			require.NoError(t, kerr)
+
+			exists, eerr := client.Exists(nil, key)
+			require.NoError(t, eerr)
+			require.False(t, exists, "every seeded child is pruned")
+		}
 	} else {
 		require.Equal(t, int64(children), deleted, "every seeded child must be pruned and nothing else")
 	}
@@ -269,7 +281,7 @@ func laneShapePosition(n int, spender bool) uint64 {
 // three outputs of its own (laneShapeOutputs), all spent by one grandchild (a paged child by several). Parents keep an unspent
 // output and survive; parents and children are mined at 1000, grandchildren at 1001, so only the
 // children become due. At shadow every create and spend carries a lane position.
-func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, children int) {
+func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, children int) []*chainhash.Hash {
 	t.Helper()
 
 	const workers = 32
@@ -280,6 +292,7 @@ func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, chil
 		mu       sync.Mutex
 		mined    []*chainhash.Hash
 		minedTop []*chainhash.Hash
+		kids     []*chainhash.Hash
 		wg       sync.WaitGroup
 	)
 
@@ -346,6 +359,7 @@ func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, chil
 
 		mu.Lock()
 		mined = append(mined, parent.TxIDChainHash(), child.TxIDChainHash())
+		kids = append(kids, child.TxIDChainHash())
 		minedTop = append(minedTop, grandchildren...)
 		mu.Unlock()
 
@@ -388,6 +402,8 @@ func seedLaneShapes(t *testing.T, ctx context.Context, store *astore.Store, chil
 
 	setMinedInBatches(t, ctx, store, mined, 1000)
 	setMinedInBatches(t, ctx, store, minedTop, 1001)
+
+	return kids
 }
 
 // startLaneReader gives the process the lane reader shadow needs: an index of a main chain of heights
