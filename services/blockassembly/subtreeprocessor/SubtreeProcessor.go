@@ -6647,7 +6647,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.phases.done("mark_sets")
 
 	// Store the subtrees this reorg built before any longest-chain mark, and announce them only
-	// after the marks (issue 2269, decision 2). With blockassembly_reorgStoreDeadline set, a store
+	// after the marks (issue 2269, decision 2). With blockassembly_storedPrefixTemplate on and
+	// blockassembly_reorgAwaitedSubtrees set, only the first K0 are waited for here; the tail stays
+	// queued and is announced when its store settles. With blockassembly_reorgStoreDeadline set, a store
 	// that failed or did not finish in time fails the reorg here, before anything irreversible
 	// below, and a reset follows (failedForkReorgNeedsReset). At 0 the wait is on ErrChan as before:
 	// an error there still fails the reorg, a write that failed and went to the retry path does not.
@@ -6686,8 +6688,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 	stp.phases.done("marks")
 
-	// Announce the subtrees stored above. They are in the store, so the store's Exists path
-	// announces them; nothing waits for it. A failed announcing send (its retention update on the
+	// Announce the subtrees stored above. The awaited ones are in the store, so the store's Exists
+	// path announces them; with K0 the tail is tagged to announce when its queued store settles
+	// (announceChainedSubtrees). Nothing waits for it. A failed announcing send (its retention update on the
 	// Exists path, say) loses that one announcement and is only logged: the awaited send set the
 	// same retention, and a reset is too high a price. Do not put the wait back.
 	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", 0, false, 0); err != nil {
