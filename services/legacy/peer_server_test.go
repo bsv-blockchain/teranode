@@ -1654,6 +1654,7 @@ func TestHandleUnbanPeerMsg_AcceptsAnIPAndASubnet(t *testing.T) {
 	}
 
 	state.banned.Set("8.8.8.8", time.Now().Add(time.Hour))
+	state.banned.Set("9.9.9.9", time.Now().Add(time.Hour))
 
 	srv.handleUnbanPeerMsg(state, "10.0.0.0/24")
 	require.False(t, srv.banList.IsBanned("10.0.0.5"), "the subnet is lifted")
@@ -1666,6 +1667,9 @@ func TestHandleUnbanPeerMsg_AcceptsAnIPAndASubnet(t *testing.T) {
 
 	srv.handleUnbanPeerMsg(state, "9.9.9.9:8333")
 	require.False(t, srv.banList.IsBanned("9.9.9.9"), "an IP:port still works")
+
+	_, held = state.banned.Get("9.9.9.9")
+	require.False(t, held, "the port is stripped before the host is lifted")
 }
 
 // The same with IPv6: a peer's Addr() is "[addr]:port" and a ban is an address or a CIDR prefix.
@@ -1731,21 +1735,6 @@ func TestHandleQuery_DisconnectNodeRemovesEveryMatchingInboundPeer(t *testing.T)
 	for _, sp := range remaining {
 		require.Equal(t, "192.168.1.1:8333", sp.Addr())
 	}
-}
-
-// Unbanning an IP:port lifts the host from the peer handler's own list, which is keyed by host.
-func TestHandleUnbanPeerMsg_AnIPAndPortLiftsTheHost(t *testing.T) {
-	srv := &server{logger: ulogger.TestLogger{}, ctx: t.Context(), banList: emptyWritableBanList(t)}
-	state := newTestPeerState()
-
-	require.NoError(t, srv.banList.Add(t.Context(), "9.9.9.9", time.Now().Add(time.Hour)))
-	state.banned.Set("9.9.9.9", time.Now().Add(time.Hour))
-
-	srv.handleUnbanPeerMsg(state, "9.9.9.9:8333")
-
-	_, held := state.banned.Get("9.9.9.9")
-	require.False(t, held, "the port is stripped before the host is lifted")
-	require.False(t, srv.banList.IsBanned("9.9.9.9"))
 }
 
 // A ban recorded while the server is running reaches the peer loop, which is what disconnects a
