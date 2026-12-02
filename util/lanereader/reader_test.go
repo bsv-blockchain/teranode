@@ -104,9 +104,8 @@ func (c *chain) add(parent *stored, rows ...[]lane.MapRow) *stored {
 	return c.addBlock(parent, 2, rows...)
 }
 
-// addCoinbaseOnly stores a block of only its coinbase on parent, which has no rows to hold.
-// addCoinbaseOnly stores a block of only its coinbase from before the coinbase lane: no rows, and
-// its mined step finished.
+// addCoinbaseOnly stores a block of only its coinbase on parent, as from before the coinbase lane:
+// no rows, and its mined step finished.
 func (c *chain) addCoinbaseOnly(parent *stored) *stored {
 	c.t.Helper()
 
@@ -310,7 +309,7 @@ func TestReaderCountsEachKind(t *testing.T) {
 		b1 := c.add(nil, takes(t, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
 		b2 := c.add(b1, takes(t, 3, 11, 12, 13, 14, 16, 17, 18, 19, 20))
 		b3 := c.add(b2)
-		// b4 holds only its coinbase, so it has nothing for a row to list.
+		// b4 holds only its coinbase and was mined before the coinbase lane, so it has no row.
 		b4 := c.addCoinbaseOnly(b3)
 
 		r := newReader(ulogger.TestLogger{}, store, 100)

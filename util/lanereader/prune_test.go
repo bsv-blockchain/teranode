@@ -381,7 +381,7 @@ func TestPruneJudgeNoRows(t *testing.T) {
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNoRows}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 
-	// A block of only its coinbase is not one: it has nothing for a row to list.
+	// A block of only its coinbase mined before the coinbase lane is not one: it has no row and is complete.
 	p = newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(160, laneRows(t, 9, 39))
 	p.coinbaseOnlyAt = 250
 

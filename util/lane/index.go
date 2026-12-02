@@ -457,8 +457,8 @@ const (
 	BlockNotLoaded BlockState = iota
 	// BlockNoRows is a loaded block the map holds no row for: one taken by quick validation, or one
 	// of our own before block assembly writes rows. A block of only its coinbase whose mined step had
-	// finished when loaded is not one: it has nothing for a row to list or its row was loaded
-	// (IndexBlock.TxCount and RowsPending).
+	// finished when loaded is not one: it has no row from before the coinbase lane, or its row was
+	// loaded (IndexBlock.TxCount and RowsPending).
 	BlockNoRows
 	// BlockHasRows is a loaded block with rows.
 	BlockHasRows
@@ -886,8 +886,8 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 		return nil
 	}
 
-	// A block of only its coinbase from before the coinbase lane has nothing for a row to list, so its
-	// empty rows are complete. Since then it has its coinbase's row, which can land after the load.
+	// A block of only its coinbase mined before the coinbase lane has no row, so its empty rows are
+	// complete. Since then it has its coinbase's row, which can land after the load.
 	st := &indexBlockState{IndexBlock: b, hasRows: len(rows) > 0 || (b.TxCount == 1 && !b.RowsPending), rows: loaded, lanes: lanes}
 	x.blocks[b.ID] = st
 	x.byHash[b.Hash] = b.ID

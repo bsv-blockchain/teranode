@@ -309,8 +309,8 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	require.Equal(t, BlockNotLoaded, state)
 	require.Equal(t, 2, c.idx.Snapshot().MainBlocksWithoutRows())
 
-	// A block of only its coinbase has nothing for a row to list: its empty rows are complete,
-	// and it does not count as a main-chain block without rows.
+	// A block of only its coinbase mined before the coinbase lane has no row: its empty rows are
+	// complete, and it does not count as a main-chain block without rows.
 	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 3, Height: 3, Hash: blockHash(3), Parent: blockHash(2), TxCount: 1}, nil))
 	c.tip(3)
 
