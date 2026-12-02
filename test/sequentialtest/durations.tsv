@@ -1,8 +1,9 @@
 # Seconds each sequential test spec takes on the CI x86 runner (the median of
 # four smoke workflow runs on 2026-12-02). run_tests_sequentially.sh reads this
 # to balance --shard/--total by time instead of by count. A spec missing from
-# this file is weighted at the median of the listed ones; a row for a spec that
-# no longer exists is ignored. Format: spec<TAB>seconds.
+# this file is weighted at the median of all rows here; a row for a spec that no
+# longer exists is never run but still counts toward that median.
+# Format: spec<TAB>seconds.
 #
 # To refresh it, take the "TIMING" lines the runner prints at the end of each
 # shard's results file (the sequentialtest-shard-N-results artifacts):

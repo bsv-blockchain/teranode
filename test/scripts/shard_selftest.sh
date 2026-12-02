@@ -46,16 +46,21 @@ if [ "$TOTAL" -gt 1 ] && [ "${spread% *}" -gt "${spread#* }" ]; then
   exit 1
 fi
 
-# A spec heavier than all the rest together gets a shard to itself when there are two;
-# specs missing from the file weigh the file's median (1 here), not the heavy one.
+# Known answer at two shards: one heavy spec, two listed at 1 s, and every other spec
+# missing from the file, so weighed at the file's median (1). The heavy spec is 10 s
+# lighter than all the 1 s specs together, so shard 1 fills to its weight and the last
+# 10 alternate, starting on shard 0: shard 0 holds the heavy spec and 5 more. A wrong
+# fallback weight (0, or the heavy spec's) gives a different shard 0.
 if [ "$TOTAL" -eq 2 ]; then
+  count=$(echo "$full" | grep -c .)
   heavy=$(echo "$full" | head -1)
+  heavy_seconds=$((count - 1 - 10))
   fixture=$(mktemp)
   trap 'rm -f "$fixture"' EXIT
-  printf '%s\t1000\n%s\t1\n%s\t1\n' "$heavy" "$(echo "$full" | sed -n 2p)" "$(echo "$full" | sed -n 3p)" > "$fixture"
+  printf '%s\t%s\n%s\t1\n%s\t1\n' "$heavy" "$heavy_seconds" "$(echo "$full" | sed -n 2p)" "$(echo "$full" | sed -n 3p)" > "$fixture"
   shard0=$(SEQUENTIAL_DURATIONS_FILE=$fixture "$SCRIPT" --shard 0 --total 2 --list-only)
-  if [ "$shard0" != "$heavy" ]; then
-    echo "FAIL: with one 1000 s spec, shard 0 should hold only '$heavy', got:"
+  if ! echo "$shard0" | grep -qxF "$heavy" || [ "$(echo "$shard0" | grep -c .)" -ne 6 ]; then
+    echo "FAIL: with one $heavy_seconds s spec, shard 0 should hold it and 5 one-second specs, got:"
     echo "$shard0"
     exit 1
   fi
