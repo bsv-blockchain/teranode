@@ -418,7 +418,7 @@ These should be fixed or deleted before anyone relies on them. Items marked ✓ 
 
 ### Vacuous or wired wrong
 
-- ✓ `CircuitBreakerStabilizes` (`catchup_network_resilience_test.go` ~296). It is the only test using the production circuit-breaker configuration. It sends requests as `peer-flapping-002`, reads the breaker for `peer-flapping-001`, and only logs the final state without asserting it. It therefore cannot detect GAP-BV-022.
+- ✓ `CircuitBreakerStabilizes` (`catchup_network_resilience_test.go` ~296), now `FlappingPeerKeepsItsBreakerClosed`. It sent requests as `peer-flapping-002`, read the breaker for `peer-flapping-001`, and only logged the final state; the client's retries also turned every failure into a success. It now alternates whole calls and asserts the breaker stays closed. GAP-BV-022 is covered by the `TestKnownDefect_*` breaker tests instead.
 - ✓ `TestMaliciousPeerFailover` and `TestBlockHandlerWithMaliciousPeer` (`malicious_peer_handling_test.go`). No P2P client is wired, so no peer is ever flagged malicious; a comment in the file says the tests should be updated. Neither tests PEER-003.
 - `TestCatchup_MemoryLimitPreCheck/"TruncatesHeadersToFitLimit"` (`catchup_test.go` ~2402) re-implements the truncation arithmetic inline and never calls production code.
 - `DetectBrokenHeaderChain`, `DetectLargeHiddenChain` and `Malicious Response Detection` (`catchup_malicious_peer_test.go`) assert only that an error occurred. `DetectBrokenHeaderChain` fails on the ancestor lookup, not the mid-chain break it is named for.

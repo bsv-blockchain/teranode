@@ -1290,12 +1290,13 @@ Fork-side `mined_set` clearing runs after the fork-depth and secret-mining check
 *Affects:* BV-CATCHUP-025.
 Production configures `MaxHalfOpenRequests = 1` and `SuccessThreshold = 2` (`Server.go` ~371). The Open → HalfOpen transition consumes the single half-open slot, and the slot counter is never decremented, so after one successful probe every further call is refused. Two successes are therefore unreachable, and the breaker stays half-open and refusing for that peer for the life of the process (`catchup/circuit_breaker.go` CanCall / RecordSuccess). Unit tests that cover closing use `MaxHalfOpenRequests = 3`. Verified by reading the code.
 *Work required:* release the half-open slot on each recorded outcome, or set the maximum to at least the success threshold. Add a test with the production configuration.
-*Proof:* confirmed by `TestKnownDefect_PeerCircuitBreaker_ClosesAfterSuccessfulProbesWithProductionConfig` (package `catchup`), which fails today (`make test-bvgaps`).
+*Proof:* confirmed by `TestKnownDefect_PeerCircuitBreaker_ClosesAfterSuccessfulProbesWithProductionConfig` and `TestKnownDefect_PeerCircuitBreaker_RecoversFromAnyStateWithProductionConfig` (package `catchup`), and by `TestKnownDefect_ServerPeerBreaker_ClosesAfterTheSuccessThreshold` (package `blockvalidation`, on the breaker `New` builds), which fail today (`make test-bvgaps`).
 
 **GAP-BV-023.** Circuit breaker records local faults.
 *Affects:* BV-CATCHUP-026.
 Failures of the node's own `GetBlockExists`, `GetBestBlockHeader` and `GetBlockLocator` are recorded against the peer's breaker (`catchup_get_block_headers.go` ~93, ~105, ~165). The breaker map is also never pruned.
 *Work required:* record only peer-attributable failures; bound the map.
+*Proof:* confirmed by `TestKnownDefect_LocalFaultsDuringHeaderFetchDoNotChargeThePeer` (package `blockvalidation`), which fails today (`make test-bvgaps`). The peer's reputation and the rotation report are already left alone; only the breaker is charged.
 
 **GAP-BV-024.** Throughput-based peer switching and the parallel-fetch worker limit are not implemented.
 *Affects:* BV-CATCHUP-023, BV-CATCHUP-024, BV-CONFIG-006.
