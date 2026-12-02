@@ -6669,6 +6669,14 @@ var sqlLaneColumns = []sqlLaneColumn{
 // recorded in spending_data, which the replay check reads.
 var spendingHeightColumn = sqlLaneColumn{"outputs", "spending_height", "INTEGER", "INTEGER"}
 
+// conflictOwnerColumn is transactions.conflict_owner and conflictRecoveryColumn is
+// conflict_intents.recovery. They are added like the lane columns, so an open on a current schema
+// takes no lock on either table.
+var (
+	conflictOwnerColumn    = sqlLaneColumn{"transactions", "conflict_owner", "BYTEA", "BLOB"}
+	conflictRecoveryColumn = sqlLaneColumn{"conflict_intents", "recovery", "BYTEA", "BLOB"}
+)
+
 // addLaneColumnSQL adds one lane column when it is missing. The catalog check skips the lock on a
 // current schema; IF NOT EXISTS makes a second process that passed the check at the same moment a
 // no-op instead of a duplicate-column error. lock_timeout bounds the wait for the
@@ -6687,12 +6695,11 @@ func addLaneColumnSQL(c sqlLaneColumn) string {
 	`
 }
 
-// laneColumnMigrationLimit is how long addLanePositionColumn retries, across all the lane
-// columns together, before the store refuses to open. At open, outputs.spending_height shares the
-// same deadline. It only matters on the first start of a
-// build against a database from before the columns, beside a process that keeps a transaction open
-// on transactions or outputs for all of this time. Other processes opening the store wait on the
-// schema lock for at most this long too, plus one last attempt.
+// laneColumnMigrationLimit is how long an open keeps retrying a refused table lock: once across
+// the lane columns and spending_height together, once across the two conflict columns, and once
+// for each missing index. It bounds the retries of the lock request, not the time an index build
+// takes once its lock is granted. It only matters when a column or index is missing, beside a
+// process that keeps a transaction open on its table for all of this time.
 var laneColumnMigrationLimit = 5 * time.Minute
 
 // addLanePositionColumn adds every lane column, under one deadline limit from now. For each, when
@@ -6713,6 +6720,10 @@ func addLanePositionColumn(db DBExecutor, limit time.Duration) error {
 }
 
 func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
+	return execWithLockRetry(db, addLaneColumnSQL(c), deadline)
+}
+
+func execWithLockRetry(db DBExecutor, stmt string, deadline time.Time) error {
 	ctx := context.Background()
 
 	switch e := db.(type) {
@@ -6723,7 +6734,6 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 	}
 
 	backoff := 50 * time.Millisecond
-	stmt := addLaneColumnSQL(c)
 
 	for {
 		_, err := db.Exec(stmt)
@@ -6739,6 +6749,24 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 
 		backoff = min(2*backoff, 2*time.Second)
 	}
+}
+
+// createPostgresIndex skips an existing index without taking a lock on its table. A missing
+// index retries its lock request for up to laneColumnMigrationLimit, each attempt under a 200ms
+// lock_timeout, so later writers on the table queue behind an attempt for at most that long. Once
+// the lock is granted they wait for the whole build.
+func createPostgresIndex(db DBExecutor, name, statement string) error {
+	deadline := time.Now().Add(laneColumnMigrationLimit)
+
+	return execWithLockRetry(db, `
+		DO $$
+		BEGIN
+			IF to_regclass('`+name+`') IS NULL THEN
+				PERFORM set_config('lock_timeout', '200ms', true);
+				`+statement+`
+			END IF;
+		END $$;
+	`, deadline)
 }
 
 // addSqliteLaneColumns is addLanePositionColumn for SQLite, which has no lock to wait for.
@@ -6824,17 +6852,17 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create transactions table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_hash", `CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_hash index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "px_unmined_since_transactions", `CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create px_unmined_since_transactions index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_delete_at_height", `CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_delete_at_height index - [%+v]", err)
 	}
@@ -6967,8 +6995,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not add preserve_until column to transactions table - [%+v]", err)
 	}
 
-	// One deadline bounds every column migration of this open, the lane columns
-	// and spending_height together.
+	// One deadline bounds the lane columns and spending_height together.
 	migrationDeadline := time.Now().Add(laneColumnMigrationLimit)
 
 	if err := addLanePositionColumn(db, time.Until(migrationDeadline)); err != nil {
@@ -7023,7 +7050,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 	// waits inside sendSpendBatch on mainnet. With this partial index the
 	// count becomes an index-only scan over just the unspent rows, which on
 	// a healthy chain is a small minority of the outputs table.
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent ON outputs (transaction_id) WHERE spending_data IS NULL;`); err != nil {
+	if err := createPostgresIndex(db, "px_outputs_unspent_by_parent", `CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent ON outputs (transaction_id) WHERE spending_data IS NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create px_outputs_unspent_by_parent index - [%+v]", err)
 	}
@@ -7048,11 +7075,18 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create conflict_intents table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS conflict_owner BYTEA`); err != nil {
-		return err
+	// The conflict columns get their own deadline: the index build above can take longer than the
+	// whole limit once its lock is granted.
+	conflictColumnDeadline := time.Now().Add(laneColumnMigrationLimit)
+
+	if err := addLaneColumn(db, conflictOwnerColumn, conflictColumnDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add conflict_owner column to transactions table", err)
 	}
-	if _, err := db.Exec(`ALTER TABLE conflict_intents ADD COLUMN IF NOT EXISTS recovery BYTEA`); err != nil {
-		return errors.NewStorageError("could not add conflict recovery column", err)
+
+	if err := addLaneColumn(db, conflictRecoveryColumn, conflictColumnDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add recovery column to conflict_intents table", err)
 	}
 
 	// px_transactions_conflicting is not created here: New builds it in the

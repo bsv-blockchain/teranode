@@ -503,6 +503,10 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// Reset response cache to invalidate cached best block ID and headers
 	s.ResetResponseCache()
 
+	if s.storedHook != nil {
+		s.storedHook()
+	}
+
 	// The block is now committed under newBlockID; drop any reservation so the
 	// in-memory map does not grow and future AssignBlockID calls resolve via the
 	// blocks table.
@@ -513,8 +517,15 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// priority over the reservations table regardless. A failure here is harmless —
 	// the row is redundant and the age-based sweep will reclaim it — so log and do
 	// not fail the (already-committed) StoreBlock.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, block.Hash()[:]); err != nil {
-		s.logger.Warnf("[StoreBlock][%s] failed to delete durable block-id reservation (harmless, sweep will reclaim): %v", block.Hash().String(), err)
+	//
+	// A block stored without an id has no reservation to drop: storeBlock refused it if one
+	// existed (refuseUnfinishedQuickValidation), so that read takes this statement's place
+	// and the path makes as many statements as before. A reservation taken between that read
+	// and the commit lapses with the age-based sweep.
+	if storeBlockOptions.ID != 0 || height == 0 {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, block.Hash()[:]); err != nil {
+			s.logger.Warnf("[StoreBlock][%s] failed to delete durable block-id reservation (harmless, sweep will reclaim): %v", block.Hash().String(), err)
+		}
 	}
 
 	// Fast path: the block was inserted with onMainChain=true (its parent is the
@@ -905,12 +916,21 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		if err := checkBlockIDAboveParent(block, storeBlockOptions.ID, previousBlockID); err != nil && !alreadyStored {
 			// The reservation is stale. Drop it so the caller's next AssignBlockID
 			// takes a fresh id above the parent, rather than being refused with the
-			// same id until the age-based sweep removes it. A fallback that reuses
+			// same id for good: the sweep keeps a reservation of a block not stored. A fallback that reuses
 			// the same *model.Block keeps its block.ID and is refused again; the
 			// fresh id comes on an attempt that decodes the block anew, such as the
 			// legacy park's retry.
 			s.dropBlockIDReservation(ctx, block.Hash(), storeBlockOptions.ID)
 
+			return 0, 0, nil, false, 0, err
+		}
+	}
+
+	// A block stored without an id while a reservation for its hash is visible and the block is not
+	// stored is refused, valid or invalid, at a height quick validation runs at. Above it no quick
+	// validation took the reservation. See refuseUnfinishedQuickValidation.
+	if !useCustomID && !genesis && height <= s.quickValidationTopHeight() {
+		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
 			return 0, 0, nil, false, 0, err
 		}
 	}
@@ -1169,6 +1189,67 @@ RETURNING id
 	// roll back.
 
 	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
+}
+
+// reservationCheckLockWait bounds refuseUnfinishedQuickValidation's wait on a reservation row
+// another session holds locked, as laneMapRowsLockTimeout bounds the lane rows' insert.
+const reservationCheckLockWait = 2 * time.Second
+
+// refuseUnfinishedQuickValidation refuses a block stored without an id while a reservation for its
+// hash is visible and the block is not stored. The reservation may be one quick validation took, or
+// one the blockchain AssignBlockID RPC took for any hash it was sent. Quick validation writes every
+// record of the block, tagged with the reserved id, before it stores the block
+// under that id, which drops the reservation. So a reservation taken by quick validation means a
+// quick validation of this block started and has not committed, and it may have stopped part way, as a shutdown or a crash
+// leaves it. Its records then look like any other existing record: full validation skips the
+// transactions it finds and never spends the inputs a cut run left unspent, and it trusts a
+// .subtree file the run wrote before its creates finished. Storing the block that way left
+// mainnet records that were never created and inputs that were never spent. Quick validation
+// spends again and skips what exists, so it alone can finish the block, and this refusal leaves
+// the block to it. An invalid verdict is refused too: when quick validation took the reservation, the
+// block's headers were proved to a checkpoint, so the verdict comes from what the cut run left,
+// such as a .subtree file whose fees it wrote as 0.
+//
+// Free in normal running: the in-memory reservation is checked first, then the durable one, and
+// that statement replaces the reservation delete this path used to make after the insert.
+func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *chainhash.Hash) error {
+	reserved := s.blockIDReservations.Get(*blockHash) != nil
+
+	if !reserved {
+		// An UPDATE that changes nothing, so the check costs what the delete it replaces cost: one
+		// statement that reads no row back. It counts the durable reservation, which outlives the
+		// in-memory one across a restart. StoreBlock holds slowPathMu here, so a wait on a row
+		// another session holds locked is bounded: the store fails and is retried instead.
+		checkCtx, cancel := context.WithTimeout(ctx, reservationCheckLockWait)
+		res, err := s.db.ExecContext(checkCtx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, blockHash[:])
+
+		cancel()
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
+		}
+
+		n, err := res.RowsAffected()
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
+		}
+
+		reserved = n > 0
+	}
+
+	if !reserved {
+		return nil
+	}
+
+	// A reservation left beside a stored block, by a race between AssignBlockID and a store of
+	// the same hash, says nothing about this attempt: the insert answers "block already exists" as
+	// it always has. Read only on this path, so the normal path pays nothing for it.
+	if _, stored, err := s.blockIDByHash(ctx, blockHash); err != nil {
+		return err
+	} else if stored {
+		return nil
+	}
+
+	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] an id reservation for this block is held and the block is not stored", blockHash.String())
 }
 
 // checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
