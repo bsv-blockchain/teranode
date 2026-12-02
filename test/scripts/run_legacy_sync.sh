@@ -29,8 +29,8 @@ if ! [ "$NUM_GROUPS" -gt 0 ] 2>/dev/null; then
 fi
 
 mkdir -p "$OUT_DIR"
-# A results directory reused from an earlier run may hold its merged results and more
-# groups than this run; remove them so a run that stops early uploads nothing stale.
+# Remove what an earlier run left in a reused results directory: its merged results
+# and any group files beyond this run's groups.
 rm -f "$OUT_DIR/legacy-sync.json" "$OUT_DIR"/legacy-sync-group-*.json "$OUT_DIR"/legacy-sync-group-*.txt
 BIN_DIR="$(mktemp -d)"
 trap 'rm -rf "$BIN_DIR"' EXIT
