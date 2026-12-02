@@ -184,9 +184,10 @@ type Spend struct {
 
 	// ParentLanePosition is the lane position (util/lane) of TxID's own record as the spend found
 	// it, 0 when the spend reported none: lane positions off, a route or server that does not
-	// report it, a record without a position, or an output kept on an Aerospike page record, which
-	// holds none. A store fills it only at utxostore_laneMigration shadow, for a spend that carried
-	// the spender's lane position, or on any spend of a route that reads it at shadow.
+	// report it, a record without a position, or an output on an Aerospike page record written
+	// before page records carried the position. A store fills it only at utxostore_laneMigration
+	// shadow, for a spend that carried the spender's lane position, or on any spend of a route that
+	// reads it at shadow.
 	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
 
 	// Vout is the output index in the creating transaction

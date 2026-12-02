@@ -33,7 +33,7 @@ var (
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "spend_parent_positions_total",
-			Help:      "Spent outputs a UTXO store answered at utxostore_laneMigration shadow, by store, reported (yes when the spend's answer carried the lane position of the spent output's own transaction, which the spender stores as its copy of its parents' positions) and reason, empty for yes. For no, reason page is an output on an Aerospike page record, which holds no position; server is a spend on a route whose server the start-up probe found not reporting it; unasked is a spend that sent no spender position, which the Lua and native routes need before they report it; record is a parent record with no position, written before lane positions were on",
+			Help:      "Spent outputs a UTXO store answered at utxostore_laneMigration shadow, by store, reported (yes when the spend's answer carried the lane position of the spent output's own transaction, which the spender stores as its copy of its parents' positions) and reason, empty for yes. For no, reason page is an output on an Aerospike page record written before page records carried the position; server is a spend on a route whose server the start-up probe found not reporting it; unasked is a spend that sent no spender position, which the Lua and native routes need before they report it; record is a parent record with no position, written before lane positions were on",
 		},
 		[]string{"store", "reported", "reason"},
 	)
