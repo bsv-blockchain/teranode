@@ -207,7 +207,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 			waitForkDone(t, f.stp, 1)
 		}
 
-		set, _, ok := f.stp.takePreparedForkSet(blocks)
+		set, _, ok, _ := f.stp.takePreparedForkSet(blocks)
 		require.False(t, ok, name)
 		require.Nil(t, set, name)
 		require.Empty(t, forkEntries(f.stp), "%s: the slot is let go either way", name)
@@ -219,15 +219,15 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
 	waitForkDone(t, f.stp, 1)
 
-	set, conflicting, ok := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	set, conflicting, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
 	require.True(t, ok)
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
 	require.Empty(t, forkEntries(f.stp))
 }
 
-// A set that is still being built is not used: a reorg takes the rebuild at full width. Its build is
-// cancelled and has ended when the reorg goes on, so its partial set is not alive beside the rebuild's.
+// A set that is still being built is not used: a reorg takes the rebuild at full width. Its build
+// is canceled and has ended when the reorg goes on, though its allocation may remain until GC.
 func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T) {
 	f := newForkFixture(t)
 
@@ -239,7 +239,7 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Empty(t, forkEntries(f.stp))
 
@@ -270,7 +270,7 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	// the tip moved some other way: the set is not given, and a hint for another block lets go of it
 	f.stp.currentBlockHeader.Store(f.block.Header)
 
-	set, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	set, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Nil(t, set)
 
@@ -729,7 +729,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		prepared := waitForkDone(t, f.stp, 1)[0]
 		cancels := countCancels(f.stp, prepared)
 
-		_, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
+		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
 		require.False(t, ok)
 		require.Equal(t, int32(1), cancels.Load())
 	})
