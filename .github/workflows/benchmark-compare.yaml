@@ -17,11 +17,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Groups whose jobs took 4 to 8.5 minutes are split by benchmark name into parts of
+        # 60 to 120 s of benchmarks each, so with the 75 to 100 s of setup every job pays,
+        # each job ends near 3 minutes. Each benchmark still runs with its group's benchtime
+        # and count, PR and base alternating on one runner. A named part lists whole top-level
+        # benchmarks, anchored, and each list is written once; the group's -rest part keeps the
+        # group's filter and skips those lists, so a benchmark no part names, a new one
+        # included, runs there. The seconds above each part are the time its benchmarks took
+        # in the run step, worst of four runs on 2026-12-02.
         include:
-          - group: model
+          # 105 s
+          - group: model-1
             packages: ./model
-          - group: blockassembly
+            bench_filter: &model_1 "^(BenchmarkBlock_ValidOrderAndBlessed_DiskVsMemory|BenchmarkMiningSolution_Stringify)$"
+          # 120 s
+          - group: model-2
+            packages: ./model
+            bench_filter: &model_2 "^(BenchmarkBlockTxMap|BenchmarkTxMapPut_MemoryVsDisk)$"
+          # 110 s
+          - group: model-3
+            packages: ./model
+            bench_filter: &model_3 "^(BenchmarkTxMapGetFrozen_MemoryVsDisk|BenchmarkDecodeSubtreeMeta)$"
+          # 121 s
+          - group: model-rest
+            packages: ./model
+            bench_skip: [*model_1, *model_2, *model_3]
+          # 105 s
+          - group: blockassembly-1
             packages: ./services/blockassembly
+            bench_filter: &blockassembly_1 "^(BenchmarkUnminedReloadSort|BenchmarkBuildSubtreeMeta)$"
+          # 111 s
+          - group: blockassembly-rest
+            packages: ./services/blockassembly
+            bench_skip: [*blockassembly_1]
           - group: mining
             packages: ./services/blockassembly/mining
           - group: subtreeprocessor-unit
@@ -47,18 +75,39 @@ jobs:
             count: 6
           - group: blockvalidation
             packages: ./services/blockvalidation
-          - group: subtreevalidation-buffer
+          # 113 s
+          - group: subtreevalidation-buffer-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_buffer_1 "^(Benchmark_BufferPoolAllocation|Benchmark_SubtreeDataDeserializationWithBufferSizes|Benchmark_PooledVsNonPooled)$"
+          # 97 s
+          - group: subtreevalidation-buffer-rest
             packages: ./services/subtreevalidation
             bench_filter: "Benchmark_Buffer|Benchmark_Subtree|Benchmark_Pool|Benchmark_Memory"
-          - group: subtreevalidation-cache
+            bench_skip: [*subtreevalidation_buffer_1]
+          # 101 s
+          - group: subtreevalidation-cache-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_cache_1 "^(BenchmarkProcessTxMetaUsingCache_VariableConcurrency|BenchmarkProcessTxMetaUsingCache_AllMisses|Benchmark_prepareTxsPerLevelOrdered)$"
+          # 106 s
+          - group: subtreevalidation-cache-rest
             packages: ./services/subtreevalidation
             bench_filter: "BenchmarkProcessTxMeta|Benchmark_prepareTxs"
-          - group: subtreevalidation-sizing
+            bench_skip: [*subtreevalidation_cache_1]
+          # 82 s
+          - group: subtreevalidation-sizing-1
             packages: ./services/subtreevalidation
-            bench_filter: "BenchmarkSubtreeSizes|BenchmarkBlockSizeScaling|BenchmarkSubtreeAllocations|BenchmarkSubtreeProcessor|BenchmarkStreamingProcessor"
+            bench_filter: &subtreevalidation_sizing_1 "^(BenchmarkBlockSizeScaling)$"
             # Each op takes 2µs to 2ms, so 100ms still runs 50 or more iterations of it. benchstat
             # needs 4 samples a side to call any difference at p < 0.05 and 6 for a confidence
             # interval; at the default count of 3 it reports every change as "~".
+            benchtime: 100ms
+            count: 6
+          # 62 s
+          - group: subtreevalidation-sizing-rest
+            packages: ./services/subtreevalidation
+            bench_filter: "BenchmarkSubtreeSizes|BenchmarkBlockSizeScaling|BenchmarkSubtreeAllocations|BenchmarkSubtreeProcessor|BenchmarkStreamingProcessor"
+            bench_skip: [*subtreevalidation_sizing_1]
+            # As subtreevalidation-sizing-1 above.
             benchtime: 100ms
             count: 6
           - group: blockchain
@@ -174,8 +223,12 @@ jobs:
       # ran before the other, every false flag measured on same-code runs read the first
       # side as slower, and CI always ran the PR side first.
       - name: Run benchmarks, alternating PR and base
+        env:
+          BENCH_FILTER: ${{ matrix.bench_filter || '.' }}
+          # The anchored lists of the group's other parts, joined into one alternation; empty
+          # (skip nothing) for a group that is not split.
+          BENCH_SKIP: ${{ matrix.bench_skip && join(matrix.bench_skip, '|') || '' }}
         run: |
-          BENCH_FILTER="${{ matrix.bench_filter || '.' }}"
 
           # $1: pr or main, the binaries to run; $2: that side's source root; $3: output file.
           run_side() {
@@ -185,7 +238,7 @@ jobs:
               i=$((i + 1))
               # go test -c writes no binary for a package without test files.
               [ -x "$bin" ] || continue
-              (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.benchmem \
+              (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.skip="$BENCH_SKIP" -test.benchmem \
                 -test.benchtime=${{ matrix.benchtime || '1s' }} -test.short -test.timeout=25m \
                 -test.count=1 -test.run='^$') | tee -a "$3"
             done
@@ -197,6 +250,12 @@ jobs:
             run_side main main "main-${{ matrix.group }}.txt"
             echo "::endgroup::"
           done
+
+          # A part whose list names only benchmarks that were renamed or deleted runs nothing.
+          if ! grep -q '^Benchmark' "pr-${{ matrix.group }}.txt"; then
+            echo "::error::no benchmark matched in group ${{ matrix.group }}"
+            exit 1
+          fi
 
       - name: Upload results
         if: always()
@@ -226,12 +285,9 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      # Benchmarks run -bench without -race: module cache only.
-      - name: Restore Go caches
-        uses: ./.github/actions/go-cache
-        with:
-          build_cache: 'false'
-
+      # No Go cache restore: this job builds only compare-benchmarks and benchstat, which
+      # fetch their few modules from the module proxy, where restoring the whole 1.7 GB
+      # module cache took about 30 s of this job's 60.
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
 
