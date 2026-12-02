@@ -28,7 +28,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
-	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -110,31 +109,27 @@ func openQuickLaneUtxoset(t *testing.T, tSettings *settings.Settings) utxo.Store
 	return store
 }
 
-// openQuickLaneAerospike opens an Aerospike store on a fresh container. native asks for the fork
-// server's native operations; on the stock image the store's probe falls back to the Lua UDFs, so
-// AEROSPIKE_CONTAINER_IMAGE names the fork image to run them natively.
+// openQuickLaneAerospike opens an Aerospike store on a set of its own on the shared container.
+// native asks for the fork server's native operations; on the stock image the store's probe falls
+// back to the Lua UDFs, so AEROSPIKE_CONTAINER_IMAGE names the fork image to run them natively.
 func openQuickLaneAerospike(t *testing.T, tSettings *settings.Settings, native bool) utxo.Store {
 	t.Helper()
 
-	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
-	testutil.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-
-	t.Cleanup(func() { _ = cleanup() })
-
-	u, err := url.Parse(aerospikeURL)
-	require.NoError(t, err)
+	u := sharedAerospikeSet(t, "lane")
 
 	tSettings.Aerospike.UseNativeTeranodeOps = native
 
-	var store *utxoaerospike.Store
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
+	if err != nil {
+		// The namespace can refuse writes for a few seconds after the port opens.
+		require.Eventually(t, func() bool {
+			store, err = utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
 
-	// The namespace can refuse writes for a few seconds after the port opens.
-	require.Eventually(t, func() bool {
-		store, err = utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
-
-		return err == nil
-	}, time.Minute, time.Second, "open the aerospike store")
+			return err == nil
+		}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)
+	}
 
 	store.SetExternalStore(blobmemory.New())
 
