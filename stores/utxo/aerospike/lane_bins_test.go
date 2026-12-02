@@ -149,6 +149,12 @@ func TestCountLaneParentPositionsReasons(t *testing.T) {
 	}
 }
 
+func TestRepairParentLanePositionsNeedsACopyPerRecord(t *testing.T) {
+	s := &Store{settings: test.CreateBaseTestSettings(t)}
+
+	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, nil, nil))
+}
+
 // The repair and the read of a list's stored records are sent with their batch timeouts cut to the
 // caller's deadline, so a stalled server cannot hold a list past it.
 func TestListLaneBatchesRunUnderTheDeadline(t *testing.T) {

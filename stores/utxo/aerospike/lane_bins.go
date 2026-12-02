@@ -293,6 +293,10 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		return nil
 	}
 
+	if len(parents) != len(txids) {
+		return errors.NewInvalidArgumentError("[RepairParentLanePositions] %d copies for %d records", len(parents), len(txids))
+	}
+
 	policy := aerospike.NewBatchWritePolicy()
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 
