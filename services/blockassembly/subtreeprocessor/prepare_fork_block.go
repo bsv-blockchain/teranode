@@ -166,7 +166,7 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		e.txCount = parent.txCount
 	}
 
-	count, firstLength, err := stp.bindPreparedBlock(ctx, block)
+	count, firstLength, err := stp.bindPreparedBlock(ctx, block, true)
 	if err != nil {
 		return err
 	}

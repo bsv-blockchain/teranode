@@ -115,7 +115,7 @@ func (stp *SubtreeProcessor) PrepareBlock(block *model.Block) {
 func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, block *model.Block, installed bool) {
 	defer close(p.done)
 
-	p.txCount, _, p.err = stp.bindPreparedBlock(ctx, block)
+	p.txCount, _, p.err = stp.bindPreparedBlock(ctx, block, false)
 	if p.err != nil {
 		stp.logger.Warnf("[PrepareBlock][%s] not preparing the block: %v", block.String(), p.err)
 		return
@@ -208,8 +208,9 @@ func (stp *SubtreeProcessor) dropIfTipMovedPast(p *preparedTxMap, block *model.B
 // nodes, serially so as not to exceed the preparation width), and the merkle root over the list, with the coinbase in the
 // first subtree, must be the header's. It returns the tx count and first-subtree length;
 // every subtree but the last is assumed to have that length. Fork preparation checks the
-// middle lengths before sizing its set.
-func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block) (uint64, int, error) {
+// middle lengths before sizing its set. Serial binding keeps fork preparation within its
+// worker budget.
+func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block, serial bool) (uint64, int, error) {
 	if block.CoinbaseTx == nil {
 		return 0, 0, errors.NewProcessingError("block has no coinbase tx")
 	}
@@ -234,7 +235,12 @@ func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model
 		}
 	}
 
-	if err = block.CheckBodyBoundToHeader(first, lastSubtree); err != nil {
+	if serial {
+		err = block.CheckBodyBoundToHeaderSerial(first, lastSubtree)
+	} else {
+		err = block.CheckBodyBoundToHeader(first, lastSubtree)
+	}
+	if err != nil {
 		return 0, 0, err
 	}
 

@@ -488,6 +488,58 @@ func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
 	}
 }
 
+// Binding a large first subtree during fork preparation must not start go-subtree's
+// unbounded Merkle workers before the preparation worker limit is applied.
+func TestPrepareForkBlock_FirstSubtreeHashingStaysWithinWorkerBudget(t *testing.T) {
+	const leaves = 1 << 18
+
+	f := newForkFixture(t)
+	first, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	first.Nodes = make([]subtreepkg.Node, leaves)
+	first.Nodes[0].Hash = subtreepkg.CoinbasePlaceholder
+	for i := 1; i < leaves; i++ {
+		binary.LittleEndian.PutUint64(first.Nodes[i].Hash[:8], uint64(i))
+	}
+	firstKey := first.RootHash()
+	body, err := first.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, f.store.Set(context.Background(), firstKey.CloneBytes(), fileformat.FileTypeSubtree, body))
+
+	root0, err := first.RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+	last := f.subtrees[1]
+	liftedLast, err := last.RootHashPadded(first.Height)
+	require.NoError(t, err)
+	root := chainhash.DoubleHashH(append(root0.CloneBytes(), liftedLast.CloneBytes()...))
+	header := *f.block.Header
+	header.HashMerkleRoot = &root
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx,
+		[]*chainhash.Hash{firstKey, last.RootHash()}, leaves+4, 1000, 2, 0)
+	require.NoError(t, err)
+
+	baseline := runtime.NumGoroutine()
+	peakMerkleWorkers := 0
+	f.stp.PrepareBlock(block)
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+	for {
+		select {
+		case <-entries[0].done:
+			require.NoError(t, entries[0].err)
+			require.LessOrEqual(t, peakMerkleWorkers, forkPrepareWorkers(), "first-subtree hashing spawned workers outside the fork budget")
+			return
+		default:
+			if runtime.NumGoroutine() > baseline+32 {
+				stacks := make([]byte, 2<<20)
+				n := runtime.Stack(stacks, true)
+				peakMerkleWorkers = max(peakMerkleWorkers, bytes.Count(stacks[:n], []byte("go-subtree.BuildMerkleTreeStoreFromBytes.func1")))
+			}
+			runtime.Gosched()
+		}
+	}
+}
+
 // The child's gate counts the competitor's set as resident until a GC frees it, whether or
 // not the last live-heap sample includes the set.
 func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *testing.T) {
