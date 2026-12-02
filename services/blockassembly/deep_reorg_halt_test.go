@@ -564,7 +564,6 @@ func TestDeepReorgHaltCountsOnlyBlocksMovedBack(t *testing.T) {
 	require.Greater(t, len(back), 14, "the locators must start below the fork for this test to mean anything")
 	require.Equal(t, 14, movedBackCount(back, forward))
 
-
 	_, err = ba.resetToBlockWithResponse(t.Context(), b[13], 44)
 	require.NoError(t, err)
 	require.False(t, ba.DeepReorgHalted())
