@@ -1122,7 +1122,7 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 	svc := laneShadowTestService(t)
 
-	const readWait = 200 * time.Millisecond
+	const readWait = 500 * time.Millisecond
 
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
 		time.Sleep(readWait)
@@ -1130,13 +1130,26 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 		return nil
 	}
 
-	lanes := svc.newLaneShadow(pagedMasterChunk(t, svc))
+	// 1,000 masters of 20 pages each: 20,000 page keys, a few milliseconds of hashing at least.
+	chunk := make([]*aerospike.Result, 0, 1000)
+	for range 1000 {
+		chunk = append(chunk, pagedMasterChunk(t, svc)...)
+	}
+
+	for i, rec := range chunk {
+		txID := chainhash.HashH([]byte(fmt.Sprintf("paged master %d", i)))
+		rec.Record.Bins[svc.fieldTxID] = txID.CloneBytes()
+		rec.Record.Bins[svc.fieldTotalExtraRecs] = 20
+	}
+
+	lanes := svc.newLaneShadow(chunk)
 	before := lanes.judge.Elapsed()
 
 	lanes.readPages()
 
-	require.Greater(t, lanes.judge.Elapsed(), before)
-	require.Less(t, lanes.judge.Elapsed()-before, readWait, "the page read's wait is not the rule's time")
+	took := lanes.judge.Elapsed() - before
+	require.Greater(t, took, time.Millisecond, "the scan and the page keys are the rule's time")
+	require.Less(t, took, readWait, "the page read's wait is not the rule's time")
 	lanes.abandon()
 }
 
