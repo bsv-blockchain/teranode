@@ -127,7 +127,7 @@ jobs:
       matrix:
         include:
           - shard: unit
-            run: make test TEST_EXCLUDE="stores/utxo/aerospike services/blockvalidation model services/blockassembly/subtreeprocessor stores/utxo/utxoset services/blockassembly services/legacy/netsync services/blockchain stores/blockchain/sql" TEST_COVERPROFILE=coverage-unit.out
+            run: make test TEST_EXCLUDE="stores/utxo/aerospike services/blockvalidation model services/blockassembly/subtreeprocessor stores/utxo/utxoset services/blockassembly services/legacy/netsync services/blockchain stores/blockchain/sql util/lane" TEST_COVERPROFILE=coverage-unit.out
             profile: coverage-unit.out
           - shard: aerospike
             run: make test-pkgs TEST_PKGS=stores/utxo/aerospike TEST_COVERPROFILE=coverage-aerospike.out
@@ -138,6 +138,11 @@ jobs:
           - shard: blockvalidation-kill
             run: make test-pkgs TEST_PKGS=services/blockvalidation TEST_RUN="^Test(MinedStep|QuickCommit)KilledAtEveryWrite|^TestSetMined_KillAtEveryWriteOfTheHeal|^TestQuickValidate_Kill(AtEveryWrite|InsideAWide)" TEST_COVERPROFILE=coverage-blockvalidation-kill.out
             profile: coverage-blockvalidation-kill.out
+          # util/lane runs alone. Under -race and coverage it takes about 200 s, which ended
+          # the unit shard about 80 s after its other packages.
+          - shard: lane
+            run: make test-pkgs TEST_PKGS=util/lane TEST_COVERPROFILE=coverage-lane.out
+            profile: coverage-lane.out
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
@@ -202,7 +207,7 @@ jobs:
         # covered when any copy of it is.
         # COVERAGE_SHARDS must name every test-shard matrix entry.
         env:
-          COVERAGE_SHARDS: unit aerospike slow blockvalidation-kill
+          COVERAGE_SHARDS: unit aerospike slow blockvalidation-kill lane
         run: .github/scripts/merge-coverage.sh coverage-profiles coverage.out $COVERAGE_SHARDS
 
       - name: Upload coverage report
