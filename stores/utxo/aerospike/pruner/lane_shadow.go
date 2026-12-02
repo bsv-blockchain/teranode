@@ -34,8 +34,8 @@ import (
 // So a long pass stops adding judging between its deletes, no chunk starts judging once
 // laneJudgePassBudget has passed since the pass started: its records are counted unjudged budget.
 // readPages checks the budget too, before it builds the page read, and skips the read if the budget
-// is spent then; a chunk whose budget runs out after that check has read its pages and is still
-// counted budget. A chunk that
+// is spent then; a chunk whose budget runs out after that check is still counted budget, whether its
+// page read ran, was skipped as stale or failed. A chunk that
 // started judging before the budget ran out finishes. The budget bounds when judging
 // may start, not its CPU: chunks judged at once each spend their own.
 //
@@ -154,7 +154,8 @@ var (
 
 // readPages reads the pages of every paged master in the chunk, for run to judge after the delete
 // batch, which deletes them with their master. It reads nothing at off, before the index's first
-// snapshot (every verdict is then not_ready) and once the pass's budget is spent.
+// snapshot (every verdict is then not_ready) and when its budget check, before it builds the read,
+// finds the pass's budget spent.
 func (l *laneShadow) readPages() {
 	if l == nil || l.pagesRead {
 		return
