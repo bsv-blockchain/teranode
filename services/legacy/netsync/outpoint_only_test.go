@@ -83,7 +83,7 @@ func TestSyncManager_unifiedRoute(t *testing.T) {
 		{name: "outpoint-only on, non-supporting store, below", outpointOnly: true, height: below, want: true},
 		{name: "outpoint-only off, supporting store (SQL), below", supporting: true, height: below, want: true},
 		{name: "outpoint-only on, supporting store, at checkpoint", outpointOnly: true, supporting: true, height: atCheckpoint, want: true},
-		{name: "quick validation off forces full validation", quickOff: true, outpointOnly: true, supporting: true, height: below, want: false},
+		{name: "quick validation off: not the quick route", quickOff: true, outpointOnly: true, supporting: true, height: below, want: false},
 		{name: "above checkpoint", supporting: true, height: above, want: false},
 		// Height 0 is fail-closed: genesis carries only a coinbase and never flows through here.
 		{name: "height 0 fail-closed", height: 0, want: false},

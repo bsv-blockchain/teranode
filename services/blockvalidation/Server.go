@@ -2331,8 +2331,9 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 // (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
 // chain the block is on; legacyUnifiedRoute adds that.
 //
-// blockvalidation_catchup_allow_quick_validation off forces full validation below the
-// checkpoint for legacy blocks as for catch-up blocks. A store that nets below the
+// blockvalidation_catchup_allow_quick_validation off sends legacy blocks below the checkpoint
+// to full validation, as it does catch-up blocks; a block whose quick validation started and
+// did not finish is still finished by quick validation (processBlockFound). A store that nets below the
 // checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
 // possible; netsync's unifiedRoute ignores it there too, so legacy and block validation agree
 // on the route whatever either service's copy says.
