@@ -340,9 +340,8 @@ func newPipelineManager(t *testing.T, store blob.Store, maxItems int) *SyncManag
 		ctx:              ctx,
 		subtreeStore:     store,
 		blockchainClient: bcClient,
-		// SupportsOutpointOnlySpend() true is the other conjunct
-		// legacyOutpointOnly (and so legacyUnified) needs; a nil store
-		// answers false, which would make every fixture ineligible above.
+		// A store for unifiedRoute's netting check to ask. It does not net, so the
+		// quick-validation setting above decides the route.
 		utxoStore: &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}},
 	}
 

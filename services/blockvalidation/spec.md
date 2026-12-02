@@ -437,7 +437,7 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 
 **BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting condition of BV-QUICK-003 says. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
 
-**BV-QUICK-005.** A legacy block meeting the setting, store and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
+**BV-QUICK-005.** A legacy block meeting the setting, source and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
 
 **BV-QUICK-006.** Outpoint-only spending, skipping the UTXO lock, and skipping unspendable transactions MUST each be confined to heights ≤ the highest hardcoded checkpoint. The operator catchup-checkpoint override (`blockvalidation_catchup_checkpoint_hash` / `_height`) MUST NOT widen any of them.
 

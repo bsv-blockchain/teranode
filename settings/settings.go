@@ -49,6 +49,9 @@ func NewSettings(alternativeContext ...string) *Settings {
 
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
+	warnRemovedKey("blockvalidation_legacy_unified_below_checkpoint",
+		"blockvalidation_quick_validate_below_checkpoint decides whether legacy blocks below the checkpoint are quick-validated", alternativeContext...)
+
 	return &Settings{
 		Commit:              gocore.GetCommit(),
 		Version:             gocore.GetVersion(),

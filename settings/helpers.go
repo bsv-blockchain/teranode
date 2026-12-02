@@ -168,6 +168,14 @@ func getBoolRenamed(key, oldKey string, defaultValue bool, alternativeContext ..
 	return defaultValue
 }
 
+// warnRemovedKey prints a warning when a configuration still sets key, a setting that no longer
+// exists, saying what decides its behaviour now.
+func warnRemovedKey(key, replacedBy string, alternativeContext ...string) {
+	if keyIsSet(key, alternativeContext...) {
+		fmt.Fprintf(warnOutput, "WARN: setting %s was removed and is ignored; %s\n", key, replacedBy)
+	}
+}
+
 // keyIsSet reports whether key has a non-empty value, the test getBool uses before it falls back to
 // its default.
 func keyIsSet(key string, alternativeContext ...string) bool {

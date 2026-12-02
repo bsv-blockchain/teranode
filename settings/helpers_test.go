@@ -346,18 +346,21 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 func TestGetBoolRenamed(t *testing.T) {
 	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
 
+	const removedKey = "blockvalidation_legacy_unified_below_checkpoint"
+
 	// Compared by descriptor: some CI harnesses point os.Stderr at stdout before the tests run.
 	stderr, isFile := warnOutput.(*os.File)
 	require.True(t, isFile, "the deprecation warning goes to a file unless a test redirects it")
 	require.Equal(t, uintptr(2), stderr.Fd(), "the deprecation warning goes to stderr")
 
 	tests := []struct {
-		name        string
-		newValue    string
-		oldValue    string
-		inContext   bool
-		want        bool
-		wantWarning bool
+		name         string
+		newValue     string
+		oldValue     string
+		removedValue string
+		inContext    bool
+		want         bool
+		wantWarning  bool
 	}{
 		{name: "neither set: default", want: true},
 		{name: "new key only", newValue: "false", want: false},
@@ -367,6 +370,7 @@ func TestGetBoolRenamed(t *testing.T) {
 		{name: "new key invalid: false, the old key not consulted", newValue: "maybe", oldValue: "true", want: false, wantWarning: true},
 		{name: "new key under a context only", newValue: "false", inContext: true, want: false},
 		{name: "old key under a context only: still read, with a warning", oldValue: "false", inContext: true, want: false, wantWarning: true},
+		{name: "removed legacy route key: ignored, with a warning", removedValue: "false", want: true},
 	}
 
 	const altContext = "renamedkeytest"
@@ -389,9 +393,11 @@ func TestGetBoolRenamed(t *testing.T) {
 			} else {
 				gocore.Config().Set(newKey, tt.newValue)
 				gocore.Config().Set(oldKey, tt.oldValue)
+				gocore.Config().Set(removedKey, tt.removedValue)
 				t.Cleanup(func() {
 					gocore.Config().Set(newKey, "")
 					gocore.Config().Set(oldKey, "")
+					gocore.Config().Set(removedKey, "")
 				})
 			}
 
@@ -408,6 +414,12 @@ func TestGetBoolRenamed(t *testing.T) {
 				require.Contains(t, warnings.String(), "rename it to "+newKey)
 			} else {
 				require.NotContains(t, warnings.String(), oldKey)
+			}
+
+			if tt.removedValue != "" {
+				require.Contains(t, warnings.String(), "WARN: setting "+removedKey+" was removed and is ignored")
+			} else {
+				require.NotContains(t, warnings.String(), removedKey)
 			}
 		})
 	}
