@@ -368,8 +368,8 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 		// Counted apart from a page another worker deleted first, so an outage shows.
 		l.judge.Reads("page_error", len(records))
 
-		if now := time.Now().UnixNano(); now-lastPageReadWarn.Load() >= int64(time.Minute) {
-			lastPageReadWarn.Store(now)
+		// The swap lets one of several workers failing together warn.
+		if now, last := time.Now().UnixNano(), lastPageReadWarn.Load(); now-last >= int64(time.Minute) && lastPageReadWarn.CompareAndSwap(last, now) {
 			l.s.logger.Warnf("[pruner] lane rule: reading %d pages failed, their masters count spender_unread: %v", len(records), err)
 		}
 
