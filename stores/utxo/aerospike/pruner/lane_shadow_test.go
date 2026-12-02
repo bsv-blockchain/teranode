@@ -402,15 +402,18 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 
 	// Deletes run, so the order of the page read and the delete batch shows.
 	svc.settings.Pruner.SkipDeletions = false
+	svc.batchPolicy = aerospike.NewBatchPolicy()
+	svc.batchPolicy.ConcurrentNodes = 7
 
 	var (
-		pageReads []aerospike.BatchRecordIfc
-		calls     []string
+		pageReads  []aerospike.BatchRecordIfc
+		calls      []string
+		readPolicy *aerospike.BatchPolicy
 	)
 
 	shallow := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
 
-	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+	svc.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		if _, isRead := records[0].(*aerospike.BatchRead); !isRead {
 			calls = append(calls, "delete")
 
@@ -426,6 +429,8 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 
 		calls = append(calls, "read")
 		pageReads = append(pageReads, records...)
+
+		readPolicy = policy
 
 		for _, r := range records {
 			br := r.BatchRec()
@@ -445,6 +450,9 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	require.Equal(t, 1, processed)
 	require.Len(t, pageReads, 1, "one page read")
 	require.Equal(t, []string{"read", "delete"}, calls, "the page is read before the delete batch")
+	require.Equal(t, 7, readPolicy.ConcurrentNodes, "the page read keeps the configured batch policy")
+	require.Equal(t, lanePageReadTimeout, readPolicy.TotalTimeout)
+	require.Zero(t, readPolicy.MaxRetries)
 	require.Equal(t, shallow+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow), "judged by the page's slot")
 }
 
@@ -844,10 +852,15 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 }
 
 // TestLaneShadowCountsAFailedPageBatch: when the page-read batch fails, its master cannot be judged
-// settled, and the failure is counted apart.
+// settled, and the failure is counted apart and warned about at most once a minute.
 func TestLaneShadowCountsAFailedPageBatch(t *testing.T) {
 	svc := laneShadowTestService(t)
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return aerospike.ErrTimeout }
+
+	log := &laneWarnLogger{}
+	svc.logger = log
+
+	lastPageReadWarn.Store(0)
 
 	pageErrors := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page_error"})
 	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
@@ -856,6 +869,11 @@ func TestLaneShadowCountsAFailedPageBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pageErrors+1, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page_error"}))
 	require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
+
+	_, _, err = svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+	require.NoError(t, err)
+	require.Len(t, log.warns, 1, "a failed page read warns at most once a minute")
+	require.Contains(t, log.warns[0], "reading 1 pages failed")
 }
 
 // TestLaneShadowPageReadTimeoutDoesNotHoldDelete: a stalled optional read must leave the real
