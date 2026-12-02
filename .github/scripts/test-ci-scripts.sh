@@ -75,13 +75,23 @@ shard_case "two shards running make test" 1 "$unaero; s#make test-pkgs TEST_PKGS
 
 # test-names.go names tests as go test does: a lowercase letter after Test is a helper, and a
 # TestMain is the harness unless it takes a *T, whether testing is imported by name or dot-imported.
-n="$tmp/names" && mkdir -p "$n"
-printf 'package x\n\nimport "testing"\n\nfunc TestMain(m *testing.M) {}\n' >"$n/a_test.go"
-printf 'package x\n\nimport . "testing"\n\nfunc TestMain(m *M) {}\n' >"$n/b_test.go"
-printf 'package x\n\nimport "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}\n' >"$n/c_test.go"
-printf 'package x\n\nimport . "testing"\n\nfunc TestMain(t *T) {}\n' >"$n/d_test.go"
-if [ "$("$TEST_NAMES_BIN" '^Test' "$n")" = "TestMain TestReal" ]; then got=0; else got=1; fi
-report "test-names: lists TestReal and TestMain(*T) only" 0 "$got"
+names_case() { # <case> <want listing> <declaration>...: one test file per declaration in a new package
+  local name="$1" want="$2" n="$tmp/names" i=0 got=0
+  shift 2
+  rm -rf "$n" && mkdir -p "$n"
+  for decl in "$@"; do
+    i=$((i + 1))
+    printf 'package x\n\n%s\n' "$decl" >"$n/f${i}_test.go"
+  done
+  [ "$("$TEST_NAMES_BIN" '^Test' "$n")" = "$want" ] || got=1
+  report "test-names: $name" 0 "$got"
+}
+names_case "a lowercase letter after Test is a helper" "TestReal" \
+  $'import "testing"\n\nfunc Testhelper(t *testing.T) {}\nfunc TestReal(t *testing.T) {}'
+names_case "TestMain(*testing.M) is the harness" "" $'import "testing"\n\nfunc TestMain(m *testing.M) {}'
+names_case "TestMain(*M) on a dot import is the harness" "" $'import . "testing"\n\nfunc TestMain(m *M) {}'
+names_case "TestMain(*testing.T) is a test" "TestMain" $'import "testing"\n\nfunc TestMain(t *testing.T) {}'
+names_case "TestMain(*T) on a dot import is a test" "TestMain" $'import . "testing"\n\nfunc TestMain(t *T) {}'
 
 m="$tmp/coverage"
 profile() { printf 'mode: %s\n%s\n' "$2" "$3" >"$m/coverage-$1.out"; }

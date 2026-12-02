@@ -21,10 +21,13 @@ func TestMain(m *testing.M) {
 	os.Exit(stopSharedContainers(m.Run(), sharedContainerStops()))
 }
 
+// terminateSharedPostgres stops the shared PostgreSQL container; a test replaces it.
+var terminateSharedPostgres = tpostgres.TerminateSharedContainer
+
 // sharedContainerStops stops each container the package's tests share.
 func sharedContainerStops() []sharedContainerStop {
 	return []sharedContainerStop{
-		{name: "postgres", stop: tpostgres.TerminateSharedContainer},
+		{name: "postgres", stop: func() error { return terminateSharedPostgres() }},
 		{name: "aerospike", stop: func() error {
 			if sharedAerospike.cleanup == nil {
 				return nil
@@ -57,14 +60,18 @@ func stopSharedContainers(code int, stops []sharedContainerStop) int {
 }
 
 func TestStopSharedContainers(t *testing.T) {
-	stops := sharedContainerStops()
-	names := make([]string, 0, len(stops))
+	t.Run("TestMain stops both shared containers", func(t *testing.T) {
+		var stopped []string
 
-	for _, s := range stops {
-		names = append(names, s.name)
-	}
+		postgres, aerospike := terminateSharedPostgres, sharedAerospike.cleanup
+		t.Cleanup(func() { terminateSharedPostgres, sharedAerospike.cleanup = postgres, aerospike })
 
-	require.Equal(t, []string{"postgres", "aerospike"}, names, "TestMain stops both shared containers")
+		terminateSharedPostgres = func() error { stopped = append(stopped, "postgres"); return nil }
+		sharedAerospike.cleanup = func() error { stopped = append(stopped, "aerospike"); return nil }
+
+		require.Equal(t, 0, stopSharedContainers(0, sharedContainerStops()))
+		require.Equal(t, []string{"postgres", "aerospike"}, stopped)
+	})
 
 	ok := func() error { return nil }
 	broken := func() error { return errors.NewError("terminate failed") }
