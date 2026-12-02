@@ -497,6 +497,8 @@ func TestAppendSlotPositions(t *testing.T) {
 		{"a slot bin that is not whole positions gives none", 0, 1, append(slotPositions(laneSettled), 0, 0, 0, 0), []lanereader.PruneSpender{none}, true},
 		{"a slot bin that is not bytes gives none", 0, 1, "not bytes", []lanereader.PruneSpender{none}, true},
 		{"no spentUtxos bin", 0, nil, slotPositions(laneSettled), nil, false},
+		{"no spentUtxos bin and no slots", 0, nil, nil, nil, false},
+		{"a spentUtxos bin that is not an integer, and no slots", 0, "1", nil, nil, false},
 		{"a spentUtxos bin that is not an integer", 0, "1", slotPositions(laneSettled), nil, false},
 		{"more positions than spent outputs", 0, 1, slotPositions(laneSettled, laneShallow), nil, false},
 	} {
