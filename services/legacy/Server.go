@@ -623,30 +623,32 @@ func (s *Server) BanPeer(ctx context.Context, peer *peer_api.BanPeerRequest) (*p
 	return &peer_api.BanPeerResponse{Ok: true}, nil
 }
 
-// UnbanPeer removes a ban on a specific peer, allowing it to reconnect immediately.
+// UnbanPeer lifts the ban on an IP, an IP:port or a subnet (CIDR), allowing it to reconnect.
 //
-// This method is part of the peer_api.PeerServiceServer gRPC interface and provides
-// a way to lift an existing ban on a peer. The request is processed asynchronously
-// through a channel to the internal server component.
+// This method is part of the peer_api.PeerServiceServer gRPC interface. The ban list entry is
+// removed here, on the caller's goroutine, as banPeer adds it: queued on the peer loop, a remove
+// could land after a later setban add and lift that ban, on the list p2p shares too. Only the peer
+// loop's own host list is cleared on the peer loop.
 //
 // Parameters:
-//   - ctx: Context for cancellation and timeout control
-//   - peer: Request containing the peer address to unban
-//   - Addr: The peer's network address (IP:Port) or subnet
+//   - ctx: Context for the ban list write
+//   - peer: Request containing the address to unban
+//   - Addr: An IP, an IP:port or a subnet in CIDR form
 //
 // Returns:
-//   - UnbanPeerResponse with Ok=true to indicate the request was received
-//   - Error if the operation fails (nil on success)
-//
-// Note: The Ok=true response indicates only that the request was received and processed,
-// not necessarily that the unban operation was successful. The actual unban operation
-// happens asynchronously.
+//   - UnbanPeerResponse with Ok=true if the ban list no longer holds the address, Ok=false otherwise
+//   - Error if the address is not an IP or subnet, or the ban list cannot be updated
 func (s *Server) UnbanPeer(ctx context.Context, peer *peer_api.UnbanPeerRequest) (*peer_api.UnbanPeerResponse, error) {
-	// put the unban request on the unbanPeer channel
-	s.server.unbanPeer <- unbanPeerReq{addr: bannedPeerAddr(peer.Addr)}
-	s.logger.Infof("Unban requested for peer %s", peer.Addr)
+	if err := s.server.banList.Remove(ctx, peer.Addr); err != nil {
+		s.logger.Warnf("Could not unban legacy peer or subnet %s: %v", peer.Addr, err)
 
-	return &peer_api.UnbanPeerResponse{Ok: true}, nil // ok means the request was received and processed, but no necessarily successfully
+		return &peer_api.UnbanPeerResponse{Ok: false}, err
+	}
+
+	s.server.unbanPeer <- unbanPeerReq{addr: bannedPeerAddr(peer.Addr)}
+	s.logger.Infof("Unbanned legacy peer or subnet %s", peer.Addr)
+
+	return &peer_api.UnbanPeerResponse{Ok: true}, nil
 }
 
 // banPeer bans an IP, an IP:port or a subnet (CIDR) until the given time.

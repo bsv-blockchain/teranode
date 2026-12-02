@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/legacy/peer_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
@@ -76,4 +77,56 @@ func TestServerBanPeer_RecordsAnIPOrSubnetWithoutAConnectedPeer(t *testing.T) {
 	require.NoError(t, s.banPeer(t.Context(), "2001:db8::/32", until))
 	require.True(t, s.server.banList.IsBanned("[2001:db8::7]:8333"), "an IPv6 peer address with a port is inside the prefix")
 	require.False(t, s.server.banList.IsBanned("[2001:db9::1]:8333"))
+}
+
+// setban remove sends an IP, an IP:port or a CIDR subnet. UnbanPeer lifts the ban list entry before
+// it returns, so a ban that follows it holds however late the peer loop runs the queued unban.
+func TestServerUnbanPeer_LiftsAnIPOrSubnetBeforeItReturns(t *testing.T) {
+	srv := &server{logger: ulogger.TestLogger{}, ctx: t.Context(), banList: emptyWritableBanList(t), unbanPeer: make(chan unbanPeerReq, 8)}
+	s := &Server{logger: ulogger.TestLogger{}, server: srv}
+	state := newTestPeerState()
+	until := time.Now().Add(time.Hour)
+
+	for _, ban := range []string{"10.0.0.0/24", "8.8.8.8", "9.9.9.9"} {
+		require.NoError(t, srv.banList.Add(t.Context(), ban, until))
+	}
+
+	state.banned.Set("8.8.8.8", until)
+	state.banned.Set("9.9.9.9", until)
+
+	// unban calls UnbanPeer, then runs the peer loop's step for the request it queued
+	unban := func(addr string) {
+		t.Helper()
+
+		_, err := s.UnbanPeer(t.Context(), &peer_api.UnbanPeerRequest{Addr: addr})
+		require.NoError(t, err)
+
+		srv.handleUnbanPeerMsg(state, (<-srv.unbanPeer).addr)
+	}
+
+	unban("10.0.0.0/24")
+	require.False(t, srv.banList.IsBanned("10.0.0.5"), "the subnet is lifted")
+
+	unban("8.8.8.8")
+	require.False(t, srv.banList.IsBanned("8.8.8.8"))
+
+	_, held := state.banned.Get("8.8.8.8")
+	require.False(t, held, "a bare host is also lifted from the peer loop's own list")
+
+	unban("9.9.9.9:8333")
+	require.False(t, srv.banList.IsBanned("9.9.9.9"), "an IP:port still works")
+
+	_, held = state.banned.Get("9.9.9.9")
+	require.False(t, held, "the port is stripped before the host is lifted")
+
+	// setban remove, then setban add, while the peer loop is busy
+	_, err := s.UnbanPeer(t.Context(), &peer_api.UnbanPeerRequest{Addr: "10.0.0.1"})
+	require.NoError(t, err)
+	require.NoError(t, s.banPeer(t.Context(), "10.0.0.1", until.Unix()))
+
+	srv.handleUnbanPeerMsg(state, (<-srv.unbanPeer).addr)
+	require.True(t, srv.banList.IsBanned("10.0.0.1"), "an unban never lifts the ban that follows it")
+
+	_, err = s.UnbanPeer(t.Context(), &peer_api.UnbanPeerRequest{Addr: "not-an-address"})
+	require.Error(t, err)
 }

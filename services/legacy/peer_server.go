@@ -2283,8 +2283,8 @@ func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, b
 	}
 }
 
-// handleUnbanPeerMsg deals with un-banning peers.  It is invoked from the
-// peerHandler goroutine.
+// handleUnbanPeerMsg lifts a host from the peer loop's own ban list. It is invoked from the
+// peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
 	// setban sends an IP or a subnet, an IP:port is also accepted; only a bare host has an entry in
 	// state.banned, a subnet only in the ban list
@@ -2297,11 +2297,6 @@ func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
 
 	if !strings.Contains(host, "/") {
 		state.banned.Delete(host)
-	}
-
-	err := s.banList.Remove(s.ctx, host)
-	if err != nil {
-		s.logger.Errorf("Failed to remove ban for peer %s: %v", host, err)
 	}
 }
 
