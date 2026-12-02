@@ -645,29 +645,32 @@ func TestSyncManager_ARejectedParkedBlockDropsItsPeerInEveryState(t *testing.T) 
 }
 
 // TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock pins how the park reads
-// the blockchain store refusing an id that is not above the parent's. The cause
-// is a stale id reservation in this node's own database, so the block is kept,
-// not written off, and the peer is not blamed.
+// the blockchain store's two refusals that come from this node's own id reservations:
+// an id that is not above the parent's, and a block quick validation has not finished.
+// Neither says anything about the block, so it is kept and the peer is not blamed.
 func TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock(t *testing.T) {
-	refusal := errors.NewBlockIDOrderError("block id 5 is not above its parent's id 6")
-
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{name: "plain", err: refusal},
-		{name: "wrapped by netsync", err: errors.NewProcessingError("failed to process block", errors.NewProcessingError("commit failed", refusal))},
-		{name: "through block validation and gRPC", err: parkCommitChain(refusal)},
+	for _, refusal := range []*errors.Error{
+		errors.NewBlockIDOrderError("block id 5 is not above its parent's id 6"),
+		errors.NewBlockQuickValidationUnfinishedError("quick validation holds id 5 for this block and has not finished it"),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := parkCommitFailure(tc.err)
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "plain", err: refusal},
+			{name: "wrapped by netsync", err: errors.NewProcessingError("failed to process block", errors.NewProcessingError("commit failed", refusal))},
+			{name: "through block validation and gRPC", err: parkCommitChain(refusal)},
+		} {
+			t.Run(refusal.Code().String()+"/"+tc.name, func(t *testing.T) {
+				d := parkCommitFailure(tc.err)
 
-			require.Equal(t, parkDispositionRetryLater, d)
-			require.Equal(t, parkBlobKeep, d.blob, "the downloaded block must stay parked")
-			require.False(t, d.markFailed, "a stale reservation says nothing about the block")
-			require.False(t, d.blamePeer, "the stale reservation is this node's fault, not the peer's")
-			require.False(t, d.dropPeer, "the peer sent a good block")
-		})
+				require.Equal(t, parkDispositionRetryLater, d)
+				require.Equal(t, parkBlobKeep, d.blob, "the downloaded block must stay parked")
+				require.False(t, d.markFailed, "the refusal says nothing about the block")
+				require.False(t, d.blamePeer, "the refusal is this node's own state, not the peer's")
+				require.False(t, d.dropPeer, "the peer sent a good block")
+			})
+		}
 	}
 }
 
