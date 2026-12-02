@@ -3,11 +3,13 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -16,8 +18,14 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -97,23 +105,7 @@ func TestValidateBlocksOnChannel_ForwardsBlockAssemblyHandoff(t *testing.T) {
 			tSettings.BlockValidation.OptimisticMining = false
 			recorder := &handoffRecordingClient{Interface: subtreeClient}
 
-			// A coinbase-only subtree still crosses CheckBlockSubtrees, while keeping
-			// the fixture focused on block validation rather than transaction policy.
-			block := testhelpers.CreateTestBlocksWithPrev(t, 1, tSettings.ChainCfgParams.GenesisHash)[0]
-			block.Height = 1
-			block.TransactionCount = 1
-			block.SizeInBytes = uint64(block.CoinbaseTx.Size())
-			subtree, err := subtreepkg.NewTreeByLeafCount(2)
-			require.NoError(t, err)
-			require.NoError(t, subtree.AddCoinbaseNode())
-			block.Subtrees = []*chainhash.Hash{subtree.RootHash()}
-			subtreeBytes, err := subtree.Serialize()
-			require.NoError(t, err)
-			require.NoError(t, subtreeStore.Set(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtree, subtreeBytes))
-			subtreeMeta := subtreepkg.NewSubtreeMeta(subtree)
-			metaBytes, err := subtreeMeta.Serialize()
-			require.NoError(t, err)
-			require.NoError(t, subtreeStore.Set(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtreeMeta, metaBytes))
+			block := coinbaseOnlyCatchupBlock(ctx, t, tSettings, subtreeStore)
 
 			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, localClient, subtreeStore, txStore, utxoStore, nil, recorder, NoSetMined{})
 			defer bv.StopCaches()
@@ -136,4 +128,160 @@ func TestValidateBlocksOnChannel_ForwardsBlockAssemblyHandoff(t *testing.T) {
 			require.Equal(t, block.Subtrees, stored.Subtrees)
 		})
 	}
+}
+
+// coinbaseOnlyCatchupBlock builds block 1 with one coinbase-only subtree and writes its subtree and
+// meta files. It still crosses CheckBlockSubtrees, keeping the fixture on block validation rather
+// than transaction policy.
+func coinbaseOnlyCatchupBlock(ctx context.Context, t *testing.T, tSettings *settings.Settings, subtreeStore blob.Store) *model.Block {
+	t.Helper()
+
+	block := testhelpers.CreateTestBlocksWithPrev(t, 1, tSettings.ChainCfgParams.GenesisHash)[0]
+	block.Height = 1
+	block.TransactionCount = 1
+	block.SizeInBytes = uint64(block.CoinbaseTx.Size())
+	subtree, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, subtree.AddCoinbaseNode())
+	block.Subtrees = []*chainhash.Hash{subtree.RootHash()}
+	subtreeBytes, err := subtree.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtree, subtreeBytes))
+	metaBytes, err := subtreepkg.NewSubtreeMeta(subtree).Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtreeMeta, metaBytes))
+	require.NoError(t, subtreeStore.Set(ctx, block.Subtrees[0][:], fileformat.FileTypeSubtreeData, serializeSubtreeData(t, subtree, true, block.CoinbaseTx, nil)))
+
+	return block
+}
+
+// With blockvalidation_catchup_allow_quick_validation off, catch-up still finishes by quick validation
+// a block whose quick validation started, since the store refuses its full validation. Without a
+// checkpoint proven in the run, the refusal is returned, and any other store error never starts it.
+func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff(t *testing.T) {
+	initPrometheusMetrics()
+
+	for _, tc := range []struct {
+		name         string
+		proven       bool
+		provenHeight uint32
+		viaFetch     bool
+		otherErr     bool
+		finished     bool
+	}{
+		{name: "checkpoint proven: finished", proven: true, provenHeight: 1000, finished: true},
+		{name: "checkpoint proven, through fetchAndValidateBlocks: finished", proven: true, provenHeight: 1000, viaFetch: true, finished: true},
+		{name: "no checkpoint proven: refused", provenHeight: 1000},
+		{name: "block above the proven checkpoint: refused", proven: true},
+		{name: "another store error: returned without quick validation", proven: true, provenHeight: 1000, otherErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			utxoStore, subtreeClient, _, txStore, subtreeStore, cleanup := setup(t)
+			defer cleanup()
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockValidation.OptimisticMining = false
+			tSettings.BlockValidation.CatchupAllowQuickValidation = false
+			tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}}
+
+			chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
+			localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+			require.NoError(t, err)
+
+			var chainClient blockchain.ClientI = localClient
+			if tc.otherErr {
+				chainClient = &noIDStoreFailsChain{ClientI: localClient}
+			}
+
+			block := coinbaseOnlyCatchupBlock(ctx, t, tSettings, subtreeStore)
+
+			var reserved uint64
+			if !tc.otherErr {
+				reserved, err = chainClient.AssignBlockID(ctx, block.Hash())
+				require.NoError(t, err)
+			}
+
+			bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, chainClient, subtreeStore, txStore, utxoStore, nil, subtreeClient, NoSetMined{})
+			defer bv.StopCaches()
+
+			srv := &Server{
+				logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: chainClient, utxoStore: utxoStore,
+				blockValidation: bv, headerChainCache: catchup.NewHeaderChainCache(ulogger.TestLogger{}), subtreeStore: subtreeStore,
+			}
+			catchupCtx := &CatchupContext{blockUpTo: block, baseURL: "http://peer", peerID: "peer", provenWithQuickValidationOff: tc.proven, highestCheckpointHeight: tc.provenHeight}
+
+			if tc.viaFetch {
+				// The real path: fetchAndValidateBlocks must start the subtree write workers itself.
+				blockBytes, bytesErr := block.Bytes()
+				require.NoError(t, bytesErr)
+
+				httpmock.ActivateNonDefault(util.HTTPClient())
+				defer httpmock.DeactivateAndReset()
+				httpmock.RegisterResponder("GET", fmt.Sprintf("http://peer/blocks/%s?n=1", block.Hash().String()), httpmock.NewBytesResponder(200, blockBytes))
+
+				catchupCtx.blockHeaders = []*model.BlockHeader{block.Header}
+				catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
+				catchupCtx.firstBlockHeight = 1
+
+				err = srv.fetchAndValidateBlocks(ctx, catchupCtx)
+			} else {
+				writeJobs := make(chan *SubtreeWriteJob, 16)
+				go func() { _ = bv.subtreeWriteWorker(ctx, writeJobs) }()
+				defer close(writeJobs)
+
+				input := make(chan blockForValidation, 1)
+				input <- blockForValidation{block: block}
+				close(input)
+
+				var size atomic.Int64
+				size.Store(1)
+
+				err = srv.validateBlocksOnChannel(input, ctx, catchupCtx, &size, writeJobs)
+			}
+
+			if !tc.finished {
+				require.Error(t, err)
+
+				if tc.otherErr {
+					require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+					require.ErrorContains(t, err, noIDStoreFailure)
+				} else {
+					require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				}
+
+				exists, existsErr := chainClient.GetBlockExists(ctx, block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "quick validation did not store the block")
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			_, meta, err := chainClient.GetBlockHeader(ctx, block.Hash())
+			require.NoError(t, err)
+			require.Equal(t, reserved, uint64(meta.ID), "stored under the id the started quick validation reserved")
+			require.True(t, meta.MinedSet, "quick validation stores the block mined")
+		})
+	}
+}
+
+const noIDStoreFailure = "store without an id failed"
+
+// noIDStoreFailsChain fails every store made without an id, as full validation makes it, and passes
+// the stores quick validation makes with its reserved id.
+type noIDStoreFailsChain struct {
+	blockchain.ClientI
+}
+
+func (c *noIDStoreFailsChain) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...options.StoreBlockOption) error {
+	if options.ProcessStoreBlockOptions(opts...).ID == 0 {
+		return errors.NewStorageError(noIDStoreFailure)
+	}
+
+	return c.ClientI.AddBlock(ctx, block, peerID, opts...)
 }
