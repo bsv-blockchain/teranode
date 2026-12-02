@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Verifies that relative and absolute results paths both run tests and retain artifacts.
+# Checks run_legacy_sync.sh on a stub test binary: every selected test runs once across
+# the groups, a failing test fails the runner, a regex matching nothing fails it, and
+# relative and absolute results paths both keep the artifacts.
 set -euo pipefail
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/run_legacy_sync.sh"
 REAL_GO="$(go env GOROOT)/bin/go"
@@ -13,7 +15,13 @@ package fixture
 
 import "testing"
 
-func TestLegacySyncFixture(t *testing.T) {}
+func TestLegacySyncFixtureA(t *testing.T) {}
+
+func TestLegacySyncFixtureB(t *testing.T) {}
+
+func TestLegacySyncFixtureC(t *testing.T) {}
+
+func TestLegacySyncFixtureFail(t *testing.T) { t.Fatal("fails on purpose") }
 EOF
 "$REAL_GO" test -timeout 1m -c -o "$work/ready.test" "$work/fixture_test.go"
 FIXTURE_BIN="$work/ready.test"
@@ -31,18 +39,44 @@ fi
 EOF
 chmod +x "$work/bin/go"
 
-for results in "relative results" "$work/absolute results"; do
+# run_runner <results dir> <regex> <groups>: runs the runner from the stub repo, prints its exit code.
+run_runner() {
+    local rc=0
     (
         cd "$work/repo"
-        PATH="$work/bin:$PATH" TEST_RESULTS_DIR="$results" bash "$SCRIPT" '^TestLegacySyncFixture$' 1
-    )
+        PATH="$work/bin:$PATH" TEST_RESULTS_DIR="$1" bash "$SCRIPT" "$2" "$3"
+    ) > "$work/runner.log" 2>&1 || rc=$?
+    echo "$rc"
+}
+
+fail() {
+    echo "FAIL: $*" >&2
+    cat "$work/runner.log" >&2
+    exit 1
+}
+
+for results in "relative results" "$work/absolute results"; do
+    rc=$(run_runner "$results" '^TestLegacySyncFixture[ABC]$' 2)
+    [ "$rc" = 0 ] || fail "passing tests in 2 groups exited $rc"
     case "$results" in
         /*) output="$results" ;;
         *) output="$work/repo/$results" ;;
     esac
-    test -s "$output/legacy-sync-group-0.txt"
-    for json in legacy-sync-group-0.json legacy-sync.json; do
-        grep -q '"Action":"pass".*"Test":"TestLegacySyncFixture"' "$output/$json"
+    test -s "$output/legacy-sync-group-0.txt" || fail "no group 0 log in $output"
+    test -s "$output/legacy-sync-group-1.txt" || fail "no group 1 log in $output"
+    for name in A B C; do
+        passes=$(grep -c "\"Action\":\"pass\".*\"Test\":\"TestLegacySyncFixture$name\"" "$output/legacy-sync.json" || true)
+        [ "$passes" = 1 ] || fail "TestLegacySyncFixture$name passed $passes times in $output/legacy-sync.json, want 1"
     done
 done
-echo "PASS: relative and absolute results paths retain executed-test artifacts"
+
+rc=$(run_runner "$work/failing" '^TestLegacySyncFixture(A|Fail)$' 2)
+[ "$rc" != 0 ] || fail "a failing test in one of 2 groups exited 0"
+grep -q '"Action":"fail".*"Test":"TestLegacySyncFixtureFail"' "$work/failing/legacy-sync.json" ||
+    fail "the failing test is missing from the merged results"
+
+rc=$(run_runner "$work/empty" '^NoSuchTest$' 2)
+[ "$rc" != 0 ] || fail "a regex matching no tests exited 0"
+[ ! -e "$work/empty/legacy-sync.json" ] || fail "a regex matching no tests left merged results"
+
+echo "PASS: run_legacy_sync.sh runs each selected test once, fails on a failing or empty selection, and keeps artifacts on relative and absolute paths"

@@ -98,6 +98,19 @@ func TestLegacySyncStorageIsolation(t *testing.T) {
 	}
 }
 
+// requireOwnStorageFiles checks that a running daemon keeps its P2P key and legacy temp
+// store under its own data folder, so parallel test processes do not share them, and
+// returns the key.
+func requireOwnStorageFiles(t *testing.T, td *daemon.TestDaemon) string {
+	t.Helper()
+
+	key, err := os.ReadFile(filepath.Join(td.Settings.DataFolder, "p2p", "p2p.key"))
+	require.NoError(t, err, "the P2P key should be under the test's data folder")
+	require.DirExists(t, filepath.Join(td.Settings.DataFolder, "tempstore"), "the legacy temp store should be under the test's data folder")
+
+	return string(key)
+}
+
 // multistreamArgs are the flags needed to enable multistream on SV Node 1.2.0
 var multistreamArgs = []string{"-multistreams=1", "-multistreampolicies=BlockPriority,Default"}
 
@@ -486,6 +499,8 @@ func TestBidirectionalSync(t *testing.T) {
 
 	t.Log("Teranode synced initial blocks from SVNode")
 
+	p2pKey := requireOwnStorageFiles(t, td)
+
 	// wait for teranode to persist blocks
 	// get block at each height and check for persistence
 	for i := 1; i <= initialBlocks; i++ {
@@ -514,6 +529,7 @@ func TestBidirectionalSync(t *testing.T) {
 
 	err = td.BlockchainClient.Run(td.Ctx, "test")
 	require.NoError(t, err, "failed to initialize blockchain")
+	require.Equal(t, p2pKey, requireOwnStorageFiles(t, td), "a restarted daemon should keep the P2P key it wrote before")
 
 	// Generate blocks on teranode (without legacy connection)
 	const teranodeBlocks = 5
