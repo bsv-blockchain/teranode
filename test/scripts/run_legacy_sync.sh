@@ -7,7 +7,9 @@
 # Inside a process the tests still run one at a time. Groups are processes, not
 # t.Parallel, because a test daemon's in-memory Kafka broker is process-wide: two
 # daemons in one process would share its topics. The SV nodes and teranode legacy
-# listeners these tests start bind ports picked free at start, so groups do not collide.
+# listeners these tests start use ports picked free at start instead of fixed ones.
+# Another process can still take a port between the pick and the bind: the SV node
+# then retries on new ports, teranode's legacy listener does not.
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
@@ -27,6 +29,8 @@ if ! [ "$NUM_GROUPS" -gt 0 ] 2>/dev/null; then
 fi
 
 mkdir -p "$OUT_DIR"
+# A results directory reused from an earlier run may hold more groups than this one.
+rm -f "$OUT_DIR"/legacy-sync-group-*.json "$OUT_DIR"/legacy-sync-group-*.txt
 BIN_DIR="$(mktemp -d)"
 trap 'rm -rf "$BIN_DIR"' EXIT
 BIN="$BIN_DIR/ready.test"
@@ -85,7 +89,9 @@ for g in "${!groups[@]}"; do
     cat "$OUT_DIR/legacy-sync-group-$g.txt"
 done
 
-cat "$OUT_DIR"/legacy-sync-group-*.json > "$OUT_DIR/legacy-sync.json"
+for g in "${!groups[@]}"; do
+    cat "$OUT_DIR/legacy-sync-group-$g.json"
+done > "$OUT_DIR/legacy-sync.json"
 
 echo
 echo "=== per-test durations, slowest first"
