@@ -372,16 +372,22 @@ func TestForkLostDelta_NotProbedWhenTheMemoryGateFails(t *testing.T) {
 	require.Nil(t, competitor.lostDelta(f.block, competitor.txMap, 2))
 }
 
-// The gate charges append capacity and both copies of D2 while the probe runs, not only the
-// exact-sized D1 copies or the kept result.
+// The gate charges append capacity, both copies of D2 and the competitor's set while the probe
+// runs, not only the exact-sized D1 copies or the kept result. The gate's rounding leaves 4 to 6
+// bytes of slack, so the boundary rows sit 7 bytes under and exactly at the full charge.
 func TestReorgScenario_ForkLostDeltaMemoryGateChargesThePeakOfTheDelta(t *testing.T) {
+	full := func(n uint64) uint64 { return 8*33 + 3*n*56 + 4*8*32 }
+
 	for _, tc := range []struct {
-		name   string
-		budget func(uint64) uint64
+		name     string
+		budget   func(uint64) uint64
+		admitted bool
 	}{
-		{"kept result", func(n uint64) uint64 { return n*56 + 8*32 }},
-		{"D1 append capacity", func(n uint64) uint64 { return 2*n*56 + 4*8*32 }},
-		{"D2 append and flat copies", func(n uint64) uint64 { return 3*n*56 + 8*32 }},
+		{"kept result", func(n uint64) uint64 { return n*56 + 8*32 }, false},
+		{"D1 append capacity", func(n uint64) uint64 { return 2*n*56 + 4*8*32 }, false},
+		{"D2 append and flat copies", func(n uint64) uint64 { return 3*n*56 + 8*32 }, false},
+		{"competitor's set", func(n uint64) uint64 { return full(n) - 7 }, false},
+		{"full charge", full, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -398,6 +404,14 @@ func TestReorgScenario_ForkLostDeltaMemoryGateChargesThePeakOfTheDelta(t *testin
 			competitor := waitForkDone(t, f.stp, 1)[0]
 			require.NoError(t, competitor.err)
 			waitLostDelta(t, competitor.lost)
+
+			if tc.admitted {
+				require.NoError(t, competitor.lost.err)
+				require.True(t, competitor.lost.ready())
+
+				return
+			}
+
 			require.False(t, competitor.lost.ready())
 			require.ErrorContains(t, competitor.lost.err, "not enough memory")
 		})
