@@ -298,8 +298,19 @@ jobs:
           pattern: bench-*
           merge-multiple: true
 
+      # A split group's parts must not overlap: a benchmark that ran in two parts would
+      # reach benchstat with twice the samples. Fail if any package and benchmark name
+      # appears in more than one group's file.
       - name: Merge benchmark outputs
         run: |
+          dups=$(for f in pr-*.txt; do
+            awk '/^pkg: /{pkg=$2} /^Benchmark/{name=$1; sub(/-[0-9]+$/, "", name); print pkg, name}' "$f" | sort -u
+          done | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::benchmarks that ran in more than one group: $dups"
+            exit 1
+          fi
+
           cat pr-*.txt > pr-benchmark-output.txt
           cat main-*.txt > main-benchmark-output.txt
           echo "PR benchmarks: $(grep -c '^Benchmark' pr-benchmark-output.txt) results"
