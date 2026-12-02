@@ -256,6 +256,32 @@ func TestReorgBlocks_DiskMapCleanupIsAPhase(t *testing.T) {
 	}
 }
 
+// A storage error that lands on the disk tx map of a failed forward step after the step's own checks
+// (a late write failing) is in the error the reorg returns, though the cleanup of the retired maps
+// drains them.
+func TestReorgBlocks_FailedStepKeepsItsDiskTxMapError(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.diskTxMap = true
+	sc := newReorgScenario(t, cfg)
+
+	store := &stepRestoreStore{Store: sc.stp.utxoStore}
+	store.failCoinbaseOf.Store(sc.forward[0].CoinbaseTx.TxIDChainHash())
+	sc.stp.utxoStore = store
+
+	cause := errors.NewStorageError("log write failed")
+
+	// The failed step has returned by the time its failing phase is recorded.
+	sc.stp.logger = &arrivalLogger{onPhase: func(phase string) {
+		if phase == "after_last_phase" {
+			sc.stp.diskTxMap.recordErr(cause)
+		}
+	}}
+
+	err := sc.run(t)
+	require.ErrorContains(t, err, "error processing coinbase utxos")
+	require.ErrorContains(t, err, "log write failed")
+}
+
 // A forward step has no remainder or drain phase for a block without subtrees or one that takes the
 // own-block branch, so each is a phase of its own and its time is not part of the next phase.
 func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
