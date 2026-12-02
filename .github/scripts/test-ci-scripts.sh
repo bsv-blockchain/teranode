@@ -25,6 +25,11 @@ shard_case() { # <case> <want status> <sed expr> <workflow>...
   rm -rf "$d" && mkdir -p "$d"
   for e in "$root"/*; do ln -s "$e" "$d/"; done
   cp -R "$root/.github" "$d/"
+  # EXTRA_TEST="<top-level package dir>:<declaration>" adds a test file to a copy of that package.
+  if [ -n "${EXTRA_TEST:-}" ]; then
+    rm "$d/${EXTRA_TEST%%:*}" && cp -R "$root/${EXTRA_TEST%%:*}" "$d/"
+    printf 'package %s\n\nimport "testing"\n\n%s\n' "${EXTRA_TEST%%:*}" "${EXTRA_TEST#*:}" >"$d/${EXTRA_TEST%%:*}/zz_shard_check_test.go"
+  fi
   for wf in "$@"; do
     sed -E "$expr" "$d/.github/workflows/$wf" >"$d/edited" && mv "$d/edited" "$d/.github/workflows/$wf"
   done
@@ -39,6 +44,8 @@ shard_case "package split by two different patterns" 1 's#TEST_RUN="#TEST_RUN="x
 shard_case "package split with the rest run nowhere" 1 's# TEST_SKIP="[^"]*"##' "$pr" "$main"
 shard_case "skip pattern matches a test of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^TestNewBlock|^TestQuickValidate_Kill#g' "$pr" "$main"
 shard_case "skip pattern matches a fuzz target of a package with no shard running it" 1 's#\^TestQuickValidate_Kill#^FuzzNewBlockFromBytes|^TestQuickValidate_Kill#g' "$pr" "$main"
+EXTRA_TEST='model:func /* in a comment */ TestQuickValidate_KillAtEveryWrite_Model(t *testing.T) {}' \
+  shard_case "skip pattern matches a test declared with a comment before its name" 1 's/^//' "$pr"
 shard_case "split pattern naming subtests" 1 's#InsideAWide\)#InsideAWide)/x#g' "$pr" "$main"
 shard_case "split pattern with an escape grep -E reads differently" 1 's#KilledAtEveryWrite\|#KilledAtEveryWrit\\x65|#g' "$pr" "$main"
 shard_case "split pattern with a dollar sign make expands" 1 's#InsideAWide\)#InsideAWide)|^TestNewBlock$^#g' "$pr" "$main"

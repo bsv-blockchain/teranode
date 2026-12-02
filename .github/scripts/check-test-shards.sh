@@ -67,7 +67,7 @@ for wf in "${workflows[@]}"; do
   # A shard that runs part of a package needs a shard that skips that part, so the rest
   # runs. TEST_SKIP covers every package of its shard: a package no shard runs the
   # pattern for must have no top-level test the pattern matches, or that test runs nowhere.
-  # The check matches with grep -E, so a split pattern may use only letters, digits and
+  # It reads each func line with its /* */ comments removed. The check matches with grep -E, so a split pattern may use only letters, digits and
   # _ ^ | ( ), where grep -E and go test's regular expressions agree, and no slash.
   while read -r q shard runp skipp; do
     # Patterns reach awk through the environment, which keeps their backslashes as written.
@@ -78,7 +78,7 @@ for wf in "${workflows[@]}"; do
     if ! R="$skipp" awk '$3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
       err "$wf: shard $shard skips TEST_SKIP=$skipp, and no shard runs it"
     elif ! P="$q" R="$skipp" awk '$1 == ENVIRON["P"] && $3 == ENVIRON["R"] { f = 1 } END { exit !f }' <<<"$entries"; then
-      hit="$(cat "$q"/*_test.go 2>/dev/null | sed -nE 's/^func ((Test|Fuzz|Example)[A-Za-z0-9_]*)\(.*/\1/p' | grep -E "$skipp" | xargs || true)"
+      hit="$(cat "$q"/*_test.go 2>/dev/null | sed -E 's#/\*([^*]|\*+[^*/])*\*+/##g' | sed -nE 's/^func[[:space:]]+((Test|Fuzz|Example)[A-Za-z0-9_]*)[[:space:]]*\(.*/\1/p' | grep -E "$skipp" | xargs || true)"
       [ -z "$hit" ] || err "$wf: shard $shard skips TEST_SKIP=$skipp in $q, where no shard runs it, and it matches $hit"
     fi
   done < <(sed '/^$/d' <<<"$entries")

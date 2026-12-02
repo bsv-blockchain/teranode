@@ -1900,7 +1900,7 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 	k := &killSwitch{target: target, lostReply: lostReply}
 	w := armWideCreateKill(t, store, f.txs[wideTx], order, k)
 	if waitTTL {
-		w.heldTTL = 3
+		w.heldTTL = waitedLockTTL
 	}
 
 	names, failure = h.crashAndRecover(f, k, func(h *preBindHarness, f interruptedBlock) error {
@@ -1949,6 +1949,10 @@ type wideCreateKill struct {
 	// that waits the lock out waits seconds rather than the store's own TTL.
 	heldTTL uint32
 }
+
+// waitedLockTTL is the TTL in seconds of a lock a test waits out. expireLock's deadline is bound to
+// it, not to the lock's TTL, so a wait that falls back to the store's own TTL fails.
+const waitedLockTTL = 3
 
 func armWideCreateKill(t *testing.T, store *aerospikestore.Store, tx *bt.Tx, order []int, k *killSwitch) *wideCreateKill {
 	w := &wideCreateKill{t: t, k: k, store: store, external: store.GetExternalStore(), order: order, records: map[string]int{}}
@@ -2129,7 +2133,7 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
 		return err == nil && !exists
-	}, time.Duration(w.heldLockTTL()+15)*time.Second, 250*time.Millisecond, "the lock must expire with its TTL")
+	}, (waitedLockTTL+15)*time.Second, 250*time.Millisecond, "the lock must expire with its %d s TTL", waitedLockTTL)
 }
 
 // heldLockTTL is the TTL in seconds disarm puts the dead process's lock back with.
