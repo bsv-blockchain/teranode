@@ -336,6 +336,44 @@ func TestPrepareForkBlock_NotBuiltWhenTheMemoryGateFails(t *testing.T) {
 	}
 }
 
+// Fork preparation must check every subtree's length before using the bound body's count
+// to size a set. A larger middle subtree otherwise makes the count too small.
+func TestPrepareForkBlock_RejectsOversizedMiddleSubtreeBeforeBuilding(t *testing.T) {
+	f := newForkFixture(t)
+	ctx := context.Background()
+
+	middle, err := subtreepkg.NewTreeByLeafCount(16)
+	require.NoError(t, err)
+	for i := 0; i < 16; i++ {
+		require.NoError(t, middle.AddNode(chainhash.HashH([]byte(fmt.Sprintf("middle-%d", i))), 1, 1))
+	}
+
+	body, err := middle.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, f.store.Set(ctx, middle.RootHash().CloneBytes(), fileformat.FileTypeSubtree, body))
+
+	root0, err := f.subtrees[0].RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+	root, err := model.ComposeSubtreeRootsToMerkleRoot("test", []chainhash.Hash{*root0, *middle.RootHash(), *f.subtrees[1].RootHash()})
+	require.NoError(t, err)
+	header := *f.block.Header
+	header.HashMerkleRoot = root
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx,
+		[]*chainhash.Hash{f.subtrees[0].RootHash(), middle.RootHash(), f.subtrees[1].RootHash()}, 24, 1000, 2, 0)
+	require.NoError(t, err)
+
+	f.stp.PrepareBlock(block)
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+	select {
+	case <-entries[0].done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fork preparation did not finish")
+	}
+	require.ErrorContains(t, entries[0].err, "middle subtree")
+	require.Nil(t, entries[0].txMap)
+}
+
 // The set is built on a quarter of the cores at most, so a prepare leaves the rest to intake.
 func TestForkPrepareWorkers_IsAQuarterOfTheCores(t *testing.T) {
 	require.Equal(t, max(1, runtime.GOMAXPROCS(0)/4), forkPrepareWorkers())
@@ -450,9 +488,8 @@ func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
 	}
 }
 
-// The child's gate counts the competitor's set as freed, since the union is built from the store and the
-// competitor's set is let go before the build: at the design's shape a child fits where the competitor
-// did, and does not where the live heap, competitor's set included, would have it over.
+// The child's gate counts the competitor's set as resident until a GC frees it, whether or
+// not the last live-heap sample includes the set.
 func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *testing.T) {
 	const (
 		blockTxs = 8
@@ -463,13 +500,14 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 	union := uint64(2 * blockTxs * fastPathSetBytesPerHash)
 
 	for _, tc := range []struct {
-		name  string
-		extra int64 // limit above what the union needs alone
-		built bool
+		name               string
+		extra              int64 // limit above what the union needs alone
+		lastGCIncludesSolo bool
+		built              bool
 	}{
-		// the live figure is the last GC's, so the competitor's set still counts while the child builds
-		{"the competitor's set still counts", 0, false},
-		{"fits with the competitor's set counted", int64((solo+2)/3*4) + 4, true},
+		{"the last GC includes the competitor's set", 0, true, false},
+		{"the last GC predates the competitor's set", 0, false, false},
+		{"fits with the competitor's set counted", int64((solo+2)/3*4) + 4, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -485,11 +523,11 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 
 			old := reorgMemoryStats
 			reorgMemoryStats = func() (uint64, int64) {
-				if competitorBuilt.Load() {
+				if competitorBuilt.Load() && tc.lastGCIncludesSolo {
 					return base + solo, int64(need/3*4) + tc.extra
 				}
 
-				return base, int64(need / 3 * 4)
+				return base, int64(need/3*4) + tc.extra
 			}
 
 			defer func() { reorgMemoryStats = old }()

@@ -26,6 +26,7 @@ type forkPrepared struct {
 	// done is closed when txCount, txMap, conflicting and err are set
 	done        chan struct{}
 	txCount     uint64
+	gateLive    uint64
 	txMap       *SortedHashSet
 	conflicting []chainhash.Hash
 	err         error
@@ -38,19 +39,21 @@ func forkPrepareWorkers() int {
 	return max(1, runtime.GOMAXPROCS(0)/4)
 }
 
-// forkSetFits is the memory gate before a set is built: the heap the last GC found live, plus the
-// set's bytes and the pending set's 48 bytes a transaction, must stay within three quarters of the
-// memory limit. Bytes about to be let go are not subtracted: the live figure is the last GC's, and
-// the memory is not free before a GC finds it. An unset limit passes, as in the fast path. The
-// pending count is the processor's atomic one: the tx map itself is swapped by the processor
-// goroutine.
-func (stp *SubtreeProcessor) forkSetFits(setBytes uint64) bool {
+// forkSetFits charges a competitor's resident set even when it was built after the last GC.
+// The larger of the current live sample and the competitor's build-time live sample plus its
+// set avoids charging that set twice after a GC. The set and pending bytes must fit within
+// three quarters of the memory limit. The pending count is the processor's atomic one.
+func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
 	live, limit := reorgMemoryStats()
-	if limit <= 0 || limit >= 1<<62 {
-		return true
+	if parent != nil {
+		live = max(live, parent.gateLive+parent.txCount*fastPathSetBytesPerHash)
 	}
 
-	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3 //nolint:gosec // limit is positive
+	if limit <= 0 || limit >= 1<<62 {
+		return true, live
+	}
+
+	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
 }
 
 // prepareForkBlock starts building the set of a block that is not a child of the tip: a competitor
@@ -163,9 +166,18 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		e.txCount = parent.txCount
 	}
 
-	count, err := stp.bindPreparedBlock(ctx, block)
+	count, firstLength, err := stp.bindPreparedBlock(ctx, block)
 	if err != nil {
 		return err
+	}
+	for i := 1; i < len(block.Subtrees)-1; i++ {
+		middle, err := stp.readBoundSubtree(ctx, block.Subtrees[i])
+		if err != nil {
+			return err
+		}
+		if middle.Length() != firstLength {
+			return errors.NewProcessingError("middle subtree %d has length %d, expected %d", i, middle.Length(), firstLength)
+		}
 	}
 
 	e.txCount += count
@@ -175,18 +187,19 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	}
 
 	// The set over both blocks is built from the store, not from the competitor's set, which is let
-	// go before the build. The gate still counts the competitor's set: the live figure is the last
-	// GC's. The reorg of the competitor alone is then not prepared, which a reorg onto its child makes
-	// unlikely to matter.
+	// go before the build. The gate counts that set even when the last GC predates it. The reorg of
+	// the competitor alone is then not prepared, which a reorg onto its child makes unlikely to matter.
 	setBytes := 2 * e.txCount * fastPathSetBytesPerHash // this set and the room for its child's
 
 	if parent != nil {
 		setBytes = e.txCount * fastPathSetBytesPerHash
 	}
 
-	if !stp.forkSetFits(setBytes) {
+	fits, live := stp.forkSetFits(setBytes, parent)
+	if !fits {
 		return errors.NewProcessingError("not enough memory to prepare the block")
 	}
+	e.gateLive = live
 
 	if parent != nil {
 		stp.removeFork(parent)

@@ -115,7 +115,7 @@ func (stp *SubtreeProcessor) PrepareBlock(block *model.Block) {
 func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, block *model.Block, installed bool) {
 	defer close(p.done)
 
-	p.txCount, p.err = stp.bindPreparedBlock(ctx, block)
+	p.txCount, _, p.err = stp.bindPreparedBlock(ctx, block)
 	if p.err != nil {
 		stp.logger.Warnf("[PrepareBlock][%s] not preparing the block: %v", block.String(), p.err)
 		return
@@ -206,39 +206,39 @@ func (stp *SubtreeProcessor) dropIfTipMovedPast(p *preparedTxMap, block *model.B
 // before it loads the rest of a block: the first and last subtrees are read from the subtree
 // store and bound to their keys (the first by the merkle check below, the last by hashing its
 // nodes, serially so as not to exceed the preparation width), and the merkle root over the list, with the coinbase in the
-// first subtree, must be the header's. It returns the tx count of the bound body: every
-// subtree but the last is as long as the first, which block validation checks before the
-// block can be added.
-func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block) (uint64, error) {
+// first subtree, must be the header's. It returns the tx count and first-subtree length;
+// every subtree but the last is assumed to have that length. Fork preparation checks the
+// middle lengths before sizing its set.
+func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block) (uint64, int, error) {
 	if block.CoinbaseTx == nil {
-		return 0, errors.NewProcessingError("block has no coinbase tx")
+		return 0, 0, errors.NewProcessingError("block has no coinbase tx")
 	}
 
 	last := len(block.Subtrees) - 1
 
 	first, err := stp.readBoundSubtree(ctx, block.Subtrees[0])
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	lastSubtree := first
 	if last > 0 {
 		if lastSubtree, err = stp.readBoundSubtree(ctx, block.Subtrees[last]); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 
 		// the header's merkle check composes the last subtree's cached root and never hashes its
 		// nodes, and the length that sizes the map comes from them
 		if err = model.ValidateSubtreeNodesMatchKeySerial(lastSubtree, block.Subtrees[last]); err != nil {
-			return 0, errors.NewProcessingError("subtree %s does not hash to its key", block.Subtrees[last].String(), err)
+			return 0, 0, errors.NewProcessingError("subtree %s does not hash to its key", block.Subtrees[last].String(), err)
 		}
 	}
 
 	if err = block.CheckBodyBoundToHeader(first, lastSubtree); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
-	return uint64(last)*uint64(first.Length()) + uint64(lastSubtree.Length()), nil // nolint: gosec
+	return uint64(last)*uint64(first.Length()) + uint64(lastSubtree.Length()), first.Length(), nil // nolint: gosec
 }
 
 // readBoundSubtree reads a subtree from the subtree store and checks that it is the one its
