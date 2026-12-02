@@ -882,7 +882,7 @@ NEXT_BATCH_RECORD:
 		if ok && external {
 			if needsFullExternalTx {
 				externalTxFetched++
-				if externalTx, err = s.GetTxFromExternalStore(ctx, items[idx].Hash); err != nil {
+				if externalTx, err = s.readExternalForFields(ctx, items[idx].Hash, items[idx].Fields, bins); err != nil {
 					items[idx].Err = err
 
 					continue // because there was an error reading the transaction from the external store.
@@ -1954,27 +1954,21 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	prometheusTxMetaAerospikeMapGetMultiN.Add(float64(len(batchRecords)))
 }
 
+// outpointsCacheKey keys externalOutpointsCache. preGenesis matches the era
+// ShouldStoreOutputAsUTXO applies to the creation height.
+type outpointsCacheKey struct {
+	txid       chainhash.Hash
+	preGenesis bool
+}
+
 // GetOutpointsFromExternalStore reconstructs an externally-stored parent tx's
 // spendable outputs for outpoint resolution. creationHeight is the parent's
 // mining height, used to apply the era-aware unspendable rule (see
 // getExternalOutpoints).
 //
-// The reconstruction is cached by txid (externalOutpointsCache — never the full
-// transaction's cache; see the field comments on Store). That is correct
-// because the era-filtered output set is fixed per tx once the parent is mined,
-// and an unmined parent is necessarily post-Genesis on production networks
-// (mainnet/testnet/teratestnet activation heights sit far below any live tip),
-// so the unmined fallback and a real mining at that height resolve to the same
-// era.
-//
-// Known, accepted seam on low-activation networks only (regtest=10000, stn=100):
-// there a node can be at a genuinely pre-Genesis height with an unmined external
-// parent. The fallback then classifies it post-Genesis and caches that set; if
-// the parent later mines at a pre-Genesis height, nothing re-derives the era or
-// evicts the entry, so the stale post-Genesis (over-retaining) reconstruction
-// persists. This only ever over-retains a provably-unspendable output, never
-// over-excludes a spendable one, so it cannot orphan a valid spend; it is
-// unreachable on production networks.
+// The reconstruction is cached by txid and era (externalOutpointsCache, never the
+// full transaction's cache; see the field comments on Store), so a read for one
+// era never receives a copy built for the other, whichever arrives first.
 func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
 	ctx, _, _ = tracing.Tracer("aerospike").Start(ctx, "GetOutpointsFromExternalStore",
 		tracing.WithHistogram(prometheusTxMetaAerospikeMapGetExternal),
@@ -1984,7 +1978,9 @@ func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHas
 	// has its inputs stripped and its era-unspendable outputs nil'd, so sharing a
 	// cache keyed on the txid would let either reader receive the other's shape.
 	if s.externalOutpointsCache != nil {
-		return s.externalOutpointsCache.GetOrSet(previousTxHash, func() (*bt.Tx, bool, error) {
+		key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
+
+		return s.externalOutpointsCache.GetOrSet(key, func() (*bt.Tx, bool, error) {
 			tx, numberOfActiveOutputs, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
 			if err != nil {
 				return nil, false, err
@@ -2037,11 +2033,14 @@ func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeig
 }
 
 func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, int, error) {
-	// get the full transaction from the external store. Not sized to the blob:
-	// this path nils the inputs and the unspendable outputs and caches the rest,
-	// and with one arena slab the surviving scripts would keep the dropped ones
-	// (a large OP_FALSE OP_RETURN payload, typically) alive with them.
-	tx, err := s.readExternalTransaction(ctx, previousTxHash, false)
+	// get the full transaction from the external store, decoded into one
+	// allocation sized to the blob rather than go-bt's incremental read, which
+	// allocates about five times a large script's size.
+	// A sized decode leaves in its arena only a script at least half the blob long
+	// (decodeOwnTxBlob). Such a script is copied out below if it is kept: otherwise
+	// it would keep the arena, and the dropped scripts in it, alive. arenaLen is 0
+	// when the decode used no arena, and nothing is copied.
+	tx, arenaLen, err := s.readExternalTransaction(ctx, previousTxHash, true)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2061,6 +2060,11 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 		if output != nil && output.LockingScript != nil {
 			if utxo.ShouldStoreOutputAsUTXO(output, creationHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
 				numberOfActiveOutputs++
+
+				if arenaLen > 0 && 2*len(*output.LockingScript) >= arenaLen {
+					detached := bscript.Script(bytes.Clone(*output.LockingScript))
+					output.LockingScript = &detached
+				}
 			} else {
 				tx.Outputs[i] = nil
 			}
@@ -2068,6 +2072,32 @@ func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainha
 	}
 
 	return tx, numberOfActiveOutputs, nil
+}
+
+// readExternalForFields reads an external parent for BatchDecorate in the shape the
+// requested fields need, as expanded by addAbstractedBins. fields.Outputs without
+// fields.Inputs asks for the parent's outputs only, and its one reader
+// (the subtree-validation parent prefetch) takes a single output per child input.
+// That outputs-only read gets the outpoint reconstruction: inputs dropped and
+// provably unspendable outputs nil, as ParentOutputsForValidation gives the
+// validator's per-input path. A data carrier's OP_FALSE OP_RETURN payload is then
+// garbage once decoded, instead of being held whole by the prefetch for the rest of
+// the level. A field set with fields.Inputs takes the full-transaction read,
+// GetTxFromExternalStore; fields.Tx and fields.TxInpoints both expand to it.
+func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
+	// requested is the expanded set: fields.Tx and fields.TxInpoints both add fields.Inputs.
+	if slices.Contains(requested, fields.Inputs) {
+		return s.GetTxFromExternalStore(ctx, hash)
+	}
+
+	// The era decides which outputs create left out of the UTXO set. With no usable
+	// heights the read falls back to post-Genesis, which only ever keeps an output,
+	// never drops a spendable one (see creationHeightFromBlockHeights). The cache keys
+	// that copy as post-Genesis, so a read for a pre-Genesis parent never receives it.
+	blockHeights, _ := processBlockHeights(bins)
+	creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
+
+	return s.GetOutpointsFromExternalStore(ctx, hash, creationHeight)
 }
 
 func (s *Store) GetTxFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash) (*bt.Tx, error) {
@@ -2093,13 +2123,15 @@ func (s *Store) GetTxFromExternalStore(ctx context.Context, previousTxHash chain
 // previousTxHash, with its scripts in one allocation sized to the blob where the
 // store can say how long the blob is. See decodeOwnTxBlob.
 func (s *Store) getExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash) (*bt.Tx, error) {
-	return s.readExternalTransaction(ctx, previousTxHash, true)
+	tx, _, err := s.readExternalTransaction(ctx, previousTxHash, true)
+
+	return tx, err
 }
 
 // readExternalTransaction reads the transaction stored externally under
 // previousTxHash. sizeToBlob selects decodeOwnTxBlob's exact allocation for a
 // FileTypeTx blob; without it each script is read through go-bt's incremental read.
-func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash, sizeToBlob bool) (*bt.Tx, error) {
+func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chainhash.Hash, sizeToBlob bool) (*bt.Tx, int, error) {
 	fileType := fileformat.FileTypeTx
 
 	// Stream parse from external store rather than reading the whole blob into a
@@ -2124,25 +2156,28 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// distinguishes the two: memory, s3 and file all return ErrNotFound for a
 		// missing blob and a StorageError for a failed read.
 		if !errors.Is(err, errors.ErrNotFound) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from external store", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from external store", previousTxHash.String(), err)
 		}
 
 		fileType = fileformat.FileTypeOutputs
 
 		reader, err = s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
 		if err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not get tx from external store", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not get tx from external store", previousTxHash.String(), err)
 		}
 	}
 	defer reader.Close()
 
 	tx := &bt.Tx{}
 
+	// arenaLen stays 0 unless the decode below draws the scripts from one arena.
+	arenaLen := 0
+
 	// Measured before the buffered reader below consumes anything.
 	blobLen, blobLenKnown := 0, false
 	if sizeToBlob && fileType == fileformat.FileTypeTx {
 		if blobLen, blobLenKnown, err = remainingBlobBytes(reader); err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not size tx blob", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not size tx blob", previousTxHash.String(), err)
 		}
 	}
 
@@ -2156,8 +2191,10 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// truncated or torn — never evidence about the block or the peer that
 		// served it. See the classification note on the re-hash below; a truncated
 		// blob is the more likely corruption mode of the two.
+		arenaLen = ownBlobArenaLen(blobLen, blobLenKnown)
+
 		if err = decodeOwnTxBlob(tx, bufferedReader, blobLen, blobLenKnown); err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from stream", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read tx from stream", previousTxHash.String(), err)
 		}
 
 		// Re-hash the reconstructed parent against the key it was fetched under
@@ -2257,7 +2294,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// consensus. A stale or mis-keyed blob there would mis-target that
 		// bookkeeping, which is a separate problem this check does not cover.)
 		if actual := tx.TxIDChainHash(); !actual.Equal(previousTxHash) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external tx does not hash to the key it was stored under (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), actual.String())
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external tx does not hash to the key it was stored under (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), actual.String())
 		}
 	} else {
 		// As with the FileTypeTx branch, a parse failure is a storage fault: these
@@ -2265,7 +2302,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// mean this node's stored copy is wrong, not that the block or peer is.
 		uw, err := utxopersister.NewUTXOWrapperFromReader(ctx, bufferedReader)
 		if err != nil {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read outputs from reader", previousTxHash.String(), err)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] could not read outputs from reader", previousTxHash.String(), err)
 		}
 
 		// This blob cannot be re-hashed — it holds outputs only, so there is no
@@ -2279,7 +2316,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		// surface further downstream as "previous tx has no output at index N",
 		// i.e. a consensus violation manufactured from a local fault.
 		if !uw.TxID.Equal(previousTxHash) {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares a different txid (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), uw.TxID.String())
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares a different txid (got %s) — stale, rotted or mis-keyed blob", previousTxHash.String(), uw.TxID.String())
 		}
 
 		// Size the output slice from the highest index in the blob, bounded.
@@ -2315,7 +2352,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		}
 
 		if bound := maxExternalOutputCount(s.settings); uint64(maxIndex) >= bound {
-			return nil, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares output index %d, at or beyond the %d-slot reconstruction bound — rotted blob, or a parent larger than this node will rebuild", previousTxHash.String(), maxIndex, bound)
+			return nil, 0, errors.NewStorageError("[GetTxFromExternalStore][%s] external outputs blob declares output index %d, at or beyond the %d-slot reconstruction bound — rotted blob, or a parent larger than this node will rebuild", previousTxHash.String(), maxIndex, bound)
 		}
 
 		// maxIndex+1 unconditionally, including for an empty UTXO list: that is
@@ -2344,7 +2381,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 		s.logger.Debugf("[GetTxFromExternalStore] Stream-parsed external tx %s: %d inputs, %d outputs", previousTxHash.String(), inputCount, outputCount)
 	}
 
-	return tx, nil
+	return tx, arenaLen, nil
 }
 
 // decodeOwnTxBlob decodes a FileTypeTx blob this node wrote under the
@@ -2389,10 +2426,10 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 // ones) allocates the blob plus a copy of its scripts, but only the copies stay
 // resident. For a fan-out the per-script read was already exact, so there the
 // sized decode allocates more than it did, transiently.
-// Callers that drop some of the large scripts and keep the rest must still not
-// use this path; see getExternalOutpoints.
+// A caller that drops some scripts and keeps a large one must copy the large one
+// out, or it keeps the dropped bytes alive; see getExternalOutpoints.
 func decodeOwnTxBlob(tx *bt.Tx, r io.Reader, blobLen int, blobLenKnown bool) error {
-	if !blobLenKnown || blobLen <= 0 || blobLen > bt.MaxArenaAlloc {
+	if ownBlobArenaLen(blobLen, blobLenKnown) == 0 {
 		_, err := tx.ReadFrom(r)
 		return err
 	}
@@ -2427,6 +2464,16 @@ func detachSmallScript(s *bscript.Script, blobLen int) *bscript.Script {
 	detached := bscript.Script(bytes.Clone(*s))
 
 	return &detached
+}
+
+// ownBlobArenaLen is the arena size decodeOwnTxBlob uses for a blob of
+// blobLen bytes, or 0 when it keeps go-bt's per-script read instead.
+func ownBlobArenaLen(blobLen int, blobLenKnown bool) int {
+	if !blobLenKnown || blobLen <= 0 || blobLen > bt.MaxArenaAlloc {
+		return 0
+	}
+
+	return blobLen
 }
 
 // remainingBlobBytes returns how many bytes r has left to read, when r can say.
