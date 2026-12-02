@@ -416,10 +416,9 @@ func TestMoveForwardBlock_SkippedRemainderStepReportsCountGroup(t *testing.T) {
 	}
 }
 
-// hits counts the nodes a step's block mined that block assembly held, the nodes the lost block
-// moved back included: a transaction both blocks mined is flagged as in the block like a pending
-// one. Each transaction is in one block of the chain, so no step counts a transaction twice and
-// the steps sum to the pending hits plus the lost transactions the winners also mined.
+// hits counts the nodes a step's block mined that block assembly held, the lost block's moved-back
+// nodes included. No step counts a transaction twice, so the steps sum to the pending hits plus
+// the lost transactions the winners also mined.
 func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
 	cfg := smallScenarioConfig()
 	cfg.hitsAtFront = true
@@ -438,10 +437,9 @@ func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
 	require.Equal(t, len(sc.hits())+lostInWinners, sum(hits))
 }
 
-// last_hit_position is the largest index, in the order block assembly holds the nodes (the
-// coinbase placeholder is index 0), of a node the step's block mined. With the winners taking the
-// oldest transactions every hit sits before the pending transactions it left, so the last one is
-// well before the end; with hits spread through the pending set it is near the end.
+// last_hit_position is the largest index, in the remainder pass's input (block assembly's subtrees
+// minus the ones the block shares; the coinbase placeholder is 0), of a node the block mined. Hits
+// at the front of the pending set put it well before the end; scattered hits put it near the end.
 func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
 	// positions returns each step's last hit position and the nodes it held (kept plus flagged).
 	positions := func(front bool) (last, held []int) {
@@ -771,6 +769,17 @@ func tipToStartSampleCount(t *testing.T) uint64 {
 	return m.GetHistogram().GetSampleCount()
 }
 
+func tipToStartSampleSum(t *testing.T) float64 {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	m := &dto.Metric{}
+	require.NoError(t, prometheusSubtreeProcessorReorgTipToStart.(prometheus.Histogram).Write(m))
+
+	return m.GetHistogram().GetSampleSum()
+}
+
 func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 
@@ -778,6 +787,7 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	sc.stp.logger = logger
 	sc.stp.Start(t.Context())
 	before := tipToStartSampleCount(t)
+	sumBefore := tipToStartSampleSum(t)
 
 	require.NoError(t, sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(time.Now().Add(-5*time.Second))))
 
@@ -787,6 +797,10 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	require.Less(t, got[0], 15000)
 	require.Equal(t, "tip_to_start_ms", summaryCounts(logger.summary("reorgBlocks"))[0].name, "the first count of the summary")
 	require.Equal(t, before+1, tipToStartSampleCount(t))
+
+	observed := tipToStartSampleSum(t) - sumBefore
+	require.GreaterOrEqual(t, observed, 5.0, "the histogram observed the injected wait, in seconds")
+	require.Less(t, observed, 15.0)
 }
 
 // The processor is busy with an earlier request while the reorg waits: that wait is part of the time.

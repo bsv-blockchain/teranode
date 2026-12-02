@@ -9047,8 +9047,9 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 	chunkRemaining := make([]int, chunkFirst[len(chainedSubtrees)])
 
 	// A chunk also counts the nodes the block mined (flagExistedInTxMap) and the position of the
-	// last one, in the order of the subtrees, for the phase timer. Each chunk writes its own slot,
-	// like chunkRemaining, and the slots merge after the wait.
+	// last one, as an index into these subtrees in order (the subtrees the block shares are already
+	// dropped), for the phase timer. Each chunk writes its own slot, like chunkRemaining, and the
+	// slots merge after the wait.
 	subtreeFirstPos := make([]int, len(chainedSubtrees))
 	chunkHits := make([]int, len(chunkRemaining))
 	chunkLastHit := make([]int, len(chunkRemaining))

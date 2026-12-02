@@ -16,8 +16,9 @@ import (
 //
 // The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
 // (only when the request carries when the announcement pass started), pending, tx_map, queue;
-// then for each forward step: remainder, hits, last_hit_position (-1 when none of the nodes the
-// block mined is among them) and drain_queue (unless the step skips the drain), then d2; then
+// then for each forward step: remainder, hits, last_hit_position (the index of the last node the
+// block mined in the remainder pass's input, the subtrees minus the ones the block shares; -1 when
+// there is none) and drain_queue (unless the step skips the drain), then d2; then
 // mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
 // last_hit_position, so every d2 has a preceding count group in the same order.
 //
