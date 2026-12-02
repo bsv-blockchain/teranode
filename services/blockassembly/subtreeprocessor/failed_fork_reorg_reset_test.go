@@ -333,7 +333,9 @@ func TestFailedForkReorg_PanicIsRefusedUntilAReset(t *testing.T) {
 	require.Equal(t, metricBefore+1, phaseSampleCount(t, "reorgBlocks", "after_last_phase"))
 	phases := logger.phases("reorgBlocks")
 	require.NotEmpty(t, phases)
-	require.Equal(t, "after_last_phase", phases[len(phases)-1])
+	failedAt := slices.Index(phases, "after_last_phase")
+	require.GreaterOrEqual(t, failedAt, 0, "the panic records the failing phase")
+	require.Subset(t, []string{"disk_map_cleanup"}, phases[failedAt+1:], "only the disk map cleanup follows it")
 	require.Contains(t, logger.summary("reorgBlocks"), " after_last_phase=")
 
 	before := f.state(t)
