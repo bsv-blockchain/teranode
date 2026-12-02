@@ -65,7 +65,6 @@ func TestLegacySyncStorageIsolation(t *testing.T) {
 				t.Parallel()
 				s := configure(name)
 				require.Equal(t, filepath.Join(s.DataFolder, "p2p"), s.P2P.PeerCacheDir)
-				require.Equal(t, filepath.Join(s.DataFolder, "legacy"), s.Legacy.WorkingDir)
 				require.Contains(t, s.Legacy.TempStore.Path, s.DataFolder)
 				store, err := blob.NewStore(ulogger.TestLogger{}, s.Legacy.TempStore)
 				require.NoError(t, err)

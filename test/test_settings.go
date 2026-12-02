@@ -55,11 +55,9 @@ func SystemTestSettings() func(*settings.Settings) {
 		subtreeStoreURL := mustParseURL(fmt.Sprintf("file://./%s", subtreeStorePath))
 		s.SubtreeValidation.SubtreeStore = subtreeStoreURL
 
-		// Legacy temporary storage, the legacy working directory (peers.json, peer rates)
-		// and P2P identity/cache must survive test restarts without sharing files with
-		// another test running in a separate process.
+		// Legacy temporary storage and P2P identity/cache must survive test restarts
+		// without sharing files with another test running in a separate process.
 		s.Legacy.TempStore = mustParseURL(fmt.Sprintf("file://./%s", filepath.Join(s.DataFolder, "tempstore")))
-		s.Legacy.WorkingDir = filepath.Join(s.DataFolder, "legacy")
 		s.P2P.PeerCacheDir = filepath.Join(s.DataFolder, "p2p")
 
 		// Quorum path
