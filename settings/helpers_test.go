@@ -340,7 +340,8 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 }
 
 // TestGetBoolRenamed pins the rename of blockvalidation_catchup_allow_quick_validation: the new key
-// wins, the old key still applies when the new one is unset, and setting the old key always warns.
+// wins, the old key still applies when the new one is unset, with its old reading of an invalid
+// value as false, and setting the old key always warns.
 func TestGetBoolRenamed(t *testing.T) {
 	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
 
@@ -355,6 +356,7 @@ func TestGetBoolRenamed(t *testing.T) {
 		{name: "new key only", newValue: "false", want: false},
 		{name: "old key only: still read, with a warning", oldValue: "false", want: false, wantWarning: true},
 		{name: "both set: new key wins, still a warning", newValue: "true", oldValue: "false", want: true, wantWarning: true},
+		{name: "old key invalid: false, as before the rename", oldValue: "maybe", want: false, wantWarning: true},
 	}
 
 	for _, tt := range tests {

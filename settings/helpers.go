@@ -147,23 +147,33 @@ func getBoolPtr(key string, alternativeContext ...string) *bool {
 var warnOutput io.Writer = os.Stderr
 
 // getBoolRenamed reads a bool setting whose key was renamed from oldKey. key wins when it is set;
-// otherwise oldKey is read, so a configuration written before the rename keeps working. Setting
-// oldKey prints a warning naming key, whether or not key is also set.
+// otherwise oldKey is read, so a configuration written before the rename keeps working. A key counts
+// as set when it has a non-empty value, and its value is read as getBool reads it, so an invalid value
+// means false, as it did before the rename. Setting oldKey prints a warning naming key, whether or not
+// key is also set.
 func getBoolRenamed(key, oldKey string, defaultValue bool, alternativeContext ...string) bool {
-	oldValue := getBoolPtr(oldKey, alternativeContext...)
-	if oldValue != nil {
+	oldSet := keyIsSet(oldKey, alternativeContext...)
+	if oldSet {
 		fmt.Fprintf(warnOutput, "WARN: setting %s is deprecated and is read only when %s is not set; rename it to %s\n", oldKey, key, key)
 	}
 
-	if value := getBoolPtr(key, alternativeContext...); value != nil {
-		return *value
+	if keyIsSet(key, alternativeContext...) {
+		return getBool(key, defaultValue, alternativeContext...)
 	}
 
-	if oldValue != nil {
-		return *oldValue
+	if oldSet {
+		return getBool(oldKey, defaultValue, alternativeContext...)
 	}
 
 	return defaultValue
+}
+
+// keyIsSet reports whether key has a non-empty value, the test getBool uses before it falls back to
+// its default.
+func keyIsSet(key string, alternativeContext ...string) bool {
+	str, ok := gocore.Config(alternativeContext...).Get(key)
+
+	return ok && str != ""
 }
 
 func getFloat64(key string, defaultValue float64, alternativeContext ...string) float64 {
