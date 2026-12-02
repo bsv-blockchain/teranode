@@ -589,6 +589,14 @@ func (r *Reader) rereadRows(ctx context.Context) {
 
 		delete(r.rowsDue, id)
 
+		if len(rows) == 0 {
+			prometheusLaneReaderLoads.WithLabelValues("expired").Inc()
+
+			if r.warnAMinute("rows_expired") {
+				r.logger.Warnf("[lanereader] block %d has had no lane map rows for %s since it was loaded, so the index stops reading them again until its next rebuild", id, minedWriteLimit)
+			}
+		}
+
 		got, err := idx.FillRows(id, rows)
 		if err != nil {
 			r.logger.Warnf("[lanereader] block %d's rows, read again after it was loaded without any, do not load: %v", id, err)

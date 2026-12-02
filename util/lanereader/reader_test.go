@@ -407,6 +407,9 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		h := chainhash.Hash{1}
 		lateRows := testutil.ToFloat64(prometheusLaneReaderLateRows)
 
+		loaded := time.Now()
+		r.now = func() time.Time { return loaded }
+
 		follow(t, r)
 		r.rereadRows(ctx)
 		require.Equal(t, 1, source.of(late.id), "not read again while the best block is not mined")
@@ -446,12 +449,18 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 30), true, early.height)
 		})
 
-		// A minute after the load, an empty read is the last.
-		r.now = func() time.Time { return time.Now().Add(2 * minedWriteLimit) }
+		// An empty read just inside a minute after the load keeps the block; one at the minute drops it.
+		r.now = func() time.Time { return loaded.Add(time.Minute - time.Nanosecond) }
+		r.rereadRows(ctx)
+		require.Equal(t, 4, source.of(empty.id))
+
+		expired := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired"))
+		r.now = func() time.Time { return loaded.Add(time.Minute) }
 
 		r.rereadRows(ctx)
 		r.rereadRows(ctx)
-		require.Equal(t, 4, source.of(empty.id), "read on each poll until the deadline, then dropped")
+		require.Equal(t, 5, source.of(empty.id), "dropped at the deadline")
+		require.InDelta(t, expired+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired")), 0)
 		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
