@@ -763,22 +763,32 @@ func laneShadowTestService(t *testing.T) *Service {
 	return svc
 }
 
-// TestLaneShadowSkipsARecordTheQueryReturnedWithAnError: a record that came with an error is counted
-// unjudged, even when it carries bins.
+// TestLaneShadowSkipsARecordTheQueryReturnedWithAnError: a record that came with an error, or whose
+// txid is not a hash, is counted unjudged and gets no page read, even when it carries bins.
 func TestLaneShadowSkipsARecordTheQueryReturnedWithAnError(t *testing.T) {
-	svc := laneShadowTestService(t)
+	for name, spoil := range map[string]func(svc *Service, rec *aerospike.Result){
+		"returned with an error": func(_ *Service, rec *aerospike.Result) { rec.Err = aerospike.ErrTimeout },
+		"a txid of the wrong length": func(svc *Service, rec *aerospike.Result) {
+			rec.Record.Bins[svc.fieldTxID] = make([]byte, chainhash.HashSize-1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := laneShadowTestService(t)
 
-	chunk := pagedMasterChunk(t, svc)
-	chunk[0].Record.Bins[svc.fieldTotalExtraRecs] = 0
-	chunk[0].Err = aerospike.ErrTimeout
+			chunk := pagedMasterChunk(t, svc)
+			spoil(svc, chunk[0])
 
-	recordErrors := laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "record_error"})
-	settled := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled)
+			recordErrors := laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "record_error"})
+			settled := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled)
+			pages := lanePageReads(t)
 
-	_, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
-	require.NoError(t, err)
-	require.Equal(t, recordErrors+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "record_error"}))
-	require.Equal(t, settled, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled), "not judged")
+			_, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
+			require.NoError(t, err)
+			require.Equal(t, recordErrors+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "record_error"}))
+			require.Equal(t, settled, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled), "not judged")
+			require.Equal(t, pages, lanePageReads(t), "its pages are not read")
+		})
+	}
 }
 
 // TestLaneShadowJudgesAMasterWithoutTotalExtraRecs: a master from a writer that sets no
