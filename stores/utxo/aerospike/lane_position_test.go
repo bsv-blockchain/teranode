@@ -357,6 +357,17 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 		require.True(t, ok, "the spend wrote the slot bin")
 		require.Equal(t, []uint64{position, 0, position}, slotLanes(t, v), "grown to cover output 2, output 1 unspent")
 
+		// The pruner's lane rule counts spenders by spentUtxos beside the slots: a freeze touches neither.
+		spent, _ := recordBin(t, client, store, parent, 0, fields.SpentUtxos)
+		require.Equal(t, 2, spent, "one spent output per position")
+
+		frozen, err := utxo.GetSpends(laneChild(t, parent, 1))
+		require.NoError(t, err)
+		require.NoError(t, store.FreezeUTXOs(ctx, frozen, tSettings))
+
+		spent, _ = recordBin(t, client, store, parent, 0, fields.SpentUtxos)
+		require.Equal(t, 2, spent, "a frozen output is not spent")
+
 		// The same spender again, with another position: an idempotent spend writes nothing.
 		_, err = store.SpendWithLanePosition(ctx, child, 101, lane.Pack(3, 3), utxo.IgnoreFlags{})
 		require.NoError(t, err)
@@ -368,6 +379,9 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 
 		v, _ = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.Equal(t, []uint64{0, 0, 0}, slotLanes(t, v), "Unspend clears the positions")
+
+		spent, _ = recordBin(t, client, store, parent, 0, fields.SpentUtxos)
+		require.Equal(t, 0, spent, "and takes the spends back from the count in the same write")
 	})
 
 	t.Run("a spend without a position writes no slot bin", func(t *testing.T) {
@@ -380,6 +394,9 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 
 		_, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.False(t, ok, "lane positions off: the record is what it always was")
+
+		spent, _ := recordBin(t, client, store, parent, 0, fields.SpentUtxos)
+		require.Equal(t, 1, spent, "a spender with no position is counted all the same")
 
 		require.NoError(t, store.Unspend(ctx, spends))
 
@@ -403,6 +420,12 @@ func TestSpendRecordsTheSpenderLanePositionInTheSlot(t *testing.T) {
 		v, ok := recordBin(t, client, store, parent, 1, fields.SpendingLanePositions)
 		require.True(t, ok)
 		require.Equal(t, []uint64{0, position}, slotLanes(t, v), "the page's second output")
+
+		spent, _ := recordBin(t, client, store, parent, 0, fields.SpentUtxos)
+		require.Equal(t, 0, spent, "the master counts only its own outputs")
+
+		spent, _ = recordBin(t, client, store, parent, 1, fields.SpentUtxos)
+		require.Equal(t, 1, spent, "the page counts its own")
 	})
 }
 

@@ -90,9 +90,29 @@ const (
 
 // PruneSpender is one spent output's spender as its slot names it.
 type PruneSpender struct {
+	// Hash is the spender's txid, where the store reads it; zero on Aerospike, whose rule reads only
+	// the slot positions, so the log names the spender by Output.
 	Hash chainhash.Hash
+	// Output is the parent's output the spender spent, UnknownOutput when the store cannot say which.
+	Output uint32
 	// Pos is the spender's packed lane position the slot holds, lane.None for none.
 	Pos uint64
+}
+
+// UnknownOutput is a PruneSpender's Output when the store knows a spender with no position exists
+// but not which output it spent.
+const UnknownOutput = ^uint32(0)
+
+// name names the spender in the disagreement log: its txid where the store read it, else its output.
+func (s PruneSpender) name() string {
+	switch {
+	case s.Hash != chainhash.Hash{}:
+		return s.Hash.String()
+	case s.Output == UnknownOutput:
+		return "an output with no position"
+	default:
+		return fmt.Sprintf("output %d", s.Output)
+	}
 }
 
 // PruneCandidate is one record today's pruner decided on: the parent and the spender of every spent
@@ -178,10 +198,19 @@ var lanesNames = [3]string{PruneDelete, PruneKeep, PruneCannotJudge}
 
 // pruneDecider is the position that decided a verdict, for the disagreement log.
 type pruneDecider struct {
-	who    string
-	hash   chainhash.Hash
-	pos    uint64
-	answer lane.Answer
+	// spender is the spender that decided, nil for the parent.
+	spender *PruneSpender
+	pos     uint64
+	answer  lane.Answer
+}
+
+// names says who decided and names them, for the log.
+func (d pruneDecider) names(c *PruneCandidate) (who, name string) {
+	if d.spender == nil {
+		return "parent", c.Parent.String()
+	}
+
+	return "spender", d.spender.name()
 }
 
 // PruneJudge judges one batch of pruning decisions against one snapshot of the index, so a batch is
@@ -267,23 +296,24 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 		keepBy, cannotBy pruneDecider
 	)
 
-	judge := func(spender bool, hash chainhash.Hash, pos uint64, coinbase bool) {
-		reason, a := j.position(spender, pos, coinbase)
+	// s is the spender judged; the parent's verdict passes nil.
+	judge := func(s *PruneSpender, pos uint64, coinbase bool) {
+		reason, a := j.position(s != nil, pos, coinbase)
 
 		switch {
 		case reason == reasonNone:
 		case reason.cannotJudge():
 			if cannot == reasonNone {
-				cannot, cannotBy = reason, pruneDecider{whoName(spender), hash, pos, a}
+				cannot, cannotBy = reason, pruneDecider{s, pos, a}
 			}
 		default:
 			if keep == reasonNone {
-				keep, keepBy = reason, pruneDecider{whoName(spender), hash, pos, a}
+				keep, keepBy = reason, pruneDecider{s, pos, a}
 			}
 		}
 	}
 
-	judge(false, c.Parent, c.ParentPos, c.Coinbase)
+	judge(nil, c.ParentPos, c.Coinbase)
 
 	if c.Conflicting && (keep == reasonParentUnmined || keep == reasonParentOffChain) {
 		keep = reasonConflicting
@@ -303,7 +333,7 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 		}
 
 		last = c.Spenders[i].Pos
-		judge(true, c.Spenders[i].Hash, c.Spenders[i].Pos, false)
+		judge(&c.Spenders[i], c.Spenders[i].Pos, false)
 	}
 
 	switch {
@@ -316,14 +346,6 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	default:
 		return lanesDelete, reasonSettled, pruneDecider{}
 	}
-}
-
-func whoName(spender bool) string {
-	if spender {
-		return "spender"
-	}
-
-	return "parent"
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
@@ -462,6 +484,7 @@ func (j *PruneJudge) logDisagreement(which int, c *PruneCandidate, v PruneVerdic
 	direction := [2]string{directionTodayOnly, directionLanesOnly}[which]
 
 	pl, pp := lane.Unpack(c.ParentPos)
+	who, name := d.names(c)
 	dl, dp := lane.Unpack(d.pos)
 
 	var spenders strings.Builder
@@ -474,11 +497,11 @@ func (j *PruneJudge) logDisagreement(which int, c *PruneCandidate, v PruneVerdic
 		}
 
 		sl, sp := lane.Unpack(s.Pos)
-		fmt.Fprintf(&spenders, " %s at lane %d position %d", s.Hash.String(), sl, sp)
+		fmt.Fprintf(&spenders, " %s at lane %d position %d", s.name(), sl, sp)
 	}
 
 	j.r.logger.Warnf("[lanereader] pruner %s %s (log line %d): parent %s at lane %d position %d, conflicting=%t; lanes %s (%s), decided by %s %s at lane %d position %d: mined=%t via %s block %d height %d; spenders:%s; index tip %d anchor %d start %d, depth %d",
 		j.store, direction, n, c.Parent.String(), pl, pp, c.Conflicting, v.Lanes, v.Reason,
-		d.who, d.hash.String(), dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
+		who, name, dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
 		spenders.String(), j.snap.TipHeight(), j.snap.AnchorHeight(), j.snap.StartHeight(), j.depth)
 }

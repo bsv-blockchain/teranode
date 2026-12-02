@@ -176,6 +176,10 @@ type Service struct {
 	// lanePageReadsStale counts the lane rule's page reads that outlived lanePageReadTimeout and are
 	// still running in the Aerospike client; while any is, no new page read starts.
 	lanePageReadsStale atomic.Int32
+	// laneJudgeDeadline ends the current pass's lane judging, in Unix nanoseconds, 0 for no limit
+	// (startLanePass); laneBudgetLogged is whether the pass logged that it spent its budget.
+	laneJudgeDeadline atomic.Int64
+	laneBudgetLogged  atomic.Bool
 }
 
 // externalFileInfo holds information about external files to delete
@@ -663,6 +667,8 @@ type workerResult struct {
 func (s *Service) PruneWithPartitions(ctx context.Context, blockHeight uint32, blockHashStr string, numPartitionQueries int) (int64, error) {
 	startTime := time.Now()
 	maxRetries := 10 // Reasonable limit to prevent infinite loop
+
+	s.startLanePass()
 	var lastErr error
 
 	// Build initial partition ranges from the distribution logic
@@ -845,7 +851,7 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 	}
 
 	// At utxostore_laneMigration shadow, the lane rule judges every record of the chunk beside
-	// today's decision (lane_shadow.go); nil at off.
+	// today's decision, after the delete batch (lane_shadow.go); nil at off.
 	lanes := s.newLaneShadow(chunk)
 
 	// Do not delete a record that is currently unmined, unless it is conflicting. Counted separately
@@ -1052,14 +1058,18 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 		processedCount++
 	}
 
-	// The lane rule reads a paged parent's pages, so it runs before they are deleted.
-	lanes.run()
+	// The lane rule needs a paged parent's pages, which the batch deletes with their master.
+	lanes.readPages()
 
 	// Flush all accumulated operations in one batch per chunk. Blocks on
 	// Aerospike network I/O.
 	if err := s.flushCleanupBatches(ctx, allDeletions, allExternalFiles); err != nil {
+		lanes.abandon()
+
 		return 0, 0, err
 	}
+
+	lanes.run()
 
 	// Report record-level errors once per chunk (avoid log flooding)
 	if recordErrorCount > 0 {

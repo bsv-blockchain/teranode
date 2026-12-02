@@ -3,6 +3,7 @@ package pruner
 import (
 	"context"
 	"encoding/binary"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -240,34 +241,34 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	spenderA := chainhash.HashH([]byte("spender a"))
 	spenderB := chainhash.HashH([]byte("spender b"))
 
-	utxos, slots, lanePos := fields.Utxos.String(), fields.SpendingLanePositions.String(), fields.LanePosition.String()
+	utxos, slots, lanePos, spent := fields.Utxos.String(), fields.SpendingLanePositions.String(), fields.LanePosition.String(), fields.SpentUtxos.String()
 	totalExtra, unmined, conflicting := fields.TotalExtraRecs.String(), fields.UnminedSince.String(), fields.Conflicting.String()
 
 	// Both rules delete: parent and spender below the floor.
-	put("settled", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent),
+	put("settled", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("s0", spenderA)}, slots: slotPositions(laneSettled)})
 	// A zero-output parent, mined deep: both delete.
-	put("zero-output", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), utxos: []interface{}{nil}})
+	put("zero-output", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 0, utxos: []interface{}{nil}})
 	// Today deletes, lanes keeps: the spender is 50 deep.
-	put("shallow", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent),
+	put("shallow", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 2,
 		utxos: []interface{}{spentUtxo("sh0", spenderA), spentUtxo("sh1", spenderB)}, slots: slotPositions(laneSettled, laneShallow)})
 	// Today keeps it (unmined), lanes would delete: the dangerous direction, counted.
-	put("unmined", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent),
+	put("unmined", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("u0", spenderA)}, slots: slotPositions(laneSettled)})
 	// A spender with no position: cannot judge.
-	put("no-position", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent),
+	put("no-position", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("np0", spenderA)}})
 	// A paged parent: the master's spender is settled, the page's is unmined, so lanes keeps.
-	put("paged", 0, aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent),
+	put("paged", 0, aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("p0", spenderA)}, slots: slotPositions(laneSettled)})
-	put("paged", 1, aerospike.BinMap{utxos: []interface{}{spentUtxo("p1", spenderB)}, slots: slotPositions(laneUnmined)})
+	put("paged", 1, aerospike.BinMap{spent: 1, utxos: []interface{}{spentUtxo("p1", spenderB)}, slots: slotPositions(laneUnmined)})
 	// A spender only a fork block took: today deletes, lanes keeps.
-	put("fork-spender", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent),
+	put("fork-spender", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("f0", spenderA)}, slots: slotPositions(laneForkOnly)})
 	// A conflict loser: today deletes it by its delete-at height, lanes keeps it, never mined.
-	put("conflicting", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent)})
+	put("conflicting", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, conflicting: true, lanePos: signed(laneUnminedParent), spent: 0})
 	// A coinbase parent no row takes, with a settled spender: lanes cannot judge it, counted apart.
-	put("coinbase", 0, aerospike.BinMap{totalExtra: 0, fields.IsCoinbase.String(): true, lanePos: signed(laneUnminedParent),
+	put("coinbase", 0, aerospike.BinMap{totalExtra: 0, fields.IsCoinbase.String(): true, lanePos: signed(laneUnminedParent), spent: 1,
 		utxos: []interface{}{spentUtxo("cb0", spenderA)}, slots: slotPositions(laneSettled)})
 
 	before := map[string]float64{
@@ -312,7 +313,7 @@ func pagedMasterChunk(t *testing.T, s *Service) []*aerospike.Result {
 		s.fieldExternal:                       false,
 		s.fieldTotalExtraRecs:                 1,
 		fields.LanePosition.String():          int(lane.ToSigned(laneSettledParent)),
-		s.fieldUtxos:                          []interface{}{spentUtxo("pm0", chainhash.HashH([]byte("spender a")))},
+		fields.SpentUtxos.String():            1,
 		fields.SpendingLanePositions.String(): slotPositions(laneSettled),
 	}}}}
 }
@@ -350,9 +351,10 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	require.Equal(t, before, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled))
 }
 
-// TestLaneShadowReadsPagesBeforeTheDelete: at shadow the query adds the lane bins, and a paged master's
-// page is read, once, in a batch before the delete batch.
-func TestLaneShadowReadsPagesBeforeTheDelete(t *testing.T) {
+// TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter: at shadow the query adds the lane bins and
+// not the utxos bin, a paged master's page is read, once, before the delete batch, and the lane rule
+// judges only after the delete batch, so the batch never waits on it.
+func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	installLaneIndex(t, laneIndexForTests(t))
 
 	svc := newTestService(t)
@@ -360,11 +362,13 @@ func TestLaneShadowReadsPagesBeforeTheDelete(t *testing.T) {
 	svc.laneRetention = 288
 
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting,
-		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), svc.fieldUtxos}, svc.queryBinNames())
+		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
+		"no utxos bin outside defensive mode")
 
 	svc.defensiveEnabled = true
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldUtxos,
-		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String()}, svc.queryBinNames(), "defensive mode reads utxos already")
+		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
+		"defensive mode reads utxos for today's child check")
 	svc.defensiveEnabled = false
 
 	// Deletes run, so the order of the page read and the delete batch shows.
@@ -375,9 +379,14 @@ func TestLaneShadowReadsPagesBeforeTheDelete(t *testing.T) {
 		calls     []string
 	)
 
+	shallow := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		if _, isRead := records[0].(*aerospike.BatchRead); !isRead {
 			calls = append(calls, "delete")
+
+			require.Equal(t, shallow, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow),
+				"nothing is judged before the delete batch")
 
 			for _, r := range records {
 				r.BatchRec().ResultCode = types.OK
@@ -391,8 +400,10 @@ func TestLaneShadowReadsPagesBeforeTheDelete(t *testing.T) {
 
 		for _, r := range records {
 			br := r.BatchRec()
+			require.Equal(t, []string{fields.SpentUtxos.String(), fields.SpendingLanePositions.String()}, r.(*aerospike.BatchRead).BinNames,
+				"a page is read for its count and slots, not its utxos")
 			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
-				svc.fieldUtxos:                        []interface{}{spentUtxo("pg0", chainhash.HashH([]byte("spender b")))},
+				fields.SpentUtxos.String():            1,
 				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
 			}}
 		}
@@ -400,15 +411,10 @@ func TestLaneShadowReadsPagesBeforeTheDelete(t *testing.T) {
 		return nil
 	}
 
-	shallow := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
-	utxosBins := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "utxos_bin"})
-
 	processed, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
 	require.NoError(t, err)
 	require.Equal(t, 1, processed)
 	require.Len(t, pageReads, 1, "one page read")
-	require.Equal(t, utxosBins+1, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "utxos_bin"}),
-		"outside defensive mode the record's utxos bin was read for the rule")
 	require.Equal(t, []string{"read", "delete"}, calls, "the page is read before the delete batch")
 	require.Equal(t, shallow+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow), "judged by the page's slot")
 }
@@ -436,43 +442,169 @@ func TestLaneShadowUnreadPage(t *testing.T) {
 	require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
 }
 
-func TestAppendSlotSpenders(t *testing.T) {
-	a := chainhash.HashH([]byte("a"))
-	b := chainhash.HashH([]byte("b"))
+// appendSlotSpendersFromUtxos is the rule's spender gather before it stopped reading the utxos bin,
+// kept as the oracle appendSlotPositions must agree with: every spent output's spender, its slot's
+// position or none.
+func appendSlotSpendersFromUtxos(dst []lanereader.PruneSpender, utxos []interface{}, pos []byte) []lanereader.PruneSpender {
+	valid := len(pos)%lane.PositionSize == 0 && len(pos)/lane.PositionSize <= len(utxos)
 
-	unspent := chainhash.HashH([]byte("unspent"))
+	for i, raw := range utxos {
+		b, _ := raw.([]byte)
+		if len(b) != 68 || chainhash.Hash(b[32:64]) == subtreepkg.FrozenBytesTxHash {
+			continue
+		}
 
-	got, whole := appendSlotSpenders(nil, []interface{}{spentUtxo("0", a), unspent[:], nil, spentUtxo("3", b)},
-		slotPositions(laneSettled, 0, 0))
+		s := lanereader.PruneSpender{Output: uint32(i), Pos: lane.None} //nolint:gosec // a test output index
 
-	require.True(t, whole, "nil, unspent and spent entries are all well formed")
-	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: laneSettled}, {Hash: b, Pos: lane.None}}, got,
-		"output 3 is past the end of the positions bin")
+		if valid && (i+1)*lane.PositionSize <= len(pos) {
+			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckPosition(p) == nil {
+				s.Pos = p
+			}
+		}
 
-	got, _ = appendSlotSpenders(nil, []interface{}{spentUtxo("0", a)}, []byte{1, 2, 3})
-	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: lane.None}}, got, "a malformed bin gives no positions")
+		dst = append(dst, s)
+	}
 
-	got, _ = appendSlotSpenders(nil, []interface{}{spentUtxo("0", a)}, append(slotPositions(laneSettled), 0, 0, 0, 0))
-	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: lane.None}}, got,
-		"a bin that is not whole positions gives none, even where its first eight bytes are one")
+	return dst
+}
 
-	got, _ = appendSlotSpenders(nil, []interface{}{spentUtxo("0", a)}, slotPositions(laneSettled, laneSettled))
-	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: lane.None}}, got, "a bin with more positions than outputs gives none")
+func TestAppendSlotPositions(t *testing.T) {
+	none := lanereader.PruneSpender{Output: lanereader.UnknownOutput, Pos: lane.None}
 
-	got, whole = appendSlotSpenders(nil, []interface{}{spentUtxo("0", subtreepkg.FrozenBytesTxHash), spentUtxo("1", a)},
-		slotPositions(0, laneSettled))
-	require.True(t, whole)
-	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: laneSettled}}, got, "a frozen output has no spender")
+	for _, tc := range []struct {
+		name      string
+		first     uint32
+		spent     interface{}
+		positions interface{}
+		want      []lanereader.PruneSpender
+		ok        bool
+	}{
+		{"every spender has a position", 0, 2, slotPositions(laneSettled, laneShallow),
+			[]lanereader.PruneSpender{{Output: 0, Pos: laneSettled}, {Output: 1, Pos: laneShallow}}, true},
+		{"an unspent output between two spent ones", 0, 2, slotPositions(laneSettled, 0, laneShallow),
+			[]lanereader.PruneSpender{{Output: 0, Pos: laneSettled}, {Output: 2, Pos: laneShallow}}, true},
+		{"a spender with no position sits at the first empty slot", 0, 3, slotPositions(laneSettled, 0, laneShallow),
+			[]lanereader.PruneSpender{{Output: 0, Pos: laneSettled}, none, {Output: 2, Pos: laneShallow}}, true},
+		{"a spender with no position past the end of the slot bin", 0, 2, slotPositions(laneSettled),
+			[]lanereader.PruneSpender{{Output: 0, Pos: laneSettled}, none}, true},
+		{"spent with lane positions off: no slot bin", 0, 1, nil, []lanereader.PruneSpender{none}, true},
+		{"an invalid position is no position", 0, 1, slotPositions(lane.Pack(0, 0) | 1<<63), []lanereader.PruneSpender{none}, true},
+		{"nothing spent", 0, 0, nil, nil, true},
+		{"nothing spent, an unspent output's slot zeroed", 0, 0, slotPositions(0), nil, true},
+		{"a page's outputs are numbered from its first", 256, int64(1), slotPositions(0, laneSettled),
+			[]lanereader.PruneSpender{{Output: 257, Pos: laneSettled}}, true},
+		{"a slot bin that is not whole positions gives none", 0, 1, append(slotPositions(laneSettled), 0, 0, 0, 0), []lanereader.PruneSpender{none}, true},
+		{"a slot bin that is not bytes gives none", 0, 1, "not bytes", []lanereader.PruneSpender{none}, true},
+		{"no spentUtxos bin", 0, nil, slotPositions(laneSettled), nil, false},
+		{"a spentUtxos bin that is not an integer", 0, "1", slotPositions(laneSettled), nil, false},
+		{"more positions than spent outputs", 0, 1, slotPositions(laneSettled, laneShallow), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := appendSlotPositions(nil, tc.first, tc.spent, tc.positions)
+			require.Equal(t, tc.ok, ok)
 
-	for _, torn := range []interface{}{spentUtxo("0", a)[:40], append(spentUtxo("0", a), 0), "not bytes"} {
-		got, whole = appendSlotSpenders(nil, []interface{}{torn, spentUtxo("1", b)}, nil)
-		require.False(t, whole, "a torn entry's spender is unknown")
-		require.Equal(t, []lanereader.PruneSpender{{Hash: b, Pos: lane.None}}, got)
+			if tc.ok {
+				require.Equal(t, tc.want, got)
+			}
+		})
 	}
 
 	require.Equal(t, lane.None, binLanePosition(nil))
 	require.Equal(t, laneSettled, binLanePosition(int(lane.ToSigned(laneSettled))))
 	require.Equal(t, laneSettled, binLanePosition(lane.ToSigned(laneSettled)))
+}
+
+// TestLaneCountRuleMatchesTheUtxosRule judges generated records both ways: by the spent count and slots,
+// and by the utxos bin as the rule did before. Every record a spend, unspend or freeze can leave gets
+// the same verdict, except one reason the count cannot place (appendSlotPositions).
+func TestLaneCountRuleMatchesTheUtxosRule(t *testing.T) {
+	installLaneIndex(t, laneIndexForTests(t))
+
+	judge := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)
+	require.True(t, judge.Ready())
+
+	// laneNotLoaded is below everything the index saw of lane 9, so it cannot be judged.
+	laneNotLoaded := lane.Pack(9, 1)
+	spenderPositions := []uint64{laneSettled, laneShallow, laneUnmined, laneForkOnly, laneNotLoaded}
+	parentPositions := []uint64{laneSettledParent, laneUnminedParent, lane.None}
+
+	const (
+		unspendable = iota
+		unspent
+		spentWithPosition
+		spentWithout
+		frozen
+		states
+	)
+
+	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a reproducible test sequence
+	spender := chainhash.HashH([]byte("spender"))
+	diverged := 0
+
+	for n := range 20_000 {
+		outputs := 1 + rng.IntN(5)
+		utxos := make([]interface{}, outputs)
+		slots := make([]uint64, outputs)
+		cover, spent := 0, 0
+		firstWithout, firstEmpty, notLoaded := -1, -1, false
+
+		for i := range outputs {
+			switch rng.IntN(states) {
+			case unspendable:
+			case unspent:
+				utxos[i] = make([]byte, 32)
+			case spentWithPosition:
+				utxos[i] = spentUtxo("o", spender)
+				slots[i] = spenderPositions[rng.IntN(len(spenderPositions))]
+				notLoaded = notLoaded || slots[i] == laneNotLoaded
+				cover, spent = i+1, spent+1
+			case spentWithout:
+				utxos[i] = spentUtxo("o", spender)
+				spent++
+
+				if firstWithout < 0 {
+					firstWithout = i
+				}
+			case frozen:
+				utxos[i] = spentUtxo("o", subtreepkg.FrozenBytesTxHash)
+			}
+
+			if slots[i] == 0 && firstEmpty < 0 {
+				firstEmpty = i
+			}
+		}
+
+		// An unspend leaves a zeroed slot behind, so the bin may cover outputs past the last position.
+		cover += rng.IntN(outputs - cover + 1)
+		positions := slotPositions(slots[:cover]...)
+
+		parent := lanereader.PruneCandidate{ParentPos: parentPositions[rng.IntN(len(parentPositions))]}
+
+		old := parent
+		old.Spenders = appendSlotSpendersFromUtxos(nil, utxos, positions)
+
+		counted := parent
+
+		var ok bool
+
+		counted.Spenders, ok = appendSlotPositions(nil, 0, spent, positions)
+		require.True(t, ok)
+
+		want, got := judge.Judge(lanereader.TodayDelete, &old), judge.Judge(lanereader.TodayDelete, &counted)
+		require.Equal(t, want.Lanes, got.Lanes, "record %d: %v", n, utxos)
+
+		if want.Reason != got.Reason {
+			// The only difference: a spender with no position behind an empty slot that is not one,
+			// beside a spender the index has not loaded, which comes first by output.
+			require.Equal(t, lanereader.PruneCannotJudge, want.Lanes, "record %d", n)
+			require.True(t, notLoaded && firstWithout > firstEmpty, "record %d: %s against %s", n, want.Reason, got.Reason)
+
+			diverged++
+		}
+	}
+
+	t.Logf("%d of 20,000 records differ only in their cannot_judge reason", diverged)
+	judge.Done()
 }
 
 // TestLaneShadowJudgesAChunkTodayKeepsWhole: a chunk whose every record today keeps as unmined is
@@ -704,7 +836,7 @@ func TestLaneShadowReadsPagesOfConcurrentChunksAtOnce(t *testing.T) {
 		for _, r := range records {
 			br := r.BatchRec()
 			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
-				svc.fieldUtxos:                        []interface{}{spentUtxo("pg0", chainhash.HashH([]byte("spender b")))},
+				fields.SpentUtxos.String():            1,
 				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
 			}}
 		}
@@ -730,6 +862,7 @@ func TestLaneShadowReadsPagesOfConcurrentChunksAtOnce(t *testing.T) {
 
 		go func() {
 			defer done.Done()
+			shadow.readPages()
 			shadow.run()
 		}()
 	}
@@ -742,40 +875,132 @@ func TestLaneShadowReadsPagesOfConcurrentChunksAtOnce(t *testing.T) {
 		"both masters judged by their page's slot")
 }
 
-// TestLaneShadowCountsATornMasterUnread: a master whose utxos bin holds a torn entry cannot be judged
-// settled, since that output's spender is unknown.
-func TestLaneShadowCountsATornMasterUnread(t *testing.T) {
-	svc := laneShadowTestService(t)
+// TestLaneShadowCountsAMiscountedRecordUnread: a master or page whose spent count is missing, or
+// below its slots' positions, cannot be judged settled.
+func TestLaneShadowCountsAMiscountedRecordUnread(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		master interface{}
+		page   interface{}
+	}{
+		{"master without a count", nil, 1},
+		{"master with fewer spent than positions", 0, 1},
+		{"page without a count", 1, nil},
+		{"page with fewer spent than positions", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := laneShadowTestService(t)
+			svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+				for _, r := range records {
+					br := r.BatchRec()
+					br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{fields.SpendingLanePositions.String(): slotPositions(laneSettled)}}
 
-	chunk := pagedMasterChunk(t, svc)
-	chunk[0].Record.Bins[svc.fieldTotalExtraRecs] = 0
-	chunk[0].Record.Bins[svc.fieldUtxos] = []interface{}{spentUtxo("pm0", chainhash.HashH([]byte("spender a")))[:40]}
+					if tc.page != nil {
+						br.Record.Bins[fields.SpentUtxos.String()] = tc.page
+					}
+				}
 
-	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
+				return nil
+			}
 
-	shadow := svc.newLaneShadow(chunk)
-	shadow.markDeleted(chunk[0])
-	shadow.run()
+			chunk := pagedMasterChunk(t, svc)
+			delete(chunk[0].Record.Bins, fields.SpentUtxos.String())
 
-	require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
+			if tc.master != nil {
+				chunk[0].Record.Bins[fields.SpentUtxos.String()] = tc.master
+			}
+
+			unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
+
+			shadow := svc.newLaneShadow(chunk)
+			shadow.markDeleted(chunk[0])
+			shadow.readPages()
+			shadow.run()
+
+			require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
+		})
+	}
 }
 
-// TestLaneShadowCountsNoUtxosBinInDefensiveMode: in defensive mode the query reads the utxos bin for
-// today's child check, so it is not an extra read.
-func TestLaneShadowCountsNoUtxosBinInDefensiveMode(t *testing.T) {
+// TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent: past the pass's budget a chunk is deleted as
+// before, reads no page and is counted unjudged budget; with no pass started there is no budget.
+func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	svc := laneShadowTestService(t)
-	svc.defensiveEnabled = true
+
+	var reads int
+
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		reads++
+
+		return nil
+	}
+
+	budget := laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"})
+	shallow := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
+
+	spend := laneJudgePassBudget
+	laneJudgePassBudget = -time.Second
+	t.Cleanup(func() { laneJudgePassBudget = spend })
+
+	svc.startLanePass()
+
+	for range 2 {
+		processed, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+		require.NoError(t, err)
+		require.Equal(t, 1, processed, "today's delete goes on")
+	}
+
+	require.Zero(t, reads, "no page read once the budget is spent")
+	require.Equal(t, budget+2, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}))
+	require.Equal(t, unread, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread), "not judged")
+	require.True(t, svc.laneBudgetLogged.Load())
+
+	laneJudgePassBudget = time.Minute
+	svc.startLanePass()
+	require.False(t, svc.laneBudgetLogged.Load(), "a new pass logs its own budget")
+
+	svc.laneJudgeDeadline.Store(0)
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		for _, r := range records {
+			br := r.BatchRec()
+			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
+				fields.SpentUtxos.String():            1,
+				fields.SpendingLanePositions.String(): slotPositions(laneShallow),
+			}}
+		}
+
+		return nil
+	}
+
+	_, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+	require.NoError(t, err)
+	require.Equal(t, shallow+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow),
+		"outside a pass a chunk is judged")
+}
+
+// TestLaneShadowCountsAFailedDeleteBatchUnjudged: a chunk whose delete batch fails is not judged.
+func TestLaneShadowCountsAFailedDeleteBatchUnjudged(t *testing.T) {
+	svc := laneShadowTestService(t)
+	svc.settings.Pruner.SkipDeletions = false
+	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+		if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+			return nil
+		}
+
+		return aerospike.ErrTimeout
+	}
 
 	chunk := pagedMasterChunk(t, svc)
 	chunk[0].Record.Bins[svc.fieldTotalExtraRecs] = 0
 
-	utxosBins := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "utxos_bin"})
-	settled := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled)
+	chunkErrors := laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "chunk_error"})
+	settled := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled)
 
-	svc.newLaneShadow(chunk).run()
-
-	require.Equal(t, settled+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled))
-	require.Equal(t, utxosBins, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "utxos_bin"}))
+	_, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
+	require.Error(t, err)
+	require.Equal(t, chunkErrors+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "chunk_error"}))
+	require.Equal(t, settled, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled))
 }
 
 // TestLaneShadowReadsNoPageBeforeTheIndexIsReady: before the index's first snapshot every verdict is
@@ -799,33 +1024,9 @@ func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
 	chunk := pagedMasterChunk(t, svc)
 	shadow := svc.newLaneShadow(chunk)
 	shadow.markDeleted(chunk[0])
+	shadow.readPages()
 	shadow.run()
 
 	require.Equal(t, notReady+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady))
 	require.Equal(t, pages, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"}))
-}
-
-// TestLaneShadowCountsATornPageUnread: a page whose utxos bin holds a torn entry leaves its master
-// cannot_judge, since that output's spender is unknown.
-func TestLaneShadowCountsATornPageUnread(t *testing.T) {
-	svc := laneShadowTestService(t)
-	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
-		for _, r := range records {
-			br := r.BatchRec()
-			br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{
-				svc.fieldUtxos: []interface{}{spentUtxo("pg0", chainhash.HashH([]byte("spender b")))[:40]},
-			}}
-		}
-
-		return nil
-	}
-
-	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
-
-	chunk := pagedMasterChunk(t, svc)
-	shadow := svc.newLaneShadow(chunk)
-	shadow.markDeleted(chunk[0])
-	shadow.run()
-
-	require.Equal(t, unread+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread))
 }

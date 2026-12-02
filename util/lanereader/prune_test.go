@@ -240,7 +240,7 @@ func TestPruneJudgeEachReason(t *testing.T) {
 		{
 			name:  "an unmined conflicting parent is counted conflicting",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)).at(190, laneRows(t, 9, 40)) },
-			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Conflicting: true},
+			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Conflicting: true},
 			want:  PruneVerdict{PruneKeep, ReasonConflicting},
 		},
 		{
@@ -248,7 +248,7 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			chain: func(p *pruneIndex) *pruneIndex {
 				return p.at(150, laneRows(t, 7, 499)).at(190, laneRows(t, 9, 40)).fork(5000, 249, 250, laneRows(t, 7, 500))
 			},
-			c:    &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Conflicting: true},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Conflicting: true},
 			want: PruneVerdict{PruneKeep, ReasonConflicting},
 		},
 		{
@@ -290,25 +290,25 @@ func TestPruneJudgeEachReason(t *testing.T) {
 		{
 			name:  "slots that could not be read",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)) },
-			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Unread: true},
+			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Unread: true},
 			want:  PruneVerdict{PruneCannotJudge, ReasonSpenderUnread},
 		},
 		{
 			name:  "a coinbase parent no row takes cannot be judged",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)).at(190, laneRows(t, 9, 40)) },
-			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneCannotJudge, ReasonCoinbase},
 		},
 		{
 			name:  "a coinbase parent with an unmined spender is kept for the spender",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)).at(160, laneRows(t, 9, 39)) },
-			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneKeep, ReasonSpenderUnmined},
 		},
 		{
 			name:  "a coinbase parent a row takes is judged as any other",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)) },
-			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{spenderHash, spender}}, Coinbase: true},
+			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneDelete, ReasonSettled},
 		},
 		{
@@ -511,4 +511,12 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	j.Judge(TodayKeepUndo, settled)
 	j.Judge(TodayDelete, settled)
 	require.Len(t, log.warns, disagreementsLogged+1, "neither keep_undo nor agreement logs")
+	require.Contains(t, log.lines[0], "decided by spender "+unmined.Spenders[0].Hash.String(), "utxoset names a spender by its txid")
+
+	// Aerospike's rule reads no spender txid, so it names a spender by the output it spent.
+	j = r.PruneJudge(PruneStoreAerospike, 288)
+	j.Judge(TodayDelete, &PruneCandidate{ParentPos: lane.Pack(7, 500),
+		Spenders: []PruneSpender{{Output: UnknownOutput, Pos: lane.None}, {Output: 3, Pos: lane.Pack(9, 41)}}})
+	require.Contains(t, log.last(), "decided by spender output 3 at lane 9 position 41")
+	require.Contains(t, log.last(), "spenders: an output with no position at lane 0 position 0 output 3 at lane 9 position 41;")
 }

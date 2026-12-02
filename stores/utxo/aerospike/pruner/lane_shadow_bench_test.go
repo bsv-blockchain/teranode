@@ -12,7 +12,7 @@ import (
 )
 
 // BenchmarkLaneShadowRun times the lane rule's whole per-record cost on Aerospike outside the rule's
-// lookups: reading the parent's position and each spent output's spender and slot position from the
+// lookups: reading the parent's position, the spent output count and each slot position from the
 // query's bins, then judging. The index answers every lookup from the floor, the cheap case, so
 // ns/op less BenchmarkPruneJudgeDesignRate/retention=288 (three floor lookups) is the decoding the
 // store adds to the rule. Each record holds two outputs, both spent, by two spenders. ns/op is per
@@ -30,9 +30,6 @@ func BenchmarkLaneShadowRun(b *testing.B) {
 		laneRetention:       288,
 	}
 
-	spenderA := chainhash.HashH([]byte("spender a"))
-	spenderB := chainhash.HashH([]byte("spender b"))
-
 	chunk := make([]*aerospike.Result, 1_000)
 
 	for i := range chunk {
@@ -44,7 +41,7 @@ func BenchmarkLaneShadowRun(b *testing.B) {
 			svc.fieldTxID:                         txID.CloneBytes(),
 			svc.fieldTotalExtraRecs:               0,
 			fields.LanePosition.String():          int(lane.ToSigned(laneSettledParent)),
-			svc.fieldUtxos:                        []interface{}{spentUtxo("a", spenderA), spentUtxo("b", spenderB)},
+			fields.SpentUtxos.String():            2,
 			fields.SpendingLanePositions.String(): slotPositions(laneSettled, laneSettled),
 		}}}
 	}
