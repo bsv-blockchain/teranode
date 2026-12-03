@@ -106,7 +106,9 @@ type TxMetaCache struct {
 	// an entry keeps the transaction's own lane position for the subtree's lane bitmaps.
 	laneShadow bool
 	// laneStrict is strict lane input (settings.UtxoStoreSettings.LaneStrict): every value the
-	// cache admits and every entry it hands out must carry a valid own lane position.
+	// cache admits, and every entry GetMeta and GetMetaCachedInto hand out, must carry a valid own
+	// lane position. GetMetaCached and GetMetaCachedMulti, which no production path calls, do not
+	// check.
 	laneStrict bool
 }
 
@@ -676,9 +678,12 @@ func (cv *intoCarver) advance(np, nv int) {
 // keyHashes, if non-nil, holds KeyHash(&hashes[i]) and saves backends that place
 // entries by it from hashing again (see GetMetaCachedMulti).
 //
-// Entries that fail to decode are evicted and count as misses. It returns the
-// number of hits, or an error if out, found or a non-nil keyHashes is shorter
-// than hashes; hit and miss metrics are updated once per call.
+// Entries that fail to decode are evicted and count as misses. Under strict lane
+// input an entry that does not decode, or carries no valid own lane position, is
+// evicted instead and the call stops with an error, returning the hits counted
+// before it. Otherwise it returns the number of hits, or an error if out, found
+// or a non-nil keyHashes is shorter than hashes; hit and miss metrics are
+// updated once per call.
 func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []CachedMeta, found []bool) (int, error) {
 	n := len(hashes)
 	if len(out) < n || len(found) < n || (keyHashes != nil && len(keyHashes) < n) {

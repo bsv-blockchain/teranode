@@ -3,6 +3,7 @@ package netsync
 import (
 	"bytes"
 	"encoding/binary"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -796,39 +797,13 @@ func TestProcessTXmetaBatchMessage_OwnPositionEntriesAreAnnounced(t *testing.T) 
 		"v2 at shadow": {buildTXmetaBatchMessageV2, shadow},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var mu sync.Mutex
-			var announced []*TxHashAndFee
-
-			sm := &SyncManager{
-				logger:   ulogger.TestLogger{},
-				settings: tc.settings,
-				txAnnounceBatcher: batcher.NewWithDeduplication[TxHashAndFee](100, 50*time.Millisecond, func(batch []*TxHashAndFee) {
-					mu.Lock()
-					announced = append(announced, batch...)
-					mu.Unlock()
-				}, false),
-			}
-
 			own, lanes, legacy := relayLaneCount(t, "own"), relayLaneCount(t, "lane"), relayLaneCount(t, "legacy")
 
-			require.NoError(t, sm.processTXmetaBatchMessage(tc.build(t, entries)))
-
-			require.Eventually(t, func() bool {
-				mu.Lock()
-				defer mu.Unlock()
-
-				return len(announced) == 1
-			}, 2*time.Second, 10*time.Millisecond)
-
-			time.Sleep(100 * time.Millisecond)
-
-			mu.Lock()
-			defer mu.Unlock()
+			announced := announcedTXmeta(t, tc.settings, tc.build(t, entries), 1)
 
 			require.Len(t, announced, 1, "neither the malformed entry nor the in-block one is announced")
-			require.Equal(t, *relayed, announced[0].TxHash)
-			require.Equal(t, uint64(423), announced[0].Fee)
-			require.Equal(t, uint64(250), announced[0].Size)
+			require.Equal(t, uint64(423), announced[*relayed].Fee)
+			require.Equal(t, uint64(250), announced[*relayed].Size)
 
 			require.InDelta(t, own+3, relayLaneCount(t, "own"), 0, "every own entry counts, the malformed one too, whatever relay's setting")
 			require.InDelta(t, lanes, relayLaneCount(t, "lane"), 0, "and in no other format")
@@ -887,38 +862,51 @@ func TestProcessTXmetaBatchMessage_StrictAnnouncesOnlyLaneEntries(t *testing.T) 
 			"v2": buildTXmetaBatchMessageV2,
 		} {
 			t.Run(format+" at "+tc.name, func(t *testing.T) {
-				var mu sync.Mutex
-
-				announced := map[chainhash.Hash]uint64{}
-
-				sm := &SyncManager{
-					logger:   ulogger.TestLogger{},
-					settings: tc.settings,
-					txAnnounceBatcher: batcher.NewWithDeduplication[TxHashAndFee](100, 50*time.Millisecond, func(batch []*TxHashAndFee) {
-						mu.Lock()
-						for _, item := range batch {
-							announced[item.TxHash] = item.Fee
-						}
-						mu.Unlock()
-					}, false),
+				fees := map[chainhash.Hash]uint64{}
+				for hash, item := range announcedTXmeta(t, tc.settings, build(t, entries), len(tc.want)) {
+					fees[hash] = item.Fee
 				}
 
-				require.NoError(t, sm.processTXmetaBatchMessage(build(t, entries)))
-
-				require.Eventually(t, func() bool {
-					mu.Lock()
-					defer mu.Unlock()
-
-					return len(announced) >= len(tc.want)
-				}, 2*time.Second, 10*time.Millisecond)
-
-				time.Sleep(100 * time.Millisecond)
-
-				mu.Lock()
-				defer mu.Unlock()
-
-				require.Equal(t, tc.want, announced)
+				require.Equal(t, tc.want, fees)
 			})
 		}
 	}
+}
+
+// announcedTXmeta runs one txmeta message through relay at s and returns what relay announced, by
+// hash, once want entries are in and 100 ms later, so an extra announcement shows.
+func announcedTXmeta(t *testing.T, s *settings.Settings, message []byte, want int) map[chainhash.Hash]TxHashAndFee {
+	t.Helper()
+
+	var mu sync.Mutex
+
+	announced := map[chainhash.Hash]TxHashAndFee{}
+
+	sm := &SyncManager{
+		logger:   ulogger.TestLogger{},
+		settings: s,
+		txAnnounceBatcher: batcher.NewWithDeduplication[TxHashAndFee](100, 50*time.Millisecond, func(batch []*TxHashAndFee) {
+			mu.Lock()
+			for _, item := range batch {
+				announced[item.TxHash] = *item
+			}
+			mu.Unlock()
+		}, false),
+	}
+
+	require.NoError(t, sm.processTXmetaBatchMessage(message))
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return len(announced) >= want
+	}, 2*time.Second, 10*time.Millisecond)
+
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	return maps.Clone(announced)
 }
