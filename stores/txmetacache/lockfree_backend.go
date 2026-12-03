@@ -73,6 +73,10 @@ func (b *lockFreeBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
 		return nil, false
 	}
 
+	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
+	// does not read.
+	data.LanePosition = meta.CachedPositionOf(scratch)
+
 	return data, true
 }
 

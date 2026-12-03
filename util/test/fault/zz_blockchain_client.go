@@ -792,6 +792,19 @@ func (w *BlockchainClient) LaneCapGrants(p0 context.Context, p1 uint32) (r0 []la
 	return r0, r1
 }
 
+func (w *BlockchainClient) LaneConversionFinished(p0 context.Context) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneConversionFinished", true)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneConversionFinished(p0)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *BlockchainClient) LaneMapRows(p0 context.Context, p1 uint32) (r0 []lane.MapRow, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "LaneMapRows", true, p1)
 	if err := c.before(); err != nil {

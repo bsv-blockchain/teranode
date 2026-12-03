@@ -554,6 +554,17 @@ func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Has
 	return nil
 }
 
+// LaneConversionFinished reports whether the newest recorded historical lane conversion segment is
+// complete, false when none is recorded.
+func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
+	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetFinished(), nil
+}
+
 // LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
 func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})

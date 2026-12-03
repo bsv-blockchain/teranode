@@ -105,6 +105,51 @@ type TxMetaCache struct {
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later), when
 	// an entry keeps the transaction's own lane position for the subtree's lane bitmaps.
 	laneShadow bool
+	// laneStrict is strict lane input (settings.UtxoStoreSettings.LaneStrict): every value the
+	// cache admits and every entry it hands out must carry a valid own lane position.
+	laneStrict bool
+}
+
+// admitStrict refuses, under strict lane input, a batch of cache values unless every one is the
+// cache form with a valid own lane position (meta.OwnCacheBytesView). It checks the whole batch
+// before anything is written, so a refused batch inserts nothing.
+func (t *TxMetaCache) admitStrict(values [][]byte) error {
+	if !t.laneStrict {
+		return nil
+	}
+
+	bad, first := 0, -1
+
+	for i, v := range values {
+		if _, _, err := meta.OwnCacheBytesView(v); err != nil {
+			bad++
+
+			if first < 0 {
+				first = i
+			}
+		}
+	}
+
+	if bad == 0 {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, bad)
+
+	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
+}
+
+// readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
+// missing or invalid: such an entry can only have got in before strict input, and is an error, not
+// a miss.
+func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
+	if !t.laneStrict || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("txmeta cache entry for %s has no valid own lane position under strict lane input", hash)
 }
 
 // CacheStats provides statistical information about the current state of the cache.
@@ -282,6 +327,7 @@ func NewTxMetaCache(
 		noOfBlocksToKeepInTxMetaCache: noOfBlocksToKeepInTxMetaCache,
 		tombstones:                    newTombstones(tSettings.SubtreeValidation.TxMetaTombstoneWindow, time.Now),
 		laneShadow:                    tSettings.UtxoStore.LaneMigration.Stamps(),
+		laneStrict:                    tSettings.UtxoStore.LaneStrict(),
 	}
 
 	if bucketType == Pointer {
@@ -308,6 +354,12 @@ func NewTxMetaCache(
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
+	if t.laneStrict && !lane.Valid(txMeta.LanePosition) {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, 1)
+
+		return errors.NewProcessingError("txmeta cache refused %s without a valid own lane position under strict lane input", hash)
+	}
+
 	if t.skipTombstoned(hash[:]) {
 		return nil
 	}
@@ -335,6 +387,10 @@ func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
+	if err := t.admitStrict([][]byte{txMetaBytes}); err != nil {
+		return err
+	}
+
 	if t.skipTombstoned(key) {
 		return nil
 	}
@@ -362,6 +418,10 @@ func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
 // Returns:
 // - Error if the batch cache operation fails
 func (t *TxMetaCache) SetCacheMulti(keys [][]byte, values [][]byte) error {
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiFromBytes(keys, values)
@@ -388,6 +448,10 @@ func (t *TxMetaCache) SetCacheMultiSequential(keys [][]byte, values [][]byte) er
 		return nil
 	}
 
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiSequential(keys, values)
@@ -411,6 +475,10 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 		return nil
 	}
 
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, hashes = t.withoutTombstoned(keys, values, hashes)
 
 	err := t.cache.SetMultiSequentialWithHashes(keys, values, hashes)
@@ -431,6 +499,10 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 // miss burst, flooded the scheduler and the bucket locks and starved the Kafka
 // txmeta handler.
 func (t *TxMetaCache) SetCacheMultiValuesRaw(keys [][]byte, values [][]byte) error {
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiSequential(keys, values)
@@ -629,10 +701,21 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 
 		m, np, nv, err := decodeCachedMeta(entry, parents, vouts)
 		if err != nil {
+			if t.laneStrict {
+				// A present entry that does not decode is an error, not a miss.
+				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+
+				return hits, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err)
+			}
+
 			out[i], found[i] = CachedMeta{}, false
 			t.cache.Del(hashes[i][:])
 
 			continue
+		}
+
+		if err = t.readStrict(&hashes[i], m.LanePosition); err != nil {
+			return hits, err
 		}
 
 		carver.advance(np, nv)
@@ -713,6 +796,10 @@ func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *m
 			data.TxInpoints = inpoints
 		} else {
 			*data = *cached
+		}
+
+		if err := t.readStrict(hash, data.LanePosition); err != nil {
+			return err
 		}
 
 		t.metrics.hits.Add(1)
@@ -870,6 +957,12 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// here means the field was not populated; skip caching it and let the
 		// store (which can reconstruct inpoints from its inputs) serve the read.
 		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead) {
+			continue
+		}
+
+		// Under strict lane input only an entry with its own position may go in. A read that did
+		// not name fields.LanePosition brings none; its caller decides whether that is an error.
+		if t.laneStrict && !lane.Valid(data.Data.LanePosition) {
 			continue
 		}
 

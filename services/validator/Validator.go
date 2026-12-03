@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -1317,8 +1318,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 
 			v.logger.Debugf("[Validate][%s] tx already exists in store, not sending to block assembly: %v", txID, err)
 
-			txMetaData = &meta.Data{}
-			if err = v.utxoStore.GetMeta(decoupledCtx, tx.TxIDChainHash(), txMetaData); err != nil {
+			if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
 				return nil, errors.NewProcessingError("[Validate][%s] failed to get tx meta data from store", txID, err)
 			}
 
@@ -2116,6 +2116,38 @@ func (v *Validator) laneShadow() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.Stamps()
 }
 
+// existingTxMeta reads the metadata of a transaction whose create found it already stored. With
+// lane positions on it then reads the stored record's own lane position, the position that won,
+// so the txmeta entry names it and never the position this attempt proposed and burnt: GetMeta
+// reads no position. That second read happens only on this path, a create that lost.
+func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
+	data := &meta.Data{}
+	if err := v.utxoStore.GetMeta(ctx, hash, data); err != nil {
+		return nil, err
+	}
+
+	if !v.laneShadow() {
+		return data, nil
+	}
+
+	withLane, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
+	if err != nil {
+		return nil, err
+	}
+
+	if withLane != nil {
+		data.LanePosition = withLane.LanePosition
+	}
+
+	return data, nil
+}
+
+// laneStrict reports whether this process refuses lane input without its required positions
+// (settings.UtxoStoreSettings.LaneStrict).
+func (v *Validator) laneStrict() bool {
+	return v.settings != nil && v.settings.UtxoStore.LaneStrict()
+}
+
 // parentLanePositions turns one lane position per input into one per distinct parent, in the order
 // subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
 // returns nil for nil, and for a transaction with no inputs.
@@ -2382,6 +2414,10 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			}
 
 			if inputLanes != nil {
+				if err := v.checkParentLanePosition(txID, parentTxHash, pf.LanePosition); err != nil {
+					return nil, false, err
+				}
+
 				inputLanes[inputIdx] = pf.LanePosition
 				shadow.compareBlocks(lanereader.ReaderSubtreePrefetch, parentTxHash, pf.LanePosition, pf.IsCoinbase, pf.BlockIDs)
 			}
@@ -2437,12 +2473,30 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		tx.Inputs[inputIdx].PreviousTxScript = answer.LockingScript
 
 		if inputLanes != nil {
+			if err := v.checkParentLanePosition(txID, parentTxHash, answer.LanePosition); err != nil {
+				return nil, false, err
+			}
+
 			inputLanes[inputIdx] = answer.LanePosition
 			shadow.compare(lanereader.ReaderValidator, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
 
 	return utxoHeights, false, nil
+}
+
+// checkParentLanePosition refuses, under strict lane input, a parent read that came back without a
+// valid lane position: the child's copy of it would be missing, and no read repairs that. It is a
+// processing error, never a verdict on the transaction, and it comes before any spend. With lane
+// input not strict a missing position is counted where the txmeta goes out, as before.
+func (v *Validator) checkParentLanePosition(txID string, parent chainhash.Hash, position uint64) error {
+	if lane.Valid(position) || !v.laneStrict() {
+		return nil
+	}
+
+	lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+	return errors.NewProcessingError("[Validate][%s] parent transaction %s has no valid lane position (%d), which strict lane input requires", txID, parent, position)
 }
 
 func everyParentNotFound(answers []utxo.ParentOutput) bool {
@@ -2612,6 +2666,20 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte
 		}
 
 		reason = txmetacache.LaneMissEncode
+	}
+
+	// Under strict lane input only the lane encoding goes out. The entry is not sent, so a
+	// consumer that needs this transaction reads it from the store, which must answer with its
+	// position.
+	if v.laneStrict() {
+		strictReason := lane.StrictReasonParentMissing
+		if reason == txmetacache.LaneMissOwn {
+			strictReason = lane.StrictReasonOwnMissing
+		}
+
+		lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, strictReason, 1)
+
+		return nil, 0, errors.NewProcessingError("txmeta without every lane position (%s) is not sent under strict lane input", reason)
 	}
 
 	if lane.Valid(data.LanePosition) {

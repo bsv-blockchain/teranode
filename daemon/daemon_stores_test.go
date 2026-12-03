@@ -95,9 +95,15 @@ func laneStoreFixture(t *testing.T, name string, lanePositions bool, source func
 
 	opened := &closeCountingStore{Store: inner}
 
-	origStore, origSource := newMainUtxoStore, laneLeaseSource
+	origStore, origSource, origFinished := newMainUtxoStore, laneLeaseSource, laneConversionFinished
 
-	t.Cleanup(func() { newMainUtxoStore, laneLeaseSource = origStore, origSource })
+	t.Cleanup(func() {
+		newMainUtxoStore, laneLeaseSource, laneConversionFinished = origStore, origSource, origFinished
+	})
+
+	laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
+		return false, nil
+	}
 
 	newMainUtxoStore = func(context.Context, ulogger.Logger, *settings.Settings) (utxostore.Store, error) {
 		return opened, nil

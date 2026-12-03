@@ -113,6 +113,14 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 
 	// Lane positions go to the real store, before any test wrapper, so the allocator is found on it.
 	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneLease {
+		if err := d.decideLaneStrict(ctx, logger, appSettings); err != nil {
+			if closeErr := store.Close(ctx); closeErr != nil {
+				logger.Warnf("[lane] could not close the UTXO store after failing to decide strict lane input: %v", closeErr)
+			}
+
+			return nil, err
+		}
+
 		if err := d.giveLanePositions(ctx, logger, appSettings, store); err != nil {
 			// The singleton stays unset, so a retry starts clean, and the store just opened is not leaked.
 			if closeErr := store.Close(ctx); closeErr != nil {
@@ -169,6 +177,52 @@ var laneLeaseSource = func(ctx context.Context, d *Stores, logger ulogger.Logger
 	}
 
 	return blockchain.NewLaneClient(ctx, logger, appSettings)
+}
+
+// laneConversionFinished asks the blockchain store whether its newest historical lane conversion
+// segment is complete: directly in a process that runs the blockchain service, otherwise over gRPC.
+// A var so a test can answer without a blockchain service.
+var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings) (bool, error) {
+	var (
+		client blockchain.ClientI
+		err    error
+	)
+
+	if d.blockchainInProcess {
+		store, storeErr := d.GetBlockchainStore(ctx, logger, appSettings)
+		if storeErr != nil {
+			return false, storeErr
+		}
+
+		client, err = blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
+	} else {
+		client, err = d.GetBlockchainClient(ctx, logger, appSettings, "lane-strict")
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return client.LaneConversionFinished(ctx)
+}
+
+// decideLaneStrict records on appSettings, before any service reads it, whether this process's lane
+// input is strict (settings.UtxoStoreSettings.LaneStrict). Only shadow depends on the conversion
+// record; rows and lanes are strict whatever it says. A process that cannot read the record does
+// not start, because guessing lenient would let input without positions through after conversion.
+func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
+	if appSettings.UtxoStore.LaneMigration == settings.LaneMigrationShadow {
+		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
+		if err != nil {
+			return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", err)
+		}
+
+		appSettings.UtxoStore.SetLaneConversionFinished(finished)
+	}
+
+	logger.Infof("[lane] lane migration at %s: strict lane input %t", appSettings.UtxoStore.LaneMigration, appSettings.UtxoStore.LaneStrict())
+
+	return nil
 }
 
 // giveLanePositions hands the process's one UTXO store its lane position source. Every service in

@@ -247,6 +247,17 @@ func CachedLanePosition(rest []byte) uint64 {
 	return binary.LittleEndian.Uint64(rest)
 }
 
+// CachedPositionOf returns the own lane position the txmeta cache value b carries after its
+// MetaBytes, or 0 when it carries none or does not check out (OwnCacheBytesView).
+func CachedPositionOf(b []byte) uint64 {
+	_, position, err := OwnCacheBytesView(b)
+	if err != nil {
+		return lane.None
+	}
+
+	return position
+}
+
 // metaBytesHeader is MetaBytes' fee (8), size (8) and flags (1), before its TxInpoints.
 const metaBytesHeader = 17
 
