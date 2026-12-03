@@ -251,8 +251,8 @@ way, because fetch paths are joined onto it.
 At connection time, every outbound request to a peer-supplied URL - availability probes and
 block/subtree fetches alike - resolves the hostname and checks each address:
 
-- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10) and unspecified
-  addresses are refused regardless of this setting. Accepting such a URL therefore does not
+- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10), unspecified and
+  this-network (0.0.0.0/8) addresses are refused regardless of this setting. Accepting such a URL therefore does not
   make it reachable.
 - Private-network addresses (RFC1918, IPv6 ULA fc00::/7 and shared address space
   100.64.0.0/10) are refused unless this setting is `true`. With the default `false`, a
