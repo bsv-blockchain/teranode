@@ -7,6 +7,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// lanePrunerViaCheckpoint is the lookups_total via of a spender taken as settled by
+// lane.CheckpointSpender.
+const lanePrunerViaCheckpoint = "checkpoint"
+
 var (
 	prometheusLanePrunerVerdicts *prometheus.CounterVec
 	prometheusLanePrunerLookups  *prometheus.CounterVec
@@ -29,19 +33,19 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "lookups_total",
-			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none)",
+			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
 		}, []string{"store", "via"})
 		prometheusLanePrunerReads = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "extra_reads_total",
-			Help:      "Records or rows the pruner read only for the lane rule, beyond what today's pruner reads, by store and kind (aerospike: page, a page record read for its slots; page_error, a page whose batch read failed, its master counted spender_unread; page_skipped, a page not read because an earlier page read outlived its bound and still runs, its master counted spender_unread; and utxos_bin, a record the query returned with the utxos bin it reads only for the rule; utxoset: journal_row, position)",
+			Help:      "Records or rows the pruner read only for the lane rule, beyond what today's pruner reads, by store and kind (aerospike: page, a page record read for its slots; page_error, a page whose batch read failed, its master counted spender_unread; and page_skipped, a page not read because an earlier page read outlived its bound and still runs, its master counted spender_unread; utxoset: journal_row, position)",
 		}, []string{"store", "kind"})
 		prometheusLanePrunerUnjudged = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "unjudged_total",
-			Help:      "Pruning decisions the lane rule did not judge, by store and reason (aerospike: record_error, a record the query returned with an error or no txid; chunk_error, the records of a chunk whose processing failed; and page_without_master, a page today deletes whose master the chunk does not hold, an upper bound on pages deleted without their master, since a master is often judged in another chunk; utxoset: backlog, one per retiring journal partition of a pass that retires more than one, none of which is judged; leaf_error, one per retiring journal partition whose judging stopped early; budget, one per partition the pass's time budget left unjudged; and not_ready, one per retiring partition before the lane index's first snapshot)",
+			Help:      "Pruning decisions the lane rule did not judge, by store and reason (aerospike: record_error, a record the query returned with an error or no txid; chunk_error, the records of a chunk whose processing failed; budget, the records of a chunk left to judge after the pass's time budget; behind, the records of a chunk its partition worker's judger had no room for; and page_without_master, a page today deletes whose master the chunk does not hold, an upper bound on pages deleted without their master, since a master is often judged in another chunk; utxoset: backlog, one per retiring journal partition of a pass that retires more than one, none of which is judged; leaf_error, one per retiring journal partition whose judging stopped early; budget, one per partition the pass's time budget left unjudged; and not_ready, one per retiring partition before the lane index's first snapshot)",
 		}, []string{"store", "reason"})
 		prometheusLanePrunerSeconds = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

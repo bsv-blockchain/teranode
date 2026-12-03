@@ -9,9 +9,12 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	settingspkg "github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -64,6 +67,7 @@ func TestReconcileCoinbases_CreatesAndIsIdempotent(t *testing.T) {
 
 	blobStore := blob_memory.New()
 	settings := test.CreateBaseTestSettings(t)
+	settings.UtxoStore.LaneMigration = settingspkg.LaneMigrationShadow
 	newSubtreeChan := make(chan NewSubtreeRequest, 10)
 
 	mockBlockchainClient := &blockchain.Mock{}
@@ -83,8 +87,9 @@ func TestReconcileCoinbases_CreatesAndIsIdempotent(t *testing.T) {
 	require.NoError(t, stp.ReconcileCoinbases(ctx, blocks))
 
 	for _, blk := range blocks {
-		_, err := utxoStore.Get(ctx, blk.CoinbaseTx.TxIDChainHash())
+		md, err := utxoStore.Get(ctx, blk.CoinbaseTx.TxIDChainHash(), fields.LanePosition)
 		require.NoError(t, err) // present after
+		require.Equal(t, lane.CoinbasePosition(blk.ID), md.LanePosition, "at shadow a repaired coinbase takes its block's coinbase-lane position")
 	}
 
 	require.NoError(t, stp.ReconcileCoinbases(ctx, blocks)) // idempotent
