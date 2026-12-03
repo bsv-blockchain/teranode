@@ -280,6 +280,12 @@ func (s *Store) setLockedOnce(ctx context.Context, txHashes []chainhash.Hash, va
 // begins. Sent one round trip each, the membership statement the split added made a one-hash
 // release about a third slower.
 func (s *Store) setLockedIn(ctx context.Context, dbTx pgx.Tx, txHashes []chainhash.Hash, value bool) error {
+	return s.setLockedInFloor(ctx, dbTx, txHashes, value, s.lookupFloor())
+}
+
+// setLockedInFloor is setLockedIn with the containment arm's lookup floor given, so a caller that
+// locked the rows at one floor writes the same rows.
+func (s *Store) setLockedInFloor(ctx context.Context, dbTx pgx.Tx, txHashes []chainhash.Hash, value bool, floor int32) error {
 	leaves := make([]int16, 0, len(txHashes))
 	txids := make([][]byte, 0, len(txHashes))
 	los := make([][16]byte, 0, len(txHashes))
@@ -303,7 +309,7 @@ func (s *Store) setLockedIn(ctx context.Context, dbTx pgx.Tx, txHashes []chainha
 	// The containment arm carries the lookup floor, so it plans and locks the same partitions
 	// at any stamp lag. A row below the floor never supplies the locked bit to a reader (see
 	// the tier-2 read, which masks it), so a copy of the bit left stale there loses nothing.
-	batch.Queue(setLockedMinedSQL, txids, value, FlagLocked, s.lookupFloor())
+	batch.Queue(setLockedMinedSQL, txids, value, FlagLocked, floor)
 	sites = append(sites, "[utxoset][SetLocked] containment")
 
 	batch.Queue(setLockedSQL, leaves, txids, los, his, value, FlagLocked)

@@ -121,7 +121,9 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 		return state, nil, nil
 	}
 
-	if err = s.setLockedIn(ctx, dbTx, []chainhash.Hash{hash}, false); err != nil {
+	// The floor the rows were read and locked at: the judge may move the store's height (the CLI gives
+	// it the chain tip), and a containment row between the two floors was neither checked nor locked.
+	if err = s.setLockedInFloor(ctx, dbTx, []chainhash.Hash{hash}, false, floor); err != nil {
 		return state, nil, err
 	}
 
