@@ -172,9 +172,9 @@ for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.c
 done
 
 # mirror-ci-images.sh drives skopeo. The stub serves "manifest of <image>" for a Docker Hub
-# source and stores what a copy writes. A copy keeps the manifest, and so its digest, only with
-# --all and --preserve-digests; FAKE_CORRUPT names an image whose copy comes out different, and
-# FAKE_UNREADABLE one whose source cannot be read.
+# source and stores what a copy writes. A copy keeps the manifest, and so its digest, only from
+# docker.io/<name>@<that manifest's digest> with --all and --preserve-digests; FAKE_CORRUPT
+# names an image whose copy comes out different, and FAKE_UNREADABLE one whose source cannot be read.
 cat >"$tmp/fakebin/skopeo" <<'EOF'
 #!/usr/bin/env bash
 cmd=$1
@@ -193,7 +193,9 @@ inspect)
   ;;
 copy)
   image=${ref#"docker://$FAKE_PREFIX/"}
-  if [[ " $* " == *" --all "* && " $* " == *" --preserve-digests "* && "$image" != "${FAKE_CORRUPT:-}" ]]; then
+  pinned="docker://docker.io/${image%:*}@sha256:$(printf 'manifest of %s\n' "$image" | sha256sum | cut -d' ' -f1)"
+  if [[ " $* " == *" $pinned "* && " $* " == *" --all "* && " $* " == *" --preserve-digests "* &&
+    "$image" != "${FAKE_CORRUPT:-}" ]]; then
     printf 'manifest of %s\n' "$image" >"$(stored "$ref")"
   else
     printf 'one platform of %s\n' "$image" >"$(stored "$ref")"
