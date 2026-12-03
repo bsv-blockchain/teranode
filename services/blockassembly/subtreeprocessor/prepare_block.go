@@ -1,7 +1,10 @@
 package subtreeprocessor
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -115,7 +118,7 @@ func (stp *SubtreeProcessor) PrepareBlock(block *model.Block) {
 func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, block *model.Block, installed bool) {
 	defer close(p.done)
 
-	p.txCount, p.err = stp.bindPreparedBlock(ctx, block)
+	p.txCount, _, p.err = stp.bindPreparedBlock(ctx, block, false)
 	if p.err != nil {
 		stp.logger.Warnf("[PrepareBlock][%s] not preparing the block: %v", block.String(), p.err)
 		return
@@ -206,49 +209,53 @@ func (stp *SubtreeProcessor) dropIfTipMovedPast(p *preparedTxMap, block *model.B
 // before it loads the rest of a block: the first and last subtrees are read from the subtree
 // store and bound to their keys (the first by the merkle check below, the last by hashing its
 // nodes, serially so as not to exceed the preparation width), and the merkle root over the list, with the coinbase in the
-// first subtree, must be the header's. It returns the tx count of the bound body: every
-// subtree but the last is as long as the first, which block validation checks before the
-// block can be added.
-func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block) (uint64, error) {
+// first subtree, must be the header's. It returns the tx count and first-subtree length;
+// every subtree but the last is assumed to have that length. Fork preparation checks the
+// middle lengths before sizing its set. Serial binding keeps fork preparation within its
+// worker budget.
+func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model.Block, serial bool) (uint64, int, error) {
 	if block.CoinbaseTx == nil {
-		return 0, errors.NewProcessingError("block has no coinbase tx")
+		return 0, 0, errors.NewProcessingError("block has no coinbase tx")
 	}
 
 	last := len(block.Subtrees) - 1
 
 	first, err := stp.readBoundSubtree(ctx, block.Subtrees[0])
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	lastSubtree := first
 	if last > 0 {
 		if lastSubtree, err = stp.readBoundSubtree(ctx, block.Subtrees[last]); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 
 		// the header's merkle check composes the last subtree's cached root and never hashes its
 		// nodes, and the length that sizes the map comes from them
 		if err = model.ValidateSubtreeNodesMatchKeySerial(lastSubtree, block.Subtrees[last]); err != nil {
-			return 0, errors.NewProcessingError("subtree %s does not hash to its key", block.Subtrees[last].String(), err)
+			return 0, 0, errors.NewProcessingError("subtree %s does not hash to its key", block.Subtrees[last].String(), err)
 		}
 	}
 
-	if err = block.CheckBodyBoundToHeader(first, lastSubtree); err != nil {
-		return 0, err
+	if serial {
+		err = block.CheckBodyBoundToHeaderSerial(first, lastSubtree)
+	} else {
+		err = block.CheckBodyBoundToHeader(first, lastSubtree)
+	}
+	if err != nil {
+		return 0, 0, err
 	}
 
-	return uint64(last)*uint64(first.Length()) + uint64(lastSubtree.Length()), nil // nolint: gosec
+	return uint64(last)*uint64(first.Length()) + uint64(lastSubtree.Length()), first.Length(), nil // nolint: gosec
 }
 
 // readBoundSubtree reads a subtree from the subtree store and checks that it is the one its
 // key names.
 func (stp *SubtreeProcessor) readBoundSubtree(ctx context.Context, hash *chainhash.Hash) (*subtreepkg.Subtree, error) {
-	reader, err := stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	reader, err := stp.openSubtree(ctx, hash)
 	if err != nil {
-		if reader, err = stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
-			return nil, errors.NewServiceError("error getting subtree %s", hash.String(), err)
-		}
+		return nil, err
 	}
 
 	defer func() {
@@ -265,6 +272,46 @@ func (stp *SubtreeProcessor) readBoundSubtree(ctx context.Context, hash *chainha
 	}
 
 	return subtree, nil
+}
+
+// openSubtree opens a subtree file, a checked one or one still to be checked.
+func (stp *SubtreeProcessor) openSubtree(ctx context.Context, hash *chainhash.Hash) (io.ReadCloser, error) {
+	reader, err := stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	if err != nil {
+		if reader, err = stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
+			return nil, errors.NewServiceError("error getting subtree %s", hash.String(), err)
+		}
+	}
+
+	return reader, nil
+}
+
+// subtreeHeaderSize is the head of a subtree file: the root, the fees, the size in bytes and the leaf
+// count, in that order.
+const subtreeHeaderSize = 32 + 8 + 8 + 8
+
+// readSubtreeLength reads the leaf count a subtree file's header claims, and checks that the header's root
+// is the key. It reads no node: whatever reads the nodes next fails on a count the file does not hold.
+func (stp *SubtreeProcessor) readSubtreeLength(ctx context.Context, hash *chainhash.Hash) (uint64, error) {
+	reader, err := stp.openSubtree(ctx, hash)
+	if err != nil {
+		return 0, err
+	}
+
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	var header [subtreeHeaderSize]byte
+	if _, err = io.ReadFull(reader, header[:]); err != nil {
+		return 0, errors.NewProcessingError("error reading the header of subtree %s", hash.String(), err)
+	}
+
+	if !bytes.Equal(header[:32], hash[:]) {
+		return 0, errors.NewProcessingError("subtree %s does not hash to its key", hash.String())
+	}
+
+	return binary.LittleEndian.Uint64(header[subtreeHeaderSize-8:]), nil
 }
 
 // takePreparedTxMap returns the map prepared for block, waiting for it if it is still being

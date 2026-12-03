@@ -225,7 +225,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 			waitForkDone(t, f.stp, 1)
 		}
 
-		set, _, ok := f.stp.takePreparedForkSet(blocks)
+		set, _, ok, _ := f.stp.takePreparedForkSet(blocks)
 		require.False(t, ok, name)
 		require.Nil(t, set, name)
 		require.Empty(t, forkEntries(f.stp), "%s: the slot is let go either way", name)
@@ -237,15 +237,15 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
 	waitForkDone(t, f.stp, 1)
 
-	set, conflicting, ok := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	set, conflicting, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
 	require.True(t, ok)
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
 	require.Empty(t, forkEntries(f.stp))
 }
 
-// A set that is still being built is not used: a reorg takes the rebuild at full width. Its build is
-// cancelled and has ended when the reorg goes on, so its partial set is not alive beside the rebuild's.
+// A set that is still being built is not used: a reorg takes the rebuild at full width. Its build
+// is canceled and has ended when the reorg goes on, though its allocation may remain until GC.
 func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T) {
 	f := newForkFixture(t)
 
@@ -257,7 +257,7 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Empty(t, forkEntries(f.stp))
 
@@ -266,6 +266,51 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	default:
 		require.FailNow(t, "the build of the unfinished set was still running when the reorg went on")
 	}
+}
+
+// A set prepared for other blocks than the reorg's is cancelled and charged as well: its allocation
+// can outlive the cancel, and an unfinished build has ended when the reorg goes on.
+func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
+	f := newForkFixture(t)
+	f2 := f.child(t, f.block.Hash())
+
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+
+	_, _, ok, bound := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	require.False(t, ok)
+	require.Equal(t, uint64(8*fastPathSetBytesPerHash), bound, "the built set that did not match")
+	require.Empty(t, forkEntries(f.stp))
+
+	f.gated.hold()
+	defer f.gated.release()
+
+	f.stp.PrepareBlock(f.block)
+
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+
+	_, _, ok, _ = f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	require.False(t, ok)
+
+	select {
+	case <-entries[0].done:
+	default:
+		require.FailNow(t, "the build of the unmatched set was still running when the reorg went on")
+	}
+}
+
+// The length of a middle subtree is read from its header, not from its nodes, which the build reads
+// anyway.
+func TestPrepareForkBlock_MiddleLengthCheckReadsOnlyTheHeader(t *testing.T) {
+	f := newForkFixture(t)
+	block := f.withSubtrees(t, f.subtrees[0].RootHash(), f.subtrees[1].RootHash(), f.spare.RootHash())
+	key := f.subtrees[1].RootHash().CloneBytes()
+
+	require.NoError(t, f.stp.checkMiddleLengths(context.Background(), block, 4))
+	require.LessOrEqual(t, f.gated.bytesRead(key), int64(56), "the file's header: root, fees, size and leaf count")
+
+	require.ErrorContains(t, f.stp.checkMiddleLengths(context.Background(), block, 8), "middle subtree 1 has length 4, expected 8")
 }
 
 // The sets belong to the tip they were prepared against: when the tip moves they are let go, whether
@@ -288,7 +333,7 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	// the tip moved some other way: the set is not given, and a hint for another block lets go of it
 	f.stp.currentBlockHeader.Store(f.block.Header)
 
-	set, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	set, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Nil(t, set)
 
@@ -352,6 +397,44 @@ func TestPrepareForkBlock_NotBuiltWhenTheMemoryGateFails(t *testing.T) {
 			require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
 		})
 	}
+}
+
+// Fork preparation must check every subtree's length before using the bound body's count
+// to size a set. A larger middle subtree otherwise makes the count too small.
+func TestPrepareForkBlock_RejectsOversizedMiddleSubtreeBeforeBuilding(t *testing.T) {
+	f := newForkFixture(t)
+	ctx := context.Background()
+
+	middle, err := subtreepkg.NewTreeByLeafCount(16)
+	require.NoError(t, err)
+	for i := 0; i < 16; i++ {
+		require.NoError(t, middle.AddNode(chainhash.HashH([]byte(fmt.Sprintf("middle-%d", i))), 1, 1))
+	}
+
+	body, err := middle.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, f.store.Set(ctx, middle.RootHash().CloneBytes(), fileformat.FileTypeSubtree, body))
+
+	root0, err := f.subtrees[0].RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+	root, err := model.ComposeSubtreeRootsToMerkleRoot("test", []chainhash.Hash{*root0, *middle.RootHash(), *f.subtrees[1].RootHash()})
+	require.NoError(t, err)
+	header := *f.block.Header
+	header.HashMerkleRoot = root
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx,
+		[]*chainhash.Hash{f.subtrees[0].RootHash(), middle.RootHash(), f.subtrees[1].RootHash()}, 24, 1000, 2, 0)
+	require.NoError(t, err)
+
+	f.stp.PrepareBlock(block)
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+	select {
+	case <-entries[0].done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fork preparation did not finish")
+	}
+	require.ErrorContains(t, entries[0].err, "middle subtree")
+	require.Nil(t, entries[0].txMap)
 }
 
 // The set is built on a quarter of the cores at most, so a prepare leaves the rest to intake.
@@ -468,9 +551,60 @@ func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
 	}
 }
 
-// The child's gate counts the competitor's set as freed, since the union is built from the store and the
-// competitor's set is let go before the build: at the design's shape a child fits where the competitor
-// did, and does not where the live heap, competitor's set included, would have it over.
+// Binding a large first subtree during fork preparation must not start go-subtree's
+// unbounded Merkle workers before the preparation worker limit is applied.
+func TestPrepareForkBlock_FirstSubtreeHashingStaysWithinWorkerBudget(t *testing.T) {
+	const leaves = 1 << 18
+
+	f := newForkFixture(t)
+	first, err := subtreepkg.NewTreeByLeafCount(leaves)
+	require.NoError(t, err)
+	first.Nodes = make([]subtreepkg.Node, leaves)
+	first.Nodes[0].Hash = subtreepkg.CoinbasePlaceholder
+	for i := 1; i < leaves; i++ {
+		binary.LittleEndian.PutUint64(first.Nodes[i].Hash[:8], uint64(i))
+	}
+	firstKey := first.RootHash()
+	body, err := first.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, f.store.Set(context.Background(), firstKey.CloneBytes(), fileformat.FileTypeSubtree, body))
+
+	root0, err := first.RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+	last := f.subtrees[1]
+	liftedLast, err := last.RootHashPadded(first.Height)
+	require.NoError(t, err)
+	root := chainhash.DoubleHashH(append(root0.CloneBytes(), liftedLast.CloneBytes()...))
+	header := *f.block.Header
+	header.HashMerkleRoot = &root
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx,
+		[]*chainhash.Hash{firstKey, last.RootHash()}, leaves+4, 1000, 2, 0)
+	require.NoError(t, err)
+
+	baseline := runtime.NumGoroutine()
+	peakMerkleWorkers := 0
+	f.stp.PrepareBlock(block)
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+	for {
+		select {
+		case <-entries[0].done:
+			require.NoError(t, entries[0].err)
+			require.LessOrEqual(t, peakMerkleWorkers, forkPrepareWorkers(), "first-subtree hashing spawned workers outside the fork budget")
+			return
+		default:
+			if runtime.NumGoroutine() > baseline+32 {
+				stacks := make([]byte, 2<<20)
+				n := runtime.Stack(stacks, true)
+				peakMerkleWorkers = max(peakMerkleWorkers, bytes.Count(stacks[:n], []byte("go-subtree.BuildMerkleTreeStoreFromBytes.func1")))
+			}
+			runtime.Gosched()
+		}
+	}
+}
+
+// The child's gate reserves room for the competitor's set even if a newer GC sample predates
+// its allocation. A sample that includes the set can be conservatively charged again.
 func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *testing.T) {
 	const (
 		blockTxs = 8
@@ -481,13 +615,16 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 	union := uint64(2 * blockTxs * fastPathSetBytesPerHash)
 
 	for _, tc := range []struct {
-		name  string
-		extra int64 // limit above what the union needs alone
-		built bool
+		name               string
+		extra              int64 // limit above what the union needs alone
+		lastGCIncludesSolo bool
+		gcIncrease         uint64
+		built              bool
 	}{
-		// the live figure is the last GC's, so the competitor's set still counts while the child builds
-		{"the competitor's set still counts", 0, false},
-		{"fits with the competitor's set counted", int64((solo+2)/3*4) + 4, true},
+		{"the last GC includes the competitor's set", 0, true, 0, false},
+		{"the last GC predates the competitor's set", 0, false, 0, false},
+		{"a newer GC sampled more before the set was allocated", 400, false, 100, false},
+		{"ample headroom includes the competitor's set", int64((2*solo+2)/3*4) + 4, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -503,11 +640,14 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 
 			old := reorgMemoryStats
 			reorgMemoryStats = func() (uint64, int64) {
-				if competitorBuilt.Load() {
+				if competitorBuilt.Load() && tc.lastGCIncludesSolo {
 					return base + solo, int64(need/3*4) + tc.extra
 				}
+				if competitorBuilt.Load() {
+					return base + tc.gcIncrease, int64(need/3*4) + tc.extra
+				}
 
-				return base, int64(need / 3 * 4)
+				return base, int64(need/3*4) + tc.extra
 			}
 
 			defer func() { reorgMemoryStats = old }()
@@ -607,33 +747,47 @@ func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
 	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
 }
 
-// The child keeps the competitor's set for the first-winner mask only if the child's set and the
-// competitor's both fit. The child's own gate has passed by then.
+// The child keeps the competitor's set for the first-winner mask only if the memory still fits when
+// the child's set is built: the heap is sampled again after the child's own gate has passed.
 func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		limitHashes uint64 // memory the gate allows, in hashes: the child's set is 16, with the competitor's 24
-		kept        bool
+		name  string
+		grows bool // the live heap has grown past the limit by the second sample
+		kept  bool
 	}{
-		{"the competitor's set does not fit beside the child's", 20, false},
-		{"both fit", 30, true},
+		{"the heap grew since the child's own gate", true, false},
+		{"both fit", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
 			f.serveTip(f.child(t, model.GenesisBlockHeader.Hash()))
 			f2 := f.child(t, f.block.Hash())
 
+			const limitHashes = 1000
+
+			var (
+				armed   atomic.Bool
+				samples atomic.Int32
+			)
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) {
+				live := uint64(0)
+				if tc.grows && armed.Load() && samples.Add(1) > 1 {
+					live = limitHashes * fastPathSetBytesPerHash
+				}
+
+				return live, int64(limitHashes * fastPathSetBytesPerHash / 3 * 4)
+			}
+
+			defer func() { reorgMemoryStats = old }()
+
 			f.stp.PrepareBlock(f.block)
 			competitor := waitForkDone(t, f.stp, 1)[0]
 			waitLostDelta(t, competitor.lost)
 			require.True(t, competitor.lost.ready())
 
-			old := reorgMemoryStats
-			reorgMemoryStats = func() (uint64, int64) {
-				return 0, int64(tc.limitHashes * fastPathSetBytesPerHash / 3 * 4)
-			}
-
-			defer func() { reorgMemoryStats = old }()
+			armed.Store(true)
 
 			f.stp.PrepareBlock(f2)
 			require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
@@ -741,7 +895,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		prepared := waitForkDone(t, f.stp, 1)[0]
 		cancels := countCancels(f.stp, prepared)
 
-		_, _, ok := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
+		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
 		require.False(t, ok)
 		require.Equal(t, int32(1), cancels.Load())
 	})
