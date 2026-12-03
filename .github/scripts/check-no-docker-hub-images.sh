@@ -14,10 +14,7 @@ echo "${images:-(none)}"
 
 hub=()
 while read -r ref _; do
-	[ -n "$ref" ] || continue
-	case "$ref" in
-	"<none>"*) continue ;;
-	esac
+	[[ -n "$ref" && "$ref" != "<none>"* ]] || continue
 	first=${ref%%/*}
 	case "${first%%:*}" in
 	docker.io | index.docker.io | registry-1.docker.io | registry.hub.docker.com) ;; # Docker Hub by its own host
@@ -30,7 +27,7 @@ while read -r ref _; do
 	hub+=("$ref")
 done <<<"$images"
 
-if [ "${#hub[@]}" -gt 0 ]; then
+if [[ "${#hub[@]}" -gt 0 ]]; then
 	echo "::error::Images with no registry host, so pulled from Docker Hub (or built on this runner): ${hub[*]}. Add a Docker Hub image to .github/ci-images.txt and start it through testcontainers without a docker.io/ prefix."
 	exit 1
 fi

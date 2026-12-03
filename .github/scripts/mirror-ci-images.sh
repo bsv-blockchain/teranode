@@ -44,7 +44,7 @@ for image in "${images[@]}"; do
 	fi
 
 	copied="sha256:$(skopeo inspect --retry-times 3 --raw "$dst" | sha256sum | cut -d' ' -f1)"
-	if [ "$copied" != "$digest" ]; then
+	if [[ "$copied" != "$digest" ]]; then
 		echo "::error::$dest_prefix/$image has digest $copied, Docker Hub has $digest"
 		failed=1
 		continue
