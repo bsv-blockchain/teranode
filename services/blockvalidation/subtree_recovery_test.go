@@ -463,8 +463,8 @@ type setDAHCall struct {
 	extendOnly bool
 }
 
-// setDAHRecordingStore records every SetDAH and passes it on. onRead, when set, runs on each
-// GetIoReader.
+// setDAHRecordingStore records every SetDAH and passes it on, and refuses one on a done context as
+// a real store does. onRead, when set, runs on each GetIoReader.
 type setDAHRecordingStore struct {
 	blob.Store
 
@@ -483,6 +483,10 @@ func (s *setDAHRecordingStore) GetIoReader(ctx context.Context, key []byte, file
 }
 
 func (s *setDAHRecordingStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	s.calls = append(s.calls, setDAHCall{key: chainhash.Hash(key), fileType: fileType, dah: dah, extendOnly: options.NewFileOptions(opts...).ExtendOnly})
 	s.mu.Unlock()
