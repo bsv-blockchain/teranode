@@ -77,8 +77,26 @@ func registerClearStuckFlagsFlags(fs *flag.FlagSet) *clearStuckFlagsFlags {
 	}
 }
 
-// setStoreChainTip gives the store the chain's tip. The command opens the store without a blockchain
-// listener, so it starts at height 0, and the SQL store's clear recomputes a delete-at height from it.
+// chainTipJudge gives the store the chain's tip before each judgement. The command opens the store
+// without a blockchain listener, so it starts at height 0, and the SQL store's clear recomputes a
+// delete-at height from it. A judgement comes only for a transaction with a stuck flag, just before
+// its clear, so a run over a large block that outlasts several blocks still clears from the live tip.
+type chainTipJudge struct {
+	utxostore.StuckFlagJudge
+	chain blockchain.ClientI
+	store utxostore.Store
+}
+
+// MinedOnMainChain implements utxostore.StuckFlagJudge.
+func (j chainTipJudge) MinedOnMainChain(ctx context.Context, state *utxostore.StuckFlagState) (bool, string, error) {
+	if err := setStoreChainTip(ctx, j.chain, j.store); err != nil {
+		return false, "", err
+	}
+
+	return j.StuckFlagJudge.MinedOnMainChain(ctx, state)
+}
+
+// setStoreChainTip gives the store the chain's tip.
 func setStoreChainTip(ctx context.Context, chain blockchain.ClientI, store utxostore.Store) error {
 	height, medianTime, err := chain.GetBestHeightAndTime(ctx)
 	if err != nil {
@@ -119,14 +137,12 @@ func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			_ = store.Close(closeCtx)
 		}()
 
-		if err = setStoreChainTip(ctx, chain, store); err != nil {
-			return err
-		}
-
 		judge, err := clearStuckFlagsJudge(ctx, logger, tSettings, chain)
 		if err != nil {
 			return err
 		}
+
+		judge = chainTipJudge{StuckFlagJudge: judge, chain: chain, store: store}
 
 		txIDs, err := clearStuckFlagsTargets(ctx, f, chain, func() (blob.Store, error) {
 			return rewindblockchain.NewSubtreeStore(logger, tSettings)

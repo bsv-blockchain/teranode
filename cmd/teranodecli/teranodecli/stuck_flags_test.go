@@ -140,19 +140,21 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{*block.CoinbaseTx.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, txIDs)
 
+	basis, err := clearStuckFlagsJudge(h.ctx, ulogger.TestLogger{}, h.settings, chain)
+	require.NoError(t, err)
+	require.Equal(t, utxostore.StuckFlagBasisBlockIDs, basis.Basis())
+
+	// The store starts away from the tip; each judgement gives it the live tip before its clear.
 	tip, _, err := chain.GetBestHeightAndTime(h.ctx)
 	require.NoError(t, err)
 	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
-	require.NoError(t, setStoreChainTip(h.ctx, chain, h.utxo))
-	require.Equal(t, tip, h.utxo.GetBlockHeight(), "the clear counts delete-at heights from the live tip")
 
-	judge, err := clearStuckFlagsJudge(h.ctx, ulogger.TestLogger{}, h.settings, chain)
-	require.NoError(t, err)
-	require.Equal(t, utxostore.StuckFlagBasisBlockIDs, judge.Basis())
+	judge := chainTipJudge{StuckFlagJudge: basis, chain: chain, store: h.utxo}
 
 	var out bytes.Buffer
 	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, txIDs, false, &out))
 	require.Contains(t, out.String(), "3 transaction(s): 2 cleared, 0 would clear, 0 refused, 0 failed, 1 with no flag")
+	require.Equal(t, tip, h.utxo.GetBlockHeight(), "the clear counts delete-at heights from the live tip")
 
 	for _, tx := range []*bt.Tx{first, second} {
 		meta, getErr := h.utxo.Get(h.ctx, tx.TxIDChainHash())
