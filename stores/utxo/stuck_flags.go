@@ -554,8 +554,11 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 			return false, i
 		}
 
-		if !c.Recent.claim(parent) {
+		if skipped := c.Recent.claim(parent); skipped != "" {
 			// Checked within the window, or being checked now: its answer is not known here.
+			initStuckFlagMetrics()
+			prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", c.Caller, skipped).Inc()
+
 			retry = false
 
 			continue
@@ -619,11 +622,17 @@ func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
 	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]*recentStuckFlagCheck), now: time.Now}
 }
 
-// claim reports whether parent may be checked now and, if so, marks its check started; release
-// marks it finished. A nil receiver allows every check.
-func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
+// Reasons a refused spend's check was skipped.
+const (
+	stuckFlagSkipRunning = "check_running"
+	stuckFlagSkipRecent  = "checked_recently"
+)
+
+// claim returns "" when parent may be checked now, and marks its check started; otherwise it
+// returns why not. release marks the check finished. A nil receiver allows every check.
+func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) string {
 	if r == nil {
-		return true
+		return ""
 	}
 
 	r.mu.Lock()
@@ -641,13 +650,18 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 		r.lastSweep = now
 	}
 
-	if check, ok := r.checked[parent]; ok && (check.running || now.Sub(check.at) < r.window) {
-		return false
+	if check, ok := r.checked[parent]; ok {
+		switch {
+		case check.running:
+			return stuckFlagSkipRunning
+		case now.Sub(check.at) < r.window:
+			return stuckFlagSkipRecent
+		}
 	}
 
 	r.checked[parent] = &recentStuckFlagCheck{at: now, running: true}
 
-	return true
+	return ""
 }
 
 // release marks parent's check finished; its window still runs from when the check started.
@@ -669,6 +683,9 @@ const (
 	stuckFlagOutcomeCleared    = "cleared"
 	stuckFlagOutcomeRefused    = "refused"
 	stuckFlagOutcomeWouldClear = "would_clear"
+	// stuckFlagOutcomeSkipped is a refused spend's check not run, because the parent's check is
+	// running (stuckFlagSkipRunning) or ran within the window (stuckFlagSkipRecent).
+	stuckFlagOutcomeSkipped = "skipped"
 )
 
 var (
@@ -684,7 +701,7 @@ func initStuckFlagMetrics() {
 				Namespace: "teranode",
 				Subsystem: "utxo",
 				Name:      "stuck_flags_total",
-				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found",
+				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
 			},
 			[]string{"outcome", "flag", "record", "caller", "reason"},
 		)

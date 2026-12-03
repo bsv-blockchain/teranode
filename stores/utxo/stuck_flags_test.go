@@ -505,7 +505,7 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	recent.now = func() time.Time { return now }
 
 	checkOf := func(parent chainhash.Hash) bool {
-		if !recent.claim(parent) {
+		if recent.claim(parent) != "" {
 			return false
 		}
 
@@ -541,24 +541,35 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 
 	// A check still running holds its parent past the window, through a sweep, until it finishes.
 	e := chainhash.Hash{0xe}
-	require.True(t, recent.claim(e), "e's check starts")
+	require.Empty(t, recent.claim(e), "e's check starts")
+	require.Equal(t, stuckFlagSkipRunning, recent.claim(e), "e while its check runs")
 	now = now.Add(time.Minute)
-	require.False(t, recent.claim(e), "e's check is still running a window later")
+	require.Equal(t, stuckFlagSkipRunning, recent.claim(e), "e's check is still running a window later")
 	require.Contains(t, recent.checked, e, "a running check is not swept")
 	recent.release(e)
-	require.True(t, recent.claim(e), "e once its check has finished and its window passed")
+	require.Empty(t, recent.claim(e), "e once its check has finished and its window passed")
+	recent.release(e)
+	require.Equal(t, stuckFlagSkipRecent, recent.claim(e), "e within the window of its finished check")
 
 	// Check releases what it claims, so the parent is checked again once its window has passed.
 	f := chainhash.Hash{0xf}
 	store := &fakeStuckStore{state: &StuckFlagState{TxHash: f, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
 	check := RefusedSpendCheck{Store: store, Step: settings.LaneMigrationShadow, Judge: fixedJudge{mined: true}, Caller: "recent", Recent: recent}
+	initStuckFlagMetrics()
+	skippedRecent := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", "recent", stuckFlagSkipRecent)
+	before := testutil.ToFloat64(skippedRecent)
+
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
+	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
+	require.Equal(t, 1, store.reads, "f is not checked again within its window")
+	require.InDelta(t, 1, testutil.ToFloat64(skippedRecent)-before, 0, "the skipped check is counted")
+
 	now = now.Add(time.Minute)
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
 	require.Equal(t, 2, store.reads, "f is checked again after its window")
 
 	var none *RecentStuckFlagChecks
-	require.True(t, none.claim(a))
-	require.True(t, none.claim(a), "nil allows every check")
+	require.Empty(t, none.claim(a))
+	require.Empty(t, none.claim(a), "nil allows every check")
 	none.release(a)
 }
