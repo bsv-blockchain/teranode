@@ -464,6 +464,10 @@ func TestAppendSlotSpenders(t *testing.T) {
 	require.True(t, whole)
 	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: laneSettled}}, got, "a frozen output has no spender")
 
+	got, _ = appendSlotSpenders(nil, []interface{}{spentUtxo("0", a), spentUtxo("1", b)}, slotPositions(lane.CheckpointSpender, lane.Pack(7, 0)))
+	require.Equal(t, []lanereader.PruneSpender{{Hash: a, Pos: lane.CheckpointSpender}, {Hash: b, Pos: lane.None}}, got,
+		"the checkpoint marker is kept; any other value at position 0 is none")
+
 	for _, torn := range []interface{}{spentUtxo("0", a)[:40], append(spentUtxo("0", a), 0), "not bytes"} {
 		got, whole = appendSlotSpenders(nil, []interface{}{torn, spentUtxo("1", b)}, nil)
 		require.False(t, whole, "a torn entry's spender is unknown")

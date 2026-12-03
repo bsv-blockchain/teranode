@@ -2106,7 +2106,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 		return nil, nil, allParentsMissing, err
 	}
 
-	return utxoHeights, parentLanePositions(tx, inputLanes), false, nil
+	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), false, nil
 }
 
 // laneShadow reports whether lane positions are on (utxostore_laneMigration shadow or later): the
@@ -2115,48 +2115,6 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 func (v *Validator) laneShadow() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.Stamps()
 }
-
-// parentLanePositions turns one lane position per input into one per distinct parent, in the order
-// subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
-// returns nil for nil, and for a transaction with no inputs.
-func parentLanePositions(tx *bt.Tx, inputLanes []uint64) []uint64 {
-	if inputLanes == nil || len(tx.Inputs) == 0 {
-		return nil
-	}
-
-	positions := make([]uint64, 0, len(tx.Inputs))
-
-	// A few inputs are compared directly; a wide transaction, a consolidation of thousands of
-	// parents, uses a set so the cost stays linear in its inputs.
-	if len(tx.Inputs) <= parentLaneLinearMax {
-		parents := make([]chainhash.Hash, 0, len(tx.Inputs))
-
-		for i, input := range tx.Inputs {
-			parent := *input.PreviousTxIDChainHash()
-			if !slices.Contains(parents, parent) {
-				parents = append(parents, parent)
-				positions = append(positions, inputLanes[i])
-			}
-		}
-
-		return positions
-	}
-
-	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
-
-	for i, input := range tx.Inputs {
-		parent := *input.PreviousTxIDChainHash()
-		if _, ok := seen[parent]; !ok {
-			seen[parent] = struct{}{}
-			positions = append(positions, inputLanes[i])
-		}
-	}
-
-	return positions
-}
-
-// parentLaneLinearMax is the most inputs parentLanePositions compares directly.
-const parentLaneLinearMax = 16
 
 // twoPhaseCommitTransaction marks the transaction as spendable.
 //

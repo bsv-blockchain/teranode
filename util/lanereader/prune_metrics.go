@@ -7,6 +7,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// lanePrunerViaCheckpoint is the lookups_total via of a spender taken as settled by
+// lane.CheckpointSpender.
+const lanePrunerViaCheckpoint = "checkpoint"
+
 var (
 	prometheusLanePrunerVerdicts *prometheus.CounterVec
 	prometheusLanePrunerLookups  *prometheus.CounterVec
@@ -29,7 +33,7 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "lookups_total",
-			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none)",
+			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
 		}, []string{"store", "via"})
 		prometheusLanePrunerReads = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

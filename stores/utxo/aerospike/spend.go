@@ -565,7 +565,14 @@ var _ utxo.LaneSpender = (*Store)(nil)
 func (s *Store) spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	spends, err := s.spendItems(ctx, tx, blockHeight, lanePos, ignoreFlags...)
 	if err == nil && s.laneShadow() {
+		// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
+		if lanePos == lane.CheckpointSpender {
+			s.countLaneCheckpointSpends(len(spends))
+			return spends, err
+		}
+
 		s.countLaneSpends(len(spends), lanePos != lane.None)
+		s.countLaneParentPositions(spends, lanePos != lane.None)
 	}
 
 	return spends, err
@@ -1684,6 +1691,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	setParentLanePositions(res, batchByKey, batch, s.onMasterRecord)
 
 	if res.Signal != "" {
 		s.handleSpendSignal(ctx, res, txID, thisBlockHeight)
@@ -1707,6 +1715,31 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 		}
 
 		s.releaseSlots(slots)
+	}
+}
+
+// setParentLanePositions gives each spend of one record that carried the spender's lane position
+// the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
+// in the same batch that carried none asked for none and gets none. When the server that answered
+// says the record holds none (LuaMapResponse.NoLanePosition), a spend of a master record learns it
+// (ParentHasNoLanePosition); a page record may hold none while its master holds one, so it cannot
+// say. A server
+// that does not report positions sends neither. It runs before any of the items is completed, so the
+// spender reads it once its spend is answered.
+func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend,
+	onMaster func(vout uint32) bool) {
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if b.lanePos == lane.None {
+			continue
+		}
+
+		switch {
+		case res.HasLanePosition:
+			b.spend.ParentLanePosition = res.LanePosition
+		case res.NoLanePosition && onMaster(b.spend.Vout):
+			b.spend.ParentHasNoLanePosition = true
+		}
 	}
 }
 
