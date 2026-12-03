@@ -506,6 +506,33 @@ func TestSubtreeNodeCount(t *testing.T) {
 	}
 }
 
+// TestHasNodes pins what a recovered subtree list must be: the node count the block gives it, with no
+// zero node and no node repeated anywhere, since a list padded to the same root repeats one.
+func TestHasNodes(t *testing.T) {
+	a, b, c := chainhash.Hash{0x0a}, chainhash.Hash{0x0b}, chainhash.Hash{0x0c}
+
+	for _, tt := range []struct {
+		name  string
+		nodes []chainhash.Hash
+		count uint64
+		want  bool
+	}{
+		{name: "the block's nodes", nodes: []chainhash.Hash{a, b, c}, count: 3, want: true},
+		{name: "the right nodes against another count", nodes: []chainhash.Hash{a, b, c}, count: 2},
+		{name: "a node repeated in the middle", nodes: []chainhash.Hash{a, b, a, c}, count: 4},
+		{name: "a zero node", nodes: []chainhash.Hash{a, b, {}}, count: 3},
+	} {
+		list, err := subtreepkg.NewTreeByLeafCount(4)
+		require.NoError(t, err, tt.name)
+
+		for _, node := range tt.nodes {
+			require.NoError(t, list.AddNode(node, 1, 0), tt.name)
+		}
+
+		require.Equal(t, tt.want, hasNodes(list, tt.count), tt.name)
+	}
+}
+
 // requireSameRoot pins that a node list hashes to root, as a peer's padded list would.
 func requireSameRoot(t *testing.T, nodes []byte, root *chainhash.Hash) {
 	t.Helper()
