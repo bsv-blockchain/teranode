@@ -603,6 +603,10 @@ func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warn
 			logger.Warnf("[StuckFlags][%s] a parent a spend was refused on no longer exists (%s)", parent.String(), c.Caller)
 		}
 
+		for _, warning := range res.Warnings {
+			logger.Warnf("[StuckFlags][%s] checking a parent a spend was refused on found %s (%s)", parent.String(), warning, c.Caller)
+		}
+
 		free[i] = res.Refusal == ""
 	}
 

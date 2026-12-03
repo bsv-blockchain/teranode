@@ -399,6 +399,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 	}{
 		{name: "off reads nothing", step: settings.LaneMigrationOff, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
 		{name: "an unknown step reads nothing", step: "", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
+		{name: "lanes, raw data missing: cleared, the warning logged", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.RawDataMissing = true; return s }()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1, wantWarnings: 1},
 		{name: "shadow checks only", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1, wantDeadline: RefusedSpendCheckTimeout},
 		{name: "rows checks only", step: settings.LaneMigrationRows, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1},
 		{name: "lanes clears and retries", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1},
