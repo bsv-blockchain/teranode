@@ -515,14 +515,16 @@ func TestMinedStepRowsRule(t *testing.T) {
 		prepare func(t *testing.T, f quickLaneCommitFixture)
 		mined   bool
 		rows    bool
-		// checked is whether the lanes membership check ran, rows or none.
+		// checked is whether the lanes membership check ran, rows or none, and outcome what it found.
 		checked   bool
+		outcome   string
 		absentInc float64
 		failures  float64
 	}{
 		{
 			name:    "a block whose lane bitmaps files hold no position",
 			checked: true,
+			outcome: lane.MembershipMismatch,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, make([]lane.LaneBitmaps, len(f.block.Subtrees))))
@@ -549,6 +551,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			mined:   true,
 			rows:    true,
 			checked: true,
+			outcome: lane.MembershipMismatch,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				bitmaps := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
@@ -574,6 +577,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 		{
 			name:    "a block with transactions and no subtree list",
 			checked: true,
+			outcome: lane.MembershipPartial,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				f.block.Subtrees = nil
 				storeByFullValidation(t, f)
@@ -592,8 +596,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 			absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
 
-			checked := false
-			f.bv.laneMembershipChecked = func(*model.Block, membershipResult) { checked = true }
+			checked, outcome := false, ""
+			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked, outcome = true, res.outcome() }
 
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
 
@@ -603,6 +607,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			require.Equal(t, absent+c.absentInc, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
 			require.Equal(t, c.checked, checked, "membership check ran")
+			require.Equal(t, c.outcome, outcome)
 		})
 	}
 }
