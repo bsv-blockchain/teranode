@@ -302,5 +302,5 @@ func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Blo
 		return
 	}
 
-	u.logger.Infof("[setTxMined][%s] extended the subtree files of the failed attempt to height %d", block.Hash().String(), dah)
+	u.logger.Infof("[setTxMined][%s] moved the scheduled deletions of the failed attempt's subtree files to height %d; a deletion the pruner already took is not stopped", block.Hash().String(), dah)
 }
