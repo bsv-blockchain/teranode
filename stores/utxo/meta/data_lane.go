@@ -218,24 +218,15 @@ func CheckLaneMetaBytes(b []byte) error {
 	return err
 }
 
-// StrictLaneMetaBytesView is LaneMetaBytesView with the checks of CheckLaneMetaBytes, in one walk
-// of b.
+// StrictLaneMetaBytesView is LaneMetaBytesView that also refuses lane metadata listing a parent
+// twice, in one walk of b. It compares the parent hashes in place, allocating nothing for up to 16
+// parents.
 func StrictLaneMetaBytesView(b []byte) ([]byte, error) {
 	legacy, err := LaneMetaBytesView(b)
 	if err != nil {
 		return nil, err
 	}
 
-	if err = distinctLaneParents(b); err != nil {
-		return nil, err
-	}
-
-	return legacy, nil
-}
-
-// distinctLaneParents refuses lane metadata b, already checked by LaneMetaBytesView, that lists a
-// parent twice. It compares the parent hashes in place, allocating nothing for up to 16 parents.
-func distinctLaneParents(b []byte) error {
 	parents := int(binary.LittleEndian.Uint32(b[laneMetaHeader:]))
 	hashes := b[laneMetaHeader+4 : laneMetaHeader+4+parents*chainhash.HashSize]
 
@@ -245,12 +236,12 @@ func distinctLaneParents(b []byte) error {
 		for i := 1; i < parents; i++ {
 			for j := 0; j < i; j++ {
 				if bytes.Equal(hashAt(i), hashAt(j)) {
-					return errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+					return nil, errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
 				}
 			}
 		}
 
-		return nil
+		return legacy, nil
 	}
 
 	seen := make(map[chainhash.Hash]struct{}, parents)
@@ -258,13 +249,13 @@ func distinctLaneParents(b []byte) error {
 	for i := 0; i < parents; i++ {
 		h := chainhash.Hash(hashAt(i))
 		if _, ok := seen[h]; ok {
-			return errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+			return nil, errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
 		}
 
 		seen[h] = struct{}{}
 	}
 
-	return nil
+	return legacy, nil
 }
 
 // The txmeta cache form. The cache keeps MetaBytes, and at utxostore_laneMigration shadow the
@@ -394,16 +385,15 @@ func AppendCacheFromStrictLaneMetaBytes(dst, b []byte) ([]byte, error) {
 	return appendCacheFromLaneMetaBytes(dst, b, true)
 }
 
-func appendCacheFromLaneMetaBytes(dst, b []byte, distinct bool) ([]byte, error) {
-	legacy, err := LaneMetaBytesView(b)
-	if err != nil {
-		return dst, err
+func appendCacheFromLaneMetaBytes(dst, b []byte, strict bool) ([]byte, error) {
+	view := LaneMetaBytesView
+	if strict {
+		view = StrictLaneMetaBytesView
 	}
 
-	if distinct {
-		if err = distinctLaneParents(b); err != nil {
-			return dst, err
-		}
+	legacy, err := view(b)
+	if err != nil {
+		return dst, err
 	}
 
 	own := binary.LittleEndian.Uint64(b[2:])
