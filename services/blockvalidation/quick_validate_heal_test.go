@@ -2345,7 +2345,7 @@ func TestHealIncompleteQuickValidation_RewritesLaneBitmaps(t *testing.T) {
 			}
 
 			require.True(t, blockMined(t, f))
-			require.Equal(t, rowsOf(t, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position")
+			require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position and the coinbase's")
 		})
 	}
 }

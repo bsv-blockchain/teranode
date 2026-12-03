@@ -210,7 +210,7 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		storeByFullValidation(t, f)
 	}
 
-	want := rowsOf(t, distinctPositions(t, f))
+	want := storedRowsWant(t, f, distinctPositions(t, f))
 
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	killed := restartedBlockValidation(t, f, &minedKillUtxoStore{Store: utxoStore, k: k}, &minedKillBlobStore{Store: subtreeStore, k: k}, &minedKillChain{ClientI: chain, k: k})
@@ -368,6 +368,38 @@ func distinctPositions(t *testing.T, f quickLaneCommitFixture) []uint64 {
 }
 
 // storedRows is the rows stored for f's block.
+// coinbaseRowOf is the one-position row the mined step writes for f's block's coinbase: its stored
+// block ID in the coinbase lane.
+func coinbaseRowOf(t *testing.T, f quickLaneCommitFixture) lane.MapRow {
+	t.Helper()
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	return lane.MapRow{Lane: lane.CoinbaseLane, First: uint64(meta.ID), Last: uint64(meta.ID), Tag: lane.RowTagRange}
+}
+
+// splitCoinbaseRows splits a block's rows into its coinbase-lane row, nil when it has none, and the
+// rest.
+func splitCoinbaseRows(rows []lane.MapRow) (*lane.MapRow, []lane.MapRow) {
+	var (
+		coinbase *lane.MapRow
+		others   []lane.MapRow
+	)
+
+	for i := range rows {
+		if rows[i].Lane == lane.CoinbaseLane {
+			coinbase = &rows[i]
+
+			continue
+		}
+
+		others = append(others, rows[i])
+	}
+
+	return coinbase, others
+}
+
 func storedRows(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
 	t.Helper()
 
@@ -420,7 +452,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 
 	ctx := context.Background()
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-	want := rowsOf(t, distinctPositions(t, f))
+	// The commit stores the block under the ID quick validation reserved, so its coinbase's row names it.
+	want := rowsOf(t, append(distinctPositions(t, f), lane.CoinbasePosition(f.block.ID)))
 
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	f.bv.subtreeStore = &minedKillBlobStore{Store: subtreeStore, k: k}
@@ -555,7 +588,15 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 			require.Equal(t, c.mined, err == nil, "%v", err)
 			require.Equal(t, c.mined, blockMined(t, f))
-			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
+
+			coinbase, others := splitCoinbaseRows(storedRows(t, f))
+			require.Equal(t, c.rows, len(others) > 0)
+			// Every block the mined step marks has its coinbase's row; one it fails has none.
+			require.Equal(t, c.mined, coinbase != nil, "coinbase row %v", coinbase)
+
+			if coinbase != nil {
+				require.Equal(t, coinbaseRowOf(t, f), *coinbase)
+			}
 			require.Equal(t, absent+c.absentInc, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
 		})
@@ -563,21 +604,37 @@ func TestMinedStepRowsRule(t *testing.T) {
 }
 
 // The mined step's lane part writes no rows for a run that unmarks the block, a block stored as
-// invalid, a block of only its coinbase or lanes off, even with the block's lane bitmaps files in
-// place; the first row is the control that does get rows.
+// invalid or lanes off, even with the block's lane bitmaps files in place. A block of only its
+// coinbase takes its coinbase's row alone; the first row is the control that gets every row.
 func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 	cases := []struct {
 		name  string
 		unset bool
 		alter func(f quickLaneCommitFixture, block *model.Block, meta *model.BlockHeaderMeta)
 		rows  bool
+		// onlyCoinbase is a block whose one row is its coinbase's.
+		onlyCoinbase bool
+		// stored are rows already stored for the block before the step runs; wantErr is whether
+		// the step then fails.
+		stored  func(t *testing.T, f quickLaneCommitFixture) []lane.MapRow
+		wantErr bool
+		// failFirstInsert fails the step's first row insert, as a transient store error would.
+		failFirstInsert bool
 	}{
 		{name: "a block that takes rows", rows: true},
 		{name: "a run that unmarks the block", unset: true},
 		{name: "a block stored as invalid", alter: func(_ quickLaneCommitFixture, _ *model.Block, meta *model.BlockHeaderMeta) { meta.Invalid = true }},
-		{name: "a block of only its coinbase", alter: func(_ quickLaneCommitFixture, block *model.Block, _ *model.BlockHeaderMeta) {
-			block.TransactionCount = 1
+		{name: "a block of only its coinbase", rows: true, onlyCoinbase: true, alter: func(_ quickLaneCommitFixture, block *model.Block, _ *model.BlockHeaderMeta) {
+			block.Subtrees, block.TransactionCount = nil, 1
 		}},
+		// An upgrade between the old step's row insert and mined_set, or a block validated again.
+		{name: "rows stored before the coinbase lane", rows: true, stored: func(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
+			return rowsOf(t, distinctPositions(t, f))
+		}},
+		{name: "different rows stored", rows: true, wantErr: true, stored: func(t *testing.T, _ quickLaneCommitFixture) []lane.MapRow {
+			return rowsOf(t, []uint64{lane.Pack(3, 999)})
+		}},
+		{name: "a failed insert with nothing stored", wantErr: true, failFirstInsert: true},
 		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		}},
@@ -601,10 +658,51 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				c.alter(f, block, meta)
 			}
 
-			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0))
-			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
+			var stored []lane.MapRow
+			if c.stored != nil {
+				stored = c.stored(t, f)
+				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), stored))
+			}
+
+			if c.failFirstInsert {
+				f.bv.blockchainClient = &failFirstInsertChain{ClientI: f.bv.blockchainClient}
+			}
+
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0)
+			if c.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			rows := storedRows(t, f)
+			require.Equal(t, c.rows, len(rows) > 0)
+
+			if stored != nil {
+				require.Equal(t, stored, rows, "rows are insert-only: the stored ones stay")
+			}
+
+			if c.onlyCoinbase {
+				require.Equal(t, []lane.MapRow{coinbaseRowOf(t, f)}, rows)
+			}
 		})
 	}
+}
+
+// failFirstInsertChain fails the first InsertLaneMapRows and passes every later call through.
+type failFirstInsertChain struct {
+	blockchain.ClientI
+	failed bool
+}
+
+func (c *failFirstInsertChain) InsertLaneMapRows(ctx context.Context, hash *chainhash.Hash, rows []lane.MapRow) error {
+	if !c.failed {
+		c.failed = true
+
+		return errors.NewStorageError("insert failed")
+	}
+
+	return c.ClientI.InsertLaneMapRows(ctx, hash, rows)
 }
 
 // BenchmarkMinedStep times the setMined worker's run over a stored 511-transaction block, record and
