@@ -21,10 +21,10 @@ import (
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
 // defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
 // records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
-// delete batch waits on the judging. The batch waits only for readPages: its scan of the chunk for
-// paged parents, their page keys, and the page read within lanePageReadTimeout when there are pages,
-// since the batch deletes them with their master. Nothing acts on the
-// lane rule's answer; it is counted beside today's decision.
+// delete batch waits on the judging. A batch that deletes a page waits only for readPages: its scan of
+// the chunk for paged parents, their page keys, and the page read within lanePageReadTimeout. A batch
+// that deletes no page does not wait; run reads the pages after it. Nothing acts on the lane rule's
+// answer; it is counted beside today's decision.
 //
 // One verdict per transaction. A master record is judged with every page's slots: its own lanePos
 // bin is the parent's position, and each spendLanePos entry, on the master or the page holding the
@@ -245,8 +245,8 @@ var (
 	binSpentUtxos   = fields.SpentUtxos.String()
 )
 
-// readPages reads the pages of every paged master in the chunk, for run to judge after the delete
-// batch, which deletes them with their master. It reads nothing at off, before the index's first
+// readPages reads the pages of every paged master in the chunk, for run to judge: before the delete
+// batch if it deletes a page (readPagesBeforeDelete), otherwise from run. It reads nothing at off, before the index's first
 // snapshot (every verdict is then not_ready) and when its budget check, before it builds the read,
 // finds the pass's budget spent.
 func (l *laneShadow) readPages() {
@@ -420,8 +420,8 @@ func markPagedUnread(paged []*lanePaged) {
 }
 
 // run judges every master record and counts deleted pages without a master as unjudged. It runs
-// after the chunk's delete batch, with the pages readPages read before it; for a chunk that deleted
-// nothing, it reads them itself.
+// after the chunk's delete batch, with the pages readPages read before it when the batch deleted a
+// page; otherwise it reads them itself.
 func (l *laneShadow) run() {
 	if l == nil {
 		return
