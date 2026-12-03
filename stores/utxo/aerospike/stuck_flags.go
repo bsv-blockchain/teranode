@@ -367,11 +367,19 @@ func (s *Store) stuckRecordWritePolicy(hash chainhash.Hash, record utxo.StuckFla
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 	policy.Expiration = aerospike.TTLDontUpdate
 
-	if policy.TotalTimeout <= 0 || policy.TotalTimeout > remaining {
-		policy.TotalTimeout = remaining
-	}
+	policy.TotalTimeout = boundedWriteTimeout(policy.TotalTimeout, remaining)
 
 	return policy, nil
+}
+
+// boundedWriteTimeout is configured, cut to remaining; a configured zero or less is no limit, so it
+// becomes remaining.
+func boundedWriteTimeout(configured, remaining time.Duration) time.Duration {
+	if configured <= 0 || configured > remaining {
+		return remaining
+	}
+
+	return configured
 }
 
 // binIsTrue reports whether a flag bin holds true; an absent bin is false.

@@ -356,6 +356,12 @@ func TestClearStuckFlags(t *testing.T) {
 
 				_, err = f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(-time.Second))
 				require.ErrorContains(t, err, "the creation lock expired")
+
+				// A configured timeout of zero or less means none, so it becomes the time left too.
+				require.Equal(t, 5*time.Second, boundedWriteTimeout(0, 5*time.Second))
+				require.Equal(t, 5*time.Second, boundedWriteTimeout(-time.Second, 5*time.Second))
+				require.Equal(t, 5*time.Second, boundedWriteTimeout(time.Minute, 5*time.Second))
+				require.Equal(t, time.Second, boundedWriteTimeout(time.Second, 5*time.Second))
 			},
 		},
 		{

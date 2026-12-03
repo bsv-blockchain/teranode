@@ -3,9 +3,13 @@ package teranodecli
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"flag"
 	"io"
 	"net/url"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -237,6 +241,28 @@ func (fixedMinedJudge) MinedOnMainChain(context.Context, *utxostore.StuckFlagSta
 
 func (fixedMinedJudge) Basis() string { return utxostore.StuckFlagBasisBlockIDs }
 
+// Start reaches the command: --help prints the flags it registered, and a run without a target
+// reaches its Execute, which refuses it. The child is a copy of this test binary, since Start exits.
+func TestClearStuckFlagsIsDispatched(t *testing.T) {
+	if args := os.Getenv("TERANODE_CLI_DISPATCH_ARGS"); args != "" {
+		Start(strings.Fields(args), "test", "test")
+
+		return
+	}
+
+	run := func(args string) string {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestClearStuckFlagsIsDispatched$") //nolint:gosec // re-runs this test binary
+		cmd.Env = append(os.Environ(), "TERANODE_CLI_DISPATCH_ARGS="+args)
+
+		out, _ := cmd.CombinedOutput()
+
+		return string(out)
+	}
+
+	require.Regexp(t, "(?m)^  -check-only$", run(clearStuckFlagsCommand+" --help"), "the registered flag, not the help text's mention")
+	require.Contains(t, run(clearStuckFlagsCommand), "exactly one of --tx and --block")
+}
+
 // The command takes exactly one of --tx and --block, and says so before it connects to anything.
 func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 	for _, args := range [][]string{nil, {"-tx", "aa", "-block", "bb"}} {
@@ -299,11 +325,14 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, h.utxo.SetLocked(h.ctx, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, true))
 
 	blockFlag, noTx := block.Hash().String(), ""
-	var txIDs []chainhash.Hash
 
-	txIDs, err = clearStuckFlagsTargets(h.ctx, &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag}, chain, func() (blob.Store, error) { return h.subtrees, nil })
+	targets, err := clearStuckFlagsTargets(h.ctx, &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag}, chain, func() (blob.Store, error) { return h.subtrees, nil })
 	require.NoError(t, err)
-	require.Equal(t, []chainhash.Hash{*block.CoinbaseTx.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, txIDs)
+
+	batches := collectTargets(t, targets)
+	require.Equal(t, [][]chainhash.Hash{{*block.CoinbaseTx.TxIDChainHash()}, {*first.TxIDChainHash()}, {*second.TxIDChainHash()}}, batches, "the coinbase, then one batch per subtree")
+
+	txIDs := slices.Concat(batches...)
 
 	basis, err := clearStuckFlagsJudge(h.ctx, ulogger.TestLogger{}, h.settings, chain)
 	require.NoError(t, err)
@@ -410,14 +439,43 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 
 	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
 
-	_, err = blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash())
-	require.ErrorContains(t, err, "is not in the subtree store")
+	none := func([]chainhash.Hash) error { return nil }
 
-	_, err = blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42})
-	require.ErrorContains(t, err, "failed to read block")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash(), none), "is not in the subtree store")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42}, none), "failed to read block")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash(), none), "failed to open subtree")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, oversizedSubtrees{h.subtrees}, block.Hash(), none), "claims 4294967296 nodes, more than the block's")
 
-	_, err = blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash())
-	require.ErrorContains(t, err, "failed to open subtree")
+	// A batch's error stops the walk: the coinbase's here, so no subtree is read.
+	stop := errors.NewProcessingError("stop")
+	require.ErrorIs(t, blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash(), func([]chainhash.Hash) error { return stop }), stop)
+}
+
+// collectTargets reads every batch targets hands out.
+func collectTargets(t *testing.T, targets stuckFlagTargets) [][]chainhash.Hash {
+	t.Helper()
+
+	var batches [][]chainhash.Hash
+
+	require.NoError(t, targets(func(txIDs []chainhash.Hash) error {
+		batches = append(batches, txIDs)
+
+		return nil
+	}))
+
+	return batches
+}
+
+// oversizedSubtrees serves each subtree as a header naming it with a node count of 1<<32, then 1,000
+// zero nodes, more than any test block's transactions.
+type oversizedSubtrees struct{ blob.Store }
+
+func (oversizedSubtrees) GetIoReader(_ context.Context, key []byte, _ fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
+	header := make([]byte, subtreeHeaderBytes, subtreeHeaderBytes+1_000*subtreeNodeBytes)
+	copy(header, key)
+	binary.LittleEndian.PutUint64(header[subtreeNodeCountOffset:], 1<<32)
+
+	return io.NopCloser(bytes.NewReader(header[:cap(header)])), nil
 }
 
 // --tx and --block are parsed before anything is opened, and the subtree store only for --block.
@@ -435,7 +493,7 @@ func TestClearStuckFlagsTargets(t *testing.T) {
 
 	got, err := clearStuckFlagsTargets(ctx, target(txID.String(), ""), nil, open)
 	require.NoError(t, err)
-	require.Equal(t, []chainhash.Hash{txID}, got)
+	require.Equal(t, [][]chainhash.Hash{{txID}}, collectTargets(t, got))
 	require.False(t, opened)
 
 	_, err = clearStuckFlagsTargets(ctx, target("zz", ""), nil, open)
