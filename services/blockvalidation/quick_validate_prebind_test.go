@@ -100,6 +100,7 @@ type preBindHarness struct {
 	subtreeStore blob.Store
 	chain        *countingBlockchainClient
 	genesisHash  *chainhash.Hash
+	fileChain    blockchainstore.Store // the store openFileChain opened last, closed by the next or at test end
 }
 
 // newPreBindHarness builds the harness over a SQLite UTXO store and a blockchain store in memory.

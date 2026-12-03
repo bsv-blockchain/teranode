@@ -399,7 +399,8 @@ func TestMinedStepChecksLaneMembership(t *testing.T) {
 				res := results[0]
 				if !tampered {
 					require.Equal(t, lane.MembershipMatch, res.outcome(), "%+v", res)
-					require.Empty(t, res.exceptions)
+					require.Len(t, res.exceptions, 1, "only the coinbase's row position is outside the comparison")
+					require.Equal(t, lane.MembershipCoinbase, res.exceptions[0].reason)
 
 					return
 				}

@@ -22,6 +22,16 @@ func CheckPosition(v uint64) error {
 	return nil
 }
 
+// CheckSpenderPosition is CheckPosition for the value a spend records in its parents' slots, which
+// may also be CheckpointSpender.
+func CheckSpenderPosition(v uint64) error {
+	if v == CheckpointSpender {
+		return nil
+	}
+
+	return CheckPosition(v)
+}
+
 // TxPositions is the lane data a transaction's metadata carries: the transaction's own lane
 // position and one lane position per distinct parent, in the order of the parents in its
 // TxInpoints (go-subtree), which lists each parent once. Eight bytes per distinct parent, not
