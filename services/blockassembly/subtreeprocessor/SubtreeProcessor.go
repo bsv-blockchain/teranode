@@ -4829,11 +4829,13 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	// expired is nil, and never fires, without a deadline. The timer starts before the sends: a hung
 	// store blocks them once the queues are full, and the wait below is never reached.
 	var expired <-chan time.Time
+	var storeDeadline time.Time
 
 	if deadline > 0 {
 		results = make([]chan StoreResult, wait)
 
-		timer := time.NewTimer(deadline)
+		storeDeadline = time.Now().Add(deadline)
+		timer := time.NewTimer(time.Until(storeDeadline))
 		defer timer.Stop()
 
 		expired = timer.C
@@ -4894,7 +4896,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	}
 
 	if deadline > 0 {
-		return awaitStoreResults(ctx, caller, results, expired, deadline)
+		return awaitStoreResults(ctx, caller, results, expired, deadline, storeDeadline)
 	}
 
 	for _, errCh := range errChs[:wait] {
@@ -4914,7 +4916,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 // awaitStoreResults waits for every result until expired fires (deadline is its length, for the
 // message), and fails on the first store that did not store its subtree. The deadline only ends the
 // wait: a write in progress keeps running.
-func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration) error {
+func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration, storeDeadline time.Time) error {
 	for i, result := range results {
 		select {
 		case r := <-result:
@@ -4923,6 +4925,10 @@ func awaitStoreResults(ctx context.Context, caller string, results []chan StoreR
 				return errors.NewStorageError("[%s] subtree %d was not stored", caller, i, r.Err)
 			case r.Cancelled || !r.SubtreeStored:
 				return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
+			}
+			// The result and timer can both be ready after expiry, and select may pick the result.
+			if !time.Now().Before(storeDeadline) {
+				return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 			}
 		case <-expired:
 			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
@@ -9421,8 +9427,9 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 	chunkRemaining := make([]int, chunkFirst[len(chainedSubtrees)])
 
 	// A chunk also counts the nodes the block mined (flagExistedInTxMap) and the position of the
-	// last one, in the order of the subtrees, for the phase timer. Each chunk writes its own slot,
-	// like chunkRemaining, and the slots merge after the wait.
+	// last one, as an index into these subtrees in order (the subtrees the block shares are already
+	// dropped), for the phase timer. Each chunk writes its own slot, like chunkRemaining, and the
+	// slots merge after the wait.
 	subtreeFirstPos := make([]int, len(chainedSubtrees))
 	chunkHits := make([]int, len(chunkRemaining))
 	chunkLastHit := make([]int, len(chunkRemaining))
