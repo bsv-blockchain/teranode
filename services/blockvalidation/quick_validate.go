@@ -3170,6 +3170,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		var (
 			retryable, hard, passHard error
 			retry                     []int
+			// cleared is whether this pass cleared a refused parent's stuck flag, which earns its
+			// transaction one more pass even when no fewer transactions failed.
+			cleared bool
 		)
 
 		for i, r := range results {
@@ -3182,10 +3185,13 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
-			case r.Err != nil && errors.IsRetryableError(r.Err):
+			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(ctx, stuckChecked, txids[i], r.Spends):
+				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
+				// before the retryable case, since a storage error on another input puts a retryable
+				// code in the same error.
 				retryable = r.Err
-			case r.Status == utxo.MultiTxFailed && !stuckChecked[txids[i]] && u.retryAfterStuckFlagsOnce(ctx, stuckChecked, txids[i], r.Spends):
-				// A parent's stuck flag was cleared, so the transaction gets one more pass.
+				cleared = true
+			case r.Err != nil && errors.IsRetryableError(r.Err):
 				retryable = r.Err
 			default:
 				own := passHard == nil && r.Status != utxo.MultiTxParentFailed
@@ -3217,7 +3223,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			return nil
 		}
 
-		if len(retry) >= failed {
+		if len(retry) >= failed && !cleared {
 			return giveUp("[applyList][%s] %d of %d transactions failed again with no progress, giving up", retryable, block.Hash().String(), len(retry), total)
 		}
 
@@ -3925,10 +3931,15 @@ func (u *BlockValidation) retryAfterStuckFlags(ctx context.Context, spends []*ut
 	return u.refusedSpendCheck().Check(ctx, u.logger, utxo.RefusedSpendParents(spends))
 }
 
-// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list, marking it checked so
-// a later pass does not check it again.
+// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A transaction is
+// checked on the first pass its spends name a refused parent, and never again.
 func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
+	parents := utxo.RefusedSpendParents(spends)
+	if len(parents) == 0 || checked[txid] {
+		return false
+	}
+
 	checked[txid] = true
 
-	return u.retryAfterStuckFlags(ctx, spends)
+	return u.refusedSpendCheck().Check(ctx, u.logger, parents)
 }

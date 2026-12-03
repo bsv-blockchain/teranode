@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -240,12 +241,26 @@ func newRetryHarness(t *testing.T, store utxo.Store) (*Validator, *utxo.MockUtxo
 }
 
 // stuckMockStore is the mock store with a stuck-flag clear over one parent's state, counting what
-// the validator's check does to it.
+// the validator's check does to it. Its spend is refused while the parent has a flag and returns
+// afterClear once the clear has taken it off, so a retry succeeds only after a real clear.
 type stuckMockStore struct {
 	*utxo.MockUtxostore
-	state  *utxo.StuckFlagState
-	reads  int
-	clears int
+	state      *utxo.StuckFlagState
+	refusal    error
+	afterClear error
+	reads      int
+	clears     int
+	spendCalls int
+}
+
+func (s *stuckMockStore) SpendAndCreate(context.Context, *bt.Tx, uint32, ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	s.spendCalls++
+
+	if s.state.Stuck() {
+		return nil, []*utxo.Spend{{TxID: &s.state.TxHash, Err: s.refusal}}, errors.NewUtxoError("failed to spend utxos", s.refusal)
+	}
+
+	return nil, nil, s.afterClear
 }
 
 func (s *stuckMockStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
@@ -261,7 +276,12 @@ func (s *stuckMockStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, 
 
 	s.clears++
 
-	return s.state, s.state.StuckRecords(), nil
+	cleared := s.state.StuckRecords()
+	for i := range s.state.Records {
+		s.state.Records[i].Locked, s.state.Records[i].Creating = false, false
+	}
+
+	return s.state, cleared, nil
 }
 
 func (s *stuckMockStore) Unwrap() utxo.Store { return s.MockUtxostore }
@@ -308,8 +328,8 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &stuckMockStore{MockUtxostore: &utxo.MockUtxostore{}}
-			v, mockStore, childTx := newRetryHarness(t, store)
+			store := &stuckMockStore{MockUtxostore: &utxo.MockUtxostore{}, refusal: tc.refusal, afterClear: retriedErr}
+			v, _, childTx := newRetryHarness(t, store)
 			v.settings.UtxoStore.LaneMigration = tc.step
 			v.stuckFlagJudge = minedJudge(tc.mined)
 
@@ -317,11 +337,6 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 			store.state = &utxo.StuckFlagState{TxHash: *parent, Records: []utxo.StuckFlagRecord{{Index: 0, Locked: true, Creating: true}}}
 
 			budget := v.settings.Validator.TxLockedMaxRetries + 1
-			spends := []*utxo.Spend{{TxID: parent, Err: tc.refusal}}
-			mockStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-				Return(nil, spends, errors.NewUtxoError("failed to spend utxos", tc.refusal)).Times(budget)
-			mockStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-				Return(nil, nil, retriedErr).Once()
 
 			condition := "TX_CREATING"
 			if errors.Is(tc.refusal, errors.ErrTxLocked) {
@@ -344,7 +359,7 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 				require.NotErrorIs(t, err, retriedErr)
 			}
 
-			mockStore.AssertNumberOfCalls(t, "SpendAndCreate", wantCalls)
+			require.Equal(t, wantCalls, store.spendCalls, "spend calls")
 			require.Equal(t, tc.wantReads, store.reads, "check-only reads")
 			require.Equal(t, tc.wantClears, store.clears, "clears")
 			require.InDelta(t, 1, prometheustestutil.ToFloat64(exhausted)-before, 0, "the budget is counted spent before the check")

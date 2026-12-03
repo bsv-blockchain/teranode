@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -14,10 +15,14 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,6 +37,8 @@ type spendRetrySpyStore struct {
 	failErr      map[chainhash.Hash]error
 	// failSpends[txid] is returned beside failErr[txid], as a store returns the refused spends.
 	failSpends map[chainhash.Hash][]*utxo.Spend
+	// failFirst[txid] is returned once, before the failures failuresLeft counts.
+	failFirst  map[chainhash.Hash]error
 	spendCalls atomic.Int64
 }
 
@@ -56,6 +63,10 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	h := *tx.TxIDChainHash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err, ok := s.failFirst[h]; ok {
+		delete(s.failFirst, h)
+		return nil, nil, err
+	}
 	if n, ok := s.failuresLeft[h]; ok && n > 0 {
 		s.failuresLeft[h] = n - 1
 		return nil, s.failSpends[h], s.failErr[h]
@@ -302,23 +313,33 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		step  settings.LaneMigration
 		mined bool
 		// refusals is how many calls the store refuses before it accepts the spend.
-		refusals    int
-		wantErr     bool
-		wantTouched int
-		wantReads   int
-		wantClears  int
+		refusals int
+		// firstErr, when set, is the store's answer to the first call, before the refusals.
+		firstErr error
+		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
+		// the inputs' errors, so the refusal's error is also retryable.
+		withStorageErr bool
+		wantErr        bool
+		wantTouched    int
+		// touchedBySite overrides wantTouched for a site.
+		touchedBySite map[string]int
+		wantReads     int
+		wantClears    int
 	}{
 		{name: "off: no check", step: settings.LaneMigrationOff, mined: true, refusals: 1, wantErr: true},
 		{name: "shadow: check only", step: settings.LaneMigrationShadow, mined: true, refusals: 1, wantErr: true, wantTouched: 1, wantReads: 1},
 		{name: "lanes: cleared and retried", step: settings.LaneMigrationLanes, mined: true, refusals: 1, wantTouched: 1, wantClears: 1},
 		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusals: 1, wantErr: true, wantTouched: 1},
 		{name: "lanes: refused again after the clear, checked once", step: settings.LaneMigrationLanes, mined: true, refusals: 2, wantErr: true, wantTouched: 1, wantClears: 1},
+		{name: "lanes: a refusal after a retryable failure still earns its pass", step: settings.LaneMigrationLanes, mined: true, refusals: 1, firstErr: errors.NewStorageError("transient"), wantTouched: 1, wantClears: 1},
+		// applyOneByOne retries the storage error at once and checks only a call that still fails.
+		{name: "shadow: a refusal beside a retryable failure is still checked", step: settings.LaneMigrationShadow, mined: true, refusals: 1, withStorageErr: true, wantTouched: 1, wantReads: 1, touchedBySite: map[string]int{"applyOneByOne": 0}},
 	}
 
 	for _, site := range sites {
 		for _, tc := range cases {
 			t.Run(site.name+"/"+tc.name, func(t *testing.T) {
-				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}}
+				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash]error{}}
 				store := &stuckSpyStore{spendRetrySpyStore: spy}
 
 				u, block, txs := newSpendRetryHarness(t, spy)
@@ -335,6 +356,22 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				spy.failErr[h] = errors.NewUtxoError("failed to spend utxos", refusal)
 				spy.failSpends[h] = []*utxo.Spend{{TxID: &parent, Err: refusal}}
 
+				if tc.withStorageErr {
+					storageErr := errors.NewStorageError("disk")
+					other := chainhash.Hash{0x7b}
+					spy.failErr[h] = errors.NewUtxoError("failed to spend utxos", refusal, storageErr)
+					spy.failSpends[h] = append(spy.failSpends[h], &utxo.Spend{TxID: &other, Err: storageErr})
+				}
+
+				if tc.firstErr != nil {
+					spy.failFirst[h] = tc.firstErr
+				}
+
+				wantTouched := tc.wantTouched
+				if n, ok := tc.touchedBySite[site.name]; ok {
+					wantTouched = n
+				}
+
 				err := site.apply(u, block, txs)
 				if tc.wantErr {
 					require.ErrorIs(t, err, errors.ErrTxCreating)
@@ -342,8 +379,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				require.Equal(t, tc.wantTouched, store.touched, "stuck-flag store calls")
-				require.Equal(t, tc.wantReads, store.reads, "check-only reads")
+				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
+				require.Equal(t, wantTouched*tc.wantReads, store.reads, "check-only reads")
 				require.Equal(t, tc.wantClears, store.clears, "clears")
 			})
 		}
@@ -386,4 +423,128 @@ func TestBlockRefusedSpendCheckJudge(t *testing.T) {
 			require.Equal(t, utxo.CallerBlockValidation.String(), check.Caller)
 		})
 	}
+}
+
+// stuckChainIDs is the main chain a stuck-flag judgement reads: the block IDs on it.
+type stuckChainIDs map[uint32]bool
+
+func (c stuckChainIDs) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uint32) (bool, error) {
+	for _, id := range blockIDs {
+		if c[id] {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// TestQuickValidateClearsStuckCreatingOnAerospike spends, through block validation on a real
+// Aerospike store, an output of a parent whose create was killed after its first page cleared. Only
+// at lanes, with the parent mined, does the clear land and the spend go through.
+func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	const (
+		blockID     = 7
+		createdAt   = 100
+		spendHeight = createdAt + 1_000 // the parent spends the zero hash, so it matures as a coinbase
+	)
+
+	cases := []struct {
+		name    string
+		step    settings.LaneMigration
+		mined   bool
+		wantErr bool
+	}{
+		{name: "lanes, mined: cleared and spent", step: settings.LaneMigrationLanes, mined: true},
+		{name: "lanes, not mined: refused, flag kept", step: settings.LaneMigrationLanes, wantErr: true},
+		{name: "shadow: refused, flag kept", step: settings.LaneMigrationShadow, mined: true, wantErr: true},
+		{name: "off: refused, flag kept", step: settings.LaneMigrationOff, mined: true, wantErr: true},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			tSettings := quickTestSettings(t, false)
+			tSettings.UtxoStore.UtxoBatchSize = 4 // ten outputs: the master holds 0-3, page 1 4-7, page 2 8-9
+
+			store := openQuickLaneAerospike(t, tSettings, false)
+			aero, ok := store.(*utxoaerospike.Store)
+			require.True(t, ok)
+
+			parent := bt.NewTx()
+			parent.LockTime = uint32(i + 1)
+			require.NoError(t, parent.From("0000000000000000000000000000000000000000000000000000000000000000", 0,
+				"76a914000000000000000000000000000000000000000088ac", 1000))
+
+			for range 10 {
+				require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+			}
+
+			_, err := aero.Create(ctx, parent, createdAt)
+			require.NoError(t, err)
+
+			hash := *parent.TxIDChainHash()
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: createdAt, OnLongestChain: true})
+			require.NoError(t, err)
+
+			key := func(idx uint32) *aerospike.Key {
+				k, keyErr := aerospike.NewKey(aero.GetNamespace(), aero.GetSet(), uaerospike.CalculateKeySourceInternal(&hash, idx))
+				require.NoError(t, keyErr)
+
+				return k
+			}
+
+			creating := func(idx uint32) bool {
+				rec, getErr := aero.GetClient().Get(nil, key(idx), fields.Creating.String())
+				require.NoError(t, getErr)
+
+				v, _ := rec.Bins[fields.Creating.String()].(bool)
+
+				return v
+			}
+
+			// The create was killed after it cleared page 1: page 2 and the master still say creating.
+			for _, idx := range []uint32{2, 0} {
+				require.NoError(t, aero.GetClient().PutBins(nil, key(idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+
+			out := parent.Outputs[9]
+			child := bt.NewTx()
+			require.NoError(t, child.From(hash.String(), 9, out.LockingScript.String(), out.Satoshis))
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
+
+			u := newQuickTestBlockValidation(t, tSettings, store)
+			u.settings.UtxoStore.LaneMigration = tc.step
+			u.stuckFlagJudge = utxo.BlockIDJudge{Chain: stuckChainIDs{blockID: tc.mined}}
+
+			block := &model.Block{Height: spendHeight, ID: blockID + 2, Header: model.GenesisBlockHeader}
+
+			err = u.spendBatchWithRetry(ctx, block, []*bt.Tx{child}, false)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrTxCreating)
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.Equal(t, tc.wantErr, creating(2), "page 2's flag")
+			require.Equal(t, tc.wantErr, creating(0), "the master's flag")
+
+			res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &hash, Vout: 9, UTXOHash: mustUTXOHash(t, &hash, 9, out)})
+			require.NoError(t, err)
+			require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of output 9")
+		})
+	}
+}
+
+func mustUTXOHash(t *testing.T, hash *chainhash.Hash, vout uint32, out *bt.Output) *chainhash.Hash {
+	t.Helper()
+
+	h, err := util.UTXOHashFromOutput(hash, out, vout)
+	require.NoError(t, err)
+
+	return h
 }
