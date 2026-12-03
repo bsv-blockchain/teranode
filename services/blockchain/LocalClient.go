@@ -201,6 +201,10 @@ func (c *LocalClient) LaneCapGrants(ctx context.Context, height uint32) ([]lane.
 	return c.store.LaneCapGrants(ctx, height)
 }
 
+func (c *LocalClient) LaneConversionFinished(ctx context.Context) (bool, error) {
+	return laneConversionFinished(ctx, c.store)
+}
+
 func (c *LocalClient) GetBlockStats(ctx context.Context) (*model.BlockStats, error) {
 	return c.store.GetBlockStats(ctx)
 }

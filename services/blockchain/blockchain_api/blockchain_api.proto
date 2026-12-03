@@ -133,6 +133,9 @@ service BlockchainAPI {
   // GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
+  // GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
+  rpc GetLaneConversionFinished(google.protobuf.Empty) returns (GetLaneConversionFinishedResponse) {}
+
   // GetBestBlockHeader retrieves the header of the current best block.
   rpc GetBestBlockHeader(google.protobuf.Empty) returns (GetBlockHeaderResponse) {}
 
@@ -326,6 +329,11 @@ message LaneCapGrant {
 // GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane.
 message GetLaneCapGrantsResponse {
   repeated LaneCapGrant grants = 1;
+}
+
+// GetLaneConversionFinishedResponse says whether the newest recorded conversion segment is complete.
+message GetLaneConversionFinishedResponse {
+  bool finished = 1;
 }
 
 // GetBlockRequest represents a request to retrieve a block by its hash.
