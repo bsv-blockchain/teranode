@@ -71,3 +71,31 @@ jobs:
           set -f
           # shellcheck disable=SC2086
           .github/scripts/mirror-ci-images.sh "$DEST" $EXTRA_IMAGES
+
+  # When a floating tag moves (16-alpine, 8.1, latest), the version it pointed at stays in the
+  # package with no tag. This deletes those after a week, so the mirror holds the listed images
+  # and not their history. The action keeps the per-architecture images a tagged image uses.
+  prune:
+    name: Delete untagged copies
+    needs: mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          persist-credentials: false
+
+      - name: List the mirror's packages
+        id: packages
+        run: |
+          names=$(grep -vE '^[[:space:]]*(#|$)' .github/ci-images.txt | sed -E 's/:[^:]*$//; s#^#teranode-ci-mirror/#' | sort -u | paste -sd, -)
+          echo "$names"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+      - name: Delete untagged versions older than a week
+        uses: dataaxiom/ghcr-cleanup-action@cd0cdb900b5dbf3a6f2cc869f0dbb0b8211f50c4 # v1.0.16
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ steps.packages.outputs.names }}
+          delete-untagged: true
+          older-than: 7 days
