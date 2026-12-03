@@ -154,6 +154,16 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 		require.False(t, meta.Locked)
 	}
 
+	// A record the seeder imported carries block ID 0, its stand-in for the snapshot's block. The
+	// real chain holds block 0, so the record counts as mined and its stuck lock is cleared.
+	seeded := h.auditTx()
+	h.createTagged(seeded, 0)
+	require.NoError(t, h.utxo.SetLocked(h.ctx, []chainhash.Hash{*seeded.TxIDChainHash()}, true))
+
+	out.Reset()
+	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, []chainhash.Hash{*seeded.TxIDChainHash()}, false, &out))
+	require.Contains(t, out.String(), "1 cleared")
+
 	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
 
 	_, err = blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash())

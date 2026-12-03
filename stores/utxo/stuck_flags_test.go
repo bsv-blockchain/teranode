@@ -214,6 +214,11 @@ func TestStuckFlagJudges(t *testing.T) {
 	require.Equal(t, StuckFlagNotMined, reason)
 	require.Nil(t, chain.asked)
 
+	mined, _, err = blockIDs.MinedOnMainChain(ctx, &StuckFlagState{BlockIDs: []uint32{0}})
+	require.NoError(t, err)
+	require.True(t, mined)
+	require.Equal(t, []uint32{0}, chain.asked, "the seeder's stand-in block 0 is asked about like any block")
+
 	mined, _, err = blockIDs.MinedOnMainChain(ctx, &StuckFlagState{BlockIDs: []uint32{3, 9}})
 	require.NoError(t, err)
 	require.True(t, mined)

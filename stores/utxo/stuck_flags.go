@@ -218,7 +218,11 @@ type LaneRowLookup interface {
 }
 
 // BlockIDJudge judges from the record's mined block list, at off and shadow: mined on the main chain
-// when the main chain holds one of the listed blocks, as the validator's check of a mined record does.
+// when the main chain holds one of the listed blocks. Block ID 0 is passed on like any other: on a
+// record the seeder imported it stands in for the block the snapshot was taken at, so that record is
+// mined, as the lane rows' seeded rows also say. The validator's grace for a transaction whose
+// parents are all gone drops ID 0 instead (nonGenesisBlockIDs), because there it would have to prove
+// the record's own spends, which a seeded record never had.
 type BlockIDJudge struct {
 	Chain ChainChecker
 }
