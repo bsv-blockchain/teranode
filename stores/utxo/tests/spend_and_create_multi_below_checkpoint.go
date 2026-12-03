@@ -403,7 +403,7 @@ func SpendAndCreateMultiBelowCheckpointCancelMidCall(t *testing.T, db utxostore.
 }
 
 // SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline: a combined call
-// whose context ends during its create. When the create then definitely fails,
+// whose context ends before its create returns. When the create then definitely fails,
 // the spends already made are rolled back all the same: the rollback runs on a
 // context of its own, so the parent output ends unspent and the child has no
 // record, and no parent names a spender that does not exist. This holds for the
@@ -427,10 +427,13 @@ func SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline(t *testing.T, db
 	rejected := func(error) error { return errors.NewStorageError("create rejected") }
 	unknown := func(ctxErr error) error { return errors.NewContextCanceledError("create did not finish", ctxErr) }
 
+	// The bound starts before the spend. At normal load it expires while the create
+	// waits; under heavy load the spend can outlast it, and the create starts with
+	// the context already done. The code under test cannot tell the two apart.
 	bounded := utxostore.UniformSpendAndCreateMultiWidths(1)
 	bounded.CallBound = 200 * time.Millisecond
 
-	t.Run("call bound expires during a create that then fails", func(t *testing.T) {
+	t.Run("call bound expires and the create then fails", func(t *testing.T) {
 		child := multiSpend(t, 1, []*bt.Tx{w.Roots[0]}, []uint32{0}, 1)
 		store := &createUntilDone{SequentialStore: seq, fail: rejected}
 
@@ -520,6 +523,15 @@ func (c *createUntilDone) Create(ctx context.Context, _ *bt.Tx, _ uint32, _ ...u
 	<-ctx.Done()
 
 	return nil, c.fail(ctx.Err())
+}
+
+// Spend runs past the call's bound, so a spend that succeeds is followed by
+// Create, which returns only once the context is done: the bound expires while
+// Create waits, or before it starts when the spend outlasts the bound. Under load
+// a 200ms bound otherwise cut the spend's own transaction, and Create was never
+// reached.
+func (c *createUntilDone) Spend(ctx context.Context, tx *bt.Tx, h uint32, ignoreFlags ...utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
+	return c.SequentialStore.Spend(context.WithoutCancel(ctx), tx, h, ignoreFlags...)
 }
 
 func (c *createUntilDone) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
