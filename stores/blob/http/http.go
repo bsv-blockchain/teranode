@@ -462,6 +462,12 @@ func (s *HTTPStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.
 		return errUnauthorized("SetDAH")
 	}
 
+	// A miss is reported as the other blob stores report it, so a caller can pass over a file that
+	// is already gone; a 404 without the blob server's body stays a fault.
+	if resp.StatusCode == http.StatusNotFound && isBlobServerMiss(resp) {
+		return errors.NewNotFoundError("[HTTPStore] %s %s not found", fileType, util.ReverseAndHexEncodeSlice(key))
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return errors.NewStorageError("[HTTPStore] SetTTL failed with status code %d", resp.StatusCode)
 	}
