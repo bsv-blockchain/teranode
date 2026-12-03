@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Lists every image on this runner's Docker daemon with its digest, and fails when one has no
+# registry host, which means it came from Docker Hub. CI test jobs pull Docker Hub images
+# through the ghcr.io copies in .github/ci-images.txt, because Docker Hub's pull limit failed
+# whole runs. An image here without a host is a pull that skipped the mirror: a name written
+# with docker.io/, or a pull outside testcontainers.
+set -euo pipefail
+
+command -v docker >/dev/null 2>&1 || { echo "No docker on this runner."; exit 0; }
+
+images=$(docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}')
+echo "Images on this runner:"
+echo "${images:-(none)}"
+
+hub=()
+while read -r ref _; do
+	[ -n "$ref" ] || continue
+	case "$ref" in
+	"<none>"*) continue ;;
+	esac
+	first=${ref%%/*}
+	if [[ "$ref" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
+		continue
+	fi
+	hub+=("$ref")
+done <<<"$images"
+
+if [ "${#hub[@]}" -gt 0 ]; then
+	echo "::error::Images with no registry host, so pulled from Docker Hub (or built on this runner): ${hub[*]}. Add a Docker Hub image to .github/ci-images.txt and start it through testcontainers without a docker.io/ prefix."
+	exit 1
+fi
+
+echo "No image came from Docker Hub."

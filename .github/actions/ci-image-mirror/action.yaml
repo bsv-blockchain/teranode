@@ -1,0 +1,21 @@
+name: Use the CI image mirror
+description: >-
+  Makes testcontainers pull ghcr.io copies of the Docker Hub images CI test jobs start, so the
+  jobs do not depend on Docker Hub's pull limit. The images are listed in .github/ci-images.txt
+  and copied by .github/workflows/ci-image-mirror.yaml. The job needs packages read permission.
+
+runs:
+  using: composite
+  steps:
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # testcontainers puts this prefix before each Docker Hub image name it starts, the Ryuk
+    # reaper included. It leaves a name that spells out docker.io, or names another registry, as is.
+    - name: Point testcontainers at the mirror
+      shell: bash
+      run: echo "TESTCONTAINERS_HUB_IMAGE_NAME_PREFIX=ghcr.io/${{ github.repository_owner }}/teranode-ci-mirror" >> "$GITHUB_ENV"

@@ -14,6 +14,7 @@ env:
 permissions:
   contents: read
   pull-requests: read
+  packages: read # the CI image mirror on ghcr.io
 
 jobs:
   go-test:
@@ -59,11 +60,9 @@ jobs:
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -106,6 +105,10 @@ jobs:
       - name: Trim Go build cache
         if: always()
         run: find ~/.cache/go-build -type f -mmin +90 -delete 2>/dev/null || true
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload coverage profile
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -162,14 +165,12 @@ jobs:
     runs-on: teranode-runner-8-core
     continue-on-error: true
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -191,6 +192,10 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload smoketest results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -205,14 +210,12 @@ jobs:
     runs-on: teranode-runner-8-core-arm
     continue-on-error: true
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -233,6 +236,10 @@ jobs:
         continue-on-error: false
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload prunertest results
         if: always()

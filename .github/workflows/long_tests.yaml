@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read  # Required for checkout
+  packages: read  # the CI image mirror on ghcr.io
 
 env:
   REPO: teranode
@@ -23,11 +24,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -42,3 +41,7 @@ jobs:
         run: |
           make testall
         continue-on-error: false
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Copies each Docker Hub image listed in .github/ci-images.txt, plus any named as arguments, to
+# <dest-prefix>/<name>: every architecture, under the same tag, with the same digest. Each image
+# is copied by the digest its tag points at when read, and the copy's digest is checked after.
+#
+# Usage: mirror-ci-images.sh <dest-prefix> [image...]
+#   e.g. mirror-ci-images.sh ghcr.io/bsv-blockchain/teranode-ci-mirror postgres:17-alpine
+# Needs skopeo, logged in to the destination (and to Docker Hub, to pull as an account).
+set -euo pipefail
+set -f # an image argument is a name, never a glob
+
+dest_prefix=${1:?usage: mirror-ci-images.sh <dest-prefix> [image...]}
+shift
+
+list="$(dirname "$0")/../ci-images.txt"
+images=()
+while IFS= read -r line; do
+	images+=("$line")
+done < <(grep -vE '^[[:space:]]*(#|$)' "$list")
+images+=("$@")
+
+failed=0
+for image in "${images[@]}"; do
+	if [[ ! "$image" =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+		echo "::error::not a Docker Hub image name with a tag: $image"
+		failed=1
+		continue
+	fi
+
+	name=${image%:*}
+	src="docker://docker.io/$image"
+	dst="docker://$dest_prefix/$image"
+
+	if ! digest="sha256:$(skopeo inspect --retry-times 3 --raw "$src" | sha256sum | cut -d' ' -f1)"; then
+		echo "::error::cannot read $image on Docker Hub"
+		failed=1
+		continue
+	fi
+
+	if ! skopeo copy --all --preserve-digests --retry-times 3 "docker://docker.io/$name@$digest" "$dst"; then
+		echo "::error::copying $image to $dest_prefix failed"
+		failed=1
+		continue
+	fi
+
+	copied="sha256:$(skopeo inspect --retry-times 3 --raw "$dst" | sha256sum | cut -d' ' -f1)"
+	if [ "$copied" != "$digest" ]; then
+		echo "::error::$dest_prefix/$image has digest $copied, Docker Hub has $digest"
+		failed=1
+		continue
+	fi
+
+	echo "$image $digest"
+done
+
+exit "$failed"

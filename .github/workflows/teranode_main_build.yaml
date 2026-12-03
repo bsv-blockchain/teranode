@@ -18,6 +18,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      packages: read # the CI image mirror on ghcr.io
     secrets: inherit
 
   # A stable vX.Y.Z tag builds only when its completed release checklist, with a

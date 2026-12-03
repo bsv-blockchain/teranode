@@ -663,7 +663,7 @@ func startRestartablePostgres(t *testing.T) (testcontainers.Container, string) {
 	port := listener.Addr().(*net.TCPAddr).Port
 	require.NoError(t, listener.Close())
 
-	pg, err := tcpostgres.Run(t.Context(), "docker.io/postgres:16-alpine",
+	pg, err := tcpostgres.Run(t.Context(), "postgres:16-alpine",
 		tcpostgres.WithDatabase("lanes"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("password"),
