@@ -297,6 +297,21 @@ func (s *Store) prepareBatchRecordsForSetMined(batchRecords []aerospike.BatchRec
 		currentBlockHeight = utxo.BackdatedUnminedSince(s.GetBlockHeight(), s.settings.UtxoStore.UnminedTxRetention)
 	}
 
+	// One argument list serves every record: the values do not depend on the transaction.
+	args := []any{
+		minedBlockInfo.BlockID,
+		minedBlockInfo.BlockHeight,
+		minedBlockInfo.SubtreeIdx,
+		currentBlockHeight,
+		s.settings.GetUtxoStoreSpentDeleteRetention(),
+		minedBlockInfo.OnLongestChain,
+		minedBlockInfo.UnsetMined,
+	}
+
+	if askMinedLanePositions(minedBlockInfo) {
+		args = append(args, int64(setMinedLaneReplyOwn))
+	}
+
 	for idx, hash := range hashes {
 		key := batchKeys[idx]
 		if key == nil {
@@ -315,19 +330,44 @@ func (s *Store) prepareBatchRecordsForSetMined(batchRecords []aerospike.BatchRec
 			}
 		}
 
-		batchRecords[idx] = s.teranodeBatchRecord(
-			batchUDFPolicy, usePackage, key, subOpSetMined, "setMined",
-			minedBlockInfo.BlockID,
-			minedBlockInfo.BlockHeight,
-			minedBlockInfo.SubtreeIdx,
-			currentBlockHeight,
-			s.settings.GetUtxoStoreSpentDeleteRetention(),
-			minedBlockInfo.OnLongestChain,
-			minedBlockInfo.UnsetMined,
-		)
+		batchRecords[idx] = s.teranodeBatchRecord(batchUDFPolicy, usePackage, key, subOpSetMined, "setMined", args...)
 	}
 
 	return nil
+}
+
+// setMinedLaneReplyOwn is setMined's laneReply bit asking for the record's own lane position (see
+// setMined in teranode.lua). Bit 1 (2) is reserved for the record's copy of its parents' positions.
+const setMinedLaneReplyOwn = 1
+
+// askMinedLanePositions reports whether a mined write asks each record for its own lane position:
+// only when the caller collects them, at utxostore_laneMigration shadow, and never when unmarking.
+func askMinedLanePositions(info utxo.MinedBlockInfo) bool {
+	return info.LanePositions != nil && !info.UnsetMined
+}
+
+// setMinedLaneRoute is the route setMined runs on, the native operate-path or the Lua UDF, for the
+// lanes membership check's route label.
+func (s *Store) setMinedLaneRoute() string {
+	if s.useNativeForSubOp(subOpSetMined) {
+		return utxo.MinedLaneRouteNative
+	}
+
+	return utxo.MinedLaneRouteLua
+}
+
+// answerMinedLanePosition records into b what one record's setMined reply said about the record's
+// own lane position: a position, that it holds none (lanePos 0), or nothing, from a server that
+// predates the laneReply argument or a value that is not a valid position.
+func answerMinedLanePosition(b *utxo.MinedLaneBatch, res *LuaMapResponse) {
+	switch {
+	case res != nil && res.HasLanePosition:
+		b.Position(res.LanePosition)
+	case res != nil && res.NoLanePosition:
+		b.NoPosition()
+	default:
+		b.Unanswered()
+	}
 }
 
 // executeBatchOperation performs the batch operation and increments metrics
@@ -379,6 +419,13 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	pooledRes := getLuaMapResponse()
 	defer putLuaMapResponse(pooledRes)
 
+	// At shadow, what each record's reply said about its own lane position (nil otherwise).
+	var lanes *utxo.MinedLaneBatch
+	if askMinedLanePositions(minedBlockInfo) {
+		lanes = minedBlockInfo.LanePositions.Batch(s.setMinedLaneRoute())
+		defer lanes.Flush()
+	}
+
 	for idx, batchRecord := range batchRecords {
 		pooledRes.Reset()
 		result, res, err := s.processSingleBatchRecordPooled(ctx, batchRecord, hashes[idx], minedBlockInfo, pooledRes)
@@ -392,6 +439,8 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			nrErrors++
 		} else if result {
 			okUpdates++
+
+			answerMinedLanePosition(lanes, res)
 
 			// #1037: a freshly-mined external tx may still have `locked` set on its
 			// pagination records. Clear them (the master's lock is cleared by the

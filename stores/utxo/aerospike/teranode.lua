@@ -98,7 +98,7 @@ local FIELD_SPENDING_DATA = "spendingData"
 local FIELD_KEPT = "kept"                 -- unspend: the spend was recorded below keepBelowHeight and stays
 local FIELD_IDEMPOTENT = "idempotent"      -- spend: indexes whose utxo already recorded exactly this spend (nothing written)
 local FIELD_IDEMPOTENT_HEIGHTS = "idempotentHeights" -- spend: index -> block height recorded with that spend; absent for an entry written without one
-local FIELD_LANE_POS = "lanePos"            -- spend: the spent record's own lane position; see reportLanePos
+local FIELD_LANE_POS = "lanePos"            -- spend and setMined: the record's own lane position; see reportLanePos and setMined
 
 -- Assigns the record's deleteAtHeight and bumps the master's version. Every writer of the bin
 -- goes through here so the version orders the writes; a nil height clears the bin. A pagination
@@ -867,8 +867,16 @@ function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight
     return response
 end
 
---
-function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blockHeightRetention, onLongestChain, unsetMined)
+-- Lane positions in the setMined reply (util/lane in teranode). laneReply is a bit mask teranode
+-- sends only with utxostore_laneMigration at shadow, and never with unsetMined; without it the
+-- reply is exactly as before. Bit 0 (1) asks for the record's own lane position: lanePos, the
+-- lanePos bin, or 0 when the record has none, so block validation can check the block's rows hold
+-- exactly its members' positions. Bit 1 (2) is reserved for the record's copy of its parents'
+-- positions and is not answered yet. A server that predates laneReply ignores it and sends no
+-- lanePos, which teranode counts as a route that cannot say.
+local LANE_REPLY_OWN = 1
+
+function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blockHeightRetention, onLongestChain, unsetMined, laneReply)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -1033,6 +1041,14 @@ function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blo
         -- left one) on a later mine, a repeat of the same block included.
         if rec[BIN_EXTERNAL] then
             reportPageState(response, rec)
+        end
+
+        if laneReply ~= nil and laneReply % 2 == LANE_REPLY_OWN then
+            local lanePos = rec[BIN_LANE_POS]
+            if lanePos == nil then
+                lanePos = 0
+            end
+            response[FIELD_LANE_POS] = lanePos
         end
     end
 

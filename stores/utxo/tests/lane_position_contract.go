@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -470,6 +471,58 @@ func LanePositionAbsentWithoutOption(t *testing.T, db utxostore.Store) {
 	for i, tx := range append(w.Roots, w.Txs...) {
 		requireLanePosition(t, db, tx, lane.None, "record %d", i)
 	}
+}
+
+// LanePositionReturnedByMinedWrite: at shadow the mined write returns each record's own position
+// through route, or none, also on a repeat of the block as a retry makes it; unmarking returns nothing.
+func LanePositionReturnedByMinedWrite(t *testing.T, db utxostore.Store, route string) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xe0, 1, 3)
+
+	positions := []uint64{lane.Pack(5, 61_000), widest, lane.None}
+	hashes := make([]*chainhash.Hash, len(w.Roots))
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if positions[i] != lane.None {
+			opts = append(opts, utxostore.WithLanePosition(positions[i]))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 930, opts...)
+		require.NoError(t, err, "root %d", i)
+
+		hashes[i] = root.TxIDChainHash()
+	}
+
+	info := utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, OnLongestChain: true}
+
+	for _, attempt := range []string{"first write", "repeat of the block"} {
+		collected := utxostore.NewMinedLanePositions()
+		info.LanePositions = collected
+
+		_, err := db.SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err, attempt)
+
+		answers := collected.Routes()
+		require.Len(t, answers, 1, "%s: one route answered", attempt)
+
+		a, ok := answers[route]
+		require.True(t, ok, "%s: answered through %s, got %v", attempt, route, answers)
+		require.Equal(t, uint64(2), a.Positions, attempt)
+		require.Equal(t, uint64(1), a.NoPosition, "%s: the record created without a position", attempt)
+		require.Zero(t, a.Unanswered, attempt)
+
+		for _, p := range positions[:2] {
+			l, within := lane.Unpack(p)
+			require.True(t, a.Lanes[l] != nil && a.Lanes[l].Contains(within), "%s: position %#x returned", attempt, p)
+		}
+	}
+
+	collected := utxostore.NewMinedLanePositions()
+	_, err := db.SetMinedMulti(ctx, hashes, utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, UnsetMined: true, LanePositions: collected})
+	require.NoError(t, err)
+	require.Empty(t, collected.Routes(), "unmarking asks for no position")
 }
 
 // LanePositionContract runs every lane position contract test against db.

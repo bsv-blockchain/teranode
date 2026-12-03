@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -347,6 +348,68 @@ type SetMinedState struct {
 	NewDeleteAtHeight *uint32
 	// DAHVersion is the master's deleteAtHeight version after the write, when the write read it back
 	DAHVersion dahVersion
+}
+
+// expressionLanePosition records into b what one record's bins say about its own lane position,
+// read in the expression write at shadow or by the read that follows a filtered-out write: a
+// position, no lanePos bin (the record holds none), or a value that is not a valid position.
+func expressionLanePosition(b *utxo.MinedLaneBatch, bins aerospike.BinMap) {
+	raw, ok := bins[fields.LanePosition.String()]
+	if !ok || raw == nil {
+		b.NoPosition()
+		return
+	}
+
+	v, isInt := raw.(int)
+	if !isInt {
+		b.Unanswered()
+		return
+	}
+
+	b.Position(lane.FromSigned(int64(v)))
+}
+
+// readFilteredLanePositions reads, at shadow, the own lane position of each record whose expression
+// write was FILTERED_OUT because it already carries this block: the filter skips the write's reads,
+// so a repeat of the block, after a restart in the middle of the mined step, would otherwise answer
+// nothing for them. It never fails the mined write; a record it cannot read counts as unanswered.
+func (s *Store) readFilteredLanePositions(hashes []chainhash.Hash, b *utxo.MinedLaneBatch) {
+	if b == nil || len(hashes) == 0 {
+		return
+	}
+
+	defer b.Flush()
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	records := make([]aerospike.BatchRecordIfc, 0, len(hashes))
+
+	for i := range hashes {
+		key, err := aerospike.NewKey(s.namespace, s.setName, hashes[i][:])
+		if err != nil {
+			b.Unanswered()
+			continue
+		}
+
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.LanePosition.String()}))
+	}
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		for range records {
+			b.Unanswered()
+		}
+
+		return
+	}
+
+	for _, rec := range records {
+		br := rec.BatchRec()
+		if br.Err != nil || br.Record == nil {
+			b.Unanswered()
+			continue
+		}
+
+		expressionLanePosition(b, br.Record.Bins)
+	}
 }
 
 // parseDAHVersion reads the master's dahVer bin from an operate result. A bin read once is an int,
@@ -801,6 +864,11 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		aerospike.GetBinOp(fields.Creating.String()),
 	)
 
+	// At shadow, the record's own lane position for block validation's membership check.
+	if askMinedLanePositions(minedBlockInfo) {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
+	}
+
 	// Create batch records
 	batchRecords := make([]aerospike.BatchRecordIfc, len(hashes))
 	for i, hash := range hashes {
@@ -821,6 +889,10 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 
 	// Process results
 	blockIDs, work, err := s.processBatchResultsForSetMinedExpressions(ctx, batchRecords, hashes, thisBlockHeight, minedBlockInfo)
+
+	if askMinedLanePositions(minedBlockInfo) {
+		s.readFilteredLanePositions(work.fullUnlock, minedBlockInfo.LanePositions.Batch(utxo.MinedLaneRouteExpression))
+	}
 
 	// #1037: clear the lock on pagination records, and fully unlock (master + all
 	// pagination records) any tx whose write was FILTERED_OUT — the blockID filter
@@ -863,6 +935,14 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// FILTERED_OUT records: work.fullUnlock, since the filtered write returns no
 	// child count and may have skipped the master's Locked=false too.
 	var work lockClearWork
+
+	// At shadow, what each written record holds as its own lane position (nil otherwise). A
+	// FILTERED_OUT record's is read after this, by readFilteredLanePositions.
+	var lanes *utxo.MinedLaneBatch
+	if askMinedLanePositions(minedBlockInfo) {
+		lanes = minedBlockInfo.LanePositions.Batch(utxo.MinedLaneRouteExpression)
+		defer lanes.Flush()
+	}
 
 	// Process each batch record result
 	for i, batchRecord := range batchRecords {
@@ -927,6 +1007,10 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 		// For external transactions, queue the child-record DAH follow-up if the master DAH changed
 		childDAH.collect(hash, state)
+
+		if lanes != nil {
+			expressionLanePosition(lanes, batchRec.Record.Bins)
+		}
 
 		// #1037: this batch write cleared `locked` on the master only. Clear it on
 		// the pagination/extra records too, so a child spending a high-index output
