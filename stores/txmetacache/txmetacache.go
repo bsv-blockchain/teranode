@@ -684,8 +684,8 @@ func (cv *intoCarver) advance(np, nv int) {
 // input an entry that does not decode, or carries no valid own lane position, is
 // evicted instead and the call stops with an error, returning the hits counted
 // before it. Otherwise it returns the number of hits, or an error if out, found
-// or a non-nil keyHashes is shorter than hashes; hit and miss metrics are
-// updated once per call.
+// or a non-nil keyHashes is shorter than hashes. Only a call that returns no
+// error updates the hit and miss metrics, once.
 func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []CachedMeta, found []bool) (int, error) {
 	n := len(hashes)
 	if len(out) < n || len(found) < n || (keyHashes != nil && len(keyHashes) < n) {

@@ -98,16 +98,20 @@ func TestLaneMetaContentCountsWhatDoesNotDecode(t *testing.T) {
 		_, err = StrictLaneMetaContent(bad)
 		require.Error(t, err, name)
 
-		// The cache conversions leave dst as it was.
-		dst := []byte{0xaa}
+		// The cache conversions leave dst as it was, and return it.
+		want := []byte{0xaa}
 
-		out, err := AppendLaneCacheContent(dst, bad)
-		require.Error(t, err, name)
-		require.Equal(t, dst, out, name)
+		for convert, appendCache := range map[string]func(dst, content []byte) ([]byte, error){
+			"lenient": AppendLaneCacheContent,
+			"strict":  AppendStrictLaneCacheContent,
+		} {
+			dst := append(make([]byte, 0, 64), want...)
 
-		out, err = AppendStrictLaneCacheContent(dst, bad)
-		require.Error(t, err, name)
-		require.Equal(t, dst, out, name)
+			out, err := appendCache(dst, bad)
+			require.Error(t, err, name+", "+convert)
+			require.Equal(t, want, out, name+", "+convert)
+			require.Equal(t, want, dst, name+", "+convert)
+		}
 	}
 
 	require.Equal(t, before+28, testutil.ToFloat64(prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode)))
