@@ -46,6 +46,11 @@ func TestCompareLaneMembership(t *testing.T) {
 
 	lua := utxo.MinedLaneRouteLua
 
+	hundred := make([]uint64, 0, 100)
+	for p := uint64(1); p <= 100; p++ {
+		hundred = append(hundred, p)
+	}
+
 	cases := []struct {
 		name              string
 		duplicateCoinbase bool
@@ -68,6 +73,13 @@ func TestCompareLaneMembership(t *testing.T) {
 			answers:    map[string]utxo.MinedLaneAnswers{lua: answersOf(map[uint8][]uint64{3: {10, 11, 12, 13}}, 0, 0)},
 			outcome:    lane.MembershipMismatch,
 			mismatches: []membershipMismatch{{kind: lane.MembershipUnder, lane: 3, route: lua, count: 1, positions: []uint64{13}}},
+		},
+		{
+			name: "a log line names the first 16 of 100 under-claims", members: 100,
+			taken:      map[uint8][]uint64{},
+			answers:    map[string]utxo.MinedLaneAnswers{lua: answersOf(map[uint8][]uint64{3: hundred}, 0, 0)},
+			outcome:    lane.MembershipMismatch,
+			mismatches: []membershipMismatch{{kind: lane.MembershipUnder, lane: 3, route: lua, count: 100, positions: hundred[:16]}},
 		},
 		{
 			name: "under-claim in a lane with no row", members: 1,
@@ -203,22 +215,6 @@ func TestCompareLaneMembership(t *testing.T) {
 			require.ElementsMatch(t, c.exceptions, res.exceptions)
 		})
 	}
-}
-
-// A mismatch log names at most membershipLogPositions positions, and counts them all.
-func TestCompareLaneMembershipCapsTheLoggedPositions(t *testing.T) {
-	answered := make([]uint64, 0, 100)
-	for p := uint64(1); p <= 100; p++ {
-		answered = append(answered, p)
-	}
-
-	res := compareLaneMembership(7, false, 100, takenOf(map[uint8][]uint64{}), map[string]utxo.MinedLaneAnswers{
-		utxo.MinedLaneRouteLua: answersOf(map[uint8][]uint64{3: answered}, 0, 0),
-	})
-
-	require.Len(t, res.mismatches, 1)
-	require.Equal(t, uint64(100), res.mismatches[0].count)
-	require.Len(t, res.mismatches[0].positions, 16, "a log line names the first 16 positions")
 }
 
 // checkLaneMembership reports nothing for a run with no mined write. A mismatch reaches the counters
