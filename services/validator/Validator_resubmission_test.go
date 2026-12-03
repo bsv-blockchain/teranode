@@ -136,6 +136,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 						deadline, ok := readCtx.Deadline()
 						require.True(t, ok, "the read has a deadline")
 						require.LessOrEqual(t, time.Until(deadline), v.settings.UtxoStore.DBTimeout, "bounded by the store's per-operation timeout")
+						require.Greater(t, time.Until(deadline), v.settings.UtxoStore.DBTimeout/2, "and given most of it")
 						<-readCtx.Done()
 					})
 				}

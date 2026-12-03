@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -209,4 +210,40 @@ func TestLaneConversionFinished(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The decision read from the store's own records: false with no segment, false until the newest
+// segment is recorded complete, and false again once a newer segment starts.
+func TestLaneConversionFinishedFromTheStore(t *testing.T) {
+	tc := setup(t)
+	ctx := context.Background()
+	local := &LocalClient{store: tc.server.store}
+
+	segment := func(id, first, last uint32) lane.ConversionSegment {
+		return lane.ConversionSegment{
+			ID: id, First: uint64(first), PrefixLast: uint64(last), Last: uint64(last),
+			SourceTipBlockID: 900_000, SourceTipHash: chainhash.Hash{0xEE}, ManifestDigest: chainhash.Hash{byte(id)},
+		}
+	}
+
+	finished := func() bool {
+		t.Helper()
+
+		got, err := local.LaneConversionFinished(ctx)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	require.False(t, finished(), "no segment")
+
+	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, segment(1, 1_000_001, 1_000_003)))
+	require.NoError(t, tc.server.store.InsertLaneConversionBlocks(ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: 700_000, Height: 700_000, First: 1_000_001, Count: 3}}))
+	require.False(t, finished(), "the newest segment is not complete")
+
+	require.NoError(t, tc.server.store.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}))
+	require.True(t, finished(), "the newest segment is complete")
+
+	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, segment(2, 1_000_004, 1_000_004)))
+	require.False(t, finished(), "a newer segment has started")
 }
