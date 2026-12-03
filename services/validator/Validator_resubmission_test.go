@@ -8,10 +8,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -55,6 +58,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 
 		mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return([]utxo.ParentOutput{{
 			Status: utxo.ParentOutputNotMined, Satoshis: parent.Outputs[0].Satoshis, LockingScript: parent.Outputs[0].LockingScript,
+			LanePosition: lane.Pack(4, 1),
 		}}, nil)
 		mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
 		mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).
@@ -85,6 +89,38 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		require.Equal(t, []uint32{7}, got.BlockIDs)
 		store.AssertNotCalled(t, "Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
+
+	// Under strict lane input a recognised resubmission is answered with the record's stored lane
+	// position, and refused when the record has none.
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		wantErr  bool
+	}{
+		{name: "strict lane input, stored with a position", position: lane.Pack(4, 9)},
+		{name: "strict lane input, stored without a position", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, parent := makeTx(t)
+			v, store := setup(t, tx, parent, spentByNobodyKnown(tx), &meta.Data{Tx: tx, BlockIDs: []uint32{7}})
+
+			v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
+
+			store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+
+			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Nil(t, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.position, got.LanePosition)
+		})
+	}
 
 	t.Run("an unmined transaction submitted again is recognised", func(t *testing.T) {
 		tx, parent := makeTx(t)

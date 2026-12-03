@@ -1190,6 +1190,13 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 				}
 
 				if txMeta != nil {
+					if err = v.existingLanePosition(ctx, tx.TxIDChainHash(), txMeta); err != nil {
+						err = errors.NewProcessingError("[Validate][%s] failed to read the lane position of a transaction whose parents were evicted", txID, err)
+						span.RecordError(err)
+
+						return nil, err
+					}
+
 					return txMeta, nil
 				}
 			}
@@ -1356,6 +1363,10 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		}
 
 		if known, ok := v.knownTxResubmission(decoupledCtx, tx, spentUtxos); ok {
+			if err = v.existingLanePosition(decoupledCtx, tx.TxIDChainHash(), known); err != nil {
+				return nil, errors.NewProcessingError("[Validate][%s] failed to read the resubmitted transaction's lane position", txID, err)
+			}
+
 			return known, nil
 		}
 
@@ -2125,13 +2136,24 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 		return nil, err
 	}
 
+	if err := v.existingLanePosition(ctx, hash, data); err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+// existingLanePosition sets data.LanePosition from the record the store holds for hash, at shadow
+// and later, for every path that answers a submission with a record already stored. Under strict
+// lane input a record without a valid position is refused.
+func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	if !v.laneShadow() {
-		return data, nil
+		return nil
 	}
 
 	withLane, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	if withLane != nil {
@@ -2141,10 +2163,10 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	if v.laneStrict() && !lane.Valid(data.LanePosition) {
 		lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
 
-		return nil, errors.NewProcessingError("existing transaction %s has no valid lane position (%d), which strict lane input requires", hash, data.LanePosition)
+		return errors.NewProcessingError("existing transaction %s has no valid lane position (%d), which strict lane input requires", hash, data.LanePosition)
 	}
 
-	return data, nil
+	return nil
 }
 
 // laneStrict reports whether this process refuses lane input without its required positions
