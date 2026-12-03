@@ -542,11 +542,11 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	require.Equal(t, keptShallow+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
 
 	// A deleted record with no totalExtraRecs may be a page of a master the chunk keeps, so its delete
-	// waits for the page read; a deleted unpaged master does not.
+	// waits for the page read; a deleted master whose totalExtraRecs is 0 does not.
 	page := pagedMasterChunk(t, svc)[0]
 	delete(page.Record.Bins, svc.fieldTotalExtraRecs)
 
-	for name, rec := range map[string]*aerospike.Result{"a page": page, "an unpaged master": plain} {
+	for name, rec := range map[string]*aerospike.Result{"a page": page, "a master with totalExtraRecs 0": plain} {
 		lanes := svc.newLaneShadow([]*aerospike.Result{rec})
 		lanes.markDeleted(rec)
 		require.Equal(t, rec == page, lanes.deletesPages, name)
