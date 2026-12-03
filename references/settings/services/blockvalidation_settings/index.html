@@ -7318,10 +7318,12 @@ it only when no configuration file sets the key. A node that runs on the
 repository configuration uses the base value in the committed <code>settings.conf</code>
 when that file sets the key, unless <code>settings_local.conf</code> or a context-specific
 key (<code>key.&lt;context&gt;</code>) sets another. <code>settings.conf</code> sets
-<code>blockvalidation_quick_validate_create_concurrency</code>,
-<code>blockvalidation_outpoint_only_below_checkpoint</code> and
-<code>blockvalidation_legacy_unified_below_checkpoint</code> to the same values as the
-loader (0, false and false), so for these keys the two agree. The
+<code>blockvalidation_quick_validate_create_concurrency</code> and
+<code>blockvalidation_outpoint_only_below_checkpoint</code> to the same values as the
+loader (0 and false), so for these keys the two agree.
+<code>blockvalidation_quick_validate_below_checkpoint</code> appears in <code>settings.conf</code> only
+as a comment, so that the key it replaced still takes effect where a
+configuration sets it. The
 <code>blockvalidation_isParentMined_retry_*</code> keys and
 <code>blockvalidation_catchup_prefetch_budget_bytes</code> have no line in <code>settings.conf</code>.</p>
 <table>
@@ -7830,7 +7832,7 @@ loader (0, false and false), so for these keys the two agree. The
 <td>bool</td>
 <td>false</td>
 <td>blockvalidation_outpoint_only_below_checkpoint</td>
-<td>Below the hardcoded checkpoint, quick validation spends by outpoint and skips parent reads, fees and the UTXO-hash checksum. Only on stores that support outpoint-only spends (SQL); Aerospike keeps reading parent outputs. No effect on utxoset, which always takes this route below the checkpoint</td>
+<td>How quick validation spends below the hardcoded checkpoint on a store that supports outpoint-only spends (SQL). True spends by outpoint and skips parent reads, fees and the UTXO-hash checksum; false reads every parent output. Does not decide whether a block is quick-validated. No effect on utxoset, which always spends by outpoint there</td>
 </tr>
 <tr>
 <td>QuickValidateNetRange</td>
@@ -7840,11 +7842,11 @@ loader (0, false and false), so for these keys the two agree. The
 <td>Transactions per list that quick validation hands a store that nets below the checkpoint (utxoset): fixed ranges of transaction positions, the same lists whatever subtree size a block arrives with. Must be a power of two, otherwise the default is used. Do not change it while a block is partly applied</td>
 </tr>
 <tr>
-<td>LegacyUnifiedBelowCheckpoint</td>
+<td>QuickValidateBelowCheckpoint</td>
 <td>bool</td>
-<td>false</td>
-<td>blockvalidation_legacy_unified_below_checkpoint</td>
-<td>Legacy below-checkpoint blocks are quick-validated through the native catchup path's machinery instead of fully validated. Requires the setting above, a store that supports outpoint-only spends and a header run proven to end at a pinned checkpoint; legacy and block validation must agree on both settings. Off, every legacy block is fully validated. No effect on utxoset: there legacy and block validation ignore this setting and the one above, and always take the route, because that store takes blocks below the checkpoint only through quick validation</td>
+<td>true</td>
+<td>blockvalidation_quick_validate_below_checkpoint</td>
+<td>Blocks at or below the checkpoints, from legacy and p2p peers alike, may be quick-validated if their header is proven to a checkpoint hash; catch-up can still fully validate a block, for example when block assembly is not ready. False fully validates them, scripts included, as svnode does with -assumevalid=0; a quick validation already started is still finished by quick validation. Set the same value for the legacy and block validation services. No effect on utxoset, which takes those blocks only through quick validation. Replaces <code>blockvalidation_catchup_allow_quick_validation</code>, which is still read when this key is not set and prints a startup warning whenever it is set</td>
 </tr>
 </tbody>
 </table>
