@@ -78,10 +78,11 @@ func (s *Store) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaD
 
 // setLockedSQL flips the locked bit on the transaction row AND on every UTXO it created.
 //
-// Each arm writes only a row whose bit differs from the value asked for, as releaseIdentLockSQL
-// does. The end state is the same, and an update locks only the rows it writes: a release of a
-// transaction a block has already unlocked then locks nothing, which removes most of the lock
-// conflicts with a concurrent mine, and writes no dead tuple or WAL for an unchanged row.
+// A release writes only a row whose bit is set, as releaseIdentLockSQL does. The end state is the
+// same, and an update locks only the rows it writes: a release of a transaction a block has already
+// unlocked then locks nothing, which removes most of the lock conflicts with a concurrent mine, and
+// writes no dead tuple or WAL for an unchanged row. A lock writes every row, those already locked
+// included (see SetLocked).
 //
 // Both, because they are read by different things. The transaction row is what a caller sees
 // through Get; the UTXO row is what the spend path reads, and the spend path never looks at
