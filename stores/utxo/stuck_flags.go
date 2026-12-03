@@ -564,7 +564,9 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 			continue
 		}
 
-		res, err := CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), func() (*StuckFlagResult, error) {
+			return CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		})
 		c.Recent.release(parent)
 
 		if err != nil {
@@ -662,6 +664,63 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) string {
 	r.checked[parent] = &recentStuckFlagCheck{at: now, running: true}
 
 	return ""
+}
+
+// stuckFlagChecksInFlight shares one check of a parent among the refused spends in this process
+// that ask for it at once. On Aerospike a second clear would meet the first's creation lock and
+// refuse, failing a block whose parent the first clear frees.
+var stuckFlagChecksInFlight = &inFlightStuckFlagChecks{calls: make(map[inFlightStuckFlagKey]*inFlightStuckFlagCall)}
+
+type inFlightStuckFlagChecks struct {
+	mu    sync.Mutex
+	calls map[inFlightStuckFlagKey]*inFlightStuckFlagCall
+}
+
+type inFlightStuckFlagKey struct {
+	parent    chainhash.Hash
+	checkOnly bool
+}
+
+type inFlightStuckFlagCall struct {
+	done    chan struct{}
+	res     *StuckFlagResult
+	err     error
+	waiters int
+}
+
+// do runs check for parent, or, when a check of parent is already running, waits for its answer
+// until ctx ends.
+func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash, checkOnly bool, check func() (*StuckFlagResult, error)) (*StuckFlagResult, error) {
+	key := inFlightStuckFlagKey{parent: parent, checkOnly: checkOnly}
+
+	g.mu.Lock()
+
+	if call, ok := g.calls[key]; ok {
+		call.waiters++
+		g.mu.Unlock()
+
+		select {
+		case <-call.done:
+			return call.res, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	call := &inFlightStuckFlagCall{done: make(chan struct{})}
+	g.calls[key] = call
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		close(call.done)
+	}()
+
+	call.res, call.err = check()
+
+	return call.res, call.err
 }
 
 // release marks parent's check finished; its window still runs from when the check started.

@@ -423,8 +423,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		wantTouched    int
 		// touchedBySite overrides wantTouched for a site.
 		touchedBySite map[string]int
-		wantReads     int
-		wantClears    int
+		// mayShareBySite marks a site whose checks run at once or one after the other; at once they
+		// share one clear, so the store sees one call or two.
+		mayShareBySite map[string]bool
+		wantReads      int
+		wantClears     int
 		// childOfRefused makes the third transaction spend the refused one, so in a list the store
 		// fails it as ParentFailed beside its parent.
 		childOfRefused bool
@@ -447,7 +450,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		{name: "lanes: a block cancelled during the clear starts no retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, cancelDuringClear: true, wantErr: true, wantTouched: 1, wantClears: 1},
 		{name: "shadow: a parent a timed-out check never reached is checked on the next pass", step: settings.LaneMigrationShadow, mined: true, withStorageErr: true, slowTwoParents: true, wantErr: true, wantTouched: 2, wantReads: 1,
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
-		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
+		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2,
+			mayShareBySite: map[string]bool{"spendBatchWithRetry": true}},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
@@ -575,8 +579,16 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
 				require.Zero(t, spy.expiredCalls.Load(), "spend calls made with an expired context")
+
+				if tc.mayShareBySite[site.name] {
+					require.Contains(t, []int{1, 2}, store.touched, "stuck-flag store calls")
+					require.Equal(t, store.touched, store.clears, "clears")
+
+					return
+				}
+
+				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
 				require.Equal(t, wantTouched*tc.wantReads, store.reads, "check-only reads")
 				require.Equal(t, tc.wantClears, store.clears, "clears")
 			})

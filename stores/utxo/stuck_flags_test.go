@@ -31,6 +31,8 @@ type fakeStuckStore struct {
 	readDelay time.Duration
 	// deadline is the last read's context deadline, zero when it had none.
 	deadline time.Time
+	// beforeClear, when set, runs as each clear starts.
+	beforeClear func()
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (*StuckFlagState, error) {
@@ -55,6 +57,10 @@ func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (
 func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error) {
 	if f.readErr != nil {
 		return nil, nil, f.readErr
+	}
+
+	if f.beforeClear != nil {
+		f.beforeClear()
 	}
 
 	time.Sleep(f.clearDelay)
@@ -494,6 +500,45 @@ func TestNewRefusedSpendCheck(t *testing.T) {
 			require.Same(t, store, check.Store)
 		})
 	}
+}
+
+// TestRefusedSpendCheckSharesAConcurrentCheck pins that two refused spends of one parent at once
+// share one check, so the second does not meet the first's creation lock and refuse.
+func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
+	parent := chainhash.Hash{0x61}
+	gate := make(chan struct{})
+	store := &fakeStuckStore{state: &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
+	store.beforeClear = func() { <-gate }
+	check := RefusedSpendCheck{Store: store, Step: settings.LaneMigrationLanes, Judge: fixedJudge{mined: true}, Caller: "shared"}
+
+	inFlight := func() (running bool, waiters int) {
+		stuckFlagChecksInFlight.mu.Lock()
+		defer stuckFlagChecksInFlight.mu.Unlock()
+
+		call, ok := stuckFlagChecksInFlight.calls[inFlightStuckFlagKey{parent: parent}]
+		if !ok {
+			return false, 0
+		}
+
+		return true, call.waiters
+	}
+
+	results := make(chan bool, 2)
+	spend := func() { results <- check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{parent}) }
+
+	go spend()
+	require.Eventually(t, func() bool { running, _ := inFlight(); return running }, 5*time.Second, time.Millisecond, "the first check starts")
+
+	go spend()
+	require.Eventually(t, func() bool { _, waiters := inFlight(); return waiters == 1 }, 5*time.Second, time.Millisecond, "the second waits on the first")
+
+	close(gate)
+	require.True(t, <-results)
+	require.True(t, <-results, "both spends retry on the one clear")
+	require.Equal(t, 1, store.clears, "one clear for both spends")
+
+	running, _ := inFlight()
+	require.False(t, running, "a finished check is forgotten")
 }
 
 // TestRecentStuckFlagChecks pins the window: a parent is checked again only once its window has
