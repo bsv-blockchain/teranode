@@ -3910,12 +3910,7 @@ func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
 		return utxo.RefusedSpendCheck{}
 	}
 
-	var chain utxo.ChainChecker
-	if u.blockchainClient != nil {
-		chain = u.blockchainClient
-	}
-
-	check := utxo.NewRefusedSpendCheck(u.utxoStore, u.settings.UtxoStore.LaneMigration, chain, lanereader.Current(), utxo.CallerBlockValidation.String())
+	check := utxo.NewRefusedSpendCheck(u.utxoStore, u.settings.UtxoStore.LaneMigration, u.blockchainClient, lanereader.Current(), utxo.CallerBlockValidation.String())
 	if u.stuckFlagJudge != nil && check.Active() {
 		check.Judge = u.stuckFlagJudge
 	}
@@ -3927,12 +3922,7 @@ func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
 // reports whether the spend should be tried once more: only at lanes, after every refused parent was
 // cleared. At shadow and rows the check clears nothing and it reports false.
 func (u *BlockValidation) retryAfterStuckFlags(ctx context.Context, spends []*utxo.Spend) bool {
-	parents := utxo.RefusedSpendParents(spends)
-	if len(parents) == 0 {
-		return false
-	}
-
-	return u.refusedSpendCheck().Check(ctx, u.logger, parents)
+	return u.refusedSpendCheck().Check(ctx, u.logger, utxo.RefusedSpendParents(spends))
 }
 
 // retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list, marking it checked so

@@ -2543,12 +2543,7 @@ func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSp
 		return utxo.RefusedSpendCheck{}
 	}
 
-	var chain utxo.ChainChecker
-	if v.blockchainClient != nil {
-		chain = v.blockchainClient
-	}
-
-	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, chain, lanereader.Current(), createCaller(validationOptions).String())
+	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, v.blockchainClient, lanereader.Current(), createCaller(validationOptions).String())
 	if v.stuckFlagJudge != nil && check.Active() {
 		check.Judge = v.stuckFlagJudge
 	}

@@ -286,7 +286,8 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 	initPrometheusMetrics()
 	tracing.SetupMockTracer()
 
-	retriedErr := errors.NewProcessingError("the attempt after the clear")
+	// A code no refusal carries, so errors.Is, which matches teranode errors by code, tells them apart.
+	retriedErr := errors.NewInvalidArgumentError("the attempt after the clear")
 
 	cases := []struct {
 		name       string
@@ -340,6 +341,7 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 				require.ErrorIs(t, err, retriedErr, "the retried attempt's answer is returned")
 			} else {
 				require.ErrorIs(t, err, tc.refusal)
+				require.NotErrorIs(t, err, retriedErr)
 			}
 
 			mockStore.AssertNumberOfCalls(t, "SpendAndCreate", wantCalls)
