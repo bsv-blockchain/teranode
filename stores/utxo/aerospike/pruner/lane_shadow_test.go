@@ -254,7 +254,7 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	put("shallow", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 2,
 		utxos: []interface{}{spentUtxo("sh0", spenderA), spentUtxo("sh1", spenderB)}, slots: slotPositions(laneSettled, laneShallow)})
 	// Today keeps it (unmined), lanes would delete: the dangerous direction, counted.
-	put("unmined", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+	unminedKey := put("unmined", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("u0", spenderA)}, slots: slotPositions(laneSettled)})
 	// A spender with no position: cannot judge.
 	put("no-position", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
@@ -328,6 +328,68 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 
 	require.Greater(t, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "budget"}), budget)
 	require.Equal(t, pageReads, lanePageReads(t), "no page read past the budget")
+
+	// A worker goes on deleting while its judger holds a chunk, and its pass ends only once the judger
+	// has judged every chunk: the first disagreement line holds the judger until released.
+	laneJudgePassBudget = spend
+	service.chunkSize, service.chunkGroupLimit = 1, 1
+
+	_, err = client.Delete(nil, unminedKey)
+	require.NoError(t, err)
+
+	hold := &laneHoldingLogger{held: make(chan struct{}), release: make(chan struct{})}
+	free := sync.OnceFunc(func() { close(hold.release) })
+	t.Cleanup(free)
+	lanereader.InstallIndex(hold, laneIndexForTests(t), 100)
+
+	heldKeys := []*aerospike.Key{
+		put("held a", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneShallow)}),
+		put("held b", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneShallow)}),
+	}
+	shallow := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+
+	pruned := make(chan error, 1)
+
+	go func() {
+		_, perr := service.Prune(pruneCtx, pruneHeight, "<test-hash>")
+		pruned <- perr
+	}()
+
+	select {
+	case <-hold.held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no chunk reached its judgment")
+	}
+
+	require.Eventually(t, func() bool {
+		for _, key := range heldKeys {
+			if exists, eerr := client.Exists(nil, key); eerr != nil || exists {
+				return false
+			}
+		}
+
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "the worker deletes the next chunk while its judger holds one")
+	require.Never(t, func() bool { return len(pruned) > 0 }, 500*time.Millisecond, 10*time.Millisecond, "the pass waits for its judger")
+
+	free()
+	require.NoError(t, <-pruned)
+	require.Equal(t, shallow+2, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
+}
+
+// laneHoldingLogger holds the first warning until release closes.
+type laneHoldingLogger struct {
+	ulogger.TestLogger
+	once    sync.Once
+	held    chan struct{}
+	release chan struct{}
+}
+
+func (l *laneHoldingLogger) Warnf(string, ...interface{}) {
+	l.once.Do(func() {
+		close(l.held)
+		<-l.release
+	})
 }
 
 // pagedMasterChunk is a chunk of one mined master with one page, which today deletes.
@@ -1253,6 +1315,7 @@ func TestLaneJudgerJudgesOffTheDeletePath(t *testing.T) {
 	todayKeeps := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
 
 	judger = svc.newLaneJudger()
+	require.NotNil(t, judger, "at shadow a worker gets a judger")
 	_, _, err = svc.processRecordChunkWith(context.Background(), 1000, unmined, judger)
 	require.NoError(t, err)
 	judger.close()
