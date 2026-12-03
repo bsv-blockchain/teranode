@@ -279,7 +279,7 @@ func TestForkLostDelta_CompetitorAndChildCarryTheProbe(t *testing.T) {
 	require.Same(t, competitor.lost, child.lost)
 	require.NotNil(t, child.firstMask)
 
-	taken := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
+	taken, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
 	require.Same(t, child, taken)
 
 	got := taken.lostDelta(lost, taken.txMap, 2)

@@ -27,6 +27,7 @@ type forkPrepared struct {
 	// done is closed when txCount, txMap, conflicting and err are set
 	done        chan struct{}
 	txCount     uint64
+	gateLive    uint64
 	txMap       *SortedHashSet
 	conflicting []chainhash.Hash
 	err         error
@@ -45,19 +46,21 @@ func forkPrepareWorkers() int {
 	return max(1, runtime.GOMAXPROCS(0)/4)
 }
 
-// forkSetFits is the memory gate before a set is built: the heap the last GC found live, plus the
-// set's bytes and the pending set's 48 bytes a transaction, must stay within three quarters of the
-// memory limit. Bytes about to be let go are not subtracted: the live figure is the last GC's, and
-// the memory is not free before a GC finds it. An unset limit passes, as in the fast path. The
-// pending count is the processor's atomic one: the tx map itself is swapped by the processor
-// goroutine.
-func (stp *SubtreeProcessor) forkSetFits(setBytes uint64) bool {
+// forkSetFits charges a competitor's set on top of the current live sample, which may have
+// been taken by a GC before the set was allocated. This can double-count the set after a GC.
+// The set and pending bytes must fit within three quarters of the memory limit. The pending
+// count is the processor's atomic one.
+func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
 	live, limit := reorgMemoryStats()
-	if limit <= 0 || limit >= 1<<62 {
-		return true
+	if parent != nil {
+		live = max(live, parent.gateLive) + parent.txCount*fastPathSetBytesPerHash
 	}
 
-	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3 //nolint:gosec // limit is positive
+	if limit <= 0 || limit >= 1<<62 {
+		return true, live
+	}
+
+	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
 }
 
 // prepareForkBlock starts building the set of a block that is not a child of the tip: a competitor
@@ -119,6 +122,8 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 			}
 		}
 
+		// A child hint that arrives before its competitor's is dropped, not kept for a retry: that
+		// child's reorg builds its set on the slow path. Only an optimisation is lost.
 		if parent == nil {
 			stp.preparedMu.Unlock()
 			return
@@ -250,7 +255,7 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 		stp.forkBinding[hash] = nil
 		stp.preparedMu.Unlock()
 
-		if _, err := stp.bindPreparedBlock(context.Background(), block); err != nil {
+		if _, _, err := stp.bindPreparedBlock(context.Background(), block, true); err != nil {
 			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
 			continue
 		}
@@ -276,6 +281,23 @@ func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared
 	}
 }
 
+// checkMiddleLengths refuses a block with a subtree between the first and the last that is not as long as
+// the first, which the set's size assumes.
+func (stp *SubtreeProcessor) checkMiddleLengths(ctx context.Context, block *model.Block, firstLength int) error {
+	for i := 1; i < len(block.Subtrees)-1; i++ {
+		length, err := stp.readSubtreeLength(ctx, block.Subtrees[i])
+		if err != nil {
+			return err
+		}
+
+		if length != uint64(firstLength) { //nolint:gosec // a length
+			return errors.NewProcessingError("middle subtree %d has length %d, expected %d", i, length, firstLength)
+		}
+	}
+
+	return nil
+}
+
 func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) error {
 	if parent != nil {
 		select {
@@ -291,8 +313,11 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		e.txCount = parent.txCount
 	}
 
-	count, err := stp.bindPreparedBlock(ctx, block)
+	count, firstLength, err := stp.bindPreparedBlock(ctx, block, true)
 	if err != nil {
+		return err
+	}
+	if err = stp.checkMiddleLengths(ctx, block, firstLength); err != nil {
 		return err
 	}
 
@@ -303,22 +328,27 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	}
 
 	// The set over both blocks is built from the store, not from the competitor's set, which is let
-	// go before the build. The gate still counts the competitor's set: the live figure is the last
-	// GC's. The reorg of the competitor alone is then not prepared, which a reorg onto its child makes
-	// unlikely to matter.
+	// go before the build. The gate counts that set even when the last GC predates it. The reorg of
+	// the competitor alone is then not prepared, which a reorg onto its child makes unlikely to matter.
 	setBytes := 2 * e.txCount * fastPathSetBytesPerHash // this set and the room for its child's
 
 	if parent != nil {
 		setBytes = e.txCount * fastPathSetBytesPerHash
 	}
 
-	if !stp.forkSetFits(setBytes) {
+	fits, live := stp.forkSetFits(setBytes, parent)
+	if !fits {
 		return errors.NewProcessingError("not enough memory to prepare the block")
 	}
+	e.gateLive = live
 
 	// The competitor's set is kept through this build only to mark its hashes in this one's, for the
 	// lost block's delta, and only if that delta is ready and the room is there.
-	keepFirst := parent != nil && e.lost.ready() && stp.forkSetFits(e.txCount*fastPathSetBytesPerHash+parent.txCount*fastPathSetBytesPerHash)
+	keepFirst := false
+	if parent != nil && e.lost.ready() {
+		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash, parent)
+	}
+
 	if parent != nil && !keepFirst {
 		// a probe still running is not waited for: it would compete with this build
 		e.lost.cancel()
@@ -434,24 +464,29 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // runs on all of them, so its build is cancelled, and ended, instead. The wait for that end has no
 // limit: it lasts until the build's subtree reads end, which the slow path would wait on in the same
 // store, and, once the reads are done, through the freeze of the set, which does not stop on
-// cancellation. Every prepared set is let go, taken or not.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool) {
-	taken := stp.takePreparedFork(blocks)
+// cancellation. Every prepared set is let go, taken or not, and a set for other blocks is ended the
+// same way. The final return value bounds a discarded set's allocation, which can remain in the heap
+// until GC after cancellation.
+func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
+	taken, discarded := stp.takePreparedFork(blocks)
 	if taken == nil {
-		return nil, nil, false
+		return nil, nil, false, discarded
 	}
 
-	return taken.txMap, taken.conflicting, true
+	return taken.txMap, taken.conflicting, true, discarded
 }
 
 // takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use.
-func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) *forkPrepared {
+func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64) {
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	stp.preparedMu.Unlock()
 
-	var taken *forkPrepared
+	var (
+		taken     *forkPrepared
+		unmatched uint64
+	)
 
 	for _, e := range entries {
 		if taken == nil && e.matches(blocks) {
@@ -459,11 +494,15 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) *forkPrepar
 			continue
 		}
 
+		// cancelled, its build ended, and its set charged: it can stay allocated until a GC
 		e.cancel()
+		<-e.done
+
+		unmatched += e.txCount * fastPathSetBytesPerHash
 	}
 
 	if taken == nil {
-		return nil
+		return nil, unmatched
 	}
 
 	defer taken.cancel()
@@ -474,17 +513,18 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) *forkPrepar
 		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
 		// for, so its partial set is garbage before the rebuild starts and not a second set alive beside
 		// it. Subtree jobs queued before the cancel still call the store, and a freeze under way runs on.
+		// Its partial set may remain allocated until GC, so the reorg gate charges the full set as a bound.
 		taken.cancel()
 		<-taken.done
 
-		return nil
+		return nil, unmatched + taken.txCount*fastPathSetBytesPerHash
 	}
 
 	if taken.err != nil || stp.forkStale(taken) {
-		return nil
+		return nil, unmatched + taken.txCount*fastPathSetBytesPerHash
 	}
 
-	return taken
+	return taken, unmatched
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.
