@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 
@@ -58,16 +59,16 @@ func (u *BlockValidation) recoverMissingSubtrees(ctx context.Context, block *mod
 }
 
 // dropWrongSubtreeLists deletes each of block's loaded subtrees that is only a peer's unvalidated
-// list (FileTypeSubtreeToCheck) and does not have the nodes txCount gives it. A list with its last
-// node repeated, or a zero node after it, has the same root, so the load accepted it. When it
-// deletes one it releases the loaded subtrees and returns a not-found error, so the caller fetches
-// the list again as for a missing file. A list it cannot judge is left as it is.
+// list (FileTypeSubtreeToCheck) and repeats a node or holds a zero node. Such a list can have the
+// same root as the block's, so the load accepted it. The stored transaction count is not bound to the
+// header, so it decides nothing here: a list without a repeated or zero node is kept whatever the
+// count says. When it deletes one it releases the loaded subtrees and returns a not-found error, so
+// the caller fetches the list again as for a missing file.
 func (u *BlockValidation) dropWrongSubtreeLists(ctx context.Context, block *model.Block, txCount uint64) error {
 	dropped := 0
 
 	for i, subtreeHash := range block.Subtrees {
-		nodes, err := subtreeNodeCount(txCount, len(block.Subtrees), i)
-		if err != nil || i >= len(block.SubtreeSlices) || block.SubtreeSlices[i] == nil || hasNodes(block.SubtreeSlices[i], nodes) {
+		if i >= len(block.SubtreeSlices) || block.SubtreeSlices[i] == nil || wellFormedList(block.SubtreeSlices[i]) {
 			continue
 		}
 
@@ -84,7 +85,7 @@ func (u *BlockValidation) dropWrongSubtreeLists(ctx context.Context, block *mode
 			return errors.NewStorageError("failed to delete subtree %s with the wrong nodes", subtreeHash.String(), err)
 		}
 
-		u.logger.Warnf("[setTxMined][%s] subtree %s held %d nodes or a zero node, the block needs %d nodes; deleted it to fetch it again", block.Hash().String(), subtreeHash.String(), block.SubtreeSlices[i].Length(), nodes)
+		u.logger.Warnf("[setTxMined][%s] subtree %s repeated a node or held a zero node; deleted it to fetch it again", block.Hash().String(), subtreeHash.String())
 		dropped++
 	}
 
@@ -103,10 +104,15 @@ func (u *BlockValidation) dropWrongSubtreeLists(ctx context.Context, block *mode
 
 // subtreeNodeCount is the number of nodes subtree index of a block with txCount transactions in
 // subtrees subtrees has. Every subtree but the last holds the same power of two, and the last holds
-// the rest, so a single subtree holds them all.
+// the rest, so a single subtree holds them all. A count of 0 is an error: a block holds its coinbase
+// at least, so the count is wrong and cannot judge a list.
 func subtreeNodeCount(txCount uint64, subtrees, index int) (uint64, error) {
 	if subtrees < 1 || index < 0 || index >= subtrees {
 		return 0, errors.NewProcessingError("subtree %d of %d", index, subtrees)
+	}
+
+	if txCount == 0 {
+		return 0, errors.NewProcessingError("a stored transaction count of 0")
 	}
 
 	if subtrees == 1 {
@@ -115,7 +121,8 @@ func subtreeNodeCount(txCount uint64, subtrees, index int) (uint64, error) {
 
 	full := uint64(subtrees - 1) // nolint: gosec
 
-	for size := uint64(1); full*size < txCount; size <<= 1 {
+	// The bound stops size*subtrees overflowing, so a count no power of two fits ends the loop.
+	for size := uint64(1); full*size < txCount && size <= math.MaxUint64/(full+1); size <<= 1 {
 		if txCount <= full*size+size {
 			if index < subtrees-1 {
 				return size, nil
@@ -155,16 +162,27 @@ func (r *peerSubtreeRecovery) fetchSubtree(ctx context.Context, block *model.Blo
 	})
 }
 
-// hasNodes reports whether subtree has exactly nodes nodes and none of them is zero.
+// hasNodes reports whether subtree has exactly nodes nodes, none of them zero and none repeated.
 func hasNodes(subtree *subtreepkg.Subtree, nodes uint64) bool {
-	if uint64(subtree.Length()) != nodes { // nolint: gosec
-		return false
-	}
+	return uint64(subtree.Length()) == nodes && wellFormedList(subtree) // nolint: gosec
+}
+
+// wellFormedList reports whether no node of subtree is zero or repeated. A list padded to the same
+// root, by repeating its tail as the merkle tree does for an odd level, repeats a node.
+func wellFormedList(subtree *subtreepkg.Subtree) bool {
+	seen := make(map[chainhash.Hash]struct{}, len(subtree.Nodes))
 
 	for i := range subtree.Nodes {
-		if subtree.Nodes[i].Hash.Equal(chainhash.Hash{}) {
+		hash := subtree.Nodes[i].Hash
+		if hash.Equal(chainhash.Hash{}) {
 			return false
 		}
+
+		if _, repeated := seen[hash]; repeated {
+			return false
+		}
+
+		seen[hash] = struct{}{}
 	}
 
 	return true

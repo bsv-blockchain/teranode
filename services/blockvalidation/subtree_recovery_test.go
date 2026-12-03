@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sync"
@@ -71,8 +72,12 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		cachedRepeated  bool
 		// lanes runs the mined step at lane migration shadow, which writes the lane bitmaps file
 		// again from the fetched list.
-		lanes   bool
-		wantErr bool
+		lanes bool
+		// offByOneCount stores the block with one transaction too few and keeps the subtree as an
+		// honest unvalidated list; zeroCount stores it with a count of 0 and the subtree missing.
+		offByOneCount bool
+		zeroCount     bool
+		wantErr       bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
 		{name: "at lane migration shadow a fetched list is used for the lane bitmaps", peers: []*p2p.PeerInfo{good}, lanes: true},
@@ -90,6 +95,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "a list replaced after recovery stores it is dropped and fetched again", peers: []*p2p.PeerInfo{good}, replaced: true},
 		{name: "a validated list with the wrong nodes is left in place and used", peers: []*p2p.PeerInfo{good}, validatedPadded: true},
 		{name: "a list replaced after every fetch stops after the last fetch", peers: []*p2p.PeerInfo{good}, replaced: true, alwaysReplace: true, wantErr: true},
+		{name: "a wrong stored count leaves an honest unvalidated list in place", peers: []*p2p.PeerInfo{good}, offByOneCount: true},
+		{name: "a stored count of 0 asks no peer for the subtree", peers: []*p2p.PeerInfo{good}, zeroCount: true, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -100,7 +107,16 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				unspendable = 0
 			}
 
-			f := newSetMinedFixture(t, 10, unspendable)
+			var fixtureOpts []setMinedFixtureOption
+
+			switch {
+			case tt.offByOneCount:
+				fixtureOpts = append(fixtureOpts, withStoredTxCount(uint64(10+unspendable))) // coinbase aside
+			case tt.zeroCount:
+				fixtureOpts = append(fixtureOpts, withStoredTxCount(0))
+			}
+
+			f := newSetMinedFixture(t, 10, unspendable, fixtureOpts...)
 			subtreeHash := f.subtree.RootHash()
 
 			if tt.lanes {
@@ -154,6 +170,12 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			if tt.stored {
 				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, paddedBytes))
+			}
+
+			if tt.offByOneCount {
+				honest, serErr := f.subtree.Serialize()
+				require.NoError(t, serErr)
+				require.NoError(t, f.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, honest))
 			}
 
 			if tt.validatedPadded {
@@ -225,6 +247,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				require.Zero(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", secondURL, subtreeHash)], "no other peer is asked after a failure of our own store")
 			}
 
+			if tt.zeroCount {
+				require.Zero(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", goodURL, subtreeHash)], "a count of 0 cannot judge a fetched list, so no peer is asked")
+			}
+
 			if tt.wantErr {
 				require.Error(t, err)
 				require.False(t, mined)
@@ -249,6 +275,12 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, mined)
 			require.True(t, stored, "the fetched subtree is stored as FileTypeSubtreeToCheck")
+
+			if tt.offByOneCount {
+				require.Zero(t, httpmock.GetCallCountInfo()[fmt.Sprintf("GET %s/subtree/%s", goodURL, subtreeHash)], "an honest list is not dropped and fetched again over a wrong count")
+
+				return
+			}
 			if tt.cachedRepeated {
 				require.Equal(t, 1, cacheBypassRequests, "the only peer is retried past the cache")
 			}
@@ -459,6 +491,8 @@ func TestSubtreeNodeCount(t *testing.T) {
 		{txCount: 9, subtrees: 3, index: 1, want: 4},
 		{txCount: 2, subtrees: 3, index: 0, wantErr: true},
 		{txCount: 9, subtrees: 3, index: 3, wantErr: true},
+		{txCount: 0, subtrees: 1, index: 0, wantErr: true},
+		{txCount: math.MaxUint64, subtrees: 2, index: 0, wantErr: true},
 	} {
 		got, err := subtreeNodeCount(tt.txCount, tt.subtrees, tt.index)
 		if tt.wantErr {

@@ -51,8 +51,27 @@ const setMinedFixtureCheckpoint = 1000
 
 var setMinedFixtureCount atomic.Uint64
 
-func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixture {
+// setMinedFixtureOption changes how newSetMinedFixture stores its block.
+type setMinedFixtureOption func(*setMinedFixtureOptions)
+
+type setMinedFixtureOptions struct {
+	// storedTxCount, when set, is the transaction count the block is stored with instead of its own.
+	storedTxCount *uint64
+}
+
+// withStoredTxCount stores the block with txCount as its transaction count, which nothing binds to
+// the header, as a peer that declared a wrong count leaves it.
+func withStoredTxCount(txCount uint64) setMinedFixtureOption {
+	return func(o *setMinedFixtureOptions) { o.storedTxCount = &txCount }
+}
+
+func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMinedFixtureOption) *setMinedFixture {
 	tb.Helper()
+
+	var fixtureOpts setMinedFixtureOptions
+	for _, opt := range opts {
+		opt(&fixtureOpts)
+	}
 
 	initPrometheusMetrics()
 
@@ -195,8 +214,13 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int) *setMinedFixt
 		hdr.Nonce++
 	}
 
+	txCount := uint64(subtree.Length()) //nolint:gosec
+	if fixtureOpts.storedTxCount != nil {
+		txCount = *fixtureOpts.storedTxCount
+	}
+
 	block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{subtree.RootHash()},
-		uint64(subtree.Length()), uint64(coinbaseTx.Size()), blockHeight, 0) //nolint:gosec
+		txCount, uint64(coinbaseTx.Size()), blockHeight, 0) //nolint:gosec
 	require.NoError(tb, err)
 
 	require.NoError(tb, blockchainClient.SetBlockMinedSet(ctx, tSettings.ChainCfgParams.GenesisHash, 0))
