@@ -48,11 +48,16 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 // rewriteSubtreeLaneBitmaps writes the lane bitmaps file of the subtree at index i of block, whose
 // file is missing or unreadable, from the positions of the subtree's records, read as subtree
 // validation reads an existing record's (fillLanePosition). The block is stored, so the subtree's
-// other files are kept: they are the block's own data.
+// other files are kept: they are the block's own data. The subtree is read from its validated file,
+// or from its to-check file when there is none, as the block's own loader does.
 func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *model.Block, i int) (lane.LaneBitmaps, error) {
 	hash := block.Subtrees[i]
 
 	reader, err := u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	if err != nil && errors.Is(err, errors.ErrNotFound) {
+		reader, err = u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck)
+	}
+
 	if err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] reading subtree %d (%s) to write its lane bitmaps", block.Hash().String(), i, hash.String(), err)
 	}

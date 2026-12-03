@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/p2p"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -68,9 +69,13 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		// FileTypeSubtree, on a block whose every transaction has a record.
 		validatedPadded bool
 		cachedRepeated  bool
-		wantErr         bool
+		// lanes runs the mined step at lane migration shadow, which writes the lane bitmaps file
+		// again from the fetched list.
+		lanes   bool
+		wantErr bool
 	}{
 		{name: "fetched from a peer and used", peers: []*p2p.PeerInfo{good}},
+		{name: "at lane migration shadow a fetched list is used for the lane bitmaps", peers: []*p2p.PeerInfo{good}, lanes: true},
 		{name: "a body with the wrong hash is refused and the next peer asked", peers: []*p2p.PeerInfo{bad, good}},
 		{name: "a legacy peer is passed over", peers: []*p2p.PeerInfo{legacy, good}},
 		{name: "only a body with the wrong hash leaves the block unmarked", peers: []*p2p.PeerInfo{bad}, wantErr: true},
@@ -97,6 +102,10 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			f := newSetMinedFixture(t, 10, unspendable)
 			subtreeHash := f.subtree.RootHash()
+
+			if tt.lanes {
+				f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
 
 			subtreeData, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 			require.NoError(t, err)
