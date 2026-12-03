@@ -147,6 +147,10 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 	_, err := NewDataFromLaneMetaBytes(dup, &got)
 	require.Error(t, err, "a parent listed twice")
 
+	_, err = LaneMetaBytesView(dup)
+	require.NoError(t, err, "the view does not look for a parent listed twice")
+	require.Error(t, CheckLaneMetaBytes(dup), "CheckLaneMetaBytes does")
+
 	// The parent count promises one parent and the buffer ends there.
 	cut := laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpoints(), nil)
 	cut = append(cut[:laneMetaHeader], 1, 0, 0, 0)
@@ -467,4 +471,52 @@ func FuzzOwnCacheBytesView(f *testing.F) {
 		var back Data
 		require.NoError(t, NewMetaDataFromBytes(legacy, &back))
 	})
+}
+
+// CheckLaneMetaBytes finds a parent listed twice among few parents and among many, and allocates
+// nothing for a few, since strict lane input runs it on every txmeta entry.
+func TestCheckLaneMetaBytes(t *testing.T) {
+	entry := func(parents int, dupAt int) []byte {
+		hashes := make([]chainhash.Hash, parents)
+		vouts := make([]uint32, 0, 2*parents)
+		positions := make([]uint64, parents)
+
+		for i := range hashes {
+			hashes[i] = chainhash.Hash{byte(i), byte(i >> 8), 0xcc}
+			vouts = append(vouts, 1, 0)
+			positions[i] = lane.Pack(1, uint64(i)+2) //nolint:gosec // i counts up from 0
+		}
+
+		if dupAt > 0 {
+			hashes[dupAt] = hashes[0]
+		}
+
+		return laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpointsFromPacked(hashes, vouts), positions)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		parents int
+		dupAt   int
+		wantErr bool
+	}{
+		{name: "two parents", parents: 2},
+		{name: "two parents, one twice", parents: 2, dupAt: 1, wantErr: true},
+		{name: "forty parents", parents: 40},
+		{name: "forty parents, the last repeats the first", parents: 40, dupAt: 39, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckLaneMetaBytes(entry(tc.parents, tc.dupAt))
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	few := entry(2, 0)
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = CheckLaneMetaBytes(few) }))
+
+	require.Error(t, CheckLaneMetaBytes(few[:len(few)-lane.PositionSize]), "an entry the view refuses, here one parent position short")
 }

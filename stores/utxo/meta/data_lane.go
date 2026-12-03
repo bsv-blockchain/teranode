@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -206,6 +207,45 @@ func LaneMetaBytesView(b []byte) ([]byte, error) {
 	}
 
 	return b[2+lane.PositionSize : off : off], nil
+}
+
+// CheckLaneMetaBytes is LaneMetaBytesView plus the one check of NewDataFromLaneMetaBytes the view
+// leaves out, that no parent is listed twice. It compares the parent hashes in place, so it
+// allocates nothing for up to 16 parents.
+func CheckLaneMetaBytes(b []byte) error {
+	if _, err := LaneMetaBytesView(b); err != nil {
+		return err
+	}
+
+	parents := int(binary.LittleEndian.Uint32(b[laneMetaHeader:]))
+	hashes := b[laneMetaHeader+4 : laneMetaHeader+4+parents*chainhash.HashSize]
+
+	hashAt := func(i int) []byte { return hashes[i*chainhash.HashSize : (i+1)*chainhash.HashSize] }
+
+	if parents <= 16 {
+		for i := 1; i < parents; i++ {
+			for j := 0; j < i; j++ {
+				if bytes.Equal(hashAt(i), hashAt(j)) {
+					return errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+				}
+			}
+		}
+
+		return nil
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, parents)
+
+	for i := 0; i < parents; i++ {
+		h := chainhash.Hash(hashAt(i))
+		if _, ok := seen[h]; ok {
+			return errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+		}
+
+		seen[h] = struct{}{}
+	}
+
+	return nil
 }
 
 // The txmeta cache form. The cache keeps MetaBytes, and at utxostore_laneMigration shadow the

@@ -111,13 +111,10 @@ func LaneMetaContent(content []byte) ([]byte, error) {
 	return legacy, nil
 }
 
-// CheckLaneContent fully decodes a WireActionADDLane entry (meta.NewDataFromLaneMetaBytes), which
-// beyond the checks of LaneMetaContent also refuses a parent listed twice. Strict lane input runs
-// it on every entry; it allocates, which the non-strict path avoids.
+// CheckLaneContent checks a WireActionADDLane entry as meta.CheckLaneMetaBytes does: the checks of
+// LaneMetaContent, and that no parent is listed twice. Strict lane input runs it on every entry.
 func CheckLaneContent(content []byte) error {
-	var d meta.Data
-
-	if _, err := meta.NewDataFromLaneMetaBytes(content, &d); err != nil {
+	if err := meta.CheckLaneMetaBytes(content); err != nil {
 		prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode).Inc()
 		return err
 	}

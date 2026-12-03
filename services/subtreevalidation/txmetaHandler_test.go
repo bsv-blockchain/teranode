@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/kafka/kafkatest"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -704,6 +705,91 @@ func TestServer_txmetaHandler_LaneEntries(t *testing.T) {
 		require.NoError(t, server.txmetaHandler(context.Background(), v1LaneMessage(chainhash.Hash{1}, legacy)))
 		mCache.AssertNotCalled(t, "SetCacheMultiSequential", mock.Anything, mock.Anything)
 	})
+
+	// Under strict lane input a message with a plain, an own-only, a valid lane, a lane listing one
+	// parent twice and a malformed lane entry caches only the valid lane entry. The cache itself is
+	// not strict here, so what it holds is what the handler let through.
+	t.Run("strict lane input", func(t *testing.T) {
+		laned := &meta.Data{TxInpoints: inpoints, Fee: 1, SizeInBytes: 2, LanePosition: lane.Pack(3, 77)}
+
+		laneContent, err := laned.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2)})
+		require.NoError(t, err)
+
+		ownCached, err := d.CacheBytes()
+		require.NoError(t, err)
+
+		// The encoder refuses a parent listed twice, so the entry is built with two parents and
+		// the second hash overwritten by the first.
+		first, second := chainhash.Hash{6}, chainhash.Hash{7}
+		dup := &meta.Data{TxInpoints: subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{first, second}, []uint32{1, 0, 1, 1}), Fee: 5, SizeInBytes: 6, LanePosition: lane.Pack(3, 78)}
+
+		dupContent, err := dup.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2), lane.Pack(9, 3)})
+		require.NoError(t, err)
+
+		copy(dupContent[bytes.Index(dupContent, second[:]):], first[:])
+
+		shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+
+		strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+		strict.UtxoStore.SetLaneConversionFinished(true)
+
+		plainKey, ownKey, laneKey, badKey, dupKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}, chainhash.Hash{5}
+
+		// cached is the fee and own position the cache should hold per key; a key not listed is absent.
+		type cached struct {
+			fee      uint64
+			position uint64
+		}
+
+		for _, tc := range []struct {
+			name     string
+			settings *settings.Settings
+			want     map[chainhash.Hash]cached
+			logs     string
+		}{
+			{name: "off", settings: &settings.Settings{}, logs: "Debugf", want: map[chainhash.Hash]cached{plainKey: {fee: 423}, ownKey: {fee: 423}, laneKey: {fee: 1}, dupKey: {fee: 5}}},
+			{name: "shadow", settings: shadow, logs: "Debugf", want: map[chainhash.Hash]cached{plainKey: {fee: 423}, ownKey: {fee: 423, position: lane.Pack(9, 1)}, laneKey: {fee: 1, position: lane.Pack(3, 77)}, dupKey: {fee: 5, position: lane.Pack(3, 78)}}},
+			{name: "strict", settings: strict, logs: "Errorf", want: map[chainhash.Hash]cached{laneKey: {fee: 1, position: lane.Pack(3, 77)}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cacheSettings := test.CreateBaseTestSettings(t)
+				cacheSettings.UtxoStore.LaneMigration = tc.settings.UtxoStore.LaneMigration
+
+				store, err := txmetacache.NewTxMetaCache(t.Context(), cacheSettings, ulogger.TestLogger{}, &utxo.MockUtxostore{}, txmetacache.Unallocated, 64)
+				require.NoError(t, err)
+
+				cache := store.(*txmetacache.TxMetaCache)
+
+				mLogger := &mockLogger{}
+				mLogger.On(tc.logs, mock.Anything, mock.Anything).Return()
+
+				server := &Server{logger: mLogger, utxoStore: cache, settings: tc.settings}
+
+				msg := txmetaMessage(false,
+					txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
+					txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
+					txmetaEntry{hash: laneKey, action: txmetacache.WireActionADDLane, content: laneContent},
+					txmetaEntry{hash: dupKey, action: txmetacache.WireActionADDLane, content: dupContent},
+					txmetaEntry{hash: badKey, action: txmetacache.WireActionADDLane, content: legacy},
+				)
+
+				require.NoError(t, server.txmetaHandler(t.Context(), msg))
+				mLogger.AssertExpectations(t)
+
+				for _, key := range []chainhash.Hash{plainKey, ownKey, laneKey, dupKey, badKey} {
+					got, found := cache.GetMetaCached(t.Context(), key)
+
+					want, ok := tc.want[key]
+					require.Equal(t, ok, found, "key %s", key)
+
+					if ok {
+						require.Equal(t, want.fee, got.Fee, "key %s", key)
+						require.Equal(t, want.position, got.LanePosition, "key %s", key)
+					}
+				}
+			})
+		}
+	})
 }
 
 // txmetaEntry is one entry of a txmeta message built by txmetaMessage.
@@ -870,97 +956,6 @@ func TestServer_txmetaHandler_LaneEntriesKeepTheirPlace(t *testing.T) {
 			require.InDelta(t, lanes+1, laneTxMetaReceivedCount(t, "lane"), 0, "the malformed lane entry still counts as lane")
 			require.InDelta(t, plain+tc.legacy, laneTxMetaReceivedCount(t, "legacy"), 0, "a plain entry counts only at shadow")
 			require.InDelta(t, errs+1, testutil.ToFloat64(prometheusSubtreeValidationSetTXMetaCacheKafkaErrors), 0)
-		})
-	}
-}
-
-// With strict lane input a message holding a plain, an own-only, a valid lane and a malformed lane
-// entry caches only the valid lane entry, with its own position; otherwise the three valid kinds
-// are cached as before.
-func TestServer_txmetaHandler_StrictLaneInput(t *testing.T) {
-	tx := bt.NewTx()
-	in := &bt.Input{}
-	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{5}))
-	tx.Inputs = append(tx.Inputs, in)
-
-	inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
-	require.NoError(t, err)
-
-	own := &meta.Data{TxInpoints: inpoints, Fee: 423, SizeInBytes: 250, LanePosition: lane.Pack(9, 1)}
-
-	legacy, err := own.MetaBytes()
-	require.NoError(t, err)
-
-	ownCached, err := own.CacheBytes()
-	require.NoError(t, err)
-
-	laned := &meta.Data{TxInpoints: inpoints, Fee: 1, SizeInBytes: 2, LanePosition: lane.Pack(3, 77)}
-
-	laneContent, err := laned.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2)})
-	require.NoError(t, err)
-
-	lanedLegacy, err := laned.MetaBytes()
-	require.NoError(t, err)
-
-	lanedCached, err := laned.CacheBytes()
-	require.NoError(t, err)
-
-	// A lane entry listing one parent twice: the view accepts it, the full decoder does not.
-	// The encoder refuses it, so it is built with two parents and the second overwritten.
-	first, second := chainhash.Hash{6}, chainhash.Hash{7}
-	dup := &meta.Data{TxInpoints: subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{first, second}, []uint32{1, 0, 1, 1}), Fee: 5, SizeInBytes: 6, LanePosition: lane.Pack(3, 78)}
-
-	dupContent, err := dup.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2), lane.Pack(9, 3)})
-	require.NoError(t, err)
-
-	dupLegacy, err := dup.MetaBytes()
-	require.NoError(t, err)
-
-	dupCached, err := dup.CacheBytes()
-	require.NoError(t, err)
-
-	for _, b := range [][]byte{dupContent, dupLegacy, dupCached} {
-		copy(b[bytes.Index(b, second[:]):], first[:])
-	}
-
-	shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
-
-	strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
-	strict.UtxoStore.SetLaneConversionFinished(true)
-
-	plainKey, ownKey, laneKey, badKey, dupKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}, chainhash.Hash{5}
-
-	for _, tc := range []struct {
-		name     string
-		settings *settings.Settings
-		keys     [][]byte
-		values   [][]byte
-		logs     string
-	}{
-		{name: "off", settings: &settings.Settings{}, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:], dupKey[:]}, values: [][]byte{legacy, legacy, lanedLegacy, dupLegacy}, logs: "Debugf"},
-		{name: "shadow", settings: shadow, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:], dupKey[:]}, values: [][]byte{legacy, ownCached, lanedCached, dupCached}, logs: "Debugf"},
-		{name: "strict", settings: strict, keys: [][]byte{laneKey[:]}, values: [][]byte{lanedCached}, logs: "Errorf"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mCache := &mockCache{}
-			mCache.On("SetCacheMultiSequential", tc.keys, tc.values).Return(nil)
-
-			mLogger := &mockLogger{}
-			mLogger.On(tc.logs, mock.Anything, mock.Anything).Return()
-
-			server := &Server{logger: mLogger, utxoStore: mCache, settings: tc.settings}
-
-			msg := txmetaMessage(false,
-				txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
-				txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
-				txmetaEntry{hash: laneKey, action: txmetacache.WireActionADDLane, content: laneContent},
-				txmetaEntry{hash: dupKey, action: txmetacache.WireActionADDLane, content: dupContent},
-				txmetaEntry{hash: badKey, action: txmetacache.WireActionADDLane, content: legacy},
-			)
-
-			require.NoError(t, server.txmetaHandler(context.Background(), msg))
-			mCache.AssertExpectations(t)
-			mLogger.AssertExpectations(t)
 		})
 	}
 }

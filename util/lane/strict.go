@@ -9,8 +9,8 @@ import (
 )
 
 // Strict lane input (settings.UtxoStoreSettings.LaneStrict): at rows and lanes, and at shadow once
-// the historical conversion has finished, input that lacks a required lane position is refused
-// before it reaches the txmeta cache, a store read or anything downstream, and never repaired.
+// the historical conversion has finished, input that lacks a required lane position is refused,
+// never repaired.
 // CountStrictRefusal counts each refusal by where it happened and why.
 
 // Where strict input was refused: the boundary label.
@@ -97,7 +97,7 @@ func CountStrictRefusal(service, boundary, reason string, n int) {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing). Each refusal is also logged at error level; nothing from a refused input reaches the cache or anything downstream",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing). The txmeta consumers also log one error line per message; at the other boundaries the refusal is an error returned to the caller",
 		}, []string{"service", "boundary", "reason"})
 	})
 
