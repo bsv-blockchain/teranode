@@ -31,13 +31,13 @@ import (
 // created below the cap height, and is dropped as capped. After the tip falls, a record created at or
 // above the cap height can lie below the cap grant too: one from an older grant recorded at or above
 // it, or one taken while the tip stood above the cap and then fell back, which no row records. A lane
-// with fewer grants caps nothing, and every positioned record of a lane with no grant at all is
-// capped. The window starts at the earliest CapGrant.HandedAt (Aerospike) or the
+// with fewer grants caps nothing, and every positioned record of a lane with no grant at all, or only
+// a seed's grant (lane.SeedHolderPrefix), is capped. The window starts at the earliest CapGrant.HandedAt (Aerospike) or the
 // lowest CapGrant.Height (utxoset) over the lanes returned, but no earlier than the time the
 // blockchain database recorded the cap block, or the cap height. A grant is used until it is used
 // up, so a lane's grants can be weeks old; the floor keeps such a lane from pulling the window back
 // to them. A sampled transaction of today's pool the window did not read counts as no position when
-// it has none; as capped when its lane has no grant, its position is below the lane's cap grant, or,
+// it has none; as capped when its lane has no grant other than a seed's, its position is below the lane's cap grant, or,
 // with a cap height above 0, it was created before the cap block; and as not read otherwise.
 
 const (
@@ -62,7 +62,7 @@ var laneRestartViewWait = 10 * time.Minute
 const (
 	laneRunDone        = "done"
 	laneRunUnsupported = "unsupported"
-	// laneRunNoGrant: no lane has a grant, so there is no window to read.
+	// laneRunNoGrant: no lane has a grant other than a seed's, so there is no window to read.
 	laneRunNoGrant = "no_qualifying_grant"
 	// laneRunNotReady: the lane index did not reach the target in time, so nothing was read.
 	laneRunNotReady  = "not_ready"
@@ -91,10 +91,11 @@ const (
 	laneRecMissing = "missing"
 	// laneRecNotMaster: an Aerospike pagination record.
 	laneRecNotMaster = "not_master"
-	// laneRecCoinbase: a coinbase no row takes, which the window never keeps. In Phase 1 a coinbase
-	// takes an ordinary leased position after its block's rows are committed, so no row lists it;
-	// the reserved coinbase lane is Phase 2. A coinbase a row does take is judged as mined like any
-	// other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
+	// laneRecCoinbase: a coinbase no row takes, which the window never keeps: one stored before
+	// coinbases took the coinbase lane, with an ordinary leased position the mined step does not
+	// list, or one in the coinbase lane whose block's row is not loaded. A coinbase a row does take,
+	// as its block's mined step normally writes for one in the coinbase lane, is judged as mined like
+	// any other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
 	laneRecCoinbase = "coinbase"
 )
 
