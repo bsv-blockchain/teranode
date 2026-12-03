@@ -5,18 +5,34 @@
 #
 # Usage: mirror-ci-images.sh <dest-prefix> [image...]
 #   e.g. mirror-ci-images.sh ghcr.io/bsv-blockchain/teranode-ci-mirror postgres:17-alpine
+#        mirror-ci-images.sh --packages   print the mirror's package names, comma-separated
+# CI_IMAGES_LIST names another list file, for the self-test.
 # Needs skopeo, logged in to the destination (and to Docker Hub, to pull as an account).
 set -euo pipefail
 set -f # an image argument is a name, never a glob
 
+list=${CI_IMAGES_LIST:-"$(dirname "$0")/../ci-images.txt"}
+listed() { grep -vE '^[[:space:]]*(#|$)' "$list" || true; }
+
+# The cleanup job passes these names to its cleanup action, which cleans the repository's own
+# package when given none. So an empty list is an error here, not an empty answer.
+if [[ "${1:-}" == --packages ]]; then
+	names=$(listed | sed -E 's/:[^:]*$//; s#^#teranode-ci-mirror/#' | sort -u | paste -sd, -)
+	if [[ -z "$names" ]]; then
+		echo "::error::no images listed in $list, so no mirror package to clean" >&2
+		exit 1
+	fi
+	echo "$names"
+	exit 0
+fi
+
 dest_prefix=${1:?usage: mirror-ci-images.sh <dest-prefix> [image...]}
 shift
 
-list="$(dirname "$0")/../ci-images.txt"
 images=()
 while IFS= read -r line; do
 	images+=("$line")
-done < <(grep -vE '^[[:space:]]*(#|$)' "$list")
+done < <(listed)
 images+=("$@")
 
 failed=0

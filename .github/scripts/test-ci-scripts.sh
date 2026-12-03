@@ -188,7 +188,8 @@ for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.c
 done
 
 # mirror-ci-images.sh drives skopeo. The stub serves "manifest of <image>" for a Docker Hub
-# source and stores what a copy writes. A copy keeps the manifest, and so its digest, only from
+# source and stores what a copy writes; like skopeo, without --raw inspect prints a description
+# rather than the manifest. A copy keeps the manifest, and so its digest, only from
 # docker.io/<name>@<that manifest's digest> with --all and --preserve-digests; FAKE_CORRUPT
 # names an image whose copy comes out different, FAKE_UNREADABLE one whose source cannot be read,
 # and FAKE_LOST one whose copy cannot be read back.
@@ -200,6 +201,10 @@ ref=${!#}
 stored() { local r=${1#docker://}; printf '%s/%s' "$FAKE_REGISTRY" "${r//[\/:@]/_}"; }
 case "$cmd" in
 inspect)
+  if [[ " $* " != *" --raw "* ]]; then
+    printf '{"Name": "%s", "Digest": "not the manifest"}\n' "${ref#docker://}"
+    exit 0
+  fi
   case "$ref" in
   docker://docker.io/*)
     [[ -z "${FAKE_UNREADABLE:-}" || "$ref" != "docker://docker.io/$FAKE_UNREADABLE" ]] || exit 1
@@ -244,5 +249,17 @@ mirror_case "an image name with no tag" 1 "not a Docker Hub image name with a ta
 FAKE_LOST=postgres:16 mirror_case "a copy that cannot be read back" 1 "cannot read mirror.test/ci/postgres:16 after copying"
 if grep -q '^testcontainers/ryuk:' "$tmp/out"; then got=0; else got=1; fi
 report "mirror-ci-images: images after one that cannot be read back are still copied" 0 "$got"
+
+# --packages names the cleanup job's packages, and refuses an empty list: the cleanup action
+# given no package would clean this repository's own.
+printf '# a comment\npostgres:16\n\npostgres:16-alpine\naerospike/aerospike-server:8.1\n' >"$tmp/list"
+got=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh" --packages 2>/dev/null) || got="exit $?"
+if [ "$got" = "teranode-ci-mirror/aerospike/aerospike-server,teranode-ci-mirror/postgres" ]; then got=0; else got="1 ($got)"; fi
+report "mirror-ci-images: --packages names each package once" 0 "$got"
+printf '# only a comment\n\n' >"$tmp/list"
+got=0
+out=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh" --packages 2>/dev/null) || got=1
+[ -z "$out" ] || got="$got, but it printed \"$out\""
+report "mirror-ci-images: --packages on a list with no image" 1 "$got"
 
 exit "$fails"
