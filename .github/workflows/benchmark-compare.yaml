@@ -24,29 +24,42 @@ jobs:
         # benchmarks, anchored, and each list is written once. The group's -rest part keeps
         # the group's filter and skips those lists, so a benchmark that matches the filter
         # and no list, a new one included, runs there. The seconds above each part are the
-        # time its benchmarks took in the run step, worst of four runs on 2026-12-02.
+        # time its benchmarks took in the run step: the worst of twelve runs on 2026-12-03, or
+        # of four on 2026-12-02 for the subtreevalidation-sizing parts.
+        #
+        # A group without its own benchtime and count runs 6 samples a side at 300ms. benchstat
+        # needs 4 samples a side before any difference can reach p < 0.05. At 3, the old
+        # default, its smallest p is 0.1, so those rows could never be flagged. 6 samples at
+        # 300ms took a fifth to two fifths less time than 3 at 1s did, since much of a sample
+        # is setup that costs the same at any benchtime. On 2026-12-03, 12 same-code runs of
+        # each part, at the settings below, flagged no regression, and benchmarks given 20%
+        # extra work were flagged in 39 of 44 rows, against 0 of 42 at the old default. A
+        # benchmark whose op takes longer than 300ms runs one op a sample.
         include:
-          # 105 s
+          # 86 s
           - group: model-1
             packages: ./model
             bench_filter: &model_1 "^(BenchmarkBlock_ValidOrderAndBlessed_DiskVsMemory|BenchmarkMiningSolution_Stringify)$"
-          # 120 s
+          # 79 s
           - group: model-2
             packages: ./model
             bench_filter: &model_2 "^(BenchmarkBlockTxMap|BenchmarkTxMapPut_MemoryVsDisk)$"
-          # 110 s
+          # 84 s
           - group: model-3
             packages: ./model
             bench_filter: &model_3 "^(BenchmarkTxMapGetFrozen_MemoryVsDisk|BenchmarkDecodeSubtreeMeta)$"
-          # 121 s
+          # 83 s
           - group: model-rest
             packages: ./model
             bench_skip: [*model_1, *model_2, *model_3]
-          # 105 s
+          # 63 s
           - group: blockassembly-1
             packages: ./services/blockassembly
             bench_filter: &blockassembly_1 "^(BenchmarkUnminedReloadSort|BenchmarkBuildSubtreeMeta)$"
-          # 111 s
+            # Skips stable-single-threaded, which times the test file's reference sort, not
+            # production code, at 6.2 s an op: 75 s of this job at 6 samples a side.
+            bench_skip: ["^BenchmarkUnminedReloadSort$/^stable-single-threaded$"]
+          # 53 s
           - group: blockassembly-rest
             packages: ./services/blockassembly
             bench_skip: [*blockassembly_1]
@@ -73,22 +86,44 @@ jobs:
             # that reruns it at N=2 would report half its time. 1x runs it once a sample.
             benchtime: 1x
             count: 6
-          - group: blockvalidation
+          # 136 s
+          - group: blockvalidation-1
             packages: ./services/blockvalidation
-          # 113 s
+            bench_filter: &blockvalidation_1 "^(BenchmarkCatchupSubtreeDataPrefetch)$"
+            # Too noisy to gate on. Each op takes 0.5 to 3 s over 200 to 550 MiB of fixtures, so a
+            # sample is one op, and one cell's samples of the same code differ up to tenfold. At 6
+            # samples a side it flagged a regression in 2 of 12 same-code runs and took up to 257 s.
+            # At 3 its rows stay in the report and cannot be flagged.
+            count: 3
+          # 52 s
+          - group: blockvalidation-2
+            packages: ./services/blockvalidation
+            bench_filter: &blockvalidation_2 "^(BenchmarkCatchupSubtreeDataPrefetchLatency)$"
+            # Skips the latency=200ms cell. 26.4 s of its 26.7 s op is injected sleep, so only
+            # a ninefold change in the code it runs would cross the 10% threshold, and at 6
+            # samples a side it alone took 5 minutes. The 0s and 20ms cells still run.
+            bench_skip: ["^BenchmarkCatchupSubtreeDataPrefetchLatency$/^latency=200ms$"]
+          # 117 s
+          - group: blockvalidation-rest
+            packages: ./services/blockvalidation
+            bench_skip: [*blockvalidation_1, *blockvalidation_2]
+          # 71 s
           - group: subtreevalidation-buffer-1
             packages: ./services/subtreevalidation
             bench_filter: &subtreevalidation_buffer_1 "^(Benchmark_BufferPoolAllocation|Benchmark_SubtreeDataDeserializationWithBufferSizes|Benchmark_PooledVsNonPooled)$"
-          # 97 s
+          # 69 s
           - group: subtreevalidation-buffer-rest
             packages: ./services/subtreevalidation
             bench_filter: "Benchmark_Buffer|Benchmark_Subtree|Benchmark_Pool|Benchmark_Memory"
             bench_skip: [*subtreevalidation_buffer_1]
-          # 101 s
+          # 117 s
           - group: subtreevalidation-cache-1
             packages: ./services/subtreevalidation
-            bench_filter: &subtreevalidation_cache_1 "^(BenchmarkProcessTxMetaUsingCache_VariableConcurrency|BenchmarkProcessTxMetaUsingCache_AllMisses|Benchmark_prepareTxsPerLevelOrdered)$"
-          # 106 s
+            bench_filter: &subtreevalidation_cache_1 "^(BenchmarkProcessTxMetaUsingCache_VariableConcurrency)$"
+            # Its 4 and 8 goroutine cells drift between two runs of the same code. At 300ms, 3 of
+            # 12 same-code runs flagged one of them by 13 to 18%; at 1s, none of 12 moved over 6%.
+            benchtime: 1s
+          # 98 s
           - group: subtreevalidation-cache-rest
             packages: ./services/subtreevalidation
             bench_filter: "BenchmarkProcessTxMeta|Benchmark_prepareTxs"
@@ -97,9 +132,7 @@ jobs:
           - group: subtreevalidation-sizing-1
             packages: ./services/subtreevalidation
             bench_filter: &subtreevalidation_sizing_1 "^(BenchmarkBlockSizeScaling)$"
-            # Each op takes 2µs to 2ms, so 100ms still runs 50 or more iterations of it. benchstat
-            # needs 4 samples a side to call any difference at p < 0.05 and 6 for a confidence
-            # interval; at the default count of 3 it reports every change as "~".
+            # Each op takes 2µs to 2ms, so 100ms still runs 50 or more iterations of it.
             benchtime: 100ms
             count: 6
           # 62 s
@@ -239,7 +272,7 @@ jobs:
               # go test -c writes no binary for a package without test files.
               [ -x "$bin" ] || continue
               (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.skip="$BENCH_SKIP" -test.benchmem \
-                -test.benchtime=${{ matrix.benchtime || '1s' }} -test.short -test.timeout=25m \
+                -test.benchtime=${{ matrix.benchtime || '300ms' }} -test.short -test.timeout=25m \
                 -test.count=1 -test.run='^$') | tee -a "$3"
               # The pipeline's status is tee's, so read the binary's own. A PR-side failure
               # fails the job. A base-side one only warns: the base is main, and a PR that
@@ -255,7 +288,7 @@ jobs:
             done
           }
 
-          for round in $(seq ${{ matrix.count || 3 }}); do
+          for round in $(seq ${{ matrix.count || 6 }}); do
             echo "::group::round $round"
             run_side pr . "pr-${{ matrix.group }}.txt"
             run_side main main "main-${{ matrix.group }}.txt"
