@@ -43,7 +43,11 @@ for image in "${images[@]}"; do
 		continue
 	fi
 
-	copied="sha256:$(skopeo inspect --retry-times 3 --raw "$dst" | sha256sum | cut -d' ' -f1)"
+	if ! copied="sha256:$(skopeo inspect --retry-times 3 --raw "$dst" | sha256sum | cut -d' ' -f1)"; then
+		echo "::error::cannot read $dest_prefix/$image after copying"
+		failed=1
+		continue
+	fi
 	if [[ "$copied" != "$digest" ]]; then
 		echo "::error::$dest_prefix/$image has digest $copied, Docker Hub has $digest"
 		failed=1

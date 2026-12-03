@@ -190,7 +190,8 @@ done
 # mirror-ci-images.sh drives skopeo. The stub serves "manifest of <image>" for a Docker Hub
 # source and stores what a copy writes. A copy keeps the manifest, and so its digest, only from
 # docker.io/<name>@<that manifest's digest> with --all and --preserve-digests; FAKE_CORRUPT
-# names an image whose copy comes out different, and FAKE_UNREADABLE one whose source cannot be read.
+# names an image whose copy comes out different, FAKE_UNREADABLE one whose source cannot be read,
+# and FAKE_LOST one whose copy cannot be read back.
 cat >"$tmp/fakebin/skopeo" <<'EOF'
 #!/usr/bin/env bash
 cmd=$1
@@ -204,7 +205,10 @@ inspect)
     [[ -z "${FAKE_UNREADABLE:-}" || "$ref" != "docker://docker.io/$FAKE_UNREADABLE" ]] || exit 1
     printf 'manifest of %s\n' "${ref#docker://docker.io/}"
     ;;
-  *) cat "$(stored "$ref")" ;;
+  *)
+    [[ -z "${FAKE_LOST:-}" || "$ref" != "docker://$FAKE_PREFIX/$FAKE_LOST" ]] || exit 1
+    cat "$(stored "$ref")"
+    ;;
   esac
   ;;
 copy)
@@ -237,5 +241,8 @@ report "mirror-ci-images: one digest line per listed image and per extra one" 0 
 FAKE_CORRUPT=postgres:16 mirror_case "a copy whose digest differs from Docker Hub's" 1 "mirror.test/ci/postgres:16 has digest"
 FAKE_UNREADABLE=postgres:16 mirror_case "an image Docker Hub will not serve" 1 "cannot read postgres:16 on Docker Hub"
 mirror_case "an image name with no tag" 1 "not a Docker Hub image name with a tag: postgres" postgres
+FAKE_LOST=postgres:16 mirror_case "a copy that cannot be read back" 1 "cannot read mirror.test/ci/postgres:16 after copying"
+if grep -q '^testcontainers/ryuk:' "$tmp/out"; then got=0; else got=1; fi
+report "mirror-ci-images: images after one that cannot be read back are still copied" 0 "$got"
 
 exit "$fails"
