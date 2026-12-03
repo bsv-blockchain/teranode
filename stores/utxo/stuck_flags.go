@@ -589,8 +589,9 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 	return retry, len(parents)
 }
 
-// RefusedSpendCheckTimeout bounds one RefusedSpendCheck.Check, so a check that waits on a lock
-// another process holds gives up, and the spend keeps its own error.
+// RefusedSpendCheckTimeout is the deadline of one RefusedSpendCheck.Check's context. A store call
+// that honours its context (SQL, waiting on a row lock another process holds) stops at it, and the
+// check stops between parents; an Aerospike call runs to its own policy timeout.
 const RefusedSpendCheckTimeout = 10 * time.Second
 
 // RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
