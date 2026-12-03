@@ -77,6 +77,21 @@ func registerClearStuckFlagsFlags(fs *flag.FlagSet) *clearStuckFlagsFlags {
 	}
 }
 
+// setStoreChainTip gives the store the chain's tip. The command opens the store without a blockchain
+// listener, so it starts at height 0, and the SQL store's clear recomputes a delete-at height from it.
+func setStoreChainTip(ctx context.Context, chain blockchain.ClientI, store utxostore.Store) error {
+	height, medianTime, err := chain.GetBestHeightAndTime(ctx)
+	if err != nil {
+		return errors.NewServiceError("failed to read the chain tip", err)
+	}
+
+	if err = store.SetBlockState(height, medianTime); err != nil {
+		return errors.NewStorageError("failed to set the UTXO store's chain tip", err)
+	}
+
+	return nil
+}
+
 // clearStuckFlagsExecute opens the blockchain client and the UTXO store and runs the command.
 func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings, f *clearStuckFlagsFlags, out io.Writer) func(args []string) error {
 	return func(args []string) error {
@@ -103,6 +118,10 @@ func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 
 			_ = store.Close(closeCtx)
 		}()
+
+		if err = setStoreChainTip(ctx, chain, store); err != nil {
+			return err
+		}
 
 		judge, err := clearStuckFlagsJudge(ctx, logger, tSettings, chain)
 		if err != nil {

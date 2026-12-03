@@ -140,6 +140,12 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{*block.CoinbaseTx.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, txIDs)
 
+	tip, _, err := chain.GetBestHeightAndTime(h.ctx)
+	require.NoError(t, err)
+	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
+	require.NoError(t, setStoreChainTip(h.ctx, chain, h.utxo))
+	require.Equal(t, tip, h.utxo.GetBlockHeight(), "the clear counts delete-at heights from the live tip")
+
 	judge, err := clearStuckFlagsJudge(h.ctx, ulogger.TestLogger{}, h.settings, chain)
 	require.NoError(t, err)
 	require.Equal(t, utxostore.StuckFlagBasisBlockIDs, judge.Basis())
