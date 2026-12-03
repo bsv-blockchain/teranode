@@ -243,8 +243,8 @@ func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request 
 			return metaBytes, true
 		}
 
-		// A parent that is not found is deterministic and fails at once; only a read error of the
-		// disk tx map can clear.
+		// Only a read error of the disk tx map can clear, so a build that hit none fails at once. A
+		// build that hit a read error is retried, even when what stopped it was a missing parent.
 		if !readErr || attempt == metaBuildRetries || request.Superseded() {
 			return nil, false
 		}
