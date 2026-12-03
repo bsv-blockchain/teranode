@@ -355,6 +355,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				store.state = &utxo.StuckFlagState{TxHash: parent, Records: []utxo.StuckFlagRecord{{Index: 0, Creating: true}}}
 
 				if tc.childOfRefused {
+					require.NoError(t, txs[1].PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+
 					txs[2] = bt.NewTx()
 					require.NoError(t, txs[2].From(txs[1].TxIDChainHash().String(), 0, "51", 1))
 				}
