@@ -18,7 +18,8 @@ import (
 // put it in our next block again. A row position no member returned is an over-claim: the pruner
 // could delete a parent too early. Each is counted and logged at error level, naming the block,
 // lane and positions, and nothing repairs it. The check never changes what the mined step decides:
-// today's mined_set rule stays in charge.
+// today's mined_set rule stays in charge. Rows with no mined write are not checked: those of a block
+// quick validation marks itself, and those the seeder inserts for historical blocks (cmd/seeder).
 
 // membershipMismatchWords is how a mismatch log line names what it counts, per kind.
 var membershipMismatchWords = map[string]string{
