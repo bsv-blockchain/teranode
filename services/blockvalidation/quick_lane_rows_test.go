@@ -638,7 +638,8 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	close(release)
 	require.LessOrEqual(t, calls.Load(), int32(quickLaneReadConcurrency), "the reads stop once one has failed")
 
-	// The failed read itself stops the reads, before any collector has received its failure.
+	// The reads that take the failed read's slot never reach the store, though no collector receives
+	// the failure. The other reads hold, so a ninth store call could only come from that slot.
 	var direct atomic.Int32
 
 	release = make(chan struct{})

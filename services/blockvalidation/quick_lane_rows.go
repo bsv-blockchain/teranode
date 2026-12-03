@@ -326,8 +326,10 @@ func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 // dispatchLaneReads starts one read per chunk of hashes, each once it holds a slot, and stops when
 // readCtx ends. Each read checks readCtx before the store call; a read that passed that check just
 // before the deadline can still reach the store, at most one per slot. A read that fails sets failed
-// before it frees its slot, and every read checks failed before the store call, so no chunk reaches
-// the store after a failure, whether or not the collector has received it yet.
+// before it frees its slot, and each read checks failed before the store call, so the read that
+// takes a failed read's slot never reaches the store, whether or not the collector has received the
+// failure yet. A read that passed that check while the failed read was still in the store can still
+// reach it, at most one per other slot.
 func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, notFoundIsNoRecord bool, results chan<- laneChunkRead) {
 	slots := u.quickLaneReadSlots()
 
