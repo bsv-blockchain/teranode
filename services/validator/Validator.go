@@ -877,7 +877,7 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 		if err == nil || (!locked && !creating) {
 			// The stores cap their error at ten failed inputs, so a refusal for a stuck flag can
 			// sit behind other failures; its parent is found from the spends instead.
-			if err != nil && v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
+			if v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
 				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
 			}
 
