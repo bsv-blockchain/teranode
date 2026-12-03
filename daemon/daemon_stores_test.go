@@ -393,6 +393,11 @@ func TestGetUtxoStoreClosesTheStoreWhenTheSourceFails(t *testing.T) {
 func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 	ctx := context.Background()
 
+	origWait := laneStrictReadWait
+	laneStrictReadWait = 50 * time.Millisecond
+
+	t.Cleanup(func() { laneStrictReadWait = origWait })
+
 	tests := []struct {
 		name       string
 		shadow     bool
@@ -403,10 +408,12 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		wantAsked  int
 		wantStrict bool
 		wantErr    bool
+		hang       bool
 	}{
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
+		{name: "shadow, no answer in time", shadow: true, hang: true, wantAsked: 1, wantErr: true},
 		{name: "shadow, no lane lease, conversion finished", shadow: true, noLease: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, no lane input", shadow: true, noLease: true, noInput: true, finished: true},
 		{name: "off", finished: true},
@@ -419,8 +426,14 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			})
 
 			asked := 0
-			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
+			laneConversionFinished = func(readCtx context.Context, _ *Stores, _ ulogger.Logger, _ *settings.Settings) (bool, error) {
 				asked++
+
+				if tt.hang {
+					<-readCtx.Done()
+
+					return false, readCtx.Err()
+				}
 
 				return tt.finished, tt.finishErr
 			}

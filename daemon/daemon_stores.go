@@ -154,6 +154,10 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 // its lane lease and first grant. A var so a test can shorten it.
 var laneFirstGrantWait = time.Minute
 
+// laneStrictReadWait bounds how long a process at utxostore_laneMigration shadow waits at start to
+// learn whether the historical lane conversion has finished. A var so a test can shorten it.
+var laneStrictReadWait = time.Minute
+
 // newMainUtxoStore opens the process's UTXO store. A var so a test can open one without a
 // blockchain service, which the factory's block height listener needs.
 var newMainUtxoStore = func(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (utxostore.Store, error) {
@@ -220,7 +224,11 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 // not start, because guessing lenient would let input without positions through after conversion.
 func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
 	if appSettings.UtxoStore.LaneMigration == settings.LaneMigrationShadow {
-		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
+		readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
+		finished, err := laneConversionFinished(readCtx, d, logger, appSettings)
+
+		cancel()
+
 		if err != nil {
 			return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", err)
 		}
