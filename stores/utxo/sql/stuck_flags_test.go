@@ -36,6 +36,7 @@ func TestStuckLockedFlag(t *testing.T) {
 			tests.StuckLockedFlagByLaneRow(t, ctx, store)
 			clearIsTheStoresUnlock(t, ctx, store)
 			clearJudgesUnderTheRowLock(t, ctx, store)
+			cleanClearTakesNoRowLock(t, ctx, store)
 		})
 	}
 }
@@ -147,6 +148,39 @@ func clearIsTheStoresUnlock(t *testing.T, ctx context.Context, store *Store) {
 // clearJudgesUnderTheRowLock: a conflict resolution that unlocks the row and takes it again while the
 // clear reads it waits for the clear, so its lock lands after the clear and stays. Postgres only: on
 // SQLite the clear holds the database's write lock and a second writer fails instead of waiting.
+// cleanClearTakesNoRowLock checks, on Postgres, that a transaction with no flag is answered without
+// the row lock, so its clear does not wait for a writer holding that lock. SQLite's shared cache can
+// block the read itself, so it is not run there.
+func cleanClearTakesNoRowLock(t *testing.T, ctx context.Context, store *Store) {
+	t.Helper()
+
+	if store.engine != "postgres" {
+		return
+	}
+
+	parent := newTwoOutputParent(t, 0x5e)
+	hash := *parent.TxIDChainHash()
+
+	_, err := store.Create(ctx, parent, 1000)
+	require.NoError(t, err)
+
+	holder, err := store.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback() }()
+
+	var id int
+	require.NoError(t, holder.QueryRowContext(ctx, "SELECT id FROM transactions WHERE hash = $1 FOR UPDATE", hash[:]).Scan(&id))
+
+	clearCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	res, err := utxo.CheckAndClearStuckFlags(clearCtx, store, utxo.BlockIDJudge{Chain: onChain{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err, "a clear of a row with no flag must not wait for its lock")
+	require.Empty(t, res.Cleared)
+	require.Empty(t, res.Refusal)
+}
+
 func clearJudgesUnderTheRowLock(t *testing.T, ctx context.Context, store *Store) {
 	t.Helper()
 
