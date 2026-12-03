@@ -166,5 +166,7 @@ hub_case "a registry with a port, and a dangling image" 0 $'localhost:5000/postg
 hub_case "an official Docker Hub image" 1 "$mirrored"$'\npostgres:16 sha256:ee'
 hub_case "a namespaced Docker Hub image" 1 "$mirrored"$'\naerospike/aerospike-server:8.1 sha256:ff'
 hub_case "an image built on the runner" 1 "$mirrored"$'\nteranode:latest <none>'
+hub_case "Docker Hub named by its registry host" 1 "$mirrored"$'\nregistry-1.docker.io/library/postgres:16 sha256:ab'
+hub_case "Docker Hub named by its web host" 1 "$mirrored"$'\nregistry.hub.docker.com/library/postgres:16 sha256:ac'
 
 exit "$fails"
