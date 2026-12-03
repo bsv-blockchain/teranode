@@ -853,8 +853,8 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 	// parent is mined) rather than needing distinct handling. The retry budget is
 	// shared and left as the existing validator_txlocked_maxRetries setting rather
 	// than a new one, since both cases need the same short tolerance for the same
-	// underlying race. Set maxRetries to 0 to disable and return the error immediately
-	// to the caller.
+	// underlying race. Set maxRetries to 0 to disable the retries; the stuck-flag check
+	// on the give-up branch below still runs before the error is returned.
 	maxRetries := v.settings.Validator.TxLockedMaxRetries
 	if maxRetries < 0 {
 		ctxLogger.Errorf("[ValidateWithOptions] invalid TxLockedMaxRetries (%d); clamping to 0", maxRetries)

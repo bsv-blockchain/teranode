@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -485,61 +486,84 @@ func TestValidateWithOptions_ClearsStuckLockedOnSQL(t *testing.T) {
 		{name: "off: refused, lock kept", step: settings.LaneMigrationOff, mined: true, wantErr: true},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-
-			tSettings := test.CreateBaseTestSettings(t)
-			tSettings.Validator.TxLockedMaxRetries = 1
-			tSettings.UtxoStore.LaneMigration = tc.step
-
-			storeURL, err := url.Parse("sqlitememory:///stuck")
-			require.NoError(t, err)
-
-			store, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
-			require.NoError(t, err)
-			require.NoError(t, store.SetBlockHeight(2))
-			require.NoError(t, store.SetMedianBlockTime(1700000000))
-
-			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
-			parent, child := txs[0], txs[1]
-			parentHash := *parent.TxIDChainHash()
-
-			_, err = store.Create(ctx, parent, 1, utxo.WithLocked(true),
-				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1, OnLongestChain: true}))
-			require.NoError(t, err)
-
-			before, err := store.ReadStuckFlags(ctx, parentHash)
-			require.NoError(t, err)
-			require.True(t, before.Stuck(), "the parent starts locked")
-
-			v := &Validator{
-				logger:         ulogger.TestLogger{},
-				utxoStore:      store,
-				settings:       tSettings,
-				txValidator:    NewTxValidator(ulogger.TestLogger{}, tSettings),
-				stats:          gocore.NewStat("validator"),
-				stuckFlagJudge: minedJudge(tc.mined),
+	// storeURL gives each case a fresh store: SQLite in memory, or a new PostgreSQL database.
+	backends := []struct {
+		name     string
+		storeURL func(t *testing.T) string
+	}{
+		{name: "sqlite", storeURL: func(*testing.T) string { return "sqlitememory:///stuck" }},
+		{name: "postgres", storeURL: func(t *testing.T) string {
+			dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+			if err != nil {
+				test.SkipIfContainerUnavailable(t, err)
+				t.Fatalf("postgres container unavailable: %v", err)
 			}
 
-			_, err = v.ValidateWithOptions(ctx, child, 2, &Options{})
-			if tc.wantErr {
-				require.ErrorIs(t, err, errors.ErrTxLocked)
-			} else {
+			t.Cleanup(func() { _ = cleanup() })
+
+			return dsn
+		}},
+	}
+
+	for _, backend := range backends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				// A hung lock wait fails this case by name instead of the whole package.
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+
+				tSettings := test.CreateBaseTestSettings(t)
+				tSettings.Validator.TxLockedMaxRetries = 1
+				tSettings.UtxoStore.LaneMigration = tc.step
+
+				storeURL, err := url.Parse(backend.storeURL(t))
 				require.NoError(t, err)
-			}
 
-			after, err := store.ReadStuckFlags(ctx, parentHash)
-			require.NoError(t, err)
-			require.Equal(t, tc.wantErr, after.Stuck(), "the parent's lock")
+				store, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+				require.NoError(t, err)
+				require.NoError(t, store.SetBlockHeight(2))
+				require.NoError(t, store.SetMedianBlockTime(1700000000))
 
-			input := child.Inputs[0]
-			utxoHash, err := util.UTXOHashFromInput(input)
-			require.NoError(t, err)
+				txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+				parent, child := txs[0], txs[1]
+				parentHash := *parent.TxIDChainHash()
 
-			res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &parentHash, Vout: input.PreviousTxOutIndex, UTXOHash: utxoHash})
-			require.NoError(t, err)
-			require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of the parent's output")
-		})
+				_, err = store.Create(ctx, parent, 1, utxo.WithLocked(true),
+					utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1, OnLongestChain: true}))
+				require.NoError(t, err)
+
+				before, err := store.ReadStuckFlags(ctx, parentHash)
+				require.NoError(t, err)
+				require.True(t, before.Stuck(), "the parent starts locked")
+
+				v := &Validator{
+					logger:         ulogger.TestLogger{},
+					utxoStore:      store,
+					settings:       tSettings,
+					txValidator:    NewTxValidator(ulogger.TestLogger{}, tSettings),
+					stats:          gocore.NewStat("validator"),
+					stuckFlagJudge: minedJudge(tc.mined),
+				}
+
+				_, err = v.ValidateWithOptions(ctx, child, 2, &Options{})
+				if tc.wantErr {
+					require.ErrorIs(t, err, errors.ErrTxLocked)
+				} else {
+					require.NoError(t, err)
+				}
+
+				after, err := store.ReadStuckFlags(ctx, parentHash)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantErr, after.Stuck(), "the parent's lock")
+
+				input := child.Inputs[0]
+				utxoHash, err := util.UTXOHashFromInput(input)
+				require.NoError(t, err)
+
+				res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &parentHash, Vout: input.PreviousTxOutIndex, UTXOHash: utxoHash})
+				require.NoError(t, err)
+				require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of the parent's output")
+			})
+		}
 	}
 }
