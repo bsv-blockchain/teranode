@@ -47,8 +47,8 @@ func TestParseBenchstatCustomUnitTable(t *testing.T) {
 	require.False(t, strings.Contains(report, "13.04"), "a Mtx/s value must not appear among the sec/op rows")
 }
 
-// The bench job re-measures each flagged row alone, so each pattern must select its own
-// row and no other, and unflagged rows and non-sec/op tables must not be listed.
+// The bench job re-measures each flagged row with its pattern, so each level must be quoted
+// and anchored, and unflagged rows and non-sec/op tables must not be listed.
 func TestFlaggedRows(t *testing.T) {
 	const out = `pkg: github.com/bsv-blockchain/teranode/services/blockvalidation
                               │ main.txt │              pr.txt               │

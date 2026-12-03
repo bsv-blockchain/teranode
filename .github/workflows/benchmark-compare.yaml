@@ -316,10 +316,11 @@ jobs:
           fi
 
           # Same-code runs put about 4% of rows at p < 0.05 by chance, and a noisy row whose
-          # medians then differ by over 10% is flagged. So each flagged row is measured again
+          # medians then differ by over 10% is flagged. So a flagged row is measured again
           # here, the same number of alternating rounds, and its new samples replace its first
-          # ones: the report flags it only if both measurements do. Over 20 flagged rows is
-          # read as a real change and kept as measured.
+          # ones, so the report flags it only if both measurements do. Two cases keep the first
+          # samples: over 20 flagged rows in the part, read as a real change, and a second run
+          # that produces no such row.
           g=${{ matrix.group }}
           "$RUNNER_TEMP/compare-benchmarks" -baseline "main-$g.txt" -current "pr-$g.txt" \
             -output /dev/null -flagged flagged.txt > /dev/null || true

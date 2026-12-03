@@ -45,7 +45,7 @@ func main() {
 		currentSHA   = flag.String("current-sha", "", "Current commit SHA")
 		baselineRef  = flag.String("baseline-ref", "main", "Baseline branch/ref name")
 		currentRef   = flag.String("current-ref", "PR", "Current branch/ref name")
-		flaggedFile  = flag.String("flagged", "", "If set, write each flagged sec/op row to this file, one a line: its name, a tab, and a -test.bench pattern that selects it alone")
+		flaggedFile  = flag.String("flagged", "", "If set, write each flagged sec/op row to this file, one a line: its name, a tab, and a -test.bench pattern that selects it and any rows nested below it")
 	)
 
 	flag.Parse()
@@ -384,7 +384,8 @@ func flaggedRows(comparisons []comparison) string {
 
 // benchPattern turns a benchstat row name such as "Foo/size=1.5-4" into the -test.bench
 // pattern "^BenchmarkFoo$/^size=1\.5$". go test matches each level of a name on its own,
-// so each level is quoted and anchored by itself.
+// so each level is quoted and anchored by itself. Levels below the last are not constrained,
+// so the pattern also runs any rows nested below the named one.
 func benchPattern(name string) string {
 	levels := strings.Split(procsSuffixRe.ReplaceAllString(name, ""), "/")
 	levels[0] = "Benchmark" + levels[0]
