@@ -3,6 +3,7 @@ package aerospike
 import (
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -419,6 +420,37 @@ func TestParseLuaMapResponse_Conflicting(t *testing.T) {
 		r.Reset()
 		require.False(t, r.Conflicting)
 	})
+}
+
+// A reply's lanePos is the spent record's position, 0 when the server says the record holds none,
+// and absent when the server says nothing; only 0 lets a spender treat the record as holding none.
+func TestParseLuaMapResponse_LanePosition(t *testing.T) {
+	s := &Store{}
+	position := lane.Pack(201, 7)
+
+	for _, tc := range []struct {
+		name          string
+		response      interface{}
+		has, noneSaid bool
+	}{
+		{"a position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(position))}, true, false},
+		{"none said", map[interface{}]interface{}{"status": "OK", "lanePos": 0}, false, true},
+		{"nothing said", map[interface{}]interface{}{"status": "OK"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := s.ParseLuaMapResponse(tc.response)
+			require.NoError(t, err)
+			require.Equal(t, tc.has, res.HasLanePosition)
+			require.Equal(t, tc.noneSaid, res.NoLanePosition)
+
+			if tc.has {
+				require.Equal(t, position, res.LanePosition)
+			}
+
+			res.Reset()
+			require.False(t, res.NoLanePosition)
+		})
+	}
 }
 
 // TestLuaMapResponseResetClearsIdempotent: responses are pooled, so Reset must
