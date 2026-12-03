@@ -230,6 +230,7 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	err = clearStuckFlags(ctx, partlyClearingStore{cancel: cancel}, fixedMinedJudge{}, []chainhash.Hash{hash, hash}, false, &out)
 	require.ErrorContains(t, err, "stopped at")
 	require.Equal(t, 1, strings.Count(out.String(), "(already cleared: locked on page 1)\n"), "the stop is printed with its progress, and the run goes no further")
+	require.Contains(t, out.String(), "1 transaction(s): 0 cleared, 0 would clear, 0 refused, 1 failed, 0 with no flag", "the totals print after a stop, the stopped one failed")
 }
 
 // fixedMinedJudge judges every transaction mined on the main chain.

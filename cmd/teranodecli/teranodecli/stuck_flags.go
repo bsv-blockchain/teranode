@@ -333,7 +333,7 @@ func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore
 func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, targets stuckFlagTargets, checkOnly bool, out io.Writer) error {
 	var total, cleared, wouldClear, refused, failed, clean int
 
-	if err := targets(func(txIDs []chainhash.Hash) error {
+	err := targets(func(txIDs []chainhash.Hash) error {
 		for _, txID := range txIDs {
 			total++
 
@@ -349,11 +349,11 @@ func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxos
 
 				_, _ = fmt.Fprintf(out, "ERROR     %s: %v%s\n", txID.String(), err, partly)
 
+				failed++
+
 				if ctx.Err() != nil {
 					return errors.NewProcessingError("stopped at %s", txID.String(), err)
 				}
-
-				failed++
 
 				continue
 			}
@@ -381,12 +381,16 @@ func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxos
 		}
 
 		return nil
-	}); err != nil {
-		return err
-	}
+	})
 
+	// The totals print even when the run stops early, since the transactions before the stop were
+	// checked and may have been cleared.
 	_, _ = fmt.Fprintf(out, "\n%d transaction(s): %d cleared, %d would clear, %d refused, %d failed, %d with no flag\n",
 		total, cleared, wouldClear, refused, failed, clean)
+
+	if err != nil {
+		return err
+	}
 
 	if refused > 0 || failed > 0 {
 		return errors.NewProcessingError("%d transaction(s) not cleared, %d failed", refused, failed)
