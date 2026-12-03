@@ -40,6 +40,13 @@ func TestLanePositionContract(t *testing.T) {
 	tests.LanePositionContract(t, store)
 	t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, store) })
 	t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, store, "aerospike") })
+	t.Run("returned by the mined write", func(t *testing.T) {
+		if store.UsesNativeOps() {
+			t.Skip("the native route answers lanePos once the fork server's C module ships it; TestAnswerMinedLanePosition covers its replies")
+		}
+
+		tests.LanePositionReturnedByMinedWrite(t, store, utxo.MinedLaneRouteLua)
+	})
 
 	// A KEY_EXISTS can be the create's own retried write, so no refusal goes back, and a refused
 	// spend may have left its position in a parent's slot, so that one stays burned too.
@@ -822,4 +829,94 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 	require.True(t, ok, "the second wave's spend wrote the slot")
 	require.Equal(t, []uint64{0, lane.FromSigned(int64(ownPosition))}, slotLanes(t, v))
+}
+
+// TestMinedWriteReturnsLanePositionOnAerospike: at shadow the mined write answers each record's own
+// lane position on the Lua and the expression routes, the master's for a transaction split across
+// page records, none for a record without one, and the same again on a repeat of the block, where
+// the expression route's write is filtered out and a read takes its place. The Lua reply carries
+// lanePos only when setMined is asked for it, so the reply at off is as before.
+func TestMinedWriteReturnsLanePositionOnAerospike(t *testing.T) {
+	t.Parallel()
+
+	for _, route := range []string{utxo.MinedLaneRouteLua, utxo.MinedLaneRouteExpression} {
+		t.Run(route, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnableSetMinedFilterExpressions = route == utxo.MinedLaneRouteExpression
+
+			_, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			t.Cleanup(deferFn)
+
+			if route == utxo.MinedLaneRouteLua && store.UsesNativeOps() {
+				t.Skip("the native route answers lanePos once the fork server's C module ships it")
+			}
+
+			split := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
+			positioned := createTransactionWithOutputs(2)
+			bare := createTransactionWithOutputs(3)
+
+			splitPosition, ownPosition := lane.Pack(200, 12_345), lane.Pack(3, 7)
+
+			_, err := store.Create(ctx, split, 100, utxo.WithLanePosition(splitPosition))
+			require.NoError(t, err)
+			_, err = store.Create(ctx, positioned, 100, utxo.WithLanePosition(ownPosition))
+			require.NoError(t, err)
+			_, err = store.Create(ctx, bare, 100)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{split.TxIDChainHash(), positioned.TxIDChainHash(), bare.TxIDChainHash()}
+
+			for _, attempt := range []string{"first write", "repeat of the block"} {
+				collected := utxo.NewMinedLanePositions()
+
+				_, err = store.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 101, OnLongestChain: true, LanePositions: collected})
+				require.NoError(t, err, attempt)
+
+				a := collected.Routes()[route]
+				require.Equal(t, uint64(2), a.Positions, attempt)
+				require.Equal(t, uint64(1), a.NoPosition, attempt)
+				require.Zero(t, a.Unanswered, attempt)
+
+				for _, p := range []uint64{splitPosition, ownPosition} {
+					l, within := lane.Unpack(p)
+					require.True(t, a.Lanes[l] != nil && a.Lanes[l].Contains(within), "%s: position %#x answered", attempt, p)
+				}
+			}
+		})
+	}
+
+	t.Run("the Lua reply carries lanePos only when asked", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+
+		client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+		t.Cleanup(deferFn)
+
+		tx := createTransactionWithOutputs(4)
+
+		_, err := store.Create(context.Background(), tx, 100, utxo.WithLanePosition(lane.Pack(200, 99)))
+		require.NoError(t, err)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		setMined := func(extra ...aerospike.Value) map[interface{}]interface{} {
+			args := append([]aerospike.Value{
+				aerospike.NewValue(9), aerospike.NewValue(101), aerospike.NewValue(0), aerospike.NewValue(101),
+				aerospike.NewValue(0), aerospike.NewValue(true), aerospike.NewValue(false),
+			}, extra...)
+
+			ret, aErr := client.Execute(util.GetAerospikeWritePolicy(tSettings, 0), key, teranodeaerospike.LuaPackage, "setMined", args...)
+			require.NoError(t, aErr)
+
+			reply, ok := ret.(map[interface{}]interface{})
+			require.True(t, ok, "reply %T", ret)
+
+			return reply
+		}
+
+		require.NotContains(t, setMined(), "lanePos", "the reply at off")
+		require.Equal(t, int(lane.ToSigned(lane.Pack(200, 99))), setMined(aerospike.NewValue(1))["lanePos"], "asked for the own position")
+		require.NotContains(t, setMined(aerospike.NewValue(2)), "lanePos", "bit 1 alone, reserved, asks for nothing yet")
+	})
 }
