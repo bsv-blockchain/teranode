@@ -617,7 +617,9 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 		r.lastSweep = now
 	}
 
-	if at, ok := r.checked[parent]; ok && now.Sub(at) < r.window {
+	// The sweep above has removed every entry as old as the window, since none is older than the
+	// last sweep.
+	if _, ok := r.checked[parent]; ok {
 		return false
 	}
 
