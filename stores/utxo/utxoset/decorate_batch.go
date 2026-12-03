@@ -157,7 +157,7 @@ UPDATE utxo u SET flags = CASE WHEN $5::boolean
                                ELSE u.flags & ~$6::smallint END
   FROM hit
  WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid
-   AND ((u.flags & $6::smallint) <> 0) <> $5::boolean`
+   AND ($5::boolean OR (u.flags & $6::smallint) <> 0)`
 
 // setLockedMinedSQL is the membership arm of SetLocked, run before setLockedSQL in the same
 // transaction. See setLockedSQL's comment for why it is a statement of its own.
@@ -167,8 +167,9 @@ UPDATE utxo u SET flags = CASE WHEN $5::boolean
 // shape setConflictingSQL's UTXO arm takes, so it can only be planned as a keyed scan. Planned
 // with nested loops off, the plain UPDATE ... FROM unnest join this replaced hash-joined the keys
 // against a Seq Scan of the containment partitions, and so did an UPDATE ... FROM the fenced
-// probe. The changed-bit test is repeated on the update so READ COMMITTED's recheck, after
-// waiting on a row, applies it to the row as it now stands.
+// probe. The flag test (every row for a lock, a locked row for a release; see SetLocked) is
+// repeated on the update so READ COMMITTED's recheck, after waiting on a row, applies it to the row
+// as it now stands.
 const setLockedMinedSQL = `
 UPDATE tx_mined m SET flags = CASE WHEN $2::boolean
                                    THEN m.flags | $3::smallint
@@ -181,11 +182,11 @@ UPDATE tx_mined m SET flags = CASE WHEN $2::boolean
               FROM tx_mined m2
              WHERE m2.txid = k.txid
                AND m2.mined_height >= $4::int
-               AND ((m2.flags & $3::smallint) <> 0) <> $2::boolean
+               AND ($2::boolean OR (m2.flags & $3::smallint) <> 0)
             OFFSET 0
           ) AS c))
    AND m.mined_height >= $4::int
-   AND ((m.flags & $3::smallint) <> 0) <> $2::boolean`
+   AND ($2::boolean OR (m.flags & $3::smallint) <> 0)`
 
 // setLockedIdentSQL is the ident arm on its own, in the leaf-scalar shape: LEAF AS A SCALAR
 // and the txids as an array, run once per leaf group (leafGroups, set_mined.go) rather than
@@ -201,12 +202,12 @@ UPDATE tx_ident i SET flags = CASE WHEN $3::boolean
 
 // SetLocked marks transactions as locked for spending, or releases them.
 //
-// A lock rewrites the identity row even when it is already locked (setLockedIdentSQL), so it waits for
-// any writer holding that row. The stuck-flag clear (stuck_flags.go) holds the rows while it judges
-// and clears; a lock that skipped the already-locked row would return at once, and the clear would
-// then undo it. The identity arm runs first, so the membership and UTXO arms, later statements with
-// their own snapshots, read the rows after that wait and lock the ones the clear released; they and
-// a release still write only rows whose bit changes.
+// A lock rewrites every row of the transaction, those already locked included, so it waits for any
+// writer holding them. The stuck-flag clear (stuck_flags.go) holds them while it judges and clears; a
+// lock that skipped an already-locked row would return at once, and the clear would then undo it.
+// Every arm does this, not only the identity arm that runs first, because stamping deletes a mined
+// transaction's identity row and leaves only its membership and UTXO rows. A release still writes
+// only rows whose bit changes.
 //
 // The release is the two-phase commit path: a transaction created for the mempool is locked,
 // and unlocked once it commits. That is one call per transaction on a hot path, which is why
