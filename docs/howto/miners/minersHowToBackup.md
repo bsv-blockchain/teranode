@@ -1,6 +1,6 @@
 # How to Back Up and Restore Teranode Data
 
-Last modified: 19-October-2026
+Last modified: 03-December-2026
 
 ## Scope
 
@@ -34,6 +34,14 @@ A Teranode node state is made of these parts. Capture all of them together:
 The UTXO store, the blockchain store and the blob stores must come from the
 same point in time. A set that mixes points in time is not a valid node state.
 Block validation can then reject blocks that the rest of the network accepts.
+
+Lane data needs nothing more. At `utxostore_laneMigration=shadow`, the
+blockchain store holds the lane grants (the ranges of lane positions it hands
+to each process) and the lane map rows. Each subtree's lane bitmaps file lives
+in the subtree blob store. So the same-point rule covers them. A record's lane
+position, like the block IDs it carries, comes from the blockchain store. A
+blockchain store from an earlier point than the UTXO store hands both out
+again, to other records.
 
 Teranode does not support a hot backup. Stop all Teranode services before you
 take the backup, and keep them stopped until every part is captured.
@@ -107,6 +115,31 @@ The seeder does not check the UTXO set against the chain, and it does not check
 the headers file and the UTXO set against each other. Seed only from files that
 you exported yourself or from an operator that you trust. See the trust
 boundary in [Why Seeding Instead of Full IBD](docker/minersHowToSyncTheNode.md#why-seeding-instead-of-full-ibd).
+
+## Blockchain Database Failover
+
+A failover to a PostgreSQL standby that had not received every commit takes
+the blockchain store back to an earlier point than the UTXO store and the blob
+stores. That is a set that mixes points in time. Stop all Teranode services,
+then restore a full backup set or reset the node. Teranode does not
+detect this case.
+
+Synchronous replication prevents it, because the primary confirms a commit only
+after a standby has it. Name one standby in `synchronous_standby_names` and
+keep `synchronous_commit` at `on`. On CloudNativePG, set
+`.spec.postgresql.synchronous` with `method: any`, `number: 1` and
+`dataDurability: required`. With `required`, writes stop while no synchronous
+standby is up, so run three instances. With `preferred`, a failover while the
+standby was down is again a set that mixes points in time.
+
+To check it, run this on the primary:
+
+```sql
+SELECT application_name, sync_state FROM pg_stat_replication;
+```
+
+It must return a row with `sync_state` `sync` or `quorum`. Alert when it
+does not.
 
 ## Backups and Upgrades
 
