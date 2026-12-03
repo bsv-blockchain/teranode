@@ -599,7 +599,7 @@ func appendSlotPositions(dst []lanereader.PruneSpender, firstOutput uint32, spen
 
 	for i := 0; i < len(pos); i += lane.PositionSize {
 		p := binary.LittleEndian.Uint64(pos[i:])
-		if p == lane.None || lane.CheckPosition(p) != nil {
+		if p == lane.None || lane.CheckSpenderPosition(p) != nil {
 			if gap < 0 {
 				gap = len(dst)
 			}

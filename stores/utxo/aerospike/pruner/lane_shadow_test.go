@@ -640,7 +640,7 @@ func appendSlotSpendersFromUtxos(dst []lanereader.PruneSpender, utxos []interfac
 		s := lanereader.PruneSpender{Output: uint32(i), Pos: lane.None} //nolint:gosec // a test output index
 
 		if valid && (i+1)*lane.PositionSize <= len(pos) {
-			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckPosition(p) == nil {
+			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckSpenderPosition(p) == nil {
 				s.Pos = p
 			}
 		}
@@ -672,6 +672,8 @@ func TestAppendSlotPositions(t *testing.T) {
 			[]lanereader.PruneSpender{{Output: 0, Pos: laneSettled}, none}, true},
 		{"spent with lane positions off: no slot bin", 0, 1, nil, []lanereader.PruneSpender{none}, true},
 		{"an invalid position is no position", 0, 1, slotPositions(lane.Pack(0, 0) | 1<<63), []lanereader.PruneSpender{none}, true},
+		{"the checkpoint marker is a spender's position, any other value at position 0 is none", 0, 2, slotPositions(lane.CheckpointSpender, lane.Pack(7, 0)),
+			[]lanereader.PruneSpender{{Output: 0, Pos: lane.CheckpointSpender}, none}, true},
 		{"nothing spent", 0, 0, nil, nil, true},
 		{"nothing spent, an unspent output's slot zeroed", 0, 0, slotPositions(0), nil, true},
 		{"a page's outputs are numbered from its first", 256, int64(1), slotPositions(0, laneSettled),

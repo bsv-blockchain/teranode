@@ -276,6 +276,18 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
 		},
 		{
+			name:  "a spender quick validation stored no record for, in a checkpointed block, is settled",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			c:     candidate(parent, lane.CheckpointSpender),
+			want:  PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:  "the checkpoint marker never stands for a parent",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 9, 40)) },
+			c:     candidate(lane.CheckpointSpender, spender),
+			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
+		},
+		{
 			name:  "an unsettled spender outranks one with no position: the keep is certain",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(160, laneRows(t, 9, 39)) },
 			c:     candidate(parent, lane.None, other),
@@ -294,7 +306,7 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			want:  PruneVerdict{PruneCannotJudge, ReasonSpenderUnread},
 		},
 		{
-			name:  "a coinbase parent no row takes cannot be judged",
+			name:  "a coinbase parent outside the coinbase lane, which no row takes, cannot be judged",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)).at(190, laneRows(t, 9, 40)) },
 			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneCannotJudge, ReasonCoinbase},
@@ -310,6 +322,31 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)) },
 			c:     &PruneCandidate{Parent: parentHash, ParentPos: parent, Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
 			want:  PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name: "a coinbase in the coinbase lane is settled by its block's row",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(150, laneRows(t, lane.CoinbaseLane, 150)).at(190, laneRows(t, 9, 40))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(150), Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
+			want: PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name: "a coinbase in the coinbase lane whose block has no coinbase row is unmined, not unjudged",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(149, laneRows(t, lane.CoinbaseLane, 149)).at(151, laneRows(t, lane.CoinbaseLane, 151)).at(190, laneRows(t, 9, 40))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(150), Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
+			want: PruneVerdict{PruneKeep, ReasonParentUnmined},
+		},
+		{
+			name: "of two coinbases at one height, the fork block's is off the chain",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(250, laneRows(t, lane.CoinbaseLane, 250)).at(190, laneRows(t, 9, 40)).
+					fork(5000, 249, 250, laneRows(t, lane.CoinbaseLane, 5000))
+			},
+			c:    &PruneCandidate{Parent: parentHash, ParentPos: lane.CoinbasePosition(5000), Spenders: []PruneSpender{{Hash: spenderHash, Pos: spender}}, Coinbase: true},
+			want: PruneVerdict{PruneKeep, ReasonParentOffChain},
 		},
 		{
 			name:  "two spenders, the second unmined",
@@ -356,7 +393,7 @@ func TestPruneJudgeNoRows(t *testing.T) {
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNoRows}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 
-	// A block of only its coinbase is not one: it has nothing for a row to list.
+	// A block of only its coinbase mined before the coinbase lane is not one: it has no row and is complete.
 	p = newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(160, laneRows(t, 9, 39))
 	p.coinbaseOnlyAt = 250
 

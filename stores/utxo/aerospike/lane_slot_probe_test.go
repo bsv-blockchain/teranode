@@ -74,6 +74,32 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 		require.InDelta(t, 0, missing, 0)
 	})
 
+	t.Run("a server that stores the position but does not report the parent's", func(t *testing.T) {
+		const reply = "            response[FIELD_LANE_POS] = lanePos\n"
+
+		require.Contains(t, string(teranodeLUA), reply)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), reply, "", 1)))
+		t.Cleanup(func() { registerLua(t, teranodeLUA) })
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.LaneSlotPositionsRecorded(), "the slot write still passes")
+		require.False(t, s.laneParentReplies.Load(), "the probe saw no parent position in the reply")
+
+		before := laneParentReasonCount(t, utxo.LaneParentPositionServer)
+		spendAndCount(t)
+		require.InDelta(t, 1, laneParentReasonCount(t, utxo.LaneParentPositionServer)-before, 0,
+			"a spend on that server counts its missing parent position under server")
+
+		registerLua(t, teranodeLUA)
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.laneParentReplies.Load(), "the real script reports it")
+
+		before = laneParentReasonCount(t, utxo.LaneParentPositionServer)
+		spendAndCount(t)
+		require.InDelta(t, 0, laneParentReasonCount(t, utxo.LaneParentPositionServer)-before, 0)
+	})
+
 	t.Run("a probe spend that reports an error", func(t *testing.T) {
 		// The spend reaches the server and records the position, but the call reports an error,
 		// so the probe must not trust what it would read back.
@@ -102,6 +128,33 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 
 		require.False(t, s.probeLaneSlotWrites(ctx), "a refused probe spend proves nothing")
 	})
+}
+
+// laneParentReasonCount reads teranode_lane_spend_parent_positions_total{store="aerospike", reported="no", reason=reason}.
+func laneParentReasonCount(t *testing.T, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_spend_parent_positions_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["store"] == laneStoreName && labels["reported"] == "no" && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }
 
 // laneSpendCount reads teranode_lane_spend_positions_total{store="aerospike", carried=carried}.
