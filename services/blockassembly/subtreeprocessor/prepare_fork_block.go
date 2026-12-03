@@ -89,6 +89,8 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 			}
 		}
 
+		// A child hint that arrives before its competitor's is dropped, not kept for a retry: that
+		// child's reorg builds its set on the slow path. Only an optimisation is lost.
 		if parent == nil {
 			stp.preparedMu.Unlock()
 			return
