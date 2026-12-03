@@ -521,6 +521,21 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "a record without a position is counted though the rows failed")
 	}
 
+	// A read of more chunks than there are slots reads every chunk when none fails.
+	var read atomic.Int32
+
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{calls: &read}}
+	ctx = bv.withQuickLanePositions(context.Background())
+	nineChunks := make([]*chainhash.Hash, (quickLaneReadConcurrency+1)*quickLaneReadChunk)
+
+	for i := range nineChunks {
+		nineChunks[i] = &chainhash.Hash{byte(i), byte(i >> 8)}
+	}
+
+	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, nineChunks)
+	require.False(t, quickLanePositionsFrom(ctx).hasFailed())
+	require.Equal(t, int32(quickLaneReadConcurrency+1), read.Load())
+
 	// A read that stalls ends at quickLaneReadTimeout, 30 s by default, and the attempt stores
 	// nothing.
 	timeout := quickLaneReadTimeout
