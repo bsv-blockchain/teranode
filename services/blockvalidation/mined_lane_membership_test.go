@@ -218,7 +218,7 @@ func TestCompareLaneMembershipCapsTheLoggedPositions(t *testing.T) {
 
 	require.Len(t, res.mismatches, 1)
 	require.Equal(t, uint64(100), res.mismatches[0].count)
-	require.Len(t, res.mismatches[0].positions, membershipLogPositions)
+	require.Len(t, res.mismatches[0].positions, 16, "a log line names the first 16 positions")
 }
 
 // checkLaneMembership reports nothing for a run with no mined write. A mismatch reaches the counters
@@ -273,6 +273,10 @@ func TestCheckLaneMembership(t *testing.T) {
 	require.Len(t, logged, 2)
 	require.Contains(t, logged[0], "lane_membership_mismatch: block "+block.Hash().String()+" height 91842 id 12 has 1 under-claimed positions in lane 3, route lua, first positions [11]")
 	require.Contains(t, logged[1], "has 1 over-claimed positions in lane 3, route lua, first positions [10]")
+
+	sharedBlock := &model.Block{Header: block.Header, TransactionCount: 3, Height: block.Height}
+	u.checkLaneMembership(sharedBlock, blockID, taken, answering(10, 10))
+	require.Contains(t, logger.errors()[2], "has 1 extra answers for positions more than one member returned in lane 3, route lua, first positions [10]")
 
 	duplicateCoinbaseBlocks[*block.Hash()] = struct{}{}
 	t.Cleanup(func() { delete(duplicateCoinbaseBlocks, *block.Hash()) })
