@@ -348,6 +348,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		// secondParent refuses a second parent on the pass after the first parent's clear; on the
 		// first pass that parent had a storage error.
 		secondParent bool
+		// sharedParent refuses the third transaction on the same parent as the second.
+		sharedParent bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -370,6 +372,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			// Its no-progress rule ends a lone failing spend after one repeat, and its retry after
 			// a clear is a call of its own rather than a pass.
 			skipSites: map[string]bool{"spendBatchWithRetry": true}},
+		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
@@ -419,6 +422,13 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 
 				if tc.firstErr != nil {
 					spy.failFirst[h] = []spyFailure{{err: tc.firstErr}}
+				}
+
+				if tc.sharedParent {
+					h2 := *txs[2].TxIDChainHash()
+					spy.failuresLeft[h2] = tc.refusals
+					spy.failErr[h2] = spy.failErr[h]
+					spy.failSpends[h2] = spy.failSpends[h]
 				}
 
 				if tc.secondParent {
