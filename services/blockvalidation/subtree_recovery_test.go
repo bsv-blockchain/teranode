@@ -27,7 +27,6 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jarcoal/httpmock"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -202,8 +201,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			})
 
 			// The best height is well past the block's, as on a node that kept syncing.
-			bestHeight := &blockchain.Mock{}
-			bestHeight.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
+			bestHeight := bestHeightClient{ClientI: f.blockchainClient, height: 500}
 
 			recording := &deleteAtRecordingStore{Store: f.subtreeStore, dah: map[fileformat.FileType]uint32{}, failSet: tt.failSet}
 			if tt.replaced {
@@ -640,11 +638,7 @@ func (s *deleteAtRecordingStore) SetFromReader(ctx context.Context, key []byte, 
 func TestPeerSubtreeRecovery_DeleteAtHeight(t *testing.T) {
 	f := newSetMinedFixture(t, 1)
 
-	blockchainClient := &blockchain.Mock{}
-	blockchainClient.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)
-	t.Cleanup(func() { blockchainClient.AssertExpectations(t) })
-
-	recovery := &peerSubtreeRecovery{server: &Server{settings: f.bv.settings, blockchainClient: blockchainClient}}
+	recovery := &peerSubtreeRecovery{server: &Server{settings: f.bv.settings, blockchainClient: bestHeightClient{ClientI: f.blockchainClient, height: 500}}}
 	retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 
 	dah, err := recovery.deleteAtHeight(context.Background(), &model.Block{Height: 100})
