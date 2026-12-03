@@ -259,8 +259,8 @@ var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree,
 // keepSubtreeFiles runs after a setMined attempt for block failed. It extends the delete-at height
 // of the block's subtree files to the retention counted from the best height, so the retry still
 // finds them. The extension only moves a scheduled deletion later and never schedules one, so a file
-// the block persister made permanent stays permanent. A file already gone is passed over: setMined
-// fetches it from a peer when it needs it.
+// the block persister made permanent stays permanent. A file already gone is passed over; of those,
+// setMined fetches only a subtree list from a peer.
 func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Block) {
 	if block == nil || len(block.Subtrees) == 0 {
 		return
