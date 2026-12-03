@@ -120,6 +120,19 @@ func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 
 // --block lists the coinbase and every subtree's transactions, and at off the clear judges them
 // against the real chain: a block on it is mined. A subtree file that is gone stops the command.
+// recordingJudge judges with the embedded judge, then runs after.
+type recordingJudge struct {
+	utxostore.StuckFlagJudge
+	after func()
+}
+
+func (j *recordingJudge) MinedOnMainChain(ctx context.Context, state *utxostore.StuckFlagState) (bool, string, error) {
+	mined, reason, err := j.StuckFlagJudge.MinedOnMainChain(ctx, state)
+	j.after()
+
+	return mined, reason, err
+}
+
 func TestClearStuckFlagsForABlock(t *testing.T) {
 	h := newMinedSetAuditHarness(t)
 
@@ -149,12 +162,20 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
 
-	judge := chainTipJudge{StuckFlagJudge: basis, chain: chain, store: h.utxo}
+	// A block lands after the first clear's judgement; the second clear counts from it.
+	var heights []uint32
+
+	judge := chainTipJudge{StuckFlagJudge: &recordingJudge{StuckFlagJudge: basis, after: func() {
+		heights = append(heights, h.utxo.GetBlockHeight())
+		if len(heights) == 1 {
+			h.storeBlock(true, false, []*bt.Tx{h.auditTx()})
+		}
+	}}, chain: chain, store: h.utxo}
 
 	var out bytes.Buffer
 	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, txIDs, false, &out))
 	require.Contains(t, out.String(), "3 transaction(s): 2 cleared, 0 would clear, 0 refused, 0 failed, 1 with no flag")
-	require.Equal(t, tip, h.utxo.GetBlockHeight(), "the clear counts delete-at heights from the live tip")
+	require.Equal(t, []uint32{tip, tip + 1}, heights, "each clear counts delete-at heights from the live tip")
 
 	for _, tx := range []*bt.Tx{first, second} {
 		meta, getErr := h.utxo.Get(h.ctx, tx.TxIDChainHash())
