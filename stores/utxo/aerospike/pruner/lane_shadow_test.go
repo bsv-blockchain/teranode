@@ -540,6 +540,18 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	require.Len(t, pageReads, 1, "one page read")
 	require.Equal(t, "read", calls[len(calls)-1], "the kept master's page is read after the delete batch: %v", calls)
 	require.Equal(t, keptShallow+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
+
+	// A deleted record with no totalExtraRecs may be a page of a master the chunk keeps, so its delete
+	// waits for the page read; a deleted unpaged master does not.
+	page := pagedMasterChunk(t, svc)[0]
+	delete(page.Record.Bins, svc.fieldTotalExtraRecs)
+
+	for name, rec := range map[string]*aerospike.Result{"a page": page, "an unpaged master": plain} {
+		lanes := svc.newLaneShadow([]*aerospike.Result{rec})
+		lanes.markDeleted(rec)
+		require.Equal(t, rec == page, lanes.deletesPages, name)
+		lanes.abandon()
+	}
 }
 
 // TestLaneShadowUnreadPage: a page that cannot be read leaves its master cannot_judge spender_unread.

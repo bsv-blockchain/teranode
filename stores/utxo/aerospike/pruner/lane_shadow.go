@@ -66,7 +66,8 @@ type laneShadow struct {
 	// pagesRead is whether readPages ran.
 	paged     map[*aerospike.Result]*lanePaged
 	pagesRead bool
-	// deletesPages is whether today deletes a paged master, whose pages its delete batch takes too.
+	// deletesPages is whether the delete batch takes a page: a paged master's, or a record with no
+	// totalExtraRecs, which may be a page of a master the chunk keeps (in defensive mode).
 	deletesPages bool
 }
 
@@ -210,14 +211,14 @@ func (l *laneShadow) markDeleted(rec *aerospike.Result) {
 	if l != nil {
 		l.deleted = append(l.deleted, rec)
 
-		if extra, _ := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int); extra > 0 {
+		if extra, isMaster := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int); !isMaster || extra > 0 {
 			l.deletesPages = true
 		}
 	}
 }
 
 // readPagesBeforeDelete reads the chunk's pages before its delete batch if that batch deletes a
-// paged master's pages; otherwise the pages outlive the batch and run reads them on the judger.
+// page; otherwise the pages outlive the batch and run reads them on the judger.
 func (l *laneShadow) readPagesBeforeDelete() {
 	if l != nil && l.deletesPages {
 		l.readPages()
