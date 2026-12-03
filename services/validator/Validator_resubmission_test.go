@@ -130,7 +130,14 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			case tc.getErr != nil:
 				call := store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, tc.getErr)
 				if tc.stall {
-					call.Run(func(args mock.Arguments) { <-args.Get(0).(context.Context).Done() })
+					call.Run(func(args mock.Arguments) {
+						readCtx := args.Get(0).(context.Context)
+
+						deadline, ok := readCtx.Deadline()
+						require.True(t, ok, "the read has a deadline")
+						require.LessOrEqual(t, time.Until(deadline), v.settings.UtxoStore.DBTimeout, "bounded by the store's per-operation timeout")
+						<-readCtx.Done()
+					})
 				}
 			default:
 				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
