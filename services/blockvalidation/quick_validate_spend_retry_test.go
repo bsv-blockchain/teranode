@@ -852,6 +852,8 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 				require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
 
 				u := newQuickTestBlockValidation(t, tSettings, store)
+				// A refusal not cleared is retried; keep the pauses between attempts short.
+				u.spendRetryBackoff = time.Millisecond
 				u.settings.UtxoStore.LaneMigration = tc.step
 				u.stuckFlagJudge = utxo.BlockIDJudge{Chain: stuckChainIDs{blockID: tc.mined}}
 
