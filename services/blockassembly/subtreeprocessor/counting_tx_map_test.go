@@ -29,19 +29,16 @@ func TestCountingTxMap_CountsEachOperation(t *testing.T) {
 	require.False(t, inserted)
 	require.Equal(t, q, *got)
 	require.Equal(t, uint64(7), m.Position(h3))
+	asInterface.SetAt(h2, &q, 5)
+	require.Equal(t, uint64(5), asInterface.Position(h2))
 	require.True(t, m.Exists(h1))
 	_, ok := m.Get(h2)
 	require.True(t, ok)
 	require.True(t, m.Delete(h1))
 	require.Equal(t, 2, m.Length())
 
-	require.Equal(t, txMapOpCounts{set: 1, setIfNotExists: 4, inserted: 2, exists: 1, get: 1, delete: 1}, m.counts())
-}
+	require.Equal(t, txMapOpCounts{set: 2, setIfNotExists: 4, inserted: 2, exists: 1, get: 1, delete: 1, position: 2}, m.counts())
 
-func TestCountingTxMap_ResetCounts(t *testing.T) {
-	m := newCountingTxMap(NewSplitTxInpointsMap(4))
-	m.Exists(chainhash.Hash{1})
 	m.resetCounts()
-
 	require.Equal(t, txMapOpCounts{}, m.counts())
 }
