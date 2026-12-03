@@ -347,6 +347,33 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// The clear's write uses the capped policy: with a one-second lock and no margin, its total
+			// timeout is at most a second, below the default write timeout.
+			name: "the clear's write is bounded by the creation lock",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				margin, ttl := stuckFlagLockMargin, stuckFlagLockTTL
+				stuckFlagLockMargin, stuckFlagLockTTL = 0, func(int) uint32 { return 1 }
+
+				defer func() { stuckFlagLockMargin, stuckFlagLockTTL = margin, ttl }()
+
+				var timeouts []time.Duration
+
+				f.store.stuckFlagOperateFn = func(policy *aerospike.WritePolicy, key *aerospike.Key, ops ...*aerospike.Operation) (*aerospike.Record, aerospike.Error) {
+					timeouts = append(timeouts, policy.TotalTimeout)
+
+					return f.client.Operate(policy, key, ops...)
+				}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
+				require.Len(t, timeouts, 1)
+				require.Positive(t, timeouts[0])
+				require.LessOrEqual(t, timeouts[0], time.Second)
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

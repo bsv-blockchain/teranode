@@ -35,6 +35,10 @@ import (
 // stuckFlagLockMargin is how long before its creation lock expires the clear stops writing.
 var stuckFlagLockMargin = 5 * time.Second
 
+// stuckFlagLockTTL is the creation lock's TTL in seconds for a transaction of n records, as
+// acquireLock sets it. Tests shorten it.
+var stuckFlagLockTTL = calculateLockTTL
+
 // stuckFlagMasterBins are the master bins the check reads.
 var stuckFlagMasterBins = []string{
 	fields.Locked.String(),
@@ -63,7 +67,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	}
 
 	// Taken before the lock is sent, so the lock expires no earlier than this plus its TTL.
-	lockExpiry := time.Now().Add(time.Duration(calculateLockTTL(len(state.Records))) * time.Second)
+	lockExpiry := time.Now().Add(time.Duration(stuckFlagLockTTL(len(state.Records))) * time.Second)
 
 	lockKey, token, err := s.acquireLock(&hash, len(state.Records))
 	if err != nil {
@@ -280,7 +284,12 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)))
 	}
 
-	if _, aErr := s.client.Operate(policy, key, ops...); aErr != nil {
+	operate := s.client.Operate
+	if s.stuckFlagOperateFn != nil {
+		operate = s.stuckFlagOperateFn
+	}
+
+	if _, aErr := operate(policy, key, ops...); aErr != nil {
 		if aErr.Matches(types.GENERATION_ERROR, types.KEY_NOT_FOUND_ERROR) {
 			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: record.Index}
 		}
