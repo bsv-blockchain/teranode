@@ -218,6 +218,7 @@ func newRetryHarness(t *testing.T, store utxo.Store) (*Validator, *utxo.MockUtxo
 	require.True(t, ok)
 
 	mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 1, MedianTime: 1700000000})
+	t.Cleanup(func() { mockStore.AssertExpectations(t) })
 	// One parent per input; validateInternal always fetches the parent's height and outputs in one
 	// call, extended or not, and re-extends from the parent's outputs rather than trusting the
 	// supplied ones (GHSA-v76m-6vc7-g7c7), so the parent must carry them.

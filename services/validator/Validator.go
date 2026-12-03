@@ -2569,8 +2569,9 @@ func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSp
 	}
 
 	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, v.blockchainClient, lanereader.Current(), createCaller(validationOptions).String())
-	// A block's transactions are checked every time: a block carries proof of work, and a check
-	// skipped there would fail the block although another transaction's check cleared the parent.
+	// A block's transactions are checked every time, since a check skipped there would fail the
+	// block although another transaction's check cleared the parent. InBlock is set by subtree
+	// validation over the gRPC API, which trusts its callers' flags (security_level_grpc).
 	if !validationOptions.InBlock {
 		check.Recent = v.stuckFlagChecks
 	}
