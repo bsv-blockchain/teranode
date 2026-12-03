@@ -688,6 +688,8 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 		wantErr bool
 		// failFirstInsert fails the step's first row insert, as a transient store error would.
 		failFirstInsert bool
+		// checkedWithoutRows is a block that takes no rows and is still checked.
+		checkedWithoutRows bool
 	}{
 		{name: "a block that takes rows", rows: true},
 		{name: "a run that unmarks the block", unset: true},
@@ -703,6 +705,10 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			return rowsOf(t, []uint64{lane.Pack(3, 999)})
 		}},
 		{name: "a failed insert with nothing stored", wantErr: true, failFirstInsert: true},
+		// Block ID 0 has no coinbase position, so with no subtrees the block takes no rows.
+		{name: "a block stored as ID 0 with no subtrees", checkedWithoutRows: true, alter: func(_ quickLaneCommitFixture, block *model.Block, meta *model.BlockHeaderMeta) {
+			block.Subtrees, meta.ID = nil, 0
+		}},
 		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		}},
@@ -770,6 +776,11 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 
 			// The membership check compares the rows the block keeps: they match its members, and it
 			// counts the coinbase's row position only when one is stored.
+			if c.checkedWithoutRows {
+				require.NotNil(t, checked, "membership check ran with no rows")
+				require.Equal(t, lane.MembershipMismatch, checked.outcome(), "every member is an under-claim: %+v", *checked)
+			}
+
 			if c.rows && !c.wantErr {
 				require.NotNil(t, checked, "membership check ran")
 				require.Equal(t, lane.MembershipMatch, checked.outcome(), "%+v", *checked)
