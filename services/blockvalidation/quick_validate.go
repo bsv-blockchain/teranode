@@ -3121,9 +3121,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		return errors.NewProcessingError(format+" (last retryable failure: %v)", append(params, retryable, lastHard)...)
 	}
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	// budget is maxRetries, plus one pass for each clear made on what would have been the last.
+	budget := maxRetries
+
+	for attempt := 0; attempt <= budget; attempt++ {
 		if attempt > 0 {
-			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, maxRetries, len(txs), total, lastErr)
+			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, budget, len(txs), total, lastErr)
 			sleepUnlessDone(ctx, backoff)
 		}
 
@@ -3227,6 +3230,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			return giveUp("[applyList][%s] %d of %d transactions failed again with no progress, giving up", retryable, block.Hash().String(), len(retry), total)
 		}
 
+		// A clear on the last pass still earns its pass. Each transaction is checked once, so
+		// this adds at most one pass per transaction.
+		if cleared && attempt == budget {
+			budget++
+		}
+
 		failed = len(retry)
 		lastErr = retryable
 
@@ -3250,7 +3259,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		txs, txids, subtreeIdxs, carried = nextTxs, nextTxIDs, nextIdxs, nextCarried
 	}
 
-	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, maxRetries)
+	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, budget)
 }
 
 // withParentsInList returns the positions in failed, with the position of every parent in the

@@ -875,6 +875,12 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 		locked := errors.Is(err, errors.ErrTxLocked)
 		creating := errors.Is(err, errors.ErrTxCreating)
 		if err == nil || (!locked && !creating) {
+			// The stores cap their error at ten failed inputs, so a refusal for a stuck flag can
+			// sit behind other failures; its parent is found from the spends instead.
+			if err != nil && v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
+				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+			}
+
 			break
 		}
 
@@ -898,7 +904,7 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 			// flag left by a failed unlock or a killed create, on a parent mined on the main chain,
 			// is checked here (lanes design, "Stuck locked and creating flags"). At lanes a clear
 			// earns the spend one more try.
-			if v.refusedSpendCheck(validationOptions).Check(ctx, ctxLogger, utxo.RefusedSpendParents(refusedSpends)) {
+			if v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
 				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
 			}
 
@@ -2538,6 +2544,17 @@ func createCaller(validationOptions *Options) utxo.Caller {
 // refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
 // labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
 // does).
+// retryAfterStuckFlags checks the parents the spends were refused on for stuck flags, and reports
+// whether the spend should be tried once more.
+func (v *Validator) retryAfterStuckFlags(ctx context.Context, logger ulogger.Logger, validationOptions *Options, spends []*utxo.Spend) bool {
+	parents := utxo.RefusedSpendParents(spends)
+	if len(parents) == 0 {
+		return false
+	}
+
+	return v.refusedSpendCheck(validationOptions).Check(ctx, logger, parents)
+}
+
 func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSpendCheck {
 	if v.settings == nil {
 		return utxo.RefusedSpendCheck{}

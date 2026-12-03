@@ -513,6 +513,8 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 	}
 
 	if _, ok := As[StuckFlagClearer](c.Store); !ok {
+		logger.Warnf("[StuckFlags] the store cannot clear stuck flags, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
+
 		return false
 	}
 

@@ -248,6 +248,9 @@ type stuckMockStore struct {
 	state      *utxo.StuckFlagState
 	refusal    error
 	afterClear error
+	// hidden puts a storage error in place of the refusal in the returned error, as the stores'
+	// ten-input cap does when other inputs failed first; the refused spend is still returned.
+	hidden     bool
 	reads      int
 	clears     int
 	spendCalls int
@@ -257,7 +260,12 @@ func (s *stuckMockStore) SpendAndCreate(context.Context, *bt.Tx, uint32, ...utxo
 	s.spendCalls++
 
 	if s.state.Stuck() {
-		return nil, []*utxo.Spend{{TxID: &s.state.TxHash, Err: s.refusal}}, errors.NewUtxoError("failed to spend utxos", s.refusal)
+		spends := []*utxo.Spend{{TxID: &s.state.TxHash, Err: s.refusal}}
+		if s.hidden {
+			return nil, spends, errors.NewStorageError("ten other inputs failed first")
+		}
+
+		return nil, spends, errors.NewUtxoError("failed to spend utxos", s.refusal)
 	}
 
 	return nil, nil, s.afterClear
@@ -317,6 +325,7 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 		wantReads  int
 		wantClears int
 		wantRetry  bool
+		hidden     bool
 	}{
 		{name: "off: no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true},
 		{name: "shadow: check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, wantReads: 1},
@@ -324,11 +333,14 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 		{name: "lanes: creating cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating"), mined: true, wantClears: 1, wantRetry: true},
 		{name: "lanes: locked cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, wantClears: 1, wantRetry: true},
 		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating")},
+		{name: "off: a refusal hidden by the error cap, no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true},
+		{name: "shadow: a refusal hidden by the error cap, check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true, wantReads: 1},
+		{name: "lanes: a refusal hidden by the error cap, cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, hidden: true, wantClears: 1, wantRetry: true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &stuckMockStore{MockUtxostore: &utxo.MockUtxostore{}, refusal: tc.refusal, afterClear: retriedErr}
+			store := &stuckMockStore{MockUtxostore: &utxo.MockUtxostore{}, refusal: tc.refusal, afterClear: retriedErr, hidden: tc.hidden}
 			v, _, childTx := newRetryHarness(t, store)
 			v.settings.UtxoStore.LaneMigration = tc.step
 			v.stuckFlagJudge = minedJudge(tc.mined)
@@ -336,7 +348,11 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 			parent := childTx.Inputs[0].PreviousTxIDChainHash()
 			store.state = &utxo.StuckFlagState{TxHash: *parent, Records: []utxo.StuckFlagRecord{{Index: 0, Locked: true, Creating: true}}}
 
-			budget := v.settings.Validator.TxLockedMaxRetries + 1
+			// A hidden refusal is not retried as a parent still committing: the first attempt is the last.
+			budget, wantExhausted := v.settings.Validator.TxLockedMaxRetries+1, 1.0
+			if tc.hidden {
+				budget, wantExhausted = 1, 0
+			}
 
 			condition := "TX_CREATING"
 			if errors.Is(tc.refusal, errors.ErrTxLocked) {
@@ -355,14 +371,19 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 
 				require.ErrorIs(t, err, retriedErr, "the retried attempt's answer is returned")
 			} else {
-				require.ErrorIs(t, err, tc.refusal)
+				wantErr := tc.refusal
+				if tc.hidden {
+					wantErr = errors.ErrStorageError
+				}
+
+				require.ErrorIs(t, err, wantErr)
 				require.NotErrorIs(t, err, retriedErr)
 			}
 
 			require.Equal(t, wantCalls, store.spendCalls, "spend calls")
 			require.Equal(t, tc.wantReads, store.reads, "check-only reads")
 			require.Equal(t, tc.wantClears, store.clears, "clears")
-			require.InDelta(t, 1, prometheustestutil.ToFloat64(exhausted)-before, 0, "the budget is counted spent before the check")
+			require.InDelta(t, wantExhausted, prometheustestutil.ToFloat64(exhausted)-before, 0, "a spent budget is counted before the check")
 		})
 	}
 }

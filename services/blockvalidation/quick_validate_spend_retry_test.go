@@ -37,8 +37,10 @@ type spendRetrySpyStore struct {
 	failErr      map[chainhash.Hash]error
 	// failSpends[txid] is returned beside failErr[txid], as a store returns the refused spends.
 	failSpends map[chainhash.Hash][]*utxo.Spend
-	// failFirst[txid] is returned once, before the failures failuresLeft counts.
-	failFirst  map[chainhash.Hash]error
+	// failFirst[txid] are returned one per call, before the failures failuresLeft counts.
+	failFirst map[chainhash.Hash][]error
+	// multiErrs is how many list calls fail whole, with a storage error, before one runs.
+	multiErrs  int
 	spendCalls atomic.Int64
 }
 
@@ -46,6 +48,15 @@ type spendRetrySpyStore struct {
 // SpendAndCreate, so the wrapper sees every call quick validation makes when it applies a
 // batch as one list.
 func (s *spendRetrySpyStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
+	s.mu.Lock()
+	if s.multiErrs > 0 {
+		s.multiErrs--
+		s.mu.Unlock()
+
+		return nil, errors.NewStorageError("the list call failed")
+	}
+	s.mu.Unlock()
+
 	return utxo.DefaultSpendAndCreateMulti(ctx, s, utxo.UniformSpendAndCreateMultiWidths(1), txs, blockHeight, opts...)
 }
 
@@ -63,9 +74,9 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	h := *tx.TxIDChainHash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err, ok := s.failFirst[h]; ok {
-		delete(s.failFirst, h)
-		return nil, nil, err
+	if errs := s.failFirst[h]; len(errs) > 0 {
+		s.failFirst[h] = errs[1:]
+		return nil, nil, errs[0]
 	}
 	if n, ok := s.failuresLeft[h]; ok && n > 0 {
 		s.failuresLeft[h] = n - 1
@@ -284,14 +295,14 @@ func (j blockJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (boo
 
 func (j blockJudge) Basis() string { return utxo.StuckFlagBasisRows }
 
-// TestQuickValidateStuckFlagRetry pins the stuck-flag check at quick validation's three spend sites,
-// for a spend refused TX_CREATING: nothing at off, a check that writes nothing at shadow, and at
-// lanes a clear of a mined parent and one more try, which is the only one even if it fails again.
-func TestQuickValidateStuckFlagRetry(t *testing.T) {
-	sites := []struct {
-		name  string
-		apply func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error
-	}{
+// quickSpendSite is one of quick validation's three spend sites, applying txs as block's.
+type quickSpendSite struct {
+	name  string
+	apply func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error
+}
+
+func quickSpendSites() []quickSpendSite {
+	return []quickSpendSite{
 		{name: "spendBatchWithRetry", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
 			return u.spendBatchWithRetry(context.Background(), block, txs, false)
 		}},
@@ -307,6 +318,13 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			return u.applyList(context.Background(), block, txs, txids, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
 		}},
 	}
+}
+
+// TestQuickValidateStuckFlagRetry pins the stuck-flag check at quick validation's three spend sites,
+// for a spend refused TX_CREATING: nothing at off, a check that writes nothing at shadow, and at
+// lanes a clear of a mined parent and one more try, which is the only one even if it fails again.
+func TestQuickValidateStuckFlagRetry(t *testing.T) {
+	sites := quickSpendSites()
 
 	cases := []struct {
 		name  string
@@ -316,6 +334,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		refusals int
 		// firstErr, when set, is the store's answer to the first call, before the refusals.
 		firstErr error
+		// lastAttempt makes every attempt but the last fail with a storage error, so the refusal
+		// and its clear come on the last one.
+		lastAttempt bool
+		// skipSites are the sites the case cannot reach.
+		skipSites map[string]bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -334,6 +357,10 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		{name: "lanes: cleared and retried", step: settings.LaneMigrationLanes, mined: true, refusals: 1, wantTouched: 1, wantClears: 1},
 		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusals: 1, wantErr: true, wantTouched: 1},
 		{name: "lanes: refused again after the clear, checked once", step: settings.LaneMigrationLanes, mined: true, refusals: 2, wantErr: true, wantTouched: 1, wantClears: 1},
+		{name: "lanes: a clear on the last attempt still earns its pass", step: settings.LaneMigrationLanes, mined: true, refusals: 1, lastAttempt: true, wantTouched: 1, wantClears: 1,
+			// Its no-progress rule ends a lone failing spend after one repeat, and its retry after
+			// a clear is a call of its own rather than a pass.
+			skipSites: map[string]bool{"spendBatchWithRetry": true}},
 		{name: "lanes: a child of the cleared transaction goes through with it", step: settings.LaneMigrationLanes, mined: true, refusals: 1, childOfRefused: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: a refusal after a retryable failure still earns its pass", step: settings.LaneMigrationLanes, mined: true, refusals: 1, firstErr: errors.NewStorageError("transient"), wantTouched: 1, wantClears: 1},
 		// applyOneByOne retries the storage error at once and checks only a call that still fails.
@@ -343,7 +370,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 	for _, site := range sites {
 		for _, tc := range cases {
 			t.Run(site.name+"/"+tc.name, func(t *testing.T) {
-				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash]error{}}
+				if tc.skipSites[site.name] {
+					t.Skip("the site cannot reach this case")
+				}
+
+				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]error{}}
 				store := &stuckSpyStore{spendRetrySpyStore: spy}
 
 				u, block, txs := newSpendRetryHarness(t, spy)
@@ -375,7 +406,19 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				}
 
 				if tc.firstErr != nil {
-					spy.failFirst[h] = tc.firstErr
+					spy.failFirst[h] = []error{tc.firstErr}
+				}
+
+				if tc.lastAttempt {
+					// Quick validation's three sites each try 1 + 10 times.
+					const failedAttempts = 10
+					if site.name == "applyList" {
+						spy.multiErrs = failedAttempts
+					} else {
+						for range failedAttempts {
+							spy.failFirst[h] = append(spy.failFirst[h], errors.NewStorageError("transient"))
+						}
+					}
 				}
 
 				wantTouched := tc.wantTouched
@@ -449,7 +492,7 @@ func (c stuckChainIDs) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []
 	return false, nil
 }
 
-// TestQuickValidateClearsStuckCreatingOnAerospike spends, through block validation on a real
+// TestQuickValidateClearsStuckCreatingOnAerospike spends, at each quick-validation site on a real
 // Aerospike store, an output of a parent whose create was killed after its first page cleared. Only
 // at lanes, with the parent mined, does the clear land and the spend go through.
 func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
@@ -475,79 +518,85 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 		{name: "off: refused, flag kept", step: settings.LaneMigrationOff, mined: true, wantErr: true},
 	}
 
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+	var lockTime uint32
 
-			tSettings := quickTestSettings(t, false)
-			tSettings.UtxoStore.UtxoBatchSize = 4 // ten outputs: the master holds 0-3, page 1 4-7, page 2 8-9
+	for _, site := range quickSpendSites() {
+		for _, tc := range cases {
+			lockTime++
 
-			store := openQuickLaneAerospike(t, tSettings, false)
-			aero, ok := store.(*utxoaerospike.Store)
-			require.True(t, ok)
+			t.Run(site.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
 
-			parent := bt.NewTx()
-			parent.LockTime = uint32(i + 1)
-			require.NoError(t, parent.From("0000000000000000000000000000000000000000000000000000000000000000", 0,
-				"76a914000000000000000000000000000000000000000088ac", 1000))
+				tSettings := quickTestSettings(t, false)
+				tSettings.UtxoStore.UtxoBatchSize = 4 // ten outputs: the master holds 0-3, page 1 4-7, page 2 8-9
 
-			for range 10 {
-				require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
-			}
+				store := openQuickLaneAerospike(t, tSettings, false)
+				aero, ok := store.(*utxoaerospike.Store)
+				require.True(t, ok)
 
-			_, err := aero.Create(ctx, parent, createdAt)
-			require.NoError(t, err)
+				parent := bt.NewTx()
+				parent.LockTime = lockTime
+				require.NoError(t, parent.From("0000000000000000000000000000000000000000000000000000000000000000", 0,
+					"76a914000000000000000000000000000000000000000088ac", 1000))
 
-			hash := *parent.TxIDChainHash()
-			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: createdAt, OnLongestChain: true})
-			require.NoError(t, err)
+				for range 10 {
+					require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+				}
 
-			key := func(idx uint32) *aerospike.Key {
-				k, keyErr := aerospike.NewKey(aero.GetNamespace(), aero.GetSet(), uaerospike.CalculateKeySourceInternal(&hash, idx))
-				require.NoError(t, keyErr)
-
-				return k
-			}
-
-			creating := func(idx uint32) bool {
-				rec, getErr := aero.GetClient().Get(nil, key(idx), fields.Creating.String())
-				require.NoError(t, getErr)
-
-				v, _ := rec.Bins[fields.Creating.String()].(bool)
-
-				return v
-			}
-
-			// The create was killed after it cleared page 1: page 2 and the master still say creating.
-			for _, idx := range []uint32{2, 0} {
-				require.NoError(t, aero.GetClient().PutBins(nil, key(idx), aerospike.NewBin(fields.Creating.String(), true)))
-			}
-
-			out := parent.Outputs[9]
-			child := bt.NewTx()
-			require.NoError(t, child.From(hash.String(), 9, out.LockingScript.String(), out.Satoshis))
-			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
-
-			u := newQuickTestBlockValidation(t, tSettings, store)
-			u.settings.UtxoStore.LaneMigration = tc.step
-			u.stuckFlagJudge = utxo.BlockIDJudge{Chain: stuckChainIDs{blockID: tc.mined}}
-
-			block := &model.Block{Height: spendHeight, ID: blockID + 2, Header: model.GenesisBlockHeader}
-
-			err = u.spendBatchWithRetry(ctx, block, []*bt.Tx{child}, false)
-			if tc.wantErr {
-				require.ErrorIs(t, err, errors.ErrTxCreating)
-			} else {
+				_, err := aero.Create(ctx, parent, createdAt)
 				require.NoError(t, err)
-			}
 
-			require.Equal(t, tc.wantErr, creating(2), "page 2's flag")
-			require.Equal(t, tc.wantErr, creating(0), "the master's flag")
+				hash := *parent.TxIDChainHash()
+				_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: createdAt, OnLongestChain: true})
+				require.NoError(t, err)
 
-			res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &hash, Vout: 9, UTXOHash: mustUTXOHash(t, &hash, 9, out)})
-			require.NoError(t, err)
-			require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of output 9")
-		})
+				key := func(idx uint32) *aerospike.Key {
+					k, keyErr := aerospike.NewKey(aero.GetNamespace(), aero.GetSet(), uaerospike.CalculateKeySourceInternal(&hash, idx))
+					require.NoError(t, keyErr)
+
+					return k
+				}
+
+				creating := func(idx uint32) bool {
+					rec, getErr := aero.GetClient().Get(nil, key(idx), fields.Creating.String())
+					require.NoError(t, getErr)
+
+					v, _ := rec.Bins[fields.Creating.String()].(bool)
+
+					return v
+				}
+
+				// The create was killed after it cleared page 1: page 2 and the master still say creating.
+				for _, idx := range []uint32{2, 0} {
+					require.NoError(t, aero.GetClient().PutBins(nil, key(idx), aerospike.NewBin(fields.Creating.String(), true)))
+				}
+
+				out := parent.Outputs[9]
+				child := bt.NewTx()
+				require.NoError(t, child.From(hash.String(), 9, out.LockingScript.String(), out.Satoshis))
+				require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
+
+				u := newQuickTestBlockValidation(t, tSettings, store)
+				u.settings.UtxoStore.LaneMigration = tc.step
+				u.stuckFlagJudge = utxo.BlockIDJudge{Chain: stuckChainIDs{blockID: tc.mined}}
+
+				block := &model.Block{Height: spendHeight, ID: blockID + 2, Header: model.GenesisBlockHeader}
+
+				err = site.apply(u, block, []*bt.Tx{child})
+				if tc.wantErr {
+					require.ErrorIs(t, err, errors.ErrTxCreating)
+				} else {
+					require.NoError(t, err)
+				}
+
+				require.Equal(t, tc.wantErr, creating(2), "page 2's flag")
+				require.Equal(t, tc.wantErr, creating(0), "the master's flag")
+
+				res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &hash, Vout: 9, UTXOHash: mustUTXOHash(t, &hash, 9, out)})
+				require.NoError(t, err)
+				require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of output 9")
+			})
+		}
 	}
 }
 
