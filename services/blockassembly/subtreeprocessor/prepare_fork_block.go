@@ -306,9 +306,10 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // subtree lists, if it is built and the tip is still the one it was prepared against. A set that
 // is still being built is not used: it runs on a quarter of the cores and the reorg's own build
 // runs on all of them, so its build is cancelled, and ended, instead. The wait for that end has no
-// limit: it lasts as long as the build's slowest in-flight subtree read, which the slow path would
-// wait on in the same store. Every prepared set is let go, taken or not, and a set for other blocks
-// is ended the same way. The final return value
+// limit. A cancel stops only the work that checks the context: a subtree already opened is still
+// read, checked and inserted, depending on the store, and the set can still be frozen. Every
+// prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
+// reorg can also wait on the build of a set it does not need. The final return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
 func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
 	stp.preparedMu.Lock()
@@ -344,7 +345,7 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 	case <-taken.done:
 	default:
 		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
-		// for, which is short because the reads stop with their context. Its partial set may
+		// for, for as long as the work the cancel does not stop takes (see above). Its partial set may
 		// remain allocated until GC, so the reorg gate charges the full set as a bound.
 		taken.cancel()
 		<-taken.done
