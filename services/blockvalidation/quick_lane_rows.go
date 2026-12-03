@@ -431,7 +431,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	}
 
 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
-	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord)
+	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord, nil)
 	if err == nil {
 		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
 	}
