@@ -291,7 +291,8 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	_, err = service.Prune(pruneCtx, pruneHeight, "<test-hash>")
 	require.NoError(t, err)
 
-	deadline := time.Unix(0, service.laneJudgeDeadline.Load())
+	deadline := service.laneJudgeDeadline.Load()
+	require.NotNil(t, deadline)
 	require.False(t, deadline.Before(passStart.Add(2*time.Minute)), "a pass starts a two-minute judging budget")
 	require.False(t, deadline.After(time.Now().Add(2*time.Minute)), "a pass starts a two-minute judging budget")
 
@@ -1080,6 +1081,9 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	t.Cleanup(func() { laneJudgePassBudget = spend })
 
 	svc.startLanePass()
+	deadline := svc.laneJudgeDeadline.Load()
+	require.NotNil(t, deadline)
+	require.NotEqual(t, deadline.Round(0), *deadline, "the pass deadline retains its monotonic clock reading")
 
 	for range 2 {
 		processed, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
@@ -1097,7 +1101,7 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	svc.startLanePass()
 	require.False(t, svc.laneBudgetLogged.Load(), "a new pass logs its own budget")
 
-	svc.laneJudgeDeadline.Store(0)
+	svc.laneJudgeDeadline.Store(nil)
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		for _, r := range records {
 			br := r.BatchRec()
@@ -1128,7 +1132,8 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 			return nil
 		}
 
-		svc.laneJudgeDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+		deadline := time.Now().Add(-time.Second)
+		svc.laneJudgeDeadline.Store(&deadline)
 
 		for _, r := range records {
 			r.BatchRec().ResultCode = types.OK

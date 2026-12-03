@@ -176,9 +176,9 @@ type Service struct {
 	// lanePageReadsStale counts the lane rule's page reads that outlived lanePageReadTimeout and are
 	// still running in the Aerospike client; while any is, no new page read starts.
 	lanePageReadsStale atomic.Int32
-	// laneJudgeDeadline ends the current pass's lane judging, in Unix nanoseconds, 0 for no limit
+	// laneJudgeDeadline ends the current pass's lane judging, nil for no limit
 	// (startLanePass); laneBudgetLogged is whether the pass logged that it spent its budget.
-	laneJudgeDeadline atomic.Int64
+	laneJudgeDeadline atomic.Pointer[time.Time]
 	laneBudgetLogged  atomic.Bool
 }
 

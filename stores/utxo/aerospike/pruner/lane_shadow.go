@@ -96,7 +96,8 @@ func (s *Service) laneQueryBins(binNames []string) []string {
 
 // startLanePass starts a pruner pass's judging budget.
 func (s *Service) startLanePass() {
-	s.laneJudgeDeadline.Store(time.Now().Add(laneJudgePassBudget).UnixNano())
+	deadline := time.Now().Add(laneJudgePassBudget)
+	s.laneJudgeDeadline.Store(&deadline)
 	s.laneBudgetLogged.Store(false)
 }
 
@@ -104,7 +105,7 @@ func (s *Service) startLanePass() {
 // processed before the service's first pass has no budget; after that, the last pass's deadline holds.
 func (l *laneShadow) overBudget() bool {
 	deadline := l.s.laneJudgeDeadline.Load()
-	if deadline == 0 || time.Now().UnixNano() < deadline {
+	if deadline == nil || time.Now().Before(*deadline) {
 		return false
 	}
 
