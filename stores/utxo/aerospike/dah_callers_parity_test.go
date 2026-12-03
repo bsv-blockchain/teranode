@@ -2,6 +2,8 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -767,6 +769,55 @@ func TestPreserveChildDAH(t *testing.T) {
 				rec1, err := client.Get(nil, k1)
 				require.NoError(t, err)
 				require.NotNil(t, rec1.Bins[fields.DeleteAtHeight.String()], "the injected failure must have left the page DAH in place")
+			})
+
+			// The page follow-up runs inside each chunk, so its read and writes are bounded by the chunk
+			// like the preserve itself: with one master per chunk, no call may touch two masters' records.
+			t.Run("each chunk clears its own masters' pages", func(t *testing.T) {
+				prevChunkSize := tSettings.Pruner.UTXOChunkSize
+				tSettings.Pruner.UTXOChunkSize = 1
+				defer func() { tSettings.Pruner.UTXOChunkSize = prevChunkSize }()
+
+				k0a, k1a, hashA := setup(t, 5, true, 300, 300)
+				k0b, k1b, hashB := setup(t, 6, true, 300, 300)
+
+				owner := map[string]int{
+					k0a.String(): 0, k1a.String(): 0,
+					k0b.String(): 1, k1b.String(): 1,
+				}
+
+				var (
+					mu    sync.Mutex
+					mixed []string
+				)
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					masters := map[int]bool{}
+
+					for _, r := range records {
+						if m, ok := owner[r.BatchRec().Key.String()]; ok {
+							masters[m] = true
+						}
+					}
+
+					if len(masters) > 1 {
+						mu.Lock()
+						mixed = append(mixed, fmt.Sprintf("%T of %d records", records[0], len(records)))
+						mu.Unlock()
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+				defer store.SetBatchOperateFn(nil)
+
+				require.NoError(t, store.PreserveTransactions(ctx, []chainhash.Hash{*hashA, *hashB}, 999))
+				require.Empty(t, mixed, "a batch touched both masters' records")
+
+				for _, k := range []*aerospike.Key{k1a, k1b} {
+					rec, err := client.Get(nil, k)
+					require.NoError(t, err)
+					require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "every chunk's pages must lose their DAH")
+				}
 			})
 
 			t.Run("a missing page is skipped and not recreated", func(t *testing.T) {

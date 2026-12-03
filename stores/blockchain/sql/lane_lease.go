@@ -81,7 +81,8 @@ const (
 // the same clock. Closing is one conditional UPDATE from open to closed, and only the caller whose
 // UPDATE changed the row writes the close row, so a release and a sweep racing write one.
 //
-// Open and a renewal that asks for a grant take the hand-out lock, which serialises every grant.
+// Open, a renewal that asks for a grant, and the sweep take the hand-out lock, which serialises every
+// grant and every sweep.
 // On SQLite every lease call takes it, because one process owns the file and concurrent writers on
 // a shared cache fail with a table lock instead of waiting.
 
@@ -253,12 +254,14 @@ func (s *SQL) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease
 }
 
 // CloseStaleLaneLeases closes every open lease whose last renewal is closeAfter or more old on the
-// database clock, and records each as lapsed. It returns how many it closed. Several blockchain
-// pods may sweep at once: the conditional close makes each lease close once.
+// database clock, and records each as lapsed. It returns how many it closed. It takes the hand-out
+// lock, as an open does before its own sweep: one UPDATE locks many rows in the order it meets them,
+// and a row an update has moved is met in another order by a scan that starts later, so two sweeps
+// running at once can deadlock. The conditional close still makes each lease close once.
 func (s *SQL) CloseStaleLaneLeases(ctx context.Context, closeAfter time.Duration) (int, error) {
 	var closed int
 
-	err := s.leaseTx(ctx, false, func(tx *sql.Tx) error {
+	err := s.leaseTx(ctx, true, func(tx *sql.Tx) error {
 		var err error
 
 		closed, err = s.closeStale(ctx, tx, closeAfter)

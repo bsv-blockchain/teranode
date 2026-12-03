@@ -222,8 +222,8 @@ func TestLaneGateBlockShape(t *testing.T) {
 }
 
 // BenchmarkLaneGateBuild is the build stage of the gate: decoding each subtree's lane bitmaps
-// file, as block validation reads it, then merging and building the rows. The insert stage is
-// BenchmarkStoreBlockLaneMapRows in stores/blockchain/sql.
+// file, as block validation's mined step reads it, then merging and building the rows. The insert
+// that follows is not part of it.
 func BenchmarkLaneGateBuild(b *testing.B) {
 	shapes := []struct {
 		name                    string

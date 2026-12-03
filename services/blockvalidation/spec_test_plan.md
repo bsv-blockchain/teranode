@@ -334,8 +334,8 @@ Status codes: **C** covered, **P** partial, **G** pins a gap, **N** none. Unless
 | QUICK-011 | C | quick coinbase rule tests | — |
 | QUICK-012 | N | — | forged previous-output data re-resolved |
 | QUICK-013 | P | `TestQuickValidate_OutpointOnly_NoDecorate_ZeroFees` (mock store) | refusal above the checkpoint |
-| QUICK-014 | P | lock-gating tests (call flags only) | unlock strictly after AddBlock; real-store lock state |
-| QUICK-015 | N | — | unlock after crash (GAP-BV-030, 056) |
+| QUICK-014 | P | lock-gating tests (call flags only) | real-store check that outputs stay locked until the unlock, which runs before the block row exists |
+| QUICK-015 | C | `TestQuickValidate_KillAtEveryWrite_CatchupRecovers`, `TestGapBV056_UnlockBeforeTheStore` | — |
 | QUICK-016 | P | `TestBatchList_ChainedAndIndependentMix`, `TestBatchList_RetryKeepsAFailedChildsParent` | positive ordering under delay |
 | QUICK-017 | P | `TestSpendBatchWithRetry` (spend wave, mock store); `TestBatchList_StoreFaultRetriesTheList`, `TestBatchList_RetryWithNoProgressGivesUp` | cap of 10; `ErrSpent` |
 | QUICK-018 | P | `TestBatchList_CancelStopsTheBackoff`, `TestBatchList_CallBoundExpiryIsARetryNotAVerdict` | sibling failure during an in-flight store call (GAP-BV-055, resolved by #1909) |
@@ -502,10 +502,11 @@ A crash point is a moment where the process can stop, or a call can fail, betwee
 | F3 | inside the store's create wave (`SpendAndCreateMulti`) | some creates done | replay | as F2 |
 | F4 | inside the chained spend wave | some spends done | replay | as F2 |
 | F5 | between batches | earlier batches applied | replay, reusing the ID from the first transaction | same ID; correct even if that transaction was mined elsewhere before |
-| F6 | all batches applied, before AddBlock | locked outputs, no block row | replay, or none if never retried | no orphaned locked outputs |
-| F7 | AddBlock fails | as F6; full validation then runs over partial state | full validation | same result as a clean full validation |
-| F8 | after AddBlock, before or during unlock | committed, outputs locked; on a non-crash error, subtree files deleted (GAP-BV-056) | **none** (GAP-BV-030) | outputs unlocked; files present |
-| F9 | after unlock, before cache update | cache only | not needed | — |
+| F6 | all batches applied, before the unlock | outputs locked unless the lock skip applies, no block row, reservation held | quick validation's retry | no orphaned locked outputs |
+| F7 | after the unlock, before AddBlock, or AddBlock fails for a reason other than F7a and the block is not stored | outputs unlocked, no block row, reservation held; a store without an id is refused | quick validation's retry | same result as a clean quick validation |
+| F7a | AddBlock refuses the id as not above the parent's | outputs unlocked, no block row, reservation dropped; a store without an id is allowed | quick validation's retry on a freshly decoded block reserves a new id and stores it | as a clean quick validation; a full validation without a header proof on the outpoint-only path can instead reject the block on its fee-0 records and store it invalid |
+| F8 | after AddBlock | committed, outputs unlocked | not needed | — |
+| F9 | after AddBlock, before cache update | cache only | not needed | — |
 | F10 | async subtree write fails | committed with `subtrees_set`, files never written (GAP-BV-029) | **none** | every `subtrees_set` block has its files |
 
 ---
@@ -595,13 +596,13 @@ Priorities: **P0** catches a consensus divergence, data loss or state corruption
 | # | P | Type | Test | Asserts | IDs |
 |---|---|---|---|---|---|
 | 32 | P0 | fail-point | Crash and replay at every cut point of the multi-wave apply | replay equals a clean run (the `SpendAndCreateMultiRepeatAtCutPoints` pattern), both outpoint modes | QUICK-016, 017, 019 |
-| 33 | P0 | fail-point | Post-AddBlock failures (fail today, GAP-BV-029, 030, 056) | unlock fails, process dies before unlock, async write fails: outputs end unlocked and files present | QUICK-015, 020, 021 |
+| 33 | P0 | fail-point | Commit-tail failures (GAP-BV-029, 056; 030 resolved) | unlock fails, process dies between the unlock and AddBlock, async write fails: the block ends stored, outputs unlocked and files present | QUICK-015, 020, 021 |
 | 34 | P0 | metamorphic | Quick vs full validation | one generated chain (in-block parents, chained transactions, OP_RETURN, coinbase spends) through quick outpoint-only, quick normal and full validation: same verdict, identical UTXO state; also on single-fault mutations | QUICK-003, 013, 023, 027 |
 | 35 | P0 | property | Whole-block idempotent replay | apply twice, N times, or after a random prefix: same UTXO set, same block ID, nothing created twice | QUICK-019 |
 | 36 | P0 | race | In-flight store call not cancelled by a sibling failure (regression guard for GAP-BV-055, resolved by #1909) | a sibling failure does not cancel a create in flight; no call starts after cancellation | QUICK-018 |
 | 37 | P0 | differential | Route-decision grid | every combination of height, checkpoints, override, flags, store capability, base URL and proof gives the same decision in Block Validation's and legacy netsync's route logic; the override never widens any fast path | QUICK-003, 006, 007, 028, 029 |
 | 38 | P1 | unit | Retry semantics, all waves | cap of 10, 2 s backoff, no-progress stop, `ErrSpent` and conflicts fail hard; create wave retries (fails today, GAP-BV-031) | QUICK-017 |
-| 39 | P1 | unit | Ordering and files | unlock after AddBlock; no separate notification; DAH = height + retention; no subtree-meta file | QUICK-014, 020, 022 |
+| 39 | P1 | unit | Ordering and files | unlock before AddBlock; no separate notification; DAH = height + retention; no subtree-meta file | QUICK-014, 020, 022 |
 | 40 | P1 | unit | Forged previous-output data | inflated satoshis and forged script are re-resolved in normal mode | QUICK-012 |
 | 41 | P1 | property | Block-ID reuse | a block whose first transaction was mined elsewhere before must not reuse that block's ID | QUICK-019 |
 | 42 | P1 | unit | Startup refusal (fails today, GAP-BV-032) | unspendable-skip with Block Persister enabled refuses to start | QUICK-024 |

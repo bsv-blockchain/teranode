@@ -359,9 +359,6 @@ func (c *Client) AddBlock(ctx context.Context, block *model.Block, peerID string
 		OptionInvalid:     storeBlockOptions.Invalid,
 		OptionID:          storeBlockOptions.ID,
 		CoinbaseBump:      block.CoinbaseBUMP,
-		LaneMapRows:       laneMapRowsToProto(storeBlockOptions.LaneMapRows),
-		// Sent only with rows, so a block stored without lanes is the same on the wire.
-		LaneMapRowsOwnBlock: storeBlockOptions.LaneMapRowsOwnBlock && len(storeBlockOptions.LaneMapRows) > 0,
 	}
 
 	for _, subtreeHash := range block.Subtrees {
@@ -546,6 +543,15 @@ func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow
 	}
 
 	return laneMapRowsFromProto(resp.GetRows())
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored.
+func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
 }
 
 // LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).

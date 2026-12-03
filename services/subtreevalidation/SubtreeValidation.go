@@ -1284,13 +1284,14 @@ const laneBitmapsService = "subtreevalidation"
 // so the subtree is not stored without the file; the meta and subtree writes need the same
 // database. Bitmaps that cannot be encoded are a lane fault, not a store one, and at shadow
 // nothing acts on lanes, so they do not stop the subtree: they are logged and counted, and the
-// block that lists the subtree goes without rows. Either failure counts as write_failed. A file
+// mined step writes the missing file again from the subtree's records. Either failure counts as
+// write_failed. A file
 // already there, from an earlier validation of the same subtree, is kept.
 func (u *Server) storeSubtreeLaneBitmaps(ctx context.Context, subtreeHash *chainhash.Hash, bitmaps lane.SubtreeBitmaps, dah uint32) error {
 	data, err := lane.EncodeSubtreeBitmaps(bitmaps)
 	if err != nil {
 		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
-		u.logger.Warnf("[ValidateSubtreeInternal][%s] storing the subtree without its lane bitmaps file, which could not be encoded, its block will go without lane rows: %v", subtreeHash.String(), err)
+		u.logger.Warnf("[ValidateSubtreeInternal][%s] storing the subtree without its lane bitmaps file, which could not be encoded; the mined step writes it again: %v", subtreeHash.String(), err)
 
 		return nil
 	}

@@ -22,7 +22,6 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
-	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -120,8 +119,9 @@ func TestShadowLaneDuplicatesComparesSetMinedsVerdict(t *testing.T) {
 	rows, err := lane.BuildMapRows(3, lanePositions(5))
 	require.NoError(t, err)
 
-	id, _, err := store.StoreBlock(context.Background(), blk, "", blockchainoptions.WithLaneMapRows(rows))
+	id, _, err := store.StoreBlock(context.Background(), blk, "")
 	require.NoError(t, err)
+	require.NoError(t, store.InsertLaneMapRows(context.Background(), uint32(id), rows)) //nolint:gosec // a test block ID
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
@@ -446,8 +446,9 @@ func TestShadowLaneDuplicatesDoesNotWaitForItsLoad(t *testing.T) {
 	rows, err := lane.BuildMapRows(3, lanePositions(5))
 	require.NoError(t, err)
 
-	id, _, err := store.StoreBlock(context.Background(), blk, "", blockchainoptions.WithLaneMapRows(rows))
+	id, _, err := store.StoreBlock(context.Background(), blk, "")
 	require.NoError(t, err)
+	require.NoError(t, store.InsertLaneMapRows(context.Background(), uint32(id), rows)) //nolint:gosec // a test block ID
 
 	source.release = make(chan struct{})
 	agree := laneReaderAnswer(t, lanereader.ReaderBlockDuplicate, lanereader.KindAgree)

@@ -79,7 +79,7 @@ import (
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v73" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v74" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 

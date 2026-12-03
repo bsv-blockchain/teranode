@@ -20,6 +20,7 @@ var (
 	prometheusLaneReaderLoads         *prometheus.CounterVec
 	prometheusLaneReaderRebuilds      *prometheus.CounterVec
 	prometheusLaneReaderFollowErrors  prometheus.Counter
+	prometheusLaneReaderLateRows      prometheus.Counter
 
 	prometheusLaneReaderPrepareFailures *prometheus.CounterVec
 
@@ -98,6 +99,13 @@ func initMetrics() {
 			Subsystem: "lane_reader",
 			Name:      "follow_errors_total",
 			Help:      "Failed steps of the lane index following the main chain, and failed reads of the best block's mined_set flag; each is retried",
+		})
+
+		prometheusLaneReaderLateRows = promauto.NewCounter(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "late_rows_total",
+			Help:      "Blocks the lane index loaded without rows, before their mined step, that got rows when the follower read them again once the best block was mined",
 		})
 
 		prometheusLaneReaderPrepareFailures = promauto.NewCounterVec(prometheus.CounterOpts{

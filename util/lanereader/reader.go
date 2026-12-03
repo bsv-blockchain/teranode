@@ -10,9 +10,9 @@
 // The Reader loads the rows of the last two days of main-chain blocks at start, then follows the
 // main chain: once a second it reads the best block, walks back along the chain until it meets a
 // block it holds, loads the rows of every block on the way, one call per block by ID, and moves
-// its index's tip. Loading by ID along the chain is the only way rows enter the index, so the
-// rows of a block deleted before the index read its header, which name an ID no chain reaches,
-// never enter. A block deleted between the header read and the row read, or after it was loaded,
+// its index's tip. Rows enter the index only by ID, along the chain or, for a block loaded before
+// its mined step, on the follower's one read of it again (rereadRows), so the rows of a block
+// deleted before the index read its header, which name an ID no chain reaches, never enter. A block deleted between the header read and the row read, or after it was loaded,
 // keeps its rows in use until the next tip move, and is then off the main chain (counted off_chain
 // where a height names it) until the floors pass it; a rewind runs with the node stopped.
 // A reorg moves the tip
@@ -114,6 +114,13 @@ type Reader struct {
 	// can move it.
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
+
+	// rowsDue are loaded blocks with no rows whose mined_set was false when loaded: the mined step
+	// inserts a block's rows before it sets mined_set, so their rows can still come. The follower
+	// reads each once, after a poll finds the best block mined (rereadRows). Held under the load
+	// token. bestMined is that poll's reading; only the follower touches it.
+	rowsDue   map[uint32]struct{}
+	bestMined bool
 }
 
 // minedWait is a best block whose mined write has not finished, and when its answers stop counting
@@ -247,6 +254,8 @@ func (r *Reader) follow(ctx context.Context) {
 
 		tip = next
 
+		r.rereadRows(ctx)
+
 		sleep(ctx, pollInterval)
 	}
 }
@@ -325,8 +334,8 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 }
 
 // noteMinedWrite records whether today's mined write of the best block has finished, reading its
-// mined_set flag every poll: a block's rows commit with it, today's mined state lands seconds
-// later, and a reorg or an invalidation can clear the flag again. A failed read, or a write still
+// mined_set flag every poll: the flag lands after the block is stored, once the mined step has
+// inserted its rows, and a reorg or an invalidation can clear it. A failed read, or a write still
 // unfinished minedWriteLimit after the block was stored, leaves no block pending, so its answers
 // count as they did.
 func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
@@ -338,6 +347,8 @@ func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 	if err == nil && meta == nil {
 		err = errors.NewProcessingError("the blockchain service returned no metadata for block %s", best.String())
 	}
+
+	r.bestMined = err == nil && meta.MinedSet
 
 	switch {
 	case err != nil:
@@ -393,6 +404,7 @@ func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string)
 	}
 
 	idx := lane.NewIndex(r.settleDepth)
+	r.rowsDue = nil
 
 	if err = r.load(ctx, idx, headers, metas); err != nil {
 		return err
@@ -524,9 +536,68 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 		if err := idx.AddBlock(b, rows[i]); err != nil {
 			return err
 		}
+
+		if len(rows[i]) == 0 && !metas[i].MinedSet && metas[i].TxCount > 1 {
+			if r.rowsDue == nil {
+				r.rowsDue = map[uint32]struct{}{}
+			}
+
+			r.rowsDue[metas[i].ID] = struct{}{}
+		}
 	}
 
 	return nil
+}
+
+// rereadRows reads once the rows of each block in rowsDue, after a poll found the best block
+// mined, and gives the index those it finds (Index.FillRows). A read that succeeds drops the
+// block, also when it finds no rows, and it can run before that block's own mined step has
+// inserted them. A read that fails keeps the block for the next poll. Rows that land after the
+// read are loaded at the next rebuild.
+func (r *Reader) rereadRows(ctx context.Context) {
+	if !r.bestMined || !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	if len(r.rowsDue) == 0 {
+		return
+	}
+
+	idx := r.idx.Load()
+	filled := false
+
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	for id := range r.rowsDue {
+		rows, err := r.source.LaneMapRows(readCtx, id)
+		if err != nil {
+			prometheusLaneReaderLoads.WithLabelValues("error").Inc()
+
+			continue
+		}
+
+		prometheusLaneReaderLoads.WithLabelValues("ok").Inc()
+		delete(r.rowsDue, id)
+
+		got, err := idx.FillRows(id, rows)
+		if err != nil {
+			r.logger.Warnf("[lanereader] block %d's rows, read again after it was loaded without any, do not load: %v", id, err)
+
+			continue
+		}
+
+		if got {
+			filled = true
+
+			prometheusLaneReaderLateRows.Inc()
+		}
+	}
+
+	if filled {
+		idx.Publish()
+	}
 }
 
 // prepare loads the ancestry of block hash, which must be stored, into the index and returns the

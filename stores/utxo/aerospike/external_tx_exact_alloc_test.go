@@ -197,6 +197,18 @@ func TestGetExternalTransactionAllocatesBlobSizeOnce(t *testing.T) {
 		require.Less(t, allocated, blobSize*5/4, "decode must allocate the blob about once")
 	})
 
+	t.Run("getExternalOutpoints allocates the decode plus one re-hash serialisation", func(t *testing.T) {
+		var getErr error
+
+		allocated := allocatedBy(func() {
+			_, _, getErr = s.getExternalOutpoints(ctx, parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+		})
+		require.NoError(t, getErr)
+
+		t.Logf("blob %d bytes, getExternalOutpoints allocated %d bytes (%.2fx)", blobSize, allocated, float64(allocated)/float64(blobSize))
+		require.Less(t, allocated, blobSize*9/4, "getExternalOutpoints must allocate about twice the blob")
+	})
+
 	t.Run("getExternalTransaction allocates the decode plus one re-hash serialisation", func(t *testing.T) {
 		var (
 			tx     *bt.Tx
@@ -217,33 +229,57 @@ func TestGetExternalTransactionAllocatesBlobSizeOnce(t *testing.T) {
 	})
 }
 
-// TestGetExternalOutpointsDoesNotPinDroppedOutputs guards the one own-blob path
-// that keeps the per-script decode. getExternalOutpoints drops the inputs and
-// the unspendable outputs and the result is cached. The output it keeps here is
-// more than half the blob, so the sized decode would leave it in the arena slab,
-// where it would keep the dropped data-carrier payload alive with it.
+// TestGetExternalOutpointsDoesNotPinDroppedOutputs: a kept output at least half
+// the blob stays in the sized decode's arena; getExternalOutpoints must copy it
+// out so the dropped data-carrier payload can be collected.
 func TestGetExternalOutpointsDoesNotPinDroppedOutputs(t *testing.T) {
-	const (
-		droppedLen = 24 * mib
-		keptLen    = 28 * mib // over half the blob, so a sized decode would leave it in the slab
-	)
+	const droppedLen = 24 * mib
 
-	s := newFileExternalStore(t)
-	parentHash := storeTx(t, s, buildTwoLargeOutputsTx(t, droppedLen, keptLen))
+	exactlyHalf := func(t *testing.T) *bt.Tx {
+		// Grow the kept script one byte at a time until it is exactly half the blob.
+		keptLen := droppedLen
+		for {
+			tx := buildTwoLargeOutputsTx(t, droppedLen, keptLen)
+			if gap := len(tx.ExtendedBytes()) - 2*len(*tx.Outputs[1].LockingScript); gap > 0 {
+				keptLen += gap
+				continue
+			} else if gap < 0 {
+				t.Fatalf("overshot exact half by %d bytes", -gap)
+			}
 
-	retained := retainedBy(func() any {
-		// A post-Genesis height, so the OP_FALSE OP_RETURN output is dropped.
-		tx, active, err := s.getExternalOutpoints(context.Background(), parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
-		require.NoError(t, err)
-		require.Equal(t, 1, active)
-		require.Nil(t, tx.Outputs[0])
-		require.Greater(t, len(*tx.Outputs[1].LockingScript), keptLen)
+			return tx
+		}
+	}
 
-		return tx
-	})
+	for _, tc := range []struct {
+		name   string
+		parent func(t *testing.T) *bt.Tx
+	}{
+		{"kept script over half the blob", func(t *testing.T) *bt.Tx { return buildTwoLargeOutputsTx(t, droppedLen, 28*mib) }},
+		{"kept script exactly half the blob", exactlyHalf},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newFileExternalStore(t)
+			parent := tc.parent(t)
+			keptLen := len(*parent.Outputs[1].LockingScript)
+			parentHash := storeTx(t, s, parent)
+			parent = nil
 
-	t.Logf("outpoint reconstruction retains %d bytes after GC", retained)
-	require.Less(t, retained, int64(perScriptRetainBound(keptLen, droppedLen)), "the dropped payload must be collectable")
+			retained := retainedBy(func() any {
+				// A post-Genesis height, so the OP_FALSE OP_RETURN output is dropped.
+				tx, active, err := s.getExternalOutpoints(context.Background(), parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+				require.NoError(t, err)
+				require.Equal(t, 1, active)
+				require.Nil(t, tx.Outputs[0])
+				require.Len(t, *tx.Outputs[1].LockingScript, keptLen)
+
+				return tx
+			})
+
+			t.Logf("outpoint reconstruction retains %d bytes after GC", retained)
+			require.Less(t, retained, int64(perScriptRetainBound(keptLen, droppedLen)), "the dropped payload must be collectable")
+		})
+	}
 }
 
 // TestGetExternalTransactionTruncatedBlobOnFileStore checks the sized decode
@@ -336,6 +372,17 @@ func TestGetExternalTransactionUnknownLengthKeepsPerScriptRead(t *testing.T) {
 
 	t.Logf("a held vout 1 script retains %d bytes after GC", retained)
 	require.Less(t, retained, int64(perScriptRetainBound(keptLen, droppedLen)), "the dropped payload must be collectable")
+
+	// With no arena, the outpoint reconstruction has nothing to copy the kept script out of.
+	var fullErr, outpointsErr error
+
+	fullAllocated := allocatedBy(func() { _, fullErr = s.getExternalTransaction(context.Background(), parentHash) })
+	outpointsAllocated := allocatedBy(func() {
+		_, _, outpointsErr = s.getExternalOutpoints(context.Background(), parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+	})
+	require.NoError(t, fullErr)
+	require.NoError(t, outpointsErr)
+	require.Less(t, outpointsAllocated, fullAllocated+keptLen/2, "the kept script must not be copied again")
 }
 
 // TestDecodeOwnTxBlobRefusesArenaAboveMaxArenaAlloc covers a reported length
@@ -400,6 +447,7 @@ func TestGetExternalTransactionHeldParentRetainsNoMoreThanPerScriptRead(t *testi
 	}{
 		{name: "fan-out of 100,000 P2PKH outputs", outputs: 100_000, scriptLen: 25},
 		{name: "five mid-sized outputs", outputs: 5, scriptLen: 4 * mib},
+		{name: "three outputs of a third of the blob", outputs: 3, scriptLen: 6 * mib},
 	}
 
 	for _, tt := range tests {
@@ -436,6 +484,18 @@ func TestGetExternalTransactionHeldParentRetainsNoMoreThanPerScriptRead(t *testi
 
 			t.Logf("blob %d bytes; held parent retains %d bytes after GC, per-script read %d", blobLen, sized, perScript)
 			require.Less(t, sized, perScript+int64(blobLen/2), "the blob must be collectable once every script is copied out")
+
+			// The outpoint reconstruction copies no script a second time: no script here
+			// is half the blob, so the decode has already copied each one out.
+			var fullErr, outpointsErr error
+
+			fullAllocated := allocatedBy(func() { _, fullErr = s.getExternalTransaction(context.Background(), parentHash) })
+			outpointsAllocated := allocatedBy(func() {
+				_, _, outpointsErr = s.getExternalOutpoints(context.Background(), parentHash, s.settings.ChainCfgParams.GenesisActivationHeight+1)
+			})
+			require.NoError(t, fullErr)
+			require.NoError(t, outpointsErr)
+			require.Less(t, outpointsAllocated, fullAllocated+uint64(blobLen/4), "no output may be copied twice")
 		})
 	}
 }

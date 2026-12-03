@@ -473,8 +473,9 @@ func (sm *SyncManager) unifiedRoute(height uint32) bool {
 // parent has committed, so a parent's outputs are never spent before the
 // parent's create has committed; (3) below the checkpoint the block goes
 // through quick validation, whose commitBlock (services/blockvalidation/quick_validate.go)
-// stores it with WithMinedSet(true) after stamping its transactions, so
-// GetBlockIsMined is instantly true and only costs a gRPC round-trip per block.
+// marks it mined once it returns, after stamping its transactions (at lane shadow
+// through its own mined step, unless that step fails and leaves the block to the
+// setMined worker), so GetBlockIsMined would only cost a gRPC round-trip per block.
 // A block that falls back to full validation is tagged later by the
 // setMinedChan worker; (1) and (2) still hold for it.
 func (sm *SyncManager) needsParentMinedWait(origin blockRequestOrigin, height uint32) bool {

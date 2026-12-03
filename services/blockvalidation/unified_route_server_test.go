@@ -698,9 +698,18 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 	for _, tc := range []struct {
 		name         string
 		headerProven bool
+		freshCopy    bool
+		baseURL      string
 	}{
 		{name: "header proven: committed", headerProven: true},
 		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
+		// Legacy sends a new copy with no id, so the store is refused and quick validation finishes it.
+		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
+		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not
+		// stored; with no header proof the block waits for one rather than going to quick validation.
+		{name: "a fresh copy with no header proof: the invalid verdict is refused and not finished here", headerProven: false, freshCopy: true},
+		// Only legacy's copy is handed to quick validation; a peer's copy gets the refusal back.
+		{name: "a fresh copy from a peer: refused and not finished here", headerProven: true, freshCopy: true, baseURL: "http://peer:8000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_full_after_failed_quick")
@@ -722,7 +731,12 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 			// would reuse the child's stored fee of 0; the mock writes the .subtree file it would.
 			us.s.settings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
 
-			us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, "peer-1", "legacy").
+			baseURL := "legacy"
+			if tc.baseURL != "" {
+				baseURL = tc.baseURL
+			}
+
+			us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, "peer-1", baseURL).
 				Run(func(mock.Arguments) {
 					st, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
 					require.NoError(t, err)
@@ -735,8 +749,50 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 				}).
 				Return(nil).Once()
 
-			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", tc.headerProven, block)
+			sent := block
+			if tc.freshCopy {
+				sent = blockForQuickValidationRetry(block)
+			}
+
+			producer := &SafeMockKafkaProducer{}
+			us.s.blockValidation.invalidBlockKafkaProducer = producer
+
+			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", baseURL, tc.headerProven, sent)
 			us.subtreeValidation.AssertExpectations(t)
+
+			producer.Lock()
+			published := producer.publishCalled
+			producer.Unlock()
+
+			if tc.freshCopy && (tc.baseURL != "" || !tc.headerProven) {
+				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks(), "only full validation's refused store")
+				require.False(t, published, "a refused invalid store announces nothing")
+
+				exists, existsErr := us.client.GetBlockExists(ctx, block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "only legacy's header-proven copy is finished by quick validation")
+
+				return
+			}
+
+			if tc.freshCopy {
+				require.NoError(t, err)
+				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.addedBlocks(), "full validation's store, refused, then quick validation's")
+
+				stored, err := us.client.GetBlock(ctx, block.Hash())
+				require.NoError(t, err)
+				require.NotZero(t, sent.SizeInBytes, "precondition: full validation measured the block")
+				require.Equal(t, sent.SizeInBytes, stored.SizeInBytes, "the hand-back keeps the size full validation measured")
+				require.Equal(t, block.TransactionCount, stored.TransactionCount, "the hand-back keeps the block's transaction count")
+
+				_, meta, err := us.client.GetBlockHeader(ctx, block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "quick validation stores the block valid")
+				require.False(t, published, "a refused invalid store announces nothing")
+
+				return
+			}
 
 			if tc.headerProven {
 				require.NoError(t, err, "a header-proven block must not be judged on fees an earlier quick attempt recorded as 0")
@@ -747,6 +803,7 @@ func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptI
 
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errors.ErrBlockInvalid), "expected the coinbase check to reject, got %v", err)
+			require.True(t, published, "an invalid block stored under its id is announced")
 			require.Contains(t, err.Error(), "greater than the fees + block subsidy")
 		})
 	}

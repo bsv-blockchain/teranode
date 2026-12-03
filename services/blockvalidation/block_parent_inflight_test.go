@@ -4,10 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -706,6 +710,322 @@ func TestRunOncePerBlock_SlowSettleOutlastsGrace(t *testing.T) {
 
 	close(release)
 	require.Eventually(t, func() bool { return !bv.IsValidating(parent) }, 2*time.Second, time.Millisecond)
+}
+
+// takeoverHoldLogger holds each caller of runOncePerBlock that is about to take over an attempt
+// that ended without a verdict, until the test closes the channel it sent on held. With holdWait
+// set, it also holds each caller that starts waiting on another attempt until holdWait is closed.
+type takeoverHoldLogger struct {
+	*onceWaitLogger
+	held     chan chan struct{}
+	holdWait chan struct{}
+}
+
+func (l *takeoverHoldLogger) Debugf(format string, args ...interface{}) {
+	l.onceWaitLogger.Debugf(format, args...)
+
+	if l.holdWait != nil && strings.Contains(format, "waiting for concurrent validation") {
+		<-l.holdWait
+	}
+}
+
+func (l *takeoverHoldLogger) Infof(format string, args ...interface{}) {
+	if strings.Contains(format, "another attempt ended without a verdict") {
+		release := make(chan struct{})
+		l.held <- release
+		<-release
+	}
+
+	l.onceWaitLogger.Infof(format, args...)
+}
+
+// TestRunOncePerBlock_HoldsChildrenThroughTakeover pins that a block whose attempt ended without a
+// verdict holds its children until every waiter has taken over or given up. A child released in
+// between goes to catch-up, which pauses mining, while the block is about to be validated again.
+func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
+	cancelled := func() error { return errors.NewContextCanceledError("validation cancelled") }
+
+	tests := []struct {
+		name                   string
+		waiters                int
+		waiterCtxEnded         bool // the waiter's own context ended, so it takes the cancelled result
+		requeuedRetry          bool // the second caller is the revalidation worker's retry, which never waits
+		firstTakeoverCancelled bool // the first waiter to take over also ends without a verdict
+		holdFirstSettle        bool // the waiter replaces the cancelled attempt's entry before it settles
+		wantRuns               int32
+	}{
+		{name: "a live waiter takes over a cancelled attempt", waiters: 1, wantRuns: 1},
+		{name: "a live waiter takes over before the cancelled attempt has settled", waiters: 1, holdFirstSettle: true, wantRuns: 1},
+		{name: "the first takeover also ends cancelled and the second waiter takes over from it", waiters: 2, firstTakeoverCancelled: true, wantRuns: 2},
+		{
+			name: "the first takeover replaces the unsettled attempt's entry, also ends cancelled, and the second waiter takes over", waiters: 2,
+			holdFirstSettle: true, firstTakeoverCancelled: true, wantRuns: 2,
+		},
+		{name: "a waiter whose own context ended gives up", waiters: 1, waiterCtxEnded: true},
+		{name: "a requeued retry holds nothing", requeuedRetry: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := &chainhash.Hash{7}
+			logger := &takeoverHoldLogger{
+				onceWaitLogger: &onceWaitLogger{Logger: ulogger.TestLogger{}, waits: make(chan struct{}, tt.waiters)},
+				held:           make(chan chan struct{}, 4),
+			}
+
+			// A waiter whose context ended is held before it reads the result, so the first
+			// attempt settles while it is still counted.
+			if tt.waiterCtxEnded {
+				logger.holdWait = make(chan struct{})
+			}
+
+			bv := &BlockValidation{logger: logger, blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
+
+			// Attempts that end without a verdict settle in turn: the first attempt, then the
+			// first takeover. A row can hold either settle hook open.
+			firstSettleHold := make(chan struct{})
+			if !tt.holdFirstSettle {
+				close(firstSettleHold)
+			}
+
+			takeoverSettleHold := make(chan struct{})
+			if !tt.firstTakeoverCancelled {
+				close(takeoverSettleHold)
+			}
+
+			var cancelledSettles atomic.Int32
+
+			firstSettling := make(chan struct{})
+
+			wakes := make(chan bool, 64)
+			bv.SetValidationDoneHooks(func(_ *chainhash.Hash, err error) {
+				if err == nil {
+					return
+				}
+
+				switch cancelledSettles.Add(1) {
+				case 1:
+					close(firstSettling)
+					<-firstSettleHold
+				case 2:
+					<-takeoverSettleHold
+				}
+			}, func() { wakes <- bv.IsValidating(parent) })
+
+			nextWake := func(what string) bool {
+				select {
+				case validating := <-wakes:
+					return validating
+				case <-time.After(2 * time.Second):
+					t.Fatalf("no wake: %s", what)
+					return false
+				}
+			}
+
+			nextHold := func(what string) chan struct{} {
+				select {
+				case release := <-logger.held:
+					return release
+				case <-time.After(2 * time.Second):
+					t.Fatalf("no waiter reached the takeover: %s", what)
+					return nil
+				}
+			}
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			firstDone := make(chan error, 1)
+
+			go func() {
+				firstDone <- bv.runOncePerBlock(context.Background(), parent, nil, func(*ValidateBlockOptions) error {
+					close(started)
+					<-release
+
+					return cancelled()
+				})
+			}()
+
+			<-started
+
+			firstEntry, ok := bv.blocksCurrentlyValidating.Get(*parent)
+			require.True(t, ok)
+
+			if tt.requeuedRetry {
+				err := bv.runOncePerBlock(context.Background(), parent, &ValidateBlockOptions{IsRequeuedRetry: true}, func(*ValidateBlockOptions) error {
+					t.Fatal("a requeued retry must not validate while another attempt runs")
+					return nil
+				})
+				require.Error(t, err)
+			}
+
+			waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+			defer cancelWaiter()
+
+			if tt.waiterCtxEnded {
+				cancelWaiter()
+			}
+
+			var runs atomic.Int32
+
+			waiterDone := make(chan error, tt.waiters)
+
+			for range tt.waiters {
+				go func() {
+					waiterDone <- bv.runOncePerBlock(waiterCtx, parent, nil, func(*ValidateBlockOptions) error {
+						if runs.Add(1) == 1 && tt.firstTakeoverCancelled {
+							return cancelled()
+						}
+
+						return nil
+					})
+				}()
+			}
+
+			for range tt.waiters {
+				gateAwait(t, logger.waits, "a waiter to wait on the first attempt")
+			}
+
+			close(release)
+			require.Error(t, awaitResult(t, firstDone, "the first attempt"))
+
+			remaining := tt.waiters
+
+			if tt.holdFirstSettle {
+				gateAwait(t, firstSettling, "the first attempt's settle hook to start")
+			} else {
+				gateAwait(t, firstEntry.settled, "the first attempt to settle")
+			}
+
+			if tt.waiterCtxEnded {
+				require.True(t, nextWake("the first attempt settled"), "the children were released while a caller still waited")
+				close(logger.holdWait)
+			}
+
+			if tt.wantRuns > 0 {
+				holds := make([]chan struct{}, 0, tt.waiters)
+				for range tt.waiters {
+					holds = append(holds, nextHold("waiters reading the first attempt's result"))
+				}
+
+				switch {
+				case tt.holdFirstSettle && tt.firstTakeoverCancelled:
+					close(holds[0])
+					require.Error(t, awaitResult(t, waiterDone, "the first takeover"))
+					remaining--
+
+					// It replaced the first attempt's entry, which its held settle hook kept in place.
+					takeover, ok := bv.blocksCurrentlyValidating.Get(*parent)
+					require.True(t, ok)
+					require.NotSame(t, firstEntry, takeover)
+
+					close(takeoverSettleHold)
+					gateAwait(t, takeover.settled, "the first takeover to settle")
+					require.Eventually(t, func() bool { return !bv.blocksCurrentlyValidating.Exists(*parent) }, 2*time.Second, time.Millisecond)
+					require.True(t, bv.IsValidating(parent), "with no entry left, the second waiter alone must hold the children")
+
+					close(holds[1])
+					close(firstSettleHold)
+				case tt.holdFirstSettle:
+					close(holds[0])
+					require.NoError(t, awaitResult(t, waiterDone, "the takeover"))
+					remaining--
+
+					close(firstSettleHold)
+				case tt.firstTakeoverCancelled:
+					require.True(t, nextWake("the first attempt settled"), "the children were released before the waiter took over")
+					require.True(t, bv.IsValidating(parent))
+
+					close(holds[0])
+					require.Error(t, awaitResult(t, waiterDone, "the first takeover"))
+					remaining--
+
+					// The first takeover's entry stays until its settle hook returns, so the second
+					// waiter finds it, waits on it and reads its result.
+					takeover, ok := bv.blocksCurrentlyValidating.Get(*parent)
+					require.True(t, ok)
+
+					close(holds[1])
+					secondHold := nextHold("the second waiter reading the first takeover's result")
+
+					close(takeoverSettleHold)
+					gateAwait(t, takeover.settled, "the first takeover to settle")
+					require.True(t, bv.IsValidating(parent), "the children were released before the second waiter took over")
+
+					close(secondHold)
+				default:
+					require.True(t, nextWake("the first attempt settled"), "the children were released before the waiter took over")
+					require.True(t, bv.IsValidating(parent))
+
+					close(holds[0])
+				}
+			}
+
+			for range remaining {
+				_ = awaitResult(t, waiterDone, "a waiter")
+			}
+
+			require.Equal(t, tt.wantRuns, runs.Load(), "validations run by the waiters")
+
+			for nextWake("the block to stop counting as validating") {
+			}
+
+			require.False(t, bv.IsValidating(parent))
+
+			bv.validatingMu.Lock()
+			defer bv.validatingMu.Unlock()
+			require.Empty(t, bv.validationWaiters, "a block no caller waits on must leave no count behind")
+		})
+	}
+}
+
+// TestIsValidating_ContinuousThroughCountedWaiter checks that a parent stays in flight while an
+// active attempt gives way to a counted waiter, including the interval with no map entry.
+func TestIsValidating_ContinuousThroughCountedWaiter(t *testing.T) {
+	parent := &chainhash.Hash{7}
+	bv := &BlockValidation{blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
+	current := &validationResult{done: make(chan struct{})}
+	bv.blocksCurrentlyValidating.Set(*parent, current)
+
+	stop := make(chan struct{})
+	var missed atomic.Bool
+	readers := make(chan struct{}, 4)
+	for range cap(readers) {
+		go func() {
+			defer func() { readers <- struct{}{} }()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if !bv.IsValidating(parent) {
+					missed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+
+	for range 5000 {
+		next := &validationResult{done: make(chan struct{})}
+		runtime.Gosched()
+		claimed, first := bv.claimValidation(*parent, next)
+		require.False(t, first)
+		require.Same(t, current, claimed)
+		close(current.done)
+		bv.dropValidationIfCurrent(*parent, current)
+		runtime.Gosched()
+		claimed, took := bv.takeOverValidation(*parent, current, next)
+		require.True(t, took)
+		require.Same(t, next, claimed)
+		current = next
+	}
+
+	close(stop)
+	for range cap(readers) {
+		<-readers
+	}
+	require.False(t, missed.Load(), "a counted waiter must keep the block validating until takeover")
 }
 
 // fetchMarked reports whether hash holds a fetching mark, ignoring whether it is queued.

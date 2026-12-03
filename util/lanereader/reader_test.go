@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
-	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -145,13 +145,12 @@ func (c *chain) addBlock(parent *stored, txCount uint64, rows ...[]lane.MapRow) 
 		all = append(all, r...)
 	}
 
-	var opts []options.StoreBlockOption
-	if len(all) > 0 {
-		opts = append(opts, options.WithLaneMapRows(all))
-	}
-
-	id, h, err := c.store.StoreBlock(context.Background(), blk, "", opts...)
+	id, h, err := c.store.StoreBlock(context.Background(), blk, "")
 	require.NoError(c.t, err)
+
+	if len(all) > 0 {
+		require.NoError(c.t, c.store.InsertLaneMapRows(context.Background(), uint32(id), all)) //nolint:gosec // test block IDs are small
+	}
 
 	return &stored{hash: *blk.Hash(), id: uint32(id), height: h} //nolint:gosec // test block IDs are small
 }
@@ -382,8 +381,89 @@ func TestReaderCountsEachKind(t *testing.T) {
 	})
 }
 
-// A block's rows commit with it and today's mined write lands seconds later: until that write has
-// finished, a lanes_only answer from the best block's row is counted mined_pending.
+// A block loaded with no rows before its mined step is read once more after a poll finds the best
+// block mined, and takes the rows its mined step inserted. A block loaded mined, one of only its
+// coinbase and one with rows are not read again; a failed read is tried on the next poll.
+func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.add(nil, takes(t, 3, 1, 2))
+		minedEmpty := c.add(b1)
+		require.NoError(t, store.SetBlockMinedSet(ctx, &minedEmpty.hash, nil))
+
+		late := c.add(minedEmpty)
+		never := c.add(late)
+		coinbaseOnly := c.addCoinbaseOnly(never)
+
+		source := &countingRows{Store: store, reads: map[uint32]int{}}
+		r := newReader(ulogger.TestLogger{}, source, 100)
+		h := chainhash.Hash{1}
+		lateRows := testutil.ToFloat64(prometheusLaneReaderLateRows)
+
+		follow(t, r)
+		r.rereadRows(ctx)
+		require.Equal(t, 1, source.of(late.id), "not read again while the best block is not mined")
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, late.id, takes(t, 3, 7, 8)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &coinbaseOnly.hash, nil))
+		follow(t, r)
+
+		source.failing.Store(true)
+		r.rereadRows(ctx)
+		source.failing.Store(false)
+		require.Equal(t, 1, source.of(late.id), "a failed read is not counted")
+
+		r.rereadRows(ctx)
+		require.Equal(t, 2, source.of(late.id))
+		require.Equal(t, 2, source.of(never.id))
+		require.InDelta(t, lateRows+1, testutil.ToFloat64(prometheusLaneReaderLateRows), 0)
+		requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 7), true, late.height)
+		})
+
+		r.rereadRows(ctx)
+		require.Equal(t, 2, source.of(never.id), "read again once only")
+		require.Equal(t, 2, source.of(late.id))
+		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
+		require.Equal(t, 1, source.of(minedEmpty.id), "a block loaded mined is not read again")
+		require.Equal(t, 1, source.of(coinbaseOnly.id), "a block of only its coinbase is not read again")
+		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
+			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, never.height)
+		})
+	})
+}
+
+// countingRows counts each block's successful row reads, and fails every read while failing is set.
+type countingRows struct {
+	blockchainstore.Store
+	mu      sync.Mutex
+	reads   map[uint32]int
+	failing atomic.Bool
+}
+
+func (c *countingRows) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
+	if c.failing.Load() {
+		return nil, errors.NewServiceError("rows read failed")
+	}
+
+	c.mu.Lock()
+	c.reads[id]++
+	c.mu.Unlock()
+
+	return c.Store.LaneMapRows(ctx, id)
+}
+
+func (c *countingRows) of(id uint32) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.reads[id]
+}
+
+// A best block can have rows before its mined write lands: until that write has finished, a
+// lanes_only answer from the best block's row is counted mined_pending.
 func TestReaderCountsTheMinedWriteWindowApart(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()

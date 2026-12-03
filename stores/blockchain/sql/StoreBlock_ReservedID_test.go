@@ -3,12 +3,20 @@ package sql
 import (
 	"context"
 	"net/url"
+	"regexp"
 	"testing"
+	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,6 +32,20 @@ func newReservedIDTestStore(t *testing.T) *SQL {
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 	return s
+}
+
+// setReservationAge sets the durable reservation of hash to have been taken minutes ago, in the
+// engine's own clock.
+func setReservationAge(t *testing.T, ctx context.Context, s *SQL, hash *chainhash.Hash, minutes int) {
+	t.Helper()
+
+	stmt := `UPDATE block_id_reservations SET reserved_at = datetime('now', '-' || $2 || ' minutes') WHERE hash = $1`
+	if s.engine == util.Postgres {
+		stmt = `UPDATE block_id_reservations SET reserved_at = NOW() - make_interval(mins => $2) WHERE hash = $1`
+	}
+
+	_, err := s.db.ExecContext(ctx, stmt, hash[:], minutes)
+	require.NoError(t, err)
 }
 
 func requireNoBlockRow(t *testing.T, s *SQL, what string) {
@@ -177,7 +199,7 @@ func TestStoreBlock_CallerSuppliedIDMustMatchReservation(t *testing.T) {
 		reserved, err := s.AssignBlockID(ctx, block1.Hash())
 		require.NoError(t, err)
 
-		// sweepStaleReservations deletes rows older than an hour. A retry after a
+		// An older build's sweep deleted rows older than an hour. A retry after a
 		// long outage reads the id back from the UTXO store and arrives here with
 		// no reservation row. Refusing it would wedge that block for good.
 		_, err = s.db.ExecContext(ctx, `DELETE FROM block_id_reservations`)
@@ -187,4 +209,321 @@ func TestStoreBlock_CallerSuppliedIDMustMatchReservation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, reserved, storedID)
 	})
+}
+
+// A quick validation that stopped part way leaves records full validation would trust, so a block
+// stored without an id while quick validation holds its reservation is refused and left for quick
+// validation to finish. Every other no-id store is unchanged.
+func TestStoreBlock_RefusesANoIDStoreWhileQuickValidationHoldsTheBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, ctx context.Context, s *SQL)
+	}{
+		{"a block with no reservation stores without an id", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+		}},
+		{"a reserved block is refused without an id and keeps its reservation for quick validation", func(t *testing.T, ctx context.Context, s *SQL) {
+			reserved, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store")
+
+			id, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "the refusal must keep the reservation, which is the only mark that the run is unfinished")
+			require.Equal(t, reserved, id)
+
+			heldAtHook := false
+			s.storedHook = func() { heldAtHook = s.blockIDReservations.Get(*block1.Hash()) != nil }
+
+			storedID, _, err := s.StoreBlock(ctx, block1, "", options.WithID(reserved))
+			require.NoError(t, err, "quick validation's own commit must still store the block")
+			require.Equal(t, reserved, storedID)
+			require.True(t, heldAtHook, "the stored hook must run before the commit drops the reservation")
+
+			_, ok, err = s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "quick validation's commit drops the reservation")
+		}},
+		{"the in-memory reservation alone refuses the store", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, err = s.db.ExecContext(ctx, `DELETE FROM block_id_reservations`)
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store with only the in-memory reservation")
+		}},
+		{"genesis stores without an id whatever its hash reserved, and the reservation is dropped", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.db.ExecContext(ctx, `DELETE FROM blocks`)
+			require.NoError(t, err)
+
+			_, err = s.AssignBlockID(ctx, s.chainParams.GenesisHash)
+			require.NoError(t, err)
+
+			require.NoError(t, s.insertGenesisTransaction(ulogger.TestLogger{}, s.chainParams), "genesis is never refused")
+
+			_, ok, err := s.durableReservationID(ctx, s.chainParams.GenesisHash)
+			require.NoError(t, err)
+			require.False(t, ok, "a genesis store must drop the reservation of its hash")
+		}},
+		{"a reservation taken while a no-id store commits is kept until the sweep age, then reclaimed", func(t *testing.T, ctx context.Context, s *SQL) {
+			s.storedHook = func() {
+				_, err := s.db.ExecContext(ctx, `INSERT INTO block_id_reservations (hash, block_id) VALUES ($1, $2)`, block1.Hash()[:], 999)
+				require.NoError(t, err)
+			}
+
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+
+			s.storedHook = nil
+
+			setReservationAge(t, ctx, s, block1.Hash(), 1)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "a no-id store makes no reservation delete, and the sweep keeps a reservation younger than its age")
+
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err = s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "the sweep reclaims an old reservation beside a stored block")
+		}},
+		{"at a height quick validation runs at, a reservation of a block never stored refuses its no-id store at any age", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			setReservationAge(t, ctx, s, block1.Hash(), 60*24*30)
+			s.SweepStaleReservations(ctx)
+			s.blockIDReservations.DeleteAll()
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.True(t, ok, "the sweep keeps a reservation whose block is not stored, however old")
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a store without the id is refused for as long as the reservation stays")
+		}},
+		{"above every height quick validation runs at, a stray reservation refuses nothing, and the sweep reclaims it once the block is stored", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, 0)
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err, "no quick validation can hold a block above the checkpoint")
+
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
+			s.SweepStaleReservations(ctx)
+
+			_, ok, err := s.durableReservationID(ctx, block1.Hash())
+			require.NoError(t, err)
+			require.False(t, ok, "the sweep reclaims the reservation beside the stored block")
+		}},
+		{"a reservation row another session holds locked fails the store within the bound, refusing nothing", func(t *testing.T, ctx context.Context, s *SQL) {
+			if s.engine != util.Postgres {
+				t.Skip("a row lock another session holds is Postgres's")
+			}
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+			s.blockIDReservations.DeleteAll() // only the durable reservation, so the check reads its row
+
+			holder, err := s.db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = holder.Rollback() })
+
+			_, err = holder.ExecContext(ctx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, block1.Hash()[:])
+			require.NoError(t, err)
+
+			require.Equal(t, 2*time.Second, reservationCheckLockWait, "the bound StoreBlock's comments and the PR state")
+
+			start := time.Now()
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			require.Less(t, time.Since(start), 4500*time.Millisecond, "the check must wait on the lock about 2 s, not as long as the caller's context")
+		}},
+		{"at the checkpoint's own height, the reservation refuses the no-id store", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, int32(block1.Height)) //nolint:gosec
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
+		{"catch-up's checkpoint override raises the height the refusal applies to", func(t *testing.T, ctx context.Context, s *SQL) {
+			withCheckpointAt(s, 0)
+			s.catchupCheckpointHeight = 1000
+
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
+		{"the durable reservation alone refuses the store, as after a restart", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			s.blockIDReservations.DeleteAll()
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			requireNoBlockRow(t, s, "refused store after restart")
+		}},
+		{"a reservation older than the sweep age survives the sweep and still refuses the store", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			setReservationAge(t, ctx, s, block1.Hash(), 120)
+			s.SweepStaleReservations(ctx)
+			s.blockIDReservations.DeleteAll()
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "the sweep must not free a block quick validation has not finished")
+			requireNoBlockRow(t, s, "store after the sweep")
+		}},
+		{"a stored block still answers that it exists, whatever reservation is left beside it", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, _, err := s.StoreBlock(ctx, block1, "")
+			require.NoError(t, err)
+
+			_, err = s.db.ExecContext(ctx, `INSERT INTO block_id_reservations (hash, block_id) VALUES ($1, $2)`, block1.Hash()[:], 999)
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "")
+			require.ErrorIs(t, err, errors.ErrBlockExists)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+		}},
+		{"an invalid block is refused without an id while reserved", func(t *testing.T, ctx context.Context, s *SQL) {
+			_, err := s.AssignBlockID(ctx, block1.Hash())
+			require.NoError(t, err)
+
+			_, _, err = s.StoreBlock(ctx, block1, "", options.WithInvalid(true))
+			require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished, "a verdict on a block quick validation started may come from what it left")
+			requireNoBlockRow(t, s, "refused invalid store")
+		}},
+	}
+
+	for _, backend := range []string{"sqlite", "postgres"} {
+		for _, tc := range cases {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				storeURL := "sqlitememory:///"
+
+				if backend == "postgres" {
+					connStr, teardown, err := postgres.SetupTestPostgresContainer()
+					if err != nil {
+						t.Skipf("PostgreSQL container not available: %v", err)
+					}
+
+					t.Cleanup(func() { _ = teardown() })
+
+					storeURL = connStr
+				}
+
+				parsed, err := url.Parse(storeURL)
+				require.NoError(t, err)
+
+				s, err := New(ulogger.TestLogger{}, parsed, test.CreateBaseTestSettings(t))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+				withCheckpointAt(s, 1000)
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+
+				tc.run(t, ctx, s)
+			})
+		}
+	}
+}
+
+// A failed reservation lookup proves nothing about the block, so the check answers with a storage
+// error: it neither refuses the block as unfinished nor lets the store through.
+func TestRefuseUnfinishedQuickValidation_LookupFails(t *testing.T) {
+	injected := errors.NewProcessingError("injected failure")
+	reservationLookup := regexp.QuoteMeta(`UPDATE block_id_reservations`)
+
+	cases := []struct {
+		name   string
+		script func(mock sqlmock.Sqlmock)
+	}{
+		{"the reservation lookup fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnError(injected)
+		}},
+		{"the reservation count fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnResult(sqlmock.NewErrorResult(injected))
+		}},
+		{"the stored-block lookup fails", func(mock sqlmock.Sqlmock) {
+			mock.ExpectExec(reservationLookup).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM blocks`)).WillReturnError(injected)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, err := createMockSQL()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.db.Close() })
+
+			s.blockIDReservations = ttlcache.New[chainhash.Hash, uint64]()
+			tc.script(mock)
+
+			err = s.refuseUnfinishedQuickValidation(context.Background(), block1.Hash())
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.NotErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+// withCheckpointAt gives s a single hardcoded checkpoint at height, or none for 0, on a copy of its
+// chain params.
+func withCheckpointAt(s *SQL, height int32) {
+	params := *s.chainParams
+	params.Checkpoints = nil
+
+	if height > 0 {
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: height}}
+	}
+
+	s.chainParams = &params
+}
+
+// Catch-up uses its checkpoint override only with both its height and hash set, so the refusal's
+// height does too; New reads it from the settings.
+func TestQuickValidationTopHeight_CatchupOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hash   string
+		height int32
+		want   uint32
+	}{
+		{name: "height and hash set", hash: "00000000000000000000000000000000000000000000000000000000000000aa", height: 5000, want: 5000},
+		{name: "height without a hash", height: 5000, want: 1000},
+		{name: "hash without a height", hash: "00000000000000000000000000000000000000000000000000000000000000aa", want: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockValidation.CatchupCheckpointHash = tc.hash
+			tSettings.BlockValidation.CatchupCheckpointHeight = tc.height
+
+			s, err := New(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+			withCheckpointAt(s, 1000)
+			require.Equal(t, tc.want, s.quickValidationTopHeight())
+		})
+	}
 }

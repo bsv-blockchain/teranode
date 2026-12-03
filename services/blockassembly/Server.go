@@ -2720,13 +2720,10 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 	// announcing a locally mined block until the SetBlockSubtreesSet call
 	// below fires its own notification, delaying the announcement by one
 	// extra RPC round trip for no reason.
+	// At utxostore_laneMigration shadow the block's lane map rows are not sent with it: block
+	// validation's mined step, which SetBlockSubtreesSet below starts, builds them from the lane
+	// bitmaps files the storage worker wrote, as for any other block.
 	addBlockOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithSubtreesSet(true)}
-
-	// At utxostore_laneMigration shadow the block's lane map rows, built from its own subtrees'
-	// lane bitmaps and stored in the block's database transaction; see ownLaneRows.
-	if laneRows := ba.ownLaneRows(callerCtx, block); laneRows != nil {
-		addBlockOpts = append(addBlockOpts, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-	}
 
 	// A submission prepared while the halt began is refused here. One already past this check is
 	// still added: the halt does not wait on AddBlock, which has no deadline. The block extends its
