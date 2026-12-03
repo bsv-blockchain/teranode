@@ -2163,8 +2163,9 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 		return nil
 	}
 
-	// Callers hold the transaction's lock on a context that is never cancelled, so the read is
-	// bounded by the store's per-operation timeout.
+	// The resubmission and conflicting-create callers hold the transaction's lock on a context
+	// that is never cancelled; the DAH grace check runs before that lock, on the caller's context.
+	// Either way the read is bounded by the store's per-operation timeout.
 	readTimeout := v.settings.UtxoStore.DBTimeout
 	if readTimeout <= 0 {
 		readTimeout = 5 * time.Second
