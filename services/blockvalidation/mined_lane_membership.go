@@ -246,4 +246,8 @@ func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32
 
 	lane.CountMembershipBlock(res.outcome())
 	lane.ObserveGate(lane.BlockPeer, lane.GateStageMembership, time.Since(start))
+
+	if u.laneMembershipChecked != nil {
+		u.laneMembershipChecked(block, res)
+	}
 }

@@ -227,12 +227,24 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
 
+	// The retry's mined write repeats the block on records the killed run may already have marked,
+	// and must still return every member's position: the membership check matches.
+	var membership []membershipResult
+
+	next.laneMembershipChecked = func(_ *model.Block, res membershipResult) { membership = append(membership, res) }
+
 	notMined, err := chain.GetBlocksMinedNotSet(ctx)
 	require.NoError(t, err)
 
 	for _, b := range notMined {
 		if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
 			return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
+		}
+	}
+
+	for _, res := range membership {
+		if res.outcome() != lane.MembershipMatch || len(res.exceptions) > 0 {
+			return minedKillResult{names: names, failure: fmt.Sprintf("the retry's membership check: %+v", res), firstErr: firstErr, died: died}
 		}
 	}
 

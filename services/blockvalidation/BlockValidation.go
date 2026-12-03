@@ -281,6 +281,9 @@ type BlockValidation struct {
 	// stopped waiting for included (lane_rows.go); laneBitmapReadSlots makes it.
 	laneBitmapSlots     chan struct{}
 	laneBitmapSlotsOnce sync.Once
+
+	// laneMembershipChecked, when set, is told each block's lanes membership result: a test hook.
+	laneMembershipChecked func(block *model.Block, res membershipResult)
 	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
 	// see quickLaneReadSlots.
 	quickLaneSlots     chan struct{}
