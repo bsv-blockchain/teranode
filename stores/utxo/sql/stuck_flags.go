@@ -17,6 +17,9 @@ import (
 // written by another writer either committed before the read, and is judged, or waits for the clear
 // and lands after it.
 
+// stuckFlagBlockListErr is the message of every failure reading a transaction's block list.
+const stuckFlagBlockListErr = "[StuckFlags][%s] reading the block list"
+
 // stuckFlagQueryer is what readStuckFlags reads through: the pool or an open transaction.
 type stuckFlagQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -102,7 +105,7 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 
 	rows, err := q.QueryContext(ctx, "SELECT block_id FROM block_ids WHERE transaction_id = $1 ORDER BY block_id", id)
 	if err != nil {
-		return nil, 0, errors.NewStorageError("[StuckFlags][%s] reading the block list", hash.String(), err)
+		return nil, 0, errors.NewStorageError(stuckFlagBlockListErr, hash.String(), err)
 	}
 
 	var blockIDs []uint32
@@ -112,18 +115,18 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 		if err = rows.Scan(&blockID); err != nil {
 			_ = rows.Close()
 
-			return nil, 0, errors.NewStorageError("[StuckFlags][%s] reading the block list", hash.String(), err)
+			return nil, 0, errors.NewStorageError(stuckFlagBlockListErr, hash.String(), err)
 		}
 
 		blockIDs = append(blockIDs, blockID)
 	}
 
 	if err = rows.Close(); err != nil {
-		return nil, 0, errors.NewStorageError("[StuckFlags][%s] reading the block list", hash.String(), err)
+		return nil, 0, errors.NewStorageError(stuckFlagBlockListErr, hash.String(), err)
 	}
 
 	if err = rows.Err(); err != nil {
-		return nil, 0, errors.NewStorageError("[StuckFlags][%s] reading the block list", hash.String(), err)
+		return nil, 0, errors.NewStorageError(stuckFlagBlockListErr, hash.String(), err)
 	}
 
 	state := &utxo.StuckFlagState{

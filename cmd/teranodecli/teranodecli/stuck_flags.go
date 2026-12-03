@@ -96,6 +96,9 @@ func (j chainTipJudge) MinedOnMainChain(ctx context.Context, state *utxostore.St
 	return j.StuckFlagJudge.MinedOnMainChain(ctx, state)
 }
 
+// clearStuckFlagsCommand is the command's name on the teranode-cli command line.
+const clearStuckFlagsCommand = "clear-stuck-flags"
+
 // setStoreChainTip gives the store the chain's tip.
 func setStoreChainTip(ctx context.Context, chain blockchain.ClientI, store utxostore.Store) error {
 	height, medianTime, err := chain.GetBestHeightAndTime(ctx)
@@ -120,12 +123,12 @@ func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		chain, err := blockchain.NewClient(ctx, logger, tSettings, "clear-stuck-flags")
+		chain, err := blockchain.NewClient(ctx, logger, tSettings, clearStuckFlagsCommand)
 		if err != nil {
 			return errors.NewServiceError("failed to connect to the blockchain service", err)
 		}
 
-		store, err := utxofactory.NewStore(ctx, logger, tSettings, "clear-stuck-flags", false)
+		store, err := utxofactory.NewStore(ctx, logger, tSettings, clearStuckFlagsCommand, false)
 		if err != nil {
 			return errors.NewStorageError("failed to open the UTXO store", err)
 		}
