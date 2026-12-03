@@ -454,11 +454,14 @@ type flakyReads struct {
 
 	mu    sync.Mutex
 	fails int
+	reads int
 }
 
 func (m *flakyReads) GetWithErr(hash chainhash.Hash) (*subtreepkg.TxInpoints, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	m.reads++
 
 	if m.fails > 0 {
 		m.fails--
@@ -505,14 +508,20 @@ func TestSubtreeStoreResult_MetaReadAlwaysFails_FailedAfterTheRetries(t *testing
 
 	before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
 
+	reads := &flakyReads{TxInpointsMap: txMap, fails: 1 << 30}
+
 	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, &flakyReads{TxInpointsMap: txMap, fails: 1 << 30}, false))
+	result := awaitResult(t, p.store(subtree, reads, false))
 
 	require.Error(t, result.Err, "a missing meta is a failure when the meta setting is on")
 	require.True(t, result.SubtreeStored, "the subtree itself was written")
 	require.False(t, result.OK())
 	require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
 	require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
+
+	reads.mu.Lock()
+	defer reads.mu.Unlock()
+	require.Equal(t, metaBuildRetries+1, reads.reads, "each build stops at its first failed read: the first try and every retry")
 }
 
 // cancelOnRead is a ParentTxMap whose read fails and cancels the context, as a shutdown during
