@@ -231,6 +231,20 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	require.ErrorContains(t, err, "stopped at")
 	require.Equal(t, 1, strings.Count(out.String(), "(already cleared: locked on page 1)\n"), "the stop is printed with its progress, and the run goes no further")
 	require.Contains(t, out.String(), "1 transaction(s): 0 cleared, 0 would clear, 0 refused, 1 failed, 0 with no flag", "the totals print after a stop, the stopped one failed")
+
+	// Reading the targets fails after a batch was checked, as a truncated subtree does: the totals
+	// still print, with the error.
+	out.Reset()
+
+	err = clearStuckFlagsFrom(context.Background(), partlyClearingStore{}, fixedMinedJudge{}, func(each func([]chainhash.Hash) error) error {
+		if eachErr := each([]chainhash.Hash{hash}); eachErr != nil {
+			return eachErr
+		}
+
+		return errors.NewProcessingError("subtree is shorter than its node count")
+	}, false, &out)
+	require.ErrorContains(t, err, "shorter than its node count")
+	require.Contains(t, out.String(), "1 transaction(s): 0 cleared, 0 would clear, 0 refused, 1 failed, 0 with no flag", "the totals print when reading the targets fails")
 }
 
 // fixedMinedJudge judges every transaction mined on the main chain.
