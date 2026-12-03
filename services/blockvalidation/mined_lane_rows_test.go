@@ -721,7 +721,10 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				f.bv.blockchainClient = &failFirstInsertChain{ClientI: f.bv.blockchainClient}
 			}
 
-			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0, nil)
+			var checked *membershipResult
+			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked = &res }
+
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0, utxo.NewMinedLanePositions())
 			if c.wantErr {
 				require.Error(t, err)
 			} else {
@@ -737,6 +740,15 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 
 			if c.onlyCoinbase {
 				require.Equal(t, []lane.MapRow{coinbaseRowOf(t, f)}, rows)
+			}
+
+			// The membership check compares the rows the block keeps: it counts the coinbase's row
+			// position only when one is stored.
+			if c.rows && !c.wantErr {
+				require.NotNil(t, checked, "membership check ran")
+				storedCoinbase := slices.ContainsFunc(rows, func(r lane.MapRow) bool { return r.Lane == lane.CoinbaseLane })
+				countedCoinbase := slices.ContainsFunc(checked.exceptions, func(e membershipException) bool { return e.reason == lane.MembershipCoinbase })
+				require.Equal(t, storedCoinbase, countedCoinbase, "%+v", *checked)
 			}
 		})
 	}

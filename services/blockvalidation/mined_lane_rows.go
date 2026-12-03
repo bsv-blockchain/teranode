@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"bufio"
 	"context"
+	"maps"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -37,15 +38,24 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 		return err
 	}
 
-	if len(rows.Rows) > 0 {
-		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil && !u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows) {
-			lane.CountRowInsertFailure(lane.BlockPeer)
+	taken := rows.Taken
 
-			return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
+	if len(rows.Rows) > 0 {
+		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil {
+			if !u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows) {
+				lane.CountRowInsertFailure(lane.BlockPeer)
+
+				return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
+			}
+
+			// The block keeps its rows stored before coinbases took the coinbase lane, which are the
+			// built rows less the coinbase's, so the check compares those.
+			taken = maps.Clone(rows.Taken)
+			delete(taken, lane.CoinbaseLane)
 		}
 	}
 
-	u.checkLaneMembership(block, meta.ID, rows.Taken, members)
+	u.checkLaneMembership(block, meta.ID, taken, members)
 
 	return nil
 }
