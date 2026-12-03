@@ -7725,6 +7725,20 @@
 <td>Distinct announcers of one hash forwarded to Kafka per publish window</td>
 </tr>
 <tr>
+<td>RejectedTxPublishRate</td>
+<td>int</td>
+<td>10</td>
+<td>p2p_rejected_tx_publish_rate</td>
+<td>Steady-state re-broadcasts per second of internally rejected transactions on the rejected_tx gossip topic (0 or negative selects the default; no unlimited mode)</td>
+</tr>
+<tr>
+<td>RejectedTxPublishBurst</td>
+<td>int</td>
+<td>100</td>
+<td>p2p_rejected_tx_publish_burst</td>
+<td>Back-to-back rejected-tx re-broadcasts allowed before the steady-state rate applies (0 or negative selects the default)</td>
+</tr>
+<tr>
 <td>PeerRegistryBatchInterval</td>
 <td>time.Duration</td>
 <td>1s</td>
