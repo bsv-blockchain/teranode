@@ -262,6 +262,36 @@ func TestStuckLockClearOnAnIdentityRowAlone(t *testing.T) {
 	require.True(t, data.Locked, "the lock written during the clear must not be undone")
 }
 
+// A lock left on one of the transaction's rows counts, whichever row holds it, and the clear removes it.
+func TestStuckLockClearOnALockInOneRow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for _, table := range []string{"tx_ident", "utxo"} {
+		t.Run(table, func(t *testing.T) {
+			s, ctx := newUncheckpointedStore(t)
+
+			tx := mkTx(t, 1, 5_000)
+			hash := *tx.TxIDChainHash()
+
+			_, err := s.Create(ctx, tx, 99)
+			require.NoError(t, err)
+
+			_, err = s.pool.Exec(ctx, "UPDATE "+table+" SET flags = flags | $1 WHERE txid = $2", FlagLocked, hash[:])
+			require.NoError(t, err)
+
+			res, err := utxo.CheckAndClearStuckFlags(ctx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+			require.NoError(t, err)
+			require.Len(t, res.Cleared, 1)
+
+			var anyLocked bool
+
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tx_ident WHERE txid = $1 AND flags & $2 <> 0)
+				OR EXISTS (SELECT 1 FROM utxo WHERE txid = $1 AND flags & $2 <> 0)`, hash[:], FlagLocked).Scan(&anyLocked))
+			require.False(t, anyLocked)
+		})
+	}
+}
+
 // The judge can move the store's height, and so the lookup floor. The unlock stays at the floor the
 // rows were locked at: a containment row below it, locked during the judgement by a direct write
 // standing in for a lock the clear cannot see, keeps its lock.

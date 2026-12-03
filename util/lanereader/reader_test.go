@@ -1774,6 +1774,16 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 	require.False(t, mined)
 	require.Equal(t, "not_ready", reason, "no index yet")
 
+	mined, reason = r.MinedOnMainChain(lane.None)
+	require.False(t, mined)
+	require.Equal(t, "not_ready", reason, "no index yet, whatever the position")
+
+	var none *Reader
+
+	mined, reason = none.MinedOnMainChain(lane.None)
+	require.False(t, mined)
+	require.Equal(t, "not_ready", reason, "a nil Reader")
+
 	idx := lane.NewIndex(lane.DefaultSettleDepth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)},
 		[]lane.MapRow{{Lane: 3, First: 1, Last: 5, Tag: lane.RowTagRange}}))
