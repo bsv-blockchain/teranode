@@ -61,14 +61,34 @@ func (j *raceJudge) MinedOnMainChain(ctx context.Context, state *utxo.StuckFlagS
 
 func (j *raceJudge) Basis() string { return j.inner.Basis() }
 
-// Stamping deletes a mined transaction's identity row, so a lock of it reaches only its UTXO rows. A
-// stuck lock there is cleared, and a coinbase move-back's lock written while the clear holds those
-// rows waits for it and survives.
+// Stamping deletes a mined transaction's identity row, and the pruner later drops its tx_mined
+// partition, so a lock may reach only its UTXO rows. A stuck lock there is cleared, and a coinbase
+// move-back's lock written while the clear holds those rows waits for it and survives.
 func TestStuckLockClearOnAStampedTransaction(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newUncheckpointedStore(t)
+	cases := []struct {
+		name    string
+		age     func(t *testing.T, s *Store, ctx context.Context)
+		minedIn int
+	}{
+		{name: "identity row stamped away", age: func(t *testing.T, s *Store, ctx context.Context) {
+			stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+		}, minedIn: 1},
+		{name: "tx_mined partition dropped too", age: func(t *testing.T, s *Store, ctx context.Context) {
+			require.Positive(t, retireWindows(t, s, ctx, 0, map[uint32]uint32{100: 7}))
+		}, minedIn: 0},
+	}
 
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedStore(t)
+			stampedLockRace(t, s, ctx, tc.age, tc.minedIn)
+		})
+	}
+}
+
+func stampedLockRace(t *testing.T, s *Store, ctx context.Context, age func(t *testing.T, s *Store, ctx context.Context), minedIn int) {
 	tx := mkTx(t, 2, 5_000)
 	hash := *tx.TxIDChainHash()
 
@@ -78,8 +98,9 @@ func TestStuckLockClearOnAStampedTransaction(t *testing.T) {
 	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 
-	stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+	age(t, s, ctx)
 	require.Equal(t, 0, countWhere(t, s, ctx, `SELECT count(*) FROM tx_ident WHERE txid = $1`, hash[:]), "pre-condition: stamped")
+	require.Equal(t, minedIn, countWhere(t, s, ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hash[:]), "pre-condition: tx_mined rows")
 
 	locked := func() bool {
 		t.Helper()
@@ -114,6 +135,54 @@ func TestStuckLockClearOnAStampedTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, <-lockErr)
 	require.True(t, locked(), "the move-back's lock must not be undone")
+}
+
+// An unlock that commits while the clear waits for the rows is seen: the clear reads the lock from the
+// rows it locked, not from its earlier read, so it reports nothing stuck rather than a clear.
+func TestStuckLockClearSeesAnUnlockItWaitedFor(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	hash := *tx.TxIDChainHash()
+
+	_, err := s.Create(ctx, tx, 99)
+	require.NoError(t, err)
+
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	unlock, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = unlock.Rollback(ctx) }()
+
+	require.NoError(t, s.setLockedIn(ctx, unlock, []chainhash.Hash{hash}, false))
+
+	type outcome struct {
+		res *utxo.StuckFlagResult
+		err error
+	}
+
+	done := make(chan outcome, 1)
+
+	go func() {
+		res, clearErr := utxo.CheckAndClearStuckFlags(ctx, s, utxo.BlockIDJudge{Chain: &stuckChain{on: true}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+		done <- outcome{res, clearErr}
+	}()
+
+	require.Eventually(t, func() bool {
+		return countWhere(t, s, ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FOR NO KEY UPDATE%'`) > 0
+	}, 10*time.Second, 20*time.Millisecond, "the clear waits for the unlock's rows")
+
+	require.NoError(t, unlock.Commit(ctx))
+
+	got := <-done
+	require.NoError(t, got.err)
+	require.Empty(t, got.res.Cleared)
+	require.Empty(t, got.res.Refusal)
 }
 
 // A clear holds one connection at a time, so it finishes on a pool of one.
