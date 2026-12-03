@@ -184,6 +184,42 @@ func TestDescribeAPartlyClearedRefusal(t *testing.T) {
 	require.Equal(t, "other", describeStuckFlagWarning("other"))
 }
 
+// partlyClearingStore clears page 1, then fails on the master, as an Aerospike write error would.
+type partlyClearingStore struct{ utxostore.Store }
+
+func (partlyClearingStore) ReadStuckFlags(_ context.Context, hash chainhash.Hash) (*utxostore.StuckFlagState, error) {
+	return &utxostore.StuckFlagState{TxHash: hash, Records: []utxostore.StuckFlagRecord{{Index: 0, Locked: true}, {Index: 1, Locked: true}}}, nil
+}
+
+func (s partlyClearingStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxostore.StuckFlagDecision) (*utxostore.StuckFlagState, []utxostore.StuckFlagRecord, error) {
+	state, _ := s.ReadStuckFlags(ctx, hash)
+	if err := decide(ctx, state); err != nil {
+		return state, nil, err
+	}
+
+	return state, []utxostore.StuckFlagRecord{state.Records[1]}, errors.NewStorageError("master write failed")
+}
+
+// A clear that fails after writing a page names the page it already cleared.
+func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
+	var out bytes.Buffer
+
+	hash := chainhash.Hash{0x51}
+	err := clearStuckFlags(context.Background(), partlyClearingStore{}, fixedMinedJudge{}, []chainhash.Hash{hash}, false, &out)
+	require.ErrorContains(t, err, "1 failed")
+	require.Contains(t, out.String(), "ERROR     "+hash.String()+": ")
+	require.Contains(t, out.String(), "master write failed (already cleared: locked on page 1)\n")
+}
+
+// fixedMinedJudge judges every transaction mined on the main chain.
+type fixedMinedJudge struct{}
+
+func (fixedMinedJudge) MinedOnMainChain(context.Context, *utxostore.StuckFlagState) (bool, string, error) {
+	return true, utxostore.StuckFlagBasisBlockIDs, nil
+}
+
+func (fixedMinedJudge) Basis() string { return utxostore.StuckFlagBasisBlockIDs }
+
 // The command takes exactly one of --tx and --block, and says so before it connects to anything.
 func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 	for _, args := range [][]string{nil, {"-tx", "aa", "-block", "bb"}} {

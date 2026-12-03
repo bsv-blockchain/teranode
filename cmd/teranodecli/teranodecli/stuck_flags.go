@@ -275,7 +275,12 @@ func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore
 
 			failed++
 
-			_, _ = fmt.Fprintf(out, "ERROR     %s: %v\n", txID.String(), err)
+			var partly string
+			if result != nil {
+				partly = describePartlyCleared(result.Cleared)
+			}
+
+			_, _ = fmt.Fprintf(out, "ERROR     %s: %v%s\n", txID.String(), err, partly)
 
 			continue
 		}
