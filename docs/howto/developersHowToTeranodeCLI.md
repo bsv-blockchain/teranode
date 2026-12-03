@@ -337,7 +337,7 @@ The metric `teranode_utxo_stuck_flags_total` counts each flag cleared, refused o
 Options:
 
 - `--tx` - Transaction id to check and clear
-- `--block` - Block hash: check and clear the coinbase and every transaction of the block's subtrees, one subtree at a time; a subtree that cannot be read stops the run after the ones before it
+- `--block` - Block hash: check and clear the coinbase and every transaction of the block's subtrees, a batch of a subtree at a time; a subtree that cannot be read stops the run after the ones before it, and a block whose coinbase and subtrees do not add up to its transaction count fails after checking them
 - `--check-only` - Report what would be cleared and clear nothing (default: false)
 
 Give exactly one of `--tx` and `--block`.

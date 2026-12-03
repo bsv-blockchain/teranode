@@ -2,6 +2,7 @@ package teranodecli
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/cmd/rewindblockchain/rewindblockchain"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
@@ -229,51 +231,95 @@ func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings 
 	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
 }
 
-// blockTxIDs hands each the block's coinbase, then each subtree's transactions, one subtree at a time,
-// so a large block is never held whole. A subtree that claims more nodes than the block has
-// transactions is refused, and a subtree's read never allocates for more than that count.
+// stuckFlagBatch is the most transactions --block reads from a subtree file before checking them.
+var stuckFlagBatch = 10_000
+
+// blockTxIDs hands each the block's coinbase, then each subtree's transactions in batches of at most
+// stuckFlagBatch, so neither the block nor a subtree is held whole. It fails when the subtrees hand
+// out a different number of transactions from the block's count, after checking the ones it read.
 func blockTxIDs(ctx context.Context, chain blockchain.ClientI, subtrees blob.Store, blockHash *chainhash.Hash, each func([]chainhash.Hash) error) error {
 	block, err := chain.GetBlock(ctx, blockHash)
 	if err != nil {
 		return errors.NewServiceError("failed to read block %s", blockHash.String(), err)
 	}
 
+	var handed uint64
+
 	if block.CoinbaseTx != nil {
 		if err = each([]chainhash.Hash{*block.CoinbaseTx.TxIDChainHash()}); err != nil {
 			return err
 		}
+
+		handed++
 	}
 
-	reader := &minedSetAuditor{subtrees: subtrees}
-
 	for _, subtreeHash := range block.Subtrees {
-		nodes, count, reason, readErr := reader.subtreeNodes(ctx, subtreeHash, block.TransactionCount)
-		if readErr != nil {
-			return readErr
+		n, subtreeErr := subtreeTxIDs(ctx, subtrees, subtreeHash, each)
+		if subtreeErr != nil {
+			return errors.NewProcessingError("block %s", blockHash.String(), subtreeErr)
 		}
 
-		if reason == "" && count > block.TransactionCount {
-			reason = fmt.Sprintf("subtree %s claims %d nodes, more than the block's %d transactions", subtreeHash.String(), count, block.TransactionCount)
-		}
+		handed += n
+	}
 
-		if reason != "" {
-			return errors.NewProcessingError("block %s: %s", blockHash.String(), reason)
-		}
-
-		txIDs := make([]chainhash.Hash, 0, len(nodes))
-
-		for _, node := range nodes {
-			if !node.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-				txIDs = append(txIDs, node)
-			}
-		}
-
-		if err = each(txIDs); err != nil {
-			return err
-		}
+	if handed != block.TransactionCount {
+		return errors.NewProcessingError("block %s: its subtrees and coinbase hold %d transactions, the block %d", blockHash.String(), handed, block.TransactionCount)
 	}
 
 	return nil
+}
+
+// subtreeTxIDs hands each the subtree file's transactions, a batch at a time, without the coinbase
+// placeholder, and returns how many it handed out.
+func subtreeTxIDs(ctx context.Context, subtrees blob.Store, subtreeHash *chainhash.Hash, each func([]chainhash.Hash) error) (uint64, error) {
+	reader, err := subtrees.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+	if err != nil {
+		if errors.Is(err, errors.ErrNotFound) {
+			return 0, errors.NewProcessingError("subtree %s is not in the subtree store", subtreeHash.String())
+		}
+
+		return 0, errors.NewProcessingError("failed to open subtree %s", subtreeHash.String(), err)
+	}
+
+	defer func() { _ = reader.Close() }()
+
+	var header [subtreeHeaderBytes]byte
+	if _, err = io.ReadFull(reader, header[:]); err != nil {
+		return 0, errors.NewProcessingError("subtree %s is shorter than its header", subtreeHash.String(), err)
+	}
+
+	if root := chainhash.Hash(header[:chainhash.HashSize]); root != *subtreeHash {
+		return 0, errors.NewProcessingError("subtree file %s holds subtree %s", subtreeHash.String(), root.String())
+	}
+
+	count := binary.LittleEndian.Uint64(header[subtreeNodeCountOffset:])
+
+	var (
+		handed uint64
+		node   [subtreeNodeBytes]byte
+		batch  []chainhash.Hash
+	)
+
+	for i := uint64(0); i < count; i++ {
+		if _, err = io.ReadFull(reader, node[:]); err != nil {
+			return handed, errors.NewProcessingError("subtree %s is shorter than its node count %d", subtreeHash.String(), count, err)
+		}
+
+		if hash := chainhash.Hash(node[:chainhash.HashSize]); !hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			batch = append(batch, hash)
+		}
+
+		if len(batch) == stuckFlagBatch || (i == count-1 && len(batch) > 0) {
+			if err = each(batch); err != nil {
+				return handed, err
+			}
+
+			handed += uint64(len(batch))
+			batch = nil
+		}
+	}
+
+	return handed, nil
 }
 
 // clearStuckFlags checks and clears each transaction, prints one line for each that had a flag, a

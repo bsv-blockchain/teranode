@@ -444,7 +444,24 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash(), none), "is not in the subtree store")
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42}, none), "failed to read block")
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash(), none), "failed to open subtree")
-	require.ErrorContains(t, blockTxIDs(h.ctx, chain, oversizedSubtrees{h.subtrees}, block.Hash(), none), "claims 4294967296 nodes, more than the block's")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, fakeSubtrees{count: 1 << 32, nodes: 1_000}, block.Hash(), none), "is shorter than its node count 4294967296")
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, fakeSubtrees{}, block.Hash(), none), "its subtrees and coinbase hold 1 transactions, the block 3")
+
+	// Each subtree is read a batch at a time: with batches of 2, a subtree of three gives 2 then 1.
+	batch := stuckFlagBatch
+	stuckFlagBatch = 2
+
+	defer func() { stuckFlagBatch = batch }()
+
+	var sizes []int
+
+	err = blockTxIDs(h.ctx, chain, fakeSubtrees{count: 3, nodes: 3}, block.Hash(), func(txIDs []chainhash.Hash) error {
+		sizes = append(sizes, len(txIDs))
+
+		return nil
+	})
+	require.ErrorContains(t, err, "hold 7 transactions, the block 3")
+	require.Equal(t, []int{1, 2, 1, 2, 1}, sizes)
 
 	// A batch's error stops the walk: the coinbase's here, so no subtree is read.
 	stop := errors.NewProcessingError("stop")
@@ -466,16 +483,25 @@ func collectTargets(t *testing.T, targets stuckFlagTargets) [][]chainhash.Hash {
 	return batches
 }
 
-// oversizedSubtrees serves each subtree as a header naming it with a node count of 1<<32, then 1,000
-// zero nodes, more than any test block's transactions.
-type oversizedSubtrees struct{ blob.Store }
+// fakeSubtrees serves each subtree as a header naming it with node count count, then nodes nodes,
+// node i holding hash {i+1}.
+type fakeSubtrees struct {
+	blob.Store
 
-func (oversizedSubtrees) GetIoReader(_ context.Context, key []byte, _ fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
-	header := make([]byte, subtreeHeaderBytes, subtreeHeaderBytes+1_000*subtreeNodeBytes)
-	copy(header, key)
-	binary.LittleEndian.PutUint64(header[subtreeNodeCountOffset:], 1<<32)
+	count uint64
+	nodes int
+}
 
-	return io.NopCloser(bytes.NewReader(header[:cap(header)])), nil
+func (s fakeSubtrees) GetIoReader(_ context.Context, key []byte, _ fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
+	file := make([]byte, subtreeHeaderBytes+s.nodes*subtreeNodeBytes)
+	copy(file, key)
+	binary.LittleEndian.PutUint64(file[subtreeNodeCountOffset:], s.count)
+
+	for i := range s.nodes {
+		file[subtreeHeaderBytes+i*subtreeNodeBytes] = byte(i + 1)
+	}
+
+	return io.NopCloser(bytes.NewReader(file)), nil
 }
 
 // --tx and --block are parsed before anything is opened, and the subtree store only for --block.
