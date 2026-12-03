@@ -307,6 +307,32 @@ func TestGetBlockHeadersByHeight_QueryError(t *testing.T) {
 	_, _, err = s.GetBlockHeadersByHeight(ctx, 1, 10)
 
 	assert.Error(t, err)
+
+	// A read that fails part way returns its error and caches nothing, so the next call queries.
+	columns := []string{
+		"version", "block_time", "nonce", "previous_hash", "merkle_root", "n_bits",
+		"id", "height", "tx_count", "size_in_bytes", "peer_id", "block_time", "inserted_at", "median_time_past",
+	}
+	row := func(r *sqlmock.Rows) *sqlmock.Rows {
+		return r.AddRow(1, int64(1729259727), uint32(0), hashPrevBlock.CloneBytes(), hashMerkleRoot.CloneBytes(), bits.CloneBytes(),
+			uint32(1), uint32(1), int64(1), int64(1000), "test_peer", int64(1729259727), customtime.CustomTime{}, uint32(0))
+	}
+
+	mock.ExpectQuery(`SELECT(.+)FROM blocks b(.+)`).
+		WithArgs(uint32(1), uint32(2)).
+		WillReturnRows(row(row(sqlmock.NewRows(columns))).RowError(1, sql.ErrConnDone))
+
+	_, _, err = s.GetBlockHeadersByHeight(ctx, 1, 2)
+	require.ErrorIs(t, err, sql.ErrConnDone)
+
+	mock.ExpectQuery(`SELECT(.+)FROM blocks b(.+)`).
+		WithArgs(uint32(1), uint32(2)).
+		WillReturnRows(row(sqlmock.NewRows(columns)))
+
+	headers, _, err := s.GetBlockHeadersByHeight(ctx, 1, 2)
+	require.NoError(t, err)
+	require.Len(t, headers, 1)
+
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

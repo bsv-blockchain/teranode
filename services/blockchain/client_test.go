@@ -46,6 +46,25 @@ func TestNewClient_blackbox(t *testing.T) {
 		assert.Contains(t, err.Error(), "rpc error")
 	})
 
+	t.Run("NewClientWithAddress stops retrying when its context ends", func(t *testing.T) {
+		tSettings.BlockChain.MaxRetries = 3
+		tSettings.BlockChain.RetrySleep = 60_000
+
+		shortCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+
+		started := time.Now()
+
+		client, err := NewClientWithAddress(shortCtx, logger, tSettings, "localhost:65535", "src")
+		require.Error(t, err)
+		require.Nil(t, client)
+		// Ignoring the context, the first backoff alone is 60 s.
+		require.Less(t, time.Since(started), 200*time.Millisecond+2*time.Second, "the retry backoff ends with the context")
+		// The error says it gave up waiting, not that the retries ran out, and carries why.
+		require.ErrorContains(t, err, "gave up connecting")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
 	t.Run("NewClientWithAddress fails HealthGRPC immediately", func(t *testing.T) {
 		tSettings.BlockChain.MaxRetries = 0
 		tSettings.BlockChain.GRPCAddress = "localhost:65535" //closed port

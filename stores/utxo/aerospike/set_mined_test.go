@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -1191,4 +1192,84 @@ func TestLockedPageRefusesAStaleRepair(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "the stale repair must not give the page a DAH back")
 	require.Equal(t, 2, rec.Bins[fields.DAHVersion.String()], "the refused repair leaves the page's version as it was")
+}
+
+// TestAnswerMinedLanePosition: what one setMined reply says about the record's own lane position, at
+// shadow: a position, none (lanePos 0), or nothing from a server that predates laneReply, as the
+// fork server's C module until it ships lanePos, or a value that is not a valid position.
+func TestAnswerMinedLanePosition(t *testing.T) {
+	position := lane.Pack(200, 12_345)
+
+	cases := []struct {
+		name  string
+		reply map[interface{}]interface{}
+		want  utxo.MinedLaneAnswers
+	}{
+		{"a position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(position))}, utxo.MinedLaneAnswers{Positions: 1}},
+		{"none", map[interface{}]interface{}{"status": "OK", "lanePos": 0}, utxo.MinedLaneAnswers{NoPosition: 1}},
+		{"a server that cannot say", map[interface{}]interface{}{"status": "OK"}, utxo.MinedLaneAnswers{Unanswered: 1}},
+		{"not a valid position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(lane.Pack(1, 0)))}, utxo.MinedLaneAnswers{Unanswered: 1}},
+	}
+
+	s := &Store{}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := &LuaMapResponse{}
+			require.NoError(t, s.parseLuaMapResponseInto(c.reply, res))
+
+			collected := utxo.NewMinedLanePositions()
+			b := collected.Batch(utxo.MinedLaneRouteNative)
+			answerMinedLanePosition(b, res)
+			b.Flush()
+
+			got := collected.Routes()[utxo.MinedLaneRouteNative]
+			require.Equal(t, c.want.Positions, got.Positions)
+			require.Equal(t, c.want.NoPosition, got.NoPosition)
+			require.Equal(t, c.want.Unanswered, got.Unanswered)
+		})
+	}
+
+	t.Run("no reply", func(t *testing.T) {
+		collected := utxo.NewMinedLanePositions()
+		b := collected.Batch(utxo.MinedLaneRouteLua)
+		answerMinedLanePosition(b, nil)
+		b.Flush()
+		require.Equal(t, uint64(1), collected.Routes()[utxo.MinedLaneRouteLua].Unanswered)
+	})
+}
+
+// TestSetMinedAsksForLanePositionsOnlyAtShadow: setMined gets its laneReply argument only when the
+// caller collects positions and is marking, so its arguments at off, and when unmarking, are the
+// seven they always were.
+func TestSetMinedAsksForLanePositionsOnlyAtShadow(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	s := &Store{settings: tSettings, namespace: "test", setName: "utxo", logger: ulogger.TestLogger{}}
+
+	hash := chainhash.Hash{1}
+
+	for _, c := range []struct {
+		name string
+		info utxo.MinedBlockInfo
+		args int
+	}{
+		{"off", utxo.MinedBlockInfo{BlockID: 3}, 7},
+		{"shadow", utxo.MinedBlockInfo{BlockID: 3, LanePositions: utxo.NewMinedLanePositions()}, 8},
+		{"shadow, unmarking", utxo.MinedBlockInfo{BlockID: 3, UnsetMined: true, LanePositions: utxo.NewMinedLanePositions()}, 7},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := make([]aerospike.BatchRecordIfc, 1)
+			keys := make([]*aerospike.Key, 1)
+
+			require.NoError(t, s.prepareBatchRecordsForSetMined(records, keys, []*chainhash.Hash{&hash}, c.info, 10))
+
+			udf, ok := records[0].(*aerospike.BatchUDF)
+			require.True(t, ok, "%T", records[0])
+			require.Len(t, udf.FunctionArgs, c.args)
+
+			if c.args == 8 {
+				require.Equal(t, aerospike.NewValue(int64(setMinedLaneReplyOwn)), udf.FunctionArgs[7])
+			}
+		})
+	}
 }

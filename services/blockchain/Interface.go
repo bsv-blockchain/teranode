@@ -121,10 +121,15 @@ type ClientI interface {
 	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
 	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
 
-	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+
+	// LaneConversionFinished reports whether the newest recorded historical lane conversion segment
+	// is complete, false when none is recorded. At utxostore_laneMigration shadow it makes a
+	// process's lane input strict (settings.UtxoStoreSettings.LaneStrict).
+	LaneConversionFinished(ctx context.Context) (bool, error)
 
 	// SendNotification broadcasts a notification to subscribers.
 	//

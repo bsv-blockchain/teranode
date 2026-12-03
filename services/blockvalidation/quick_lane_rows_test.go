@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,7 +29,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
-	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -110,31 +110,27 @@ func openQuickLaneUtxoset(t *testing.T, tSettings *settings.Settings) utxo.Store
 	return store
 }
 
-// openQuickLaneAerospike opens an Aerospike store on a fresh container. native asks for the fork
-// server's native operations; on the stock image the store's probe falls back to the Lua UDFs, so
-// AEROSPIKE_CONTAINER_IMAGE names the fork image to run them natively.
+// openQuickLaneAerospike opens an Aerospike store on a set of its own on the shared container.
+// native asks for the fork server's native operations; on the stock image the store's probe falls
+// back to the Lua UDFs, so AEROSPIKE_CONTAINER_IMAGE names the fork image to run them natively.
 func openQuickLaneAerospike(t *testing.T, tSettings *settings.Settings, native bool) utxo.Store {
 	t.Helper()
 
-	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
-	testutil.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-
-	t.Cleanup(func() { _ = cleanup() })
-
-	u, err := url.Parse(aerospikeURL)
-	require.NoError(t, err)
+	u := sharedAerospikeSet(t, "lane")
 
 	tSettings.Aerospike.UseNativeTeranodeOps = native
 
-	var store *utxoaerospike.Store
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
+	if err != nil {
+		// The namespace can refuse writes for a few seconds after the port opens.
+		require.Eventually(t, func() bool {
+			store, err = utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, u)
 
-	// The namespace can refuse writes for a few seconds after the port opens.
-	require.Eventually(t, func() bool {
-		store, err = utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
-
-		return err == nil
-	}, time.Minute, time.Second, "open the aerospike store")
+			return err == nil
+		}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)
+	}
 
 	store.SetExternalStore(blobmemory.New())
 
@@ -263,6 +259,17 @@ func rowsOf(t *testing.T, positions []uint64) []lane.MapRow {
 	return rows.Rows
 }
 
+// storedRowsWant is the rows the mined step stores for f's block whose records hold positions:
+// theirs, and the block's coinbase at its stored ID in the coinbase lane.
+func storedRowsWant(t *testing.T, f quickLaneCommitFixture, positions []uint64) []lane.MapRow {
+	t.Helper()
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	return rowsOf(t, append(slices.Clone(positions), lane.CoinbasePosition(meta.ID)))
+}
+
 // A block stored by quick validation at shadow gets rows listing exactly the positions its
 // records were written with, and a redone block, cut off after its first subtree, gets the same
 // rows and gives no record a second position.
@@ -367,9 +374,9 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), rows)
 
 	// The count the mined step checks leaves the transaction without a record out, and only that one.
-	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord))
+	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
-	require.Error(t, bv.checkLaneRowCount(block, 2, 0))
+	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -514,6 +521,21 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "a record without a position is counted though the rows failed")
 	}
 
+	// A read of more chunks than there are slots reads every chunk when none fails.
+	var read atomic.Int32
+
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{calls: &read}}
+	ctx = bv.withQuickLanePositions(context.Background())
+	nineChunks := make([]*chainhash.Hash, (quickLaneReadConcurrency+1)*quickLaneReadChunk)
+
+	for i := range nineChunks {
+		nineChunks[i] = &chainhash.Hash{byte(i), byte(i >> 8)}
+	}
+
+	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, nineChunks)
+	require.False(t, quickLanePositionsFrom(ctx).hasFailed())
+	require.Equal(t, int32(quickLaneReadConcurrency+1), read.Load())
+
 	// A read that stalls ends at quickLaneReadTimeout, 30 s by default, and the attempt stores
 	// nothing.
 	timeout := quickLaneReadTimeout
@@ -631,6 +653,31 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	close(release)
 	require.LessOrEqual(t, calls.Load(), int32(quickLaneReadConcurrency), "the reads stop once one has failed")
 
+	// The reads that take the failed read's slot never reach the store, though no collector receives
+	// the failure. The other reads hold, so a ninth store call could only come from that slot.
+	var direct atomic.Int32
+
+	release = make(chan struct{})
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: firstFailsStore{calls: &direct, release: release}}
+	dispatched := make(chan struct{})
+
+	go func() {
+		bv.dispatchLaneReads(context.Background(), hashes, false, make(chan laneChunkRead, 40))
+		close(dispatched)
+	}()
+
+	select {
+	case <-dispatched:
+	case <-time.After(time.Second):
+		require.Fail(t, "the dispatch did not stop at the failure")
+	}
+
+	// Each slot still taken is then a read held in the store, so no worker is left to check the flag.
+	slots := bv.quickLaneReadSlots()
+	require.Eventually(t, func() bool { return len(slots) == int(direct.Load())-1 }, time.Second, time.Millisecond)
+	require.LessOrEqual(t, direct.Load(), int32(quickLaneReadConcurrency), "no read after the failure")
+	close(release)
+
 	// Reads already started may still land on the first store; a later batch reaches none.
 	var later atomic.Int32
 
@@ -742,7 +789,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 
 		stored, err := client.LaneMapRows(ctx, block.ID)
 		require.NoError(t, err)
-		require.Equal(t, rowsOf(t, positions), stored, "the rows went with the block")
+		require.Equal(t, storedRowsWant(t, f, positions), stored, "the rows went with the block")
 
 		// The reader settles a block once it is the coinbase maturity deep (1 in the test settings);
 		// three more blocks put it past that.
@@ -811,7 +858,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 				require.Error(t, storeInFull(), "the block is stored already")
 			}
 
-			want := rowsOf(t, storedLanePositions(t, store, txs))
+			want := storedRowsWant(t, f, storedLanePositions(t, store, txs))
 
 			require.Equal(t, !fullFirst, blockMined(t, f), "quick validation's own store is mined by its own mined step")
 
@@ -865,7 +912,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.NoError(t, bv.commitBlock(again, block, "", "test"))
 
 		require.True(t, blockMined(t, f))
-		require.Equal(t, rowsOf(t, storedLanePositions(t, store, txs)), storedRows(t, f))
+		require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, store, txs)), storedRows(t, f))
 	})
 
 	t.Run("a lane bitmaps file not written stores nothing, counted as write_failed", func(t *testing.T) {
@@ -905,6 +952,7 @@ func withQuickLaneBlockchain(t *testing.T, bv *BlockValidation) (blockchain_stor
 
 	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, bv.settings)
 	require.NoError(t, err)
+	startBlockIDsApart(t, blockChainStore)
 
 	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, bv.settings, blockChainStore, nil, nil)
 	require.NoError(t, err)

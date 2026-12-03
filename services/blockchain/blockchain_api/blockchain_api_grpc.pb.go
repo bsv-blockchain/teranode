@@ -65,6 +65,7 @@ const (
 	BlockchainAPI_GetLaneMapRows_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetLaneMapRows"
 	BlockchainAPI_InsertLaneMapRows_FullMethodName                   = "/blockchain_api.BlockchainAPI/InsertLaneMapRows"
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
+	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
 	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
 	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
 	BlockchainAPI_CheckBlockIsAncestorOfBlock_FullMethodName         = "/blockchain_api.BlockchainAPI/CheckBlockIsAncestorOfBlock"
@@ -192,8 +193,10 @@ type BlockchainAPIClient interface {
 	GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error)
 	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
 	InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
+	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
+	GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -634,6 +637,16 @@ func (c *blockchainAPIClient) GetLaneCapGrants(ctx context.Context, in *GetLaneC
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetLaneCapGrantsResponse)
 	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneCapGrants_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneConversionFinishedResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneConversionFinished_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1143,8 +1156,10 @@ type BlockchainAPIServer interface {
 	GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error)
 	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
 	InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error)
-	// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
+	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
+	GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -1345,6 +1360,9 @@ func (UnimplementedBlockchainAPIServer) InsertLaneMapRows(context.Context, *Inse
 }
 func (UnimplementedBlockchainAPIServer) GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneCapGrants not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneConversionFinished not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBestBlockHeader not implemented")
@@ -2116,6 +2134,24 @@ func _BlockchainAPI_GetLaneCapGrants_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BlockchainAPIServer).GetLaneCapGrants(ctx, req.(*GetLaneCapGrantsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneConversionFinished_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneConversionFinished(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneConversionFinished_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneConversionFinished(ctx, req.(*emptypb.Empty))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2997,6 +3033,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetLaneCapGrants",
 			Handler:    _BlockchainAPI_GetLaneCapGrants_Handler,
+		},
+		{
+			MethodName: "GetLaneConversionFinished",
+			Handler:    _BlockchainAPI_GetLaneConversionFinished_Handler,
 		},
 		{
 			MethodName: "GetBestBlockHeader",

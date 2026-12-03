@@ -1753,7 +1753,7 @@ func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.
 	return &emptypb.Empty{}, nil
 }
 
-// GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 // lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
 // block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
@@ -1779,6 +1779,45 @@ func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.G
 	}
 
 	return resp, nil
+}
+
+// GetLaneConversionFinished reports whether the newest recorded historical lane conversion segment
+// is complete, which makes lane input strict at utxostore_laneMigration shadow.
+func (b *Blockchain) GetLaneConversionFinished(ctx context.Context, _ *emptypb.Empty) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneConversionFinished",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	finished, err := laneConversionFinished(ctx, b.store)
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneConversionFinishedResponse{Finished: finished}, nil
+}
+
+// laneConversionFinished reports whether the newest recorded conversion segment is complete. A
+// later segment converts what was written after an earlier one, so only the newest decides; with
+// none recorded, no conversion has run.
+func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (bool, error) {
+	segments, err := store.LaneConversionSegments(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if len(segments) == 0 {
+		return false, nil
+	}
+
+	newest := segments[0].ID
+	for _, seg := range segments[1:] {
+		if seg.ID > newest {
+			newest = seg.ID
+		}
+	}
+
+	return store.LaneConversionComplete(ctx, newest)
 }
 
 // leaseFromRequest checks the lease ID and lane a request names.
@@ -1807,6 +1846,11 @@ func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings 
 
 	if len(holder) > maxLaneHolderBytes {
 		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder is %d bytes, above %d", len(holder), maxLaneHolderBytes)
+	}
+
+	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
+	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
 	}
 
 	_, meta, err := store.GetBestBlockHeader(ctx)

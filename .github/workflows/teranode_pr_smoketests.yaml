@@ -12,6 +12,7 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  packages: read # the CI image mirror on ghcr.io
 
 env:
   REPO: teranode
@@ -27,17 +28,12 @@ jobs:
       matrix:
         shard: [0, 1, 2]
     steps:
-      # Only login to Docker Hub for internal PRs to avoid rate limits.
-      # Fork PRs won't have access to secrets and will skip this step.
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -58,6 +54,10 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload smoketest results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -72,15 +72,12 @@ jobs:
     # SV-node, so this moves to arm unlike smoketest/legacy-sync/sequential.
     runs-on: teranode-runner-8-core-arm
     steps:
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -102,6 +99,10 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload prunertest results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -114,15 +115,12 @@ jobs:
     name: legacy-sync
     runs-on: teranode-runner-8-core
     steps:
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -144,12 +142,19 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload legacy-sync results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: legacy-sync-results
-          path: /tmp/teranode-test-results/legacy-sync-results.txt
+          path: |
+            /tmp/teranode-test-results/legacy-sync-results.txt
+            /tmp/teranode-test-results/legacy-sync.json
+            /tmp/teranode-test-results/legacy-sync-group-*
           retention-days: 2
 
   chainintegrity:
@@ -158,15 +163,12 @@ jobs:
     # aerospike-server:8.1 arm64, postgres + redpanda arm64).
     runs-on: teranode-runner-8-core-arm
     steps:
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -188,6 +190,10 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload chainintegrity results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -202,17 +208,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     steps:
-      - name: Login to Docker Hub
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -228,10 +231,20 @@ jobs:
           build_cache: 'false'
           e2e_build_cache: 'true'
 
+      # Proves the time-balanced split covers every spec exactly once, at the
+      # matrix's shard count and at two shards with a known-answer fixture.
+      - name: Check the sequential shard split
+        if: matrix.shard == 0
+        run: test/scripts/shard_selftest_test.sh && test/scripts/shard_selftest.sh 10 && test/scripts/shard_selftest.sh 2
+
       - name: Run sequential shard
-        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=7
+        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=10
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload sequential shard results
         if: always()

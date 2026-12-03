@@ -105,6 +105,81 @@ type TxMetaCache struct {
 	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later), when
 	// an entry keeps the transaction's own lane position for the subtree's lane bitmaps.
 	laneShadow bool
+	// laneStrict is strict lane input (settings.UtxoStoreSettings.LaneStrict): every value the
+	// cache admits, and every entry GetMeta and GetMetaCachedInto hand out, must carry a valid own
+	// lane position. GetMetaCached and GetMetaCachedMulti, which no production path calls, do not
+	// check.
+	laneStrict bool
+}
+
+// admitStrict refuses, under strict lane input, a batch of cache values unless every one is the
+// cache form with a valid own lane position (meta.OwnCacheBytesView). It checks the whole batch
+// before anything is written, so a refused batch inserts nothing.
+func (t *TxMetaCache) admitStrict(values [][]byte) error {
+	if !t.laneStrict {
+		return nil
+	}
+
+	bad, first := 0, -1
+
+	for i, v := range values {
+		if _, _, err := meta.OwnCacheBytesView(v); err != nil {
+			bad++
+
+			if first < 0 {
+				first = i
+			}
+		}
+	}
+
+	if bad == 0 {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, bad)
+
+	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
+}
+
+// checkedGetter is a byte backend whose read tells a present entry that does not decode from a miss.
+type checkedGetter interface {
+	GetChecked(hash chainhash.Hash) (*meta.Data, bool, error)
+}
+
+// cacheGet is t.cache.Get, except that under strict lane input a present entry that does not decode
+// is an error rather than a miss.
+func (t *TxMetaCache) cacheGet(hash chainhash.Hash) (*meta.Data, bool, error) {
+	checked, isChecked := t.cache.(checkedGetter)
+	if !t.laneStrict || !isChecked {
+		data, ok := t.cache.Get(hash)
+
+		return data, ok, nil
+	}
+
+	data, ok, err := checked.GetChecked(hash)
+	if err != nil {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+
+		return nil, false, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hash, err)
+	}
+
+	return data, ok, nil
+}
+
+// readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
+// missing or invalid: such an entry can only have got in before strict input, and is an error, not
+// a miss.
+func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
+	if !t.laneStrict || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing, 1)
+
+	// Evicted, so a later read misses and goes to the store instead of failing again.
+	t.cache.Del(hash[:])
+
+	return errors.NewProcessingError("txmeta cache entry for %s has no valid own lane position under strict lane input", hash)
 }
 
 // CacheStats provides statistical information about the current state of the cache.
@@ -254,14 +329,16 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating lock-free cache", err)
 		}
 
-		cache = &lockFreeBackend{cache: lc}
+		cache = &lockFreeBackend{cache: lc, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	} else {
+		LogCacheConfig(logger, BucketsCount, MapInitialCapacity)
+
 		c, err := New(maxMB*1024*1024, bucketType, tSettings.SubtreeValidation.TxMetaCacheTrimRatio)
 		if err != nil {
 			return nil, errors.NewProcessingError("error creating cache", err)
 		}
 
-		cache = &improvedCacheBackend{cache: c}
+		cache = &improvedCacheBackend{cache: c, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	}
 
 	const percentageOfGlobalBlockHeightRetentionToKeep = 10
@@ -282,6 +359,7 @@ func NewTxMetaCache(
 		noOfBlocksToKeepInTxMetaCache: noOfBlocksToKeepInTxMetaCache,
 		tombstones:                    newTombstones(tSettings.SubtreeValidation.TxMetaTombstoneWindow, time.Now),
 		laneShadow:                    tSettings.UtxoStore.LaneMigration.Stamps(),
+		laneStrict:                    tSettings.UtxoStore.LaneStrict(),
 	}
 
 	if bucketType == Pointer {
@@ -308,6 +386,12 @@ func NewTxMetaCache(
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
+	if t.laneStrict && !lane.Valid(txMeta.LanePosition) {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, 1)
+
+		return errors.NewProcessingError("txmeta cache refused %s without a valid own lane position under strict lane input", hash)
+	}
+
 	if t.skipTombstoned(hash[:]) {
 		return nil
 	}
@@ -335,6 +419,10 @@ func (t *TxMetaCache) SetCache(hash *chainhash.Hash, txMeta *meta.Data) error {
 // Returns:
 // - Error if the cache operation fails
 func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
+	if err := t.admitStrict([][]byte{txMetaBytes}); err != nil {
+		return err
+	}
+
 	if t.skipTombstoned(key) {
 		return nil
 	}
@@ -362,6 +450,10 @@ func (t *TxMetaCache) SetCacheFromBytes(key, txMetaBytes []byte) error {
 // Returns:
 // - Error if the batch cache operation fails
 func (t *TxMetaCache) SetCacheMulti(keys [][]byte, values [][]byte) error {
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiFromBytes(keys, values)
@@ -388,6 +480,10 @@ func (t *TxMetaCache) SetCacheMultiSequential(keys [][]byte, values [][]byte) er
 		return nil
 	}
 
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiSequential(keys, values)
@@ -411,6 +507,10 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 		return nil
 	}
 
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, hashes = t.withoutTombstoned(keys, values, hashes)
 
 	err := t.cache.SetMultiSequentialWithHashes(keys, values, hashes)
@@ -431,6 +531,10 @@ func (t *TxMetaCache) SetCacheMultiSequentialWithHashes(keys [][]byte, values []
 // miss burst, flooded the scheduler and the bucket locks and starved the Kafka
 // txmeta handler.
 func (t *TxMetaCache) SetCacheMultiValuesRaw(keys [][]byte, values [][]byte) error {
+	if err := t.admitStrict(values); err != nil {
+		return err
+	}
+
 	keys, values, _ = t.withoutTombstoned(keys, values, nil)
 
 	err := t.cache.SetMultiSequential(keys, values)
@@ -576,9 +680,12 @@ func (cv *intoCarver) advance(np, nv int) {
 // keyHashes, if non-nil, holds KeyHash(&hashes[i]) and saves backends that place
 // entries by it from hashing again (see GetMetaCachedMulti).
 //
-// Entries that fail to decode are evicted and count as misses. It returns the
-// number of hits, or an error if out, found or a non-nil keyHashes is shorter
-// than hashes; hit and miss metrics are updated once per call.
+// Entries that fail to decode are evicted and count as misses. Under strict lane
+// input an entry that does not decode, or carries no valid own lane position, is
+// evicted instead and the call stops with an error, returning the hits counted
+// before it. Otherwise it returns the number of hits, or an error if out, found
+// or a non-nil keyHashes is shorter than hashes. Only a call that returns no
+// error updates the hit and miss metrics, once.
 func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []CachedMeta, found []bool) (int, error) {
 	n := len(hashes)
 	if len(out) < n || len(found) < n || (keyHashes != nil && len(keyHashes) < n) {
@@ -629,10 +736,32 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 
 		m, np, nv, err := decodeCachedMeta(entry, parents, vouts)
 		if err != nil {
+			if t.laneStrict {
+				// A present entry that does not decode is an error, not a miss.
+				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+				t.cache.Del(hashes[i][:])
+
+				return hits, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err)
+			}
+
 			out[i], found[i] = CachedMeta{}, false
 			t.cache.Del(hashes[i][:])
 
 			continue
+		}
+
+		if err = t.readStrict(&hashes[i], m.LanePosition); err != nil {
+			return hits, err
+		}
+
+		// The decoder above already walked the entry to an exact 8-byte own position, which
+		// readStrict checked, but it ignores flag bits past the five it decodes; strict input
+		// refuses those, as admission and the single read do.
+		if t.laneStrict && entry[16]&^0b11111 != 0 {
+			lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+			t.cache.Del(hashes[i][:])
+
+			return hits, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i])
 		}
 
 		carver.advance(np, nv)
@@ -689,7 +818,12 @@ func (t *TxMetaCache) BucketLocality() bool {
 // This is one of the primary interface methods that proxies calls to the underlying store
 // with a caching layer in between for improved performance.
 func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
-	if cached, ok := t.cache.Get(*hash); ok && !t.tombstones.contains(hash[:]) {
+	cached, ok, err := t.cacheGet(*hash)
+	if err != nil && !t.tombstones.contains(hash[:]) {
+		return err
+	}
+
+	if ok && !t.tombstones.contains(hash[:]) {
 		// In pointer mode the cache hands out the same *meta.Data to every
 		// concurrent reader. *data = *cached copies the struct but
 		// ParentTxHashes still points at the cache's backing slice — a
@@ -713,6 +847,10 @@ func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *m
 			data.TxInpoints = inpoints
 		} else {
 			*data = *cached
+		}
+
+		if err := t.readStrict(hash, data.LanePosition); err != nil {
+			return err
 		}
 
 		t.metrics.hits.Add(1)
@@ -870,6 +1008,12 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// here means the field was not populated; skip caching it and let the
 		// store (which can reconstruct inpoints from its inputs) serve the read.
 		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead) {
+			continue
+		}
+
+		// Under strict lane input only an entry with its own position may go in. A read that did
+		// not name fields.LanePosition brings none; its caller decides whether that is an error.
+		if t.laneStrict && !lane.Valid(data.Data.LanePosition) {
 			continue
 		}
 
