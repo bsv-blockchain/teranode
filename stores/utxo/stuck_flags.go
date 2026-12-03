@@ -717,7 +717,12 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 		call = &inFlightStuckFlagCall{done: make(chan struct{})}
 		g.calls[key] = call
 
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(timeout)
+		}
+
+		checkCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 
 		go func() {
 			defer cancel()

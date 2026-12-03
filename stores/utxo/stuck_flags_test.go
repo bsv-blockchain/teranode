@@ -43,6 +43,8 @@ func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (
 
 	if f.waitForDone {
 		<-ctx.Done()
+		// A store notices its context done a little after the caller does.
+		time.Sleep(10 * time.Millisecond)
 
 		return nil, ctx.Err()
 	}

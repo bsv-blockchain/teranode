@@ -287,15 +287,40 @@ type stuckSpyStore struct {
 	onClear func()
 	// readDelay is how long a read takes, whatever its context says.
 	readDelay time.Duration
+	// active is the store calls still running, which a check past its deadline leaves behind.
+	active int
+}
+
+// settled waits for the store calls still running, then returns the counters.
+func (s *stuckSpyStore) settled(t *testing.T) (touched, reads, clears int) {
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		return s.active == 0
+	}, 5*time.Second, time.Millisecond, "the store calls finish")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.touched, s.reads, s.clears
+}
+
+func (s *stuckSpyStore) done() {
+	s.mu.Lock()
+	s.active--
+	s.mu.Unlock()
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
-	// Counted as the read starts, since a caller past its deadline does not wait for the end.
 	s.mu.Lock()
+	s.active++
 	s.touched++
 	s.reads++
 	state := s.state
 	s.mu.Unlock()
+
+	defer s.done()
 
 	time.Sleep(s.readDelay)
 
@@ -304,8 +329,11 @@ func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.S
 
 func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	s.mu.Lock()
+	s.active++
 	s.touched++
 	s.mu.Unlock()
+
+	defer s.done()
 
 	time.Sleep(s.clearDelay)
 
@@ -587,21 +615,23 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 
 				require.Zero(t, spy.expiredCalls.Load(), "spend calls made with an expired context")
 
+				touched, reads, clears := store.settled(t)
+
 				if tc.mayShareBySite[site.name] {
-					require.Contains(t, []int{1, 2}, store.touched, "stuck-flag store calls")
-					require.Equal(t, store.touched, store.clears, "clears")
+					require.Contains(t, []int{1, 2}, touched, "stuck-flag store calls")
+					require.Equal(t, touched, clears, "clears")
 
 					return
 				}
 
-				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
-				require.Equal(t, wantTouched*tc.wantReads, store.reads, "check-only reads")
+				require.Equal(t, wantTouched, touched, "stuck-flag store calls")
+				require.Equal(t, wantTouched*tc.wantReads, reads, "check-only reads")
 				wantClears := tc.wantClears
 				if n, ok := tc.clearsBySite[site.name]; ok {
 					wantClears = n
 				}
 
-				require.Equal(t, wantClears, store.clears, "clears")
+				require.Equal(t, wantClears, clears, "clears")
 			})
 		}
 	}
