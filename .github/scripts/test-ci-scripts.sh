@@ -154,9 +154,11 @@ merge_fails "profiles with no mode line" "coverage-a.out has no mode line" a b
 mkdir -p "$tmp/fakebin"
 printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_IMAGES"\n' >"$tmp/fakebin/docker"
 chmod +x "$tmp/fakebin/docker"
-hub_case() { # <case> <want status> <docker images lines>
+hub_case() { # <case> <want status> <docker images lines> [images on the runner before the job]
   local got=0
-  FAKE_IMAGES="$3" PATH="$tmp/fakebin:$PATH" bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+  printf '%s\n' "${4:-}" >"$tmp/before"
+  FAKE_IMAGES="$3" CI_IMAGES_BEFORE="$tmp/before" PATH="$tmp/fakebin:$PATH" \
+    bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
   report "check-no-docker-hub-images: $1" "$2" "$got"
 }
 mirrored='ghcr.io/bsv-blockchain/teranode-ci-mirror/postgres:16-alpine sha256:aa
@@ -166,7 +168,10 @@ hub_case "no images" 0 ""
 hub_case "a registry with a port, and a dangling image" 0 $'localhost:5000/postgres:16 sha256:cc\n<none>:<none> sha256:dd'
 hub_case "an official Docker Hub image" 1 "$mirrored"$'\npostgres:16 sha256:ee'
 hub_case "a namespaced Docker Hub image" 1 "$mirrored"$'\naerospike/aerospike-server:8.1 sha256:ff'
-hub_case "an image built on the runner" 1 "$mirrored"$'\nteranode:latest <none>'
+hub_case "an image built on the runner, which has no digest" 0 "$mirrored"$'\nteranode:latest <none>'
+hub_case "a Docker Hub image already on the runner before the job" 0 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16 sha256:ee'
+hub_case "a Docker Hub image pulled again with a new digest" 1 "$mirrored"$'\npostgres:16 sha256:ef' 'postgres:16 sha256:ee'
+hub_case "a Docker Hub image, with another image on the runner before" 1 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16-alpine sha256:ee'
 for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.com registry-1.docker.io:443 docker.io:5000; do
   hub_case "Docker Hub named by its host $host" 1 "$mirrored"$'\n'"$host/library/postgres:16 sha256:ab"
 done

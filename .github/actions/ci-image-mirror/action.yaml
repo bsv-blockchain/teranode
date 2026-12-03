@@ -7,6 +7,18 @@ description: >-
 runs:
   using: composite
   steps:
+    # .github/scripts/check-no-docker-hub-images.sh judges only images pulled after this point.
+    - name: Record the images already on the runner
+      shell: bash
+      run: |
+        before="$RUNNER_TEMP/ci-images-before.txt"
+        if command -v docker >/dev/null 2>&1; then
+          docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' >"$before"
+        else
+          : >"$before"
+        fi
+        echo "CI_IMAGES_BEFORE=$before" >> "$GITHUB_ENV"
+
     - name: Login to GitHub Container Registry
       uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
       with:
