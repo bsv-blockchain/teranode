@@ -37,7 +37,8 @@ jobs:
         #
         # In 3,778 same-code comparisons of one row on 2026-12-03, 4.5% reached p < 0.05, as
         # chance predicts, so a noisy row can be flagged with no change behind it. The run step
-        # therefore measures each flagged row a second time and reports the second measurement.
+        # therefore measures a flagged row a second time and reports the second measurement,
+        # unless over 20 rows in the part are flagged or the second run produces no such row.
         # Of rows given 20% extra work, one measurement at 300ms flagged 39 of 46 and two
         # independent ones 34 of 46, against 0 of 42 at the old default of 3 samples at 1s.
         include:
@@ -344,9 +345,12 @@ jobs:
                 echo "::warning::$g: $pattern re-ran no $row, kept its first samples"
                 continue
               fi
+              # A pattern also runs rows nested below the flagged one (go-subtree runs
+              # go-subtree/parallel), so only the flagged row's lines and the headers are kept.
               for side in pr main; do
                 awk -v row="$row" '$1 != row' "$side-$g.txt" > kept.txt
-                cat kept.txt "$side-again.txt" > "$side-$g.txt"
+                awk -v row="$row" '$1 == row || $1 !~ /^Benchmark/' "$side-again.txt" >> kept.txt
+                mv kept.txt "$side-$g.txt"
               done
               echo "$name" >> "measured-twice-$g.txt"
               echo "::notice::$g: measured $name a second time after a first flag"
