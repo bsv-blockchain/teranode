@@ -524,6 +524,26 @@ func TestMarkOnLongestChain_CompletesAStampedRecordWhoseParentIsPruned(t *testin
 		})
 	}
 
+	t.Run("a spend older than the record is not a replay of a pruned one when the record is stamped", func(t *testing.T) {
+		parent := conflictingIndexParent(t, ctx, store, 8404, 1)
+		child := conflictingIndexTx(t, parent, []uint32{0}, 1)
+		hash := child.TxIDChainHash()
+
+		md, err := store.Create(ctx, child, 900, utxo.WithCreating(true))
+		require.NoError(t, err)
+
+		_, err = store.Spend(ctx, child, 500, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+		require.NoError(t, err, "precondition: the spend is recorded at 500, before the record at 900")
+		require.NoError(t, store.ReleaseSpendLease(ctx, hash, md.Attempt, md.Attempt))
+
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true), "the age rule has an arm for the stamp")
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.False(t, got.Creating, "the record is complete")
+		require.False(t, got.Conflicting)
+	})
+
 	t.Run("without the stamp the record is no evidence of its spend, and stays creating", func(t *testing.T) {
 		child := orphaned(t, 8403)
 		hash := child.TxIDChainHash()

@@ -1830,6 +1830,12 @@ type TentativeSettler interface {
 // busy holder, a finalize that has begun), or its roll-forward failed for a reason that ends by
 // itself. The caller then returns its own retryable error.
 //
+// One reason does not end while the block waits. A mark that stopped at a spender with no record
+// leaves the record creating and conflicting, with a delete-at-height of the node's height plus the
+// retention. The pruner removes the record at that height, and it runs as the chain advances, so a
+// block that is itself the next block of the chain is refused on every attempt until other blocks
+// advance the chain or the spender gets its record.
+//
 // A roll-forward that this call completed owns the hand-off of the transaction. The caller is
 // storing the transaction for a block, so the block is what carries it from here.
 func SettleTentativeInTheWay(ctx context.Context, logger ulogger.Logger, s TentativeSettler, tx *bt.Tx, existing *meta.Data, blockHeight uint32, opts ...CreateOption) (bool, error) {
@@ -2036,7 +2042,13 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 		// reads on a spend as a transaction that can never be completed (IsUnwinnableSpendError)
 		// and answers with a rollback. No rollback can claim this record, so the caller would do
 		// nothing and count nothing. The error is a storage error: the pass is repeated.
-		return errors.NewStorageError("RollForwardCreating: tx %s can no longer be mined (%v) and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass: %s", hash.String(), cause, err.Error())
+		//
+		// The text of neither error is in the new one. The retry predicate refuses an error that
+		// holds a context error, matched by its text too, and the mark ends in one when it reaches
+		// its own bound. Both errors go to the log.
+		logger.Errorf("RollForwardCreating: tx %s can no longer be mined (%v) and could not be marked conflicting: %v", hash.String(), cause, err)
+
+		return errors.NewStorageError("RollForwardCreating: tx %s can no longer be mined and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass", hash.String())
 	}
 
 	if err := finalizeDetached(ctx, logger, s, tx, attempt, lease); err != nil {

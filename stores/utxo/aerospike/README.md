@@ -660,10 +660,14 @@ rollback of such a record would delete a page under the spend of a descendant.
   reverses nothing: the transaction keeps its other inputs, as a demoted loser does.
 - **A mark that fails.** The mark stops at a transaction that it cannot read or write, and a
   spender that has no record is one. The record then stays creating, and the roll-forward returns
-  a retryable error that carries the text of the failure and no verdict on a spend. The sweep
-  counts a failure and the next pass repeats the mark. A record that the mark did reach is
-  conflicting and carries a delete-at-height, and the pruner removes a conflicting record at that
-  height although it is still creating.
+  a retryable error that carries no text of the failure and no verdict on a spend. The failure
+  goes to the log. The sweep counts a failure and the next pass repeats the mark. A record that
+  the mark did reach is conflicting and carries a delete-at-height, and the pruner removes a
+  conflicting record at that height although it is still creating. That height is the height of
+  the node plus the retention, and the pruner runs as the chain advances. So a block that is the
+  next block of the chain, and finds such a record in its way, is refused on every attempt until
+  other blocks advance the chain or the spender gets its record. No production sequence that
+  leaves a spender with no record for good is known.
 - **A record that belongs to a block never ends as conflicting.** A record that carries the
   `markOwed` stamp or a block ID is the record of a transaction in a block, and the roll-forward
   cannot tell which chain that block is on. Marking it conflicting, with every transaction that
@@ -710,7 +714,9 @@ or an unwind, and a later attempt wrote a tentative record at the same txid.
 - **A parent that is gone.** A spend whose parent is pruned is accepted when the record of the
   spender exists and is final. A creating record is no such evidence, except when it carries the
   stamp: a block of the longest chain holds its transaction, so its roll-forward is completed.
-  Without this a stamped record whose parent was pruned could never be completed.
+  Without this a stamped record whose parent was pruned could never be completed. The age rule
+  (`spenderOwnsSpend`) has the same arm: a stamped record owns every spend, whatever its age, so a
+  spend recorded before the record is not refused as a replay of a pruned transaction.
 - **A stamped record that cannot be completed has no exit while its block is on the longest
   chain.** When another transaction holds an input of a stamped record, the store and the chain
   disagree. No rollback can claim the record and it is never marked conflicting, so it stays

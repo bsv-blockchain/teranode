@@ -1468,12 +1468,16 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 // item. A tentative record owns the spends recorded at or after its own height: it was created
 // after every spend of an earlier record of the txid, and a spend of the attempt that wrote it is
 // recorded after that. A tentative record that carries no height owns none, because nothing then
-// separates its spends from a pruned record's.
+// separates its spends from a pruned record's. A tentative record that carries the markOwed stamp
+// owns every spend, whatever its age: a block of the longest chain holds its transaction, so the
+// spend is not a replay of a pruned record.
 func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	switch {
 	case state.absent, state.hold, state.rollingBack:
 		return false
 	case !state.creating:
+		return true
+	case state.markOwed:
 		return true
 	default:
 		return state.hasUnminedSince && state.unminedSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.unminedSince)

@@ -2212,6 +2212,7 @@ func TestRollForwardCreating(t *testing.T) {
 		for name, markErr := range map[string]error{
 			"a write of the walk fails":    errors.NewStorageError("write failed"),
 			"a spender that has no record": errors.NewTxNotFoundError("spender record is gone"),
+			"the mark reaches its bound":   errors.NewStorageError("mark stopped: %v", context.DeadlineExceeded),
 		} {
 			f := &fakeRollForwarder{
 				spends:         []*Spend{{}, {Err: errors.ErrSpent}},
@@ -2225,7 +2226,7 @@ func TestRollForwardCreating(t *testing.T) {
 			require.True(t, errors.IsRetryableError(err), "%s: the pass is repeated: %v", name, err)
 			require.False(t, IsEndedConflicting(err), "%s: the record is not complete", name)
 			require.False(t, IsUnwinnableSpendError(err), "%s: and the caller does not try to roll back a record that no rollback can claim", name)
-			require.Contains(t, err.Error(), markErr.Error(), "%s: the error names what stopped the mark", name)
+			require.NotContains(t, err.Error(), markErr.Error(), "%s: the mark error stays out of the text, so a context error in it cannot make the error not retryable", name)
 			require.False(t, completed, name)
 			require.Equal(t, []string{"lease", "spend", "getmeta", "conflicting", "unlease"}, f.callSeq, "%s: a later roll-forward marks it and finalizes it", name)
 		}
