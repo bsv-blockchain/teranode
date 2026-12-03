@@ -20,6 +20,13 @@ import (
 // lane and positions, and nothing repairs it. The check never changes what the mined step decides:
 // today's mined_set rule stays in charge.
 
+// membershipMismatchWords is how a mismatch log line names what it counts, per kind.
+var membershipMismatchWords = map[string]string{
+	lane.MembershipUnder:  "under-claimed positions",
+	lane.MembershipOver:   "over-claimed positions",
+	lane.MembershipShared: "extra answers for positions more than one member returned",
+}
+
 // membershipLogPositions is the most positions one mismatch log line names.
 const membershipLogPositions = 16
 
@@ -277,8 +284,8 @@ func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32
 
 	for _, m := range res.mismatches {
 		lane.CountMembershipMismatch(m.kind, m.lane, m.route, m.count)
-		u.logger.Errorf("[laneMembership][%s] lane_membership_mismatch: block %s height %d id %d has %d %s-claimed positions in lane %d, route %s, first %v",
-			block.Hash().String(), block.Hash().String(), block.Height, blockID, m.count, m.kind, m.lane, m.route, m.positions)
+		u.logger.Errorf("[laneMembership][%s] lane_membership_mismatch: block %s height %d id %d has %d %s in lane %d, route %s, first positions %v",
+			block.Hash().String(), block.Hash().String(), block.Height, blockID, m.count, membershipMismatchWords[m.kind], m.lane, m.route, m.positions)
 	}
 
 	for _, e := range res.exceptions {

@@ -97,6 +97,19 @@ func TestCompareLaneMembership(t *testing.T) {
 			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: lua, count: 1, positions: []uint64{11}}},
 		},
 		{
+			name: "a position three members returned counts two extra answers", members: 3,
+			taken: map[uint8][]uint64{3: {10}},
+			answers: map[string]utxo.MinedLaneAnswers{lua: func() utxo.MinedLaneAnswers {
+				a := answersOf(map[uint8][]uint64{3: {10}}, 0, 0)
+				a.LaneCounts[3], a.Positions = 3, 3
+				a.Shared = map[uint8]*roaring64.Bitmap{3: roaring64.BitmapOf(10)}
+
+				return a
+			}()},
+			outcome:    lane.MembershipMismatch,
+			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: lua, count: 2, positions: []uint64{10}}},
+		},
+		{
 			name: "a position two routes returned", members: 2,
 			taken: map[uint8][]uint64{3: {10}},
 			answers: map[string]utxo.MinedLaneAnswers{
@@ -258,8 +271,8 @@ func TestCheckLaneMembership(t *testing.T) {
 
 	logged := logger.errors()
 	require.Len(t, logged, 2)
-	require.Contains(t, logged[0], "lane_membership_mismatch: block "+block.Hash().String()+" height 91842 id 12 has 1 under-claimed positions in lane 3, route lua, first [11]")
-	require.Contains(t, logged[1], "has 1 over-claimed positions in lane 3, route lua, first [10]")
+	require.Contains(t, logged[0], "lane_membership_mismatch: block "+block.Hash().String()+" height 91842 id 12 has 1 under-claimed positions in lane 3, route lua, first positions [11]")
+	require.Contains(t, logged[1], "has 1 over-claimed positions in lane 3, route lua, first positions [10]")
 
 	duplicateCoinbaseBlocks[*block.Hash()] = struct{}{}
 	t.Cleanup(func() { delete(duplicateCoinbaseBlocks, *block.Hash()) })

@@ -25,7 +25,8 @@ const (
 	// MembershipOver is a row position no member returned: the pruner could delete a parent too
 	// early.
 	MembershipOver = "over"
-	// MembershipShared is a position more than one member returned.
+	// MembershipShared is an answer beyond the first for a position more than one member returned:
+	// three members returning one position count two.
 	MembershipShared = "shared"
 )
 
@@ -75,7 +76,7 @@ func initMembershipMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "membership_mismatches_total",
-			Help:      "Lane positions where a block's rows and the own positions its members' mined write returned disagree, at utxostore_laneMigration shadow, by kind (under: a member's position no row covers; over: a row position no member returned; shared: a position more than one member returned), lane and the route that answered (lua, native, expression, utxoset; mixed or none for an over-claim when the block's members answered by several routes or none). Each mismatch is also logged at error level with lane_membership_mismatch, the block, lane and positions. Non-zero values need an operator: nothing repairs them. Counted once per completed mined step, so a block whose step runs again counts again",
+			Help:      "Disagreements between a block's rows and the own positions its members' mined write returned, at utxostore_laneMigration shadow, by kind (under: a member's position no row covers; over: a row position no member returned; shared: an answer beyond the first for a position more than one member returned), lane and the route that answered (lua, native, expression, utxoset; mixed or none for an over-claim when the block's members answered by several routes or none). Each mismatch is also logged at error level with lane_membership_mismatch, the block, lane and positions. Non-zero values need an operator: nothing repairs them. Counted once per completed mined step, so a block whose step runs again counts again",
 		}, []string{"kind", "lane", "route"})
 		prometheusLaneMembershipExceptions = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
