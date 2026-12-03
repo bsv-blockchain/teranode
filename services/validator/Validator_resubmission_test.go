@@ -100,6 +100,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		position uint64
 		getErr   error
 		stall    bool
+		noRecord bool
 		wantErr  bool
 	}{
 		{name: "strict lane input, stored with a position", position: lane.Pack(4, 9)},
@@ -108,6 +109,8 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		{name: "shadow before conversion, the position read fails", lenient: true, getErr: errors.NewStorageError("store down")},
 		{name: "strict lane input, the position read stalls", getErr: context.DeadlineExceeded, stall: true, wantErr: true},
 		{name: "shadow before conversion, the position read stalls", lenient: true, getErr: context.DeadlineExceeded, stall: true},
+		{name: "strict lane input, the position read finds no record", noRecord: true, wantErr: true},
+		{name: "shadow before conversion, the position read finds no record", lenient: true, noRecord: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx, parent := makeTx(t)
@@ -121,12 +124,15 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			warnings := &warningRecorder{}
 			v.logger = warnings
 
-			if tc.getErr != nil {
+			switch {
+			case tc.noRecord:
+				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, nil)
+			case tc.getErr != nil:
 				call := store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, tc.getErr)
 				if tc.stall {
 					call.Run(func(args mock.Arguments) { <-args.Get(0).(context.Context).Done() })
 				}
-			} else {
+			default:
 				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
 			}
 
@@ -140,7 +146,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.position, got.LanePosition)
-			require.Equal(t, tc.getErr != nil, warnings.count.Load() > 0, "a lenient answer after a failed position read is logged")
+			require.Equal(t, tc.getErr != nil || tc.noRecord, warnings.count.Load() > 0, "a lenient answer after a failed position read is logged")
 		})
 	}
 

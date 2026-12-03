@@ -1469,6 +1469,13 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 							return nil, err
 						}
 
+						if err = v.existingLanePosition(decoupledCtx, tx.TxIDChainHash(), txMetaData); err != nil {
+							err = errors.NewProcessingError("[Validate][%s] failed to read the existing transaction's lane position", txID, err)
+							span.RecordError(err)
+
+							return nil, err
+						}
+
 						// Tx already exists — ensure it and all its spending descendants are marked conflicting.
 						// NOTE: cascaded descendants may still be in the subtree processor's in-memory template
 						// until the next reset/reload — this path has no subtreeProcessor handle to evict them.
@@ -2173,8 +2180,13 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 		return err
 	}
 
-	if withLane != nil {
+	switch {
+	case withLane != nil:
 		data.LanePosition = withLane.LanePosition
+	case !v.laneStrict():
+		v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read returned no record", hash)
+
+		return nil
 	}
 
 	if v.laneStrict() && !lane.Valid(data.LanePosition) {

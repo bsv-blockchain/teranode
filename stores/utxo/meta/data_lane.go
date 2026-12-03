@@ -290,12 +290,34 @@ func CachedLanePosition(rest []byte) uint64 {
 // CachedPositionOf returns the own lane position the txmeta cache value b carries after its
 // MetaBytes, or 0 when it carries none or does not check out (OwnCacheBytesView).
 func CachedPositionOf(b []byte) uint64 {
-	_, position, err := OwnCacheBytesView(b)
-	if err != nil {
+	// The checks of OwnCacheBytesView, without building an error for the plain entry every cache
+	// holds with lane positions off.
+	if len(b) < metaBytesHeader+4+lane.PositionSize || b[metaBytesHeader-1]&^0b11111 != 0 {
 		return lane.None
 	}
 
-	return position
+	size := uint64(len(b))
+	parents := uint64(binary.LittleEndian.Uint32(b[metaBytesHeader:]))
+	off := uint64(metaBytesHeader) + 4 + parents*32
+
+	for i := uint64(0); i < parents; i++ {
+		if off+4 > size {
+			return lane.None
+		}
+
+		off += 4 + 4*uint64(binary.LittleEndian.Uint32(b[off:]))
+	}
+
+	if off > size || size-off != lane.PositionSize {
+		return lane.None
+	}
+
+	own := binary.LittleEndian.Uint64(b[off:])
+	if !lane.Valid(own) {
+		return lane.None
+	}
+
+	return own
 }
 
 // metaBytesHeader is MetaBytes' fee (8), size (8) and flags (1), before its TxInpoints.

@@ -325,6 +325,9 @@ func TestCachedPositionOf(t *testing.T) {
 			require.Equal(t, tc.want, CachedPositionOf(tc.in))
 		})
 	}
+
+	// Every cache hit runs it, on plain entries when lane positions are off.
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = CachedPositionOf(plain) }))
 }
 
 func TestAppendCacheFromLaneMetaBytesRefusesWithoutChangingDst(t *testing.T) {
