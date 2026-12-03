@@ -2,8 +2,9 @@ name: CI image mirror
 # Copies the Docker Hub images in .github/ci-images.txt to
 # ghcr.io/<owner>/teranode-ci-mirror, which CI test jobs pull instead of Docker Hub
 # (.github/actions/ci-image-mirror). Test jobs used to pull them from Docker Hub through one
-# account, and a burst of merges ran that account out of pulls and failed whole runs. This
-# workflow reads each image from Docker Hub once a run (two registry requests).
+# account, and a burst of merges ran that account out of pulls and failed whole runs. Each run
+# of this workflow reads and copies each listed image from Docker Hub once, through the org
+# account.
 #
 # It runs when the list changes on main, daily so the floating tags (8.1, 16-alpine, latest)
 # follow Docker Hub, and by hand. A PR that starts a new image needs the copy before its tests

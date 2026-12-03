@@ -2,7 +2,8 @@
 # workflow (.github/workflows/ci-image-mirror.yaml) copies each one, every architecture and
 # the same digest, to ghcr.io/bsv-blockchain/teranode-ci-mirror/<name>, and the test jobs pull
 # those copies (.github/actions/ci-image-mirror), so a burst of runs no longer trips Docker
-# Hub's pull limit. Local runs are unchanged and still pull from Docker Hub.
+# Hub's pull limit. Only jobs that use that action pull the copies; the rest, and local runs,
+# still pull from Docker Hub.
 #
 # Write each name exactly as the code does, without a docker.io/ prefix: testcontainers leaves
 # a name that spells out docker.io on Docker Hub. A test that starts an image missing here fails
