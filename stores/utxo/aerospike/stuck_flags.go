@@ -85,7 +85,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 
 	defer func() {
 		if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
-			s.logger.Warnf("[StuckFlags][%s] releasing the creation lock, which expires with its TTL: %v", hash.String(), releaseErr)
+			s.logger.Warnf("[StuckFlags][%s] releasing the creation lock failed; it expires with its TTL, or never when aerospike_useDefaultPolicies is on: %v", hash.String(), releaseErr)
 		}
 	}()
 
