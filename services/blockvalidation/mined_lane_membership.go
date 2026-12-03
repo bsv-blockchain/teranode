@@ -222,8 +222,7 @@ func sortedLanes(m map[uint8]*roaring64.Bitmap) []uint8 {
 
 // checkLaneMembership runs the membership check of block, stored as blockID, whose rows hold taken,
 // against members, what its mined write returned. It counts and logs, and returns nothing: the
-// mined step's decision does not depend on it. members is nil when the run made no mined write. A
-// block of only its coinbase is checked too, since its rows may list the coinbase.
+// mined step's decision does not depend on it. members is nil when the run made no mined write.
 func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32, taken map[uint8]*roaring64.Bitmap, members *utxo.MinedLanePositions) {
 	if members == nil {
 		return

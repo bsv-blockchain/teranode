@@ -441,10 +441,8 @@ func LanePositionAbsentWithoutOption(t *testing.T, db utxostore.Store) {
 	}
 }
 
-// LanePositionReturnedByMinedWrite: at shadow the mined write returns each record's own lane position
-// through route, and a record created without one as holding none, on the first write and on a
-// repeat of the same block, as the retry after a restart in the middle of the mined step makes it.
-// Unmarking asks for nothing even when handed a collection (lanes Phase 2 membership check).
+// LanePositionReturnedByMinedWrite: at shadow the mined write returns each record's own position
+// through route, or none, also on a repeat of the block as a retry makes it; unmarking returns nothing.
 func LanePositionReturnedByMinedWrite(t *testing.T, db utxostore.Store, route string) {
 	ctx := context.Background()
 

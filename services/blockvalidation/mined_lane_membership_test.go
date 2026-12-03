@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -12,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,10 +39,8 @@ func takenOf(byLane map[uint8][]uint64) map[uint8]*roaring64.Bitmap {
 	return out
 }
 
-// Each disagreement between a block's rows and its members' positions is counted by kind, lane and
-// route, and each expected exception under its own reason, never as a mismatch: a record without a
-// position, a member with no record, a route that cannot say, the block's own coinbase row and the
-// duplicate coinbase blocks' rows.
+// Each disagreement between rows and members' positions is counted by kind, lane and route, and
+// each expected exception under its own reason, never as a mismatch.
 func TestCompareLaneMembership(t *testing.T) {
 	const blockID = 7
 
@@ -205,32 +205,117 @@ func TestCompareLaneMembershipCapsTheLoggedPositions(t *testing.T) {
 	require.Len(t, res.mismatches[0].positions, membershipLogPositions)
 }
 
-// checkLaneMembership reports nothing for a run that made no mined write, checks a block of only its
-// coinbase, whose rows may list the coinbase, and gives a duplicate coinbase block's row its own
-// reason.
+// checkLaneMembership reports nothing for a run with no mined write. A mismatch reaches the counters
+// and the error log, naming block, lane and positions; the coinbase row counts under its own reason.
 func TestCheckLaneMembership(t *testing.T) {
 	const blockID = 12
 
 	var results []membershipResult
 
-	u := &BlockValidation{logger: ulogger.TestLogger{}, laneMembershipChecked: func(_ *model.Block, res membershipResult) { results = append(results, res) }}
-	block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}, Nonce: 91_842}, TransactionCount: 1, Height: 91_842}
-	coinbaseRow := map[uint8]*roaring64.Bitmap{lane.CoinbaseLane: roaring64.BitmapOf(blockID)}
+	logger := &errorCaptureLogger{Logger: ulogger.TestLogger{}}
+	u := &BlockValidation{logger: logger, laneMembershipChecked: func(_ *model.Block, res membershipResult) { results = append(results, res) }}
+	block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}, Nonce: 91_842},
+		TransactionCount: 2, Height: 91_842}
+	taken := map[uint8]*roaring64.Bitmap{3: roaring64.BitmapOf(10), lane.CoinbaseLane: roaring64.BitmapOf(blockID)}
 
-	u.checkLaneMembership(block, blockID, coinbaseRow, nil)
+	answering := func(positions ...uint64) *utxo.MinedLanePositions {
+		collected := utxo.NewMinedLanePositions()
+		b := collected.Batch(utxo.MinedLaneRouteLua)
+
+		for _, p := range positions {
+			b.Position(lane.Pack(3, p))
+		}
+
+		b.Flush()
+
+		return collected
+	}
+
+	u.checkLaneMembership(block, blockID, taken, nil)
 	require.Empty(t, results, "no mined write, no check")
 
-	u.checkLaneMembership(block, blockID, coinbaseRow, utxo.NewMinedLanePositions())
+	matches := membershipMetric(t, "teranode_lane_membership_blocks_total", map[string]string{"outcome": lane.MembershipMatch})
+	coinbase := membershipMetric(t, "teranode_lane_membership_exceptions_total", map[string]string{"reason": lane.MembershipCoinbase, "route": utxo.MinedLaneRouteLua})
+
+	u.checkLaneMembership(block, blockID, taken, answering(10))
 	require.Len(t, results, 1)
 	require.Equal(t, lane.MembershipMatch, results[0].outcome())
-	require.Equal(t, []membershipException{{reason: lane.MembershipCoinbase, route: "none", n: 1}}, results[0].exceptions)
+	require.Equal(t, matches+1, membershipMetric(t, "teranode_lane_membership_blocks_total", map[string]string{"outcome": lane.MembershipMatch}))
+	require.Equal(t, coinbase+1, membershipMetric(t, "teranode_lane_membership_exceptions_total", map[string]string{"reason": lane.MembershipCoinbase, "route": utxo.MinedLaneRouteLua}))
+	require.Empty(t, logger.errors())
+
+	under := membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipUnder, "lane": "3", "route": utxo.MinedLaneRouteLua})
+	over := membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipOver, "lane": "3", "route": utxo.MinedLaneRouteLua})
+	mismatches := membershipMetric(t, "teranode_lane_membership_blocks_total", map[string]string{"outcome": lane.MembershipMismatch})
+
+	u.checkLaneMembership(block, blockID, taken, answering(11))
+	require.Equal(t, under+1, membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipUnder, "lane": "3", "route": utxo.MinedLaneRouteLua}))
+	require.Equal(t, over+1, membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipOver, "lane": "3", "route": utxo.MinedLaneRouteLua}))
+	require.Equal(t, mismatches+1, membershipMetric(t, "teranode_lane_membership_blocks_total", map[string]string{"outcome": lane.MembershipMismatch}))
+
+	logged := logger.errors()
+	require.Len(t, logged, 2)
+	require.Contains(t, logged[0], "lane_membership_mismatch: block "+block.Hash().String()+" height 91842 id 12 has 1 under-claimed positions in lane 3, route lua, first [11]")
+	require.Contains(t, logged[1], "has 1 over-claimed positions in lane 3, route lua, first [10]")
 
 	duplicateCoinbaseBlocks[*block.Hash()] = struct{}{}
 	t.Cleanup(func() { delete(duplicateCoinbaseBlocks, *block.Hash()) })
 
-	u.checkLaneMembership(block, blockID, coinbaseRow, utxo.NewMinedLanePositions())
-	require.Len(t, results, 2)
-	require.Equal(t, []membershipException{{reason: lane.MembershipDuplicateCoinbase, route: "none", n: 1}}, results[1].exceptions)
+	u.checkLaneMembership(block, blockID, taken, answering(10))
+	require.Equal(t, []membershipException{{reason: lane.MembershipDuplicateCoinbase, route: utxo.MinedLaneRouteLua, n: 1}}, results[len(results)-1].exceptions)
+}
+
+// membershipMetric sums the samples of a lanes membership counter whose labels include every pair.
+func membershipMetric(t *testing.T, metric string, labels map[string]string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, f := range families {
+		if f.GetName() != metric {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			matched := 0
+
+			for _, l := range m.GetLabel() {
+				if v, ok := labels[l.GetName()]; ok && v == l.GetValue() {
+					matched++
+				}
+			}
+
+			if matched == len(labels) {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return sum
+}
+
+// errorCaptureLogger records Errorf messages, delegating every other method to a real test logger.
+type errorCaptureLogger struct {
+	ulogger.Logger
+
+	mu     sync.Mutex
+	logged []string
+}
+
+func (l *errorCaptureLogger) Errorf(format string, args ...interface{}) {
+	l.mu.Lock()
+	l.logged = append(l.logged, fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+}
+
+func (l *errorCaptureLogger) errors() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return append([]string(nil), l.logged...)
 }
 
 // The setMined worker collects positions only at shadow, for a valid block it marks.
@@ -247,10 +332,8 @@ func TestMinedLanePositionsOnlyAtShadow(t *testing.T) {
 	require.Nil(t, (&BlockValidation{settings: shadow}).minedLanePositions(&model.BlockHeaderMeta{Invalid: true}, false), "an invalid block")
 }
 
-// On real stores, a full mined step compares the positions its mined write returned with the rows
-// it stored: a block whose lane bitmaps files match its records matches, and one whose file lost a
-// member's position and gained one no member holds counts an under-claim and an over-claim, and is
-// still marked mined, since the check decides nothing.
+// A full mined step on real stores: matching bitmaps files match; a file that lost a member's position
+// and gained a stray one counts an under- and an over-claim, and the block is still marked mined.
 func TestMinedStepChecksLaneMembership(t *testing.T) {
 	for _, kind := range quickLaneStores()[:2] {
 		for _, tampered := range []bool{false, true} {
@@ -284,6 +367,8 @@ func TestMinedStepChecksLaneMembership(t *testing.T) {
 
 				var results []membershipResult
 
+				underBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipUnder})
+				overBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipOver})
 				next := restartedBlockValidation(t, f, f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient)
 				next.laneMembershipChecked = func(_ *model.Block, res membershipResult) { results = append(results, res) }
 
@@ -309,15 +394,15 @@ func TestMinedStepChecksLaneMembership(t *testing.T) {
 
 				require.Equal(t, []uint64{moved}, kinds[lane.MembershipUnder])
 				require.Equal(t, []uint64{bogus}, kinds[lane.MembershipOver])
+				require.Equal(t, underBefore+1, membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipUnder}))
+				require.Equal(t, overBefore+1, membershipMetric(t, "teranode_lane_membership_mismatches_total", map[string]string{"kind": lane.MembershipOver}))
 			})
 		}
 	}
 }
 
-// BenchmarkLaneMembership measures, per block, what the check adds to the mined step: collecting
-// each member's returned position in batches of the mined write's size (collect), and comparing the
-// collection with the rows (compare). Members take consecutive positions in four lanes, as a block
-// whose transactions came from four allocators would.
+// BenchmarkLaneMembership: per block, collecting the returned positions in mined-write batches
+// (collect) and comparing them with the rows (compare), members in four lanes of consecutive positions.
 func BenchmarkLaneMembership(b *testing.B) {
 	const lanes, batch = 4, 1024
 

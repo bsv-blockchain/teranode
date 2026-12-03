@@ -831,11 +831,8 @@ func TestBelowCheckpointListRecordsTheChildsPositionInTheParentsSlot(t *testing.
 	require.Equal(t, []uint64{0, lane.FromSigned(int64(ownPosition))}, slotLanes(t, v))
 }
 
-// TestMinedWriteReturnsLanePositionOnAerospike: at shadow the mined write answers each record's own
-// lane position on the Lua and the expression routes, the master's for a transaction split across
-// page records, none for a record without one, and the same again on a repeat of the block, where
-// the expression route's write is filtered out and a read takes its place. The Lua reply carries
-// lanePos only when setMined is asked for it, so the reply at off is as before.
+// At shadow the Lua and expression routes return each record's own position (a split transaction's
+// from its master), also on a repeat the expression filter skips. The Lua reply at off is unchanged.
 func TestMinedWriteReturnsLanePositionOnAerospike(t *testing.T) {
 	t.Parallel()
 

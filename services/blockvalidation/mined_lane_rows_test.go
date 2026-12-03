@@ -242,6 +242,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		}
 	}
 
+	if len(membership) != len(notMined) {
+		return minedKillResult{names: names, failure: fmt.Sprintf("the retry checked %d of its %d blocks' lanes membership", len(membership), len(notMined)), firstErr: firstErr, died: died}
+	}
+
 	for _, res := range membership {
 		if res.outcome() != lane.MembershipMatch || len(res.exceptions) > 0 {
 			return minedKillResult{names: names, failure: fmt.Sprintf("the retry's membership check: %+v", res), firstErr: firstErr, died: died}
