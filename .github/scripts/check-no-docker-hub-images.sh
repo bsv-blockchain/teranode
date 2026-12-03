@@ -7,17 +7,39 @@
 #
 # Two kinds of image are not judged. One with no digest was built on this runner, not pulled.
 # One listed, with the same digest, in the file CI_IMAGES_BEFORE names was already on the
-# runner when the job started (.github/actions/ci-image-mirror records it).
+# runner when the job started; .github/actions/ci-image-mirror records that file with
+# --record. So a pull of an image already there, with the same digest, is not seen, nor is an
+# image pulled and then removed.
+#
+# Usage: check-no-docker-hub-images.sh             check, after the tests
+#        check-no-docker-hub-images.sh --record <file>  record the images there now
 set -euo pipefail
+
+list_images() {
+	command -v docker >/dev/null 2>&1 || return 0
+	docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}'
+}
+
+if [[ "${1:-}" == --record ]]; then
+	list_images >"${2:?usage: check-no-docker-hub-images.sh --record <file>}"
+	exit 0
+fi
+
+# In CI the mirror action must have recorded the starting images, or a runner's own images
+# would be judged as pulls.
+before=${CI_IMAGES_BEFORE:-}
+if [[ "${GITHUB_ACTIONS:-}" == true && ! -f "$before" ]]; then
+	echo "::error::No record of the images on the runner before the tests (CI_IMAGES_BEFORE). Run .github/actions/ci-image-mirror first."
+	exit 1
+fi
 
 command -v docker >/dev/null 2>&1 || { echo "No docker on this runner."; exit 0; }
 
-images=$(docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}')
+images=$(list_images)
 echo "Images on this runner:"
 echo "${images:-(none)}"
 
 hub=()
-before=${CI_IMAGES_BEFORE:-}
 while read -r ref digest; do
 	[[ -n "$ref" && "$ref" != "<none>"* && "$digest" != "<none>" ]] || continue
 	if [[ -n "$before" && -f "$before" ]] && grep -qxF -- "$ref $digest" "$before"; then

@@ -12,11 +12,7 @@ runs:
       shell: bash
       run: |
         before="$RUNNER_TEMP/ci-images-before.txt"
-        if command -v docker >/dev/null 2>&1; then
-          docker images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' >"$before"
-        else
-          : >"$before"
-        fi
+        "$GITHUB_ACTION_PATH/../../scripts/check-no-docker-hub-images.sh" --record "$before"
         echo "CI_IMAGES_BEFORE=$before" >> "$GITHUB_ENV"
 
     - name: Login to GitHub Container Registry

@@ -172,6 +172,17 @@ hub_case "an image built on the runner, which has no digest" 0 "$mirrored"$'\nte
 hub_case "a Docker Hub image already on the runner before the job" 0 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16 sha256:ee'
 hub_case "a Docker Hub image pulled again with a new digest" 1 "$mirrored"$'\npostgres:16 sha256:ef' 'postgres:16 sha256:ee'
 hub_case "a Docker Hub image, with another image on the runner before" 1 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16-alpine sha256:ee'
+# --record writes the starting list the check reads back, so a runner's own images pass.
+start="$mirrored"$'\npostgres:16 sha256:ee\nteranode:latest <none>'
+FAKE_IMAGES="$start" PATH="$tmp/fakebin:$PATH" bash "$root/.github/scripts/check-no-docker-hub-images.sh" --record "$tmp/recorded"
+got=0
+FAKE_IMAGES="$start" CI_IMAGES_BEFORE="$tmp/recorded" PATH="$tmp/fakebin:$PATH" \
+  bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+report "check-no-docker-hub-images: images recorded with --record before the job" 0 "$got"
+got=0
+FAKE_IMAGES="$mirrored" GITHUB_ACTIONS=true CI_IMAGES_BEFORE= PATH="$tmp/fakebin:$PATH" \
+  bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+report "check-no-docker-hub-images: in CI with no record of the starting images" 1 "$got"
 for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.com registry-1.docker.io:443 docker.io:5000; do
   hub_case "Docker Hub named by its host $host" 1 "$mirrored"$'\n'"$host/library/postgres:16 sha256:ab"
 done
