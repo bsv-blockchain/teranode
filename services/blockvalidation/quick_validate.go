@@ -3945,16 +3945,16 @@ type stuckCheck struct {
 	tx, parent chainhash.Hash
 }
 
-// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. Each parent a
-// transaction's spends were refused on is checked once, on the first pass that names it, so a
-// parent refused on a later pass is still checked and the passes this earns are bounded.
+// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A parent the
+// transaction's spends were refused on is checked on each pass that names it until a check counts:
+// at lanes one that cleared, which earns a pass, so the passes this earns are bounded; at shadow and
+// rows the first, so each parent is counted once. A check that did not clear at lanes runs again,
+// since a creation lock held at the first check may have expired by the next pass.
 func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[stuckCheck]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
 	var parents []chainhash.Hash
 
 	for _, parent := range utxo.RefusedSpendParents(spends) {
-		key := stuckCheck{tx: txid, parent: parent}
-		if !checked[key] {
-			checked[key] = true
+		if !checked[stuckCheck{tx: txid, parent: parent}] {
 			parents = append(parents, parent)
 		}
 	}
@@ -3963,5 +3963,14 @@ func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked 
 		return false
 	}
 
-	return u.refusedSpendCheck().Check(ctx, u.logger, parents)
+	check := u.refusedSpendCheck()
+	retry := check.Check(ctx, u.logger, parents)
+
+	if retry || !check.Clears() {
+		for _, parent := range parents {
+			checked[stuckCheck{tx: txid, parent: parent}] = true
+		}
+	}
+
+	return retry
 }

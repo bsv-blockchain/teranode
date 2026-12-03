@@ -288,6 +288,24 @@ func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, d
 	return s.state, s.state.StuckRecords(), nil
 }
 
+// laterJudge answers not mined until its minedFrom-th call, as a parent whose block the node
+// learns of between two passes.
+type laterJudge struct {
+	minedFrom int
+	calls     int
+}
+
+func (j *laterJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (bool, string, error) {
+	j.calls++
+	if j.calls >= j.minedFrom {
+		return true, "", nil
+	}
+
+	return false, utxo.StuckFlagNotMined, nil
+}
+
+func (j *laterJudge) Basis() string { return utxo.StuckFlagBasisRows }
+
 // blockJudge answers every stuck-flag judgement with mined.
 type blockJudge bool
 
@@ -350,6 +368,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		secondParent bool
 		// sharedParent refuses the third transaction on the same parent as the second.
 		sharedParent bool
+		// minedFrom, when set, makes the judge answer not mined until its minedFrom-th call.
+		minedFrom int
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -372,6 +392,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			// Its no-progress rule ends a lone failing spend after one repeat, and its retry after
 			// a clear is a call of its own rather than a pass.
 			skipSites: map[string]bool{"spendBatchWithRetry": true}},
+		{name: "lanes: a parent not cleared on one pass is checked again on the next", step: settings.LaneMigrationLanes, refusals: 2, withStorageErr: true, minedFrom: 2, wantTouched: 2, wantClears: 1,
+			// It retries the storage error itself, and no call is left to refuse after it.
+			skipSites: map[string]bool{"applyOneByOne": true}},
+		{name: "shadow: a parent refused on two passes is counted once", step: settings.LaneMigrationShadow, mined: true, refusals: 2, withStorageErr: true, wantErr: true, wantTouched: 1, wantReads: 1,
+			skipSites: map[string]bool{"applyOneByOne": true, "spendBatchWithRetry": true}},
 		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
@@ -396,6 +421,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				u.utxoStore = store
 				u.settings.UtxoStore.LaneMigration = tc.step
 				u.stuckFlagJudge = blockJudge(tc.mined)
+				if tc.minedFrom > 0 {
+					u.stuckFlagJudge = &laterJudge{minedFrom: tc.minedFrom}
+				}
 
 				parent := chainhash.Hash{0x7a}
 				store.state = &utxo.StuckFlagState{TxHash: parent, Records: []utxo.StuckFlagRecord{{Index: 0, Creating: true}}}
@@ -458,9 +486,13 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				}
 
 				err := site.apply(u, block, txs)
-				if tc.wantErr {
+				switch {
+				case tc.wantErr && tc.withStorageErr:
+					// The list gives up on the storage error, which it names; the refusal is beside it.
+					require.ErrorContains(t, err, "giving up")
+				case tc.wantErr:
 					require.ErrorIs(t, err, errors.ErrTxCreating)
-				} else {
+				default:
 					require.NoError(t, err)
 				}
 
