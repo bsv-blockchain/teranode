@@ -28,7 +28,9 @@ import (
 // lock before it reads and judges and keeps it until the last write. A create already running makes
 // the clear refuse; one that starts later cannot take the lock until the clear is done. The lock
 // expires with its TTL, so the clear stops writing stuckFlagLockMargin before then, and each write's
-// total timeout ends before the lock does.
+// total timeout ends by the lock's expiry. A pause longer than the margin between that check and a
+// write can still let the write land after the lock expired: nothing in Aerospike makes a write to
+// one record conditional on another.
 
 // stuckFlagLockMargin is how long before its creation lock expires the clear stops writing.
 var stuckFlagLockMargin = 5 * time.Second
@@ -264,13 +266,9 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 		return errors.NewProcessingError("[StuckFlags][%s] record %d key", hash.String(), record.Index, err)
 	}
 
-	policy := util.GetAerospikeWritePolicy(s.settings, record.Version)
-	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
-	policy.RecordExistsAction = aerospike.UPDATE_ONLY
-	policy.Expiration = aerospike.TTLDontUpdate
-
-	if remaining := time.Until(lockExpiry); policy.TotalTimeout <= 0 || policy.TotalTimeout > remaining {
-		policy.TotalTimeout = remaining
+	policy, policyErr := s.stuckRecordWritePolicy(hash, record, lockExpiry)
+	if policyErr != nil {
+		return policyErr
 	}
 
 	ops := make([]*aerospike.Operation, 0, 2)
@@ -291,6 +289,27 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 	}
 
 	return nil
+}
+
+// stuckRecordWritePolicy is the policy of clearStuckRecord's write: the generation read, an existing
+// record only, its TTL kept, and a total timeout that ends by lockExpiry. A lock already expired is
+// refused, since a zero or negative timeout would turn the client's deadline off.
+func (s *Store) stuckRecordWritePolicy(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time) (*aerospike.WritePolicy, error) {
+	remaining := time.Until(lockExpiry)
+	if remaining <= 0 {
+		return nil, errors.NewProcessingError("[StuckFlags][%s] the creation lock expired before record %d could be cleared", hash.String(), record.Index)
+	}
+
+	policy := util.GetAerospikeWritePolicy(s.settings, record.Version)
+	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.Expiration = aerospike.TTLDontUpdate
+
+	if policy.TotalTimeout <= 0 || policy.TotalTimeout > remaining {
+		policy.TotalTimeout = remaining
+	}
+
+	return policy, nil
 }
 
 // binIsTrue reports whether a flag bin holds true; an absent bin is false.

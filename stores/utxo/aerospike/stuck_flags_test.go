@@ -327,6 +327,26 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// Each write's total timeout ends by the lock's expiry, and a lock already expired is refused.
+			name: "a write's timeout ends by the creation lock's expiry",
+			run: func(t *testing.T, f *fixture) {
+				record := utxo.StuckFlagRecord{Index: 0, Creating: true}
+
+				policy, err := f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				require.Positive(t, policy.TotalTimeout)
+				require.LessOrEqual(t, policy.TotalTimeout, time.Hour)
+
+				policy, err = f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(50*time.Millisecond))
+				require.NoError(t, err)
+				require.Positive(t, policy.TotalTimeout)
+				require.LessOrEqual(t, policy.TotalTimeout, 50*time.Millisecond)
+
+				_, err = f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(-time.Second))
+				require.ErrorContains(t, err, "the creation lock expired")
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)
