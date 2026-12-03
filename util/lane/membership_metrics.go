@@ -14,7 +14,7 @@ import (
 // mined step decides.
 
 // GateStageMembership is the gate stage of the membership comparison, after the rows are built and
-// any are inserted.
+// inserted.
 const GateStageMembership = "membership"
 
 // Kinds of membership mismatch: under and over count positions, shared counts extra answers.
@@ -76,7 +76,7 @@ func initMembershipMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "membership_mismatches_total",
-			Help:      "Disagreements between a block's rows and the own positions its members' mined write returned, at utxostore_laneMigration shadow, by kind (under: a member's position no row covers; over: a row position no member returned; shared: an answer beyond the first for a position more than one member returned), lane and the route that answered (lua, native, expression, utxoset; for over and shared, mixed or none when the block's members answered by several routes or none). Each mismatch is also logged at error level with lane_membership_mismatch, the block, lane and positions. Non-zero values need an operator: nothing repairs them. Counted each time a mined step runs the check, which follows the insert of any rows the block's lane bitmaps files give, so a block whose step runs again counts again",
+			Help:      "Disagreements between a block's rows and the own positions its members' mined write returned, at utxostore_laneMigration shadow, by kind (under: a member's position no row covers; over: a row position no member returned; shared: an answer beyond the first for a position more than one member returned), lane and the route that answered (lua, native, expression, utxoset; for over and shared, mixed or none when the block's members answered by several routes or none). Each mismatch is also logged at error level with lane_membership_mismatch, the block, lane and positions. Non-zero values need an operator: nothing repairs them. Counted each time a mined step runs the check, which follows the insert of the block's rows, so a block whose step runs again counts again",
 		}, []string{"kind", "lane", "route"})
 		prometheusLaneMembershipExceptions = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

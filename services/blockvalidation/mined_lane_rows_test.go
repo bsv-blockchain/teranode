@@ -549,16 +549,19 @@ func TestMinedStepRowsRule(t *testing.T) {
 		prepare func(t *testing.T, f quickLaneCommitFixture)
 		mined   bool
 		rows    bool
-		// checked is whether the lanes membership check ran, rows or none, and outcome what it found.
+		// checked is whether the lanes membership check ran, and outcome what it found; allUnder is
+		// whether every member is an under-claim.
 		checked   bool
 		outcome   string
+		allUnder  bool
 		absentInc float64
 		failures  float64
 	}{
 		{
-			name:    "a block whose lane bitmaps files hold no position",
-			checked: true,
-			outcome: lane.MembershipMismatch,
+			name:     "a block whose lane bitmaps files hold no position",
+			checked:  true,
+			outcome:  lane.MembershipMismatch,
+			allUnder: true,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, make([]lane.LaneBitmaps, len(f.block.Subtrees))))
@@ -632,8 +635,16 @@ func TestMinedStepRowsRule(t *testing.T) {
 			absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
 
-			checked, outcome := false, ""
-			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked, outcome = true, res.outcome() }
+			checked, outcome, under := false, "", uint64(0)
+			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) {
+				checked, outcome = true, res.outcome()
+
+				for _, m := range res.mismatches {
+					if m.kind == lane.MembershipUnder {
+						under += m.count
+					}
+				}
+			}
 
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
 
@@ -652,6 +663,10 @@ func TestMinedStepRowsRule(t *testing.T) {
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
 			require.Equal(t, c.checked, checked, "membership check ran")
 			require.Equal(t, c.outcome, outcome)
+
+			if c.allUnder {
+				require.Equal(t, f.block.TransactionCount-1, under, "every member is an under-claim")
+			}
 		})
 	}
 }

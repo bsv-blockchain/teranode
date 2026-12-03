@@ -26,7 +26,7 @@ import (
 // quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
 // as a mismatch there, and the rows still go in. members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
-// commit); once any rows are in, the membership check compares the two (checkLaneMembership).
+// commit); once the rows are in, the membership check compares the two (checkLaneMembership).
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64,
 	members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
