@@ -195,6 +195,10 @@ var laneLeaseSource = func(ctx context.Context, d *Stores, logger ulogger.Logger
 // segment is complete: directly in a process that runs the blockchain service, otherwise over gRPC.
 // A var so a test can answer without a blockchain service.
 var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger.Logger, appSettings *settings.Settings) (bool, error) {
+	// The client answers this one question and is not used again, so connecting is bounded too.
+	readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
+	defer cancel()
+
 	var (
 		client blockchain.ClientI
 		err    error
@@ -208,16 +212,12 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 
 		client, err = blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
 	} else {
-		client, err = d.GetBlockchainClient(ctx, logger, appSettings, "lane-strict")
+		client, err = d.GetBlockchainClient(readCtx, logger, appSettings, "lane-strict")
 	}
 
 	if err != nil {
 		return false, err
 	}
-
-	// Only the question is bounded: the client lives on, so it keeps the process's context.
-	readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
-	defer cancel()
 
 	return client.LaneConversionFinished(readCtx)
 }

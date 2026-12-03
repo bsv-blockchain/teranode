@@ -2138,6 +2138,12 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 		data.LanePosition = withLane.LanePosition
 	}
 
+	if v.laneStrict() && !lane.Valid(data.LanePosition) {
+		lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+		return nil, errors.NewProcessingError("existing transaction %s has no valid lane position (%d), which strict lane input requires", hash, data.LanePosition)
+	}
+
 	return data, nil
 }
 
@@ -2647,9 +2653,9 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, p
 // position is valid, as for a transaction spending an output created before lane positions were
 // on, it is MetaBytes followed by the own position (WireActionADDOwn), which subtree validation
 // caches as it is and reads when it builds the subtree's lane bitmaps. Otherwise, and always with
-// lane positions off, it is MetaBytes (WireActionADD). An entry that goes without the parents'
-// positions at shadow is counted with the reason, never refused: nothing decides on a lane
-// position yet, and Phase 1 measures how many entries carry them.
+// lane positions off, it is MetaBytes (WireActionADD). At shadow before the historical conversion
+// finishes, an entry that goes without the parents' positions is counted with the reason and sent.
+// Under strict lane input it is refused instead.
 func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte, byte, error) {
 	if !v.laneShadow() {
 		b, err := data.MetaBytes()

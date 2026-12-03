@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -410,11 +411,15 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		wantStrict bool
 		wantErr    bool
 		hang       bool
+		// silentService points the process at a blockchain service that accepts the connection
+		// and never replies, so the client cannot even finish connecting.
+		silentService bool
 	}{
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
 		{name: "shadow, no answer in time", shadow: true, hang: true, wantAsked: 1, wantErr: true},
+		{name: "shadow, no connection in time", shadow: true, silentService: true, wantErr: true},
 		{name: "shadow, no lane lease, conversion finished", shadow: true, noLease: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, no lane input", shadow: true, noLease: true, noInput: true, finished: true},
 		{name: "off", finished: true},
@@ -442,8 +447,21 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked}
 			}
 
+			if tt.silentService {
+				laneConversionFinished = realLaneConversionFinished
+				appSettings.BlockChain.GRPCAddress = silentListener(t)
+				appSettings.BlockChain.MaxRetries = 0
+			}
+
+			started := time.Now()
+
 			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
 			require.Equal(t, tt.wantAsked, asked)
+
+			if tt.silentService {
+				// Unbounded, the client gives up on its own after about 30 s.
+				require.Less(t, time.Since(started), 10*time.Second, "the start gives up when the read wait runs out")
+			}
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -797,4 +815,43 @@ func (s *silentConversionStore) LaneConversionSegments(ctx context.Context) ([]l
 	<-ctx.Done()
 
 	return nil, ctx.Err()
+}
+
+// silentListener accepts connections and never writes to them, as a blockchain service that has
+// stalled, and returns its address.
+func silentListener(t *testing.T) string {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var held []net.Conn
+
+	var mu sync.Mutex
+
+	go func() {
+		for {
+			conn, acceptErr := lis.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			mu.Lock()
+			held = append(held, conn)
+			mu.Unlock()
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = lis.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+
+	return lis.Addr().String()
 }

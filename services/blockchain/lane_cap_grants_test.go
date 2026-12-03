@@ -122,10 +122,11 @@ func TestLocalClientLaneCapGrants(t *testing.T) {
 // checks, recording the segment each asked about.
 type conversionStore struct {
 	blockchain_store.Store
-	segments   []lane.ConversionSegment
-	complete   map[uint32]bool
-	segmentErr error
-	checked    []uint32
+	segments    []lane.ConversionSegment
+	complete    map[uint32]bool
+	segmentErr  error
+	completeErr error
+	checked     []uint32
 }
 
 func (s *conversionStore) LaneConversionSegments(context.Context) ([]lane.ConversionSegment, error) {
@@ -135,7 +136,7 @@ func (s *conversionStore) LaneConversionSegments(context.Context) ([]lane.Conver
 func (s *conversionStore) LaneConversionComplete(_ context.Context, segment uint32) (bool, error) {
 	s.checked = append(s.checked, segment)
 
-	return s.complete[segment], nil
+	return s.complete[segment], s.completeErr
 }
 
 // Strict lane input at shadow turns on only when the newest conversion segment is complete, however
@@ -167,6 +168,7 @@ func TestLaneConversionFinished(t *testing.T) {
 		segments    []lane.ConversionSegment
 		complete    map[uint32]bool
 		segmentErr  error
+		completeErr error
 		want        bool
 		wantChecked []uint32
 	}{
@@ -177,11 +179,12 @@ func TestLaneConversionFinished(t *testing.T) {
 		{name: "newest listed last or first", segments: []lane.ConversionSegment{{ID: 3}, {ID: 1}, {ID: 2}}, complete: map[uint32]bool{1: true, 2: true}, want: false, wantChecked: []uint32{3}},
 		{name: "older incomplete, newer complete", segments: []lane.ConversionSegment{{ID: 2}, {ID: 1}}, complete: map[uint32]bool{2: true}, want: true, wantChecked: []uint32{2}},
 		{name: "store error", segmentErr: context.DeadlineExceeded, want: false},
+		{name: "completion record unreadable", segments: []lane.ConversionSegment{{ID: 1}}, completeErr: context.DeadlineExceeded, want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &conversionStore{Store: tc.server.store, segments: tt.segments, complete: tt.complete, segmentErr: tt.segmentErr}
+			store := &conversionStore{Store: tc.server.store, segments: tt.segments, complete: tt.complete, segmentErr: tt.segmentErr, completeErr: tt.completeErr}
 			tc.server.store = store
 
 			local := &LocalClient{store: store}
@@ -193,7 +196,7 @@ func TestLaneConversionFinished(t *testing.T) {
 				store.checked = nil
 
 				got, err := finished(context.Background())
-				if tt.segmentErr != nil {
+				if tt.segmentErr != nil || tt.completeErr != nil {
 					require.Error(t, err, name)
 					require.False(t, got, name)
 

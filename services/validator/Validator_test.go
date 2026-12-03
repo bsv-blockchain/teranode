@@ -596,11 +596,16 @@ func TestValidate_StrictLaneInputParentPosition(t *testing.T) {
 		name           string
 		strict         bool
 		parentPosition uint64
-		wantErr        bool
+		// childStored creates the child before the store has a position source, so a resubmit
+		// reads back a record without its own position.
+		childStored bool
+		wantErr     bool
 	}{
 		{name: "strict, parent without a position", strict: true, wantErr: true},
 		{name: "strict, parent with a position", strict: true, parentPosition: lane.Pack(5, 1)},
 		{name: "shadow, parent without a position"},
+		{name: "strict, resubmit of a child stored without a position", strict: true, parentPosition: lane.Pack(5, 1), childStored: true, wantErr: true},
+		{name: "shadow, resubmit of a child stored without a position", parentPosition: lane.Pack(5, 1), childStored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -631,6 +636,11 @@ func TestValidate_StrictLaneInputParentPosition(t *testing.T) {
 			_, err = utxoStore.Create(ctx, tests.ParentTx, 122, opts...)
 			require.NoError(t, err)
 
+			if tc.childStored {
+				_, _, err = utxoStore.SpendAndCreate(ctx, tests.Tx, 123)
+				require.NoError(t, err)
+			}
+
 			utxoStore.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 2)))
 
 			v := &Validator{
@@ -656,6 +666,12 @@ func TestValidate_StrictLaneInputParentPosition(t *testing.T) {
 			require.Error(t, err)
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.False(t, errors.Is(err, errors.ErrTxInvalid), "a missing position says nothing about the transaction")
+
+			if tc.childStored {
+				require.ErrorContains(t, err, "existing transaction")
+
+				return
+			}
 
 			for _, input := range tests.Tx.Inputs {
 				vout := input.PreviousTxOutIndex
