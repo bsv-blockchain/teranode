@@ -526,7 +526,13 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 
 	retry := c.Clears()
 
-	for _, parent := range parents {
+	for i, parent := range parents {
+		if ctx.Err() != nil {
+			logger.Warnf("[StuckFlags] stopped before checking %d of the parents a spend was refused on (%s): %v", len(parents)-i, c.Caller, ctx.Err())
+
+			return false
+		}
+
 		res, err := CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
 		if err != nil {
 			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)

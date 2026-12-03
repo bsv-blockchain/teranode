@@ -3235,8 +3235,8 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			return giveUp("[applyList][%s] %d of %d transactions failed again with no progress, giving up", retryable, block.Hash().String(), len(retry), total)
 		}
 
-		// A clear on the last pass still earns its pass. Each transaction is checked once, so
-		// this adds at most one pass per transaction.
+		// A clear on the last pass still earns its pass. Each pair of a transaction and a parent
+		// it was refused on clears at most once, so this adds at most one pass per pair.
 		if cleared && attempt == budget {
 			budget++
 		}

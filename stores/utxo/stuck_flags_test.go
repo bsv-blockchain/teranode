@@ -20,10 +20,16 @@ type fakeStuckStore struct {
 	changes []bool
 	clears  int
 	reads   int
+	// afterRead, when set, runs after each read.
+	afterRead func()
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(context.Context, chainhash.Hash) (*StuckFlagState, error) {
 	f.reads++
+
+	if f.afterRead != nil {
+		f.afterRead()
+	}
 
 	return f.state, f.readErr
 }
@@ -339,10 +345,12 @@ func TestRefusedSpendCheck(t *testing.T) {
 		step      settings.LaneMigration
 		store     *fakeStuckStore
 		noClearer bool
-		judge     StuckFlagJudge
-		parents   []chainhash.Hash
-		wantRetry bool
-		wantReads int
+		// cancelAfterReads cancels the check's context once the store has read this many parents.
+		cancelAfterReads int
+		judge            StuckFlagJudge
+		parents          []chainhash.Hash
+		wantRetry        bool
+		wantReads        int
 		// wantClears counts the store clears that got past the decision.
 		wantClears     int
 		wantWarnings   int
@@ -359,6 +367,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a failed check: no retry, warned", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no judge: nothing read, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
+		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}
 
@@ -368,6 +377,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 
 			caller := "refused_" + tc.name
 			wouldClear := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeWouldClear, StuckFlagCreating, "master", caller, StuckFlagCheckOnly)
+			wouldClearBefore := testutil.ToFloat64(wouldClear)
 
 			check := RefusedSpendCheck{Store: tc.store, Step: tc.step, Judge: tc.judge, Caller: caller}
 			if tc.noClearer {
@@ -376,9 +386,22 @@ func TestRefusedSpendCheck(t *testing.T) {
 
 			logger := &warnCounter{}
 
-			require.Equal(t, tc.wantRetry, check.Check(ctx, logger, tc.parents))
+			checkCtx := ctx
+
+			if tc.cancelAfterReads > 0 {
+				var cancel context.CancelFunc
+				checkCtx, cancel = context.WithCancel(ctx)
+				t.Cleanup(cancel)
+				tc.store.afterRead = func() {
+					if tc.store.reads >= tc.cancelAfterReads {
+						cancel()
+					}
+				}
+			}
+
+			require.Equal(t, tc.wantRetry, check.Check(checkCtx, logger, tc.parents))
 			require.Equal(t, tc.wantWarnings, logger.warnings)
-			require.Equal(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear))
+			require.InDelta(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear)-wouldClearBefore, 0)
 
 			if tc.store != nil {
 				require.Equal(t, tc.wantReads, tc.store.reads, "check-only reads")

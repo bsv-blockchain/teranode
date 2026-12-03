@@ -268,6 +268,8 @@ type spyFailure struct {
 // validation's check does to it.
 type stuckSpyStore struct {
 	*spendRetrySpyStore
+	// mu guards the counters: spendBatchWithRetry checks its transactions in parallel.
+	mu      sync.Mutex
 	state   *utxo.StuckFlagState
 	touched int
 	reads   int
@@ -277,6 +279,9 @@ type stuckSpyStore struct {
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	s.touched++
 	s.reads++
 
@@ -284,14 +289,19 @@ func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.S
 }
 
 func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	s.mu.Lock()
 	s.touched++
+	s.mu.Unlock()
+
 	time.Sleep(s.clearDelay)
 
 	if err := decide(ctx, s.state); err != nil {
 		return s.state, nil, err
 	}
 
+	s.mu.Lock()
 	s.clears++
+	s.mu.Unlock()
 
 	return s.state, s.state.StuckRecords(), nil
 }
@@ -299,11 +309,15 @@ func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, d
 // laterJudge answers not mined until its minedFrom-th call, as a parent whose block the node
 // learns of between two passes.
 type laterJudge struct {
+	mu        sync.Mutex
 	minedFrom int
 	calls     int
 }
 
 func (j *laterJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (bool, string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
 	j.calls++
 	if j.calls >= j.minedFrom {
 		return true, "", nil
