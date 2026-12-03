@@ -12,12 +12,20 @@ set -euo pipefail
 set -f # an image argument is a name, never a glob
 
 list=${CI_IMAGES_LIST:-"$(dirname "$0")/../ci-images.txt"}
-listed() { grep -vE '^[[:space:]]*(#|$)' "$list" || true; }
+listed() { # the listed images; grep's exit 1 is no image, anything above it a read error
+	local rc=0
+	grep -vE '^[[:space:]]*(#|$)' "$list" || rc=$?
+	if [[ "$rc" -gt 1 ]]; then
+		echo "::error::cannot read $list" >&2
+		return 1
+	fi
+}
 
 # The cleanup job passes these names to its cleanup action, which cleans the repository's own
 # package when given none. So an empty list is an error here, not an empty answer.
 if [[ "${1:-}" == --packages ]]; then
-	names=$(listed | sed -E 's/:[^:]*$//; s#^#teranode-ci-mirror/#' | sort -u | paste -sd, -)
+	listed_images=$(listed) || exit 1
+	names=$(printf '%s\n' "$listed_images" | sed -E '/^$/d; s/:[^:]*$//; s#^#teranode-ci-mirror/#' | sort -u | paste -sd, -)
 	if [[ -z "$names" ]]; then
 		echo "::error::no images listed in $list, so no mirror package to clean" >&2
 		exit 1
@@ -29,10 +37,11 @@ fi
 dest_prefix=${1:?usage: mirror-ci-images.sh <dest-prefix> [image...]}
 shift
 
+listed_images=$(listed) || exit 1
 images=()
 while IFS= read -r line; do
-	images+=("$line")
-done < <(listed)
+	[[ -n "$line" ]] && images+=("$line")
+done <<<"$listed_images"
 images+=("$@")
 
 failed=0
