@@ -17,6 +17,8 @@ import (
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -397,6 +399,10 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 func TestRefusedSpendCheckJudge(t *testing.T) {
 	chain := &blockchain.Mock{}
 
+	// The rows judge must read the process's lane reader.
+	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
 	cases := []struct {
 		name       string
 		noSettings bool
@@ -431,6 +437,10 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 			default:
 				require.NotNil(t, check.Judge)
 				require.Equal(t, tc.wantJudge, check.Judge.Basis())
+
+				if rowJudge, ok := check.Judge.(utxo.RowJudge); ok {
+					require.Same(t, reader, rowJudge.Rows, "the rows judge reads the process's lane reader")
+				}
 			}
 
 			if !tc.noSettings {

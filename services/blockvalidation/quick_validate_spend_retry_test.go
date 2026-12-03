@@ -21,6 +21,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -538,6 +540,10 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 // TestBlockRefusedSpendCheckJudge pins the judge block validation's check gets at each step: none at
 // off, the block-ID judge at shadow (none without a blockchain client), the rows judge at lanes.
 func TestBlockRefusedSpendCheckJudge(t *testing.T) {
+	// The rows judge must read the process's lane reader.
+	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
 	cases := []struct {
 		name       string
 		noSettings bool
@@ -569,6 +575,10 @@ func TestBlockRefusedSpendCheckJudge(t *testing.T) {
 
 			require.Equal(t, tc.wantBasis, check.Judge.Basis())
 			require.Equal(t, utxo.CallerBlockValidation.String(), check.Caller)
+
+			if rowJudge, ok := check.Judge.(utxo.RowJudge); ok {
+				require.Same(t, reader, rowJudge.Rows, "the rows judge reads the process's lane reader")
+			}
 		})
 	}
 }
