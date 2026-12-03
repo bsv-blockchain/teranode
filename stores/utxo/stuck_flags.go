@@ -408,6 +408,7 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 			result.Refusal = StuckFlagChanged
 			if result.State != nil {
 				result.Warnings = result.State.Warnings()
+				countStuckFlagWarnings(result.Warnings, opts.Caller)
 				countStuckFlags(stuckFlagOutcomeRefused, result.State.StuckRecords(), opts.Caller, StuckFlagChanged)
 			}
 

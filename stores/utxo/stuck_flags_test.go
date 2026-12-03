@@ -195,7 +195,7 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 				require.InDelta(t, 1, testutil.ToFloat64(notFound), 0, "a missing master counts once under flag none")
 			}
 
-			if tc.wantWarnings != nil && tc.wantRefusal != StuckFlagChanged {
+			if tc.wantWarnings != nil {
 				require.InDelta(t, 1, testutil.ToFloat64(rawDataWarning), 0)
 			}
 
