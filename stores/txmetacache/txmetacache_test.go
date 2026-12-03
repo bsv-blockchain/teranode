@@ -338,6 +338,7 @@ func Benchmark_txMetaCache_GetMetaCached(b *testing.B) {
 type decoratingNullStore struct {
 	*nullstore.NullStore
 	metaData *meta.Data
+	byHash   map[chainhash.Hash]*meta.Data // when set, each hash gets its own answer
 	err      error
 }
 
@@ -351,6 +352,9 @@ func (s *decoratingNullStore) BatchDecorate(_ context.Context, items []*utxo.Unr
 			continue
 		}
 		it.Data = s.metaData
+		if s.byHash != nil {
+			it.Data = s.byHash[it.Hash]
+		}
 		it.Err = nil
 	}
 	return nil
@@ -1665,36 +1669,40 @@ func TestBatchDecorate_StrictLaneInputWritesBackOnlyEntriesWithAPosition(t *test
 	ctx := context.Background()
 
 	for _, strict := range []bool{false, true} {
-		for _, position := range []uint64{lane.None, lane.Pack(5, 99)} {
-			t.Run(fmt.Sprintf("strict=%v/position=%d", strict, position), func(t *testing.T) {
-				ns, err := nullstore.NewNullStore()
-				require.NoError(t, err)
+		t.Run(fmt.Sprintf("strict=%v", strict), func(t *testing.T) {
+			ns, err := nullstore.NewNullStore()
+			require.NoError(t, err)
 
-				_, stored := laneInputMeta(1, position)
-				stored.BlockIDs = make([]uint32, 0)
+			withPosition, withData := laneInputMeta(1, lane.Pack(5, 99))
+			// Both in one write-back partition, so they reach the cache's admission as one batch.
+			second := uint64(2)
+			for key := mixedKey(second); writeBackLaneOf(withPosition[:]) != writeBackLaneOf(key[:]); key = mixedKey(second) {
+				second++
+			}
 
-				s := settings.NewSettings()
-				s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-				s.UtxoStore.SetLaneConversionFinished(strict)
+			without, withoutData := laneInputMeta(second, lane.None)
+			withData.BlockIDs = make([]uint32, 0)
+			withoutData.BlockIDs = make([]uint32, 0)
 
-				store, err := NewTxMetaCache(ctx, s, ulogger.TestLogger{}, &decoratingNullStore{NullStore: ns, metaData: stored}, Unallocated, 64)
-				require.NoError(t, err)
+			s := settings.NewSettings()
+			s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			s.UtxoStore.SetLaneConversionFinished(strict)
 
-				c := store.(*TxMetaCache)
+			decorating := &decoratingNullStore{NullStore: ns, byHash: map[chainhash.Hash]*meta.Data{withPosition: withData, without: withoutData}}
 
-				h := chainhash.HashH([]byte("strict-batchdecorate"))
-				require.NoError(t, c.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: h}}, fields.TxInpoints, fields.LanePosition))
+			store, err := NewTxMetaCache(ctx, s, ulogger.TestLogger{}, decorating, Unallocated, 64)
+			require.NoError(t, err)
 
-				cached, found := c.GetMetaCached(ctx, h)
-				if strict && !lane.Valid(position) {
-					require.False(t, found, "strict BatchDecorate writes back nothing without a position")
+			c := store.(*TxMetaCache)
 
-					return
-				}
+			require.NoError(t, c.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: withPosition}, {Hash: without}}, fields.TxInpoints, fields.LanePosition))
 
-				require.True(t, found)
-				require.Equal(t, position, cached.LanePosition)
-			})
-		}
+			cached, found := c.GetMetaCached(ctx, withPosition)
+			require.True(t, found, "an entry without a position must not cost its batch-mates their write-back")
+			require.Equal(t, lane.Pack(5, 99), cached.LanePosition)
+
+			_, found = c.GetMetaCached(ctx, without)
+			require.Equal(t, !strict, found, "strict BatchDecorate writes back nothing without a position")
+		})
 	}
 }

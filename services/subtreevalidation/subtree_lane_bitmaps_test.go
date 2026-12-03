@@ -504,9 +504,12 @@ func TestFillLanePosition(t *testing.T) {
 			md := &meta.Data{Fee: 1, LanePosition: tc.has}
 			err := server.fillLanePosition(context.Background(), &chainhash.Hash{0x01}, md)
 
-			if tc.wantErr {
+			switch {
+			case tc.wantErr && tc.getErr != nil:
+				require.ErrorIs(t, err, tc.getErr, "the store's own error stays in the chain")
+			case tc.wantErr:
 				require.Error(t, err)
-			} else {
+			default:
 				require.NoError(t, err)
 			}
 

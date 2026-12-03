@@ -38,6 +38,9 @@ func TestCountStrictRefusalCountsByLabelsAndIgnoresNonPositive(t *testing.T) {
 	require.Equal(t, 1.0, strictRefusals(service, StrictCacheRead, StrictReasonOwnMissing))
 	require.Equal(t, 4.0, strictRefusals(service, StrictCacheAdmit, StrictReasonMalformed))
 	require.Equal(t, 0.0, strictRefusals(service, StrictStoreRead, StrictReasonParentMissing))
+
+	CountStrictRefusal(service, StrictTxMetaSent, StrictReasonOwnMissing, 0)
+	require.False(t, prometheusLaneStrictRefusals.DeleteLabelValues(service, StrictTxMetaSent, StrictReasonOwnMissing), "a zero count adds no series")
 }
 
 // TxMetaRefusals sorts each refusal by reason, counts them under the service and logs one error line
