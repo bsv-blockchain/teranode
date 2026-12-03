@@ -537,8 +537,9 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 
 // CheckEach checks parents in order and reports, for each parent it reached, whether its check
 // ended with nothing left stuck. It reaches none when the step is inactive, there is no judge, or
-// the store cannot clear; it stops early when ctx is done, and a check that ends past its bound
-// leaves every parent not free.
+// the store cannot clear. When ctx is done before a parent, it stops there, and the parents it
+// finished keep their answers; when its bound passes during the last parent, every parent it
+// reached is left not free.
 func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (free []bool, reached int) {
 	if !c.Active() || len(parents) == 0 {
 		return nil, 0

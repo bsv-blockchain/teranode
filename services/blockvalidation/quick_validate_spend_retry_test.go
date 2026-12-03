@@ -436,6 +436,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		secondParent bool
 		// sharedParent refuses the third transaction on the same parent as the second.
 		sharedParent bool
+		// slowSpendsFirst makes the retries before the refusal outlast the check's bound.
+		slowSpendsFirst bool
+		// slowSecondTx refuses the third transaction on another parent, with reads that outlast
+		// the check's bound, so the first check uses up the pass's budget.
+		slowSecondTx bool
 		// minedFrom, when set, makes the judge answer not mined until its minedFrom-th call.
 		minedFrom int
 		// slowClear makes the clear outlast the store-call bound.
@@ -479,6 +484,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		{name: "lanes: a slow clear leaves the retry a store-call bound of its own", step: settings.LaneMigrationLanes, mined: true, refusals: 1, slowClear: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: a block cancelled during the clear starts no retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, cancelDuringClear: true, wantErr: true, wantTouched: 1, wantClears: 1},
 		{name: "shadow: a parent a timed-out check never reached is checked on the next pass", step: settings.LaneMigrationShadow, mined: true, withStorageErr: true, slowTwoParents: true, wantErr: true, wantTouched: 2, wantReads: 1,
+			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
+		{name: "lanes: spends that outlast the check's bound before the refusal leave the check its budget", step: settings.LaneMigrationLanes, mined: true, refusals: 1, firstErr: errors.NewStorageError("transient"), slowSpendsFirst: true, wantTouched: 1, wantClears: 1},
+		{name: "shadow: a slow check uses up the pass's budget, so the next transaction's parent is not read", step: settings.LaneMigrationShadow, mined: true, refusals: 1, slowSecondTx: true, wantErr: true, wantTouched: 1, wantReads: 1,
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
 		{name: "shadow: two transactions refused on one parent in one pass read it once", step: settings.LaneMigrationShadow, mined: true, refusals: 1, sharedParent: true, wantErr: true, wantTouched: 1, wantReads: 1,
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
@@ -550,6 +558,22 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					spy.failuresLeft[h2] = tc.refusals
 					spy.failErr[h2] = spy.failErr[h]
 					spy.failSpends[h2] = spy.failSpends[h]
+				}
+
+				if tc.slowSpendsFirst {
+					u.spendRetryBackoff = 40 * time.Millisecond
+					u.stuckFlagCheckTimeout = 20 * time.Millisecond
+				}
+
+				if tc.slowSecondTx {
+					u.stuckFlagCheckTimeout = 20 * time.Millisecond
+					store.readDelay = 40 * time.Millisecond
+
+					second := chainhash.Hash{0x7c}
+					h2 := *txs[2].TxIDChainHash()
+					spy.failuresLeft[h2] = tc.refusals
+					spy.failErr[h2] = spy.failErr[h]
+					spy.failSpends[h2] = []*utxo.Spend{{TxID: &second, Err: refusal}}
 				}
 
 				if tc.slowTwoParents {

@@ -565,6 +565,32 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	require.False(t, running, "a finished check is forgotten")
 }
 
+// TestRefusedSpendCheckEachKeepsFinishedAnswers pins that a check stopped by its bound keeps the
+// answers of the parents it finished, so a parent already cleared is not checked again.
+func TestRefusedSpendCheckEachKeepsFinishedAnswers(t *testing.T) {
+	a, b, c := chainhash.Hash{0x71}, chainhash.Hash{0x72}, chainhash.Hash{0x73}
+	clearsStarted := 0
+	store := &fakeStuckStore{state: &StuckFlagState{TxHash: a, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
+	store.beforeClear = func() {
+		clearsStarted++
+		if clearsStarted == 2 {
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	check := RefusedSpendCheck{Store: store, Step: settings.LaneMigrationLanes, Judge: fixedJudge{mined: true}, Caller: "each", Timeout: 20 * time.Millisecond}
+
+	free, reached := check.CheckEach(context.Background(), &warnCounter{}, []chainhash.Hash{a, b, c})
+	require.Equal(t, 2, reached, "c is not reached once b's check runs past the bound")
+	require.Equal(t, []bool{true, false}, free, "a keeps its clear; b is not free")
+
+	require.Eventually(t, func() bool {
+		stuckFlagChecksInFlight.mu.Lock()
+		defer stuckFlagChecksInFlight.mu.Unlock()
+
+		return len(stuckFlagChecksInFlight.calls) == 0
+	}, 5*time.Second, time.Millisecond, "b's clear finishes")
+}
+
 // TestRecentStuckFlagChecks pins the window: a parent is checked again only once its window has
 // passed and its check has finished, other parents are not held back, old entries are swept, and
 // nil allows every check.
