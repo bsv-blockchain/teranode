@@ -266,13 +266,8 @@ func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Blo
 		return
 	}
 
-	if ctx.Err() != nil {
-		u.logger.Warnf("[setTxMined][%s] the attempt was cancelled, so its subtree files were not extended", block.Hash().String())
-
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, keepSubtreeFilesTimeout)
+	// A cancelled attempt, at shutdown say, still extends its files, so the next run's attempt finds them.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
 	defer cancel()
 
 	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)

@@ -21,10 +21,12 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
@@ -32,7 +34,8 @@ import (
 
 // setMinedFixture is a block stored the way legacy stores it: its subtree and subtree data files
 // are on disk, the block is stored with subtrees_set true and mined_set false, and the UTXO store
-// holds a record for each of its transactions.
+// holds a record for each of its transactions; the record of txs[i] takes position i+1 in lane
+// setMinedFixtureLane.
 type setMinedFixture struct {
 	bv               *BlockValidation
 	blockchainClient blockchain.ClientI
@@ -48,6 +51,9 @@ type setMinedFixture struct {
 const setMinedFixtureCheckpoint = 1000
 
 var setMinedFixtureCount atomic.Uint64
+
+// setMinedFixtureLane is the lane the fixture's records take their positions in.
+const setMinedFixtureLane = uint8(7)
 
 // setMinedFixtureOption changes how newSetMinedFixture stores its block.
 type setMinedFixtureOption func(*setMinedFixtureOptions)
@@ -139,7 +145,7 @@ func newSetMinedFixture(tb testing.TB, txs int, opts ...setMinedFixtureOption) *
 
 	for i := 0; i < txs; i++ {
 		tx := newTx(i)
-		_, err = utxoStore.Create(ctx, tx, blockHeight)
+		_, err = utxoStore.Create(ctx, tx, blockHeight, utxo.WithLanePosition(lane.Pack(setMinedFixtureLane, uint64(i+1)))) //nolint:gosec // i is small
 		require.NoError(tb, err)
 
 		f.txs = append(f.txs, tx)

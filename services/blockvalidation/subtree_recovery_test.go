@@ -24,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jarcoal/httpmock"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/mock"
@@ -283,6 +284,16 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeToCheck], "kept a retention past the best height")
+
+			if tt.lanes {
+				encoded, getErr := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+				require.NoError(t, getErr)
+
+				bitmaps, decodeErr := lane.DecodeSubtreeBitmaps(encoded)
+				require.NoError(t, decodeErr)
+				require.Len(t, bitmaps.Lanes, 1)
+				require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, bitmaps.Lanes[setMinedFixtureLane].ToArray(), "every record's position, read through the fetched list")
+			}
 		})
 	}
 }
@@ -298,9 +309,12 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 		permanent bool
 		// belowBlock puts the best height below the block's, as for a block not yet on the chain tip.
 		belowBlock bool
+		// cancelled cancels the attempt's context once it reads the block's subtree, as a shutdown does.
+		cancelled bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
 		{name: "a block above the best height counts from its own height", failing: true, belowBlock: true},
+		{name: "an attempt cancelled after it reads its subtree still extends its files", failing: true, cancelled: true},
 		{name: "a marked block extends nothing"},
 		{name: "on real stores the data file's deletion moves past the best height", failing: true, realStore: true},
 		{name: "on real stores a permanent file stays permanent", failing: true, realStore: true, permanent: true},
@@ -358,6 +372,13 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 
 			recording := &setDAHRecordingStore{Store: f.subtreeStore}
 			f.bv.subtreeStore = recording
+
+			if tt.cancelled {
+				var cancel context.CancelFunc
+
+				ctx, cancel = context.WithCancel(ctx)
+				recording.onRead = cancel
+			}
 
 			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
 
@@ -442,12 +463,23 @@ type setDAHCall struct {
 	extendOnly bool
 }
 
-// setDAHRecordingStore records every SetDAH and passes it on.
+// setDAHRecordingStore records every SetDAH and passes it on. onRead, when set, runs on each
+// GetIoReader.
 type setDAHRecordingStore struct {
 	blob.Store
 
+	onRead func()
+
 	mu    sync.Mutex
 	calls []setDAHCall
+}
+
+func (s *setDAHRecordingStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
 func (s *setDAHRecordingStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
