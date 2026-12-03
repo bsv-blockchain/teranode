@@ -90,24 +90,32 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		store.AssertNotCalled(t, "Create", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	// Under strict lane input a recognised resubmission is answered with the record's stored lane
-	// position, and refused when the record has none.
+	// A recognised resubmission is answered with the record's stored lane position. Under strict
+	// lane input a record without one, or a failed read of it, is refused; before, the answer stands.
 	for _, tc := range []struct {
 		name     string
+		lenient  bool
 		position uint64
+		getErr   error
 		wantErr  bool
 	}{
 		{name: "strict lane input, stored with a position", position: lane.Pack(4, 9)},
 		{name: "strict lane input, stored without a position", wantErr: true},
+		{name: "strict lane input, the position read fails", getErr: errors.NewStorageError("store down"), wantErr: true},
+		{name: "shadow before conversion, the position read fails", lenient: true, getErr: errors.NewStorageError("store down")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx, parent := makeTx(t)
 			v, store := setup(t, tx, parent, spentByNobodyKnown(tx), &meta.Data{Tx: tx, BlockIDs: []uint32{7}})
 
 			v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-			v.settings.UtxoStore.SetLaneConversionFinished(true)
+			v.settings.UtxoStore.SetLaneConversionFinished(!tc.lenient)
 
-			store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+			if tc.getErr != nil {
+				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, tc.getErr)
+			} else {
+				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+			}
 
 			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
 			if tc.wantErr {

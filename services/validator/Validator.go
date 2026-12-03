@@ -2153,6 +2153,11 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 
 	withLane, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
 	if err != nil {
+		if !v.laneStrict() {
+			// Before strict input the position is lane metadata only, so the answer stands without it.
+			return nil
+		}
+
 		return err
 	}
 
