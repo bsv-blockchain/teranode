@@ -19,7 +19,7 @@ while read -r ref _; do
 	"<none>"*) continue ;;
 	esac
 	first=${ref%%/*}
-	case "$first" in
+	case "${first%%:*}" in
 	docker.io | index.docker.io | registry-1.docker.io | registry.hub.docker.com) ;; # Docker Hub by its own host
 	*)
 		if [[ "$ref" == */* && ( "$first" == *.* || "$first" == *:* || "$first" == localhost ) ]]; then
