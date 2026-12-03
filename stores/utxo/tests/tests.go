@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1245,9 +1246,9 @@ func (j *moveBackJudge) Basis() string { return j.inner.Basis() }
 // lock is left alone, a lock on a transaction mined on the main chain is cleared and its output
 // spends again, check-only clears nothing, and a coinbase move-back's lock written between the
 // judgement and the clear is never undone.
-func StuckLockedFlag(t *testing.T, db utxostore.Store) {
-	ctx := context.Background()
-
+//
+// ctx bounds the whole test, so a lock wait that never ends fails by name.
+func StuckLockedFlag(t *testing.T, ctx context.Context, db utxostore.Store) {
 	tx := newTestTx(t, 6_100_000)
 	hash := *tx.TxIDChainHash()
 
@@ -2966,4 +2967,49 @@ func ReverseKeepsTheWinnerWhenTheCounterHasNoBody(t *testing.T, db utxostore.Sto
 	require.NotNil(t, crashSpender(t, ctx, db, parent), "parent[0] was freed and nothing spends it")
 	require.Equal(t, txD.TxIDChainHash().String(), crashSpender(t, ctx, db, parent).String())
 	require.True(t, crashConflicting(t, ctx, db, txC.TxIDChainHash()), "C stays the loser")
+}
+
+// stuckFlagLaneRows is the lane index as the row-judge test sets it: the positions in a row of a
+// block on the main chain.
+type stuckFlagLaneRows map[uint64]bool
+
+func (r stuckFlagLaneRows) MinedOnMainChain(pos uint64) (bool, string) {
+	if r[pos] {
+		return true, ""
+	}
+
+	return false, utxostore.StuckFlagNotMined
+}
+
+// StuckLockedFlagByLaneRow pins the clear at lane migration rows and lanes: the store reads back the
+// position the create wrote, and the lane rows alone decide, with no mined block list at all. Run it
+// on a store that writes lane positions.
+func StuckLockedFlagByLaneRow(t *testing.T, ctx context.Context, db utxostore.Store) {
+	tx := newTestTx(t, 6_200_000)
+	hash := *tx.TxIDChainHash()
+	position := lane.Pack(9, 77)
+
+	_, _, err := db.SpendAndCreate(ctx, tx, 1000, utxostore.WithCreateOnly(), utxostore.WithLanePosition(position))
+	require.NoError(t, err)
+	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	rows := stuckFlagLaneRows{}
+	judge := utxostore.RowJudge{Rows: rows}
+	opts := utxostore.StuckFlagOptions{Caller: "test"}
+
+	res, err := utxostore.CheckAndClearStuckFlags(ctx, db, judge, hash, opts)
+	require.NoError(t, err)
+	require.Equal(t, utxostore.StuckFlagNotMined, res.Refusal)
+	require.Equal(t, position, res.State.LanePosition, "the store reads back the position the create wrote")
+
+	rows[position] = true
+
+	res, err = utxostore.CheckAndClearStuckFlags(ctx, db, judge, hash, opts)
+	require.NoError(t, err)
+	require.Empty(t, res.Refusal)
+	require.Len(t, res.Cleared, 1)
+
+	meta, err := db.Get(ctx, &hash, fields.Locked)
+	require.NoError(t, err)
+	require.False(t, meta.Locked)
 }

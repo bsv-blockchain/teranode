@@ -1661,7 +1661,11 @@ func TestSmokeTests(t *testing.T) {
 	t.Run("aerospike_stuck_locked_flag", func(t *testing.T) {
 		store := newStore(t, false)
 
-		tests.StuckLockedFlag(t, store)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		tests.StuckLockedFlag(t, ctx, store)
+		tests.StuckLockedFlagByLaneRow(t, ctx, store)
 	})
 
 	t.Run("aerospike_reset", func(t *testing.T) {

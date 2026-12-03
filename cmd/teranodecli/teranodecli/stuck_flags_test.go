@@ -10,6 +10,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -92,6 +95,17 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 	require.NoError(t, clearStuckFlags(ctx, store, judge, []chainhash.Hash{mined, clean}, false, &out), "nothing refused is success")
 }
 
+// A refused clear that had already written a page says so, and what is still set.
+func TestDescribeAPartlyClearedRefusal(t *testing.T) {
+	require.Empty(t, describePartlyCleared(nil))
+	require.Equal(t, " (already cleared: locked on page 2)", describePartlyCleared([]utxostore.StuckFlagRecord{{Index: 2, Locked: true}}))
+	require.Equal(t, " (still set: creating on the master)", describeStillStuck(&utxostore.StuckFlagState{Records: []utxostore.StuckFlagRecord{{Creating: true}}}))
+
+	require.Contains(t, describeStuckFlagWarning(utxostore.StuckFlagMissingPage), "stays missing")
+	require.Contains(t, describeStuckFlagWarning(utxostore.StuckFlagMissingRawData), "blob store")
+	require.Equal(t, "other", describeStuckFlagWarning("other"))
+}
+
 // The command takes exactly one of --tx and --block, and says so before it connects to anything.
 func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 	for _, args := range [][]string{nil, {"-tx", "aa", "-block", "bb"}} {
@@ -102,4 +116,79 @@ func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 		err := clearStuckFlagsExecute(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), f, &bytes.Buffer{})(nil)
 		require.ErrorContains(t, err, "exactly one of --tx and --block")
 	}
+}
+
+// --block lists the coinbase and every subtree's transactions, and at off the clear judges them
+// against the real chain: a block on it is mined. A subtree file that is gone stops the command.
+func TestClearStuckFlagsForABlock(t *testing.T) {
+	h := newMinedSetAuditHarness(t)
+
+	chain, ok := h.auditor.chain.(blockchain.ClientI)
+	require.True(t, ok)
+
+	first, second := h.auditTx(), h.auditTx()
+	block, id := h.storeBlock(true, false, []*bt.Tx{first}, []*bt.Tx{second})
+
+	for _, tx := range []*bt.Tx{block.CoinbaseTx, first, second} {
+		h.createTagged(tx, id)
+	}
+
+	require.NoError(t, h.utxo.SetLocked(h.ctx, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, true))
+
+	blockFlag, noTx := block.Hash().String(), ""
+	txIDs, err := clearStuckFlagsTargets(h.ctx, &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag}, chain, func() (blob.Store, error) { return h.subtrees, nil })
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*block.CoinbaseTx.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, txIDs)
+
+	judge, err := clearStuckFlagsJudge(h.ctx, ulogger.TestLogger{}, h.settings, chain)
+	require.NoError(t, err)
+	require.Equal(t, utxostore.StuckFlagBasisBlockIDs, judge.Basis())
+
+	var out bytes.Buffer
+	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, txIDs, false, &out))
+	require.Contains(t, out.String(), "3 transaction(s): 2 cleared, 0 would clear, 0 refused, 0 failed, 1 with no flag")
+
+	for _, tx := range []*bt.Tx{first, second} {
+		meta, getErr := h.utxo.Get(h.ctx, tx.TxIDChainHash())
+		require.NoError(t, getErr)
+		require.False(t, meta.Locked)
+	}
+
+	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
+
+	_, err = blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash())
+	require.ErrorContains(t, err, "is not in the subtree store")
+
+	_, err = blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42})
+	require.ErrorContains(t, err, "failed to read block")
+}
+
+// --tx and --block are parsed before anything is opened, and the subtree store only for --block.
+func TestClearStuckFlagsTargets(t *testing.T) {
+	ctx := context.Background()
+	txID := chainhash.Hash{0x11}
+	opened := false
+	open := func() (blob.Store, error) {
+		opened = true
+
+		return nil, errors.NewStorageError("no subtree store")
+	}
+
+	target := func(tx, block string) *clearStuckFlagsFlags { return &clearStuckFlagsFlags{tx: &tx, block: &block} }
+
+	got, err := clearStuckFlagsTargets(ctx, target(txID.String(), ""), nil, open)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{txID}, got)
+	require.False(t, opened)
+
+	_, err = clearStuckFlagsTargets(ctx, target("zz", ""), nil, open)
+	require.ErrorContains(t, err, "--tx is not a transaction id")
+
+	_, err = clearStuckFlagsTargets(ctx, target("", "zz"), nil, open)
+	require.ErrorContains(t, err, "--block is not a block hash")
+	require.False(t, opened)
+
+	_, err = clearStuckFlagsTargets(ctx, target("", txID.String()), nil, open)
+	require.ErrorContains(t, err, "no subtree store")
+	require.True(t, opened)
 }

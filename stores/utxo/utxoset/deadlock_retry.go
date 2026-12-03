@@ -63,7 +63,8 @@ func isDeadlock(err error) bool {
 // that is the cure. The sql store does the same for its spends (isDeadlock in stores/utxo/sql).
 // Each retry waits first for PostgreSQL's deadlock_timeout, the time it takes to detect the
 // cycle, so many deadlocks cost time, and the counter shows how many there are. The updates
-// write only rows whose value changes (setLockedSQL, clearMarkerSQL), which keeps the overlap,
+// write only rows whose value changes (setLockedSQL, clearMarkerSQL; a lock's identity arm,
+// setLockedIdentSQL, is the one exception, see SetLocked), which keeps the overlap,
 // and so the deadlocks, small: in a test of 24 callers on 60 transactions that change took the
 // mine test from failing after two minutes to passing in about ten seconds.
 //

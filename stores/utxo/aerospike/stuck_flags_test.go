@@ -258,6 +258,29 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// Page 2 is written, then the master changes and the fresh judgement refuses: the page
+			// stays cleared and is reported, and the master keeps its flag.
+			name: "page cleared before the master changed",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 2, fields.Locked.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					f.chain[blockID] = false
+					setFlag(t, f, 0, fields.Creating.String(), true)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+				require.Equal(t, []uint32{2}, indexes(res.Cleared))
+
+				locked, _ := flags(t, f, 2)
+				_, creating := flags(t, f, 0)
+				require.False(t, locked)
+				require.True(t, creating)
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

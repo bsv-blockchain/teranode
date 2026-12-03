@@ -41,7 +41,15 @@ func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Has
 	f.clears++
 
 	if call < len(f.changes) && f.changes[call] {
-		return f.state, nil, &StuckFlagsChangedError{TxHash: hash, Index: 0}
+		// As Aerospike does: the pages are written, then the master's write finds it changed.
+		var pages []StuckFlagRecord
+		for _, r := range f.state.StuckRecords() {
+			if r.Index > 0 {
+				pages = append(pages, r)
+			}
+		}
+
+		return f.state, pages, &StuckFlagsChangedError{TxHash: hash, Index: 0}
 	}
 
 	return f.state, f.state.StuckRecords(), nil
@@ -58,6 +66,22 @@ func (j fixedJudge) MinedOnMainChain(context.Context, *StuckFlagState) (bool, st
 }
 
 func (j fixedJudge) Basis() string { return StuckFlagBasisBlockIDs }
+
+// turningJudge answers mined on its first call and not mined after: the block left the main chain
+// between two attempts.
+type turningJudge struct{ calls int }
+
+func (j *turningJudge) MinedOnMainChain(context.Context, *StuckFlagState) (bool, string, error) {
+	j.calls++
+
+	if j.calls == 1 {
+		return true, "", nil
+	}
+
+	return false, StuckFlagNotMined, nil
+}
+
+func (j *turningJudge) Basis() string { return StuckFlagBasisBlockIDs }
 
 type fakeRows map[uint64]bool
 
@@ -112,8 +136,9 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		{name: "creation lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.CreationLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagCreationLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagCreationLockHeld},
 		{name: "check only: would clear, nothing written", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, checkOnly: true, wantRefusal: StuckFlagCheckOnly, wantOutcome: stuckFlagOutcomeWouldClear, wantReason: StuckFlagCheckOnly},
 		{name: "nothing stuck: no judgement, nothing cleared", store: &fakeStuckStore{state: &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantClears: 1},
-		{name: "changed once: judged again and cleared", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 2, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
-		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged},
+		{name: "changed once: judged again and cleared", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{1, 0, 1}, wantClears: 2, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
+		{name: "page cleared, then refused: the page stays reported", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: &turningJudge{}, wantRefusal: StuckFlagNotMined, wantCleared: []uint32{1}, wantClears: 1, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
+		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged},
 		{name: "not found", store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound},
 		{name: "judge failure is an error", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{err: errors.NewServiceError("chain down")}, wantErr: true},
 		{name: "read failure is an error", store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, wantErr: true},

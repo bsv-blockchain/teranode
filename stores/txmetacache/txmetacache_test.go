@@ -1451,7 +1451,10 @@ func TestTxMetaCacheClearsStuckFlagsThroughTheStore(t *testing.T) {
 	c, err := NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, utxoStore, Unallocated)
 	require.NoError(t, err)
 
-	tests.StuckLockedFlag(t, c)
+	stuckCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	tests.StuckLockedFlag(t, stuckCtx, c)
 
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)

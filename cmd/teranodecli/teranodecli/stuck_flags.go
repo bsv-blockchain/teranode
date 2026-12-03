@@ -109,33 +109,40 @@ func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			return err
 		}
 
-		var txIDs []chainhash.Hash
-
-		if *f.tx != "" {
-			hash, hashErr := chainhash.NewHashFromStr(*f.tx)
-			if hashErr != nil {
-				return errors.NewInvalidArgumentError("--tx is not a transaction id", hashErr)
-			}
-
-			txIDs = []chainhash.Hash{*hash}
-		} else {
-			blockHash, hashErr := chainhash.NewHashFromStr(*f.block)
-			if hashErr != nil {
-				return errors.NewInvalidArgumentError("--block is not a block hash", hashErr)
-			}
-
-			subtrees, storeErr := rewindblockchain.NewSubtreeStore(logger, tSettings)
-			if storeErr != nil {
-				return storeErr
-			}
-
-			if txIDs, err = blockTxIDs(ctx, chain, subtrees, blockHash); err != nil {
-				return err
-			}
+		txIDs, err := clearStuckFlagsTargets(ctx, f, chain, func() (blob.Store, error) {
+			return rewindblockchain.NewSubtreeStore(logger, tSettings)
+		})
+		if err != nil {
+			return err
 		}
 
 		return clearStuckFlags(ctx, store, judge, txIDs, *f.checkOnly, out)
 	}
+}
+
+// clearStuckFlagsTargets lists the transactions to check: the one --tx names, or every transaction of
+// the --block. The subtree store is opened only for --block.
+func clearStuckFlagsTargets(ctx context.Context, f *clearStuckFlagsFlags, chain blockchain.ClientI, openSubtrees func() (blob.Store, error)) ([]chainhash.Hash, error) {
+	if *f.tx != "" {
+		hash, err := chainhash.NewHashFromStr(*f.tx)
+		if err != nil {
+			return nil, errors.NewInvalidArgumentError("--tx is not a transaction id", err)
+		}
+
+		return []chainhash.Hash{*hash}, nil
+	}
+
+	blockHash, err := chainhash.NewHashFromStr(*f.block)
+	if err != nil {
+		return nil, errors.NewInvalidArgumentError("--block is not a block hash", err)
+	}
+
+	subtrees, err := openSubtrees()
+	if err != nil {
+		return nil, err
+	}
+
+	return blockTxIDs(ctx, chain, subtrees, blockHash)
 }
 
 // clearStuckFlagsJudge returns the judge for the node's lane migration step. At rows and lanes it
@@ -231,7 +238,7 @@ func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore
 		case result.Refusal != "":
 			refused++
 
-			_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s\n", txID.String(), result.Refusal, describeStillStuck(result.State))
+			_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s%s\n", txID.String(), result.Refusal, describePartlyCleared(result.Cleared), describeStillStuck(result.State))
 		case len(result.Cleared) > 0:
 			cleared++
 
@@ -274,6 +281,16 @@ func describeStuckRecords(records []utxostore.StuckFlagRecord) string {
 	}
 
 	return strings.Join(parts, ", ")
+}
+
+// describePartlyCleared names the records a refused clear had already written: on Aerospike, pages
+// cleared before the master changed and the fresh judgement refused.
+func describePartlyCleared(cleared []utxostore.StuckFlagRecord) string {
+	if len(cleared) == 0 {
+		return ""
+	}
+
+	return " (already cleared: " + describeStuckRecords(cleared) + ")"
 }
 
 func describeStillStuck(state *utxostore.StuckFlagState) string {
