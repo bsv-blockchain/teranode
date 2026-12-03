@@ -3,7 +3,10 @@ package sql
 import (
 	"context"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -156,4 +159,72 @@ func TestRetiredIndexHelpers_ReturnDatabaseErrors(t *testing.T) {
 	err = dropRetiredIndexes(db)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "could not drop idx_inserted_at index")
+}
+
+// heldWarnLogger holds the first warning of the reservation sweep until release is closed, so a
+// test can keep that background goroutine of the store inside a log call.
+type heldWarnLogger struct {
+	ulogger.TestLogger
+	held    chan struct{}
+	release chan struct{}
+	first   sync.Once
+}
+
+func (l *heldWarnLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+
+func (l *heldWarnLogger) Warnf(format string, _ ...interface{}) {
+	if !strings.HasPrefix(format, "sweep stale block-id reservations") {
+		return
+	}
+
+	l.first.Do(func() {
+		close(l.held)
+		<-l.release
+	})
+}
+
+// Close waits for the goroutines New started. One still running after Close logs through a logger
+// whose owner may be gone (a test's, under -race) or queries the database Close has closed.
+func TestClose_WaitsForTheBackgroundGoroutines(t *testing.T) {
+	oldInterval := reservationSweepInterval
+	reservationSweepInterval = 10 * time.Millisecond
+
+	defer func() { reservationSweepInterval = oldInterval }()
+
+	storeURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+
+	logger := &heldWarnLogger{held: make(chan struct{}), release: make(chan struct{})}
+
+	s, err := New(logger, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	// Without its table the reservation sweep fails and warns, and the logger holds it there.
+	_, err = s.db.ExecContext(context.Background(), `DROP TABLE block_id_reservations`)
+	require.NoError(t, err)
+
+	select {
+	case <-logger.held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reservation sweep never warned")
+	}
+
+	closed := make(chan error, 1)
+
+	go func() { closed <- s.Close(context.Background()) }()
+
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while the reservation sweep goroutine was still running", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(logger.release)
+
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return once the sweep goroutine could finish")
+	}
 }

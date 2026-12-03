@@ -208,6 +208,9 @@ type SQL struct {
 	lastSuccessfulRebuild atomic.Int64
 	// backgroundDone signals the background refresh goroutine to stop.
 	backgroundDone chan struct{}
+	// background holds the goroutines New starts, which use the logger and the database. Close
+	// waits for them, so none logs or queries the closed database after Close returns.
+	background sync.WaitGroup
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
 	// Read once at construction from settings; not changed at runtime.
@@ -442,7 +445,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 	// asynchronously so startup is not blocked. The first rebuild after the column is
 	// added (migration) walks the whole chain; subsequent starts walk only the last
 	// 10×CoinbaseMaturity blocks.
-	go func() {
+	s.background.Go(func() {
 		defer s.mainChainRebuilding.Add(-1) // release the guard held by New()
 
 		// Detection is a COUNT comparison — always fast, so the standard bounded
@@ -504,22 +507,23 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 				s.lastSuccessfulRebuild.Store(time.Now().Unix())
 			}
 		}
-	}()
+	})
 
 	if useInMemory {
 		// Start periodic background refresh of the off-chain set as a safety net.
 		// This catches any missed rebuilds (e.g. due to transient DB errors during
 		// event-driven rebuilds) without requiring a process restart.
-		go s.backgroundRefreshLoop()
+		s.background.Go(s.backgroundRefreshLoop)
 	}
 
 	// Always run the reservation sweep, which reclaims an old reservation beside a stored block: the
 	// table is written regardless of useInMemoryChainCheck, so its sweep must run regardless too.
-	go s.reservationSweepLoop(reservationSweepInterval)
+	sweepInterval := reservationSweepInterval
+	s.background.Go(func() { s.reservationSweepLoop(sweepInterval) })
 
 	// Every node reads on_main_chain, so the repair of a failed write to it runs on
 	// every node too. Started last so the error returns above leak nothing.
-	go s.onMainChainRepairLoop()
+	s.background.Go(s.onMainChainRepairLoop)
 
 	return s, nil
 }
@@ -552,6 +556,9 @@ func (s *SQL) Close(_ context.Context) error {
 			close(s.backgroundDone)
 		}
 	}
+	// The goroutines New started stop on backgroundDone; one left running would log through a
+	// logger whose owner is gone, or query the database closed below.
+	s.background.Wait()
 	s.responseCache.Stop()
 	if s.chainWalkCache != nil {
 		s.chainWalkCache.Stop()
@@ -2687,7 +2694,7 @@ func (s *SQL) backgroundRefreshLoop() {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
 			if err := s.triggerRebuildOffChainSet(ctx); err != nil {
 				s.logger.Errorf("background rebuildOffChainSet: %v", err)
 			} else {
@@ -2744,8 +2751,8 @@ var reservationSweepInterval = 10 * time.Minute
 // block_id_reservations is written by AssignBlockID regardless of that toggle, so its sweep must
 // run regardless too.
 //
-// The interval is passed as a parameter (evaluated synchronously at the go
-// statement in New) rather than read from the reservationSweepInterval global,
+// The interval is passed as a parameter (read synchronously in New, before the
+// goroutine starts) rather than read from the reservationSweepInterval global,
 // so a test reassigning the global cannot race with a loop goroutine from a
 // previously created store.
 func (s *SQL) reservationSweepLoop(interval time.Duration) {
@@ -2757,7 +2764,7 @@ func (s *SQL) reservationSweepLoop(interval time.Duration) {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
 			s.SweepStaleReservations(ctx)
 			cancel()
 		}
