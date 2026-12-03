@@ -151,6 +151,9 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 	require.NoError(t, err, "the view does not look for a parent listed twice")
 	require.Error(t, CheckLaneMetaBytes(dup), "CheckLaneMetaBytes does")
 
+	_, err = AppendCacheFromStrictLaneMetaBytes(nil, dup)
+	require.Error(t, err, "and so does the strict conversion")
+
 	// The parent count promises one parent and the buffer ends there.
 	cut := laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpoints(), nil)
 	cut = append(cut[:laneMetaHeader], 1, 0, 0, 0)

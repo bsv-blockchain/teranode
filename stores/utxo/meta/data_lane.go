@@ -217,6 +217,12 @@ func CheckLaneMetaBytes(b []byte) error {
 		return err
 	}
 
+	return distinctLaneParents(b)
+}
+
+// distinctLaneParents refuses lane metadata b, already checked by LaneMetaBytesView, that lists a
+// parent twice. It compares the parent hashes in place, allocating nothing for up to 16 parents.
+func distinctLaneParents(b []byte) error {
 	parents := int(binary.LittleEndian.Uint32(b[laneMetaHeader:]))
 	hashes := b[laneMetaHeader+4 : laneMetaHeader+4+parents*chainhash.HashSize]
 
@@ -366,9 +372,25 @@ func OwnCacheBytesView(b []byte) ([]byte, uint64, error) {
 // MetaBytes and own position, to dst, checking the encoding, own position included, as
 // LaneMetaBytesView does.
 func AppendCacheFromLaneMetaBytes(dst, b []byte) ([]byte, error) {
+	return appendCacheFromLaneMetaBytes(dst, b, false)
+}
+
+// AppendCacheFromStrictLaneMetaBytes is AppendCacheFromLaneMetaBytes with the checks of
+// CheckLaneMetaBytes, in one walk of b.
+func AppendCacheFromStrictLaneMetaBytes(dst, b []byte) ([]byte, error) {
+	return appendCacheFromLaneMetaBytes(dst, b, true)
+}
+
+func appendCacheFromLaneMetaBytes(dst, b []byte, distinct bool) ([]byte, error) {
 	legacy, err := LaneMetaBytesView(b)
 	if err != nil {
 		return dst, err
+	}
+
+	if distinct {
+		if err = distinctLaneParents(b); err != nil {
+			return dst, err
+		}
 	}
 
 	own := binary.LittleEndian.Uint64(b[2:])

@@ -66,8 +66,8 @@ func (r *TxMetaRefusals) Total() int {
 }
 
 // Report counts the refusals under service at StrictTxMetaReceived and logs them in one line at
-// error level: under strict lane input every producer sends the lane encoding, so any refusal is a
-// fault to fix, not traffic to expect.
+// error level. A refusal comes from malformed or incomplete input, or from a producer that opened
+// its store before the conversion finished and stays lenient until it restarts.
 func (r *TxMetaRefusals) Report(logger ulogger.Logger, service string) {
 	if r.Total() == 0 {
 		return

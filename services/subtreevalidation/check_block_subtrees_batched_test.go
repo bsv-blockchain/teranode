@@ -378,13 +378,9 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 	}
 }
 
-// The batch path: catch-up above the checkpoint writes the block through
-// SpendAndCreateMulti, creates every record unmined, publishes txmeta for each
-// and hands nothing to block assembly (the validator has no block assembly
-// client here, so a hand-off would fail the block). Under strict lane input the
-// roots, stored without a lane position, send every transaction back to the
-// per-transaction path, whose parent read refuses them: the block fails and
-// nothing is written.
+// Catch-up above the checkpoint writes the block through SpendAndCreateMulti, records unmined, with
+// no block assembly hand-off. Under strict input, parents without positions send the block to the
+// per-transaction path, which refuses it, and parents with positions publish no txmeta.
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

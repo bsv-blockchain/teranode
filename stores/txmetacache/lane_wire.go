@@ -137,6 +137,18 @@ func AppendLaneCacheContent(dst, content []byte) ([]byte, error) {
 	return out, nil
 }
 
+// AppendStrictLaneCacheContent is AppendLaneCacheContent with the checks of CheckLaneContent, for
+// strict lane input, in one walk of the entry.
+func AppendStrictLaneCacheContent(dst, content []byte) ([]byte, error) {
+	out, err := meta.AppendCacheFromStrictLaneMetaBytes(dst, content)
+	if err != nil {
+		prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode).Inc()
+		return dst, err
+	}
+
+	return out, nil
+}
+
 // OwnCacheContent checks the content of a WireActionADDOwn entry, the txmeta cache form with the
 // own lane position (meta.OwnCacheBytesView), and returns its MetaBytes, which a plain ADD entry
 // would carry, as a sub-slice of content. A receiver at shadow caches the content whole, and one
