@@ -39,8 +39,8 @@ const (
 	// still be running.
 	StuckFlagCreationLockHeld = "creation_lock_held"
 	// StuckFlagConflictLockHeld: a conflict resolution owns the lock (the SQL store's conflict_owner),
-	// so it may still be working under it; a resolution that died is released when block assembly
-	// recovers its stale intent.
+	// so it may still be working under it; block assembly's replay of a resolution that died
+	// (replayConflictIntent) finishes or rolls it back, and either releases the lock.
 	StuckFlagConflictLockHeld = "conflict_lock_held"
 	// StuckFlagNoPosition: the rows judge, and the transaction has no lane position.
 	StuckFlagNoPosition = "no_position"
