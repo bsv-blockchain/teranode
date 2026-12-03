@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strings"
 	"sync"
@@ -380,6 +381,39 @@ func TestClose_WaitsForTheBackgroundGoroutines(t *testing.T) {
 	}
 }
 
+// tickErrLogger records the errors the refresh and sweep loops log, so a test can see why a tick's
+// query ended.
+type tickErrLogger struct {
+	ulogger.TestLogger
+	mu     sync.Mutex
+	logged []string
+}
+
+func (l *tickErrLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+
+func (l *tickErrLogger) Warnf(format string, args ...interface{})  { l.record(format, args) }
+func (l *tickErrLogger) Errorf(format string, args ...interface{}) { l.record(format, args) }
+
+func (l *tickErrLogger) record(format string, args []interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.logged = append(l.logged, fmt.Sprintf(format, args...))
+}
+
+func (l *tickErrLogger) anyContains(prefix, text string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for _, line := range l.logged {
+		if strings.HasPrefix(line, prefix) && strings.Contains(line, text) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // A Close during a refresh or sweep tick cancels the tick's query, so Close does not wait out the
 // tick's 30 s timeout. Another session's table lock holds the query in flight. PostgreSQL only:
 // SQLite fails a query on a locked table at once instead of waiting on it.
@@ -398,9 +432,10 @@ func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
 		refresh  time.Duration
 		inMemory bool
 		lock     string
+		logged   string
 	}{
-		{name: "reservation sweep", sweep: 10 * time.Millisecond, refresh: time.Hour, lock: "block_id_reservations"},
-		{name: "off-chain refresh", sweep: time.Hour, refresh: 10 * time.Millisecond, inMemory: true, lock: "blocks"},
+		{name: "reservation sweep", sweep: 10 * time.Millisecond, refresh: time.Hour, lock: "block_id_reservations", logged: "sweep stale block-id reservations"},
+		{name: "off-chain refresh", sweep: time.Hour, refresh: 10 * time.Millisecond, inMemory: true, lock: "blocks", logged: "background rebuildOffChainSet"},
 	}
 
 	for _, tc := range cases {
@@ -420,7 +455,9 @@ func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.BlockChain.UseInMemoryChainCheck = tc.inMemory
 
-			s, err := New(ulogger.TestLogger{}, storeURL, tSettings)
+			logger := &tickErrLogger{}
+
+			s, err := New(logger, storeURL, tSettings)
 			require.NoError(t, err)
 
 			waitForStartupRebuild(t, s)
@@ -463,6 +500,10 @@ func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
 
 			// The client gives up on cancel at once; the server drops the waiting query just after.
 			require.Eventually(t, func() bool { return waiting() == 0 }, 5*time.Second, 10*time.Millisecond, "the tick's query is still waiting on the lock after Close returned")
+
+			// A timeout shorter than the allowance above would also end the query; only a cancel says why.
+			require.True(t, logger.anyContains(tc.logged, "context canceled"), "the tick's query did not end on Close's cancel")
+			require.False(t, logger.anyContains(tc.logged, "deadline exceeded"), "a tick's query ran out its own timeout")
 		})
 	}
 }
