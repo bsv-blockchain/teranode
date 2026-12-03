@@ -913,10 +913,10 @@ var checkedRowsPerDoc = map[string]int{
 	"blockassembly_settings.md":     47,
 	"blockchain_settings.md":        10, // was 11; PostgresPool's "(group)" row is exempt since #1920
 	"blockpersister_settings.md":    9,
-	"blockvalidation_settings.md":   73,
+	"blockvalidation_settings.md":   74,
 	"coinbase_settings.md":          21,
 	"faucet_settings.md":            1,
-	"legacy_settings.md":            34,
+	"legacy_settings.md":            53,
 	"p2p_settings.md":               61,
 	"propagation_settings.md":       13,
 	"probe_settings.md":             13,

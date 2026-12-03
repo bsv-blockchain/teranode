@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/pruner"
 	"github.com/bsv-blockchain/teranode/services/rpc"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/services/svp2p"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -74,6 +75,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	startBlockPersister := d.shouldStart(serviceBlockPersisterFormal, args)
 	startUTXOPersister := d.shouldStart(serviceUtxoPersisterFormal, args)
 	startLegacy := d.shouldStart(serviceLegacyFormal, args)
+	startSvp2p := d.shouldStart(serviceSvp2pFormal, args)
 	startRPC := d.shouldStart(serviceRPCFormal, args)
 	startAlert := d.shouldStart(serviceAlertFormal, args)
 	startPruner := d.shouldStart(servicePrunerFormal, args)
@@ -81,6 +83,10 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 
 	// Only a process that creates records takes a lane lease when it opens the UTXO store.
 	d.daemonStores.skipLaneLease = !laneLeaseWanted(args, appSettings.Validator.UseLocalValidator)
+
+	if err := validateServiceExclusions(startLegacy, startSvp2p); err != nil {
+		return err
+	}
 
 	// Create the application count based on the services that are going to be started
 	d.appCount += len(d.externalServices)
@@ -130,6 +136,7 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		{startValidator, func() error { return d.startValidatorService(ctx, appSettings, createLogger) }},
 		{startPropagation, func() error { return d.startPropagationService(ctx, appSettings, createLogger) }},
 		{startLegacy, func() error { return d.startLegacyService(ctx, appSettings, createLogger) }},
+		{startSvp2p, func() error { return d.startSvp2pService(ctx, appSettings, createLogger) }},
 		{startPruner, func() error { return d.startPrunerService(ctx, appSettings, createLogger) }},
 		{startProbe, func() error { return d.startProbeService(ctx, appSettings, createLogger, startBlockPersister) }},
 	}
@@ -1312,6 +1319,116 @@ func (d *Daemon) startLegacyService(
 			BlockValidation:     blockValidationClient,
 			BlockAssemblyClient: blockassemblyClient,
 			PeerRegistry:        peerRegistryClient,
+		},
+	))
+}
+
+// validateServiceExclusions refuses service combinations that cannot share a
+// daemon. Legacy and svp2p bridge the same P2P network with the same
+// legacy_* settings and ports, so exactly one of them may run.
+func validateServiceExclusions(startLegacy, startSvp2p bool) error {
+	if startLegacy && startSvp2p {
+		return errors.NewConfigurationError("legacy and svp2p cannot run together: they share ports and settings")
+	}
+
+	return nil
+}
+
+// startSvp2pService initializes and adds the svp2p service to the ServiceManager.
+// It fetches the same ingestion dependencies startLegacyService fetches and
+// injects them via svp2p.NewWithDeps, so the daemon always runs svp2p with
+// block sync enabled.
+func (d *Daemon) startSvp2pService(
+	ctx context.Context,
+	appSettings *settings.Settings,
+	createLogger func(string) ulogger.Logger,
+) error {
+	// Get the subtree store
+	var subtreeStore blob.Store
+
+	subtreeStore, err := d.daemonStores.GetSubtreeStore(ctx, createLogger(loggerSubtrees), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the temporary store
+	var tempStore blob.Store
+
+	tempStore, err = d.daemonStores.GetTempStore(ctx, createLogger(loggerTemp), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the UTXO store
+	var utxoStore utxo.Store
+
+	utxoStore, err = d.daemonStores.GetUtxoStore(ctx, createLogger(loggerUtxos), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the validator client
+	var validatorClient validator.Interface
+
+	validatorClient, err = d.daemonStores.GetValidatorClient(ctx, createLogger(loggerTxValidator), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the blockchain client
+	blockchainClient, err := d.daemonStores.GetBlockchainClient(ctx, createLogger(loggerBlockchainClient), appSettings, serviceSvp2p)
+	if err != nil {
+		return err
+	}
+
+	// Get the subtree validation client
+	var subtreeValidationClient subtreevalidation.Interface
+
+	subtreeValidationClient, err = d.daemonStores.GetSubtreeValidationClient(ctx, createLogger(loggerSubtreeValidation), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the block validation client
+	var blockValidationClient blockvalidation.Interface
+
+	blockValidationClient, err = d.daemonStores.GetBlockValidationClient(ctx, createLogger(loggerBlockValidation), appSettings)
+	if err != nil {
+		return err
+	}
+
+	// Get the block assembly client
+	var blockassemblyClient *blockassembly.Client
+
+	blockassemblyClient, err = blockassembly.NewClient(ctx, createLogger(loggerBlockAssembly), appSettings)
+	if err != nil {
+		return err
+	}
+
+	d.daemonStores.retainClient(blockassemblyClient)
+
+	peerRegistryClient, err := d.daemonStores.GetPeerRegistryClient(ctx, createLogger(serviceSvp2p), appSettings, "")
+	if err != nil {
+		// Non-fatal: the svp2p service runs without dashboard peer visibility.
+		createLogger(serviceSvp2p).Warnf("[svp2p] peer registry client unavailable: %v", err)
+
+		peerRegistryClient = nil
+	}
+
+	// Add the svp2p service to the ServiceManager
+	return d.ServiceManager.AddService(serviceSvp2pFormal, svp2p.NewWithDeps(
+		createLogger(serviceSvp2p),
+		appSettings,
+		blockchainClient,
+		svp2p.Deps{
+			ValidationClient:  validatorClient,
+			SubtreeStore:      subtreeStore,
+			TempStore:         tempStore,
+			UtxoStore:         utxoStore,
+			SubtreeValidation: subtreeValidationClient,
+			BlockValidation:   blockValidationClient,
+			BlockAssembly:     blockassemblyClient,
+			PeerRegistry:      peerRegistryClient,
 		},
 	))
 }
