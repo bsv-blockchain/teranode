@@ -39,6 +39,8 @@ one (pages first, the master last), or names what blocked the clear:
                       before it is, which is the node's normal rule
   creation_lock_held  a process holds the transaction's creation lock, so its create may still
                       be running; try again once the lock's TTL (at most 300 s) has passed
+  conflict_lock_held  on SQL, conflict resolution has locked the transaction
+  not_found           the store has no record of the transaction
   no_position, not_ready
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
                       position, or the lane index did not load
