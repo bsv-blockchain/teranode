@@ -28,10 +28,14 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 	q := stp.storeQueue
 	waits := make([]*storeItem, min(wait, len(stp.chainedSubtrees)))
 
-	var timer <-chan time.Time
+	var (
+		timer         <-chan time.Time
+		storeDeadline time.Time
+	)
 
 	if deadline > 0 {
-		t := time.NewTimer(deadline)
+		storeDeadline = time.Now().Add(deadline)
+		t := time.NewTimer(time.Until(storeDeadline))
 		defer t.Stop()
 
 		timer = t.C
@@ -66,7 +70,7 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 		}
 
 		for resent := false; ; {
-			dropped, err := stp.awaitOne(ctx, caller, i, it, deadline, timer)
+			dropped, err := stp.awaitOne(ctx, caller, i, it, deadline, timer, storeDeadline)
 			if err != nil {
 				return err
 			}
@@ -108,7 +112,7 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 }
 
 // awaitOne waits for one request and reports whether the queue dropped it instead.
-func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time) (dropped bool, err error) {
+func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time, storeDeadline time.Time) (dropped bool, err error) {
 	if it == nil {
 		return false, nil
 	}
@@ -139,6 +143,11 @@ func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int,
 
 		if !r.OK() {
 			return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
+		}
+
+		// finished and the timer can both be ready after expiry, and select may pick finished
+		if !time.Now().Before(storeDeadline) {
+			return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		}
 	case <-timer:
 		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)

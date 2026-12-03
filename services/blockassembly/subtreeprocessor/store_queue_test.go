@@ -1057,7 +1057,7 @@ func TestStoreQueue_AFailedStoreThatSettledBeforeTheReorgLookedFailsItWithADeadl
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 
-	_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Minute, timer.C)
+	_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Minute, timer.C, time.Now().Add(time.Minute))
 	require.ErrorContains(t, err, "was not stored")
 }
 
@@ -1082,7 +1082,7 @@ func TestStoreQueue_AReorgAndTheWatcherBothSeeTheResultOfOneRequest(t *testing.T
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 
-	_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Minute, timer.C)
+	_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Minute, timer.C, time.Now().Add(time.Minute))
 	require.ErrorContains(t, err, "was not stored", "the reorg still learns the outcome")
 
 	req2 := chainRequest(t, 2)
@@ -1096,7 +1096,7 @@ func TestStoreQueue_AReorgAndTheWatcherBothSeeTheResultOfOneRequest(t *testing.T
 	taken2.Result <- stored
 	taken2.SettledFunc()(stored)
 
-	_, err = stp.awaitOne(t.Context(), "test", 0, it2, time.Minute, timer.C)
+	_, err = stp.awaitOne(t.Context(), "test", 0, it2, time.Minute, timer.C, time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	require.Equal(t, stored, <-req2.Result, "the reorg left the value for the watcher")
 }
@@ -1910,5 +1910,26 @@ func BenchmarkStoreQueue_RemoveQueuedOverABacklog(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// The finished channel and the timer can both be ready after the deadline, and select may pick
+// finished: a store that succeeded late must still fail the wait.
+func TestStoreQueue_AwaitOneRejectsASuccessAfterTheDeadline(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
+
+	for range 20 {
+		it := q.Push(chainRequest(t, 1))
+		taken, _, ok := q.Take(t.Context())
+		require.True(t, ok)
+		taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true})
+
+		expired := make(chan time.Time, 1)
+		past := time.Now().Add(-time.Second)
+		expired <- past
+
+		_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Second, expired, past)
+		require.ErrorContains(t, err, "did not finish storing within")
 	}
 }
