@@ -638,6 +638,26 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	close(release)
 	require.LessOrEqual(t, calls.Load(), int32(quickLaneReadConcurrency), "the reads stop once one has failed")
 
+	// The failed read itself stops the reads, before any collector has received its failure.
+	var direct atomic.Int32
+
+	release = make(chan struct{})
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: firstFailsStore{calls: &direct, release: release}}
+	dispatched := make(chan struct{})
+
+	go func() {
+		bv.dispatchLaneReads(context.Background(), hashes, false, make(chan laneChunkRead, 40))
+		close(dispatched)
+	}()
+
+	select {
+	case <-dispatched:
+	case <-time.After(time.Second):
+		require.Fail(t, "the dispatch did not stop at the failure")
+	}
+	require.LessOrEqual(t, direct.Load(), int32(quickLaneReadConcurrency), "no read after the failure")
+	close(release)
+
 	// Reads already started may still land on the first store; a later batch reaches none.
 	var later atomic.Int32
 

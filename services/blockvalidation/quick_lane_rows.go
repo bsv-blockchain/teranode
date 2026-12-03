@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -324,9 +325,13 @@ func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 
 // dispatchLaneReads starts one read per chunk of hashes, each once it holds a slot, and stops when
 // readCtx ends. Each read checks readCtx before the store call; a read that passed that check just
-// before the deadline can still reach the store, at most one per slot.
+// before the deadline can still reach the store, at most one per slot. A read that fails sets failed
+// before it frees its slot, and every read checks failed before the store call, so no chunk reaches
+// the store after a failure, whether or not the collector has received it yet.
 func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, notFoundIsNoRecord bool, results chan<- laneChunkRead) {
 	slots := u.quickLaneReadSlots()
+
+	var failed atomic.Bool
 
 	for start := 0; start < len(hashes); start += quickLaneReadChunk {
 		chunk := hashes[start:min(start+quickLaneReadChunk, len(hashes))]
@@ -346,7 +351,17 @@ func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*c
 				return
 			}
 
-			results <- u.readLaneChunk(readCtx, chunk, notFoundIsNoRecord)
+			// A read that failed has sent its failure already, so this chunk is not read.
+			if failed.Load() {
+				return
+			}
+
+			r := u.readLaneChunk(readCtx, chunk, notFoundIsNoRecord)
+			results <- r
+
+			if r.err != nil {
+				failed.Store(true)
+			}
 		}()
 	}
 }
