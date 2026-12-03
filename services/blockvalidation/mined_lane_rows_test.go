@@ -601,7 +601,7 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				c.alter(f, block, meta)
 			}
 
-			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0))
+			require.NoError(t, f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0, nil))
 			require.Equal(t, c.rows, len(storedRows(t, f)) > 0)
 		})
 	}

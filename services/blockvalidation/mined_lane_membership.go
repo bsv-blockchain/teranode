@@ -1,0 +1,249 @@
+package blockvalidation
+
+import (
+	"sort"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
+
+// The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2). Today's mined
+// write reaches every member of a block, so at shadow it also returns each member's own lane
+// position (utxo.MinedLanePositions), and once the block's rows are in, block validation compares
+// the two lane by lane. A member whose position no row covers is an under-claim: the restart would
+// put it in our next block again. A row position no member returned is an over-claim: the pruner
+// could delete a parent too early. Each is counted and logged at error level, naming the block,
+// lane and positions, and nothing repairs it. The check never changes what the mined step decides:
+// today's mined_set rule stays in charge.
+
+// membershipLogPositions is the most positions one mismatch log line names.
+const membershipLogPositions = 16
+
+// duplicateCoinbaseBlocks are the two mainnet blocks whose coinbase repeats an earlier block's, the
+// BIP30 exceptions: blocks 91,842 and 91,880 reuse the coinbases of blocks 91,812 and 91,722. Their
+// coinbase lane row names a position no record holds.
+var duplicateCoinbaseBlocks = map[chainhash.Hash]struct{}{
+	mustHash("00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec"): {},
+	mustHash("00000000000743f190a18c5577a3c2d2a1f610ae9601ac046a38084ccb7cd721"): {},
+}
+
+func mustHash(s string) chainhash.Hash {
+	h, err := chainhash.NewHashFromStr(s)
+	if err != nil {
+		panic(err)
+	}
+
+	return *h
+}
+
+// minedLanePositions returns the collection the setMined worker's mined write fills, at shadow, for
+// a run that marks a valid block mined, and nil otherwise.
+func (u *BlockValidation) minedLanePositions(meta *model.BlockHeaderMeta, unsetMined bool) *utxo.MinedLanePositions {
+	if unsetMined || meta == nil || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	return utxo.NewMinedLanePositions()
+}
+
+// membershipMismatch is the positions of one kind of mismatch in one lane, answered through route.
+type membershipMismatch struct {
+	kind      string
+	lane      uint8
+	route     string
+	count     uint64
+	positions []uint64
+}
+
+// membershipException is n members or row positions expected outside the comparison.
+type membershipException struct {
+	reason string
+	route  string
+	n      uint64
+}
+
+// membershipResult is one block's comparison.
+type membershipResult struct {
+	mismatches []membershipMismatch
+	exceptions []membershipException
+	// partial is set when a member's route could not say its position, so over-claims were not
+	// judged.
+	partial bool
+}
+
+// outcome is the block's outcome label.
+func (r membershipResult) outcome() string {
+	switch {
+	case len(r.mismatches) > 0:
+		return lane.MembershipMismatch
+	case r.partial:
+		return lane.MembershipPartial
+	default:
+		return lane.MembershipMatch
+	}
+}
+
+// compareLaneMembership compares taken, the positions within each lane a block's rows hold, with
+// answers, what its members' mined write returned by route. members is the number of the block's
+// transactions besides its coinbase; one the write returned nothing for has no record. blockID is
+// the block's ID, whose coinbase lane position its rows may list; duplicateCoinbase marks one of the
+// two blocks whose coinbase repeats an earlier block's.
+func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint64, taken map[uint8]*roaring64.Bitmap,
+	answers map[string]utxo.MinedLaneAnswers) membershipResult {
+	var (
+		res        membershipResult
+		answered   uint64
+		unanswered uint64
+		union      = map[uint8]*roaring64.Bitmap{}
+		counts     = map[uint8]uint64{}
+	)
+
+	routes := make([]string, 0, len(answers))
+	for route := range answers {
+		routes = append(routes, route)
+	}
+
+	sort.Strings(routes)
+
+	for _, route := range routes {
+		a := answers[route]
+
+		answered += a.Positions + a.NoPosition + a.Unanswered
+		unanswered += a.Unanswered
+
+		res.exception(lane.MembershipNoPosition, route, a.NoPosition)
+		res.exception(lane.MembershipUnanswered, route, a.Unanswered)
+
+		for _, l := range sortedLanes(a.Lanes) {
+			bm := a.Lanes[l]
+			counts[l] += a.LaneCounts[l]
+
+			if u := union[l]; u == nil {
+				union[l] = bm.Clone()
+			} else {
+				u.Or(bm)
+			}
+
+			under := bm.Clone()
+			if t := taken[l]; t != nil {
+				under.AndNot(t)
+			}
+
+			res.mismatch(lane.MembershipUnder, l, route, under)
+		}
+	}
+
+	overRoute := "none"
+
+	switch len(routes) {
+	case 0:
+	case 1:
+		overRoute = routes[0]
+	default:
+		overRoute = "mixed"
+	}
+
+	if members > answered {
+		res.exception(lane.MembershipNoRecord, overRoute, members-answered)
+	}
+
+	for _, l := range sortedLanes(union) {
+		if shared := counts[l] - min(counts[l], union[l].GetCardinality()); shared > 0 {
+			res.mismatches = append(res.mismatches, membershipMismatch{kind: lane.MembershipShared, lane: l, route: overRoute, count: shared})
+		}
+	}
+
+	res.partial = unanswered > 0
+
+	for _, l := range sortedLanes(taken) {
+		over := taken[l].Clone()
+		if u := union[l]; u != nil {
+			over.AndNot(u)
+		}
+
+		if l == lane.CoinbaseLane && over.Contains(uint64(blockID)) {
+			over.Remove(uint64(blockID))
+
+			reason := lane.MembershipCoinbase
+			if duplicateCoinbase {
+				reason = lane.MembershipDuplicateCoinbase
+			}
+
+			res.exception(reason, overRoute, 1)
+		}
+
+		if res.partial {
+			res.exception(lane.MembershipUnanswered, overRoute, over.GetCardinality())
+			continue
+		}
+
+		res.mismatch(lane.MembershipOver, l, overRoute, over)
+	}
+
+	return res
+}
+
+func (r *membershipResult) exception(reason, route string, n uint64) {
+	if n > 0 {
+		r.exceptions = append(r.exceptions, membershipException{reason: reason, route: route, n: n})
+	}
+}
+
+func (r *membershipResult) mismatch(kind string, l uint8, route string, positions *roaring64.Bitmap) {
+	n := positions.GetCardinality()
+	if n == 0 {
+		return
+	}
+
+	first := make([]uint64, 0, min(n, membershipLogPositions))
+
+	it := positions.Iterator()
+	for it.HasNext() && len(first) < membershipLogPositions {
+		first = append(first, it.Next())
+	}
+
+	r.mismatches = append(r.mismatches, membershipMismatch{kind: kind, lane: l, route: route, count: n, positions: first})
+}
+
+func sortedLanes(m map[uint8]*roaring64.Bitmap) []uint8 {
+	out := make([]uint8, 0, len(m))
+	for l := range m {
+		out = append(out, l)
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+
+	return out
+}
+
+// checkLaneMembership runs the membership check of block, stored as blockID, whose rows hold taken,
+// against members, what its mined write returned. It counts and logs, and returns nothing: the
+// mined step's decision does not depend on it. members is nil when the run made no mined write.
+func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32, taken map[uint8]*roaring64.Bitmap, members *utxo.MinedLanePositions) {
+	if members == nil || block.TransactionCount <= 1 {
+		return
+	}
+
+	start := time.Now()
+
+	_, duplicateCoinbase := duplicateCoinbaseBlocks[*block.Hash()]
+
+	res := compareLaneMembership(blockID, duplicateCoinbase, block.TransactionCount-1, taken, members.Routes())
+
+	for _, m := range res.mismatches {
+		lane.CountMembershipMismatch(m.kind, m.lane, m.route, m.count)
+		u.logger.Errorf("[laneMembership][%s] lane_membership_mismatch: block %s height %d id %d has %d %s-claimed positions in lane %d, route %s, first %v",
+			block.Hash().String(), block.Hash().String(), block.Height, blockID, m.count, m.kind, m.lane, m.route, m.positions)
+	}
+
+	for _, e := range res.exceptions {
+		lane.CountMembershipException(e.reason, e.route, e.n)
+	}
+
+	lane.CountMembershipBlock(res.outcome())
+	lane.ObserveGate(lane.BlockPeer, lane.GateStageMembership, time.Since(start))
+}

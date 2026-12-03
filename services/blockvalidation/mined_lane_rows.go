@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -21,26 +22,29 @@ import (
 // holds mined_set back. A failure returns an error, which leaves mined_set false for the retry.
 // withoutRecord is the number of the block's transactions stored without a record (laneRows):
 // quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
-// as a mismatch there, and the rows still go in.
-func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64) error {
+// as a mismatch there, and the rows still go in. members is what the block's mined write returned
+// for its members' own lane positions, nil when the run made no mined write (quick validation's
+// commit); once the rows are in, the membership check compares the two (checkLaneMembership).
+func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64,
+	members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || block.TransactionCount <= 1 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
 
-	rows, err := u.laneRows(ctx, block, withoutRecord)
+	rows, err := u.laneBlockRows(ctx, block, withoutRecord)
 	if err != nil {
 		return err
 	}
 
-	if len(rows) == 0 {
-		return nil
+	if len(rows.Rows) > 0 {
+		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil {
+			lane.CountRowInsertFailure(lane.BlockPeer)
+
+			return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
+		}
 	}
 
-	if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows); err != nil {
-		lane.CountRowInsertFailure(lane.BlockPeer)
-
-		return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
-	}
+	u.checkLaneMembership(block, meta.ID, rows.Taken, members)
 
 	return nil
 }

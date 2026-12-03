@@ -1963,9 +1963,14 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// asks about, so a stored block whose records name an id no block holds is found below.
 	queried := &ancestorQueryRecorder{client: u.blockchainClient}
 
+	// At shadow the mined write also returns each member's own lane position, for the membership
+	// check once the block's rows are in (storeMinedLaneRows).
+	members := u.minedLanePositions(blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0])
+	minedCtx := model.ContextWithMinedLanePositions(ctx, members)
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
-		ctx,
+		minedCtx,
 		u.logger,
 		u.settings,
 		u.utxoStore,
@@ -2018,7 +2023,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
 		return err
 	}
 
