@@ -3097,7 +3097,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 
 	// stuckChecked marks a transaction whose refused parents were checked for stuck flags, so each
 	// transaction gets one check and one more pass, not one per pass.
-	stuckChecked := make(map[chainhash.Hash]bool)
+	stuckChecked := make(map[stuckCheck]bool)
 
 	// carried marks, on a retry, the parents withParentsInList put back beside a failed child.
 	// They went through on an earlier pass of this call, so when they come back Existed they
@@ -3940,15 +3940,28 @@ func (u *BlockValidation) retryAfterStuckFlags(ctx context.Context, spends []*ut
 	return u.refusedSpendCheck().Check(ctx, u.logger, utxo.RefusedSpendParents(spends))
 }
 
-// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A transaction is
-// checked on the first pass its spends name a refused parent, and never again.
-func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
-	parents := utxo.RefusedSpendParents(spends)
-	if len(parents) == 0 || checked[txid] {
-		return false
+// stuckCheck is one refused parent of one transaction of a list.
+type stuckCheck struct {
+	tx, parent chainhash.Hash
+}
+
+// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. Each parent a
+// transaction's spends were refused on is checked once, on the first pass that names it, so a
+// parent refused on a later pass is still checked and the passes this earns are bounded.
+func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[stuckCheck]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
+	var parents []chainhash.Hash
+
+	for _, parent := range utxo.RefusedSpendParents(spends) {
+		key := stuckCheck{tx: txid, parent: parent}
+		if !checked[key] {
+			checked[key] = true
+			parents = append(parents, parent)
+		}
 	}
 
-	checked[txid] = true
+	if len(parents) == 0 {
+		return false
+	}
 
 	return u.refusedSpendCheck().Check(ctx, u.logger, parents)
 }

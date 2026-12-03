@@ -38,7 +38,7 @@ type spendRetrySpyStore struct {
 	// failSpends[txid] is returned beside failErr[txid], as a store returns the refused spends.
 	failSpends map[chainhash.Hash][]*utxo.Spend
 	// failFirst[txid] are returned one per call, before the failures failuresLeft counts.
-	failFirst map[chainhash.Hash][]error
+	failFirst map[chainhash.Hash][]spyFailure
 	// multiErrs is how many list calls fail whole, with a storage error, before one runs.
 	multiErrs  int
 	spendCalls atomic.Int64
@@ -74,9 +74,9 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	h := *tx.TxIDChainHash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if errs := s.failFirst[h]; len(errs) > 0 {
-		s.failFirst[h] = errs[1:]
-		return nil, nil, errs[0]
+	if fails := s.failFirst[h]; len(fails) > 0 {
+		s.failFirst[h] = fails[1:]
+		return nil, fails[0].spends, fails[0].err
 	}
 	if n, ok := s.failuresLeft[h]; ok && n > 0 {
 		s.failuresLeft[h] = n - 1
@@ -253,6 +253,12 @@ func TestSpendBatchWithRetry(t *testing.T) {
 	})
 }
 
+// spyFailure is one answer the spy store gives before its usual ones.
+type spyFailure struct {
+	err    error
+	spends []*utxo.Spend
+}
+
 // stuckSpyStore is the spy with a stuck-flag clear over one parent's state, counting what quick
 // validation's check does to it.
 type stuckSpyStore struct {
@@ -339,6 +345,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		lastAttempt bool
 		// skipSites are the sites the case cannot reach.
 		skipSites map[string]bool
+		// secondParent refuses a second parent on the pass after the first parent's clear; on the
+		// first pass that parent had a storage error.
+		secondParent bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -361,6 +370,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			// Its no-progress rule ends a lone failing spend after one repeat, and its retry after
 			// a clear is a call of its own rather than a pass.
 			skipSites: map[string]bool{"spendBatchWithRetry": true}},
+		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
+			// They check once per call and retry once; a second refusal fails as it does today.
+			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
 		{name: "lanes: a child of the cleared transaction goes through with it", step: settings.LaneMigrationLanes, mined: true, refusals: 1, childOfRefused: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: a refusal after a retryable failure still earns its pass", step: settings.LaneMigrationLanes, mined: true, refusals: 1, firstErr: errors.NewStorageError("transient"), wantTouched: 1, wantClears: 1},
 		// applyOneByOne retries the storage error at once and checks only a call that still fails.
@@ -374,7 +386,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					t.Skip("the site cannot reach this case")
 				}
 
-				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]error{}}
+				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]spyFailure{}}
 				store := &stuckSpyStore{spendRetrySpyStore: spy}
 
 				u, block, txs := newSpendRetryHarness(t, spy)
@@ -406,7 +418,16 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				}
 
 				if tc.firstErr != nil {
-					spy.failFirst[h] = []error{tc.firstErr}
+					spy.failFirst[h] = []spyFailure{{err: tc.firstErr}}
+				}
+
+				if tc.secondParent {
+					other := chainhash.Hash{0x7c}
+					storageErr, otherRefusal := errors.NewStorageError("disk"), errors.NewTxCreatingError("creating")
+					spy.failFirst[h] = []spyFailure{
+						{err: errors.NewUtxoError("failed to spend utxos", refusal, storageErr), spends: []*utxo.Spend{{TxID: &parent, Err: refusal}, {TxID: &other, Err: storageErr}}},
+						{err: errors.NewUtxoError("failed to spend utxos", otherRefusal), spends: []*utxo.Spend{{TxID: &other, Err: otherRefusal}}},
+					}
 				}
 
 				if tc.lastAttempt {
@@ -416,7 +437,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 						spy.multiErrs = failedAttempts
 					} else {
 						for range failedAttempts {
-							spy.failFirst[h] = append(spy.failFirst[h], errors.NewStorageError("transient"))
+							spy.failFirst[h] = append(spy.failFirst[h], spyFailure{err: errors.NewStorageError("transient")})
 						}
 					}
 				}
