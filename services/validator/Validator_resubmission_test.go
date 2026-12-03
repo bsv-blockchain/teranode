@@ -158,6 +158,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 						}
 
 						require.Greater(t, time.Until(deadline), bound/2)
+						require.LessOrEqual(t, time.Until(deadline), bound)
 					})
 			}
 
