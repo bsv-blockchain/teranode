@@ -1414,7 +1414,7 @@ func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
 
 			require.Len(t, positions, 2)
 
-			require.Equal(t, rowsOf(t, positions), stored)
+			require.Equal(t, rowsOf(t, append(positions, lane.CoinbasePosition(block.ID))), stored, "the records' rows and the coinbase's")
 		})
 	}
 }

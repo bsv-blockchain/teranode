@@ -155,7 +155,7 @@ func coinbaseOnlyCatchupBlock(ctx context.Context, t *testing.T, tSettings *sett
 	return block
 }
 
-// With blockvalidation_catchup_allow_quick_validation off, catch-up still finishes by quick validation
+// With blockvalidation_quick_validate_below_checkpoint off, catch-up still finishes by quick validation
 // a block whose quick validation started, since the store refuses its full validation. Without a
 // checkpoint proven in the run, the refusal is returned, and any other store error never starts it.
 func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff(t *testing.T) {
@@ -184,7 +184,7 @@ func TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOf
 
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.BlockValidation.OptimisticMining = false
-			tSettings.BlockValidation.CatchupAllowQuickValidation = false
+			tSettings.BlockValidation.QuickValidateBelowCheckpoint = false
 			tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}}
 
 			chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
