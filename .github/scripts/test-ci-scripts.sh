@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Self-test of check-test-shards.sh and merge-coverage.sh. Both exist only to fail
-# on drift, so each must pass on good input and fail on every case it targets.
+# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh and
+# mirror-ci-images.sh.
+# Each exists only to fail on drift, so each must pass on good input and fail on every case
+# it targets.
 #
 # Usage: .github/scripts/test-ci-scripts.sh (from the repository root)
 set -euo pipefail
@@ -147,5 +149,119 @@ reset_profiles
 merge_fails "no shards named" "No coverage shards named"
 reset_profiles && printf 'x.go:1.1,2.2 1 1\n' >"$m/coverage-a.out" && printf 'x.go:1.1,2.2 1 1\n' >"$m/coverage-b.out"
 merge_fails "profiles with no mode line" "coverage-a.out has no mode line" a b
+
+# check-no-docker-hub-images.sh reads `docker images`; a stub docker prints FAKE_IMAGES instead.
+mkdir -p "$tmp/fakebin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_IMAGES"\n' >"$tmp/fakebin/docker"
+chmod +x "$tmp/fakebin/docker"
+hub_case() { # <case> <want status> <docker images lines> [images on the runner before the job]
+  local got=0
+  printf '%s\n' "${4:-}" >"$tmp/before"
+  FAKE_IMAGES="$3" CI_IMAGES_BEFORE="$tmp/before" PATH="$tmp/fakebin:$PATH" \
+    bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+  report "check-no-docker-hub-images: $1" "$2" "$got"
+}
+mirrored='ghcr.io/bsv-blockchain/teranode-ci-mirror/postgres:16-alpine sha256:aa
+ghcr.io/bsv-blockchain/teranode-ci-mirror/aerospike/aerospike-server:8.1 sha256:bb'
+hub_case "only mirrored images" 0 "$mirrored"
+hub_case "no images" 0 ""
+hub_case "a registry with a port, and a dangling image" 0 $'localhost:5000/postgres:16 sha256:cc\n<none>:<none> sha256:dd'
+hub_case "an official Docker Hub image" 1 "$mirrored"$'\npostgres:16 sha256:ee'
+hub_case "a namespaced Docker Hub image" 1 "$mirrored"$'\naerospike/aerospike-server:8.1 sha256:ff'
+hub_case "an image built on the runner, which has no digest" 0 "$mirrored"$'\nteranode:latest <none>'
+hub_case "a Docker Hub image already on the runner before the job" 0 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16 sha256:ee'
+hub_case "a Docker Hub image pulled again with a new digest" 1 "$mirrored"$'\npostgres:16 sha256:ef' 'postgres:16 sha256:ee'
+hub_case "a Docker Hub image, with another image on the runner before" 1 "$mirrored"$'\npostgres:16 sha256:ee' 'postgres:16-alpine sha256:ee'
+# --record writes the starting list the check reads back, so a runner's own images pass.
+start="$mirrored"$'\npostgres:16 sha256:ee\nteranode:latest <none>'
+FAKE_IMAGES="$start" PATH="$tmp/fakebin:$PATH" bash "$root/.github/scripts/check-no-docker-hub-images.sh" --record "$tmp/recorded"
+got=0
+FAKE_IMAGES="$start" CI_IMAGES_BEFORE="$tmp/recorded" PATH="$tmp/fakebin:$PATH" \
+  bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+report "check-no-docker-hub-images: images recorded with --record before the job" 0 "$got"
+got=0
+FAKE_IMAGES="$mirrored" GITHUB_ACTIONS=true CI_IMAGES_BEFORE= PATH="$tmp/fakebin:$PATH" \
+  bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+report "check-no-docker-hub-images: in CI with no record of the starting images" 1 "$got"
+for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.com registry-1.docker.io:443 docker.io:5000; do
+  hub_case "Docker Hub named by its host $host" 1 "$mirrored"$'\n'"$host/library/postgres:16 sha256:ab"
+done
+
+# mirror-ci-images.sh drives skopeo. The stub serves "manifest of <image>" for a Docker Hub
+# source and stores what a copy writes; like skopeo, without --raw inspect prints a description
+# rather than the manifest. A copy keeps the manifest, and so its digest, only from
+# docker.io/<name>@<that manifest's digest> with --all and --preserve-digests; FAKE_CORRUPT
+# names an image whose copy comes out different, FAKE_UNREADABLE one whose source cannot be read,
+# and FAKE_LOST one whose copy cannot be read back.
+cat >"$tmp/fakebin/skopeo" <<'EOF'
+#!/usr/bin/env bash
+cmd=$1
+shift
+ref=${!#}
+stored() { local r=${1#docker://}; printf '%s/%s' "$FAKE_REGISTRY" "${r//[\/:@]/_}"; }
+case "$cmd" in
+inspect)
+  if [[ " $* " != *" --raw "* ]]; then
+    printf '{"Name": "%s", "Digest": "not the manifest"}\n' "${ref#docker://}"
+    exit 0
+  fi
+  case "$ref" in
+  docker://docker.io/*)
+    [[ -z "${FAKE_UNREADABLE:-}" || "$ref" != "docker://docker.io/$FAKE_UNREADABLE" ]] || exit 1
+    printf 'manifest of %s\n' "${ref#docker://docker.io/}"
+    ;;
+  *)
+    [[ -z "${FAKE_LOST:-}" || "$ref" != "docker://$FAKE_PREFIX/$FAKE_LOST" ]] || exit 1
+    cat "$(stored "$ref")"
+    ;;
+  esac
+  ;;
+copy)
+  image=${ref#"docker://$FAKE_PREFIX/"}
+  pinned="docker://docker.io/${image%:*}@sha256:$(printf 'manifest of %s\n' "$image" | sha256sum | cut -d' ' -f1)"
+  if [[ " $* " == *" $pinned "* && " $* " == *" --all "* && " $* " == *" --preserve-digests "* &&
+    "$image" != "${FAKE_CORRUPT:-}" ]]; then
+    printf 'manifest of %s\n' "$image" >"$(stored "$ref")"
+  else
+    printf 'one platform of %s\n' "$image" >"$(stored "$ref")"
+  fi
+  ;;
+esac
+EOF
+chmod +x "$tmp/fakebin/skopeo"
+listed=$(grep -cvE '^[[:space:]]*(#|$)' "$root/.github/ci-images.txt")
+mirror_case() { # <case> <want status> <text the output must hold> [image argument]...
+  local name="$1" want="$2" msg="$3" got=0
+  shift 3
+  rm -rf "$tmp/registry" && mkdir -p "$tmp/registry"
+  FAKE_REGISTRY="$tmp/registry" FAKE_PREFIX=mirror.test/ci PATH="$tmp/fakebin:$PATH" \
+    bash "$root/.github/scripts/mirror-ci-images.sh" mirror.test/ci "$@" >"$tmp/out" 2>&1 || got=1
+  grep -qF -- "$msg" "$tmp/out" || got="$got, but no \"$msg\" in its output"
+  report "mirror-ci-images: $name" "$want" "$got"
+}
+want_digest="sha256:$(printf 'manifest of postgres:17-alpine\n' | sha256sum | cut -d' ' -f1)"
+mirror_case "every listed image and an extra one, each with its Docker Hub digest" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
+if [ "$(grep -c ' sha256:' "$tmp/out")" = "$((listed + 1))" ]; then got=0; else got=1; fi
+report "mirror-ci-images: one digest line per listed image and per extra one" 0 "$got"
+FAKE_CORRUPT=postgres:16 mirror_case "a copy whose digest differs from Docker Hub's" 1 "mirror.test/ci/postgres:16 has digest"
+FAKE_UNREADABLE=postgres:16 mirror_case "an image Docker Hub will not serve" 1 "cannot read postgres:16 on Docker Hub"
+mirror_case "an image name with no tag" 1 "not a Docker Hub image name with a tag: postgres" postgres
+FAKE_LOST=postgres:16 mirror_case "a copy that cannot be read back" 1 "cannot read mirror.test/ci/postgres:16 after copying"
+if grep -q '^testcontainers/ryuk:' "$tmp/out"; then got=0; else got=1; fi
+report "mirror-ci-images: images after one that cannot be read back are still copied" 0 "$got"
+
+# --packages names the cleanup job's packages, and refuses an empty list: the cleanup action
+# given no package would clean this repository's own.
+printf '# a comment\npostgres:16\n\npostgres:16-alpine\naerospike/aerospike-server:8.1\n' >"$tmp/list"
+got=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh" --packages 2>/dev/null) || got="exit $?"
+if [ "$got" = "teranode-ci-mirror/aerospike/aerospike-server,teranode-ci-mirror/postgres" ]; then got=0; else got="1 ($got)"; fi
+report "mirror-ci-images: --packages names each package once" 0 "$got"
+printf '# only a comment\n\n' >"$tmp/list"
+got=0
+out=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh" --packages 2>/dev/null) || got=1
+[ -z "$out" ] || got="$got, but it printed \"$out\""
+report "mirror-ci-images: --packages on a list with no image" 1 "$got"
+CI_IMAGES_LIST="$tmp/list" mirror_case "a list with no image, and an extra image" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
+CI_IMAGES_LIST="$tmp/no-such-list" mirror_case "a list that cannot be read, with an extra image that can" 1 "cannot read $tmp/no-such-list" postgres:17-alpine
 
 exit "$fails"

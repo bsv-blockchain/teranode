@@ -50,6 +50,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/proto"
@@ -5494,6 +5495,13 @@ func (sm *SyncManager) processTXmetaBatchMessage(data []byte) error {
 		entryHeaderSize = txmetacache.WireV2MinEntrySize
 	}
 
+	// With strict lane input only the lane encoding is announced: a plain or own-only entry, or one
+	// that does not decode, is refused, counted and logged once for the message.
+	strict := sm.settings != nil && sm.settings.UtxoStore.LaneStrict()
+
+	var refused lane.TxMetaRefusals
+	defer refused.Report(sm.logger, "legacy")
+
 	// Process each entry
 	for i := uint32(0); i < entryCount; i++ {
 		if offset+entryHeaderSize > len(data) {
@@ -5537,11 +5545,32 @@ func (sm *SyncManager) processTXmetaBatchMessage(data []byte) error {
 				laneTxMetaReceived.Count(action == txmetacache.WireActionADDLane)
 			}
 
+			if strict && action != txmetacache.WireActionADDLane {
+				if action == txmetacache.WireActionADDOwn {
+					refused.Add(lane.StrictReasonOwnOnly)
+				} else {
+					refused.Add(lane.StrictReasonPlain)
+				}
+
+				continue
+			}
+
 			switch action {
 			case txmetacache.WireActionADDLane:
-				legacy, err := txmetacache.LaneMetaContent(content)
+				laneContent := txmetacache.LaneMetaContent
+				if strict {
+					laneContent = txmetacache.StrictLaneMetaContent
+				}
+
+				legacy, err := laneContent(content)
+
 				if err != nil {
-					sm.logger.Errorf("Failed to decode lane tx meta data for %s: %v", hash, err)
+					if strict {
+						refused.Add(lane.StrictReasonMalformed)
+					} else {
+						sm.logger.Errorf("Failed to decode lane tx meta data for %s: %v", hash, err)
+					}
+
 					continue
 				}
 

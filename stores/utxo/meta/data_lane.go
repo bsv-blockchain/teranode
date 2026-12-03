@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -208,6 +209,55 @@ func LaneMetaBytesView(b []byte) ([]byte, error) {
 	return b[2+lane.PositionSize : off : off], nil
 }
 
+// CheckLaneMetaBytes is LaneMetaBytesView plus the one check of NewDataFromLaneMetaBytes the view
+// leaves out, that no parent is listed twice. It compares the parent hashes in place, so it
+// allocates nothing for up to 16 parents.
+func CheckLaneMetaBytes(b []byte) error {
+	_, err := StrictLaneMetaBytesView(b)
+
+	return err
+}
+
+// StrictLaneMetaBytesView is LaneMetaBytesView that also refuses lane metadata listing a parent
+// twice, in one walk of b. It compares the parent hashes in place, allocating nothing for up to 16
+// parents.
+func StrictLaneMetaBytesView(b []byte) ([]byte, error) {
+	legacy, err := LaneMetaBytesView(b)
+	if err != nil {
+		return nil, err
+	}
+
+	parents := int(binary.LittleEndian.Uint32(b[laneMetaHeader:]))
+	hashes := b[laneMetaHeader+4 : laneMetaHeader+4+parents*chainhash.HashSize]
+
+	hashAt := func(i int) []byte { return hashes[i*chainhash.HashSize : (i+1)*chainhash.HashSize] }
+
+	if parents <= 16 {
+		for i := 1; i < parents; i++ {
+			for j := 0; j < i; j++ {
+				if bytes.Equal(hashAt(i), hashAt(j)) {
+					return nil, errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+				}
+			}
+		}
+
+		return legacy, nil
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, parents)
+
+	for i := 0; i < parents; i++ {
+		h := chainhash.Hash(hashAt(i))
+		if _, ok := seen[h]; ok {
+			return nil, errors.NewProcessingError("lane metadata lists parent %x twice", hashAt(i))
+		}
+
+		seen[h] = struct{}{}
+	}
+
+	return legacy, nil
+}
+
 // The txmeta cache form. The cache keeps MetaBytes, and at utxostore_laneMigration shadow the
 // record's own lane position after it:
 //
@@ -245,6 +295,39 @@ func CachedLanePosition(rest []byte) uint64 {
 	}
 
 	return binary.LittleEndian.Uint64(rest)
+}
+
+// CachedPositionOf returns the own lane position the txmeta cache value b carries after its
+// MetaBytes, or 0 when it carries none or does not check out (OwnCacheBytesView).
+func CachedPositionOf(b []byte) uint64 {
+	// The checks of OwnCacheBytesView, without building an error for the plain entry every cache
+	// holds with lane positions off.
+	if len(b) < metaBytesHeader+4+lane.PositionSize || b[metaBytesHeader-1]&^0b11111 != 0 {
+		return lane.None
+	}
+
+	size := uint64(len(b))
+	parents := uint64(binary.LittleEndian.Uint32(b[metaBytesHeader:]))
+	off := uint64(metaBytesHeader) + 4 + parents*32
+
+	for i := uint64(0); i < parents; i++ {
+		if off+4 > size {
+			return lane.None
+		}
+
+		off += 4 + 4*uint64(binary.LittleEndian.Uint32(b[off:]))
+	}
+
+	if off > size || size-off != lane.PositionSize {
+		return lane.None
+	}
+
+	own := binary.LittleEndian.Uint64(b[off:])
+	if !lane.Valid(own) {
+		return lane.None
+	}
+
+	return own
 }
 
 // metaBytesHeader is MetaBytes' fee (8), size (8) and flags (1), before its TxInpoints.
@@ -293,7 +376,22 @@ func OwnCacheBytesView(b []byte) ([]byte, uint64, error) {
 // MetaBytes and own position, to dst, checking the encoding, own position included, as
 // LaneMetaBytesView does.
 func AppendCacheFromLaneMetaBytes(dst, b []byte) ([]byte, error) {
-	legacy, err := LaneMetaBytesView(b)
+	return appendCacheFromLaneMetaBytes(dst, b, false)
+}
+
+// AppendCacheFromStrictLaneMetaBytes is AppendCacheFromLaneMetaBytes with the checks of
+// CheckLaneMetaBytes, in one walk of b.
+func AppendCacheFromStrictLaneMetaBytes(dst, b []byte) ([]byte, error) {
+	return appendCacheFromLaneMetaBytes(dst, b, true)
+}
+
+func appendCacheFromLaneMetaBytes(dst, b []byte, strict bool) ([]byte, error) {
+	view := LaneMetaBytesView
+	if strict {
+		view = StrictLaneMetaBytesView
+	}
+
+	legacy, err := view(b)
 	if err != nil {
 		return dst, err
 	}

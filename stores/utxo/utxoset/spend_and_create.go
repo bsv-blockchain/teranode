@@ -266,6 +266,14 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 	}
 
+	// The child's copy of its parents' lane positions from what its spends answered, when the
+	// caller brought none: the bulk paths spend parents they never read.
+	if s.laneShadow && !options.CreateOnly && options.ParentLanePositions == nil {
+		if parents := utxo.SpendLanePositions(tx, spends); parents != nil {
+			opts = append(opts[:len(opts):len(opts)], utxo.WithParentLanePositions(parents))
+		}
+	}
+
 	data, err := s.createIn(ctx, dbTx, tx, blockHeight, notedHeight, opts...)
 
 	// ErrTxExists is NOT a failure to roll back, and treating it as one is the defect this
