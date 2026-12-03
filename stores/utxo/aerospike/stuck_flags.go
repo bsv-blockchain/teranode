@@ -2,6 +2,7 @@ package aerospike
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -25,7 +26,12 @@ import (
 //
 // A create holds the transaction's creation lock record while it writes, and the clear takes the same
 // lock before it reads and judges and keeps it until the last write. A create already running makes
-// the clear refuse; one that starts later cannot take the lock until the clear is done.
+// the clear refuse; one that starts later cannot take the lock until the clear is done. The lock
+// expires with its TTL, so the clear stops writing stuckFlagLockMargin before then, and each write's
+// total timeout ends before the lock does.
+
+// stuckFlagLockMargin is how long before its creation lock expires the clear stops writing.
+var stuckFlagLockMargin = 5 * time.Second
 
 // stuckFlagMasterBins are the master bins the check reads.
 var stuckFlagMasterBins = []string{
@@ -53,6 +59,9 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	if !state.Stuck() || state.CreationLockHeld {
 		return state, nil, decide(ctx, state)
 	}
+
+	// Taken before the lock is sent, so the lock expires no earlier than this plus its TTL.
+	lockExpiry := time.Now().Add(time.Duration(calculateLockTTL(len(state.Records))) * time.Second)
 
 	lockKey, token, err := s.acquireLock(&hash, len(state.Records))
 	if err != nil {
@@ -89,7 +98,11 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			continue
 		}
 
-		if err = s.clearStuckRecord(hash, record); err != nil {
+		if time.Until(lockExpiry) < stuckFlagLockMargin {
+			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
+		}
+
+		if err = s.clearStuckRecord(hash, record, lockExpiry); err != nil {
 			return state, cleared, err
 		}
 
@@ -243,8 +256,9 @@ func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, 
 
 // clearStuckRecord clears the flags record had when read: locked is set false, as SetLocked(false)
 // leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
-// that read; a record changed or deleted since returns *utxo.StuckFlagsChangedError.
-func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord) error {
+// that read; a record changed or deleted since returns *utxo.StuckFlagsChangedError. The write gives up
+// by lockExpiry, when the creation lock may be gone.
+func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
 	if err != nil {
 		return errors.NewProcessingError("[StuckFlags][%s] record %d key", hash.String(), record.Index, err)
@@ -254,6 +268,10 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 	policy.Expiration = aerospike.TTLDontUpdate
+
+	if remaining := time.Until(lockExpiry); policy.TotalTimeout <= 0 || policy.TotalTimeout > remaining {
+		policy.TotalTimeout = remaining
+	}
 
 	ops := make([]*aerospike.Operation, 0, 2)
 	if record.Locked {

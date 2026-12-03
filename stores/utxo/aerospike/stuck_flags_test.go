@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -300,6 +301,29 @@ func TestClearStuckFlags(t *testing.T) {
 				held, err := f.store.creationLockHeld(f.hash)
 				require.NoError(t, err)
 				require.False(t, held, "the clear releases its lock")
+			},
+		},
+		{
+			// A clear that would write too close to its creation lock's expiry stops, writes nothing,
+			// and releases the lock.
+			name: "the clear stops before its creation lock expires",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				margin := stuckFlagLockMargin
+				stuckFlagLockMargin = time.Hour
+
+				defer func() { stuckFlagLockMargin = margin }()
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorContains(t, err, "the creation lock expires")
+
+				_, creating := flags(t, f, 0)
+				require.True(t, creating)
+
+				held, err := f.store.creationLockHeld(f.hash)
+				require.NoError(t, err)
+				require.False(t, held)
 			},
 		},
 		{
