@@ -261,6 +261,7 @@ got=0
 out=$(CI_IMAGES_LIST="$tmp/list" bash "$root/.github/scripts/mirror-ci-images.sh" --packages 2>/dev/null) || got=1
 [ -z "$out" ] || got="$got, but it printed \"$out\""
 report "mirror-ci-images: --packages on a list with no image" 1 "$got"
+CI_IMAGES_LIST="$tmp/list" mirror_case "a list with no image, and an extra image" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
 CI_IMAGES_LIST="$tmp/no-such-list" mirror_case "a list that cannot be read, with an extra image that can" 1 "cannot read $tmp/no-such-list" postgres:17-alpine
 
 exit "$fails"
