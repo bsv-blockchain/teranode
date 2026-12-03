@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -92,6 +94,16 @@ func TestCompareLaneMembership(t *testing.T) {
 			}()},
 			outcome:    lane.MembershipMismatch,
 			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: lua, count: 1}},
+		},
+		{
+			name: "a position two routes returned", members: 2,
+			taken: map[uint8][]uint64{3: {10}},
+			answers: map[string]utxo.MinedLaneAnswers{
+				lua:                       answersOf(map[uint8][]uint64{3: {10}}, 0, 0),
+				utxo.MinedLaneRouteNative: answersOf(map[uint8][]uint64{3: {10}}, 0, 0),
+			},
+			outcome:    lane.MembershipMismatch,
+			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: "mixed", count: 1}},
 		},
 		{
 			name: "the block's own coinbase row", members: 1,
@@ -191,6 +203,34 @@ func TestCompareLaneMembershipCapsTheLoggedPositions(t *testing.T) {
 	require.Len(t, res.mismatches, 1)
 	require.Equal(t, uint64(100), res.mismatches[0].count)
 	require.Len(t, res.mismatches[0].positions, membershipLogPositions)
+}
+
+// checkLaneMembership reports nothing for a run that made no mined write, checks a block of only its
+// coinbase, whose rows may list the coinbase, and gives a duplicate coinbase block's row its own
+// reason.
+func TestCheckLaneMembership(t *testing.T) {
+	const blockID = 12
+
+	var results []membershipResult
+
+	u := &BlockValidation{logger: ulogger.TestLogger{}, laneMembershipChecked: func(_ *model.Block, res membershipResult) { results = append(results, res) }}
+	block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}, Nonce: 91_842}, TransactionCount: 1, Height: 91_842}
+	coinbaseRow := map[uint8]*roaring64.Bitmap{lane.CoinbaseLane: roaring64.BitmapOf(blockID)}
+
+	u.checkLaneMembership(block, blockID, coinbaseRow, nil)
+	require.Empty(t, results, "no mined write, no check")
+
+	u.checkLaneMembership(block, blockID, coinbaseRow, utxo.NewMinedLanePositions())
+	require.Len(t, results, 1)
+	require.Equal(t, lane.MembershipMatch, results[0].outcome())
+	require.Equal(t, []membershipException{{reason: lane.MembershipCoinbase, route: "none", n: 1}}, results[0].exceptions)
+
+	duplicateCoinbaseBlocks[*block.Hash()] = struct{}{}
+	t.Cleanup(func() { delete(duplicateCoinbaseBlocks, *block.Hash()) })
+
+	u.checkLaneMembership(block, blockID, coinbaseRow, utxo.NewMinedLanePositions())
+	require.Len(t, results, 2)
+	require.Equal(t, []membershipException{{reason: lane.MembershipDuplicateCoinbase, route: "none", n: 1}}, results[1].exceptions)
 }
 
 // The setMined worker collects positions only at shadow, for a valid block it marks.
