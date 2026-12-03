@@ -2151,10 +2151,22 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 		return nil
 	}
 
-	withLane, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
+	// Callers hold the transaction's lock on a context that is never cancelled, so the read is
+	// bounded by the store's per-operation timeout.
+	readTimeout := v.settings.UtxoStore.DBTimeout
+	if readTimeout <= 0 {
+		readTimeout = 5 * time.Second
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	withLane, err := v.utxoStore.Get(readCtx, hash, fields.LanePosition)
 	if err != nil {
 		if !v.laneStrict() {
 			// Before strict input the position is lane metadata only, so the answer stands without it.
+			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read failed: %v", hash, err)
+
 			return nil
 		}
 

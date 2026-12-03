@@ -2,7 +2,9 @@ package validator
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -97,12 +99,15 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		lenient  bool
 		position uint64
 		getErr   error
+		stall    bool
 		wantErr  bool
 	}{
 		{name: "strict lane input, stored with a position", position: lane.Pack(4, 9)},
 		{name: "strict lane input, stored without a position", wantErr: true},
 		{name: "strict lane input, the position read fails", getErr: errors.NewStorageError("store down"), wantErr: true},
 		{name: "shadow before conversion, the position read fails", lenient: true, getErr: errors.NewStorageError("store down")},
+		{name: "strict lane input, the position read stalls", getErr: context.DeadlineExceeded, stall: true, wantErr: true},
+		{name: "shadow before conversion, the position read stalls", lenient: true, getErr: context.DeadlineExceeded, stall: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx, parent := makeTx(t)
@@ -111,8 +116,16 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 			v.settings.UtxoStore.SetLaneConversionFinished(!tc.lenient)
 
+			v.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+
+			warnings := &warningRecorder{}
+			v.logger = warnings
+
 			if tc.getErr != nil {
-				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, tc.getErr)
+				call := store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(nil, tc.getErr)
+				if tc.stall {
+					call.Run(func(args mock.Arguments) { <-args.Get(0).(context.Context).Done() })
+				}
 			} else {
 				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
 			}
@@ -127,6 +140,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.position, got.LanePosition)
+			require.Equal(t, tc.getErr != nil, warnings.count.Load() > 0, "a lenient answer after a failed position read is logged")
 		})
 	}
 
@@ -195,4 +209,14 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		require.Nil(t, got)
 		store.AssertNotCalled(t, "GetMeta", mock.Anything, mock.Anything, mock.Anything)
 	})
+}
+
+// warningRecorder is a test logger that counts warnings.
+type warningRecorder struct {
+	ulogger.TestLogger
+	count atomic.Int32
+}
+
+func (w *warningRecorder) Warnf(string, ...interface{}) {
+	w.count.Add(1)
 }
