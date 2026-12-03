@@ -607,6 +607,7 @@ func TestRefusedSpendCheckEachKeepsFinishedAnswers(t *testing.T) {
 func TestRecentStuckFlagChecks(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	recent := NewRecentStuckFlagChecks(30 * time.Second)
+	require.Equal(t, 30*time.Second, recent.Window())
 	recent.now = func() time.Time { return now }
 
 	checkOf := func(parent chainhash.Hash) bool {

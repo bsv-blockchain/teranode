@@ -474,6 +474,7 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 		v, ok := built.(*Validator)
 		require.True(t, ok)
 		require.NotNil(t, v.stuckFlagChecks)
+		require.Equal(t, 30*time.Second, v.stuckFlagChecks.Window(), "the documented 30 second window")
 	})
 }
 
