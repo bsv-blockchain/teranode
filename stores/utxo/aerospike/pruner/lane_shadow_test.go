@@ -517,6 +517,29 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	require.Equal(t, lanePageReadTimeout, readPolicy.TotalTimeout)
 	require.Zero(t, readPolicy.MaxRetries)
 	require.Equal(t, shallow+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow), "judged by the page's slot")
+
+	// A paged master today keeps leaves its pages to outlive the delete batch, so they are read after it.
+	kept := pagedMasterChunk(t, svc)
+	kept[0].Record.Bins[svc.fieldUnminedSince] = 3
+
+	plainID := chainhash.HashH([]byte("plain"))
+	plainKey, err := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&plainID, 0))
+	require.NoError(t, err)
+
+	plain := &aerospike.Result{Record: &aerospike.Record{Key: plainKey, Bins: aerospike.BinMap{
+		svc.fieldTxID: plainID.CloneBytes(), svc.fieldTotalExtraRecs: 0, fields.SpentUtxos.String(): 0,
+	}}}
+
+	calls, pageReads = nil, nil
+	shallow = laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+	keptShallow := laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow)
+
+	processed, _, err = svc.processRecordChunk(context.Background(), 1000, append(kept, plain))
+	require.NoError(t, err)
+	require.Equal(t, 1, processed)
+	require.Len(t, pageReads, 1, "one page read")
+	require.Equal(t, "read", calls[len(calls)-1], "the kept master's page is read after the delete batch: %v", calls)
+	require.Equal(t, keptShallow+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
 }
 
 // TestLaneShadowUnreadPage: a page that cannot be read leaves its master cannot_judge spender_unread.

@@ -1070,7 +1070,7 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	}
 
 	// The lane rule needs a paged parent's pages, which the batch deletes with their master.
-	lanes.readPages()
+	lanes.readPagesBeforeDelete()
 
 	// Flush all accumulated operations in one batch per chunk. Blocks on
 	// Aerospike network I/O.
