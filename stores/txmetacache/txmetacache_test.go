@@ -1456,6 +1456,12 @@ func TestTxMetaCacheClearsStuckFlagsThroughTheStore(t *testing.T) {
 
 	tests.StuckLockedFlag(t, stuckCtx, c)
 
+	cacheClearer, ok := c.(utxo.StuckFlagClearer)
+	require.True(t, ok)
+
+	_, err = cacheClearer.ReadStuckFlags(ctx, chainhash.Hash{0xee})
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "the wrapped store's error is passed on")
+
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
 

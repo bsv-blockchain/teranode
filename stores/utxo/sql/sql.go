@@ -163,6 +163,9 @@ type Store struct {
 	// before the Spend call that hands the batch to the batcher goroutine, so
 	// that hand-off orders it before the read.
 	afterSpendSelect func()
+	// stuckFlagReadHook, when set, runs at the end of each stuck-flag read. It is nil outside tests,
+	// which use it to write between the clear's read and its decision.
+	stuckFlagReadHook func()
 	// conflictingIndexCancel and conflictingIndexDone stop and await the
 	// background px_transactions_conflicting build (Postgres only).
 	conflictingIndexCancel context.CancelFunc

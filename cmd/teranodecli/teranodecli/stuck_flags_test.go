@@ -4,21 +4,80 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"io"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+// failingChecker fails every main-chain question.
+type failingChecker struct{}
+
+func (failingChecker) CheckBlockIsInCurrentChain(context.Context, []uint32) (bool, error) {
+	return false, errors.NewServiceError("chain down")
+}
+
+// tipFailingChain fails to read the chain tip; tipFailingStore fails to take it.
+type tipFailingChain struct{ blockchain.ClientI }
+
+func (tipFailingChain) GetBestHeightAndTime(context.Context) (uint32, uint32, error) {
+	return 0, 0, errors.NewServiceError("chain down")
+}
+
+type tipFailingStore struct{ utxostore.Store }
+
+func (tipFailingStore) SetBlockState(uint32, uint32) error {
+	return errors.NewStorageError("store down")
+}
+
+// failingSubtrees fails to open any subtree file.
+type failingSubtrees struct{ blob.Store }
+
+func (failingSubtrees) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	return nil, errors.NewProcessingError("disk gone")
+}
+
+// stuckFlagsCounted sums teranode_utxo_stuck_flags_total for one caller.
+func stuckFlagsCounted(t *testing.T, caller string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var total float64
+
+	for _, family := range families {
+		if family.GetName() != "teranode_utxo_stuck_flags_total" {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "caller" && label.GetValue() == caller {
+					total += metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return total
+}
 
 // stuckFlagsCLIChain puts block 5 on the main chain and nothing else.
 type stuckFlagsCLIChain struct{}
@@ -67,8 +126,11 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 	judge := utxostore.BlockIDJudge{Chain: stuckFlagsCLIChain{}}
 	txIDs := []chainhash.Hash{mined, unmined, clean, absent}
 
+	counted := stuckFlagsCounted(t, "cli")
+
 	var out bytes.Buffer
 	require.Error(t, clearStuckFlags(ctx, store, judge, txIDs, true, &out))
+	require.Greater(t, stuckFlagsCounted(t, "cli"), counted, "the command counts under caller cli")
 	require.Contains(t, out.String(), "WOULD     "+mined.String()+": would clear locked on the master\n")
 	require.Contains(t, out.String(), "REFUSED   "+unmined.String()+": not_mined (still set: locked on the master)\n")
 	require.Contains(t, out.String(), "REFUSED   "+absent.String()+": not_found\n")
@@ -93,6 +155,22 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 
 	out.Reset()
 	require.NoError(t, clearStuckFlags(ctx, store, judge, []chainhash.Hash{mined, clean}, false, &out), "nothing refused is success")
+
+	// A check that fails is printed and counted, and the run goes on to the next transaction.
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{mined}, true))
+
+	out.Reset()
+	err = clearStuckFlags(ctx, store, utxostore.BlockIDJudge{Chain: failingChecker{}}, []chainhash.Hash{mined, mined}, false, &out)
+	require.ErrorContains(t, err, "0 transaction(s) not cleared, 2 failed")
+	require.Equal(t, 2, bytes.Count(out.Bytes(), []byte("ERROR     "+mined.String())))
+	require.Contains(t, out.String(), "2 transaction(s): 0 cleared, 0 would clear, 0 refused, 2 failed, 0 with no flag")
+
+	// A cancelled run stops at the transaction it was on.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	err = clearStuckFlags(cancelled, store, judge, []chainhash.Hash{mined, unmined}, false, &out)
+	require.ErrorContains(t, err, "stopped at "+mined.String())
 }
 
 // A refused clear that had already written a page says so, and what is still set.
@@ -116,6 +194,16 @@ func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
 		err := clearStuckFlagsExecute(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), f, &bytes.Buffer{})(nil)
 		require.ErrorContains(t, err, "exactly one of --tx and --block")
 	}
+
+	for _, args := range [][]string{{"-tx", "aa"}, {"-block", "bb"}} {
+		fs := flag.NewFlagSet(clearStuckFlagsCommand, flag.ContinueOnError)
+		f := registerClearStuckFlagsFlags(fs)
+		require.NoError(t, fs.Parse(args))
+		require.NoError(t, f.validate(), args)
+	}
+
+	require.NotEmpty(t, commandHelp[clearStuckFlagsCommand])
+	require.Equal(t, clearStuckFlagsLongHelp, commandLongHelp[clearStuckFlagsCommand])
 }
 
 // --block lists the coinbase and every subtree's transactions, and at off the clear judges them
@@ -173,6 +261,58 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
 
+	// The command's run: --check-only clears nothing, and its judge gives the store the chain's tip.
+	checkOnly := true
+	blockTarget := &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag, checkOnly: &checkOnly}
+	openSubtrees := func() (blob.Store, error) { return h.subtrees, nil }
+
+	var runOut bytes.Buffer
+	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, blockTarget, chain, h.utxo, openSubtrees, &runOut))
+	require.Contains(t, runOut.String(), "3 transaction(s): 0 cleared, 2 would clear, 0 refused, 0 failed, 1 with no flag")
+	require.Equal(t, tip, h.utxo.GetBlockHeight())
+
+	badTx := "zz"
+	require.ErrorContains(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &badTx, block: &noTx, checkOnly: &checkOnly}, chain, h.utxo, openSubtrees, &runOut), "--tx is not a transaction id")
+	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
+
+	// At rows the judge waits for the lane index's first load, and a run that cannot load it stops.
+	rowsSettings := test.CreateBaseTestSettings(t)
+	rowsSettings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+
+	rowsCtx, stopRows := context.WithCancel(h.ctx)
+	defer stopRows()
+
+	rows, err := clearStuckFlagsJudge(rowsCtx, ulogger.TestLogger{}, rowsSettings, chain)
+	require.NoError(t, err)
+	require.Equal(t, utxostore.StuckFlagBasisRows, rows.Basis())
+
+	_, reason, err := rows.MinedOnMainChain(h.ctx, &utxostore.StuckFlagState{LanePosition: 1})
+	require.NoError(t, err)
+	require.NotEqual(t, utxostore.StuckFlagNotReady, reason, "judged from a loaded lane index")
+
+	cancelled, cancel := context.WithCancel(h.ctx)
+	cancel()
+
+	stopped := make(chan error, 1)
+
+	go func() {
+		stopped <- runClearStuckFlags(cancelled, ulogger.TestLogger{}, rowsSettings, blockTarget, chain, h.utxo, openSubtrees, io.Discard)
+	}()
+
+	select {
+	case err = <-stopped:
+		require.ErrorContains(t, err, "the lane index did not load")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait for the lane index ignores its deadline")
+	}
+
+	// The tip the judge gives the store must be read and taken, or the judgement fails.
+	_, _, err = chainTipJudge{StuckFlagJudge: basis, chain: tipFailingChain{chain}, store: h.utxo}.MinedOnMainChain(h.ctx, &utxostore.StuckFlagState{})
+	require.ErrorContains(t, err, "failed to read the chain tip")
+
+	_, _, err = chainTipJudge{StuckFlagJudge: basis, chain: chain, store: tipFailingStore{h.utxo}}.MinedOnMainChain(h.ctx, &utxostore.StuckFlagState{})
+	require.ErrorContains(t, err, "failed to set the UTXO store's chain tip")
+
 	// A block lands after the first clear's judgement; the second clear counts from it.
 	var heights []uint32
 
@@ -220,6 +360,9 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 
 	_, err = blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42})
 	require.ErrorContains(t, err, "failed to read block")
+
+	_, err = blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash())
+	require.ErrorContains(t, err, "failed to open subtree")
 }
 
 // --tx and --block are parsed before anything is opened, and the subtree store only for --block.

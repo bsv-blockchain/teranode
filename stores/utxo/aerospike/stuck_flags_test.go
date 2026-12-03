@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +30,13 @@ func (c stuckChain) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uin
 	}
 
 	return false, nil
+}
+
+// stuckRows is the lane index the rows judgement reads: the positions mined on the main chain.
+type stuckRows map[uint64]bool
+
+func (r stuckRows) MinedOnMainChain(pos uint64) (bool, string) {
+	return r[pos], utxo.StuckFlagNotMined
 }
 
 // hookJudge judges with inner and runs once after the first judgement, between it and the clear.
@@ -189,6 +197,10 @@ func TestClearStuckFlags(t *testing.T) {
 
 				lockKey, token, err := f.store.acquireLock(&f.hash, 3)
 				require.NoError(t, err)
+
+				readOnly, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test", CheckOnly: true})
+				require.NoError(t, err)
+				require.Equal(t, utxo.StuckFlagCreationLockHeld, readOnly.Refusal, "a check-only run reads the lock too")
 
 				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
 				require.Equal(t, utxo.StuckFlagCreationLockHeld, res.Refusal)
@@ -402,6 +414,170 @@ func TestClearStuckFlags(t *testing.T) {
 					_, createErr := f.store.Create(f.ctx, single, createdAt, utxo.WithLocked(true))
 					require.NoError(t, createErr)
 					require.Equal(t, uint32(1), generation(), "pre-condition: the same generation as the record judged")
+				}}
+
+				res, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, judge, singleHash, utxo.StuckFlagOptions{Caller: "test"})
+				require.NoError(t, err)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+
+				meta, err := f.store.Get(f.ctx, &singleHash, fields.Locked)
+				require.NoError(t, err)
+				require.True(t, meta.Locked)
+			},
+		},
+		{
+			// A create that takes the creation lock after the first read, before the clear's own lock,
+			// makes the clear refuse as held; nothing is written.
+			name: "a create that takes the creation lock first refuses the clear",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				f.store.lockPutFn = func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+					require.NoError(t, f.client.PutBins(policy, key, bins...), "the create takes the lock")
+
+					return f.client.PutBins(policy, key, bins...)
+				}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, utxo.StuckFlagCreationLockHeld, res.Refusal)
+				require.Empty(t, res.Cleared)
+
+				_, creating := flags(t, f, 0)
+				require.True(t, creating)
+			},
+		},
+		{
+			name: "a transaction the store does not hold is not found",
+			run: func(t *testing.T, f *fixture) {
+				res, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, chainhash.Hash{0xee}, utxo.StuckFlagOptions{Caller: "test"})
+				require.NoError(t, err)
+				require.Equal(t, utxo.StuckFlagNotFound, res.Refusal)
+			},
+		},
+		{
+			// A page deleted between the read and its write is not written back: the write fails as
+			// changed, and the fresh read reports the page missing.
+			name: "a record deleted between the check and the clear is not written again",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				deleted := false
+
+				f.store.stuckFlagOperateFn = func(policy *aerospike.WritePolicy, key *aerospike.Key, ops ...*aerospike.Operation) (*aerospike.Record, aerospike.Error) {
+					if !deleted {
+						deleted = true
+
+						_, err := f.client.Delete(nil, key)
+						require.NoError(t, err)
+					}
+
+					return f.client.Operate(policy, key, ops...)
+				}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Empty(t, res.Refusal)
+				require.Empty(t, res.Cleared)
+				require.Equal(t, []string{utxo.StuckFlagMissingPage}, res.Warnings)
+
+				_, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, 1))
+				require.True(t, err.Matches(types.KEY_NOT_FOUND_ERROR), "the deleted page stays deleted")
+			},
+		},
+		{
+			name: "a write the server fails is an error, not a change",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Locked.String(), true)
+
+				f.store.stuckFlagOperateFn = func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Operation) (*aerospike.Record, aerospike.Error) {
+					return nil, aerospike.ErrTimeout
+				}
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorIs(t, err, errors.ErrStorageError)
+			},
+		},
+		{
+			// The lock the clear holds lasts as long as its stop rule assumes: the TTL for all three
+			// records, not for none.
+			name: "the clear's creation lock lasts for every record",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Locked.String(), true)
+
+				lockKey, err := aerospike.NewKey(f.store.namespace, f.store.setName, calculateLockKey(&f.hash))
+				require.NoError(t, err)
+
+				var ttl uint32
+
+				f.store.stuckFlagOperateFn = func(policy *aerospike.WritePolicy, key *aerospike.Key, ops ...*aerospike.Operation) (*aerospike.Record, aerospike.Error) {
+					header, getErr := f.client.GetHeader(nil, lockKey)
+					require.NoError(t, getErr)
+
+					ttl = header.Expiration
+
+					return f.client.Operate(policy, key, ops...)
+				}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
+				require.GreaterOrEqual(t, ttl, calculateLockTTL(3)-2)
+			},
+		},
+		{
+			// Only a creating master needs the page count; a locked one without it is cleared.
+			name: "a locked master without a page count is cleared",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Locked.String(), true)
+				setFlag(t, f, 0, fields.TotalExtraRecs.String(), nil)
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
+			},
+		},
+		{
+			// Raw data is missing only when the blob store has neither file.
+			name: "raw data in either file is not missing",
+			run: func(t *testing.T, f *fixture) {
+				fileTypes := []fileformat.FileType{fileformat.FileTypeTx, fileformat.FileTypeOutputs}
+
+				for _, kept := range fileTypes {
+					for _, fileType := range fileTypes {
+						_ = f.store.externalStore.Del(f.ctx, f.hash[:], fileType)
+					}
+
+					require.NoError(t, f.store.externalStore.Set(f.ctx, f.hash[:], kept, []byte{0x01}))
+
+					res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+					require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData, kept)
+				}
+			},
+		},
+		{
+			// At rows, the judgement reads the lane position. Deleted and created again at another
+			// position, unmined there, the record keeps its lock though its generation is the same.
+			name: "a transaction re-created at another lane position keeps its lock",
+			run: func(t *testing.T, f *fixture) {
+				single := txWithOutputs(t, 2)
+				singleHash := *single.TxIDChainHash()
+
+				masterKey, keyErr := aerospike.NewKey(f.store.namespace, f.store.setName, uaerospike.CalculateKeySourceInternal(&singleHash, 0))
+				require.NoError(t, keyErr)
+
+				createAt := func(position int) uint32 {
+					_, createErr := f.store.Create(f.ctx, single, createdAt, utxo.WithLocked(true))
+					require.NoError(t, createErr)
+					require.NoError(t, f.client.PutBins(nil, masterKey, aerospike.NewBin(fields.LanePosition.String(), position)))
+
+					header, getErr := f.client.GetHeader(nil, masterKey)
+					require.NoError(t, getErr)
+
+					return header.Generation
+				}
+
+				generation := createAt(1001)
+
+				judge := &hookJudge{inner: utxo.RowJudge{Rows: stuckRows{lane.FromSigned(1001): true}}, after: func() {
+					require.NoError(t, f.store.Delete(f.ctx, &singleHash))
+					require.Equal(t, generation, createAt(2002), "pre-condition: the same generation as the record judged")
 				}}
 
 				res, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, judge, singleHash, utxo.StuckFlagOptions{Caller: "test"})

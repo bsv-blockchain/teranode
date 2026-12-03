@@ -69,6 +69,15 @@ type clearStuckFlagsFlags struct {
 	checkOnly *bool
 }
 
+// validate refuses a command line without exactly one of --tx and --block.
+func (f *clearStuckFlagsFlags) validate() error {
+	if (*f.tx == "") == (*f.block == "") {
+		return errors.NewInvalidArgumentError("give exactly one of --tx and --block")
+	}
+
+	return nil
+}
+
 func registerClearStuckFlagsFlags(fs *flag.FlagSet) *clearStuckFlagsFlags {
 	return &clearStuckFlagsFlags{
 		tx:        fs.String("tx", "", "Transaction id to check and clear"),
@@ -116,8 +125,8 @@ func setStoreChainTip(ctx context.Context, chain blockchain.ClientI, store utxos
 // clearStuckFlagsExecute opens the blockchain client and the UTXO store and runs the command.
 func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings, f *clearStuckFlagsFlags, out io.Writer) func(args []string) error {
 	return func(args []string) error {
-		if (*f.tx == "") == (*f.block == "") {
-			return errors.NewInvalidArgumentError("give exactly one of --tx and --block")
+		if err := f.validate(); err != nil {
+			return err
 		}
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -140,22 +149,27 @@ func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			_ = store.Close(closeCtx)
 		}()
 
-		judge, err := clearStuckFlagsJudge(ctx, logger, tSettings, chain)
-		if err != nil {
-			return err
-		}
-
-		judge = chainTipJudge{StuckFlagJudge: judge, chain: chain, store: store}
-
-		txIDs, err := clearStuckFlagsTargets(ctx, f, chain, func() (blob.Store, error) {
+		return runClearStuckFlags(ctx, logger, tSettings, f, chain, store, func() (blob.Store, error) {
 			return rewindblockchain.NewSubtreeStore(logger, tSettings)
-		})
-		if err != nil {
-			return err
-		}
-
-		return clearStuckFlags(ctx, store, judge, txIDs, *f.checkOnly, out)
+		}, out)
 	}
+}
+
+// runClearStuckFlags runs the command over an open blockchain client and UTXO store.
+func runClearStuckFlags(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, f *clearStuckFlagsFlags, chain blockchain.ClientI, store utxostore.Store, openSubtrees func() (blob.Store, error), out io.Writer) error {
+	judge, err := clearStuckFlagsJudge(ctx, logger, tSettings, chain)
+	if err != nil {
+		return err
+	}
+
+	judge = chainTipJudge{StuckFlagJudge: judge, chain: chain, store: store}
+
+	txIDs, err := clearStuckFlagsTargets(ctx, f, chain, openSubtrees)
+	if err != nil {
+		return err
+	}
+
+	return clearStuckFlags(ctx, store, judge, txIDs, *f.checkOnly, out)
 }
 
 // clearStuckFlagsTargets lists the transactions to check: the one --tx names, or every transaction of

@@ -119,6 +119,13 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		}}
 	}
 
+	noRawData := func() *StuckFlagState {
+		s := stuck()
+		s.RawDataMissing = true
+
+		return s
+	}
+
 	cases := []struct {
 		name        string
 		store       *fakeStuckStore
@@ -130,9 +137,15 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		wantClears  int
 		wantOutcome string
 		wantReason  string
+		// wantWarnings are the result's warnings; each is counted once when the check clears or refuses.
+		wantWarnings []string
 	}{
 		{name: "mined: cleared", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
 		{name: "not mined: refused", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
+		{name: "the judge's own reason is the refusal", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotReady}, wantRefusal: StuckFlagNotReady, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotReady},
+		{name: "raw data missing: cleared with a warning", store: &fakeStuckStore{state: noRawData()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs, wantWarnings: []string{StuckFlagMissingRawData}},
+		{name: "raw data missing: refused with a warning", store: &fakeStuckStore{state: noRawData()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantWarnings: []string{StuckFlagMissingRawData}},
+		{name: "raw data missing: changed every time keeps the warning", store: &fakeStuckStore{state: noRawData(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged, wantWarnings: []string{StuckFlagMissingRawData}},
 		{name: "creation lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.CreationLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagCreationLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagCreationLockHeld},
 		{name: "conflict lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.ConflictLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagConflictLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagConflictLockHeld},
 		{name: "check only: would clear, nothing written", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, checkOnly: true, wantRefusal: StuckFlagCheckOnly, wantOutcome: stuckFlagOutcomeWouldClear, wantReason: StuckFlagCheckOnly},
@@ -155,6 +168,10 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 				before = testutil.ToFloat64(prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagLocked, "master", caller, tc.wantReason))
 			}
 
+			pageCreating := prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagCreating, "page", caller, tc.wantReason)
+			notFound := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeRefused, "none", "master", caller, StuckFlagNotFound)
+			rawDataWarning := prometheusStuckWarning.WithLabelValues(StuckFlagMissingRawData, caller)
+
 			res, err := CheckAndClearStuckFlags(ctx, tc.store, tc.judge, hash, StuckFlagOptions{Caller: caller, CheckOnly: tc.checkOnly})
 			if tc.wantErr {
 				require.Error(t, err)
@@ -164,6 +181,15 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.wantRefusal, res.Refusal)
+			require.Equal(t, tc.wantWarnings, res.Warnings)
+
+			if tc.wantRefusal == StuckFlagNotFound {
+				require.InDelta(t, 1, testutil.ToFloat64(notFound), 0, "a missing master counts once under flag none")
+			}
+
+			if tc.wantWarnings != nil && tc.wantRefusal != StuckFlagChanged {
+				require.InDelta(t, 1, testutil.ToFloat64(rawDataWarning), 0)
+			}
 
 			var cleared []uint32
 			for _, r := range res.Cleared {
@@ -182,6 +208,7 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 			if tc.wantOutcome != "" {
 				after := testutil.ToFloat64(prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagLocked, "master", caller, tc.wantReason))
 				require.InDelta(t, 1, after-before, 0, "the master's locked flag is counted once")
+				require.Positive(t, testutil.ToFloat64(pageCreating), "page 1's creating flag is counted as a page's")
 			}
 		})
 	}

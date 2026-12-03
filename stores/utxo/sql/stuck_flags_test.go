@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -33,6 +35,7 @@ func TestStuckLockedFlag(t *testing.T) {
 			tests.StuckLockedFlag(t, ctx, store)
 			tests.StuckLockedFlagByLaneRow(t, ctx, store)
 			clearIsTheStoresUnlock(t, ctx, store)
+			clearJudgesUnderTheRowLock(t, ctx, store)
 		})
 	}
 }
@@ -54,6 +57,13 @@ func newFileSQLiteStore(t *testing.T) (*Store, context.Context) {
 	require.NoError(t, err)
 
 	return store, ctx
+}
+
+// rowsWithoutNone is a lane index on which every position but lane.None is mined.
+type rowsWithoutNone struct{}
+
+func (rowsWithoutNone) MinedOnMainChain(pos uint64) (bool, string) {
+	return pos != lane.None, utxo.StuckFlagNoPosition
 }
 
 // onChain puts every block on the main chain.
@@ -121,4 +131,79 @@ func clearIsTheStoresUnlock(t *testing.T, ctx context.Context, store *Store) {
 
 	cleared, _ := row()
 	require.Equal(t, deleteAt, cleared)
+
+	// A row with no lane position is judged as having none, not as position 0.
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	res, err = utxo.CheckAndClearStuckFlags(ctx, store, utxo.RowJudge{Rows: rowsWithoutNone{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.Equal(t, utxo.StuckFlagNoPosition, res.Refusal)
+
+	res, err = utxo.CheckAndClearStuckFlags(ctx, store, utxo.BlockIDJudge{Chain: onChain{}}, chainhash.Hash{0x5e}, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.Equal(t, utxo.StuckFlagNotFound, res.Refusal)
+}
+
+// clearJudgesUnderTheRowLock: a conflict resolution that unlocks the row and takes it again while the
+// clear reads it waits for the clear, so its lock lands after the clear and stays. Postgres only: on
+// SQLite the clear holds the database's write lock and a second writer fails instead of waiting.
+func clearJudgesUnderTheRowLock(t *testing.T, ctx context.Context, store *Store) {
+	t.Helper()
+
+	if store.engine != "postgres" {
+		return
+	}
+
+	parent := newTwoOutputParent(t, 0x5d)
+	hash := *parent.TxIDChainHash()
+	owner := chainhash.Hash{0x77}
+
+	_, err := store.Create(ctx, parent, 1000)
+	require.NoError(t, err)
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: 3, BlockHeight: 1000, OnLongestChain: true})
+	require.NoError(t, err)
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	resolved := make(chan error, 1)
+	finished := make(chan struct{})
+
+	var once sync.Once
+
+	store.stuckFlagReadHook = func() {
+		once.Do(func() {
+			go func() {
+				defer close(finished)
+
+				if unlockErr := store.SetLocked(ctx, []chainhash.Hash{hash}, false); unlockErr != nil {
+					resolved <- unlockErr
+
+					return
+				}
+
+				resolved <- store.SetConflictLocks(ctx, owner, []chainhash.Hash{hash}, true)
+			}()
+
+			select {
+			case <-finished:
+			case <-time.After(500 * time.Millisecond):
+			}
+		})
+	}
+
+	defer func() { store.stuckFlagReadHook = nil }()
+
+	res, err := utxo.CheckAndClearStuckFlags(ctx, store, utxo.BlockIDJudge{Chain: onChain{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.Len(t, res.Cleared, 1)
+	require.NoError(t, <-resolved)
+
+	var (
+		locked  bool
+		ownedBy []byte
+	)
+
+	require.NoError(t, store.db.QueryRowContext(ctx, "SELECT locked, conflict_owner FROM transactions WHERE hash = $1", hash[:]).Scan(&locked, &ownedBy))
+	require.True(t, locked, "the resolution's lock stays")
+	require.Equal(t, owner[:], ownedBy)
 }

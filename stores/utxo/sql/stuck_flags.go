@@ -68,7 +68,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		return state, nil, nil
 	}
 
-	if _, err = txn.ExecContext(ctx, "UPDATE transactions SET conflict_owner = NULL, locked = false WHERE id = $1", id); err != nil {
+	if _, err = txn.ExecContext(ctx, "UPDATE transactions SET locked = false WHERE id = $1", id); err != nil {
 		return state, nil, errors.NewStorageError("[StuckFlags][%s] clearing locked", hash.String(), err)
 	}
 
@@ -103,7 +103,7 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 		return nil, 0, errors.NewStorageError("[StuckFlags][%s] reading the transaction row", hash.String(), err)
 	}
 
-	rows, err := q.QueryContext(ctx, "SELECT block_id FROM block_ids WHERE transaction_id = $1 ORDER BY block_id", id)
+	rows, err := q.QueryContext(ctx, "SELECT block_id FROM block_ids WHERE transaction_id = $1", id)
 	if err != nil {
 		return nil, 0, errors.NewStorageError(stuckFlagBlockListErr, hash.String(), err)
 	}
@@ -134,12 +134,17 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 		Records:      []utxo.StuckFlagRecord{{Index: 0, Locked: locked}},
 		BlockIDs:     blockIDs,
 		LanePosition: lane.None,
-		// A lock a conflict resolution owns (SetConflictLocks) may still be guarding its work.
-		ConflictLockHeld: locked && conflictOwned,
+		// A lock a conflict resolution owns (SetConflictLocks) may still be guarding its work. The
+		// store's other writers of locked clear the owner, so an owner means the lock is the resolution's.
+		ConflictLockHeld: conflictOwned,
 	}
 
 	if position.Valid {
 		state.LanePosition = lane.FromSigned(position.Int64)
+	}
+
+	if s.stuckFlagReadHook != nil {
+		s.stuckFlagReadHook()
 	}
 
 	return state, id, nil
