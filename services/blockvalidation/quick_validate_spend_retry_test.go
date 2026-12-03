@@ -42,6 +42,8 @@ type spendRetrySpyStore struct {
 	// multiErrs is how many list calls fail whole, with a storage error, before one runs.
 	multiErrs  int
 	spendCalls atomic.Int64
+	// expiredCalls counts spend calls made with a context already done.
+	expiredCalls atomic.Int64
 }
 
 // SpendAndCreateMulti runs the list one transaction at a time through this store's
@@ -71,6 +73,9 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	}
 
 	s.spendCalls.Add(1)
+	if ctx.Err() != nil {
+		s.expiredCalls.Add(1)
+	}
 	h := *tx.TxIDChainHash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -267,6 +272,8 @@ type stuckSpyStore struct {
 	touched int
 	reads   int
 	clears  int
+	// clearDelay is how long a clear takes.
+	clearDelay time.Duration
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
@@ -278,6 +285,7 @@ func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.S
 
 func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	s.touched++
+	time.Sleep(s.clearDelay)
 
 	if err := decide(ctx, s.state); err != nil {
 		return s.state, nil, err
@@ -370,6 +378,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		sharedParent bool
 		// minedFrom, when set, makes the judge answer not mined until its minedFrom-th call.
 		minedFrom int
+		// slowClear makes the clear outlast the store-call bound.
+		slowClear bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -397,6 +407,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			skipSites: map[string]bool{"applyOneByOne": true}},
 		{name: "shadow: a parent refused on two passes is counted once", step: settings.LaneMigrationShadow, mined: true, refusals: 2, withStorageErr: true, wantErr: true, wantTouched: 1, wantReads: 1,
 			skipSites: map[string]bool{"applyOneByOne": true, "spendBatchWithRetry": true}},
+		{name: "lanes: a slow clear leaves the retry a store-call bound of its own", step: settings.LaneMigrationLanes, mined: true, refusals: 1, slowClear: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
@@ -421,6 +432,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				u.utxoStore = store
 				u.settings.UtxoStore.LaneMigration = tc.step
 				u.stuckFlagJudge = blockJudge(tc.mined)
+				if tc.slowClear {
+					u.settings.UtxoStore.SpendWaitTimeout, u.settings.UtxoStore.SpendRollbackTimeout = 30*time.Millisecond, 0
+					store.clearDelay = 60 * time.Millisecond
+				}
+
 				if tc.minedFrom > 0 {
 					u.stuckFlagJudge = &laterJudge{minedFrom: tc.minedFrom}
 				}
@@ -497,6 +513,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 				}
 
 				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
+				require.Zero(t, spy.expiredCalls.Load(), "spend calls made with an expired context")
 				require.Equal(t, wantTouched*tc.wantReads, store.reads, "check-only reads")
 				require.Equal(t, tc.wantClears, store.clears, "clears")
 			})

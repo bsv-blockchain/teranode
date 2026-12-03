@@ -3027,16 +3027,21 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	limit := u.settings.UtxoStore.SpendBatcherSize * u.settings.UtxoStore.SpendBatcherConcurrency * 2
 
 	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(ctx context.Context, item txApply) error {
-		spend := func() ([]*utxo.Spend, error) {
-			_, spends, err := u.utxoStore.SpendAndCreate(ctx, item.tx, block.Height, utxo.WithSpendOnly(),
+		spend := func(callCtx context.Context) ([]*utxo.Spend, error) {
+			_, spends, err := u.utxoStore.SpendAndCreate(callCtx, item.tx, block.Height, utxo.WithSpendOnly(),
 				utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly))
 
 			return spends, err
 		}
 
-		spends, err := spend()
+		spends, err := spend(ctx)
 		if err != nil && u.retryAfterStuckFlags(ctx, spends) {
-			_, err = spend()
+			// The retry gets a store-call bound of its own, since the first spend and the check
+			// may have used up the one ctx carries.
+			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.detachedStoreCallBound())
+			defer cancel()
+
+			_, err = spend(retryCtx)
 		}
 
 		if err != nil {
