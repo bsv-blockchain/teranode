@@ -216,7 +216,6 @@ func TestStuckLockClearRejudgesARecreatedTransaction(t *testing.T) {
 	s.stuckFlagReadHook = func() {
 		once.Do(func() {
 			require.NoError(t, s.Delete(ctx, &hash))
-			time.Sleep(2 * time.Millisecond) // a new created_at, which is in milliseconds
 
 			_, createErr := s.Create(ctx, tx, 99, utxo.WithLocked(true))
 			require.NoError(t, createErr)
