@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -842,7 +843,7 @@ func TestMinedWriteReturnsLanePositionOnAerospike(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.Aerospike.EnableSetMinedFilterExpressions = route == utxo.MinedLaneRouteExpression
 
-			_, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
 			t.Cleanup(deferFn)
 
 			if route == utxo.MinedLaneRouteLua && store.UsesNativeOps() {
@@ -879,6 +880,45 @@ func TestMinedWriteReturnsLanePositionOnAerospike(t *testing.T) {
 					l, within := lane.Unpack(p)
 					require.True(t, a.Lanes[l] != nil && a.Lanes[l].Contains(within), "%s: position %#x answered", attempt, p)
 				}
+			}
+
+			if route != utxo.MinedLaneRouteExpression {
+				return
+			}
+
+			// A repeat whose read of the filtered records fails, whole or for one record, counts
+			// them as unanswered and still marks them.
+			for _, c := range []struct {
+				name                  string
+				fail                  func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error
+				positions, unanswered uint64
+			}{
+				{"the read fails", func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork }, 0, 3},
+				{"one record's read fails", func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					err := client.BatchOperate(policy, records)
+					records[0].BatchRec().Err = aerospike.ErrNetwork
+
+					return err
+				}, 1, 1},
+			} {
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					if read, isRead := records[0].(*aerospike.BatchRead); isRead && slices.Equal(read.BinNames, []string{fields.LanePosition.String()}) {
+						return c.fail(policy, records)
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+
+				collected := utxo.NewMinedLanePositions()
+
+				_, err = store.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 101, OnLongestChain: true, LanePositions: collected})
+				store.SetBatchOperateFn(nil)
+				require.NoError(t, err, c.name)
+
+				a := collected.Routes()[route]
+				require.Equal(t, c.positions, a.Positions, c.name)
+				require.Equal(t, c.unanswered, a.Unanswered, c.name)
+				require.Equal(t, 3-c.positions-c.unanswered, a.NoPosition, c.name)
 			}
 		})
 	}

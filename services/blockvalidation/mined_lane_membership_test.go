@@ -89,11 +89,12 @@ func TestCompareLaneMembership(t *testing.T) {
 			answers: map[string]utxo.MinedLaneAnswers{lua: func() utxo.MinedLaneAnswers {
 				a := answersOf(map[uint8][]uint64{3: {10, 11}}, 0, 0)
 				a.LaneCounts[3], a.Positions = 3, 3
+				a.Shared = map[uint8]*roaring64.Bitmap{3: roaring64.BitmapOf(11)}
 
 				return a
 			}()},
 			outcome:    lane.MembershipMismatch,
-			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: lua, count: 1}},
+			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: lua, count: 1, positions: []uint64{11}}},
 		},
 		{
 			name: "a position two routes returned", members: 2,
@@ -103,7 +104,7 @@ func TestCompareLaneMembership(t *testing.T) {
 				utxo.MinedLaneRouteNative: answersOf(map[uint8][]uint64{3: {10}}, 0, 0),
 			},
 			outcome:    lane.MembershipMismatch,
-			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: "mixed", count: 1}},
+			mismatches: []membershipMismatch{{kind: lane.MembershipShared, lane: 3, route: "mixed", count: 1, positions: []uint64{10}}},
 		},
 		{
 			name: "the block's own coinbase row", members: 1,
@@ -169,12 +170,14 @@ func TestCompareLaneMembership(t *testing.T) {
 			mismatches: []membershipMismatch{{kind: lane.MembershipOver, lane: 3, route: "mixed", count: 1, positions: []uint64{12}}},
 		},
 		{
-			name: "no member answered", members: 1,
-			taken:      map[uint8][]uint64{3: {10}},
-			answers:    map[string]utxo.MinedLaneAnswers{},
-			outcome:    lane.MembershipMismatch,
-			mismatches: []membershipMismatch{{kind: lane.MembershipOver, lane: 3, route: "none", count: 1, positions: []uint64{10}}},
-			exceptions: []membershipException{{reason: lane.MembershipNoRecord, route: "none", n: 1}},
+			name: "a store that reports no positions leaves the block partial", members: 1,
+			taken:   map[uint8][]uint64{3: {10}},
+			answers: map[string]utxo.MinedLaneAnswers{},
+			outcome: lane.MembershipPartial,
+			exceptions: []membershipException{
+				{reason: lane.MembershipUnanswered, route: "none", n: 1},
+				{reason: lane.MembershipUnanswered, route: "none", n: 1},
+			},
 		},
 	}
 

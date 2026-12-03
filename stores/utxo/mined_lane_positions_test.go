@@ -44,6 +44,8 @@ func TestMinedLanePositions(t *testing.T) {
 
 	b := m.Batch(MinedLaneRouteUtxoset)
 	b.Unanswered()
+	b.Position(lane.Pack(5, 7))
+	b.Position(lane.Pack(5, 7))
 	b.Flush()
 
 	routes := m.Routes()
@@ -56,9 +58,14 @@ func TestMinedLanePositions(t *testing.T) {
 	require.Equal(t, uint64(4), lua.NoPosition)
 	require.Equal(t, uint64(4), lua.Unanswered, "an invalid position cannot say")
 	require.Equal(t, uint64(1), routes[MinedLaneRouteUtxoset].Unanswered)
+	require.Equal(t, []uint64{99}, lua.Shared[2].ToArray(), "a position answered in two batches is shared")
+	require.Equal(t, []uint64{7}, routes[MinedLaneRouteUtxoset].Shared[5].ToArray(), "a position answered twice in one batch is shared")
+	require.Nil(t, lua.Shared[5])
 
 	lua.Lanes[2].Add(1_000)
+	lua.Shared[2].Add(1_000)
 	lua.LaneCounts[2] = 0
 	require.False(t, m.Routes()[MinedLaneRouteLua].Lanes[2].Contains(1_000), "Routes returns a copy")
+	require.False(t, m.Routes()[MinedLaneRouteLua].Shared[2].Contains(1_000), "Routes returns a copy")
 	require.Equal(t, uint64(8), m.Routes()[MinedLaneRouteLua].LaneCounts[2], "Routes returns a copy")
 }

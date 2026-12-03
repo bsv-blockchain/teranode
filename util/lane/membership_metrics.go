@@ -87,7 +87,7 @@ func initMembershipMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "membership_blocks_total",
-			Help:      "Blocks the lanes membership check compared at utxostore_laneMigration shadow, by outcome: match, mismatch, or partial when a member's route could not say its position, so over-claims were not judged",
+			Help:      "Blocks the lanes membership check compared at utxostore_laneMigration shadow, by outcome: mismatch when any mismatch was found; otherwise partial when a member's route could not say its position, so over-claims were not judged; otherwise match",
 		}, []string{"outcome"})
 	})
 }

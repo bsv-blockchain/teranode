@@ -37,6 +37,8 @@ type MinedLaneAnswers struct {
 	Lanes map[uint8]*roaring64.Bitmap
 	// LaneCounts is, per lane, how many records answered a position in it, duplicates included.
 	LaneCounts map[uint8]uint64
+	// Shared holds, per lane, the positions within the lane more than one record answered.
+	Shared map[uint8]*roaring64.Bitmap
 	// Positions is how many records answered a valid position, duplicates included.
 	Positions uint64
 	// NoPosition is how many records answered that they hold no position.
@@ -79,6 +81,11 @@ func (m *MinedLanePositions) Routes() map[string]MinedLaneAnswers {
 
 		for l, bm := range a.Lanes {
 			c.Lanes[l] = bm.Clone()
+		}
+
+		c.Shared = make(map[uint8]*roaring64.Bitmap, len(a.Shared))
+		for l, bm := range a.Shared {
+			c.Shared[l] = bm.Clone()
 		}
 
 		for l, n := range a.LaneCounts {
@@ -147,7 +154,7 @@ func (b *MinedLaneBatch) Flush() {
 
 	a := m.routes[b.route]
 	if a == nil {
-		a = &MinedLaneAnswers{Lanes: map[uint8]*roaring64.Bitmap{}, LaneCounts: map[uint8]uint64{}}
+		a = &MinedLaneAnswers{Lanes: map[uint8]*roaring64.Bitmap{}, LaneCounts: map[uint8]uint64{}, Shared: map[uint8]*roaring64.Bitmap{}}
 		m.routes[b.route] = a
 	}
 
@@ -165,14 +172,7 @@ func (b *MinedLaneBatch) Flush() {
 			end++
 		}
 
-		bm := a.Lanes[l]
-		if bm == nil {
-			bm = roaring64.New()
-			a.Lanes[l] = bm
-		}
-
-		bm.AddMany(b.positions[start:end])
-		a.LaneCounts[l] += uint64(end - start)
+		a.addLane(l, b.positions[start:end])
 		start = end
 	}
 
@@ -185,4 +185,38 @@ func (b *MinedLaneBatch) Flush() {
 	b.positions = b.positions[:0]
 	b.noPosition = 0
 	b.unanswered = 0
+}
+
+// addLane adds positions, sorted within-lane positions of lane l, keeping any position answered
+// before, in this batch or an earlier one, in Shared.
+func (a *MinedLaneAnswers) addLane(l uint8, positions []uint64) {
+	a.LaneCounts[l] += uint64(len(positions))
+
+	share := func(positions *roaring64.Bitmap) {
+		if a.Shared[l] == nil {
+			a.Shared[l] = roaring64.New()
+		}
+
+		a.Shared[l].Or(positions)
+	}
+
+	for i := 1; i < len(positions); i++ {
+		if positions[i] == positions[i-1] {
+			share(roaring64.BitmapOf(positions[i]))
+		}
+	}
+
+	bm := a.Lanes[l]
+	if bm == nil {
+		a.Lanes[l] = roaring64.BitmapOf(positions...)
+
+		return
+	}
+
+	batch := roaring64.BitmapOf(positions...)
+	if bm.Intersects(batch) {
+		share(roaring64.And(bm, batch))
+	}
+
+	bm.Or(batch)
 }

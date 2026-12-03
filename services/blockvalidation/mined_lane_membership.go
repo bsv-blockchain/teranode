@@ -100,7 +100,16 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 		unanswered uint64
 		union      = map[uint8]*roaring64.Bitmap{}
 		counts     = map[uint8]uint64{}
+		shared     = map[uint8]*roaring64.Bitmap{}
 	)
+
+	addShared := func(l uint8, positions *roaring64.Bitmap) {
+		if shared[l] == nil {
+			shared[l] = roaring64.New()
+		}
+
+		shared[l].Or(positions)
+	}
 
 	routes := make([]string, 0, len(answers))
 	for route := range answers {
@@ -122,9 +131,17 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 			bm := a.Lanes[l]
 			counts[l] += a.LaneCounts[l]
 
+			if s := a.Shared[l]; s != nil {
+				addShared(l, s)
+			}
+
 			if u := union[l]; u == nil {
 				union[l] = bm.Clone()
 			} else {
+				if u.Intersects(bm) {
+					addShared(l, roaring64.And(u, bm))
+				}
+
 				u.Or(bm)
 			}
 
@@ -147,13 +164,23 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 		overRoute = "mixed"
 	}
 
+	// A member no route answered for has no record, as quick validation's skipped data-only
+	// transactions; with no route answering at all, the store does not report positions, so the
+	// members are unanswered and the block is partial.
 	if members > answered {
-		res.exception(lane.MembershipNoRecord, overRoute, members-answered)
+		reason := lane.MembershipNoRecord
+		if len(routes) == 0 {
+			reason = lane.MembershipUnanswered
+			unanswered += members - answered
+		}
+
+		res.exception(reason, overRoute, members-answered)
 	}
 
 	for _, l := range sortedLanes(union) {
-		if shared := counts[l] - min(counts[l], union[l].GetCardinality()); shared > 0 {
-			res.mismatches = append(res.mismatches, membershipMismatch{kind: lane.MembershipShared, lane: l, route: overRoute, count: shared})
+		if extra := counts[l] - min(counts[l], union[l].GetCardinality()); extra > 0 {
+			res.mismatches = append(res.mismatches, membershipMismatch{kind: lane.MembershipShared, lane: l, route: overRoute, count: extra,
+				positions: firstPositions(shared[l])})
 		}
 	}
 
@@ -199,14 +226,23 @@ func (r *membershipResult) mismatch(kind string, l uint8, route string, position
 		return
 	}
 
-	first := make([]uint64, 0, min(n, membershipLogPositions))
+	r.mismatches = append(r.mismatches, membershipMismatch{kind: kind, lane: l, route: route, count: n, positions: firstPositions(positions)})
+}
+
+// firstPositions is the first membershipLogPositions of positions, the ones a mismatch log names.
+func firstPositions(positions *roaring64.Bitmap) []uint64 {
+	if positions == nil {
+		return nil
+	}
+
+	first := make([]uint64, 0, min(positions.GetCardinality(), membershipLogPositions))
 
 	it := positions.Iterator()
 	for it.HasNext() && len(first) < membershipLogPositions {
 		first = append(first, it.Next())
 	}
 
-	r.mismatches = append(r.mismatches, membershipMismatch{kind: kind, lane: l, route: route, count: n, positions: first})
+	return first
 }
 
 func sortedLanes(m map[uint8]*roaring64.Bitmap) []uint8 {

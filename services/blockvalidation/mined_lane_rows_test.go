@@ -215,6 +215,18 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	killed := restartedBlockValidation(t, f, &minedKillUtxoStore{Store: utxoStore, k: k}, &minedKillBlobStore{Store: subtreeStore, k: k}, &minedKillChain{ClientI: chain, k: k})
 
+	// The check compares a block's members with rows already stored, so it never reports on rows
+	// whose insert failed.
+	var checkedWithoutRows bool
+
+	rowsStoredAtCheck := func(_ *model.Block, _ membershipResult) {
+		if !reflect.DeepEqual(storedRows(t, f), want) {
+			checkedWithoutRows = true
+		}
+	}
+
+	killed.laneMembershipChecked = rowsStoredAtCheck
+
 	firstErr := killed.setTxMinedStatus(ctx, f.block.Hash())
 
 	k.mu.Lock()
@@ -231,7 +243,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	// and must still return every member's position: the membership check matches.
 	var membership []membershipResult
 
-	next.laneMembershipChecked = func(_ *model.Block, res membershipResult) { membership = append(membership, res) }
+	next.laneMembershipChecked = func(b *model.Block, res membershipResult) {
+		rowsStoredAtCheck(b, res)
+		membership = append(membership, res)
+	}
 
 	notMined, err := chain.GetBlocksMinedNotSet(ctx)
 	require.NoError(t, err)
@@ -240,6 +255,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
 			return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
 		}
+	}
+
+	if checkedWithoutRows {
+		return minedKillResult{names: names, failure: "the membership check ran before the block's rows were stored", firstErr: firstErr, died: died}
 	}
 
 	if len(membership) != len(notMined) {
