@@ -121,25 +121,36 @@ boundary in [Why Seeding Instead of Full IBD](docker/minersHowToSyncTheNode.md#w
 A failover to a PostgreSQL standby that had not received every commit takes
 the blockchain store back to an earlier point than the UTXO store and the blob
 stores. That is a set that mixes points in time. Stop all Teranode services,
-then restore a full backup set or reset the node. Teranode does not
-detect this case.
+then restore a full backup set or reset the node. Teranode does not detect this
+case.
 
 Synchronous replication prevents it, because the primary confirms a commit only
-after a standby has it. Name one standby in `synchronous_standby_names` and
-keep `synchronous_commit` at `on`. On CloudNativePG, set
-`.spec.postgresql.synchronous` with `method: any`, `number: 1` and
-`dataDurability: required`. With `required`, writes stop while no synchronous
-standby is up, so run three instances. With `preferred`, a failover while the
-standby was down is again a set that mixes points in time.
+after a synchronous standby has it. Name one standby in
+`synchronous_standby_names` and keep `synchronous_commit` at `on`. On
+CloudNativePG, set `.spec.postgresql.synchronous` with `method: any`,
+`number: 1` and `dataDurability: required`. With `required`, writes stop
+while no synchronous standby is up, so run three instances. With `preferred`,
+a failover while the standby was down is again a set that mixes points in time.
 
-To check it, run this on the primary:
+With three instances and `number: 1`, only the standby that confirmed a commit
+is sure to have it. Promote only a standby that holds every confirmed commit.
+If none survives, any promotion is a set that mixes points in time.
+
+`synchronous_commit` matters with one instance too. With it `off`, a crash
+can lose commits that PostgreSQL had already confirmed, which takes the
+blockchain store back on its own.
+
+To check the setup, connect to the blockchain database as the role that
+Teranode uses, so that role and database settings apply, and run:
 
 ```sql
+SHOW synchronous_commit;
 SELECT application_name, sync_state FROM pg_stat_replication;
 ```
 
-It must return a row with `sync_state` `sync` or `quorum`. Alert when it
-does not.
+The first must return `on`. The second must return a row with `sync_state`
+`sync` or `quorum`. It shows that a synchronous standby is chosen, not that
+commits wait for it, so both checks are needed. Alert when either fails.
 
 ## Backups and Upgrades
 
