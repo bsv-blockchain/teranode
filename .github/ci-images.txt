@@ -8,6 +8,7 @@
 # a name that spells out docker.io on Docker Hub. A test that starts an image missing here fails
 # in CI with "manifest unknown" on ghcr.io. Add the line, and before that PR's tests can pass
 # have someone with write access run the mirror workflow with the image in its "images" input.
+postgres:16
 postgres:16-alpine
 postgres:latest
 aerospike/aerospike-server:8.1

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Self-test of check-test-shards.sh and merge-coverage.sh. Both exist only to fail
-# on drift, so each must pass on good input and fail on every case it targets.
+# Self-test of check-test-shards.sh, merge-coverage.sh and check-no-docker-hub-images.sh.
+# Each exists only to fail on drift, so each must pass on good input and fail on every case
+# it targets.
 #
 # Usage: .github/scripts/test-ci-scripts.sh (from the repository root)
 set -euo pipefail
@@ -147,5 +148,23 @@ reset_profiles
 merge_fails "no shards named" "No coverage shards named"
 reset_profiles && printf 'x.go:1.1,2.2 1 1\n' >"$m/coverage-a.out" && printf 'x.go:1.1,2.2 1 1\n' >"$m/coverage-b.out"
 merge_fails "profiles with no mode line" "coverage-a.out has no mode line" a b
+
+# check-no-docker-hub-images.sh reads `docker images`; a stub docker prints FAKE_IMAGES instead.
+mkdir -p "$tmp/fakebin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_IMAGES"\n' >"$tmp/fakebin/docker"
+chmod +x "$tmp/fakebin/docker"
+hub_case() { # <case> <want status> <docker images lines>
+  local got=0
+  FAKE_IMAGES="$3" PATH="$tmp/fakebin:$PATH" bash "$root/.github/scripts/check-no-docker-hub-images.sh" >"$tmp/out" 2>&1 || got=1
+  report "check-no-docker-hub-images: $1" "$2" "$got"
+}
+mirrored='ghcr.io/bsv-blockchain/teranode-ci-mirror/postgres:16-alpine sha256:aa
+ghcr.io/bsv-blockchain/teranode-ci-mirror/aerospike/aerospike-server:8.1 sha256:bb'
+hub_case "only mirrored images" 0 "$mirrored"
+hub_case "no images" 0 ""
+hub_case "a registry with a port, and a dangling image" 0 $'localhost:5000/postgres:16 sha256:cc\n<none>:<none> sha256:dd'
+hub_case "an official Docker Hub image" 1 "$mirrored"$'\npostgres:16 sha256:ee'
+hub_case "a namespaced Docker Hub image" 1 "$mirrored"$'\naerospike/aerospike-server:8.1 sha256:ff'
+hub_case "an image built on the runner" 1 "$mirrored"$'\nteranode:latest <none>'
 
 exit "$fails"
