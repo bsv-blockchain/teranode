@@ -24,9 +24,10 @@ import (
 // clearCreatingFlag does, and each write expects the generation the decision was read at, so a lock
 // written after the read makes the write fail and the check run again rather than undo it.
 //
-// A create holds the transaction's creation lock record while it writes, and the clear takes the same
-// lock before it reads and judges and keeps it until the last write. A create already running makes
-// the clear refuse; one that starts later cannot take the lock until the clear is done. The lock
+// A create of more than one record holds the transaction's creation lock record while it writes; a
+// single-record create takes none. The clear takes the same lock before it reads and judges and keeps
+// it until the last write, so a multi-record create already running makes the clear refuse, and one
+// that starts later cannot take the lock until the clear is done. The lock
 // expires with its TTL, so the clear stops writing stuckFlagLockMargin before then, and each write's
 // total timeout ends by the lock's expiry. A pause longer than the margin between that check and a
 // write can still let the write land after the lock expired: nothing in Aerospike makes a write to
