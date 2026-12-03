@@ -343,10 +343,13 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	e.gateLive = live
 
 	// The competitor's set is kept through this build only to mark its hashes in this one's, for the
-	// lost block's delta, and only if that delta is ready and the room is there.
+	// lost block's delta, and only if that delta is ready and the room is there. The delta and the mask
+	// are charged too: they are kept through the build, and a delta made since the last GC is not in
+	// the live figure.
 	keepFirst := false
 	if parent != nil && e.lost.ready() {
-		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash, parent)
+		kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize + (e.txCount+63)/64*8
+		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash+kept, parent)
 	}
 
 	if parent != nil && !keepFirst {
