@@ -18,11 +18,11 @@ Usage: teranode-cli <command> [options]
     aerospikekafkaconnector  Read Aerospike CDC from Kafka and filter by txID bin
     aerospikereader      Aerospike Reader
     audit-mined-set      List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)
-    clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
     bitcointoutxoset     Bitcoin to Utxoset
     checkblock           Check block - fetches a block and validates it using the block validation service
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
+    clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader

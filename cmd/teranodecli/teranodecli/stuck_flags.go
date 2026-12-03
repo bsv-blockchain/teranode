@@ -2,10 +2,10 @@ package teranodecli
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,6 +16,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/cmd/rewindblockchain/rewindblockchain"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
@@ -38,7 +39,10 @@ one (pages first, the master last), or names what blocked the clear:
   not_mined           the transaction is not mined on the main chain; nothing is ever cleared
                       before it is, which is the node's normal rule
   creation_lock_held  a process holds the transaction's creation lock, so its create may still
-                      be running; try again once the lock's TTL (at most 300 s) has passed
+                      be running; try again once the lock's TTL (at most 300 s) has passed. With
+                      aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
+  conflict_lock_held  on SQL, conflict resolution has locked the transaction
+  not_found           the store has no record of the transaction
   no_position, not_ready
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
                       position, or the lane index did not load
@@ -164,24 +168,28 @@ func runClearStuckFlags(ctx context.Context, logger ulogger.Logger, tSettings *s
 
 	judge = chainTipJudge{StuckFlagJudge: judge, chain: chain, store: store}
 
-	txIDs, err := clearStuckFlagsTargets(ctx, f, chain, openSubtrees)
+	targets, err := clearStuckFlagsTargets(ctx, f, chain, openSubtrees)
 	if err != nil {
 		return err
 	}
 
-	return clearStuckFlags(ctx, store, judge, txIDs, *f.checkOnly, out)
+	return clearStuckFlagsFrom(ctx, store, judge, targets, *f.checkOnly, out)
 }
 
-// clearStuckFlagsTargets lists the transactions to check: the one --tx names, or every transaction of
-// the --block. The subtree store is opened only for --block.
-func clearStuckFlagsTargets(ctx context.Context, f *clearStuckFlagsFlags, chain blockchain.ClientI, openSubtrees func() (blob.Store, error)) ([]chainhash.Hash, error) {
+// stuckFlagTargets hands the transactions to check to each, a batch at a time, and stops at each's
+// first error.
+type stuckFlagTargets func(each func(txIDs []chainhash.Hash) error) error
+
+// clearStuckFlagsTargets returns the transactions to check: the one --tx names, or every transaction
+// of the --block, one subtree at a time. The subtree store is opened only for --block.
+func clearStuckFlagsTargets(ctx context.Context, f *clearStuckFlagsFlags, chain blockchain.ClientI, openSubtrees func() (blob.Store, error)) (stuckFlagTargets, error) {
 	if *f.tx != "" {
 		hash, err := chainhash.NewHashFromStr(*f.tx)
 		if err != nil {
 			return nil, errors.NewInvalidArgumentError("--tx is not a transaction id", err)
 		}
 
-		return []chainhash.Hash{*hash}, nil
+		return func(each func([]chainhash.Hash) error) error { return each([]chainhash.Hash{*hash}) }, nil
 	}
 
 	blockHash, err := chainhash.NewHashFromStr(*f.block)
@@ -194,7 +202,9 @@ func clearStuckFlagsTargets(ctx context.Context, f *clearStuckFlagsFlags, chain 
 		return nil, err
 	}
 
-	return blockTxIDs(ctx, chain, subtrees, blockHash)
+	return func(each func([]chainhash.Hash) error) error {
+		return blockTxIDs(ctx, chain, subtrees, blockHash, each)
+	}, nil
 }
 
 // clearStuckFlagsJudge returns the judge for the node's lane migration step. At rows and lanes it
@@ -221,87 +231,166 @@ func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings 
 	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
 }
 
-// blockTxIDs lists the block's coinbase and every transaction of its subtrees.
-func blockTxIDs(ctx context.Context, chain blockchain.ClientI, subtrees blob.Store, blockHash *chainhash.Hash) ([]chainhash.Hash, error) {
+// stuckFlagBatch is the most transactions --block reads from a subtree file before checking them.
+var stuckFlagBatch = 10_000
+
+// blockTxIDs hands each the block's coinbase, then each subtree's transactions in batches of at most
+// stuckFlagBatch, so neither the block nor a subtree is held whole. It fails when the subtrees hand
+// out a different number of transactions from the block's count, after checking the ones it read.
+func blockTxIDs(ctx context.Context, chain blockchain.ClientI, subtrees blob.Store, blockHash *chainhash.Hash, each func([]chainhash.Hash) error) error {
 	block, err := chain.GetBlock(ctx, blockHash)
 	if err != nil {
-		return nil, errors.NewServiceError("failed to read block %s", blockHash.String(), err)
+		return errors.NewServiceError("failed to read block %s", blockHash.String(), err)
 	}
 
-	var txIDs []chainhash.Hash
+	var handed uint64
 
 	if block.CoinbaseTx != nil {
-		txIDs = append(txIDs, *block.CoinbaseTx.TxIDChainHash())
-	}
+		if err = each([]chainhash.Hash{*block.CoinbaseTx.TxIDChainHash()}); err != nil {
+			return err
+		}
 
-	reader := &minedSetAuditor{subtrees: subtrees}
+		handed++
+	}
 
 	for _, subtreeHash := range block.Subtrees {
-		nodes, _, reason, readErr := reader.subtreeNodes(ctx, subtreeHash, math.MaxUint64)
-		if readErr != nil {
-			return nil, readErr
+		n, subtreeErr := subtreeTxIDs(ctx, subtrees, subtreeHash, each)
+		if subtreeErr != nil {
+			return errors.NewProcessingError("block %s", blockHash.String(), subtreeErr)
 		}
 
-		if reason != "" {
-			return nil, errors.NewProcessingError("block %s: %s", blockHash.String(), reason)
+		handed += n
+	}
+
+	if handed != block.TransactionCount {
+		return errors.NewProcessingError("block %s: its subtrees and coinbase hold %d transactions, the block %d", blockHash.String(), handed, block.TransactionCount)
+	}
+
+	return nil
+}
+
+// subtreeTxIDs hands each the subtree file's transactions, a batch at a time, without the coinbase
+// placeholder, and returns how many it handed out.
+func subtreeTxIDs(ctx context.Context, subtrees blob.Store, subtreeHash *chainhash.Hash, each func([]chainhash.Hash) error) (uint64, error) {
+	reader, err := subtrees.GetIoReader(ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+	if err != nil {
+		if errors.Is(err, errors.ErrNotFound) {
+			return 0, errors.NewProcessingError("subtree %s is not in the subtree store", subtreeHash.String())
 		}
 
-		for _, node := range nodes {
-			if !node.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-				txIDs = append(txIDs, node)
+		return 0, errors.NewProcessingError("failed to open subtree %s", subtreeHash.String(), err)
+	}
+
+	defer func() { _ = reader.Close() }()
+
+	var header [subtreeHeaderBytes]byte
+	if _, err = io.ReadFull(reader, header[:]); err != nil {
+		return 0, errors.NewProcessingError("subtree %s is shorter than its header", subtreeHash.String(), err)
+	}
+
+	if root := chainhash.Hash(header[:chainhash.HashSize]); root != *subtreeHash {
+		return 0, errors.NewProcessingError("subtree file %s holds subtree %s", subtreeHash.String(), root.String())
+	}
+
+	count := binary.LittleEndian.Uint64(header[subtreeNodeCountOffset:])
+
+	var (
+		handed uint64
+		node   [subtreeNodeBytes]byte
+		batch  []chainhash.Hash
+	)
+
+	for i := uint64(0); i < count; i++ {
+		if _, err = io.ReadFull(reader, node[:]); err != nil {
+			return handed, errors.NewProcessingError("subtree %s is shorter than its node count %d", subtreeHash.String(), count, err)
+		}
+
+		if hash := chainhash.Hash(node[:chainhash.HashSize]); !hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			batch = append(batch, hash)
+		}
+
+		if len(batch) == stuckFlagBatch || (i == count-1 && len(batch) > 0) {
+			if err = each(batch); err != nil {
+				return handed, err
 			}
+
+			handed += uint64(len(batch))
+			batch = nil
 		}
 	}
 
-	return txIDs, nil
+	return handed, nil
 }
 
 // clearStuckFlags checks and clears each transaction, prints one line for each that had a flag, a
 // warning or an error, then a summary, and returns an error when any was refused, not found or failed.
 func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, txIDs []chainhash.Hash, checkOnly bool, out io.Writer) error {
-	var cleared, wouldClear, refused, failed, clean int
+	return clearStuckFlagsFrom(ctx, store, judge, func(each func([]chainhash.Hash) error) error { return each(txIDs) }, checkOnly, out)
+}
 
-	for _, txID := range txIDs {
-		txCtx, cancel := context.WithTimeout(ctx, clearStuckFlagsTimeout)
-		result, err := utxostore.CheckAndClearStuckFlags(txCtx, store, judge, txID, utxostore.StuckFlagOptions{Caller: "cli", CheckOnly: checkOnly})
-		cancel()
+// clearStuckFlagsFrom is clearStuckFlags over targets, batch by batch. An error reading the targets stops
+// the run after the batches before it.
+func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, targets stuckFlagTargets, checkOnly bool, out io.Writer) error {
+	var total, cleared, wouldClear, refused, failed, clean int
 
-		if err != nil {
-			if ctx.Err() != nil {
-				return errors.NewProcessingError("stopped at %s", txID.String(), err)
+	err := targets(func(txIDs []chainhash.Hash) error {
+		for _, txID := range txIDs {
+			total++
+
+			txCtx, cancel := context.WithTimeout(ctx, clearStuckFlagsTimeout)
+			result, err := utxostore.CheckAndClearStuckFlags(txCtx, store, judge, txID, utxostore.StuckFlagOptions{Caller: "cli", CheckOnly: checkOnly})
+			cancel()
+
+			if err != nil {
+				var partly string
+				if result != nil {
+					partly = describePartlyCleared(result.Cleared)
+				}
+
+				_, _ = fmt.Fprintf(out, "ERROR     %s: %v%s\n", txID.String(), err, partly)
+
+				failed++
+
+				if ctx.Err() != nil {
+					return errors.NewProcessingError("stopped at %s", txID.String(), err)
+				}
+
+				continue
 			}
 
-			failed++
+			for _, warning := range result.Warnings {
+				_, _ = fmt.Fprintf(out, "WARNING   %s: %s\n", txID.String(), describeStuckFlagWarning(warning))
+			}
 
-			_, _ = fmt.Fprintf(out, "ERROR     %s: %v\n", txID.String(), err)
+			switch {
+			case result.Refusal == utxostore.StuckFlagCheckOnly:
+				wouldClear++
 
-			continue
+				_, _ = fmt.Fprintf(out, "WOULD     %s: would clear %s\n", txID.String(), describeStuckRecords(result.State.StuckRecords()))
+			case result.Refusal != "":
+				refused++
+
+				_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s%s\n", txID.String(), result.Refusal, describePartlyCleared(result.Cleared), describeStillStuck(result.State))
+			case len(result.Cleared) > 0:
+				cleared++
+
+				_, _ = fmt.Fprintf(out, "CLEARED   %s: %s\n", txID.String(), describeStuckRecords(result.Cleared))
+			default:
+				clean++
+			}
 		}
 
-		for _, warning := range result.Warnings {
-			_, _ = fmt.Fprintf(out, "WARNING   %s: %s\n", txID.String(), describeStuckFlagWarning(warning))
-		}
+		return nil
+	})
 
-		switch {
-		case result.Refusal == utxostore.StuckFlagCheckOnly:
-			wouldClear++
-
-			_, _ = fmt.Fprintf(out, "WOULD     %s: would clear %s\n", txID.String(), describeStuckRecords(result.State.StuckRecords()))
-		case result.Refusal != "":
-			refused++
-
-			_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s%s\n", txID.String(), result.Refusal, describePartlyCleared(result.Cleared), describeStillStuck(result.State))
-		case len(result.Cleared) > 0:
-			cleared++
-
-			_, _ = fmt.Fprintf(out, "CLEARED   %s: %s\n", txID.String(), describeStuckRecords(result.Cleared))
-		default:
-			clean++
-		}
-	}
-
+	// The totals print even when the run stops early, since the transactions before the stop were
+	// checked and may have been cleared.
 	_, _ = fmt.Fprintf(out, "\n%d transaction(s): %d cleared, %d would clear, %d refused, %d failed, %d with no flag\n",
-		len(txIDs), cleared, wouldClear, refused, failed, clean)
+		total, cleared, wouldClear, refused, failed, clean)
+
+	if err != nil {
+		return err
+	}
 
 	if refused > 0 || failed > 0 {
 		return errors.NewProcessingError("%d transaction(s) not cleared, %d failed", refused, failed)

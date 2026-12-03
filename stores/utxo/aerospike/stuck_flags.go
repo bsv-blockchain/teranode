@@ -28,8 +28,8 @@ import (
 // single-record create takes none. The clear takes the same lock before it reads and judges and keeps
 // it until the last write, so a multi-record create already running makes the clear refuse, and one
 // that starts later cannot take the lock until the clear is done. The lock
-// expires with its TTL, so the clear stops writing stuckFlagLockMargin before then, and each write's
-// total timeout ends by the lock's expiry. A pause longer than the margin between that check and a
+// expires with its TTL, or never when aerospike_useDefaultPolicies is on. Either way the clear stops
+// writing stuckFlagLockMargin before the TTL would end, and each write's total timeout ends by then. A pause longer than the margin between that check and a
 // write can still let the write land after the lock expired: nothing in Aerospike makes a write to
 // one record conditional on another.
 
@@ -85,7 +85,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 
 	defer func() {
 		if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
-			s.logger.Warnf("[StuckFlags][%s] releasing the creation lock, which expires with its TTL: %v", hash.String(), releaseErr)
+			s.logger.Warnf("[StuckFlags][%s] releasing the creation lock failed; it expires with its TTL, or never when aerospike_useDefaultPolicies is on: %v", hash.String(), releaseErr)
 		}
 	}()
 
@@ -275,7 +275,8 @@ func (s *Store) readStuckPages(hash chainhash.Hash, pages int, state *utxo.Stuck
 }
 
 // creationLockHeld reports whether the transaction's creation lock record exists. It expires with its
-// TTL, so a lock left by a process that died stops counting as held once the TTL has passed.
+// TTL, so a lock left by a process that died stops counting as held once the TTL has passed; with
+// aerospike_useDefaultPolicies on it never expires.
 func (s *Store) creationLockHeld(hash chainhash.Hash) (bool, error) {
 	lockKey, err := aerospike.NewKey(s.namespace, s.setName, calculateLockKey(&hash))
 	if err != nil {
@@ -367,11 +368,19 @@ func (s *Store) stuckRecordWritePolicy(hash chainhash.Hash, record utxo.StuckFla
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 	policy.Expiration = aerospike.TTLDontUpdate
 
-	if policy.TotalTimeout <= 0 || policy.TotalTimeout > remaining {
-		policy.TotalTimeout = remaining
-	}
+	policy.TotalTimeout = boundedWriteTimeout(policy.TotalTimeout, remaining)
 
 	return policy, nil
+}
+
+// boundedWriteTimeout is configured, cut to remaining; a configured zero or less is no limit, so it
+// becomes remaining.
+func boundedWriteTimeout(configured, remaining time.Duration) time.Duration {
+	if configured <= 0 || configured > remaining {
+		return remaining
+	}
+
+	return configured
 }
 
 // binIsTrue reports whether a flag bin holds true; an absent bin is false.

@@ -16,8 +16,8 @@ import (
 // flag is locked, which SetLocked keeps on the transaction's identity, containment and UTXO rows
 // together.
 //
-// The clear reads the record through Get first, on a connection of its own that it gives back. Then,
-// in one database transaction, it takes those rows' write locks in SetLocked's order, reading each
+// The clear reads the record through Get first, on a connection of its own that it gives back, and
+// stops there when no row is locked. Otherwise, in one database transaction, it takes those rows' write locks in SetLocked's order, reading each
 // row's flags as it locks it, judges, and runs SetLocked(false)'s statements. A lock written by
 // another writer either committed before the row locks, so the flags show it and the judgement made
 // after them sees the chain as that writer left it, or waits for the clear and lands after it. Get is
@@ -33,7 +33,8 @@ const (
 	stuckFlagLockUtxoSQL  = `SELECT flags, xmin::text FROM utxo WHERE leaf = $1::smallint AND ukey >= $2::uuid AND ukey <= $3::uuid AND txid = $4::bytea FOR NO KEY UPDATE`
 )
 
-// stuckFlagVersionsSQL reads the versions of the rows the locks take, without locking them.
+// stuckFlagVersionsSQL reads the versions of the rows the locks take, and whether any of them is
+// locked, without locking them.
 const stuckFlagVersionsSQL = `
 SELECT ARRAY(
     SELECT xmin::text FROM tx_ident WHERE leaf = $1::smallint AND txid = $2::bytea
@@ -41,6 +42,12 @@ SELECT ARRAY(
     SELECT xmin::text FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int
     UNION ALL
     SELECT xmin::text FROM utxo WHERE leaf = $1::smallint AND ukey >= $4::uuid AND ukey <= $5::uuid AND txid = $2::bytea
+), EXISTS (
+    SELECT 1 FROM tx_ident WHERE leaf = $1::smallint AND txid = $2::bytea AND flags & $6::smallint <> 0
+    UNION ALL
+    SELECT 1 FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int AND flags & $6::smallint <> 0
+    UNION ALL
+    SELECT 1 FROM utxo WHERE leaf = $1::smallint AND ukey >= $4::uuid AND ukey <= $5::uuid AND txid = $2::bytea AND flags & $6::smallint <> 0
 )`
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
@@ -75,8 +82,12 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 	leaf := LeafFor(hash[:])
 	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
 
-	var versions []string
-	if err := s.pool.QueryRow(ctx, stuckFlagVersionsSQL, leaf, hash[:], floor, lo, hi).Scan(&versions); err != nil {
+	var (
+		versions  []string
+		anyLocked bool
+	)
+
+	if err := s.pool.QueryRow(ctx, stuckFlagVersionsSQL, leaf, hash[:], floor, lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
 		return nil, nil, errors.NewStorageError("[utxoset][StuckFlags][%s] reading the row versions", hash.String(), err)
 	}
 
@@ -87,6 +98,12 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 
 	if s.stuckFlagReadHook != nil {
 		s.stuckFlagReadHook()
+	}
+
+	// No row locked at those reads: no transaction and no row locks. A lock written since is new and
+	// is left alone.
+	if !anyLocked && !state.Stuck() {
+		return state, nil, decide(ctx, state)
 	}
 
 	dbTx, err := s.pool.Begin(ctx)

@@ -180,6 +180,30 @@ func TestStuckLockClearSeesAnUnlockItWaitedFor(t *testing.T) {
 	require.Empty(t, got.res.Refusal)
 }
 
+// A transaction with no lock is answered from the read before the row locks, so its clear does not
+// wait for a writer holding them.
+func TestStuckLockClearOfACleanTransactionTakesNoRowLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx, _, hash := newCreatedStuckTx(t)
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, "SELECT 1 FROM tx_ident WHERE txid = $1 FOR UPDATE", hash[:])
+	require.NoError(t, err)
+
+	clearCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	res, err := utxo.CheckAndClearStuckFlags(clearCtx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err, "a clear of a transaction with no lock must not wait for its rows")
+	require.Empty(t, res.Cleared)
+	require.Empty(t, res.Refusal)
+}
+
 // minedJudge says every transaction is mined on the main chain.
 type minedJudge struct{}
 

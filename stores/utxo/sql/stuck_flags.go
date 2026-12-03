@@ -12,8 +12,9 @@ import (
 
 // The store side of utxo.CheckAndClearStuckFlags (stores/utxo/stuck_flags.go). The SQL store writes
 // a transaction in one database transaction, so it has no creating flag and no pages: the only
-// stuck flag is locked, on the transaction's row. The clear takes the row's write lock, reads and
-// judges, then unlocks the row as SetLocked(false) does, all in one database transaction, so a lock
+// stuck flag is locked, on the transaction's row. A row with no flag is answered from a read without
+// the lock. Otherwise the clear takes the row's write lock, reads and judges again, then unlocks the
+// row as SetLocked(false) does, all in one database transaction, so a lock
 // written by another writer either committed before the read, and is judged, or waits for the clear
 // and lands after it.
 
@@ -35,6 +36,17 @@ func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	// A first read without the row lock, so a transaction with nothing stuck takes no lock, and on
+	// SQLite not the database's write lock. A lock written after this read is new and is left alone.
+	first, _, err := s.readStuckFlags(ctx, s.db, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if !first.Stuck() {
+		return first, nil, decide(ctx, first)
+	}
+
 	txn, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, errors.NewStorageError("[StuckFlags][%s] begin", hash.String(), err)
@@ -58,6 +70,10 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	state, id, err := s.readStuckFlags(ctx, txn, hash)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if s.stuckFlagReadHook != nil {
+		s.stuckFlagReadHook()
 	}
 
 	if err = decide(ctx, state); err != nil {
@@ -141,10 +157,6 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 
 	if position.Valid {
 		state.LanePosition = lane.FromSigned(position.Int64)
-	}
-
-	if s.stuckFlagReadHook != nil {
-		s.stuckFlagReadHook()
 	}
 
 	return state, id, nil
