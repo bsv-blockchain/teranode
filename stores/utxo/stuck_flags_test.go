@@ -541,7 +541,8 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	}
 
 	first, second := make(chan bool, 1), make(chan bool, 1)
-	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	// The spend that starts the check has little time left; the one that joins it has plenty.
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	t.Cleanup(cancelFirst)
 
 	go func() { first <- check.Check(firstCtx, &warnCounter{}, []chainhash.Hash{parent}) }()
@@ -550,9 +551,8 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	go func() { second <- check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{parent}) }()
 	require.Eventually(t, func() bool { _, waiters := inFlight(); return waiters == 1 }, 5*time.Second, time.Millisecond, "the second waits on the first")
 
-	// The spend that started the check gives up; the check runs on for the one still waiting.
-	cancelFirst()
-	require.False(t, <-first, "the spend that gave up gets no retry")
+	// The spend that started the check runs out of time; the check runs on for the one still waiting.
+	require.False(t, <-first, "the spend that ran out of time gets no retry")
 
 	close(gate)
 	require.True(t, <-second, "the waiting spend retries on the clear")
@@ -633,6 +633,19 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	now = now.Add(time.Minute)
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
 	require.Equal(t, 2, store.reads, "f is checked again after its window")
+
+	// A parent stays claimed while its store call runs on past the caller's deadline and the window.
+	g := chainhash.Hash{0x10}
+	gate := make(chan struct{})
+	slow := &fakeStuckStore{state: &StuckFlagState{TxHash: g, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}, beforeClear: func() { <-gate }}
+	slowCheck := RefusedSpendCheck{Store: slow, Step: settings.LaneMigrationLanes, Judge: fixedJudge{mined: true}, Caller: "recent", Recent: recent, Timeout: 20 * time.Millisecond}
+	require.False(t, slowCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{g}), "the caller stops waiting at its deadline")
+	require.Equal(t, stuckFlagSkipRunning, recent.claim(g), "g while its store call runs on")
+	now = now.Add(time.Minute)
+	require.Equal(t, stuckFlagSkipRunning, recent.claim(g), "g a window later, its store call still running")
+	close(gate)
+	require.Eventually(t, func() bool { return recent.claim(g) == "" }, 5*time.Second, time.Millisecond, "g once its store call has ended")
+	recent.release(g)
 
 	var none *RecentStuckFlagChecks
 	require.Empty(t, none.claim(a))
