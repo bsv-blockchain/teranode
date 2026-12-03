@@ -27,10 +27,14 @@ type fakeStuckStore struct {
 	waitForDone bool
 	// clearDelay is how long a clear takes, whatever its context says, as an Aerospike write does.
 	clearDelay time.Duration
+	// readDelay is how long a read takes, whatever its context says.
+	readDelay time.Duration
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (*StuckFlagState, error) {
 	f.reads++
+
+	time.Sleep(f.readDelay)
 
 	if f.waitForDone {
 		<-ctx.Done()
@@ -372,6 +376,8 @@ func TestRefusedSpendCheck(t *testing.T) {
 		wantClears     int
 		wantWarnings   int
 		wantWouldClear float64
+		// wantReached is how many parents the check reached, when not all of them.
+		wantReached int
 	}{
 		{name: "off reads nothing", step: settings.LaneMigrationOff, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
 		{name: "an unknown step reads nothing", step: "", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
@@ -385,8 +391,10 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, no judge: nothing read, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
 		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
-		{name: "shadow, a read that outlasts the check's bound: stopped, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), waitForDone: true}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWarnings: 1},
+		{name: "shadow, a read that outlasts the check's bound: stopped, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), waitForDone: true}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWarnings: 2},
 		{name: "lanes, a clear that ends past the check's bound: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), clearDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantClears: 1, wantWarnings: 1},
+		{name: "shadow, a read that ends past the check's bound: counted, a warning, the next parent unread", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1, wantReached: 1},
+		{name: "shadow, the last read ends past the check's bound: counted, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
 		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
@@ -424,7 +432,12 @@ func TestRefusedSpendCheck(t *testing.T) {
 				}
 			}
 
-			require.Equal(t, tc.wantRetry, check.Check(checkCtx, logger, tc.parents))
+			retry, reached := check.CheckParents(checkCtx, logger, tc.parents)
+			require.Equal(t, tc.wantRetry, retry)
+
+			if tc.wantReached > 0 {
+				require.Equal(t, tc.wantReached, reached, "parents reached")
+			}
 			require.Equal(t, tc.wantWarnings, logger.warnings)
 			require.InDelta(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear)-wouldClearBefore, 0)
 

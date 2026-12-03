@@ -513,20 +513,28 @@ func (c RefusedSpendCheck) Active() bool { return c.Step.Stamps() }
 // keeps the spend's own error. It logs what it could not do and never returns an error, so a check
 // never changes the verdict the spend already has.
 func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) bool {
+	retry, _ := c.CheckParents(ctx, logger, parents)
+
+	return retry
+}
+
+// CheckParents is Check, and also reports how many of parents, from the first, it reached: a check
+// that runs out of time stops before the rest, and one that cannot run reaches none.
+func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (retry bool, reached int) {
 	if !c.Active() || len(parents) == 0 {
-		return false
+		return false, 0
 	}
 
 	if c.Judge == nil {
 		logger.Warnf("[StuckFlags] no way to tell whether a parent is mined, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
 
-		return false
+		return false, 0
 	}
 
 	if _, ok := As[StuckFlagClearer](c.Store); !ok {
 		logger.Warnf("[StuckFlags] the store cannot clear stuck flags, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
 
-		return false
+		return false, 0
 	}
 
 	timeout := c.Timeout
@@ -537,13 +545,13 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	retry := c.Clears()
+	retry = c.Clears()
 
 	for i, parent := range parents {
 		if ctx.Err() != nil {
 			logger.Warnf("[StuckFlags] stopped before checking %d of the parents a spend was refused on (%s): %v", len(parents)-i, c.Caller, ctx.Err())
 
-			return false
+			return false, i
 		}
 
 		if !c.Recent.claim(parent) {
@@ -572,13 +580,13 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 	}
 
 	// A check that ran past its bound asks for no retry, even if its last clear went through.
-	if retry && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		logger.Warnf("[StuckFlags] the check of the parents a spend was refused on ran past its bound (%s): %v", c.Caller, ctx.Err())
 
-		return false
+		return false, len(parents)
 	}
 
-	return retry
+	return retry, len(parents)
 }
 
 // RefusedSpendCheckTimeout bounds one RefusedSpendCheck.Check, so a check that waits on a lock

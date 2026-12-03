@@ -3036,7 +3036,9 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 		spends, err := spend(storeCtx)
 		// A retry starts a new store call, so not once the block's context is done.
-		if err != nil && u.retryAfterStuckFlags(storeCtx, spends) && ctx.Err() == nil {
+		// The check runs under the block's context with its own bound, not under the store call's,
+		// which the first spend may have used up.
+		if err != nil && u.retryAfterStuckFlags(ctx, spends) && ctx.Err() == nil {
 			// The retry gets a store-call bound of its own, since the first spend and the check
 			// may have used up the one storeCtx carries.
 			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(storeCtx), u.detachedStoreCallBound())
@@ -3936,6 +3938,8 @@ func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
 		check.Judge = u.stuckFlagJudge
 	}
 
+	check.Timeout = u.stuckFlagCheckTimeout
+
 	return check
 }
 
@@ -3970,10 +3974,10 @@ func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked 
 	}
 
 	check := u.refusedSpendCheck()
-	retry := check.Check(ctx, u.logger, parents)
+	retry, reached := check.CheckParents(ctx, u.logger, parents)
 
 	if retry || !check.Clears() {
-		for _, parent := range parents {
+		for _, parent := range parents[:reached] {
 			checked[stuckCheck{tx: txid, parent: parent}] = true
 		}
 	}

@@ -285,9 +285,13 @@ type stuckSpyStore struct {
 	clearDelay time.Duration
 	// onClear, when set, runs as a clear finishes.
 	onClear func()
+	// readDelay is how long a read takes, whatever its context says.
+	readDelay time.Duration
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
+	time.Sleep(s.readDelay)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -409,6 +413,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		slowClear bool
 		// cancelDuringClear cancels the block's context as the clear finishes, so no retry may start.
 		cancelDuringClear bool
+		// slowTwoParents refuses two parents on two passes, with a read that outlasts the check's
+		// bound, so each pass's check reaches only its first unchecked parent.
+		slowTwoParents bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -438,6 +445,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 			skipSites: map[string]bool{"applyOneByOne": true, "spendBatchWithRetry": true}},
 		{name: "lanes: a slow clear leaves the retry a store-call bound of its own", step: settings.LaneMigrationLanes, mined: true, refusals: 1, slowClear: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: a block cancelled during the clear starts no retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, cancelDuringClear: true, wantErr: true, wantTouched: 1, wantClears: 1},
+		{name: "shadow: a parent a timed-out check never reached is checked on the next pass", step: settings.LaneMigrationShadow, mined: true, withStorageErr: true, slowTwoParents: true, wantErr: true, wantTouched: 2, wantReads: 1,
+			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
 		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
@@ -503,6 +512,19 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					spy.failuresLeft[h2] = tc.refusals
 					spy.failErr[h2] = spy.failErr[h]
 					spy.failSpends[h2] = spy.failSpends[h]
+				}
+
+				if tc.slowTwoParents {
+					u.stuckFlagCheckTimeout = 20 * time.Millisecond
+					store.readDelay = 40 * time.Millisecond
+
+					other, third := chainhash.Hash{0x7d}, chainhash.Hash{0x7e}
+					storageErr := errors.NewStorageError("disk")
+					failure := spyFailure{
+						err:    errors.NewUtxoError("failed to spend utxos", refusal, storageErr),
+						spends: []*utxo.Spend{{TxID: &parent, Err: refusal}, {TxID: &other, Err: refusal}, {TxID: &third, Err: storageErr}},
+					}
+					spy.failFirst[h] = []spyFailure{failure, failure}
 				}
 
 				if tc.secondParent {

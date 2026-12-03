@@ -277,6 +277,8 @@ type BlockValidation struct {
 	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
 	// step, so a test can judge at rows and lanes without a lane index.
 	stuckFlagJudge utxo.StuckFlagJudge
+	// stuckFlagCheckTimeout bounds a refused spend's stuck-flag check; zero is the default bound.
+	stuckFlagCheckTimeout time.Duration
 
 	// subtreeStore provides persistent storage for block subtrees
 	subtreeStore blob.Store
