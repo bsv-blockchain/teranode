@@ -1,11 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index 6ba4e4cce..47bdac4d5 100644
+index 6396edc30..0e6107949 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -4829,13 +4829,13 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
- func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration) error {
- 	for i, result := range results {
- 		select {
+@@ -4485,7 +4485,7 @@ func awaitStoreResults(ctx context.Context, caller string, results []chan StoreR
  		case r := <-result:
  			switch {
  			case r.Err != nil:
@@ -14,6 +11,3 @@ index 6ba4e4cce..47bdac4d5 100644
  			case r.Cancelled || !r.SubtreeStored:
  				return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
  			}
- 		case <-expired:
- 			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
- 		case <-ctx.Done():
