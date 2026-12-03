@@ -7,10 +7,10 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 )
 
-// txMapOpCounts is how many of each operation a countingTxMap served. setIfNotExists counts
-// SetIfNotExists and SetIfNotExistsAt, and inserted counts those calls that inserted.
+// txMapOpCounts is how many of each operation a countingTxMap served. set counts Set and SetAt,
+// setIfNotExists counts SetIfNotExists and SetIfNotExistsAt, and inserted counts those that inserted.
 type txMapOpCounts struct {
-	set, setIfNotExists, inserted, exists, get, delete int64
+	set, setIfNotExists, inserted, exists, get, delete, position int64
 }
 
 // countingTxMap wraps a TxInpointsMap and counts its operations.
@@ -21,7 +21,7 @@ type txMapOpCounts struct {
 type countingTxMap struct {
 	TxInpointsMap
 
-	set, setIfNotExists, inserted, exists, get, delete atomic.Int64
+	set, setIfNotExists, inserted, exists, get, delete, position atomic.Int64
 }
 
 func newCountingTxMap(inner TxInpointsMap) *countingTxMap {
@@ -31,6 +31,16 @@ func newCountingTxMap(inner TxInpointsMap) *countingTxMap {
 func (m *countingTxMap) Set(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) {
 	m.set.Add(1)
 	m.TxInpointsMap.Set(hash, inpoints)
+}
+
+func (m *countingTxMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) {
+	m.set.Add(1)
+	m.TxInpointsMap.SetAt(hash, inpoints, position)
+}
+
+func (m *countingTxMap) Position(hash chainhash.Hash) uint64 {
+	m.position.Add(1)
+	return m.TxInpointsMap.Position(hash)
 }
 
 func (m *countingTxMap) SetIfNotExists(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) (*subtreepkg.TxInpoints, bool) {
@@ -78,11 +88,12 @@ func (m *countingTxMap) counts() txMapOpCounts {
 		exists:         m.exists.Load(),
 		get:            m.get.Load(),
 		delete:         m.delete.Load(),
+		position:       m.position.Load(),
 	}
 }
 
 func (m *countingTxMap) resetCounts() {
-	for _, c := range []*atomic.Int64{&m.set, &m.setIfNotExists, &m.inserted, &m.exists, &m.get, &m.delete} {
+	for _, c := range []*atomic.Int64{&m.set, &m.setIfNotExists, &m.inserted, &m.exists, &m.get, &m.delete, &m.position} {
 		c.Store(0)
 	}
 }
