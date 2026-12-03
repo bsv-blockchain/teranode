@@ -1,8 +1,10 @@
 package subtreeprocessor
 
 // StoreResult is the final outcome of storing one subtree and its meta, delivered once on
-// NewSubtreeRequest.Result. ErrChan says only that the first attempt at both writes ended; a
-// failed write is retried afterwards and ErrChan is answered with nil either way. The result is
+// NewSubtreeRequest.Result. ErrChan carries an error only when the store fails before it starts
+// the writes, such as when the subtree cannot be serialized or an existing subtree's DAH update
+// fails; a write that was started and failed is retried afterwards, and ErrChan is answered with
+// nil. The result is
 // posted when the store is settled: stored on the first try or on a retry, or failed because
 // the retries ran out.
 //
