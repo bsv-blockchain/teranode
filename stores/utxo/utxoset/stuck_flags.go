@@ -22,16 +22,19 @@ import (
 // after them sees the chain as that writer left it, or waits for the clear and lands after it. Get is
 // not called while the transaction holds its connection, so one clear never needs two connections.
 
-// Row locks, in SetLocked's order: identity, then containment, then UTXO. Each returns the row's flags.
+// Row locks, in SetLocked's order: identity, then containment, then UTXO. Each returns the row's flags
+// and its created_at, which the UTXO rows do not carry.
 const (
-	stuckFlagLockIdentSQL = `SELECT flags FROM tx_ident WHERE leaf = $1::smallint AND txid = $2::bytea FOR NO KEY UPDATE`
-	stuckFlagLockMinedSQL = `SELECT flags FROM tx_mined WHERE txid = $1::bytea AND mined_height >= $2::int FOR NO KEY UPDATE`
-	stuckFlagLockUtxoSQL  = `SELECT flags FROM utxo WHERE leaf = $1::smallint AND ukey >= $2::uuid AND ukey <= $3::uuid AND txid = $4::bytea FOR NO KEY UPDATE`
+	stuckFlagLockIdentSQL = `SELECT flags, created_at FROM tx_ident WHERE leaf = $1::smallint AND txid = $2::bytea FOR NO KEY UPDATE`
+	stuckFlagLockMinedSQL = `SELECT flags, created_at FROM tx_mined WHERE txid = $1::bytea AND mined_height >= $2::int FOR NO KEY UPDATE`
+	stuckFlagLockUtxoSQL  = `SELECT flags, NULL::bigint FROM utxo WHERE leaf = $1::smallint AND ukey >= $2::uuid AND ukey <= $3::uuid AND txid = $4::bytea FOR NO KEY UPDATE`
 )
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
-	return s.readStuckFlags(ctx, hash)
+	state, _, err := s.readStuckFlags(ctx, hash)
+
+	return state, err
 }
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
@@ -56,9 +59,13 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	// The block list and lane position from before the locks. The judge asks the chain or the lane
 	// index after them, so a block that left the main chain since this read is still seen as gone.
-	state, err := s.readStuckFlags(ctx, hash)
+	state, createdAt, err := s.readStuckFlags(ctx, hash)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if s.stuckFlagReadHook != nil {
+		s.stuckFlagReadHook()
 	}
 
 	dbTx, err := s.pool.Begin(ctx)
@@ -72,12 +79,18 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 
 	// The lock as the rows hold it now: a SetLocked that committed before the locks is seen, and one
 	// that has not started waits for this transaction.
-	locked, err := lockStuckFlagRows(ctx, dbTx, hash, s.lookupFloor())
+	rows, err := lockStuckFlagRows(ctx, dbTx, hash, s.lookupFloor())
 	if err != nil {
 		return nil, nil, err
 	}
 
-	state.Records[0].Locked = locked
+	// A transaction deleted and created again since the read has a new created_at, and the block list
+	// read belongs to the old record: read and judge again.
+	if rows.createdAt != createdAt {
+		return state, nil, &utxo.StuckFlagsChangedError{TxHash: hash}
+	}
+
+	state.Records[0].Locked = rows.locked
 
 	if err = decide(ctx, state); err != nil {
 		return state, nil, err
@@ -98,9 +111,15 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 	return state, []utxo.StuckFlagRecord{state.Records[0]}, nil
 }
 
-// lockStuckFlagRows takes the write locks of every row of hash that SetLocked changes, and reports
-// whether any of them carries the lock.
-func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, floor int32) (bool, error) {
+// stuckFlagRows is what lockStuckFlagRows reads from the rows it locks: whether any carries the lock,
+// and the created_at Get reports, the identity row's or else a containment row's (0 when neither).
+type stuckFlagRows struct {
+	locked    bool
+	createdAt int64
+}
+
+// lockStuckFlagRows takes the write locks of every row of hash that SetLocked changes.
+func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, floor int32) (stuckFlagRows, error) {
 	leaf := LeafFor(hash[:])
 	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
 
@@ -110,18 +129,31 @@ func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, fl
 	batch.Queue(stuckFlagLockUtxoSQL, leaf, lo, hi, hash[:])
 
 	results := dbTx.SendBatch(ctx, batch)
-	locked := false
+
+	var (
+		got   stuckFlagRows
+		dated bool
+	)
 
 	for range 3 {
 		rows, err := results.Query()
 		if err == nil {
 			for rows.Next() {
-				var flags int16
-				if err = rows.Scan(&flags); err != nil {
+				var (
+					flags     int16
+					createdAt *int64
+				)
+
+				if err = rows.Scan(&flags, &createdAt); err != nil {
 					break
 				}
 
-				locked = locked || flags&FlagLocked != 0
+				got.locked = got.locked || flags&FlagLocked != 0
+
+				// The identity row comes first, so its created_at wins over a containment row's.
+				if !dated && createdAt != nil {
+					got.createdAt, dated = *createdAt, true
+				}
 			}
 
 			rows.Close()
@@ -134,23 +166,23 @@ func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, fl
 		if err != nil {
 			_ = results.Close()
 
-			return false, errors.NewStorageError("[utxoset][StuckFlags][%s] locking the rows", hash.String(), err)
+			return stuckFlagRows{}, errors.NewStorageError("[utxoset][StuckFlags][%s] locking the rows", hash.String(), err)
 		}
 	}
 
 	if err := results.Close(); err != nil {
-		return false, errors.NewStorageError("[utxoset][StuckFlags][%s] locking the rows", hash.String(), err)
+		return stuckFlagRows{}, errors.NewStorageError("[utxoset][StuckFlags][%s] locking the rows", hash.String(), err)
 	}
 
-	return locked, nil
+	return got, nil
 }
 
-// readStuckFlags reads the transaction's lock, mined block list and lane position through Get, which
-// knows where each lives.
-func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+// readStuckFlags reads the transaction's lock, mined block list, lane position and created_at through
+// Get, which knows where each lives.
+func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, int64, error) {
 	data, err := s.Get(ctx, &hash, fields.LanePosition)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	return &utxo.StuckFlagState{
@@ -158,5 +190,5 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.
 		Records:      []utxo.StuckFlagRecord{{Index: 0, Locked: data.Locked}},
 		BlockIDs:     data.BlockIDs,
 		LanePosition: data.LanePosition,
-	}, nil
+	}, data.CreatedAt, nil
 }

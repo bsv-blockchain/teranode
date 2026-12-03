@@ -185,6 +185,84 @@ func TestStuckLockClearSeesAnUnlockItWaitedFor(t *testing.T) {
 	require.Empty(t, got.res.Refusal)
 }
 
+// minedJudge says every transaction is mined on the main chain.
+type minedJudge struct{}
+
+func (minedJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (bool, string, error) {
+	return true, utxo.StuckFlagBasisBlockIDs, nil
+}
+
+func (minedJudge) Basis() string { return utxo.StuckFlagBasisBlockIDs }
+
+// A transaction deleted and created again, unmined and locked, between the clear's read and its row
+// locks is judged again from its new record, so the old record's block list cannot clear its lock.
+func TestStuckLockClearRejudgesARecreatedTransaction(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	hash := *tx.TxIDChainHash()
+
+	_, err := s.Create(ctx, tx, 99)
+	require.NoError(t, err)
+
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	var once sync.Once
+
+	s.stuckFlagReadHook = func() {
+		once.Do(func() {
+			require.NoError(t, s.Delete(ctx, &hash))
+			time.Sleep(2 * time.Millisecond) // a new created_at, which is in milliseconds
+
+			_, createErr := s.Create(ctx, tx, 99, utxo.WithLocked(true))
+			require.NoError(t, createErr)
+		})
+	}
+
+	res, err := utxo.CheckAndClearStuckFlags(ctx, s, utxo.BlockIDJudge{Chain: &stuckChain{on: true}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+
+	data, err := s.Get(ctx, &hash)
+	require.NoError(t, err)
+	require.True(t, data.Locked, "the new record keeps its lock")
+}
+
+// A transaction with an identity row and no UTXO or containment rows: a lock written while the clear
+// holds the identity row waits for it and survives.
+func TestStuckLockClearOnAnIdentityRowAlone(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	hash := *tx.TxIDChainHash()
+
+	_, err := s.Create(ctx, tx, 99)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, `DELETE FROM utxo WHERE txid = $1`, hash[:])
+	require.NoError(t, err)
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	lockErr := make(chan error, 1)
+	judge := &raceJudge{inner: minedJudge{}, after: func() {
+		lockErr <- s.SetLocked(ctx, []chainhash.Hash{hash}, true)
+	}}
+
+	_, err = utxo.CheckAndClearStuckFlags(ctx, s, judge, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.NoError(t, <-lockErr)
+
+	data, err := s.Get(ctx, &hash)
+	require.NoError(t, err)
+	require.True(t, data.Locked, "the lock written during the clear must not be undone")
+}
+
 // A clear holds one connection at a time, so it finishes on a pool of one.
 func TestStuckLockClearOnAOneConnectionPool(t *testing.T) {
 	parallelOnOwnDatabase(t)
