@@ -336,6 +336,8 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 		wantClears int
 		wantRetry  bool
 		hidden     bool
+		// noRetries sets validator_txlocked_maxRetries to 0: one attempt, then the check.
+		noRetries bool
 	}{
 		{name: "off: no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true},
 		{name: "shadow: check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, wantReads: 1},
@@ -343,6 +345,8 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 		{name: "lanes: creating cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating"), mined: true, wantClears: 1, wantRetry: true},
 		{name: "lanes: locked cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, wantClears: 1, wantRetry: true},
 		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating")},
+		{name: "lanes: no retries, still checked, cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating"), mined: true, noRetries: true, wantClears: 1, wantRetry: true},
+		{name: "shadow: no retries, still checked", step: settings.LaneMigrationShadow, refusal: errors.NewTxLockedError("locked"), mined: true, noRetries: true, wantReads: 1},
 		{name: "off: a refusal hidden by the error cap, no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true},
 		{name: "shadow: a refusal hidden by the error cap, check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true, wantReads: 1},
 		{name: "lanes: a refusal hidden by the error cap, cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, hidden: true, wantClears: 1, wantRetry: true},
@@ -354,6 +358,10 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 			v, _, childTx := newRetryHarness(t, store)
 			v.settings.UtxoStore.LaneMigration = tc.step
 			v.stuckFlagJudge = minedJudge(tc.mined)
+
+			if tc.noRetries {
+				v.settings.Validator.TxLockedMaxRetries = 0
+			}
 
 			parent := childTx.Inputs[0].PreviousTxIDChainHash()
 			store.state = &utxo.StuckFlagState{TxHash: *parent, Records: []utxo.StuckFlagRecord{{Index: 0, Locked: true, Creating: true}}}

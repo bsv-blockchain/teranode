@@ -566,8 +566,9 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	require.False(t, running, "a finished check is forgotten")
 }
 
-// TestRefusedSpendCheckEachKeepsFinishedAnswers pins that a check stopped by its bound keeps the
-// answers of the parents it finished, so a parent already cleared is not checked again.
+// TestRefusedSpendCheckEachKeepsFinishedAnswers pins what a check its bound stops returns: stopped
+// before a parent, it keeps the answers of the parents it finished; past its bound on the last
+// parent, it leaves every parent not free.
 func TestRefusedSpendCheckEachKeepsFinishedAnswers(t *testing.T) {
 	a, b, c := chainhash.Hash{0x71}, chainhash.Hash{0x72}, chainhash.Hash{0x73}
 	clearsStarted := 0
@@ -584,12 +585,20 @@ func TestRefusedSpendCheckEachKeepsFinishedAnswers(t *testing.T) {
 	require.Equal(t, 2, reached, "c is not reached once b's check runs past the bound")
 	require.Equal(t, []bool{true, false}, free, "a keeps its clear; b is not free")
 
-	require.Eventually(t, func() bool {
+	finished := func() bool {
 		stuckFlagChecksInFlight.mu.Lock()
 		defer stuckFlagChecksInFlight.mu.Unlock()
 
 		return len(stuckFlagChecksInFlight.calls) == 0
-	}, 5*time.Second, time.Millisecond, "b's clear finishes")
+	}
+	require.Eventually(t, finished, 5*time.Second, time.Millisecond, "b's clear finishes")
+
+	d, e := chainhash.Hash{0x74}, chainhash.Hash{0x75}
+	clearsStarted = 0
+	free, reached = check.CheckEach(context.Background(), &warnCounter{}, []chainhash.Hash{d, e})
+	require.Equal(t, 2, reached)
+	require.Equal(t, []bool{false, false}, free, "past the bound on the last parent, none is free")
+	require.Eventually(t, finished, 5*time.Second, time.Millisecond, "e's clear finishes")
 }
 
 // TestRecentStuckFlagChecks pins the window: a parent is checked again only once its window has
