@@ -52,7 +52,7 @@ func TestMinedLanePositions(t *testing.T) {
 	lua := routes[MinedLaneRouteLua]
 	require.Equal(t, uint64(8), lua.Positions)
 	require.Equal(t, uint64(8), lua.LaneCounts[2], "a position answered twice counts twice")
-	require.Equal(t, uint64(5), lua.Lanes[2].GetCardinality())
+	require.Equal(t, []uint64{10, 11, 12, 13, 99}, lua.Lanes[2].ToArray(), "within-lane positions")
 	require.Equal(t, uint64(4), lua.NoPosition)
 	require.Equal(t, uint64(4), lua.Unanswered, "an invalid position cannot say")
 	require.Equal(t, uint64(1), routes[MinedLaneRouteUtxoset].Unanswered)
