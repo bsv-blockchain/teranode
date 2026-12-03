@@ -136,11 +136,12 @@ With three instances and `number: 1`, only the standby that confirmed a commit
 is sure to have it. Promote only a standby that holds every confirmed commit.
 If none survives, any promotion is a set that mixes points in time.
 
-`synchronous_commit` and `fsync` matter with one instance too. With either
-`off`, a crash can lose commits that PostgreSQL had already confirmed, which
-takes the blockchain store back on its own. Keep `fsync` at `on`, the
-default, on the primary and on every standby, on storage that honours flush
-requests.
+`synchronous_commit` matters with one instance too. With it `off`, a crash
+can lose commits that PostgreSQL had already confirmed, which takes the
+blockchain store back on its own. Keep `fsync` and `full_page_writes` at
+`on`, the defaults, on the primary and on every standby, on storage that
+honours flush requests. With either `off`, a crash can lose or corrupt
+committed data.
 
 To check the setup, connect to the blockchain database as the role that
 Teranode uses, so that role and database settings apply, and run:
@@ -148,9 +149,10 @@ Teranode uses, so that role and database settings apply, and run:
 ```sql
 SHOW synchronous_commit;
 SHOW fsync;
+SHOW full_page_writes;
 ```
 
-Both must return `on`. Run `SHOW fsync;` on every standby too. Then, as a
+All three must return `on`. Run the last two on every standby too. Then, as a
 monitoring role with `pg_read_all_stats`, run this on the primary:
 
 ```sql
