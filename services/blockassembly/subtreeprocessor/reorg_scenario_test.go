@@ -396,19 +396,7 @@ func TestReorgScenario_AwaitedStore_StoreThatDoesNotFinishInTimeFailsTheReorg(t 
 // At deadline 0 no request carries a Result, so a write that failed and went to the retry path is
 // invisible to the reorg, as on main: the wait is on ErrChan, which such a write answers with nil.
 func TestReorgScenario_AwaitedStore_NoDeadlineWaitsOnErrChanAsBefore(t *testing.T) {
-	// every write fails its first try: a request that asks for its result gets a failed one, and
-	// ErrChan is answered with nil, as the store does for a write handed to the retry path
-	failedFirstWrite := func(req NewSubtreeRequest) {
-		if req.Result != nil {
-			req.Result <- StoreResult{Err: errors.NewStorageError("injected store failure")}
-		}
-
-		if req.ErrChan != nil {
-			req.ErrChan <- nil
-		}
-	}
-
-	sc, r, _ := newAwaitedStoreScenario(t, 0, failedFirstWrite)
+	sc, r, _ := newAwaitedStoreScenario(t, 0, failAwaited)
 
 	require.NoError(t, sc.run(t))
 	require.Positive(t, sc.utxo.markCount(true)+sc.utxo.markCount(false))
