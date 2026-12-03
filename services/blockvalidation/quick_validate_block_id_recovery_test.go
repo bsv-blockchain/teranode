@@ -161,10 +161,19 @@ func (h *preBindHarness) requireStoredUnder(block *model.Block, id uint32) {
 func (h *preBindHarness) openFileChain() blockchainstore.Store {
 	h.t.Helper()
 
+	// One process holds the file at a time: the store a restart replaces is closed first, and the
+	// last one when the test ends, so none runs on past its test.
+	if h.fileChain != nil {
+		require.NoError(h.t, h.fileChain.Close(context.Background()))
+	} else {
+		h.t.Cleanup(func() { _ = h.fileChain.Close(context.Background()) })
+	}
+
 	logger := ulogger.NewErrorTestLogger(h.t)
 
 	store, err := blockchainstore.NewStore(logger, &url.URL{Scheme: "sqlite", Path: "/blockchain"}, h.bv.settings)
 	require.NoError(h.t, err)
+	h.fileChain = store
 	startBlockIDsApart(h.t, store)
 
 	localClient, err := blockchain.NewLocalClient(logger, h.bv.settings, store, nil, nil)
