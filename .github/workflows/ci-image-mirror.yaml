@@ -73,8 +73,9 @@ jobs:
           .github/scripts/mirror-ci-images.sh "$DEST" $EXTRA_IMAGES
 
   # When a floating tag moves (16-alpine, 8.1, latest), the version it pointed at stays in the
-  # package with no tag. This deletes those after a week, so the mirror holds the listed images
-  # and not their history. The action keeps the per-architecture images a tagged image uses.
+  # package with no tag. This deletes those after a week, in the packages of the images listed in
+  # .github/ci-images.txt. An image copied only through the "images" input, or dropped from the
+  # list, is not pruned here. The action keeps the per-architecture images a tagged image uses.
   prune:
     name: Delete untagged copies
     needs: mirror
