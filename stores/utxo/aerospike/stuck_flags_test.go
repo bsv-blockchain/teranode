@@ -374,6 +374,46 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// A single-record create takes no creation lock. Deleted and created again unmined during the
+			// judgement, the record is back at generation 1, so only the block list tells it apart.
+			name: "a single-record transaction re-created at the same generation keeps its lock",
+			run: func(t *testing.T, f *fixture) {
+				single := txWithOutputs(t, 2)
+				singleHash := *single.TxIDChainHash()
+
+				_, err := f.store.Create(f.ctx, single, createdAt, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: createdAt, OnLongestChain: true}), utxo.WithLocked(true))
+				require.NoError(t, err)
+
+				generation := func() uint32 {
+					key, keyErr := aerospike.NewKey(f.store.namespace, f.store.setName, uaerospike.CalculateKeySourceInternal(&singleHash, 0))
+					require.NoError(t, keyErr)
+
+					header, getErr := f.client.GetHeader(nil, key)
+					require.NoError(t, getErr)
+
+					return header.Generation
+				}
+
+				require.Equal(t, uint32(1), generation())
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					require.NoError(t, f.store.Delete(f.ctx, &singleHash))
+
+					_, createErr := f.store.Create(f.ctx, single, createdAt, utxo.WithLocked(true))
+					require.NoError(t, createErr)
+					require.Equal(t, uint32(1), generation(), "pre-condition: the same generation as the record judged")
+				}}
+
+				res, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, judge, singleHash, utxo.StuckFlagOptions{Caller: "test"})
+				require.NoError(t, err)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+
+				meta, err := f.store.Get(f.ctx, &singleHash, fields.Locked)
+				require.NoError(t, err)
+				require.True(t, meta.Locked)
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

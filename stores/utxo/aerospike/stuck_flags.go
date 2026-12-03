@@ -51,13 +51,15 @@ var stuckFlagMasterBins = []string{
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
-	return s.readStuckFlags(ctx, hash, true)
+	state, _, err := s.readStuckFlags(ctx, hash, true)
+
+	return state, err
 }
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	// A first read without the lock, so a transaction with nothing stuck costs no write.
-	state, err := s.readStuckFlags(ctx, hash, true)
+	state, _, err := s.readStuckFlags(ctx, hash, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -86,8 +88,11 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		}
 	}()
 
-	// The records as no create can change them while the lock is held.
-	if state, err = s.readStuckFlags(ctx, hash, false); err != nil {
+	// The records as no create of more than one record can change them while the lock is held. A
+	// single-record create takes no creation lock, and a record deleted and created again starts at
+	// generation 1 again, so the master's write also checks the bins the judgement read.
+	state, fence, err := s.readStuckFlags(ctx, hash, false)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -108,7 +113,12 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
 		}
 
-		if err = s.clearStuckRecord(hash, record, lockExpiry); err != nil {
+		var recordFence *aerospike.Expression
+		if record.Index == 0 {
+			recordFence = fence
+		}
+
+		if err = s.clearStuckRecord(hash, record, lockExpiry, recordFence); err != nil {
 			return state, cleared, err
 		}
 
@@ -120,25 +130,25 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 
 // readStuckFlags reads the master, then each page it counts, the creation lock when checkLock is set
 // (the clear holding that lock itself sets it false) and, for an external transaction, whether the
-// blob store holds its raw data.
-func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLock bool) (*utxo.StuckFlagState, error) {
+// blob store holds its raw data. It also returns the master's decision fence (masterDecisionFence).
+func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLock bool) (*utxo.StuckFlagState, *aerospike.Expression, error) {
 	masterKey, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
 	if keyErr != nil {
-		return nil, errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), keyErr)
+		return nil, nil, errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), keyErr)
 	}
 
 	master, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), masterKey, stuckFlagMasterBins...)
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return nil, errors.NewTxNotFoundError("[StuckFlags][%s] no master record", hash.String())
+			return nil, nil, errors.NewTxNotFoundError("[StuckFlags][%s] no master record", hash.String())
 		}
 
-		return nil, errors.NewStorageError("[StuckFlags][%s] reading the master record", hash.String(), aErr)
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] reading the master record", hash.String(), aErr)
 	}
 
 	blockIDs, err := processBlockIDs(master.Bins)
 	if err != nil {
-		return nil, errors.NewStorageError("[StuckFlags][%s] reading the master's block list", hash.String(), err)
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] reading the master's block list", hash.String(), err)
 	}
 
 	state := &utxo.StuckFlagState{
@@ -157,28 +167,68 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 	if !counted && state.Records[0].Creating {
 		// As the mined write's follow-up (readExtraRecordCounts) refuses it: without a count, clearing
 		// the master could mark a transaction complete with pages nobody checked.
-		return nil, errors.NewStorageError("[StuckFlags][%s] the master has creating but no extra record count", hash.String())
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] the master has creating but no extra record count", hash.String())
 	}
 
 	if pages > 0 {
 		if err = s.readStuckPages(hash, pages, state); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if checkLock {
 		if state.CreationLockHeld, err = s.creationLockHeld(hash); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if binIsTrue(master.Bins[fields.External.String()]) {
 		if state.RawDataMissing, err = s.rawDataMissing(ctx, hash); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	return state, nil
+	fence, err := masterDecisionFence(master.Bins)
+	if err != nil {
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] reading the master's decision bins", hash.String(), err)
+	}
+
+	return state, fence, nil
+}
+
+// masterDecisionFence matches a master whose block list and lane position, the bins a judgement reads,
+// are as they were read. A master that matches gets the same judgement, whatever happened to it since.
+func masterDecisionFence(bins aerospike.BinMap) (*aerospike.Expression, error) {
+	blockIDs, err := binUnchanged(bins, fields.BlockIDs.String())
+	if err != nil {
+		return nil, err
+	}
+
+	position, err := binUnchanged(bins, fields.LanePosition.String())
+	if err != nil {
+		return nil, err
+	}
+
+	return aerospike.ExpAnd(blockIDs, position), nil
+}
+
+// binUnchanged matches a record whose bin name holds what bins holds for it, or is absent as there.
+func binUnchanged(bins aerospike.BinMap, name string) (*aerospike.Expression, error) {
+	switch value := bins[name].(type) {
+	case nil:
+		return aerospike.ExpNot(aerospike.ExpBinExists(name)), nil
+	case []interface{}:
+		items := make([]aerospike.Value, len(value))
+		for i, item := range value {
+			items[i] = aerospike.NewValue(item)
+		}
+
+		return aerospike.ExpEq(aerospike.ExpListBin(name), aerospike.ExpListVal(items...)), nil
+	case int:
+		return aerospike.ExpEq(aerospike.ExpIntBin(name), aerospike.ExpIntVal(int64(value))), nil
+	default:
+		return nil, errors.NewProcessingError("bin %s holds a %T", name, value)
+	}
 }
 
 // readStuckPages reads the flags and generation of pages 1 to pages into state; a page that does not
@@ -262,9 +312,9 @@ func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, 
 
 // clearStuckRecord clears the flags record had when read: locked is set false, as SetLocked(false)
 // leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
-// that read; a record changed or deleted since returns *utxo.StuckFlagsChangedError. The write gives up
-// by lockExpiry, when the creation lock may be gone.
-func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time) error {
+// that read and, when fence is set, a record it matches; a record changed or deleted since returns
+// *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
+func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time, fence *aerospike.Expression) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
 	if err != nil {
 		return errors.NewProcessingError("[StuckFlags][%s] record %d key", hash.String(), record.Index, err)
@@ -274,6 +324,8 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 	if policyErr != nil {
 		return policyErr
 	}
+
+	policy.FilterExpression = fence
 
 	ops := make([]*aerospike.Operation, 0, 2)
 	if record.Locked {
@@ -290,7 +342,7 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 	}
 
 	if _, aErr := operate(policy, key, ops...); aErr != nil {
-		if aErr.Matches(types.GENERATION_ERROR, types.KEY_NOT_FOUND_ERROR) {
+		if aErr.Matches(types.GENERATION_ERROR, types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
 			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: record.Index}
 		}
 
