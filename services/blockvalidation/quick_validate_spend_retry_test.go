@@ -802,8 +802,11 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 			t.Run(site.name+"/"+tc.name, func(t *testing.T) {
 				ctx := context.Background()
 
+				// The namespace is shared and keeps the batch size it was first written with, so the
+				// parent takes enough outputs for three records: the master, page 1 and page 2.
 				tSettings := quickTestSettings(t, false)
-				tSettings.UtxoStore.UtxoBatchSize = 4 // ten outputs: the master holds 0-3, page 1 4-7, page 2 8-9
+				outputs := 2*tSettings.UtxoStore.UtxoBatchSize + 2
+				last := uint32(outputs - 1)
 
 				store := openQuickLaneAerospike(t, tSettings, false)
 				aero, ok := store.(*utxoaerospike.Store)
@@ -814,7 +817,7 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 				require.NoError(t, parent.From("0000000000000000000000000000000000000000000000000000000000000000", 0,
 					"76a914000000000000000000000000000000000000000088ac", 1000))
 
-				for range 10 {
+				for range outputs {
 					require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
 				}
 
@@ -846,9 +849,9 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 					require.NoError(t, aero.GetClient().PutBins(nil, key(idx), aerospike.NewBin(fields.Creating.String(), true)))
 				}
 
-				out := parent.Outputs[9]
+				out := parent.Outputs[last]
 				child := bt.NewTx()
-				require.NoError(t, child.From(hash.String(), 9, out.LockingScript.String(), out.Satoshis))
+				require.NoError(t, child.From(hash.String(), last, out.LockingScript.String(), out.Satoshis))
 				require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
 
 				u := newQuickTestBlockValidation(t, tSettings, store)
@@ -869,9 +872,9 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 				require.Equal(t, tc.wantErr, creating(2), "page 2's flag")
 				require.Equal(t, tc.wantErr, creating(0), "the master's flag")
 
-				res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &hash, Vout: 9, UTXOHash: mustUTXOHash(t, &hash, 9, out)})
+				res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &hash, Vout: last, UTXOHash: mustUTXOHash(t, &hash, last, out)})
 				require.NoError(t, err)
-				require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of output 9")
+				require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of the last output")
 			})
 		}
 	}
