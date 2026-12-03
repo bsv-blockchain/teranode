@@ -114,7 +114,7 @@ func TestLanePositionContractPostgres(t *testing.T) {
 	}
 }
 
-// BatchDecorate returns the lane position when the caller names it, and a Get
+// BatchDecorate and the validator's parent read return the lane position, and a Get
 // that does not name it leaves the field zero.
 func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 	ctx := context.Background()
@@ -134,6 +134,11 @@ func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 	require.NoError(t, db.BatchDecorate(ctx, items, fields.LanePosition))
 	require.NoError(t, items[0].Err)
 	require.Equal(t, want, items[0].Data.LanePosition)
+
+	parents, err := db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *hash, Vout: 0}})
+	require.NoError(t, err)
+	require.NoError(t, parents[0].Err)
+	require.Equal(t, want, parents[0].LanePosition, "strict lane input needs the parent's position from this read")
 
 	md, err := db.Get(ctx, hash, fields.Fee)
 	require.NoError(t, err)

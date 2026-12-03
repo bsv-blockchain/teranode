@@ -1608,10 +1608,12 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				validHash, valid := laneInputMeta(1, lane.Pack(2, 7))
 				plainHash, plain := laneInputMeta(2, lane.None)
 				badHash := mixedKey(3)
+				badForGetMeta := mixedKey(4)
 
 				require.NoError(t, c.SetCache(&validHash, valid))
 				require.NoError(t, c.SetCache(&plainHash, plain))
 				require.NoError(t, c.cache.SetFromBytes(badHash[:], []byte{1, 2, 3}))
+				require.NoError(t, c.cache.SetFromBytes(badForGetMeta[:], []byte{1, 2, 3}))
 
 				c.laneStrict = strict
 
@@ -1659,6 +1661,17 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				} else {
 					require.NoError(t, err)
 				}
+
+				// GetMeta on an entry that does not decode: strict refuses it, non-strict reads the store.
+				err = c.GetMeta(ctx, &badForGetMeta, &meta.Data{})
+				if strict {
+					require.ErrorContains(t, err, "does not decode")
+				} else if err != nil {
+					require.NotContains(t, err.Error(), "does not decode")
+				}
+
+				_, found = c.cache.Get(badForGetMeta)
+				require.False(t, found, "either way the entry is evicted")
 			})
 		}
 	}

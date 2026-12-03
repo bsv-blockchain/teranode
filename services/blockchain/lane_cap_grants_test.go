@@ -2,6 +2,7 @@ package blockchain
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // capGrantsStore answers LaneCapGrants with fixed grants, or err, and records the height it was
@@ -137,20 +138,29 @@ func (s *conversionStore) LaneConversionComplete(_ context.Context, segment uint
 	return s.complete[segment], nil
 }
 
-// conversionServer answers a Client's GetLaneConversionFinished from a server, as gRPC would.
-type conversionServer struct {
-	blockchain_api.BlockchainAPIClient
-	server *Blockchain
-}
-
-func (c *conversionServer) GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, _ ...grpc.CallOption) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
-	return c.server.GetLaneConversionFinished(ctx, in)
-}
-
 // Strict lane input at shadow turns on only when the newest conversion segment is complete, however
 // the store lists them, whether the answer comes from the store, the local client or the gRPC client.
 func TestLaneConversionFinished(t *testing.T) {
 	tc := setup(t)
+
+	// The service over a real gRPC server and connection, so the call's registration and wire
+	// mapping are exercised; each row swaps the store under it.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	grpcServer := grpc.NewServer()
+	blockchain_api.RegisterBlockchainAPIServer(grpcServer, tc.server)
+
+	go grpcServer.Serve(lis) //nolint:errcheck // ends with Stop
+
+	t.Cleanup(grpcServer.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	remote := &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: tc.logger}
 
 	tests := []struct {
 		name        string
@@ -175,7 +185,6 @@ func TestLaneConversionFinished(t *testing.T) {
 			tc.server.store = store
 
 			local := &LocalClient{store: store}
-			remote := &Client{client: &conversionServer{server: tc.server}, logger: tc.logger}
 
 			for name, finished := range map[string]func(context.Context) (bool, error){
 				"local": local.LaneConversionFinished,

@@ -55,6 +55,14 @@ func (b *lockFreeBackend) Set(hash *chainhash.Hash, data *meta.Data) error {
 // Get allocates a *meta.Data per hit, as the byte backend does; the batch
 // read path (GetRawMulti + GetMetaCachedInto) does not.
 func (b *lockFreeBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
+	data, ok, _ := b.GetChecked(hash)
+
+	return data, ok
+}
+
+// GetChecked is Get that returns the decode error of a present entry that does not decode, which
+// it evicts as Get does.
+func (b *lockFreeBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool, error) {
 	scratchPtr := improvedCacheGetScratchPool.Get().(*[]byte)
 	scratch := (*scratchPtr)[:0]
 
@@ -64,20 +72,20 @@ func (b *lockFreeBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
 	}()
 
 	if !b.cache.Get(&scratch, hash[:]) {
-		return nil, false
+		return nil, false, nil
 	}
 
 	data := &meta.Data{}
 	if err := meta.NewMetaDataFromBytes(scratch, data); err != nil {
 		b.cache.Del(hash[:])
-		return nil, false
+		return nil, false, err
 	}
 
 	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
 	// does not read.
 	data.LanePosition = meta.CachedPositionOf(scratch)
 
-	return data, true
+	return data, true, nil
 }
 
 func (b *lockFreeBackend) GetMulti(hashes []chainhash.Hash, _ []uint64, out []*meta.Data) {

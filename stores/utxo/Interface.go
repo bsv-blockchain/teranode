@@ -604,8 +604,8 @@ type ParentOutput struct {
 	// Height is the creation height, valid only when Status is ParentOutputMined.
 	Height uint32
 	// LanePosition is the parent transaction's own lane position (util/lane), read in the same
-	// call. Zero means the store did not read it or holds none: a store reads it only with lane
-	// positions on (utxostore_laneMigration shadow), and a parent created before that has none.
+	// call. Zero means the store did not read it or holds none, as for a parent created before
+	// lane positions were on.
 	LanePosition uint64
 	// IsCoinbase is whether the parent is a coinbase, read in the same call, for the lanes shadow
 	// only. Like LanePosition it is filled only with lane positions on, by the stores that give

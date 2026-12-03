@@ -396,6 +396,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 	tests := []struct {
 		name       string
 		shadow     bool
+		noLease    bool
 		finished   bool
 		finishErr  error
 		wantAsked  int
@@ -405,6 +406,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
+		{name: "shadow, no lane lease, conversion finished", shadow: true, noLease: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "off", finished: true},
 	}
 
@@ -421,7 +423,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				return tt.finished, tt.finishErr
 			}
 
-			d := &Stores{}
+			d := &Stores{skipLaneLease: tt.noLease}
 
 			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
 			require.Equal(t, tt.wantAsked, asked)

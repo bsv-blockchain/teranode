@@ -111,8 +111,9 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 		return nil, err
 	}
 
-	// Lane positions go to the real store, before any test wrapper, so the allocator is found on it.
-	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneLease {
+	// Every process that reads lane input decides whether it is strict, including one that creates
+	// no records and so takes no lane lease, such as legacy with a remote validator.
+	if appSettings.UtxoStore.LaneMigration.Stamps() {
 		if err := d.decideLaneStrict(ctx, logger, appSettings); err != nil {
 			if closeErr := store.Close(ctx); closeErr != nil {
 				logger.Warnf("[lane] could not close the UTXO store after failing to decide strict lane input: %v", closeErr)
@@ -120,7 +121,10 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 
 			return nil, err
 		}
+	}
 
+	// Lane positions go to the real store, before any test wrapper, so the allocator is found on it.
+	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneLease {
 		if err := d.giveLanePositions(ctx, logger, appSettings, store); err != nil {
 			// The singleton stays unset, so a retry starts clean, and the store just opened is not leaked.
 			if closeErr := store.Close(ctx); closeErr != nil {

@@ -142,6 +142,31 @@ func (t *TxMetaCache) admitStrict(values [][]byte) error {
 // readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
 // missing or invalid: such an entry can only have got in before strict input, and is an error, not
 // a miss.
+// checkedGetter is a byte backend whose read tells a present entry that does not decode from a miss.
+type checkedGetter interface {
+	GetChecked(hash chainhash.Hash) (*meta.Data, bool, error)
+}
+
+// cacheGet is t.cache.Get, except that under strict lane input a present entry that does not decode
+// is an error rather than a miss.
+func (t *TxMetaCache) cacheGet(hash chainhash.Hash) (*meta.Data, bool, error) {
+	checked, isChecked := t.cache.(checkedGetter)
+	if !t.laneStrict || !isChecked {
+		data, ok := t.cache.Get(hash)
+
+		return data, ok, nil
+	}
+
+	data, ok, err := checked.GetChecked(hash)
+	if err != nil {
+		lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+
+		return nil, false, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hash, err)
+	}
+
+	return data, ok, nil
+}
+
 func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
 	if !t.laneStrict || lane.Valid(position) {
 		return nil
@@ -772,7 +797,12 @@ func (t *TxMetaCache) BucketLocality() bool {
 // This is one of the primary interface methods that proxies calls to the underlying store
 // with a caching layer in between for improved performance.
 func (t *TxMetaCache) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
-	if cached, ok := t.cache.Get(*hash); ok && !t.tombstones.contains(hash[:]) {
+	cached, ok, err := t.cacheGet(*hash)
+	if err != nil && !t.tombstones.contains(hash[:]) {
+		return err
+	}
+
+	if ok && !t.tombstones.contains(hash[:]) {
 		// In pointer mode the cache hands out the same *meta.Data to every
 		// concurrent reader. *data = *cached copies the struct but
 		// ParentTxHashes still points at the cache's backing slice — a
