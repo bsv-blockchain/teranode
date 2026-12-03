@@ -188,6 +188,17 @@ jobs:
               (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.benchmem \
                 -test.benchtime=${{ matrix.benchtime || '1s' }} -test.short -test.timeout=25m \
                 -test.count=1 -test.run='^$') | tee -a "$3"
+              # The pipeline's status is tee's, so read the binary's own. A PR-side failure
+              # fails the job. A base-side one only warns: the base is main, and a PR that
+              # fixes a benchmark broken on main would otherwise fail its own job.
+              status=${PIPESTATUS[0]}
+              if [ "$status" -ne 0 ]; then
+                if [ "$1" = pr ]; then
+                  echo "::error::benchmark binary for $pkg exited $status on the PR side"
+                  exit "$status"
+                fi
+                echo "::warning::benchmark binary for $pkg exited $status on the base side, so its base results are incomplete"
+              fi
             done
           }
 
