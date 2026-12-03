@@ -754,15 +754,14 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			return hits, err
 		}
 
-		// The decoder above ignores unknown flag bits; strict input holds the entry to the whole
-		// cache form, as admission and the single read do.
-		if t.laneStrict {
-			if _, _, err = meta.OwnCacheBytesView(entry); err != nil {
-				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
-				t.cache.Del(hashes[i][:])
+		// The decoder above already walked the entry to an exact 8-byte own position, which
+		// readStrict checked, but it ignores flag bits past the five it decodes; strict input
+		// refuses those, as admission and the single read do.
+		if t.laneStrict && entry[16]&^0b11111 != 0 {
+			lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+			t.cache.Del(hashes[i][:])
 
-				return hits, errors.NewProcessingError("txmeta cache entry for %s is not the cache form under strict lane input", hashes[i], err)
-			}
+			return hits, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i])
 		}
 
 		carver.advance(np, nv)
