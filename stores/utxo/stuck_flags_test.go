@@ -528,16 +528,16 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	store.beforeClear = func() { <-gate }
 	check := RefusedSpendCheck{Store: store, Step: settings.LaneMigrationLanes, Judge: fixedJudge{mined: true}, Caller: "shared"}
 
-	inFlight := func() (running bool, waiters int) {
+	inFlight := func() (running bool, waiters, finished int) {
 		stuckFlagChecksInFlight.mu.Lock()
 		defer stuckFlagChecksInFlight.mu.Unlock()
 
 		call, ok := stuckFlagChecksInFlight.calls[inFlightStuckFlagKey{parent: parent}]
 		if !ok {
-			return false, 0
+			return false, 0, 0
 		}
 
-		return true, call.waiters
+		return true, call.waiters, len(call.finished)
 	}
 
 	first, second := make(chan bool, 1), make(chan bool, 1)
@@ -546,10 +546,13 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	t.Cleanup(cancelFirst)
 
 	go func() { first <- check.Check(firstCtx, &warnCounter{}, []chainhash.Hash{parent}) }()
-	require.Eventually(t, func() bool { running, _ := inFlight(); return running }, 5*time.Second, time.Millisecond, "the first check starts")
+	require.Eventually(t, func() bool { running, _, _ := inFlight(); return running }, 5*time.Second, time.Millisecond, "the first check starts")
 
 	go func() { second <- check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{parent}) }()
-	require.Eventually(t, func() bool { _, waiters := inFlight(); return waiters == 1 }, 5*time.Second, time.Millisecond, "the second waits on the first")
+	require.Eventually(t, func() bool { _, waiters, _ := inFlight(); return waiters == 1 }, 5*time.Second, time.Millisecond, "the second waits on the first")
+
+	_, _, finished := inFlight()
+	require.Zero(t, finished, "callers with no window leave nothing to run when the check ends")
 
 	// The spend that started the check runs out of time; the check runs on for the one still waiting.
 	require.False(t, <-first, "the spend that ran out of time gets no retry")
@@ -558,7 +561,7 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 	require.True(t, <-second, "the waiting spend retries on the clear")
 	require.Equal(t, 1, store.clears, "one clear for both spends")
 
-	running, _ := inFlight()
+	running, _, _ := inFlight()
 	require.False(t, running, "a finished check is forgotten")
 }
 

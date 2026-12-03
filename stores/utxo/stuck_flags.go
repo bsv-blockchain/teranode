@@ -581,9 +581,16 @@ func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warn
 			continue
 		}
 
+		// Only a claim needs releasing, and the window allows one claim of a parent at a time, so a
+		// check holds at most one release, however many callers join it.
+		var release func()
+		if c.Recent != nil {
+			release = func() { c.Recent.release(parent) }
+		}
+
 		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), timeout, func(checkCtx context.Context) (*StuckFlagResult, error) {
 			return CheckAndClearStuckFlags(checkCtx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
-		}, func() { c.Recent.release(parent) })
+		}, release)
 
 		if err != nil {
 			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)
@@ -705,8 +712,8 @@ type inFlightStuckFlagCall struct {
 
 // do runs check for parent, or joins the check of parent already running, and waits for its
 // answer until ctx ends. The check runs under a context of its own, bounded by timeout from its
-// start, so a caller that gives up or runs out of time does not end it for the others. finished
-// runs when the check ends, even after every caller has stopped waiting.
+// start, so a caller that gives up or runs out of time does not end it for the others. finished,
+// when not nil, runs when the check ends, even after every caller has stopped waiting.
 func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash, checkOnly bool, timeout time.Duration, check func(context.Context) (*StuckFlagResult, error), finished func()) (*StuckFlagResult, error) {
 	key := inFlightStuckFlagKey{parent: parent, checkOnly: checkOnly}
 
@@ -739,7 +746,9 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 		}()
 	}
 
-	call.finished = append(call.finished, finished)
+	if finished != nil {
+		call.finished = append(call.finished, finished)
+	}
 
 	g.mu.Unlock()
 
