@@ -1658,6 +1658,12 @@ func TestSmokeTests(t *testing.T) {
 		tests.Spend(t, store)
 	})
 
+	t.Run("aerospike_stuck_locked_flag", func(t *testing.T) {
+		store := newStore(t, false)
+
+		tests.StuckLockedFlag(t, store)
+	})
+
 	t.Run("aerospike_reset", func(t *testing.T) {
 		store := newStore(t, true)
 

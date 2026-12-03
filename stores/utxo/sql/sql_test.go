@@ -1084,6 +1084,12 @@ func Test_SmokeTests(t *testing.T) {
 		tests.SetLockedBehavior(t, db)
 	})
 
+	t.Run("stuck locked flag", func(t *testing.T) {
+		db, _ := setup(ctx, t)
+
+		tests.StuckLockedFlag(t, db)
+	})
+
 	t.Run("set conflicting behavior", func(t *testing.T) {
 		db, _ := setup(ctx, t)
 

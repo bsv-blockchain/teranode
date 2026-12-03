@@ -140,6 +140,21 @@ UTXO store. If Aerospike reports device-full or stop-writes errors:
 - For larger mainnet capacity, plan a custom Aerospike layout outside the basic
   quickstart defaults.
 
+## A Spend Is Refused TX_LOCKED or TX_CREATING
+
+A transaction mined on the main chain whose outputs are refused with
+`TX_CREATING` (error 41) or `TX_LOCKED` (error 37) has a flag its create or its
+unlock failed to clear. Check, then clear it:
+
+```bash
+teranode-cli clear-stuck-flags --tx <txid> --check-only
+teranode-cli clear-stuck-flags --tx <txid>
+```
+
+Use `--block <hash>` for every transaction of a block. A refusal of
+`not_mined` is correct: an unmined transaction keeps its flags. See
+"Clear Stuck Flags" in the developer's CLI guide for the other reasons.
+
 ## Grafana Shows No Data
 
 Prometheus needs time to scrape initial metrics. If dashboards remain empty:

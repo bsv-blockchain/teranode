@@ -1,0 +1,230 @@
+package utxo
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeStuckStore is a StuckFlagClearer over one state. Each clear call takes the next entry of
+// changes: true makes it fail as changed after deciding.
+type fakeStuckStore struct {
+	Store
+	state   *StuckFlagState
+	readErr error
+	changes []bool
+	clears  int
+	reads   int
+}
+
+func (f *fakeStuckStore) ReadStuckFlags(context.Context, chainhash.Hash) (*StuckFlagState, error) {
+	f.reads++
+
+	return f.state, f.readErr
+}
+
+func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error) {
+	if f.readErr != nil {
+		return nil, nil, f.readErr
+	}
+
+	if err := decide(ctx, f.state); err != nil {
+		return f.state, nil, err
+	}
+
+	call := f.clears
+	f.clears++
+
+	if call < len(f.changes) && f.changes[call] {
+		return f.state, nil, &StuckFlagsChangedError{TxHash: hash, Index: 0}
+	}
+
+	return f.state, f.state.StuckRecords(), nil
+}
+
+type fixedJudge struct {
+	mined  bool
+	reason string
+	err    error
+}
+
+func (j fixedJudge) MinedOnMainChain(context.Context, *StuckFlagState) (bool, string, error) {
+	return j.mined, j.reason, j.err
+}
+
+func (j fixedJudge) Basis() string { return StuckFlagBasisBlockIDs }
+
+type fakeRows map[uint64]bool
+
+func (r fakeRows) MinedOnMainChain(pos uint64) (bool, string) {
+	if r[pos] {
+		return true, ""
+	}
+
+	return false, StuckFlagNotMined
+}
+
+type fakeChainChecker struct {
+	onChain bool
+	err     error
+	asked   []uint32
+}
+
+func (c *fakeChainChecker) CheckBlockIsInCurrentChain(_ context.Context, ids []uint32) (bool, error) {
+	c.asked = ids
+
+	return c.onChain, c.err
+}
+
+// TestCheckAndClearStuckFlags pins each outcome of the check: what it clears, what refuses it and
+// that a changed record is judged again, at most stuckFlagMaxAttempts times.
+func TestCheckAndClearStuckFlags(t *testing.T) {
+	ctx := context.Background()
+	hash := chainhash.Hash{0x51}
+
+	stuck := func() *StuckFlagState {
+		return &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{
+			{Index: 0, Locked: true},
+			{Index: 1, Creating: true},
+			{Index: 2},
+		}}
+	}
+
+	cases := []struct {
+		name        string
+		store       *fakeStuckStore
+		judge       StuckFlagJudge
+		checkOnly   bool
+		wantRefusal string
+		wantCleared []uint32
+		wantErr     bool
+		wantClears  int
+		wantOutcome string
+		wantReason  string
+	}{
+		{name: "mined: cleared", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
+		{name: "not mined: refused", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
+		{name: "creation lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.CreationLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagCreationLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagCreationLockHeld},
+		{name: "check only: would clear, nothing written", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, checkOnly: true, wantRefusal: StuckFlagCheckOnly, wantOutcome: stuckFlagOutcomeWouldClear, wantReason: StuckFlagCheckOnly},
+		{name: "nothing stuck: no judgement, nothing cleared", store: &fakeStuckStore{state: &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantClears: 1},
+		{name: "changed once: judged again and cleared", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 2, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
+		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged},
+		{name: "not found", store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound},
+		{name: "judge failure is an error", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{err: errors.NewServiceError("chain down")}, wantErr: true},
+		{name: "read failure is an error", store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initStuckFlagMetrics()
+
+			caller := "test_" + tc.name
+			var before float64
+			if tc.wantOutcome != "" {
+				before = testutil.ToFloat64(prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagLocked, "master", caller, tc.wantReason))
+			}
+
+			res, err := CheckAndClearStuckFlags(ctx, tc.store, tc.judge, hash, StuckFlagOptions{Caller: caller, CheckOnly: tc.checkOnly})
+			if tc.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRefusal, res.Refusal)
+
+			var cleared []uint32
+			for _, r := range res.Cleared {
+				cleared = append(cleared, r.Index)
+			}
+
+			require.Equal(t, tc.wantCleared, cleared)
+
+			if tc.checkOnly {
+				require.Zero(t, tc.store.clears, "check-only must not call the clear")
+				require.Equal(t, 1, tc.store.reads)
+			} else {
+				require.Equal(t, tc.wantClears, tc.store.clears)
+			}
+
+			if tc.wantOutcome != "" {
+				after := testutil.ToFloat64(prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagLocked, "master", caller, tc.wantReason))
+				require.InDelta(t, 1, after-before, 0, "the master's locked flag is counted once")
+			}
+		})
+	}
+}
+
+// TestCheckAndClearStuckFlagsNeedsAClearer: a store without the method is an error, not a refusal.
+func TestCheckAndClearStuckFlagsNeedsAClearer(t *testing.T) {
+	_, err := CheckAndClearStuckFlags(context.Background(), &MockUtxostore{}, fixedJudge{mined: true}, chainhash.Hash{}, StuckFlagOptions{Caller: "test"})
+	require.ErrorContains(t, err, "cannot clear stuck flags")
+}
+
+// TestStuckFlagJudges pins the judge each lane migration step uses and what each answers.
+func TestStuckFlagJudges(t *testing.T) {
+	ctx := context.Background()
+	rows := fakeRows{42: true}
+	chain := &fakeChainChecker{onChain: true}
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		require.Equal(t, StuckFlagBasisBlockIDs, NewStuckFlagJudge(step, chain, rows).Basis(), step)
+	}
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		require.Equal(t, StuckFlagBasisRows, NewStuckFlagJudge(step, chain, rows).Basis(), step)
+	}
+
+	blockIDs := BlockIDJudge{Chain: chain}
+
+	mined, reason, err := blockIDs.MinedOnMainChain(ctx, &StuckFlagState{})
+	require.NoError(t, err)
+	require.False(t, mined, "no block list is not mined, without asking the chain")
+	require.Equal(t, StuckFlagNotMined, reason)
+	require.Nil(t, chain.asked)
+
+	mined, _, err = blockIDs.MinedOnMainChain(ctx, &StuckFlagState{BlockIDs: []uint32{3, 9}})
+	require.NoError(t, err)
+	require.True(t, mined)
+	require.Equal(t, []uint32{3, 9}, chain.asked)
+
+	chain.onChain = false
+	mined, reason, err = blockIDs.MinedOnMainChain(ctx, &StuckFlagState{BlockIDs: []uint32{3}})
+	require.NoError(t, err)
+	require.False(t, mined)
+	require.Equal(t, StuckFlagNotMined, reason)
+
+	chain.err = errors.NewServiceError("down")
+	_, _, err = blockIDs.MinedOnMainChain(ctx, &StuckFlagState{BlockIDs: []uint32{3}})
+	require.Error(t, err)
+
+	rowJudge := RowJudge{Rows: rows}
+
+	mined, _, err = rowJudge.MinedOnMainChain(ctx, &StuckFlagState{LanePosition: 42, BlockIDs: nil})
+	require.NoError(t, err)
+	require.True(t, mined, "rows judge by the position, whatever the block list says")
+
+	mined, reason, _ = rowJudge.MinedOnMainChain(ctx, &StuckFlagState{LanePosition: 43, BlockIDs: []uint32{3}})
+	require.False(t, mined)
+	require.Equal(t, StuckFlagNotMined, reason)
+
+	mined, reason, _ = RowJudge{}.MinedOnMainChain(ctx, &StuckFlagState{LanePosition: 42})
+	require.False(t, mined)
+	require.Equal(t, StuckFlagNotReady, reason)
+}
+
+// TestStuckFlagStateWarnings: a missing page and missing raw data are each reported once.
+func TestStuckFlagStateWarnings(t *testing.T) {
+	state := &StuckFlagState{Records: []StuckFlagRecord{{Index: 0, Creating: true}, {Index: 1, Missing: true, Creating: true}, {Index: 2, Missing: true}}, RawDataMissing: true}
+
+	require.Equal(t, []string{StuckFlagMissingPage, StuckFlagMissingRawData}, state.Warnings())
+	require.Equal(t, []StuckFlagRecord{{Index: 0, Creating: true}}, state.StuckRecords(), "a missing page has nothing to clear")
+	require.Equal(t, "master", state.Records[0].Kind())
+	require.Equal(t, "page", state.Records[1].Kind())
+}

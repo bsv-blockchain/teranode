@@ -315,6 +315,33 @@ Options:
 - `--vout` - Output index in the parent (default: 0)
 - `--spender` - Transaction id the output names as its spender (required)
 
+#### Clear Stuck Flags
+
+Clear the `locked` and `creating` flags left on the UTXO records of a transaction that is already mined on the main chain:
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli clear-stuck-flags --tx <txid> [--check-only]
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli clear-stuck-flags --block <block hash> [--check-only]
+```
+
+The two flags are normally cleared by the path that set them: the unlock after block assembly takes a transaction, and the last step of a multi-record create. When that step fails (a full disk, a process killed at the wrong moment), the flag stays. A record left `creating` refuses every spend of its outputs with `TX_CREATING` (error 41), block validation's included. A record left `locked` refuses this node's own mempool and legacy-relay spends with `TX_LOCKED` (error 37). Before this command, the next block that mined the transaction again was the only repair.
+
+For each transaction the command clears both flags on every record that has one, pages first and the master last, only when the transaction is mined on the main chain and no process holds its creation lock. It judges "mined on the main chain" the way the node does at its `utxostore_laneMigration` step: from the record's mined block list at `off` and `shadow`, from the lane rows at `rows` and `lanes`. On Aerospike each record's write expects the record unchanged since the check, and on SQL and utxoset the check and the clear run in one database transaction, so a lock written in between (a coinbase move-back, conflict resolution) is never undone. It can run beside a running node.
+
+It warns, without refusing the clear, about a page record the master counts that does not exist, and about an externally stored transaction whose raw data is missing from the blob store. It never finishes a create: a missing page stays missing, and a spend of its outputs fails as not found. On the SQL store the clear is the store's own unlock, which also recomputes the row's delete-at height.
+
+Each transaction prints one line: `CLEARED`, `WOULD` (with `--check-only`), `REFUSED` with its reason, or `ERROR`, and a transaction with no flag prints nothing. A summary line follows. The reasons are `not_mined`, `creation_lock_held` (try again once the lock's TTL, at most 300 s, has passed), `not_found`, `no_position` and `not_ready` (at `rows` and `lanes`), and `changed` (a record kept changing between the check and the clear). Exit code 1 when any transaction was refused, not found or failed.
+
+The metric `teranode_utxo_stuck_flags_total` counts each flag cleared, refused or that would be cleared, by flag, record kind (master or page), caller and reason; `teranode_utxo_stuck_flag_warnings_total` counts the warnings.
+
+Options:
+
+- `--tx` - Transaction id to check and clear
+- `--block` - Block hash: check and clear the coinbase and every transaction of the block's subtrees
+- `--check-only` - Report what would be cleared and clear nothing (default: false)
+
+Give exactly one of `--tx` and `--block`.
+
 ### Benchmarking Tools
 
 Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.

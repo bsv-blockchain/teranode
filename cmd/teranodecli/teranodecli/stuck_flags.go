@@ -1,0 +1,297 @@
+package teranodecli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/cmd/rewindblockchain/rewindblockchain"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+)
+
+const clearStuckFlagsLongHelp = `Clears the locked and creating flags a transaction's records were left with when the path that
+normally clears them failed: the unlock after block assembly takes a transaction, the end of a
+multi-record create (a full disk, or a process killed at the wrong moment). A record left creating
+refuses every spend of its outputs, block validation's included; one left locked refuses this node's
+own mempool and legacy-relay spends. Until now the next block's mined write was the only repair.
+
+Give one transaction with --tx, or every transaction of a block, its coinbase included, with
+--block. For each transaction the command checks, then clears both flags on every record that has
+one (pages first, the master last), or names what blocked the clear:
+
+  not_mined           the transaction is not mined on the main chain; nothing is ever cleared
+                      before it is, which is the node's normal rule
+  creation_lock_held  a process holds the transaction's creation lock, so its create may still
+                      be running; try again once the lock's TTL (at most 300 s) has passed
+  no_position, not_ready
+                      at utxostore_laneMigration rows or lanes: the transaction has no lane
+                      position, or the lane index did not load
+  changed             a record kept changing between the check and the clear
+
+"Mined on the main chain" is judged as the node judges it at its utxostore_laneMigration step: from
+the record's mined block list at off and shadow, and from the lane rows at rows and lanes. Each
+clear expects the record unchanged since the check, so a lock written in between is never undone.
+
+It also warns, without refusing the clear, about a page record the master counts that does not exist
+and about an externally stored transaction whose raw data is missing from the blob store. It never
+finishes a create or writes anything but the two flags: a missing page stays missing, and a spend of
+its outputs fails as not found. On the SQL store the clear is the store's own unlock, which also
+recomputes the row's delete-at height.
+
+--check-only reports what it would clear and clears nothing. The command can run beside a running
+node. It exits 1 when a transaction it was asked to clear is refused, not found or fails.`
+
+// clearStuckFlagsTimeout bounds one transaction's check and clear.
+const clearStuckFlagsTimeout = 30 * time.Second
+
+// clearStuckFlagsIndexWait bounds the wait for the lane index's first load at rows and lanes.
+const clearStuckFlagsIndexWait = 2 * time.Minute
+
+type clearStuckFlagsFlags struct {
+	tx        *string
+	block     *string
+	checkOnly *bool
+}
+
+func registerClearStuckFlagsFlags(fs *flag.FlagSet) *clearStuckFlagsFlags {
+	return &clearStuckFlagsFlags{
+		tx:        fs.String("tx", "", "Transaction id to check and clear"),
+		block:     fs.String("block", "", "Block hash: check and clear every transaction of the block"),
+		checkOnly: fs.Bool("check-only", false, "Report what would be cleared and clear nothing"),
+	}
+}
+
+// clearStuckFlagsExecute opens the blockchain client and the UTXO store and runs the command.
+func clearStuckFlagsExecute(logger ulogger.Logger, tSettings *settings.Settings, f *clearStuckFlagsFlags, out io.Writer) func(args []string) error {
+	return func(args []string) error {
+		if (*f.tx == "") == (*f.block == "") {
+			return errors.NewInvalidArgumentError("give exactly one of --tx and --block")
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		chain, err := blockchain.NewClient(ctx, logger, tSettings, "clear-stuck-flags")
+		if err != nil {
+			return errors.NewServiceError("failed to connect to the blockchain service", err)
+		}
+
+		store, err := utxofactory.NewStore(ctx, logger, tSettings, "clear-stuck-flags", false)
+		if err != nil {
+			return errors.NewStorageError("failed to open the UTXO store", err)
+		}
+
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer closeCancel()
+
+			_ = store.Close(closeCtx)
+		}()
+
+		judge, err := clearStuckFlagsJudge(ctx, logger, tSettings, chain)
+		if err != nil {
+			return err
+		}
+
+		var txIDs []chainhash.Hash
+
+		if *f.tx != "" {
+			hash, hashErr := chainhash.NewHashFromStr(*f.tx)
+			if hashErr != nil {
+				return errors.NewInvalidArgumentError("--tx is not a transaction id", hashErr)
+			}
+
+			txIDs = []chainhash.Hash{*hash}
+		} else {
+			blockHash, hashErr := chainhash.NewHashFromStr(*f.block)
+			if hashErr != nil {
+				return errors.NewInvalidArgumentError("--block is not a block hash", hashErr)
+			}
+
+			subtrees, storeErr := rewindblockchain.NewSubtreeStore(logger, tSettings)
+			if storeErr != nil {
+				return storeErr
+			}
+
+			if txIDs, err = blockTxIDs(ctx, chain, subtrees, blockHash); err != nil {
+				return err
+			}
+		}
+
+		return clearStuckFlags(ctx, store, judge, txIDs, *f.checkOnly, out)
+	}
+}
+
+// clearStuckFlagsJudge returns the judge for the node's lane migration step. At rows and lanes it
+// starts a lane index over the blockchain service and waits for its first load.
+func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, chain blockchain.ClientI) (utxostore.StuckFlagJudge, error) {
+	step := tSettings.UtxoStore.LaneMigration
+	if step != settings.LaneMigrationRows && step != settings.LaneMigrationLanes {
+		return utxostore.NewStuckFlagJudge(step, chain, nil), nil
+	}
+
+	reader := lanereader.Start(ctx, logger, tSettings, chain)
+
+	waitCtx, cancel := context.WithTimeout(ctx, clearStuckFlagsIndexWait)
+	defer cancel()
+
+	for reader.Snapshot() == nil {
+		select {
+		case <-waitCtx.Done():
+			return nil, errors.NewServiceUnavailableError("the lane index did not load within %s", clearStuckFlagsIndexWait)
+		case <-time.After(time.Second):
+		}
+	}
+
+	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
+}
+
+// blockTxIDs lists the block's coinbase and every transaction of its subtrees.
+func blockTxIDs(ctx context.Context, chain blockchain.ClientI, subtrees blob.Store, blockHash *chainhash.Hash) ([]chainhash.Hash, error) {
+	block, err := chain.GetBlock(ctx, blockHash)
+	if err != nil {
+		return nil, errors.NewServiceError("failed to read block %s", blockHash.String(), err)
+	}
+
+	var txIDs []chainhash.Hash
+
+	if block.CoinbaseTx != nil {
+		txIDs = append(txIDs, *block.CoinbaseTx.TxIDChainHash())
+	}
+
+	reader := &minedSetAuditor{subtrees: subtrees}
+
+	for _, subtreeHash := range block.Subtrees {
+		nodes, _, reason, readErr := reader.subtreeNodes(ctx, subtreeHash, math.MaxUint64)
+		if readErr != nil {
+			return nil, readErr
+		}
+
+		if reason != "" {
+			return nil, errors.NewProcessingError("block %s: %s", blockHash.String(), reason)
+		}
+
+		for _, node := range nodes {
+			if !node.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+				txIDs = append(txIDs, node)
+			}
+		}
+	}
+
+	return txIDs, nil
+}
+
+// clearStuckFlags checks and clears each transaction, prints one line for each that had a flag, a
+// warning or an error, then a summary, and returns an error when any was refused, not found or failed.
+func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, txIDs []chainhash.Hash, checkOnly bool, out io.Writer) error {
+	var cleared, wouldClear, refused, failed, clean int
+
+	for _, txID := range txIDs {
+		txCtx, cancel := context.WithTimeout(ctx, clearStuckFlagsTimeout)
+		result, err := utxostore.CheckAndClearStuckFlags(txCtx, store, judge, txID, utxostore.StuckFlagOptions{Caller: "cli", CheckOnly: checkOnly})
+		cancel()
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return errors.NewProcessingError("stopped at %s", txID.String(), err)
+			}
+
+			failed++
+
+			_, _ = fmt.Fprintf(out, "ERROR     %s: %v\n", txID.String(), err)
+
+			continue
+		}
+
+		for _, warning := range result.Warnings {
+			_, _ = fmt.Fprintf(out, "WARNING   %s: %s\n", txID.String(), describeStuckFlagWarning(warning))
+		}
+
+		switch {
+		case result.Refusal == utxostore.StuckFlagCheckOnly:
+			wouldClear++
+
+			_, _ = fmt.Fprintf(out, "WOULD     %s: would clear %s\n", txID.String(), describeStuckRecords(result.State.StuckRecords()))
+		case result.Refusal != "":
+			refused++
+
+			_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s\n", txID.String(), result.Refusal, describeStillStuck(result.State))
+		case len(result.Cleared) > 0:
+			cleared++
+
+			_, _ = fmt.Fprintf(out, "CLEARED   %s: %s\n", txID.String(), describeStuckRecords(result.Cleared))
+		default:
+			clean++
+		}
+	}
+
+	_, _ = fmt.Fprintf(out, "\n%d transaction(s): %d cleared, %d would clear, %d refused, %d failed, %d with no flag\n",
+		len(txIDs), cleared, wouldClear, refused, failed, clean)
+
+	if refused > 0 || failed > 0 {
+		return errors.NewProcessingError("%d transaction(s) not cleared, %d failed", refused, failed)
+	}
+
+	return nil
+}
+
+// describeStuckRecords names each record's flags, such as "locked on the master, creating on page 2".
+func describeStuckRecords(records []utxostore.StuckFlagRecord) string {
+	parts := make([]string, 0, len(records))
+
+	for _, r := range records {
+		var flags []string
+		if r.Locked {
+			flags = append(flags, utxostore.StuckFlagLocked)
+		}
+
+		if r.Creating {
+			flags = append(flags, utxostore.StuckFlagCreating)
+		}
+
+		where := "the master"
+		if r.Index > 0 {
+			where = fmt.Sprintf("page %d", r.Index)
+		}
+
+		parts = append(parts, strings.Join(flags, " and ")+" on "+where)
+	}
+
+	return strings.Join(parts, ", ")
+}
+
+func describeStillStuck(state *utxostore.StuckFlagState) string {
+	records := state.StuckRecords()
+	if len(records) == 0 {
+		return ""
+	}
+
+	return " (still set: " + describeStuckRecords(records) + ")"
+}
+
+func describeStuckFlagWarning(warning string) string {
+	switch warning {
+	case utxostore.StuckFlagMissingPage:
+		return "a page record the master counts does not exist; it stays missing and a spend of its outputs fails as not found"
+	case utxostore.StuckFlagMissingRawData:
+		return "the transaction is stored externally and the blob store has neither its transaction nor its outputs file"
+	default:
+		return warning
+	}
+}

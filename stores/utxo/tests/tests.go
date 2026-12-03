@@ -1184,6 +1184,155 @@ func SetLockedBehavior(t *testing.T, db utxostore.Store) {
 	require.NoError(t, err)
 }
 
+// stuckFlagChain is the main chain as the stuck-flag tests set it: the block IDs on it.
+type stuckFlagChain struct {
+	mu      sync.Mutex
+	onChain map[uint32]bool
+}
+
+func (c *stuckFlagChain) set(blockID uint32, on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.onChain[blockID] = on
+}
+
+func (c *stuckFlagChain) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uint32) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, id := range blockIDs {
+		if c.onChain[id] {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// moveBackJudge judges with inner, then, once, plays a coinbase move-back between the judgement and
+// the clear: the block leaves the main chain and the transaction is locked again. It waits up to two
+// seconds for that lock, which a store that holds the rows while it clears makes wait for the clear.
+type moveBackJudge struct {
+	inner    utxostore.StuckFlagJudge
+	moveBack func()
+	once     sync.Once
+}
+
+func (j *moveBackJudge) MinedOnMainChain(ctx context.Context, state *utxostore.StuckFlagState) (bool, string, error) {
+	mined, reason, err := j.inner.MinedOnMainChain(ctx, state)
+
+	j.once.Do(func() {
+		finished := make(chan struct{})
+
+		go func() {
+			j.moveBack()
+			close(finished)
+		}()
+
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	return mined, reason, err
+}
+
+func (j *moveBackJudge) Basis() string { return j.inner.Basis() }
+
+// StuckLockedFlag pins utxo.CheckAndClearStuckFlags on the locked flag every store has: an unmined
+// lock is left alone, a lock on a transaction mined on the main chain is cleared and its output
+// spends again, check-only clears nothing, and a coinbase move-back's lock written between the
+// judgement and the clear is never undone.
+func StuckLockedFlag(t *testing.T, db utxostore.Store) {
+	ctx := context.Background()
+
+	tx := newTestTx(t, 6_100_000)
+	hash := *tx.TxIDChainHash()
+
+	_, _, err := db.SpendAndCreate(ctx, tx, 1000, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	utxoHash, err := util.UTXOHashFromOutput(&hash, tx.Outputs[0], 0)
+	require.NoError(t, err)
+
+	status := func() int {
+		t.Helper()
+
+		resp, getErr := db.GetSpend(ctx, &utxostore.Spend{TxID: &hash, Vout: 0, UTXOHash: utxoHash})
+		require.NoError(t, getErr)
+
+		return resp.Status
+	}
+
+	const blockID = 7
+
+	chain := &stuckFlagChain{onChain: map[uint32]bool{}}
+	judge := utxostore.BlockIDJudge{Chain: chain}
+	opts := utxostore.StuckFlagOptions{Caller: "test"}
+
+	run := func(j utxostore.StuckFlagJudge, o utxostore.StuckFlagOptions) *utxostore.StuckFlagResult {
+		t.Helper()
+
+		res, runErr := utxostore.CheckAndClearStuckFlags(ctx, db, j, hash, o)
+		require.NoError(t, runErr)
+
+		return res
+	}
+
+	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	res := run(judge, opts)
+	require.Equal(t, utxostore.StuckFlagNotMined, res.Refusal, "an unmined lock is left alone")
+	require.Empty(t, res.Cleared)
+	require.Equal(t, int(utxostore.Status_LOCKED), status())
+
+	// The mined write clears the lock, so the stuck lock is written after it, as a failed unlock leaves it.
+	_, err = db.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxostore.MinedBlockInfo{BlockID: blockID, BlockHeight: 1001, OnLongestChain: true})
+	require.NoError(t, err)
+	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	res = run(judge, opts)
+	require.Equal(t, utxostore.StuckFlagNotMined, res.Refusal, "mined only in a block off the main chain")
+	require.Equal(t, int(utxostore.Status_LOCKED), status())
+
+	chain.set(blockID, true)
+
+	res = run(judge, utxostore.StuckFlagOptions{Caller: "test", CheckOnly: true})
+	require.Equal(t, utxostore.StuckFlagCheckOnly, res.Refusal)
+	require.Equal(t, int(utxostore.Status_LOCKED), status(), "check-only clears nothing")
+
+	res = run(judge, opts)
+	require.Empty(t, res.Refusal)
+	require.Len(t, res.Cleared, 1)
+	require.True(t, res.Cleared[0].Locked)
+	require.Equal(t, uint32(0), res.Cleared[0].Index)
+	require.Equal(t, int(utxostore.Status_OK), status())
+
+	res = run(judge, opts)
+	require.Empty(t, res.Refusal, "nothing left to clear is not a refusal")
+	require.Empty(t, res.Cleared)
+
+	// A coinbase move-back between the judgement and the clear: the block leaves the main chain, then
+	// the transaction is locked. Whichever order the store settles the two writes in, the lock stays.
+	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	lockErr := make(chan error, 1)
+	moveBack := &moveBackJudge{inner: judge, moveBack: func() {
+		chain.set(blockID, false)
+
+		lockErr <- db.SetLocked(ctx, []chainhash.Hash{hash}, true)
+	}}
+
+	_ = run(moveBack, opts)
+	require.NoError(t, <-lockErr)
+	require.Equal(t, int(utxostore.Status_LOCKED), status(), "the move-back's lock must not be undone")
+
+	res = run(judge, opts)
+	require.Equal(t, utxostore.StuckFlagNotMined, res.Refusal)
+}
+
 // SetConflictingBehavior tests the SetConflicting lifecycle:
 //   - Creating a tx as conflicting makes its outputs report Status_CONFLICTING via GetSpend
 //   - Spending a conflicting tx returns ErrTxConflicting

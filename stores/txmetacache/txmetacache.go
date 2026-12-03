@@ -1497,6 +1497,27 @@ func (t *TxMetaCache) SetConflicting(ctx context.Context, txHashes []chainhash.H
 	return affectedSpends, spendingChildren, nil
 }
 
+// ReadStuckFlags implements utxo.StuckFlagClearer by passing the call to the wrapped store. A clear
+// leaves the cache as SetLocked(false) does: neither updates a cached entry's locked bit.
+func (t *TxMetaCache) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+	clearer, ok := utxo.As[utxo.StuckFlagClearer](t.utxoStore)
+	if !ok {
+		return nil, errors.NewProcessingError("[TxMetaCache] the wrapped UTXO store cannot clear stuck flags")
+	}
+
+	return clearer.ReadStuckFlags(ctx, hash)
+}
+
+// ClearStuckFlags implements utxo.StuckFlagClearer by passing the call to the wrapped store.
+func (t *TxMetaCache) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	clearer, ok := utxo.As[utxo.StuckFlagClearer](t.utxoStore)
+	if !ok {
+		return nil, nil, errors.NewProcessingError("[TxMetaCache] the wrapped UTXO store cannot clear stuck flags")
+	}
+
+	return clearer.ClearStuckFlags(ctx, hash, decide)
+}
+
 // SetLocked marks transactions as locked and not spendable.
 //
 // Parameters:

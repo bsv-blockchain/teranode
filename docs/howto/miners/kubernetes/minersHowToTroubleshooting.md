@@ -18,6 +18,7 @@ Last modified: 21-October-2025
     - [Check Services Dashboard**](#check-services-dashboard)
 - [Recovery Procedures](#recovery-procedures)
     - [Third Party Component Failure](#third-party-component-failure)
+    - [A Spend Is Refused TX_LOCKED or TX_CREATING](#a-spend-is-refused-tx_locked-or-tx_creating)
 
 ## Health Checks and System Monitoring
 
@@ -170,6 +171,10 @@ Check your Grafana `TERANODE Service Overview` dashboard:
 Teranode is highly dependent on its third party dependencies. Postgres, Kafka and Aerospike are critical for Teranode operations, and the node cannot work without them.
 
 If a third party service fails, you must restore its functionality. Once it is back, please restart Teranode cleanly following the instructions in the [How to Start and Stop Teranode in Kubernetes](minersHowToStopStartKubernetesTeranode.md) guide.
+
+### A Spend Is Refused TX_LOCKED or TX_CREATING
+
+A transaction mined on the main chain whose outputs are refused with `TX_CREATING` (error 41) or `TX_LOCKED` (error 37) has a flag its create or its unlock failed to clear. Run `teranode-cli clear-stuck-flags --tx <txid> --check-only` in a Teranode pod, then again without `--check-only` to clear it, or `--block <hash>` for every transaction of a block. A refusal of `not_mined` is correct: an unmined transaction keeps its flags. See "Clear Stuck Flags" in the [developer's CLI guide](../../developersHowToTeranodeCLI.md) for the other reasons.
 
 ------
 

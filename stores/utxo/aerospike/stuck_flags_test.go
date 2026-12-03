@@ -1,0 +1,291 @@
+package aerospike
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/stretchr/testify/require"
+)
+
+// stuckChain is the main chain the stuck-flag tests judge against: the block IDs on it.
+type stuckChain map[uint32]bool
+
+func (c stuckChain) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uint32) (bool, error) {
+	for _, id := range blockIDs {
+		if c[id] {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// hookJudge judges with inner and runs once after the first judgement, between it and the clear.
+type hookJudge struct {
+	inner utxo.StuckFlagJudge
+	after func()
+	calls int
+}
+
+func (j *hookJudge) MinedOnMainChain(ctx context.Context, state *utxo.StuckFlagState) (bool, string, error) {
+	mined, reason, err := j.inner.MinedOnMainChain(ctx, state)
+
+	j.calls++
+	if j.calls == 1 && j.after != nil {
+		j.after()
+	}
+
+	return mined, reason, err
+}
+
+func (j *hookJudge) Basis() string { return j.inner.Basis() }
+
+// stuckChild spends one output of parent.
+func stuckChild(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
+	t.Helper()
+
+	out := parent.Outputs[vout]
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(parent.TxIDChainHash().String(), vout, out.LockingScript.String(), out.Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
+
+	return child
+}
+
+// TestClearStuckFlags pins the Aerospike clear on a transaction of three records (batch size 4, ten
+// outputs: the master holds 0-3, page 1 holds 4-7, page 2 holds 8-9) mined in block 7.
+func TestClearStuckFlags(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	const (
+		blockID     = 7
+		createdAt   = 100
+		spendHeight = createdAt + 1_000 // the parent spends the zero hash, so it matures as a coinbase
+	)
+
+	type fixture struct {
+		ctx    context.Context
+		store  *Store
+		client *uaerospike.Client
+		parent *bt.Tx
+		hash   chainhash.Hash
+		chain  stuckChain
+	}
+
+	setFlag := func(t *testing.T, f *fixture, idx uint32, bin string, value interface{}) {
+		t.Helper()
+		require.NoError(t, f.client.PutBins(nil, recordKey(t, f.store, &f.hash, idx), aerospike.NewBin(bin, value)))
+	}
+
+	flags := func(t *testing.T, f *fixture, idx uint32) (locked, creating bool) {
+		t.Helper()
+
+		rec, err := f.client.Get(nil, recordKey(t, f.store, &f.hash, idx))
+		require.NoError(t, err)
+
+		return binIsTrue(rec.Bins[fields.Locked.String()]), binIsTrue(rec.Bins[fields.Creating.String()])
+	}
+
+	spend := func(t *testing.T, f *fixture, vout uint32, ignoreLocked bool) error {
+		t.Helper()
+
+		_, err := f.store.Spend(f.ctx, stuckChild(t, f.parent, vout), spendHeight, utxo.IgnoreFlags{IgnoreLocked: ignoreLocked})
+
+		return err
+	}
+
+	check := func(t *testing.T, f *fixture, judge utxo.StuckFlagJudge) *utxo.StuckFlagResult {
+		t.Helper()
+
+		res, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, judge, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+		require.NoError(t, err)
+
+		return res
+	}
+
+	indexes := func(records []utxo.StuckFlagRecord) []uint32 {
+		out := make([]uint32, 0, len(records))
+		for _, r := range records {
+			out = append(out, r.Index)
+		}
+
+		return out
+	}
+
+	cases := []struct {
+		name string
+		run  func(t *testing.T, f *fixture)
+	}{
+		{
+			// A create killed after clearCreatingFlag cleared page 1, then mined: page 2 and the master
+			// refuse every spend, block validation's too, until the check clears them.
+			name: "create killed after its first page cleared",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 2, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				require.ErrorIs(t, spend(t, f, 9, true), errors.ErrTxCreating, "a block spend of page 2")
+				require.ErrorIs(t, spend(t, f, 0, true), errors.ErrTxCreating, "a block spend of the master")
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Empty(t, res.Refusal)
+				require.Equal(t, []uint32{2, 0}, indexes(res.Cleared), "pages first, the master last")
+				require.True(t, res.Cleared[0].Creating)
+
+				require.NoError(t, spend(t, f, 9, false), "the mempool spends page 2")
+				require.NoError(t, spend(t, f, 0, true), "a block spends the master")
+			},
+		},
+		{
+			name: "page locked under an unlocked master",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+				require.ErrorIs(t, spend(t, f, 5, false), errors.ErrTxLocked)
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{1}, indexes(res.Cleared))
+				require.True(t, res.Cleared[0].Locked)
+				require.False(t, res.Cleared[0].Creating)
+
+				require.NoError(t, spend(t, f, 5, false))
+			},
+		},
+		{
+			name: "not mined on the main chain is left alone",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+				f.chain[blockID] = false
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+				require.Empty(t, res.Cleared)
+
+				locked, _ := flags(t, f, 1)
+				_, creating := flags(t, f, 0)
+				require.True(t, locked)
+				require.True(t, creating)
+			},
+		},
+		{
+			name: "creation lock held",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				lockKey, token, err := f.store.acquireLock(&f.hash, 3)
+				require.NoError(t, err)
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, utxo.StuckFlagCreationLockHeld, res.Refusal)
+
+				require.NoError(t, f.store.releaseLock(lockKey, token))
+
+				res = check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
+			},
+		},
+		{
+			name: "missing page and raw data are reported, not refused",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				_, err := f.client.Delete(nil, recordKey(t, f.store, &f.hash, 2))
+				require.NoError(t, err)
+
+				for _, fileType := range []fileformat.FileType{fileformat.FileTypeTx, fileformat.FileTypeOutputs} {
+					_ = f.store.externalStore.Del(f.ctx, f.hash[:], fileType)
+				}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Empty(t, res.Refusal)
+				require.Equal(t, []uint32{1, 0}, indexes(res.Cleared))
+				require.ElementsMatch(t, []string{utxo.StuckFlagMissingPage, utxo.StuckFlagMissingRawData}, res.Warnings)
+
+				_, err = f.client.Get(nil, recordKey(t, f.store, &f.hash, 2))
+				require.True(t, err.Matches(types.KEY_NOT_FOUND_ERROR), "the missing page stays missing")
+			},
+		},
+		{
+			// A write between the read and the clear moves the record's generation, so the clear fails
+			// and the check reads and judges again.
+			name: "lock written between the check and the clear",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					setFlag(t, f, 1, fields.Locked.String(), true)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, 2, judge.calls, "the changed record is judged again")
+				require.Equal(t, []uint32{1}, indexes(res.Cleared))
+			},
+		},
+		{
+			// The move-back takes the block off the main chain, then locks the transaction. The clear
+			// judged before the move fails on the changed records, and the fresh judgement refuses.
+			name: "coinbase move-back racing the clear",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 2, fields.Locked.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					f.chain[blockID] = false
+					require.NoError(t, f.store.SetLocked(f.ctx, []chainhash.Hash{f.hash}, true))
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+
+				for idx := uint32(0); idx <= 2; idx++ {
+					locked, _ := flags(t, f, idx)
+					require.True(t, locked, "record %d keeps the move-back's lock", idx)
+				}
+			},
+		},
+		{
+			name: "creating master without a page count fails",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.TotalExtraRecs.String(), nil)
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.ErrorContains(t, err, "creating but no extra record count")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, client := setupStoreForLockTest(t)
+			store.utxoBatchSize = 4
+
+			parent := txWithOutputs(t, 10)
+			_, err := store.Create(ctx, parent, createdAt)
+			require.NoError(t, err)
+
+			hash := *parent.TxIDChainHash()
+
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&hash}, utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: createdAt, OnLongestChain: true})
+			require.NoError(t, err)
+
+			tc.run(t, &fixture{ctx: ctx, store: store, client: client, parent: parent, hash: hash, chain: stuckChain{blockID: true}})
+		})
+	}
+}

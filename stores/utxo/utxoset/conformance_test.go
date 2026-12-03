@@ -199,6 +199,13 @@ func TestConformance(t *testing.T) {
 		tests.SetLockedBehavior(t, db)
 	})
 
+	// The stuck-flag clear on the lock: left alone unmined, cleared once mined on the main chain,
+	// and a move-back's lock written between the judgement and the clear is never undone.
+	t.Run("StuckLockedFlag", func(t *testing.T) {
+		db, _ := newUncheckpointedStore(t)
+		tests.StuckLockedFlag(t, db)
+	})
+
 	// Re-spending a UTXO with the SAME spending transaction is a no-op success, not a double
 	// spend. Block validation replays a block it has already applied, and a store that raised
 	// there could never re-apply one.

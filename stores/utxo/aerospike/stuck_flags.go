@@ -1,0 +1,261 @@
+package aerospike
+
+import (
+	"context"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+)
+
+// The store side of utxo.CheckAndClearStuckFlags (stores/utxo/stuck_flags.go).
+//
+// A multi-record transaction has a master record (index 0) and pages (1 to totalExtraRecs). A spend
+// checks the flags of the record it addresses, so a page can refuse a spend while its master does
+// not. The clear writes each flagged record on its own, pages first and the master last, as
+// clearCreatingFlag does, and each write expects the generation the decision was read at, so a lock
+// written after the read makes the write fail and the check run again rather than undo it.
+
+// stuckFlagMasterBins are the master bins the check reads.
+var stuckFlagMasterBins = []string{
+	fields.Locked.String(),
+	fields.Creating.String(),
+	fields.TotalExtraRecs.String(),
+	fields.BlockIDs.String(),
+	fields.LanePosition.String(),
+	fields.External.String(),
+}
+
+// ReadStuckFlags implements utxo.StuckFlagClearer.
+func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+	return s.readStuckFlags(ctx, hash)
+}
+
+// ClearStuckFlags implements utxo.StuckFlagClearer.
+func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	state, err := s.readStuckFlags(ctx, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err = decide(ctx, state); err != nil {
+		return state, nil, err
+	}
+
+	var cleared []utxo.StuckFlagRecord
+
+	// Pages first, the master last: the master's creating is the mark that every record is complete.
+	for i := len(state.Records) - 1; i >= 0; i-- {
+		record := state.Records[i]
+		if !record.Stuck() {
+			continue
+		}
+
+		if err = s.clearStuckRecord(hash, record); err != nil {
+			return state, cleared, err
+		}
+
+		cleared = append(cleared, record)
+	}
+
+	return state, cleared, nil
+}
+
+// readStuckFlags reads the master, then each page it counts, the creation lock and, for an external
+// transaction, whether the blob store holds its raw data.
+func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+	masterKey, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
+	if keyErr != nil {
+		return nil, errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), keyErr)
+	}
+
+	master, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), masterKey, stuckFlagMasterBins...)
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return nil, errors.NewTxNotFoundError("[StuckFlags][%s] no master record", hash.String())
+		}
+
+		return nil, errors.NewStorageError("[StuckFlags][%s] reading the master record", hash.String(), aErr)
+	}
+
+	blockIDs, err := processBlockIDs(master.Bins)
+	if err != nil {
+		return nil, errors.NewStorageError("[StuckFlags][%s] reading the master's block list", hash.String(), err)
+	}
+
+	state := &utxo.StuckFlagState{
+		TxHash:       hash,
+		BlockIDs:     blockIDs,
+		LanePosition: stuckFlagLanePosition(master.Bins[fields.LanePosition.String()]),
+		Records: []utxo.StuckFlagRecord{{
+			Index:    0,
+			Locked:   binIsTrue(master.Bins[fields.Locked.String()]),
+			Creating: binIsTrue(master.Bins[fields.Creating.String()]),
+			Version:  master.Generation,
+		}},
+	}
+
+	pages, counted := master.Bins[fields.TotalExtraRecs.String()].(int)
+	if !counted && state.Records[0].Creating {
+		// As the mined write's follow-up (readExtraRecordCounts) refuses it: without a count, clearing
+		// the master could mark a transaction complete with pages nobody checked.
+		return nil, errors.NewStorageError("[StuckFlags][%s] the master has creating but no extra record count", hash.String())
+	}
+
+	if pages > 0 {
+		if err = s.readStuckPages(hash, pages, state); err != nil {
+			return nil, err
+		}
+	}
+
+	if state.CreationLockHeld, err = s.creationLockHeld(hash); err != nil {
+		return nil, err
+	}
+
+	if binIsTrue(master.Bins[fields.External.String()]) {
+		if state.RawDataMissing, err = s.rawDataMissing(ctx, hash); err != nil {
+			return nil, err
+		}
+	}
+
+	return state, nil
+}
+
+// readStuckPages reads the flags and generation of pages 1 to pages into state; a page that does not
+// exist is recorded as missing.
+func (s *Store) readStuckPages(hash chainhash.Hash, pages int, state *utxo.StuckFlagState) error {
+	readPolicy := util.GetAerospikeBatchReadPolicy(s.settings)
+	records := make([]aerospike.BatchRecordIfc, 0, pages)
+
+	for i := 1; i <= pages; i++ {
+		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, uint32(i))) // nolint:gosec
+		if err != nil {
+			return errors.NewProcessingError("[StuckFlags][%s] page %d key", hash.String(), i, err)
+		}
+
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.Locked.String(), fields.Creating.String()}))
+	}
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		return errors.NewStorageError("[StuckFlags][%s] reading the pages", hash.String(), err)
+	}
+
+	for i, record := range records {
+		page := utxo.StuckFlagRecord{Index: uint32(i + 1)} // nolint:gosec
+
+		rec := record.BatchRec()
+		switch {
+		case rec.Err != nil && isKeyNotFound(rec.Err):
+			page.Missing = true
+		case rec.Err != nil:
+			return errors.NewStorageError("[StuckFlags][%s] reading page %d", hash.String(), page.Index, rec.Err)
+		case rec.Record == nil:
+			page.Missing = true
+		default:
+			page.Locked = binIsTrue(rec.Record.Bins[fields.Locked.String()])
+			page.Creating = binIsTrue(rec.Record.Bins[fields.Creating.String()])
+			page.Version = rec.Record.Generation
+		}
+
+		state.Records = append(state.Records, page)
+	}
+
+	return nil
+}
+
+// creationLockHeld reports whether the transaction's creation lock record exists. It expires with its
+// TTL, so a lock left by a process that died stops counting as held once the TTL has passed.
+func (s *Store) creationLockHeld(hash chainhash.Hash) (bool, error) {
+	lockKey, err := aerospike.NewKey(s.namespace, s.setName, calculateLockKey(&hash))
+	if err != nil {
+		return false, errors.NewProcessingError("[StuckFlags][%s] creation lock key", hash.String(), err)
+	}
+
+	exists, aErr := s.client.Exists(util.GetAerospikeReadPolicy(s.settings), lockKey)
+	if aErr != nil {
+		return false, errors.NewStorageError("[StuckFlags][%s] reading the creation lock", hash.String(), aErr)
+	}
+
+	return exists, nil
+}
+
+// rawDataMissing reports whether the blob store holds neither the transaction file nor the outputs
+// file of an externally stored transaction.
+func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, error) {
+	if s.externalStore == nil {
+		return false, nil
+	}
+
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeTx, fileformat.FileTypeOutputs} {
+		exists, err := s.externalStore.Exists(ctx, hash[:], fileType)
+		if err != nil {
+			return false, errors.NewStorageError("[StuckFlags][%s] checking the raw data", hash.String(), err)
+		}
+
+		if exists {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// clearStuckRecord clears the flags record had when read: locked is set false, as SetLocked(false)
+// leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
+// that read; a record changed or deleted since returns *utxo.StuckFlagsChangedError.
+func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord) error {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
+	if err != nil {
+		return errors.NewProcessingError("[StuckFlags][%s] record %d key", hash.String(), record.Index, err)
+	}
+
+	policy := util.GetAerospikeWritePolicy(s.settings, record.Version)
+	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.Expiration = aerospike.TTLDontUpdate
+
+	ops := make([]*aerospike.Operation, 0, 2)
+	if record.Locked {
+		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false)))
+	}
+
+	if record.Creating {
+		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)))
+	}
+
+	if _, aErr := s.client.Operate(policy, key, ops...); aErr != nil {
+		if aErr.Matches(types.GENERATION_ERROR, types.KEY_NOT_FOUND_ERROR) {
+			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: record.Index}
+		}
+
+		return errors.NewStorageError("[StuckFlags][%s] clearing record %d", hash.String(), record.Index, aErr)
+	}
+
+	return nil
+}
+
+// binIsTrue reports whether a flag bin holds true; an absent bin is false.
+func binIsTrue(value interface{}) bool {
+	b, ok := value.(bool)
+
+	return ok && b
+}
+
+// stuckFlagLanePosition decodes the lane position bin, lane.None when absent.
+func stuckFlagLanePosition(value interface{}) uint64 {
+	switch v := value.(type) {
+	case int:
+		return lane.FromSigned(int64(v))
+	case int64:
+		return lane.FromSigned(v)
+	default:
+		return lane.None
+	}
+}
