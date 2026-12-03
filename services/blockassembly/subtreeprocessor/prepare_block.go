@@ -1,7 +1,10 @@
 package subtreeprocessor
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -250,11 +253,9 @@ func (stp *SubtreeProcessor) bindPreparedBlock(ctx context.Context, block *model
 // readBoundSubtree reads a subtree from the subtree store and checks that it is the one its
 // key names.
 func (stp *SubtreeProcessor) readBoundSubtree(ctx context.Context, hash *chainhash.Hash) (*subtreepkg.Subtree, error) {
-	reader, err := stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	reader, err := stp.openSubtree(ctx, hash)
 	if err != nil {
-		if reader, err = stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
-			return nil, errors.NewServiceError("error getting subtree %s", hash.String(), err)
-		}
+		return nil, err
 	}
 
 	defer func() {
@@ -271,6 +272,46 @@ func (stp *SubtreeProcessor) readBoundSubtree(ctx context.Context, hash *chainha
 	}
 
 	return subtree, nil
+}
+
+// openSubtree opens a subtree file, a checked one or one still to be checked.
+func (stp *SubtreeProcessor) openSubtree(ctx context.Context, hash *chainhash.Hash) (io.ReadCloser, error) {
+	reader, err := stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	if err != nil {
+		if reader, err = stp.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck); err != nil {
+			return nil, errors.NewServiceError("error getting subtree %s", hash.String(), err)
+		}
+	}
+
+	return reader, nil
+}
+
+// subtreeHeaderSize is the head of a subtree file: the root, the fees, the size in bytes and the leaf
+// count, in that order.
+const subtreeHeaderSize = 32 + 8 + 8 + 8
+
+// readSubtreeLength reads the leaf count a subtree file's header claims, and checks that the header's root
+// is the key. It reads no node: whatever reads the nodes next fails on a count the file does not hold.
+func (stp *SubtreeProcessor) readSubtreeLength(ctx context.Context, hash *chainhash.Hash) (uint64, error) {
+	reader, err := stp.openSubtree(ctx, hash)
+	if err != nil {
+		return 0, err
+	}
+
+	defer func() {
+		_ = reader.Close()
+	}()
+
+	var header [subtreeHeaderSize]byte
+	if _, err = io.ReadFull(reader, header[:]); err != nil {
+		return 0, errors.NewProcessingError("error reading the header of subtree %s", hash.String(), err)
+	}
+
+	if !bytes.Equal(header[:32], hash[:]) {
+		return 0, errors.NewProcessingError("subtree %s does not hash to its key", hash.String())
+	}
+
+	return binary.LittleEndian.Uint64(header[subtreeHeaderSize-8:]), nil
 }
 
 // takePreparedTxMap returns the map prepared for block, waiting for it if it is still being

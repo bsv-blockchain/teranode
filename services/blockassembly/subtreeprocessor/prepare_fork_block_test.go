@@ -250,6 +250,51 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	}
 }
 
+// A set prepared for other blocks than the reorg's is cancelled and charged as well: its allocation
+// can outlive the cancel, and an unfinished build has ended when the reorg goes on.
+func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
+	f := newForkFixture(t)
+	f2 := f.child(t, f.block.Hash())
+
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+
+	_, _, ok, bound := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	require.False(t, ok)
+	require.Equal(t, uint64(8*fastPathSetBytesPerHash), bound, "the built set that did not match")
+	require.Empty(t, forkEntries(f.stp))
+
+	f.gated.hold()
+	defer f.gated.release()
+
+	f.stp.PrepareBlock(f.block)
+
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+
+	_, _, ok, _ = f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	require.False(t, ok)
+
+	select {
+	case <-entries[0].done:
+	default:
+		require.FailNow(t, "the build of the unmatched set was still running when the reorg went on")
+	}
+}
+
+// The length of a middle subtree is read from its header, not from its nodes, which the build reads
+// anyway.
+func TestPrepareForkBlock_MiddleLengthCheckReadsOnlyTheHeader(t *testing.T) {
+	f := newForkFixture(t)
+	block := f.withSubtrees(t, f.subtrees[0].RootHash(), f.subtrees[1].RootHash(), f.spare.RootHash())
+	key := f.subtrees[1].RootHash().CloneBytes()
+
+	require.NoError(t, f.stp.checkMiddleLengths(context.Background(), block, 4))
+	require.LessOrEqual(t, f.gated.bytesRead(key), int64(56), "the file's header: root, fees, size and leaf count")
+
+	require.ErrorContains(t, f.stp.checkMiddleLengths(context.Background(), block, 8), "middle subtree 1 has length 4, expected 8")
+}
+
 // The sets belong to the tip they were prepared against: when the tip moves they are let go, whether
 // the next block is added on top of the tip or a reorg is applied, and one that is asked for after the
 // tip moved is not given.

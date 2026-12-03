@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ type gatedStore struct {
 	blob.Store
 	gate  atomic.Pointer[chan struct{}]
 	reads atomic.Int32
+	read  sync.Map // key -> *atomic.Int64, the bytes read through its readers
 }
 
 func (g *gatedStore) hold() {
@@ -55,7 +57,35 @@ func (g *gatedStore) GetIoReader(ctx context.Context, key []byte, fileType filef
 		}
 	}
 
-	return g.Store.GetIoReader(ctx, key, fileType, opts...)
+	r, err := g.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	counter, _ := g.read.LoadOrStore(string(key), new(atomic.Int64))
+
+	return &countingReader{ReadCloser: r, n: counter.(*atomic.Int64)}, nil
+}
+
+// bytesRead is how many bytes were read through readers opened for key.
+func (g *gatedStore) bytesRead(key []byte) int64 {
+	if n, ok := g.read.Load(string(key)); ok {
+		return n.(*atomic.Int64).Load()
+	}
+
+	return 0
+}
+
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n.Add(int64(n))
+
+	return n, err
 }
 
 // prepareFixture is a subtree processor on the genesis block and, in its subtree store, the
