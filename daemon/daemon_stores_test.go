@@ -13,6 +13,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -426,19 +427,20 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			})
 
 			asked := 0
-			laneConversionFinished = func(readCtx context.Context, _ *Stores, _ ulogger.Logger, _ *settings.Settings) (bool, error) {
+			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
 				asked++
-
-				if tt.hang {
-					<-readCtx.Done()
-
-					return false, readCtx.Err()
-				}
 
 				return tt.finished, tt.finishErr
 			}
 
 			d := &Stores{skipLaneLease: tt.noLease, skipLaneStrict: tt.noInput}
+
+			if tt.hang {
+				// The real read, through the in-process client, against a store that never answers.
+				laneConversionFinished = realLaneConversionFinished
+				d.blockchainInProcess = true
+				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked}
+			}
 
 			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
 			require.Equal(t, tt.wantAsked, asked)
@@ -777,4 +779,22 @@ func TestGetUtxoStoreGivesTheAllocatorTheDaemonLogger(t *testing.T) {
 
 		return false
 	}, "the failed release is logged through the daemon's logger, got %q", logger.warnings())
+}
+
+// realLaneConversionFinished is laneConversionFinished before any test replaces it.
+var realLaneConversionFinished = laneConversionFinished
+
+// silentConversionStore is a blockchain store that never answers the lane conversion question,
+// as a blockchain service that accepts the call and hangs.
+type silentConversionStore struct {
+	blockchainstore.Store
+	asked *int
+}
+
+func (s *silentConversionStore) LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error) {
+	*s.asked++
+
+	<-ctx.Done()
+
+	return nil, ctx.Err()
 }

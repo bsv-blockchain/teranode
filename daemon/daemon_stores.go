@@ -215,7 +215,11 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 		return false, err
 	}
 
-	return client.LaneConversionFinished(ctx)
+	// Only the question is bounded: the client lives on, so it keeps the process's context.
+	readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
+	defer cancel()
+
+	return client.LaneConversionFinished(readCtx)
 }
 
 // decideLaneStrict records on appSettings, before any service reads it, whether this process's lane
@@ -224,11 +228,7 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 // not start, because guessing lenient would let input without positions through after conversion.
 func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
 	if appSettings.UtxoStore.LaneMigration == settings.LaneMigrationShadow {
-		readCtx, cancel := context.WithTimeout(ctx, laneStrictReadWait)
-		finished, err := laneConversionFinished(readCtx, d, logger, appSettings)
-
-		cancel()
-
+		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
 		if err != nil {
 			return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", err)
 		}
