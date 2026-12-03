@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Self-test of check-test-shards.sh, merge-coverage.sh and check-no-docker-hub-images.sh.
+# Self-test of check-test-shards.sh, merge-coverage.sh, check-no-docker-hub-images.sh and
+# mirror-ci-images.sh.
 # Each exists only to fail on drift, so each must pass on good input and fail on every case
 # it targets.
 #
@@ -169,5 +170,54 @@ hub_case "an image built on the runner" 1 "$mirrored"$'\nteranode:latest <none>'
 for host in docker.io index.docker.io registry-1.docker.io registry.hub.docker.com registry-1.docker.io:443 docker.io:5000; do
   hub_case "Docker Hub named by its host $host" 1 "$mirrored"$'\n'"$host/library/postgres:16 sha256:ab"
 done
+
+# mirror-ci-images.sh drives skopeo. The stub serves "manifest of <image>" for a Docker Hub
+# source and stores what a copy writes. A copy keeps the manifest, and so its digest, only with
+# --all and --preserve-digests; FAKE_CORRUPT names an image whose copy comes out different, and
+# FAKE_UNREADABLE one whose source cannot be read.
+cat >"$tmp/fakebin/skopeo" <<'EOF'
+#!/usr/bin/env bash
+cmd=$1
+shift
+ref=${!#}
+stored() { local r=${1#docker://}; printf '%s/%s' "$FAKE_REGISTRY" "${r//[\/:@]/_}"; }
+case "$cmd" in
+inspect)
+  case "$ref" in
+  docker://docker.io/*)
+    [[ -z "${FAKE_UNREADABLE:-}" || "$ref" != "docker://docker.io/$FAKE_UNREADABLE" ]] || exit 1
+    printf 'manifest of %s\n' "${ref#docker://docker.io/}"
+    ;;
+  *) cat "$(stored "$ref")" ;;
+  esac
+  ;;
+copy)
+  image=${ref#"docker://$FAKE_PREFIX/"}
+  if [[ " $* " == *" --all "* && " $* " == *" --preserve-digests "* && "$image" != "${FAKE_CORRUPT:-}" ]]; then
+    printf 'manifest of %s\n' "$image" >"$(stored "$ref")"
+  else
+    printf 'one platform of %s\n' "$image" >"$(stored "$ref")"
+  fi
+  ;;
+esac
+EOF
+chmod +x "$tmp/fakebin/skopeo"
+listed=$(grep -cvE '^[[:space:]]*(#|$)' "$root/.github/ci-images.txt")
+mirror_case() { # <case> <want status> <text the output must hold> [image argument]...
+  local name="$1" want="$2" msg="$3" got=0
+  shift 3
+  rm -rf "$tmp/registry" && mkdir -p "$tmp/registry"
+  FAKE_REGISTRY="$tmp/registry" FAKE_PREFIX=mirror.test/ci PATH="$tmp/fakebin:$PATH" \
+    bash "$root/.github/scripts/mirror-ci-images.sh" mirror.test/ci "$@" >"$tmp/out" 2>&1 || got=1
+  grep -qF -- "$msg" "$tmp/out" || got="$got, but no \"$msg\" in its output"
+  report "mirror-ci-images: $name" "$want" "$got"
+}
+want_digest="sha256:$(printf 'manifest of postgres:17-alpine\n' | sha256sum | cut -d' ' -f1)"
+mirror_case "every listed image and an extra one, each with its Docker Hub digest" 0 "postgres:17-alpine $want_digest" postgres:17-alpine
+if [ "$(grep -c ' sha256:' "$tmp/out")" = "$((listed + 1))" ]; then got=0; else got=1; fi
+report "mirror-ci-images: one digest line per listed image and per extra one" 0 "$got"
+FAKE_CORRUPT=postgres:16 mirror_case "a copy whose digest differs from Docker Hub's" 1 "mirror.test/ci/postgres:16 has digest"
+FAKE_UNREADABLE=postgres:16 mirror_case "an image Docker Hub will not serve" 1 "cannot read postgres:16 on Docker Hub"
+mirror_case "an image name with no tag" 1 "not a Docker Hub image name with a tag: postgres" postgres
 
 exit "$fails"
