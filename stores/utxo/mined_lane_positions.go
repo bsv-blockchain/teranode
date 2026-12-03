@@ -19,9 +19,10 @@ const (
 
 // MinedLanePositions collects, at utxostore_laneMigration shadow, what each record's mined write
 // answered about the record's own lane position, so block validation can check that the block's
-// rows hold exactly its members' positions (lanes Phase 2). A store fills it from the reply of the
-// write it already makes, and only when MinedBlockInfo carries one: without one the store asks for
-// nothing and the write and its reply are exactly as before.
+// rows hold exactly its members' positions (lanes Phase 2). A store fills it only when
+// MinedBlockInfo carries one: Aerospike from the mined write's reply, plus a batch read of the
+// records its expression route skipped as already marked; utxoset from the read-back after its
+// write. Without one the store asks for nothing and the write and its reply are exactly as before.
 //
 // Positions are kept per route and per lane as Roaring bitmaps of the position within the lane,
 // never by transaction, so a block of hundreds of millions of transactions costs bits per position.
