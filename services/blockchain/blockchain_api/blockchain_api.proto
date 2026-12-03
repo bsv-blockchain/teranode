@@ -130,7 +130,7 @@ service BlockchainAPI {
   // InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
   rpc InsertLaneMapRows(InsertLaneMapRowsRequest) returns (google.protobuf.Empty) {}
 
-  // GetLaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+  // GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
   // GetBestBlockHeader retrieves the header of the current best block.
@@ -296,7 +296,7 @@ message LaneMapRow {
   uint64 first = 2;      // Lowest position taken
   uint64 last = 3;       // Highest position taken
   uint64 first_hole = 4; // Lowest position between first and last not taken, 0 when none
-  uint32 tag = 5;        // Row tag: 0 a range with no holes, 1 a 64-bit Roaring bitmap of the positions taken
+  uint32 tag = 5;        // Row tag: 0 a range with no holes, 1 a 64-bit Roaring bitmap of the positions taken, 2 a seeder's range with no holes
   bytes hole_data = 6;   // The bitmap, for tag 1
 }
 
@@ -310,7 +310,7 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out.
+// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
 message GetLaneCapGrantsRequest {
   uint32 height = 1;
 }
@@ -319,11 +319,11 @@ message GetLaneCapGrantsRequest {
 message LaneCapGrant {
   uint32 lane = 1;
   uint64 first = 2;          // positions below it, unpacked, are older than the height while the chain tip does not fall; 1, the lowest position, when the lane has no cap grant, which caps nothing
-  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out when the lane has no cap grant
+  uint32 height = 3;         // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
   int64 handed_at_nanos = 4; // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 }
 
-// GetLaneCapGrantsResponse holds one entry per lane that has a grant, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane.
 message GetLaneCapGrantsResponse {
   repeated LaneCapGrant grants = 1;
 }
