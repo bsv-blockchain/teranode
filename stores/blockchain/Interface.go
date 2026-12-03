@@ -495,10 +495,14 @@ type Store interface {
 	// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
 
-	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant (lane.SeedHolderPrefix), the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane: where block assembly's restart
 	// window starts.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+
+	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
+	// when there is none. It returns at most one, but may read every hand-out to find none.
+	LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error)
 
 	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
 	// segment appends: its ID and first position are above every recorded segment's.

@@ -95,8 +95,7 @@ func batchBuildSubtrees(txs []*bt.Tx, maxItems int) ([]*subtreepkg.Subtree, []*s
 //
 // This test does NOT prove equivalence with the production createSubtrees path
 // (handle_block.go), and never exercises it. One thing it is blind to: both
-// sides here stamp a zero fee, whereas createSubtrees computes a real fee
-// whenever legacyOutpointOnly is off, which is its default.
+// sides here stamp a zero fee, so it cannot catch a difference in the fee field.
 func TestBlockStreamBuilder_MatchesBatchBuild(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

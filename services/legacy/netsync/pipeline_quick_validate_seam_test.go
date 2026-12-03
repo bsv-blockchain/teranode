@@ -2,6 +2,8 @@ package netsync
 
 import (
 	"bytes"
+	"context"
+	"net/url"
 	"testing"
 	"time"
 
@@ -15,8 +17,11 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
 	"github.com/bsv-blockchain/teranode/settings"
+	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -43,7 +48,9 @@ type seamFixture struct {
 	spends []*bt.Tx
 	// spentBy maps each spent outpoint to the transaction that spent it.
 	spentBy map[seamOutpoint]*bt.Tx
-	fees    uint64
+	// feeOf is each spend's fee: the parent output it spends less its own output.
+	feeOf map[chainhash.Hash]uint64
+	fees  uint64
 }
 
 type seamOutpoint struct {
@@ -62,14 +69,16 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 	payTo, err := bscript.NewP2PKHFromPubKeyBytes(pub.Compressed())
 	require.NoError(t, err)
 
-	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx)}
+	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx), feeOf: make(map[chainhash.Hash]uint64)}
 
 	// Four non-coinbase parents with a fabricated input each. Not coinbases on
 	// purpose: the full route enforces coinbase maturity, and a parent stored
 	// at height 0 would be a hundred blocks too young to spend.
 	for seed := byte(1); seed <= 4; seed++ {
 		parent := bt.NewTx()
-		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+		// Extended with the value it spends, so a store that computes the parent's fee on
+		// create (Aerospike) can; the txid does not cover these fields.
+		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
 		require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
 		parent.Inputs = append(parent.Inputs, in)
 		parent.Outputs = append(parent.Outputs,
@@ -87,6 +96,7 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 		)
 		f.spentBy[seamOutpoint{txid: *parent.TxIDChainHash(), vout: vout}] = tx
 		f.fees += parent.Outputs[vout].Satoshis - sats
+		f.feeOf[*tx.TxIDChainHash()] = parent.Outputs[vout].Satoshis - sats
 
 		return tx
 	}
@@ -145,7 +155,7 @@ type settingsForSeam struct {
 	params   *chaincfg.Params
 }
 
-func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
+func newSettingsForSeam(t *testing.T, route seamRoute) *settingsForSeam {
 	t.Helper()
 
 	s := test.CreateBaseTestSettings(t)
@@ -156,51 +166,65 @@ func newSettingsForSeam(t *testing.T, unified bool) *settingsForSeam {
 	s.BlockAssembly.Disabled = true
 	s.BlockAssembly.MaximumMerkleItemsPerSubtree = 4
 	s.GlobalBlockHeightRetention = 1000
-	s.BlockValidation.OutpointOnlyBelowCheckpoint = unified
-	s.BlockValidation.LegacyUnifiedBelowCheckpoint = unified
+	s.BlockValidation.OutpointOnlyBelowCheckpoint = route.outpointOnly
+	s.BlockValidation.QuickValidateBelowCheckpoint = route.quick
 
 	return &settingsForSeam{settings: s, params: &params}
 }
 
-// TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation is the
-// PR's production seam end to end: a block streams through pipelineBlockSink into
-// a file blob store as .subtreeToCheck structure files, subtree data and a
-// converted record, and commitParkedBlock then commits it through the real
-// blockvalidation server over gRPC against the same store and a real SQL UTXO
-// store. Nothing on the path is a mock or a spy.
-//
-// Two subtests, one per route, and the shipped default first:
-//
-//   - "default route flags": both route flags false, which is what an unmodified
-//     node runs. legacyUnifiedRoute is false and the block takes
-//     ValidateBlockWithOptions, so CheckBlockSubtrees must find the subtrees
-//     missing (the files are .subtreeToCheck, never .subtree), validate every
-//     transaction through the validator, and write the promoted .subtree with
-//     fees rebuilt from transaction meta before the block reward is checked.
-//   - "unified route flags": both true, the configuration the Hetzner nodes soak.
-//     The block takes quickValidateBlock, which reads the .subtreeToCheck files,
-//     spends by outpoint, promotes the .subtree itself and commits with
-//     mined_set.
-//
-// Both subtests assert which route the server took, by block validation's
-// outpoint-only blocks counter: one entry to the quick route on the unified
-// subtest, none on the default one. Both also assert the same end state, because
-// "the chain has the block" is not the claim. On the default route a .subtree written by netsync makes
-// CheckBlockSubtrees skip every subtree, so no transaction is created and the
-// reward check reads the zero fees netsync wrote: with this fixture's coinbase,
-// which claims its fees, that rejects the honest block (observed with the writer
-// reverted to .subtree); with a subsidy-only coinbase it would commit an empty
-// block. The transactions in the store, stamped with the block, and the parents'
-// spends are what say the block was validated.
-func TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation(t *testing.T) {
-	t.Run("default route flags", func(t *testing.T) { runSeam(t, false) })
-	t.Run("unified route flags", func(t *testing.T) { runSeam(t, true) })
+// seamRoute is one way block validation can take a proven legacy block below the checkpoint:
+// full validation, or quick validation reading parent outputs (Aerospike's only mode, and the
+// default) or spending by outpoint (the SQL stores' opt-in).
+type seamRoute struct {
+	quick, outpointOnly bool
+
+	// aerospike runs the stack on an Aerospike UTXO store instead of the SQL one.
+	aerospike bool
 }
 
-func runSeam(t *testing.T, unified bool) {
+// openSeamAerospike opens an Aerospike UTXO store on a fresh container, over the seam's settings.
+// It skips the test when no container runtime is available.
+func openSeamAerospike(t *testing.T, s *settings.Settings) utxo.Store {
 	t.Helper()
 
-	cfg := newSettingsForSeam(t, unified)
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	var store *utxoaerospike.Store
+
+	// The namespace can refuse writes for a few seconds after the port opens.
+	require.Eventually(t, func() bool {
+		store, err = utxoaerospike.New(context.Background(), ulogger.TestLogger{}, s, u)
+
+		return err == nil
+	}, time.Minute, time.Second, "open the aerospike store")
+
+	store.SetExternalStore(blobmemory.New())
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	return store
+}
+
+// TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation streams a block through
+// netsync's sink and commits it through the real block validation server, once per route and
+// store, and checks the route taken and the transactions, fees and spends left in the store.
+func TestSeam_AConvertedMultiSubtreeBlockCommitsThroughRealBlockValidation(t *testing.T) {
+	t.Run("full validation", func(t *testing.T) { runSeam(t, seamRoute{}) })
+	t.Run("quick validation reading parents", func(t *testing.T) { runSeam(t, seamRoute{quick: true}) })
+	t.Run("quick validation, outpoint-only", func(t *testing.T) { runSeam(t, seamRoute{quick: true, outpointOnly: true}) })
+	t.Run("quick validation on aerospike", func(t *testing.T) { runSeam(t, seamRoute{quick: true, outpointOnly: true, aerospike: true}) })
+}
+
+func runSeam(t *testing.T, route seamRoute) {
+	t.Helper()
+
+	cfg := newSettingsForSeam(t, route)
 	f := newSeamFixture(t, cfg)
 
 	// Pin the block as the checkpoint, before the stack and the manager read the
@@ -208,14 +232,20 @@ func runSeam(t *testing.T, unified bool) {
 	// the blockvalidation server reads it on every route decision.
 	cfg.params.Checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: &f.hash}}
 
-	stack := newLegacyValidationStack(t, cfg.settings)
+	var stack *legacyValidationStack
+	if route.aerospike {
+		stack = newLegacyValidationStack(t, cfg.settings, openSeamAerospike(t, cfg.settings))
+	} else {
+		stack = newLegacyValidationStack(t, cfg.settings)
+	}
+
 	ctx := stack.ctx
 
 	// The parents are stamped as mined in genesis, block id 0. The full route's
 	// parent-on-chain check (model.Block.checkParentExistsOnChain) takes the
 	// genesis shortcut for that id; a parent with no block id at all fails it.
 	for _, parent := range f.parents {
-		_, err := stack.utxos.Create(ctx, parent, 0,
+		_, _, err := stack.utxos.SpendAndCreate(ctx, parent, 0, utxo.WithCreateOnly(),
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: model.GenesisBlockID, BlockHeight: 0}),
 			utxo.WithSkipExtendedInputs(true))
 		require.NoError(t, err)
@@ -227,7 +257,7 @@ func runSeam(t *testing.T, unified bool) {
 	// pinned hash, so the block is header-proven the way production proves it.
 	require.True(t, sm.headerCache.Fill(*cfg.params.GenesisHash, 1, []*wire.BlockHeader{&f.block.MsgBlock().Header}))
 	require.True(t, sm.blockOrigin(f.hash).headerProven, "the fixture must be proven, or neither route is the one under test")
-	require.Equal(t, unified, sm.unifiedRoute(1), "the route flags must select the route this subtest names")
+	require.Equal(t, route.quick, sm.unifiedRoute(1), "the settings must select the route this subtest names")
 
 	body := blockBodyBytes(t, f.block)
 
@@ -245,7 +275,8 @@ func runSeam(t *testing.T, unified bool) {
 		requireSeamFile(t, stack, *root, fileformat.FileTypeSubtree, false, "only block validation promotes a subtree")
 	}
 
-	quickBefore := outpointOnlyBlocks(t)
+	quickBefore := quickCommits(t)
+	outpointOnlyBefore := outpointOnlyBlocks(t)
 
 	require.True(t, sm.commitParkedBlock(parkedBlock{hash: f.hash, prevBlock: *cfg.params.GenesisHash}),
 		"the converted record must commit through the real server")
@@ -253,13 +284,17 @@ func runSeam(t *testing.T, unified bool) {
 	// The route the server actually took. Both routes end with the block in the
 	// chain, so that alone cannot say which one ran; only the quick route counts
 	// the block on entry.
-	wantQuick := 0.0
-	if unified {
+	wantQuick, wantOutpointOnly := uint64(0), 0.0
+	if route.quick {
 		wantQuick = 1
 	}
 
-	require.Equal(t, quickBefore+wantQuick, outpointOnlyBlocks(t),
-		"the unified route must take quickValidateBlock exactly once, and the default route never")
+	if route.quick && route.outpointOnly && !route.aerospike {
+		wantOutpointOnly = 1
+	}
+
+	require.Equal(t, quickBefore+wantQuick, quickCommits(t), "the quick route must commit through quick validation once, and full validation never")
+	require.Equal(t, outpointOnlyBefore+wantOutpointOnly, outpointOnlyBlocks(t), "only the outpoint-only mode spends by outpoint")
 
 	// End state on the chain.
 	exists, err := stack.chain.GetBlockExists(ctx, &f.hash)
@@ -285,9 +320,15 @@ func runSeam(t *testing.T, unified bool) {
 	// End state in the UTXO store: every transaction created and stamped with
 	// this block, every input spent by the transaction that carries it.
 	for _, tx := range f.spends {
-		md, err := stack.utxos.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		md, err := stack.utxos.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.Fee)
 		require.NoError(t, err, "%s must have been created by block validation", tx.TxIDChainHash())
 		require.Contains(t, md.BlockIDs, meta.ID, "%s must be stamped with the block that mined it", tx.TxIDChainHash())
+
+		if route.quick && route.outpointOnly && !route.aerospike {
+			require.Zero(t, md.Fee, "%s: the outpoint-only mode reads no parent, so it records fee 0", tx.TxIDChainHash())
+		} else {
+			require.Equal(t, f.feeOf[*tx.TxIDChainHash()], md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())
+		}
 	}
 
 	for outpoint, spender := range f.spentBy {

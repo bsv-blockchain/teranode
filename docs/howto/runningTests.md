@@ -38,7 +38,7 @@ Gaps in the programme:
 | When | Workflow | Suites |
 |---|---|---|
 | Every pull request | `teranode_pr_tests.yaml` | `golangci-lint`, `make test`, `make test-heavy`, and the `stores/utxo/aerospike` tests against an Aerospike server with native operations |
-| Every pull request that changes files outside `docs/` | `teranode_pr_smoketests.yaml` | `make smoketest` (3 shards), `make prunertest`, `make legacy-sync`, `make chainintegrity`, and `make sequentialtest-shard` (7 shards) |
+| Every pull request that changes files outside `docs/` | `teranode_pr_smoketests.yaml` | `make smoketest` (3 shards), `make prunertest`, `make legacy-sync`, `make chainintegrity`, and `make sequentialtest-shard` (10 shards, split by the measured times in `test/sequentialtest/durations.tsv`) |
 | Every pull request that changes `fuzz.yaml` or the `Makefile` | `fuzz.yaml` | Each fuzz target for 20 seconds |
 | Every push to `main`, `staging` or `release/*`, and every `v*` tag | `teranode_main_build.yaml`, which calls `teranode_main_tests.yaml` | `make test`, `make smoketest` and `make prunertest` |
 | Every day at 02:00 UTC | `nightly_tests.yaml` | A three-node chain-integrity run, the `test/e2e/daemon/ready/` tests, the chaos scenarios, and `make soaktest` for two hours |
