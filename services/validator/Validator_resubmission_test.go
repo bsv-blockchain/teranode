@@ -101,9 +101,12 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 		getErr   error
 		stall    bool
 		noRecord bool
-		wantErr  bool
+		// noTimeout leaves the store's per-operation timeout unset, so the read takes the default.
+		noTimeout bool
+		wantErr   bool
 	}{
 		{name: "strict lane input, stored with a position", position: lane.Pack(4, 9)},
+		{name: "strict lane input, no store timeout set", position: lane.Pack(4, 9), noTimeout: true},
 		{name: "strict lane input, stored without a position", wantErr: true},
 		{name: "strict lane input, the position read fails", getErr: errors.NewStorageError("store down"), wantErr: true},
 		{name: "shadow before conversion, the position read fails", lenient: true, getErr: errors.NewStorageError("store down")},
@@ -120,6 +123,9 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			v.settings.UtxoStore.SetLaneConversionFinished(!tc.lenient)
 
 			v.settings.UtxoStore.DBTimeout = 500 * time.Millisecond
+			if tc.noTimeout {
+				v.settings.UtxoStore.DBTimeout = 0
+			}
 
 			warnings := &warningRecorder{}
 			v.logger = warnings
@@ -141,10 +147,31 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 					})
 				}
 			default:
-				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+				store.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil).
+					Run(func(args mock.Arguments) {
+						deadline, ok := args.Get(0).(context.Context).Deadline()
+						require.True(t, ok, "the read has a deadline")
+						// An unset store timeout leaves the read the default of 5 s, not none.
+						bound := v.settings.UtxoStore.DBTimeout
+						if bound <= 0 {
+							bound = 5 * time.Second
+						}
+
+						require.Greater(t, time.Until(deadline), bound/2)
+					})
 			}
 
+			ownMissing := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+
 			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+
+			// Only a record read without a position is counted own_missing; a failed read is not.
+			wantCounted := 0.0
+			if tc.wantErr && tc.getErr == nil {
+				wantCounted = 1
+			}
+
+			require.InDelta(t, ownMissing+wantCounted, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0)
 			if tc.wantErr {
 				require.ErrorIs(t, err, errors.ErrProcessing)
 				require.Nil(t, got)
@@ -155,6 +182,13 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.position, got.LanePosition)
 			require.Equal(t, tc.getErr != nil || tc.noRecord, warnings.count.Load() > 0, "a lenient answer after a failed position read is logged")
+
+			switch {
+			case tc.getErr != nil:
+				require.Contains(t, warnings.last.Load(), "read failed")
+			case tc.noRecord:
+				require.Contains(t, warnings.last.Load(), "returned no record")
+			}
 		})
 	}
 
@@ -229,8 +263,10 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 type warningRecorder struct {
 	ulogger.TestLogger
 	count atomic.Int32
+	last  atomic.Value
 }
 
-func (w *warningRecorder) Warnf(string, ...interface{}) {
+func (w *warningRecorder) Warnf(format string, _ ...interface{}) {
 	w.count.Add(1)
+	w.last.Store(format)
 }

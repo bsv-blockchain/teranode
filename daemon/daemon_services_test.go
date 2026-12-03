@@ -88,17 +88,18 @@ func TestLaneServicesWanted(t *testing.T) {
 // a validator process takes one, legacy only with a local validator, and asset or the pruner none.
 func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 	for _, c := range []struct {
-		service   string
-		local     bool
-		wantLease bool
+		service    string
+		local      bool
+		wantLease  bool
+		wantStrict bool
 	}{
-		{serviceValidatorFormal, false, true},
-		{serviceAssetFormal, true, false},
-		{servicePrunerFormal, true, false},
-		{serviceLegacyFormal, true, true},
-		{serviceLegacyFormal, false, false},
+		{serviceValidatorFormal, false, true, true},
+		{serviceAssetFormal, true, false, false},
+		{servicePrunerFormal, true, false, false},
+		{serviceLegacyFormal, true, true, true},
+		{serviceLegacyFormal, false, false, true},
 	} {
-		d := &Daemon{daemonStores: &Stores{skipLaneLease: c.wantLease}, loggerFactory: func(string) ulogger.Logger { return ulogger.TestLogger{} }}
+		d := &Daemon{daemonStores: &Stores{skipLaneLease: c.wantLease, skipLaneStrict: c.wantStrict}, loggerFactory: func(string) ulogger.Logger { return ulogger.TestLogger{} }}
 
 		appSettings := settings.NewSettings()
 		appSettings.Validator.UseLocalValidator = c.local
@@ -106,6 +107,7 @@ func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 		args := []string{"-all=0", "-help=1", "-" + strings.ToLower(c.service) + "=1"}
 		require.NoError(t, d.startServices(context.Background(), ulogger.TestLogger{}, appSettings, nil, args, nil))
 		require.Equal(t, !c.wantLease, d.daemonStores.skipLaneLease, "%s, local validator %t", c.service, c.local)
+		require.Equal(t, !c.wantStrict, d.daemonStores.skipLaneStrict, "%s, local validator %t decides strict lane input", c.service, c.local)
 	}
 }
 

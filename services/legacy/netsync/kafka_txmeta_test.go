@@ -862,9 +862,27 @@ func TestProcessTXmetaBatchMessage_StrictAnnouncesOnlyLaneEntries(t *testing.T) 
 			"v2": buildTXmetaBatchMessageV2,
 		} {
 			t.Run(format+" at "+tc.name, func(t *testing.T) {
+				reasons := []string{lane.StrictReasonPlain, lane.StrictReasonOwnOnly, lane.StrictReasonMalformed}
+				before := map[string]float64{}
+
+				for _, reason := range reasons {
+					before[reason] = lane.StrictRefusals("legacy", lane.StrictTxMetaReceived, reason)
+				}
+
 				fees := map[chainhash.Hash]uint64{}
 				for hash, item := range announcedTXmeta(t, tc.settings, build(t, entries), len(tc.want)) {
 					fees[hash] = item.Fee
+				}
+
+				// Under strict input the plain, the own-only and the two malformed lane entries are
+				// counted by reason once the message is done.
+				want := map[string]float64{}
+				if tc.settings.UtxoStore.LaneStrict() {
+					want = map[string]float64{lane.StrictReasonPlain: 1, lane.StrictReasonOwnOnly: 1, lane.StrictReasonMalformed: 2}
+				}
+
+				for _, reason := range reasons {
+					require.InDelta(t, before[reason]+want[reason], lane.StrictRefusals("legacy", lane.StrictTxMetaReceived, reason), 0, reason)
 				}
 
 				require.Equal(t, tc.want, fees)

@@ -649,7 +649,7 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		if r.Status == utxo.MultiTxCreated {
 			created++
 
-			if strict && !txs[n].IsCoinbase() {
+			if strict {
 				unpublished++
 
 				continue

@@ -654,7 +654,18 @@ func TestValidate_StrictLaneInputParentPosition(t *testing.T) {
 				rejectedTxKafkaProducerClient: kafka.NewKafkaAsyncProducerMock(),
 			}
 
+			refusal := lane.StrictReasonParentMissing
+			if tc.childStored {
+				refusal = lane.StrictReasonOwnMissing
+			}
+
+			before := lane.StrictRefusals("validator", lane.StrictStoreRead, refusal)
+
 			childMeta, err := v.Validate(ctx, tests.Tx, 123, WithSkipPolicyChecks(true), WithAddTXToBlockAssembly(false))
+
+			if tc.wantErr {
+				require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, refusal), 0, "the refusal is counted once")
+			}
 
 			if !tc.wantErr {
 				require.NoError(t, err)
@@ -3050,6 +3061,9 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 			require.Equal(t, c.wantGets, store.gets, "the second read happens at shadow only")
 		})
 	}
+
+	_, err = laneShadowValidator(t, base).existingTxMeta(ctx, &chainhash.Hash{0xff})
+	require.Error(t, err, "a record the store does not hold is an error, not empty metadata")
 }
 
 // countingGetStore counts Get calls.
@@ -3159,20 +3173,24 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		name    string
 		own     uint64
 		parents []uint64
-		wantErr bool
+		// refused is the reason the refusal is counted under; empty when the entry goes out.
+		refused string
 	}{
-		{"strict, every position valid", lane.Pack(1, 1), good, false},
-		{"strict, own missing", lane.None, good, true},
-		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, true},
-		{"strict, parents not read", lane.Pack(1, 1), nil, true},
+		{"strict, every position valid", lane.Pack(1, 1), good, ""},
+		{"strict, own missing", lane.None, good, lane.StrictReasonOwnMissing},
+		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, lane.StrictReasonParentMissing},
+		{"strict, parents not read", lane.Pack(1, 1), nil, lane.StrictReasonParentMissing},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, c.refused)
+
 			b, action, err := strict.txMetaPayload(data(c.own), c.parents)
-			if c.wantErr {
+			if c.refused != "" {
 				require.Error(t, err)
 				require.ErrorIs(t, err, errors.ErrProcessing)
 				require.Nil(t, b)
 				require.Zero(t, action)
+				require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, c.refused), 0)
 
 				return
 			}

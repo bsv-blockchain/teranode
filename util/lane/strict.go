@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // Strict lane input (settings.UtxoStoreSettings.LaneStrict): at rows and lanes, and at shadow once
@@ -93,6 +94,21 @@ func CountStrictRefusal(service, boundary, reason string, n int) {
 		return
 	}
 
+	strictRefusals().WithLabelValues(service, boundary, reason).Add(float64(n))
+}
+
+// StrictRefusals is how many inputs this process has counted refused by service at boundary, for
+// reason. Reading a series that was never counted adds it at zero.
+func StrictRefusals(service, boundary, reason string) float64 {
+	var m dto.Metric
+	if err := strictRefusals().WithLabelValues(service, boundary, reason).Write(&m); err != nil {
+		return 0
+	}
+
+	return m.GetCounter().GetValue()
+}
+
+func strictRefusals() *prometheus.CounterVec {
 	prometheusLaneStrictRefusalsOnce.Do(func() {
 		prometheusLaneStrictRefusals = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -102,5 +118,5 @@ func CountStrictRefusal(service, boundary, reason string, n int) {
 		}, []string{"service", "boundary", "reason"})
 	})
 
-	prometheusLaneStrictRefusals.WithLabelValues(service, boundary, reason).Add(float64(n))
+	return prometheusLaneStrictRefusals
 }

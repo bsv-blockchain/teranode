@@ -396,6 +396,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 	ctx := context.Background()
 
 	origWait := laneStrictReadWait
+	require.Equal(t, time.Minute, origWait, "the start waits a minute for the answer")
 	laneStrictReadWait = 50 * time.Millisecond
 
 	t.Cleanup(func() { laneStrictReadWait = origWait })
@@ -414,12 +415,15 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		// silentService points the process at a blockchain service that accepts the connection
 		// and never replies, so the client cannot even finish connecting.
 		silentService bool
+		// noChainStore runs the blockchain service in process with no blockchain store configured.
+		noChainStore bool
 	}{
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
 		{name: "shadow, no answer in time", shadow: true, hang: true, wantAsked: 1, wantErr: true},
 		{name: "shadow, no connection in time", shadow: true, silentService: true, wantErr: true},
+		{name: "shadow, in process, no blockchain store", shadow: true, noChainStore: true, wantErr: true},
 		{name: "shadow, no lane lease, conversion finished", shadow: true, noLease: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, no lane input", shadow: true, noLease: true, noInput: true, finished: true},
 		{name: "off", finished: true},
@@ -456,6 +460,12 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				appSettings.BlockChain.MaxRetries = 0
 			}
 
+			if tt.noChainStore {
+				laneConversionFinished = realLaneConversionFinished
+				d.blockchainInProcess = true
+				appSettings.BlockChain.StoreURL = nil
+			}
+
 			started := time.Now()
 
 			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
@@ -472,7 +482,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			}
 
 			if tt.wantErr {
-				require.Error(t, err)
+				require.ErrorIs(t, err, errors.ErrServiceUnavailable)
 				require.Nil(t, store)
 				require.Nil(t, d.mainUtxoStore, "a failure leaves the singleton unset")
 				require.Equal(t, int64(1), opened.closes.Load(), "the store just opened is closed")

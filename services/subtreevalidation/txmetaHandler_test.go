@@ -765,6 +765,15 @@ func TestServer_txmetaHandler_LaneEntries(t *testing.T) {
 
 				server := &Server{logger: mLogger, utxoStore: cache, settings: tc.settings}
 
+				reasons := []string{lane.StrictReasonPlain, lane.StrictReasonOwnOnly, lane.StrictReasonMalformed}
+				before := map[string]float64{}
+
+				for _, reason := range reasons {
+					before[reason] = lane.StrictRefusals("subtreevalidation", lane.StrictTxMetaReceived, reason)
+				}
+
+				plainReceived := laneTxMetaReceivedCount(t, "legacy")
+
 				msg := txmetaMessage(false,
 					txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
 					txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
@@ -775,6 +784,24 @@ func TestServer_txmetaHandler_LaneEntries(t *testing.T) {
 
 				require.NoError(t, server.txmetaHandler(t.Context(), msg))
 				mLogger.AssertExpectations(t)
+
+				// Under strict input the plain, the own-only and the two malformed lane entries are
+				// counted by reason.
+				wantRefused := map[string]float64{}
+				if tc.settings.UtxoStore.LaneStrict() {
+					wantRefused = map[string]float64{lane.StrictReasonPlain: 1, lane.StrictReasonOwnOnly: 1, lane.StrictReasonMalformed: 2}
+				}
+
+				for _, reason := range reasons {
+					require.InDelta(t, before[reason]+wantRefused[reason], lane.StrictRefusals("subtreevalidation", lane.StrictTxMetaReceived, reason), 0, reason)
+				}
+
+				wantPlain := 0.0
+				if tc.settings.UtxoStore.LaneMigration.Stamps() {
+					wantPlain = 1
+				}
+
+				require.InDelta(t, plainReceived+wantPlain, laneTxMetaReceivedCount(t, "legacy"), 0, "a refused plain entry is still counted as received")
 
 				for _, key := range []chainhash.Hash{plainKey, ownKey, laneKey, dupKey, badKey} {
 					got, found := cache.GetMetaCached(t.Context(), key)

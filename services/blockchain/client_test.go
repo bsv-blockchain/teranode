@@ -58,6 +58,9 @@ func TestNewClient_blackbox(t *testing.T) {
 		require.Nil(t, client)
 		// Ignoring the context, the first backoff alone is 60 s.
 		require.Less(t, time.Since(started), 200*time.Millisecond+2*time.Second, "the retry backoff ends with the context")
+		// The error says it gave up waiting, not that the retries ran out, and carries why.
+		require.ErrorContains(t, err, "gave up connecting")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 
 	t.Run("NewClientWithAddress fails HealthGRPC immediately", func(t *testing.T) {

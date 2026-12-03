@@ -4,15 +4,8 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
-
-func strictRefusals(service, boundary, reason string) float64 {
-	CountStrictRefusal(service, boundary, reason, 0) // makes sure the counter exists; adds nothing
-
-	return testutil.ToFloat64(prometheusLaneStrictRefusals.WithLabelValues(service, boundary, reason))
-}
 
 type recordingLogger struct {
 	ulogger.TestLogger
@@ -34,10 +27,10 @@ func TestCountStrictRefusalCountsByLabelsAndIgnoresNonPositive(t *testing.T) {
 	CountStrictRefusal(service, StrictCacheAdmit, StrictReasonOwnMissing, 0)
 	CountStrictRefusal(service, StrictCacheAdmit, StrictReasonOwnMissing, -7)
 
-	require.Equal(t, 5.0, strictRefusals(service, StrictCacheAdmit, StrictReasonOwnMissing))
-	require.Equal(t, 1.0, strictRefusals(service, StrictCacheRead, StrictReasonOwnMissing))
-	require.Equal(t, 4.0, strictRefusals(service, StrictCacheAdmit, StrictReasonMalformed))
-	require.Equal(t, 0.0, strictRefusals(service, StrictStoreRead, StrictReasonParentMissing))
+	require.Equal(t, 5.0, StrictRefusals(service, StrictCacheAdmit, StrictReasonOwnMissing))
+	require.Equal(t, 1.0, StrictRefusals(service, StrictCacheRead, StrictReasonOwnMissing))
+	require.Equal(t, 4.0, StrictRefusals(service, StrictCacheAdmit, StrictReasonMalformed))
+	require.Equal(t, 0.0, StrictRefusals(service, StrictStoreRead, StrictReasonParentMissing))
 
 	CountStrictRefusal(service, StrictTxMetaSent, StrictReasonOwnMissing, 0)
 	require.False(t, prometheusLaneStrictRefusals.DeleteLabelValues(service, StrictTxMetaSent, StrictReasonOwnMissing), "a zero count adds no series")
@@ -66,7 +59,7 @@ func TestTxMetaRefusalsAddTotalAndReport(t *testing.T) {
 	r.Report(logger, service)
 
 	require.Len(t, logger.errors, 1, "one line however many entries were refused")
-	require.Equal(t, 2.0, strictRefusals(service, StrictTxMetaReceived, StrictReasonPlain))
-	require.Equal(t, 1.0, strictRefusals(service, StrictTxMetaReceived, StrictReasonOwnOnly))
-	require.Equal(t, 2.0, strictRefusals(service, StrictTxMetaReceived, StrictReasonMalformed), "an unknown reason counts as malformed")
+	require.Equal(t, 2.0, StrictRefusals(service, StrictTxMetaReceived, StrictReasonPlain))
+	require.Equal(t, 1.0, StrictRefusals(service, StrictTxMetaReceived, StrictReasonOwnOnly))
+	require.Equal(t, 2.0, StrictRefusals(service, StrictTxMetaReceived, StrictReasonMalformed), "an unknown reason counts as malformed")
 }
