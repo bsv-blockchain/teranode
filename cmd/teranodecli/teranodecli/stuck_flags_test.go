@@ -146,10 +146,21 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 		h.createTagged(tx, id)
 	}
 
+	// second is fully spent, so its unlock stamps a delete-at height from the store's height.
+	spender := bt.NewTx()
+	require.NoError(t, spender.From(second.TxID(), 0, second.Outputs[0].LockingScript.String(), second.Outputs[0].Satoshis))
+	spender.AddOutput(&bt.Output{Satoshis: 8_000, LockingScript: second.Outputs[0].LockingScript})
+	spender.Inputs[0].UnlockingScript = first.Inputs[0].UnlockingScript
+
+	_, err := h.utxo.Spend(h.ctx, spender, uint32(h.height))
+	require.NoError(t, err)
+
 	require.NoError(t, h.utxo.SetLocked(h.ctx, []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}, true))
 
 	blockFlag, noTx := block.Hash().String(), ""
-	txIDs, err := clearStuckFlagsTargets(h.ctx, &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag}, chain, func() (blob.Store, error) { return h.subtrees, nil })
+	var txIDs []chainhash.Hash
+
+	txIDs, err = clearStuckFlagsTargets(h.ctx, &clearStuckFlagsFlags{tx: &noTx, block: &blockFlag}, chain, func() (blob.Store, error) { return h.subtrees, nil })
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{*block.CoinbaseTx.TxIDChainHash(), *first.TxIDChainHash(), *second.TxIDChainHash()}, txIDs)
 
@@ -176,6 +187,15 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, txIDs, false, &out))
 	require.Contains(t, out.String(), "3 transaction(s): 2 cleared, 0 would clear, 0 refused, 0 failed, 1 with no flag")
 	require.Equal(t, []uint32{tip, tip + 1}, heights, "each clear counts delete-at heights from the live tip")
+
+	retention := h.settings.GetUtxoStoreSpentDeleteRetention()
+	require.Positive(t, retention)
+
+	var deleteAt int64
+
+	secondHash := second.TxIDChainHash()
+	require.NoError(t, h.utxo.RawDB().QueryRowContext(h.ctx, "SELECT delete_at_height FROM transactions WHERE hash = $1", secondHash[:]).Scan(&deleteAt))
+	require.Equal(t, int64(tip+1+1+retention), deleteAt, "the second clear stamps from the tip after the new block")
 
 	for _, tx := range []*bt.Tx{first, second} {
 		meta, getErr := h.utxo.Get(h.ctx, tx.TxIDChainHash())

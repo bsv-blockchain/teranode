@@ -262,6 +262,45 @@ func TestStuckLockClearOnAnIdentityRowAlone(t *testing.T) {
 	require.True(t, data.Locked, "the lock written during the clear must not be undone")
 }
 
+// The judge can move the store's height, and so the lookup floor. The unlock stays at the floor the
+// rows were locked at: a containment row below it, locked during the judgement by a direct write
+// standing in for a lock the clear cannot see, keeps its lock.
+func TestStuckLockClearKeepsItsLookupFloor(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	hash := *tx.TxIDChainHash()
+
+	_, err := s.Create(ctx, tx, 99)
+	require.NoError(t, err)
+
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	// One partition above the reach, so the floor is the second partition and the row at 100 is below it.
+	require.NoError(t, s.SetBlockHeight(s.lookupReach()+TxMinedPartitionBlocks))
+	require.Equal(t, int32(TxMinedPartitionBlocks), s.lookupFloor())
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	minedLocked := func() int {
+		return countWhere(t, s, ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND (flags & $2::smallint) <> 0`, hash[:], FlagLocked)
+	}
+
+	judge := &raceJudge{inner: minedJudge{}, after: func() {
+		require.NoError(t, s.SetBlockHeight(1))
+
+		_, execErr := s.pool.Exec(ctx, `UPDATE tx_mined SET flags = flags | $2::smallint WHERE txid = $1`, hash[:], FlagLocked)
+		require.NoError(t, execErr)
+	}}
+
+	res, err := utxo.CheckAndClearStuckFlags(ctx, s, judge, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.NoError(t, err)
+	require.Len(t, res.Cleared, 1)
+	require.Equal(t, 1, minedLocked(), "the row below the clear's floor keeps its lock")
+}
+
 // A clear holds one connection at a time, so it finishes on a pool of one.
 func TestStuckLockClearOnAOneConnectionPool(t *testing.T) {
 	parallelOnOwnDatabase(t)
