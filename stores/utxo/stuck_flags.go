@@ -609,9 +609,9 @@ func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warn
 }
 
 // RefusedSpendCheckTimeout bounds how long a refused spend waits on its check. The check of each
-// parent runs under its own context with this deadline: a store call that honours its context
-// (SQL, waiting on a row lock another process holds) stops at it, while an Aerospike call runs on
-// to its own policy timeout after the spend has stopped waiting.
+// parent runs under its own context with this deadline: a PostgreSQL call (waiting on a row lock
+// another process holds, say) stops at it, while an Aerospike call, or a SQLite one waiting on
+// another connection's lock, runs on until it ends after the spend has stopped waiting.
 const RefusedSpendCheckTimeout = 10 * time.Second
 
 // RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
