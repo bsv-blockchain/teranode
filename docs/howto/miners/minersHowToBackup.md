@@ -152,8 +152,9 @@ SHOW fsync;
 SHOW full_page_writes;
 ```
 
-All three must return `on`. Run the last two on every standby too. Then, as a
-monitoring role with `pg_read_all_stats`, run this on the primary:
+All three must return `on`. Run the last two on every standby too. With
+standbys, also run this on the primary, as a monitoring role with
+`pg_read_all_stats`. A single instance has no standby to check:
 
 ```sql
 SELECT application_name, sync_state FROM pg_stat_replication;
