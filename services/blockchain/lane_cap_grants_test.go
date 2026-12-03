@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // capGrantsStore answers LaneCapGrants with fixed grants, or err, and records the height it was
@@ -114,4 +115,86 @@ func TestLocalClientLaneCapGrants(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, store.grants, got)
 	require.Equal(t, uint32(7), store.height)
+}
+
+// conversionStore answers the two conversion reads from fixed data and counts the completion
+// checks, recording the segment each asked about.
+type conversionStore struct {
+	blockchain_store.Store
+	segments   []lane.ConversionSegment
+	complete   map[uint32]bool
+	segmentErr error
+	checked    []uint32
+}
+
+func (s *conversionStore) LaneConversionSegments(context.Context) ([]lane.ConversionSegment, error) {
+	return s.segments, s.segmentErr
+}
+
+func (s *conversionStore) LaneConversionComplete(_ context.Context, segment uint32) (bool, error) {
+	s.checked = append(s.checked, segment)
+
+	return s.complete[segment], nil
+}
+
+// conversionServer answers a Client's GetLaneConversionFinished from a server, as gRPC would.
+type conversionServer struct {
+	blockchain_api.BlockchainAPIClient
+	server *Blockchain
+}
+
+func (c *conversionServer) GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, _ ...grpc.CallOption) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
+	return c.server.GetLaneConversionFinished(ctx, in)
+}
+
+// Strict lane input at shadow turns on only when the newest conversion segment is complete, however
+// the store lists them, whether the answer comes from the store, the local client or the gRPC client.
+func TestLaneConversionFinished(t *testing.T) {
+	tc := setup(t)
+
+	tests := []struct {
+		name        string
+		segments    []lane.ConversionSegment
+		complete    map[uint32]bool
+		segmentErr  error
+		want        bool
+		wantChecked []uint32
+	}{
+		{name: "no segment", want: false},
+		{name: "newest incomplete", segments: []lane.ConversionSegment{{ID: 1}}, complete: map[uint32]bool{}, want: false, wantChecked: []uint32{1}},
+		{name: "newest complete", segments: []lane.ConversionSegment{{ID: 1}}, complete: map[uint32]bool{1: true}, want: true, wantChecked: []uint32{1}},
+		{name: "older complete, newer incomplete", segments: []lane.ConversionSegment{{ID: 1}, {ID: 2}}, complete: map[uint32]bool{1: true}, want: false, wantChecked: []uint32{2}},
+		{name: "newest listed last or first", segments: []lane.ConversionSegment{{ID: 3}, {ID: 1}, {ID: 2}}, complete: map[uint32]bool{1: true, 2: true}, want: false, wantChecked: []uint32{3}},
+		{name: "older incomplete, newer complete", segments: []lane.ConversionSegment{{ID: 2}, {ID: 1}}, complete: map[uint32]bool{2: true}, want: true, wantChecked: []uint32{2}},
+		{name: "store error", segmentErr: context.DeadlineExceeded, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &conversionStore{Store: tc.server.store, segments: tt.segments, complete: tt.complete, segmentErr: tt.segmentErr}
+			tc.server.store = store
+
+			local := &LocalClient{store: store}
+			remote := &Client{client: &conversionServer{server: tc.server}, logger: tc.logger}
+
+			for name, finished := range map[string]func(context.Context) (bool, error){
+				"local": local.LaneConversionFinished,
+				"grpc":  remote.LaneConversionFinished,
+			} {
+				store.checked = nil
+
+				got, err := finished(context.Background())
+				if tt.segmentErr != nil {
+					require.Error(t, err, name)
+					require.False(t, got, name)
+
+					continue
+				}
+
+				require.NoError(t, err, name)
+				require.Equal(t, tt.want, got, name)
+				require.Equal(t, tt.wantChecked, store.checked, "%s asks about the newest segment only", name)
+			}
+		})
+	}
 }

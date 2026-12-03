@@ -388,6 +388,62 @@ func TestGetUtxoStoreClosesTheStoreWhenTheSourceFails(t *testing.T) {
 	require.NotNil(t, store)
 }
 
+// At shadow the process asks whether the conversion has finished and records the answer, so lane
+// input is strict only once it has; a failed read stops the start and closes the store; off asks nothing.
+func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name       string
+		shadow     bool
+		finished   bool
+		finishErr  error
+		wantAsked  int
+		wantStrict bool
+		wantErr    bool
+	}{
+		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
+		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
+		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
+		{name: "off", finished: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			appSettings, opened := laneStoreFixture(t, "lane_strict_"+strings.ReplaceAll(tt.name, " ", "_"), tt.shadow, func() (lane.LeaseSource, error) {
+				return &laneSource{}, nil
+			})
+
+			asked := 0
+			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
+				asked++
+
+				return tt.finished, tt.finishErr
+			}
+
+			d := &Stores{}
+
+			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
+			require.Equal(t, tt.wantAsked, asked)
+
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Nil(t, store)
+				require.Nil(t, d.mainUtxoStore, "a failure leaves the singleton unset")
+				require.Equal(t, int64(1), opened.closes.Load(), "the store just opened is closed")
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
+
+			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
+		})
+	}
+}
+
 // gatedLaneSource opens no lease until its gate closes, as a blockchain service that has not come up
 // yet. It counts its opens and its closes.
 type gatedLaneSource struct {

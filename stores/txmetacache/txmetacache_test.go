@@ -2,6 +2,7 @@ package txmetacache
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"runtime"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1434,5 +1436,265 @@ func Test_txMetaCache_GetMetaAtShadowCachesNoEntryWithoutAPosition(t *testing.T)
 			require.True(t, found)
 			require.Equal(t, lane.Pack(8, 14), got.LanePosition)
 		})
+	}
+}
+
+// laneInputModes are the lane migration steps and whether each refuses input without a position.
+var laneInputModes = []struct {
+	name      string
+	migration settings.LaneMigration
+	finished  bool
+	strict    bool
+}{
+	{"off", settings.LaneMigrationOff, false, false},
+	{"shadow", settings.LaneMigrationShadow, false, false},
+	{"shadow converted", settings.LaneMigrationShadow, true, true},
+	{"rows", settings.LaneMigrationRows, false, true},
+	{"lanes", settings.LaneMigrationLanes, false, true},
+}
+
+func newLaneInputCache(t *testing.T, bucket BucketType, migration settings.LaneMigration, finished bool) *TxMetaCache {
+	t.Helper()
+
+	s := settings.NewSettings()
+	s.UtxoStore.LaneMigration = migration
+	s.UtxoStore.SetLaneConversionFinished(finished)
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	c, err := NewTxMetaCache(context.Background(), s, ulogger.TestLogger{}, ns, bucket, 64)
+	require.NoError(t, err)
+
+	return c.(*TxMetaCache)
+}
+
+// laneInputMeta is a complete meta for key i carrying position; position 0 is none.
+func laneInputMeta(i uint64, position uint64) (chainhash.Hash, *meta.Data) {
+	return mixedKey(i), &meta.Data{
+		Fee:          i,
+		SizeInBytes:  250,
+		LanePosition: position,
+		TxInpoints:   subtree.NewTxInpointsFromPacked([]chainhash.Hash{mixedKey(1000 + i)}, []uint32{1, 3}),
+	}
+}
+
+// Under strict lane input every cache write refuses a batch holding one value without a valid own
+// position and inserts none of it; non-strict steps admit plain values as before.
+func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
+	ctx := context.Background()
+
+	methods := []struct {
+		name string
+		set  func(c *TxMetaCache, keys [][]byte, values [][]byte, datas []*meta.Data) error
+	}{
+		{"SetCache", func(c *TxMetaCache, keys, _ [][]byte, datas []*meta.Data) error {
+			for i, d := range datas {
+				h, err := chainhash.NewHash(keys[i])
+				if err != nil {
+					return err
+				}
+
+				if err := c.SetCache(h, d); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}},
+		{"SetCacheFromBytes", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+			for i := range keys {
+				if err := c.SetCacheFromBytes(keys[i], values[i]); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}},
+		{"SetCacheMulti", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+			return c.SetCacheMulti(keys, values)
+		}},
+		{"SetCacheMultiSequential", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+			return c.SetCacheMultiSequential(keys, values)
+		}},
+		{"SetCacheMultiSequentialWithHashes", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+			hashes := make([]uint64, len(keys))
+			for i := range keys {
+				hashes[i] = xxhash.Sum64(keys[i])
+			}
+
+			return c.SetCacheMultiSequentialWithHashes(keys, values, hashes)
+		}},
+		{"SetCacheMultiValuesRaw", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+			return c.SetCacheMultiValuesRaw(keys, values)
+		}},
+	}
+
+	// The first entry of the mixed batch has no position, so the strict refusal comes before the
+	// valid second entry could go in, and a batch method that wrote entry by entry would show it.
+	batches := []struct {
+		name      string
+		positions []uint64
+		refused   bool
+	}{
+		{"all valid", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false},
+		{"one without a position", []uint64{lane.None, lane.Pack(4, 11)}, true},
+	}
+
+	for _, mode := range laneInputModes {
+		for _, bucket := range []BucketType{Unallocated, Lockfree} {
+			for _, method := range methods {
+				for _, batch := range batches {
+					t.Run(fmt.Sprintf("%s/%d/%s/%s", mode.name, bucket, method.name, batch.name), func(t *testing.T) {
+						c := newLaneInputCache(t, bucket, mode.migration, mode.finished)
+
+						hashes := make([]chainhash.Hash, len(batch.positions))
+						keys := make([][]byte, len(batch.positions))
+						values := make([][]byte, len(batch.positions))
+						datas := make([]*meta.Data, len(batch.positions))
+
+						for i, position := range batch.positions {
+							hashes[i], datas[i] = laneInputMeta(uint64(i)+1, position)
+							keys[i] = hashes[i][:]
+
+							var err error
+
+							values[i], err = datas[i].CacheBytes()
+							require.NoError(t, err)
+						}
+
+						err := method.set(c, keys, values, datas)
+
+						if batch.refused && mode.strict {
+							require.Error(t, err)
+
+							for _, h := range hashes {
+								_, found := c.GetMetaCached(ctx, h)
+								require.False(t, found, "a refused batch inserts nothing")
+							}
+
+							return
+						}
+
+						require.NoError(t, err)
+
+						for i, h := range hashes {
+							got, found := c.GetMetaCached(ctx, h)
+							require.True(t, found)
+							require.Equal(t, batch.positions[i], got.LanePosition)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// Under strict lane input a present entry without an own position, or one that does not decode, is
+// an error and not a miss; non-strict keeps the miss, and evicts an entry that does not decode.
+func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
+	ctx := context.Background()
+
+	for _, bucket := range []BucketType{Unallocated, Lockfree} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/strict=%v", bucket, strict), func(t *testing.T) {
+				// Built non-strict so the entries below get in, then switched.
+				c := newLaneInputCache(t, bucket, settings.LaneMigrationShadow, false)
+
+				validHash, valid := laneInputMeta(1, lane.Pack(2, 7))
+				plainHash, plain := laneInputMeta(2, lane.None)
+				badHash := mixedKey(3)
+
+				require.NoError(t, c.SetCache(&validHash, valid))
+				require.NoError(t, c.SetCache(&plainHash, plain))
+				require.NoError(t, c.cache.SetFromBytes(badHash[:], []byte{1, 2, 3}))
+
+				c.laneStrict = strict
+
+				call := func(h chainhash.Hash) (CachedMeta, bool, error) {
+					out := make([]CachedMeta, 1)
+					found := make([]bool, 1)
+					_, err := c.GetMetaCachedInto(ctx, []chainhash.Hash{h}, nil, out, found)
+
+					return out[0], found[0], err
+				}
+
+				m, found, err := call(validHash)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, valid.LanePosition, m.LanePosition)
+
+				_, found, err = call(plainHash)
+				if strict {
+					require.Error(t, err, "an entry without a position is an error")
+				} else {
+					require.NoError(t, err)
+					require.True(t, found)
+				}
+
+				_, found, err = call(badHash)
+				if strict {
+					require.Error(t, err, "an entry that does not decode is an error")
+				} else {
+					require.NoError(t, err)
+					require.False(t, found, "a non-strict cache misses on an entry that does not decode")
+
+					_, found = c.cache.Get(badHash)
+					require.False(t, found, "and evicts it")
+				}
+
+				// GetMeta: a hit on an entry without a position.
+				var got meta.Data
+
+				require.NoError(t, c.GetMeta(ctx, &validHash, &got))
+				require.Equal(t, valid.LanePosition, got.LanePosition)
+
+				err = c.GetMeta(ctx, &plainHash, &meta.Data{})
+				if strict {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+// Under strict lane input BatchDecorate writes back only entries that carry their own position.
+func TestBatchDecorate_StrictLaneInputWritesBackOnlyEntriesWithAPosition(t *testing.T) {
+	ctx := context.Background()
+
+	for _, strict := range []bool{false, true} {
+		for _, position := range []uint64{lane.None, lane.Pack(5, 99)} {
+			t.Run(fmt.Sprintf("strict=%v/position=%d", strict, position), func(t *testing.T) {
+				ns, err := nullstore.NewNullStore()
+				require.NoError(t, err)
+
+				_, stored := laneInputMeta(1, position)
+				stored.BlockIDs = make([]uint32, 0)
+
+				s := settings.NewSettings()
+				s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				s.UtxoStore.SetLaneConversionFinished(strict)
+
+				store, err := NewTxMetaCache(ctx, s, ulogger.TestLogger{}, &decoratingNullStore{NullStore: ns, metaData: stored}, Unallocated, 64)
+				require.NoError(t, err)
+
+				c := store.(*TxMetaCache)
+
+				h := chainhash.HashH([]byte("strict-batchdecorate"))
+				require.NoError(t, c.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: h}}, fields.TxInpoints, fields.LanePosition))
+
+				cached, found := c.GetMetaCached(ctx, h)
+				if strict && !lane.Valid(position) {
+					require.False(t, found, "strict BatchDecorate writes back nothing without a position")
+
+					return
+				}
+
+				require.True(t, found)
+				require.Equal(t, position, cached.LanePosition)
+			})
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,4 +161,72 @@ func TestProcessTxMetaUsingStore_UnwrappableCacheKeepsFullFields(t *testing.T) {
 	requested := store.requested(t)
 	require.Equal(t, TxMetaFieldsForDecorate, requested,
 		"a cache that cannot be bypassed must still get the full field set: %v", requested)
+}
+
+// laneAnswerStore answers every BatchDecorate with data, as a store would for a record with or
+// without its lane position.
+type laneAnswerStore struct {
+	utxo.Store
+
+	data meta.Data
+}
+
+func (s *laneAnswerStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+	for _, item := range items {
+		d := s.data
+		item.Data = &d
+	}
+
+	return nil
+}
+
+// Under strict lane input a store answer without a valid lane position fails processTxMetaUsingStore,
+// on the batched and the one-by-one path; otherwise it is kept with position 0. A record still being
+// created is a miss, not an error, in both modes.
+func TestProcessTxMetaUsingStore_StrictLaneInput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		strict     bool
+		data       meta.Data
+		wantErr    bool
+		wantSet    bool
+		wantMissed int
+		wantLane   uint64
+	}{
+		{name: "strict, with a position", strict: true, data: meta.Data{Fee: 1, LanePosition: lane.Pack(8, 14)}, wantSet: true, wantLane: lane.Pack(8, 14)},
+		{name: "strict, without a position", strict: true, data: meta.Data{Fee: 1}, wantErr: true},
+		{name: "strict, creating", strict: true, data: meta.Data{Fee: 1, Creating: true}, wantMissed: 1},
+		{name: "shadow, with a position", data: meta.Data{Fee: 1, LanePosition: lane.Pack(8, 14)}, wantSet: true, wantLane: lane.Pack(8, 14)},
+		{name: "shadow, without a position", data: meta.Data{Fee: 1}, wantSet: true},
+		{name: "shadow, creating", data: meta.Data{Fee: 1, Creating: true}, wantMissed: 1},
+	} {
+		for _, batched := range []bool{true, false} {
+			path := "one by one"
+			if batched {
+				path = "batched"
+			}
+
+			t.Run(tc.name+", "+path, func(t *testing.T) {
+				server := newFieldTestServer(&laneAnswerStore{data: tc.data})
+				server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				server.settings.UtxoStore.SetLaneConversionFinished(tc.strict)
+
+				txMetaSlice := make([]metaSliceItem, 1)
+
+				missed, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{1}}, txMetaSlice, map[uint32]bool{}, batched, false, false)
+
+				if tc.wantErr {
+					require.Error(t, err)
+					require.False(t, txMetaSlice[0].isSet)
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, tc.wantMissed, missed)
+				require.Equal(t, tc.wantSet, txMetaSlice[0].isSet)
+				require.Equal(t, tc.wantLane, txMetaSlice[0].lanePosition)
+			})
+		}
+	}
 }

@@ -2892,6 +2892,111 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, parentLanes)
 	})
+
+	// Under strict lane input a parent answered without a valid position is a processing error, not
+	// a verdict on the transaction, whichever route answered it; lenient shadow lets it through.
+	strictCases := []struct {
+		name       string
+		strict     bool
+		prefetched bool
+		position   uint64
+		wantErr    bool
+	}{
+		{"strict, store answer without a position", true, false, lane.None, true},
+		{"strict, prefetched parent without a position", true, true, lane.None, true},
+		{"strict, store answer with a position", true, false, lane.Pack(4, 4), false},
+		{"strict, prefetched parent with a position", true, true, lane.Pack(4, 4), false},
+		{"lenient shadow, store answer without a position", false, false, lane.None, false},
+		{"lenient shadow, prefetched parent without a position", false, true, lane.None, false},
+	}
+
+	for _, c := range strictCases {
+		t.Run(c.name, func(t *testing.T) {
+			strictStore := &countingParentStore{Store: base}
+			strictStore.override = func(answers []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
+				for i := range answers {
+					answers[i].LanePosition = lane.Pack(8, 200)
+					if !c.prefetched {
+						answers[i].LanePosition = c.position
+					}
+				}
+
+				return answers, nil
+			}
+
+			v := laneShadowValidator(t, strictStore)
+			v.settings.UtxoStore.SetLaneConversionFinished(c.strict)
+			require.Equal(t, c.strict, v.settings.UtxoStore.LaneStrict())
+
+			opts := &Options{}
+			if c.prefetched {
+				opts.PrefetchedParents = map[chainhash.Hash]*meta.Data{
+					*first.TxIDChainHash(): {Tx: first, BlockHeights: []uint32{120}, LanePosition: c.position},
+				}
+			}
+
+			_, parentLanes, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			if c.wantErr {
+				require.Error(t, err)
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.False(t, errors.Is(err, errors.ErrTxInvalid), "a missing position says nothing about the transaction")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, parentLanes, 2)
+		})
+	}
+}
+
+// existingTxMeta reads the position the stored record holds, the one that won, only at shadow; off
+// it makes no second read and the position stays 0.
+func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
+	ctx := context.Background()
+	base := parentOutputsStore(t)
+	base.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(6, 1)))
+
+	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
+	stored := storedParent(t, base, 5, 0, s0)
+
+	got, err := base.Get(ctx, stored.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err)
+	require.Equal(t, lane.Pack(6, 1), got.LanePosition, "the fixture stored a position")
+
+	cases := []struct {
+		name      string
+		validator func(utxostore.Store) *Validator
+		wantGets  int
+		want      uint64
+	}{
+		{"shadow", func(s utxostore.Store) *Validator { return laneShadowValidator(t, s) }, 1, lane.Pack(6, 1)},
+		{"off", func(s utxostore.Store) *Validator { return parentOutputsValidator(t, s) }, 0, lane.None},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			store := &countingGetStore{Store: base}
+
+			data, err := c.validator(store).existingTxMeta(ctx, stored.TxIDChainHash())
+			require.NoError(t, err)
+			require.Equal(t, c.want, data.LanePosition)
+			require.Equal(t, c.wantGets, store.gets, "the second read happens at shadow only")
+		})
+	}
+}
+
+// countingGetStore counts Get calls.
+type countingGetStore struct {
+	utxostore.Store
+
+	gets int
+}
+
+func (c *countingGetStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	c.gets++
+
+	return c.Store.Get(ctx, hash, f...)
 }
 
 // At shadow the txmeta entry carries the lane positions when every one is valid, and is the legacy
@@ -2977,6 +3082,40 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	t.Run("no parents", func(t *testing.T) {
 		require.Empty(t, laneTxMetaMiss(&meta.Data{LanePosition: lane.Pack(1, 1), IsCoinbase: true}, nil))
 	})
+
+	// Under strict lane input an entry short of any position is not sent at all, and only the full
+	// lane encoding goes out.
+	strict := laneShadowValidator(t, nil)
+	strict.settings.UtxoStore.SetLaneConversionFinished(true)
+	require.True(t, strict.settings.UtxoStore.LaneStrict())
+
+	for _, c := range []struct {
+		name    string
+		own     uint64
+		parents []uint64
+		wantErr bool
+	}{
+		{"strict, every position valid", lane.Pack(1, 1), good, false},
+		{"strict, own missing", lane.None, good, true},
+		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, true},
+		{"strict, parents not read", lane.Pack(1, 1), nil, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, action, err := strict.txMetaPayload(data(c.own), c.parents)
+			if c.wantErr {
+				require.Error(t, err)
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Nil(t, b)
+				require.Zero(t, action)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, txmetacache.WireActionADDLane, action)
+			require.NotEmpty(t, b)
+		})
+	}
 }
 
 // A lane entry goes on the wire with the ADDLane action, in both wire formats.

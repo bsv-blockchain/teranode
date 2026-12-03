@@ -873,6 +873,78 @@ func TestServer_txmetaHandler_LaneEntriesKeepTheirPlace(t *testing.T) {
 	}
 }
 
+// With strict lane input a message holding a plain, an own-only, a valid lane and a malformed lane
+// entry caches only the valid lane entry, with its own position; otherwise the three valid kinds
+// are cached as before.
+func TestServer_txmetaHandler_StrictLaneInput(t *testing.T) {
+	tx := bt.NewTx()
+	in := &bt.Input{}
+	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{5}))
+	tx.Inputs = append(tx.Inputs, in)
+
+	inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+
+	own := &meta.Data{TxInpoints: inpoints, Fee: 423, SizeInBytes: 250, LanePosition: lane.Pack(9, 1)}
+
+	legacy, err := own.MetaBytes()
+	require.NoError(t, err)
+
+	ownCached, err := own.CacheBytes()
+	require.NoError(t, err)
+
+	laned := &meta.Data{TxInpoints: inpoints, Fee: 1, SizeInBytes: 2, LanePosition: lane.Pack(3, 77)}
+
+	laneContent, err := laned.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2)})
+	require.NoError(t, err)
+
+	lanedLegacy, err := laned.MetaBytes()
+	require.NoError(t, err)
+
+	lanedCached, err := laned.CacheBytes()
+	require.NoError(t, err)
+
+	shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+
+	strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+	strict.UtxoStore.SetLaneConversionFinished(true)
+
+	plainKey, ownKey, laneKey, badKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}
+
+	for _, tc := range []struct {
+		name     string
+		settings *settings.Settings
+		keys     [][]byte
+		values   [][]byte
+		logs     string
+	}{
+		{name: "off", settings: &settings.Settings{}, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:]}, values: [][]byte{legacy, legacy, lanedLegacy}, logs: "Debugf"},
+		{name: "shadow", settings: shadow, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:]}, values: [][]byte{legacy, ownCached, lanedCached}, logs: "Debugf"},
+		{name: "strict", settings: strict, keys: [][]byte{laneKey[:]}, values: [][]byte{lanedCached}, logs: "Errorf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mCache := &mockCache{}
+			mCache.On("SetCacheMultiSequential", tc.keys, tc.values).Return(nil)
+
+			mLogger := &mockLogger{}
+			mLogger.On(tc.logs, mock.Anything, mock.Anything).Return()
+
+			server := &Server{logger: mLogger, utxoStore: mCache, settings: tc.settings}
+
+			msg := txmetaMessage(false,
+				txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
+				txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
+				txmetaEntry{hash: laneKey, action: txmetacache.WireActionADDLane, content: laneContent},
+				txmetaEntry{hash: badKey, action: txmetacache.WireActionADDLane, content: legacy},
+			)
+
+			require.NoError(t, server.txmetaHandler(context.Background(), msg))
+			mCache.AssertExpectations(t)
+			mLogger.AssertExpectations(t)
+		})
+	}
+}
+
 // TestServer_txmetaHandler_V2_BucketsMismatch builds a well-formed v2 batch
 // whose header BucketsCount differs from this binary's compile-time count.
 // The batch must still be parsed and dispatched - the records are

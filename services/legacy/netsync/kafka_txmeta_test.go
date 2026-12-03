@@ -834,3 +834,77 @@ func TestProcessTXmetaBatchMessage_OwnPositionEntriesAreAnnounced(t *testing.T) 
 		})
 	}
 }
+
+// With strict lane input relay announces only a lane-encoded entry: a plain, an own-only and a
+// malformed lane entry are refused and not announced, in both wire formats. Without it all three
+// valid kinds are announced.
+func TestProcessTXmetaBatchMessage_StrictAnnouncesOnlyLaneEntries(t *testing.T) {
+	plainHash := chainhash.Hash{0x51}
+	ownHash := chainhash.Hash{0x52}
+	laneHash := chainhash.Hash{0x53}
+	badHash := chainhash.Hash{0x54}
+
+	plainBytes, err := (&meta.Data{Fee: 1, SizeInBytes: 250}).MetaBytes()
+	require.NoError(t, err)
+
+	entries := []txmetaTestEntry{
+		{hash: plainHash, action: txmetacache.WireActionADD, meta: meta.Data{Fee: 100, SizeInBytes: 250}},
+		{hash: ownHash, action: txmetacache.WireActionADDOwn, meta: meta.Data{Fee: 200, SizeInBytes: 250, LanePosition: lane.Pack(8, 14)}},
+		{hash: laneHash, action: txmetacache.WireActionADDLane, meta: meta.Data{Fee: 300, SizeInBytes: 250, LanePosition: lane.Pack(9, 100)}},
+		{hash: badHash, action: txmetacache.WireActionADDLane, raw: plainBytes},
+	}
+
+	shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+
+	strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+	strict.UtxoStore.SetLaneConversionFinished(true)
+
+	for _, tc := range []struct {
+		name     string
+		settings *settings.Settings
+		want     map[chainhash.Hash]uint64
+	}{
+		{name: "off", settings: &settings.Settings{}, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300}},
+		{name: "shadow", settings: shadow, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300}},
+		{name: "strict", settings: strict, want: map[chainhash.Hash]uint64{laneHash: 300}},
+	} {
+		for format, build := range map[string]func(*testing.T, []txmetaTestEntry) []byte{
+			"v1": buildTXmetaBatchMessage,
+			"v2": buildTXmetaBatchMessageV2,
+		} {
+			t.Run(format+" at "+tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+
+				announced := map[chainhash.Hash]uint64{}
+
+				sm := &SyncManager{
+					logger:   ulogger.TestLogger{},
+					settings: tc.settings,
+					txAnnounceBatcher: batcher.NewWithDeduplication[TxHashAndFee](100, 50*time.Millisecond, func(batch []*TxHashAndFee) {
+						mu.Lock()
+						for _, item := range batch {
+							announced[item.TxHash] = item.Fee
+						}
+						mu.Unlock()
+					}, false),
+				}
+
+				require.NoError(t, sm.processTXmetaBatchMessage(build(t, entries)))
+
+				require.Eventually(t, func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+
+					return len(announced) >= len(tc.want)
+				}, 2*time.Second, 10*time.Millisecond)
+
+				time.Sleep(100 * time.Millisecond)
+
+				mu.Lock()
+				defer mu.Unlock()
+
+				require.Equal(t, tc.want, announced)
+			})
+		}
+	}
+}

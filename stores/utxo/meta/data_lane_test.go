@@ -288,6 +288,41 @@ func TestCacheBytesWithoutAPositionAreTheMetaBytes(t *testing.T) {
 	require.Zero(t, CachedLanePosition([]byte{1, 2, 3}), "only exactly eight bytes are a position")
 }
 
+// CachedPositionOf reads the own position only from a cache form that checks out; plain MetaBytes
+// and anything malformed read as none, so a caller never takes a bad position for a real one.
+func TestCachedPositionOf(t *testing.T) {
+	d, _ := laneSample()
+
+	valid, err := d.CacheBytes()
+	require.NoError(t, err)
+
+	plain, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	unknownFlags := append([]byte(nil), valid...)
+	unknownFlags[metaBytesHeader-1] |= 0b1000_0000
+
+	tests := []struct {
+		name string
+		in   []byte
+		want uint64
+	}{
+		{"cache form", valid, d.LanePosition},
+		{"plain MetaBytes", plain, 0},
+		{"empty", nil, 0},
+		{"truncated", valid[:len(valid)-3], 0},
+		{"trailing byte after the position", append(append([]byte(nil), valid...), 0), 0},
+		{"position without a position part", append(append([]byte(nil), plain...), lane.AppendPosition(nil, lane.Pack(9, 0))...), 0},
+		{"unknown flag bits", unknownFlags, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, CachedPositionOf(tc.in))
+		})
+	}
+}
+
 func TestAppendCacheFromLaneMetaBytesRefusesWithoutChangingDst(t *testing.T) {
 	d, parents := laneSample()
 

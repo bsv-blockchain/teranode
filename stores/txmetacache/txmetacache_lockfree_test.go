@@ -291,3 +291,34 @@ func TestTxMetaCache_KeepsTheOwnLanePositionInEveryBackend(t *testing.T) {
 		})
 	}
 }
+
+// Both byte backends hand back the own lane position from the cache form, and 0 for plain MetaBytes.
+func TestTxMetaCache_ByteBackendsGetReturnTheCachedLanePosition(t *testing.T) {
+	for _, bt := range []struct {
+		name   string
+		bucket BucketType
+	}{{"unallocated", Unallocated}, {"lockfree", Lockfree}} {
+		t.Run(bt.name, func(t *testing.T) {
+			c := newTestTxMetaCache(t, bt.bucket)
+
+			for _, position := range []uint64{lane.None, lane.Pack(9, 1234)} {
+				hash := mixedKey(position + 1)
+				data := &meta.Data{
+					Fee:          7,
+					SizeInBytes:  250,
+					LanePosition: position,
+					TxInpoints:   subtree.NewTxInpointsFromPacked([]chainhash.Hash{mixedKey(2)}, []uint32{1, 3}),
+				}
+
+				cached, err := data.CacheBytes()
+				require.NoError(t, err)
+				require.NoError(t, c.cache.SetFromBytes(hash[:], cached))
+
+				got, ok := c.cache.Get(hash)
+				require.True(t, ok)
+				require.Equal(t, position, got.LanePosition)
+				require.Equal(t, uint64(7), got.Fee)
+			}
+		})
+	}
+}
