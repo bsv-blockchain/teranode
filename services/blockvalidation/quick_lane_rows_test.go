@@ -656,6 +656,10 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	case <-time.After(time.Second):
 		require.Fail(t, "the dispatch did not stop at the failure")
 	}
+
+	// Each slot still taken is then a read held in the store, so no worker is left to check the flag.
+	slots := bv.quickLaneReadSlots()
+	require.Eventually(t, func() bool { return len(slots) == int(direct.Load())-1 }, time.Second, time.Millisecond)
 	require.LessOrEqual(t, direct.Load(), int32(quickLaneReadConcurrency), "no read after the failure")
 	close(release)
 
