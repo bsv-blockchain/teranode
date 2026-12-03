@@ -136,21 +136,31 @@ With three instances and `number: 1`, only the standby that confirmed a commit
 is sure to have it. Promote only a standby that holds every confirmed commit.
 If none survives, any promotion is a set that mixes points in time.
 
-`synchronous_commit` matters with one instance too. With it `off`, a crash
-can lose commits that PostgreSQL had already confirmed, which takes the
-blockchain store back on its own.
+`synchronous_commit` and `fsync` matter with one instance too. With either
+`off`, a crash can lose commits that PostgreSQL had already confirmed, which
+takes the blockchain store back on its own. Keep `fsync` at `on`, the
+default, on the primary and on every standby, on storage that honours flush
+requests.
 
 To check the setup, connect to the blockchain database as the role that
 Teranode uses, so that role and database settings apply, and run:
 
 ```sql
 SHOW synchronous_commit;
+SHOW fsync;
+```
+
+Both must return `on`. Run `SHOW fsync;` on every standby too. Then, as a
+monitoring role with `pg_read_all_stats`, run this on the primary:
+
+```sql
 SELECT application_name, sync_state FROM pg_stat_replication;
 ```
 
-The first must return `on`. The second must return a row with `sync_state`
-`sync` or `quorum`. It shows that a synchronous standby is chosen, not that
-commits wait for it, so both checks are needed. Alert when either fails.
+It must return a row with `sync_state` `sync` or `quorum`. Without
+`pg_read_all_stats`, a role sees those columns empty for standbys it does not
+own. The query shows that a synchronous standby is chosen, not that commits
+wait for it, so every check is needed. Alert when any fails.
 
 ## Backups and Upgrades
 
