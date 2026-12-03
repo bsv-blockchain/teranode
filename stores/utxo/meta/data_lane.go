@@ -213,11 +213,24 @@ func LaneMetaBytesView(b []byte) ([]byte, error) {
 // leaves out, that no parent is listed twice. It compares the parent hashes in place, so it
 // allocates nothing for up to 16 parents.
 func CheckLaneMetaBytes(b []byte) error {
-	if _, err := LaneMetaBytesView(b); err != nil {
-		return err
+	_, err := StrictLaneMetaBytesView(b)
+
+	return err
+}
+
+// StrictLaneMetaBytesView is LaneMetaBytesView with the checks of CheckLaneMetaBytes, in one walk
+// of b.
+func StrictLaneMetaBytesView(b []byte) ([]byte, error) {
+	legacy, err := LaneMetaBytesView(b)
+	if err != nil {
+		return nil, err
 	}
 
-	return distinctLaneParents(b)
+	if err = distinctLaneParents(b); err != nil {
+		return nil, err
+	}
+
+	return legacy, nil
 }
 
 // distinctLaneParents refuses lane metadata b, already checked by LaneMetaBytesView, that lists a

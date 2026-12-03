@@ -111,15 +111,16 @@ func LaneMetaContent(content []byte) ([]byte, error) {
 	return legacy, nil
 }
 
-// CheckLaneContent checks a WireActionADDLane entry as meta.CheckLaneMetaBytes does: the checks of
-// LaneMetaContent, and that no parent is listed twice. Strict lane input runs it on every entry.
-func CheckLaneContent(content []byte) error {
-	if err := meta.CheckLaneMetaBytes(content); err != nil {
+// StrictLaneMetaContent is LaneMetaContent with the checks of meta.CheckLaneMetaBytes, that no
+// parent is listed twice, in one walk of the entry. Strict lane input runs it on every entry.
+func StrictLaneMetaContent(content []byte) ([]byte, error) {
+	legacy, err := meta.StrictLaneMetaBytesView(content)
+	if err != nil {
 		prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode).Inc()
-		return err
+		return nil, err
 	}
 
-	return nil
+	return legacy, nil
 }
 
 // AppendLaneCacheContent appends the txmeta cache form of a WireActionADDLane entry, its MetaBytes

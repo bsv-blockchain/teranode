@@ -154,6 +154,9 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 	_, err = AppendCacheFromStrictLaneMetaBytes(nil, dup)
 	require.Error(t, err, "and so does the strict conversion")
 
+	_, err = StrictLaneMetaBytesView(dup)
+	require.Error(t, err, "and the strict view")
+
 	// The parent count promises one parent and the buffer ends there.
 	cut := laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpoints(), nil)
 	cut = append(cut[:laneMetaHeader], 1, 0, 0, 0)
