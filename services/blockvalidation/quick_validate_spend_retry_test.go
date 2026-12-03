@@ -325,12 +325,16 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		touchedBySite map[string]int
 		wantReads     int
 		wantClears    int
+		// childOfRefused makes the third transaction spend the refused one, so in a list the store
+		// fails it as ParentFailed beside its parent.
+		childOfRefused bool
 	}{
 		{name: "off: no check", step: settings.LaneMigrationOff, mined: true, refusals: 1, wantErr: true},
 		{name: "shadow: check only", step: settings.LaneMigrationShadow, mined: true, refusals: 1, wantErr: true, wantTouched: 1, wantReads: 1},
 		{name: "lanes: cleared and retried", step: settings.LaneMigrationLanes, mined: true, refusals: 1, wantTouched: 1, wantClears: 1},
 		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusals: 1, wantErr: true, wantTouched: 1},
 		{name: "lanes: refused again after the clear, checked once", step: settings.LaneMigrationLanes, mined: true, refusals: 2, wantErr: true, wantTouched: 1, wantClears: 1},
+		{name: "lanes: a child of the cleared transaction goes through with it", step: settings.LaneMigrationLanes, mined: true, refusals: 1, childOfRefused: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: a refusal after a retryable failure still earns its pass", step: settings.LaneMigrationLanes, mined: true, refusals: 1, firstErr: errors.NewStorageError("transient"), wantTouched: 1, wantClears: 1},
 		// applyOneByOne retries the storage error at once and checks only a call that still fails.
 		{name: "shadow: a refusal beside a retryable failure is still checked", step: settings.LaneMigrationShadow, mined: true, refusals: 1, withStorageErr: true, wantTouched: 1, wantReads: 1, touchedBySite: map[string]int{"applyOneByOne": 0}},
@@ -349,6 +353,11 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 
 				parent := chainhash.Hash{0x7a}
 				store.state = &utxo.StuckFlagState{TxHash: parent, Records: []utxo.StuckFlagRecord{{Index: 0, Creating: true}}}
+
+				if tc.childOfRefused {
+					txs[2] = bt.NewTx()
+					require.NoError(t, txs[2].From(txs[1].TxIDChainHash().String(), 0, "51", 1))
+				}
 
 				refusal := errors.NewTxCreatingError("creating")
 				h := *txs[1].TxIDChainHash()
