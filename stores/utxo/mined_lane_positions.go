@@ -1,6 +1,7 @@
 package utxo
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -135,12 +136,10 @@ func (b *MinedLaneBatch) Flush() {
 		return
 	}
 
-	byLane := map[uint8][]uint64{}
-
-	for _, v := range b.positions {
-		l, p := lane.Unpack(v)
-		byLane[l] = append(byLane[l], p)
-	}
+	// A packed position's lane is its top byte, so sorting groups the batch by lane, in position
+	// order within each lane, and each lane's run is masked to its within-lane positions in place:
+	// no per-lane copy, and roaring adds sorted values fastest.
+	slices.Sort(b.positions)
 
 	m := b.into
 
@@ -152,15 +151,29 @@ func (b *MinedLaneBatch) Flush() {
 		m.routes[b.route] = a
 	}
 
-	for l, ps := range byLane {
+	for start := 0; start < len(b.positions); {
+		l, _ := lane.Unpack(b.positions[start])
+
+		end := start
+		for end < len(b.positions) {
+			pl, within := lane.Unpack(b.positions[end])
+			if pl != l {
+				break
+			}
+
+			b.positions[end] = within
+			end++
+		}
+
 		bm := a.Lanes[l]
 		if bm == nil {
 			bm = roaring64.New()
 			a.Lanes[l] = bm
 		}
 
-		bm.AddMany(ps)
-		a.LaneCounts[l] += uint64(len(ps))
+		bm.AddMany(b.positions[start:end])
+		a.LaneCounts[l] += uint64(end - start)
+		start = end
 	}
 
 	a.Positions += uint64(len(b.positions))

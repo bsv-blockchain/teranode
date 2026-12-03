@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -270,5 +271,68 @@ func TestMinedStepChecksLaneMembership(t *testing.T) {
 				require.Equal(t, []uint64{bogus}, kinds[lane.MembershipOver])
 			})
 		}
+	}
+}
+
+// BenchmarkLaneMembership measures, per block, what the check adds to the mined step: collecting
+// each member's returned position in batches of the mined write's size (collect), and comparing the
+// collection with the rows (compare). Members take consecutive positions in four lanes, as a block
+// whose transactions came from four allocators would.
+func BenchmarkLaneMembership(b *testing.B) {
+	const lanes, batch = 4, 1024
+
+	for _, members := range []int{100_000, 1_000_000, 10_000_000} {
+		taken := map[uint8]*roaring64.Bitmap{}
+		positions := make([]uint64, members)
+
+		for i := range positions {
+			l, within := uint8(i%lanes), uint64(1_000+i/lanes)
+			positions[i] = lane.Pack(l, within)
+
+			if taken[l] == nil {
+				taken[l] = roaring64.New()
+			}
+
+			taken[l].Add(within)
+		}
+
+		collect := func() *utxo.MinedLanePositions {
+			collected := utxo.NewMinedLanePositions()
+
+			for start := 0; start < members; start += batch {
+				lb := collected.Batch(utxo.MinedLaneRouteLua)
+				for _, p := range positions[start:min(start+batch, members)] {
+					lb.Position(p)
+				}
+
+				lb.Flush()
+			}
+
+			return collected
+		}
+
+		b.Run(fmt.Sprintf("collect/%d", members), func(b *testing.B) {
+			b.ReportAllocs()
+
+			for b.Loop() {
+				collect()
+			}
+
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(members), "ns/member")
+		})
+
+		answers := collect().Routes()
+
+		b.Run(fmt.Sprintf("compare/%d", members), func(b *testing.B) {
+			b.ReportAllocs()
+
+			for b.Loop() {
+				if res := compareLaneMembership(7, false, uint64(members), taken, answers); res.outcome() != lane.MembershipMatch {
+					b.Fatalf("%+v", res)
+				}
+			}
+
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(members), "ns/member")
+		})
 	}
 }

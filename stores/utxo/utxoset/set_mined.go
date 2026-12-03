@@ -910,9 +910,9 @@ var minedIDsByTxidLaneSQL = laneStatement(minedIDsByTxidSQL,
 	"   SELECT m.mined_height, m.block_id\n", "   SELECT m.mined_height, m.block_id, m.lane_position\n")
 
 // readMinedIDs is minedIDsByTxid; with lanes non-nil it also reads each transaction's own lane
-// position into it, from the first of its rows that holds one, and a transaction whose rows hold
-// none maps to lane.None. A transaction the read-back does not find is absent from lanes. The rows of one transaction carry the same position: each copies it
-// from the identity row, where it is written once.
+// position into it, lane.None for one whose rows hold none. The rows of one transaction carry the
+// same position, since each copies it from the identity row, where it is written once, so the
+// first row read gives it. A transaction the read-back does not find is absent from lanes.
 func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, lanes map[chainhash.Hash]uint64) (map[chainhash.Hash][]uint32, error) {
 	query := minedIDsByTxidSQL
 	if lanes != nil {
@@ -928,18 +928,18 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 
 	out := make(map[chainhash.Hash][]uint32, len(txids))
 
+	var (
+		txid     []byte
+		blockID  int32
+		position *int64
+	)
+
+	dest := []any{&txid, &blockID}
+	if lanes != nil {
+		dest = append(dest, &position)
+	}
+
 	for rows.Next() {
-		var (
-			txid     []byte
-			blockID  int32
-			position *int64
-		)
-
-		dest := []any{&txid, &blockID}
-		if lanes != nil {
-			dest = append(dest, &position)
-		}
-
 		if err := rows.Scan(dest...); err != nil {
 			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] read back block ids scan", err)
 		}
@@ -950,12 +950,10 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 
 		out[h] = append(out[h], uint32(blockID)) //nolint:gosec // a block id is never negative
 
-		if lanes != nil {
-			if current, seen := lanes[h]; !seen || current == lane.None {
-				lanes[h] = lane.None
-				if position != nil {
-					lanes[h] = lane.FromSigned(*position)
-				}
+		if _, seen := lanes[h]; lanes != nil && !seen {
+			lanes[h] = lane.None
+			if position != nil {
+				lanes[h] = lane.FromSigned(*position)
 			}
 		}
 	}
