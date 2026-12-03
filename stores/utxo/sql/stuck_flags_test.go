@@ -3,12 +3,15 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,7 +21,9 @@ import (
 func TestStuckLockedFlag(t *testing.T) {
 	parallelPostgres(t)
 
-	for _, backend := range heightBackends() {
+	backends := append(heightBackends(), heightBackend{"sqlite_file", newFileSQLiteStore})
+
+	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
 			store, buildCtx := backend.build(t)
 
@@ -32,14 +37,34 @@ func TestStuckLockedFlag(t *testing.T) {
 	}
 }
 
+// newFileSQLiteStore is the store on a SQLite file rather than the in-memory shared cache, whose
+// table locks make writers wait in ways a file does not.
+func newFileSQLiteStore(t *testing.T) (*Store, context.Context) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.DBTimeout = 30 * time.Second
+	tSettings.BatcherDrainMode = true
+
+	u, err := url.Parse("sqlite:///stuck_flags")
+	require.NoError(t, err)
+
+	store, err := New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+
+	return store, ctx
+}
+
 // onChain puts every block on the main chain.
 type onChain struct{}
 
 func (onChain) CheckBlockIsInCurrentChain(context.Context, []uint32) (bool, error) { return true, nil }
 
-// clearIsTheStoresUnlock pins that the clear does what SetLocked(false) does on this store: the
-// conflict owner goes, and a mined, fully spent transaction gets back the delete-at height its lock
-// took away, so the pruner can delete it again.
+// clearIsTheStoresUnlock pins two things the SQL store adds. A lock a conflict resolution owns is
+// refused, since the resolution may still be working under it. Any other lock is cleared as
+// SetLocked(false) clears it: a mined, fully spent transaction gets back the delete-at height its
+// lock took away, so the pruner can delete it again.
 func clearIsTheStoresUnlock(t *testing.T, ctx context.Context, store *Store) {
 	t.Helper()
 
@@ -67,17 +92,33 @@ func clearIsTheStoresUnlock(t *testing.T, ctx context.Context, store *Store) {
 
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
 
-	_, err = store.db.ExecContext(ctx, "UPDATE transactions SET conflict_owner = $1 WHERE hash = $2", []byte{0x01}, hash[:])
-	require.NoError(t, err)
-
 	locked, _ := row()
 	require.False(t, locked.Valid, "pre-condition: the lock takes the delete-at height away")
 
-	res, err := utxo.CheckAndClearStuckFlags(ctx, store, utxo.BlockIDJudge{Chain: onChain{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	_, err = store.db.ExecContext(ctx, "UPDATE transactions SET conflict_owner = $1 WHERE hash = $2", []byte{0x01}, hash[:])
 	require.NoError(t, err)
+
+	check := func() *utxo.StuckFlagResult {
+		t.Helper()
+
+		res, checkErr := utxo.CheckAndClearStuckFlags(ctx, store, utxo.BlockIDJudge{Chain: onChain{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+		require.NoError(t, checkErr)
+
+		return res
+	}
+
+	res := check()
+	require.Equal(t, utxo.StuckFlagConflictLockHeld, res.Refusal)
+
+	_, owner := row()
+	require.Equal(t, []byte{0x01}, owner, "the resolution keeps its lock")
+
+	_, err = store.db.ExecContext(ctx, "UPDATE transactions SET conflict_owner = NULL WHERE hash = $1", hash[:])
+	require.NoError(t, err)
+
+	res = check()
 	require.Len(t, res.Cleared, 1)
 
-	cleared, owner := row()
+	cleared, _ := row()
 	require.Equal(t, deleteAt, cleared)
-	require.Nil(t, owner)
 }

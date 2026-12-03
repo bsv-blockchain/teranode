@@ -38,6 +38,10 @@ const (
 	// StuckFlagCreationLockHeld: a process holds the transaction's creation lock, so its create may
 	// still be running.
 	StuckFlagCreationLockHeld = "creation_lock_held"
+	// StuckFlagConflictLockHeld: a conflict resolution owns the lock (the SQL store's conflict_owner),
+	// so it may still be working under it; a resolution that died is released when block assembly
+	// recovers its stale intent.
+	StuckFlagConflictLockHeld = "conflict_lock_held"
 	// StuckFlagNoPosition: the rows judge, and the transaction has no lane position.
 	StuckFlagNoPosition = "no_position"
 	// StuckFlagNotReady: the rows judge, and the process's lane index has not loaded the chain yet.
@@ -120,6 +124,8 @@ type StuckFlagState struct {
 	LanePosition uint64
 	// CreationLockHeld is whether a process holds the transaction's creation lock (Aerospike).
 	CreationLockHeld bool
+	// ConflictLockHeld is whether a conflict resolution owns the lock (SQL).
+	ConflictLockHeld bool
 	// RawDataMissing is whether an externally stored transaction has no raw data in the blob store.
 	RawDataMissing bool
 }
@@ -322,6 +328,10 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 
 		if state.CreationLockHeld {
 			return &StuckFlagRefusal{Reason: StuckFlagCreationLockHeld}
+		}
+
+		if state.ConflictLockHeld {
+			return &StuckFlagRefusal{Reason: StuckFlagConflictLockHeld}
 		}
 
 		mined, reason, err := judge.MinedOnMainChain(ctx, state)

@@ -22,6 +22,10 @@ import (
 // not. The clear writes each flagged record on its own, pages first and the master last, as
 // clearCreatingFlag does, and each write expects the generation the decision was read at, so a lock
 // written after the read makes the write fail and the check run again rather than undo it.
+//
+// A create holds the transaction's creation lock record while it writes, and the clear takes the same
+// lock before it reads and judges and keeps it until the last write. A create already running makes
+// the clear refuse; one that starts later cannot take the lock until the clear is done.
 
 // stuckFlagMasterBins are the master bins the check reads.
 var stuckFlagMasterBins = []string{
@@ -35,13 +39,40 @@ var stuckFlagMasterBins = []string{
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
-	return s.readStuckFlags(ctx, hash)
+	return s.readStuckFlags(ctx, hash, true)
 }
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
-	state, err := s.readStuckFlags(ctx, hash)
+	// A first read without the lock, so a transaction with nothing stuck costs no write.
+	state, err := s.readStuckFlags(ctx, hash, true)
 	if err != nil {
+		return nil, nil, err
+	}
+
+	if !state.Stuck() || state.CreationLockHeld {
+		return state, nil, decide(ctx, state)
+	}
+
+	lockKey, token, err := s.acquireLock(&hash, len(state.Records))
+	if err != nil {
+		if errors.Is(err, errors.ErrTxExists) {
+			state.CreationLockHeld = true
+
+			return state, nil, decide(ctx, state)
+		}
+
+		return state, nil, err
+	}
+
+	defer func() {
+		if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
+			s.logger.Warnf("[StuckFlags][%s] releasing the creation lock, which expires with its TTL: %v", hash.String(), releaseErr)
+		}
+	}()
+
+	// The records as no create can change them while the lock is held.
+	if state, err = s.readStuckFlags(ctx, hash, false); err != nil {
 		return nil, nil, err
 	}
 
@@ -68,9 +99,10 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	return state, cleared, nil
 }
 
-// readStuckFlags reads the master, then each page it counts, the creation lock and, for an external
-// transaction, whether the blob store holds its raw data.
-func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+// readStuckFlags reads the master, then each page it counts, the creation lock when checkLock is set
+// (the clear holding that lock itself sets it false) and, for an external transaction, whether the
+// blob store holds its raw data.
+func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLock bool) (*utxo.StuckFlagState, error) {
 	masterKey, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
 	if keyErr != nil {
 		return nil, errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), keyErr)
@@ -115,8 +147,10 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.
 		}
 	}
 
-	if state.CreationLockHeld, err = s.creationLockHeld(hash); err != nil {
-		return nil, err
+	if checkLock {
+		if state.CreationLockHeld, err = s.creationLockHeld(hash); err != nil {
+			return nil, err
+		}
 	}
 
 	if binIsTrue(master.Bins[fields.External.String()]) {

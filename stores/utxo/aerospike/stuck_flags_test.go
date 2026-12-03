@@ -281,6 +281,28 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// The clear holds the creation lock from its judgement to its last write, so a create that
+			// starts meanwhile is refused, and the lock is free again once the clear is done.
+			name: "a create cannot start while the clear holds the creation lock",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				var createErr error
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					_, _, createErr = f.store.acquireLock(&f.hash, 3)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
+				require.ErrorIs(t, createErr, errors.ErrTxExists)
+
+				held, err := f.store.creationLockHeld(f.hash)
+				require.NoError(t, err)
+				require.False(t, held, "the clear releases its lock")
+			},
+		},
+		{
 			name: "creating master without a page count fails",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

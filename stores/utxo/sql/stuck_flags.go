@@ -85,12 +85,13 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 // and the row's id. Each result set is closed before the next query, as SQLite needs.
 func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash chainhash.Hash) (*utxo.StuckFlagState, int, error) {
 	var (
-		id       int
-		locked   bool
-		position sql.NullInt64
+		id            int
+		locked        bool
+		position      sql.NullInt64
+		conflictOwned bool
 	)
 
-	err := q.QueryRowContext(ctx, "SELECT id, locked, lane_position FROM transactions WHERE hash = $1", hash[:]).Scan(&id, &locked, &position)
+	err := q.QueryRowContext(ctx, "SELECT id, locked, lane_position, conflict_owner IS NOT NULL FROM transactions WHERE hash = $1", hash[:]).Scan(&id, &locked, &position, &conflictOwned)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, errors.NewTxNotFoundError("[StuckFlags][%s] no transaction row", hash.String())
@@ -130,6 +131,8 @@ func (s *Store) readStuckFlags(ctx context.Context, q stuckFlagQueryer, hash cha
 		Records:      []utxo.StuckFlagRecord{{Index: 0, Locked: locked}},
 		BlockIDs:     blockIDs,
 		LanePosition: lane.None,
+		// A lock a conflict resolution owns (SetConflictLocks) may still be guarding its work.
+		ConflictLockHeld: locked && conflictOwned,
 	}
 
 	if position.Valid {
