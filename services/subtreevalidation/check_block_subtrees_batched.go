@@ -639,9 +639,21 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 
 	created := 0
 
+	// Under strict lane input the validator refuses a txmeta entry without its parents' positions,
+	// which this path does not yet send, so it skips the entry and counts it here once per list
+	// instead of an error line per transaction.
+	strict := u.laneStrict()
+	unpublished := 0
+
 	for n, r := range results {
 		if r.Status == utxo.MultiTxCreated {
 			created++
+
+			if strict && !txs[n].IsCoinbase() {
+				unpublished++
+
+				continue
+			}
 
 			checker.PublishTxMeta(r.Meta, &txids[n], true)
 
@@ -651,6 +663,11 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		// Existed, failed or parent failed: today's path decides, including the
 		// already-mined-on-our-chain and conflicting checks.
 		b.fallback[list[n]] = true
+	}
+
+	if unpublished > 0 {
+		lane.CountStrictRefusal("subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, unpublished)
+		u.logger.Warnf("[processTransactionsBatched] strict lane input: published no txmeta for %d created transactions, whose parent lane positions this path does not send", unpublished)
 	}
 
 	prometheusSubtreeValidationBatchTxs.WithLabelValues("created").Add(float64(created))

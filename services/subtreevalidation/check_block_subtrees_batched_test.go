@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -385,16 +386,57 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 // per-transaction path, whose parent read refuses them: the block fails and
 // nothing is written.
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
-	for _, strict := range []bool{false, true} {
-		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		strict bool
+		// positioned stores the roots with lane positions and gives the store a position source,
+		// so under strict input the batch path runs, creates every record and publishes nothing.
+		positioned bool
+	}{
+		{name: "lane positions off"},
+		{name: "strict, parents without positions", strict: true},
+		{name: "strict, parents with positions", strict: true, positioned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
 
-			roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue), storedRoot(t, f, 3, opTrue), storedRoot(t, f, 4, opTrue)}
+			var roots []*bt.Tx
+
+			if tc.positioned {
+				positions := make([]uint64, 64)
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
+
+				f.store.Store.(*sql.Store).SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+
+			for seed := uint32(1); seed <= 4; seed++ {
+				roots = append(roots, storedRoot(t, f, seed, opTrue))
+			}
+
 			txs := chainedTxs(t, roots, 6)
 
-			if strict {
+			if tc.strict {
 				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 				f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+			}
+
+			if tc.positioned {
+				refusedBefore := strictTxMetaSentRefusals(t)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
+				requireCreatedUnmined(t, f, txs)
+				require.Empty(t, f.server.validatorClient.(*publishSpy).published, "no txmeta goes out without its parents' positions")
+				require.InDelta(t, refusedBefore+float64(len(txs)), strictTxMetaSentRefusals(t), 0, "each skipped entry is counted")
+
+				return
+			}
+
+			if tc.strict {
 
 				refusedBefore := strictParentRefusals(t)
 
@@ -1162,6 +1204,20 @@ func TestForkCandidateWalkErrorFailsTheBlock(t *testing.T) {
 func strictParentRefusals(t *testing.T) float64 {
 	t.Helper()
 
+	return strictRefusals(t, "validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+}
+
+// strictTxMetaSentRefusals reads it for the txmeta entries the batch path skipped.
+func strictTxMetaSentRefusals(t *testing.T) float64 {
+	t.Helper()
+
+	return strictRefusals(t, "subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+}
+
+// strictRefusals reads teranode_lane_strict_refusals_total{service, boundary, reason}.
+func strictRefusals(t *testing.T, service, boundary, reason string) float64 {
+	t.Helper()
+
 	families, err := prometheus.DefaultGatherer.Gather()
 	require.NoError(t, err)
 
@@ -1176,7 +1232,7 @@ func strictParentRefusals(t *testing.T) float64 {
 				labels[l.GetName()] = l.GetValue()
 			}
 
-			if labels["service"] == "validator" && labels["boundary"] == lane.StrictStoreRead && labels["reason"] == lane.StrictReasonParentMissing {
+			if labels["service"] == service && labels["boundary"] == boundary && labels["reason"] == reason {
 				return m.GetCounter().GetValue()
 			}
 		}
