@@ -328,8 +328,8 @@ func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 // before the deadline can still reach the store, at most one per slot. A read that fails sets failed
 // before it frees its slot, and each read checks failed before the store call, so the read that
 // takes a failed read's slot never reaches the store, whether or not the collector has received the
-// failure yet. A read that passed that check while the failed read was still in the store can still
-// reach it, at most one per other slot.
+// failure yet. Once failed is set, only reads that had already passed that check can still reach the
+// store, at most one per other slot.
 func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, notFoundIsNoRecord bool, results chan<- laneChunkRead) {
 	slots := u.quickLaneReadSlots()
 
