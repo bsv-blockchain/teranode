@@ -56,7 +56,8 @@ func TestNewClient_blackbox(t *testing.T) {
 		client, err := NewClientWithAddress(shortCtx, logger, tSettings, "localhost:65535", "src")
 		require.Error(t, err)
 		require.Nil(t, client)
-		require.Less(t, time.Since(started), 10*time.Second, "the retry backoff ends with the context")
+		// Ignoring the context, the first backoff alone is 60 s.
+		require.Less(t, time.Since(started), 200*time.Millisecond+2*time.Second, "the retry backoff ends with the context")
 	})
 
 	t.Run("NewClientWithAddress fails HealthGRPC immediately", func(t *testing.T) {

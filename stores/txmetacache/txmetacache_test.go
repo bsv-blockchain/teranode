@@ -1599,7 +1599,14 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 						for i, h := range hashes {
 							got, found := c.GetMetaCached(ctx, h)
 							require.True(t, found)
-							require.Equal(t, batch.positions[i], got.LanePosition)
+
+							// With lane positions off a single read does not look for the position.
+							want := batch.positions[i]
+							if !mode.migration.Stamps() {
+								want = lane.None
+							}
+
+							require.Equal(t, want, got.LanePosition)
 						}
 					})
 				}

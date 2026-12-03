@@ -329,7 +329,7 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating lock-free cache", err)
 		}
 
-		cache = &lockFreeBackend{cache: lc}
+		cache = &lockFreeBackend{cache: lc, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	} else {
 		LogCacheConfig(logger, BucketsCount, MapInitialCapacity)
 
@@ -338,7 +338,7 @@ func NewTxMetaCache(
 			return nil, errors.NewProcessingError("error creating cache", err)
 		}
 
-		cache = &improvedCacheBackend{cache: c}
+		cache = &improvedCacheBackend{cache: c, positions: tSettings.UtxoStore.LaneMigration.Stamps()}
 	}
 
 	const percentageOfGlobalBlockHeightRetentionToKeep = 10

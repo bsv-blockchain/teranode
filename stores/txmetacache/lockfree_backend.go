@@ -8,6 +8,9 @@ import (
 // lockFreeBackend adapts *LaneCache to cacheBackend.
 type lockFreeBackend struct {
 	cache *LaneCache
+	// positions is set with lane positions on (shadow or later), when Get reads an entry's own
+	// lane position.
+	positions bool
 }
 
 var _ cacheBackend = (*lockFreeBackend)(nil)
@@ -83,7 +86,9 @@ func (b *lockFreeBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool, err
 
 	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
 	// does not read.
-	data.LanePosition = meta.CachedPositionOf(scratch)
+	if b.positions {
+		data.LanePosition = meta.CachedPositionOf(scratch)
+	}
 
 	return data, true, nil
 }

@@ -460,7 +460,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 
 			if tt.silentService {
 				// Unbounded, the client gives up on its own after about 30 s.
-				require.Less(t, time.Since(started), 10*time.Second, "the start gives up when the read wait runs out")
+				require.Less(t, time.Since(started), laneStrictReadWait+2*time.Second, "the start gives up when the read wait runs out")
 			}
 
 			if tt.wantErr {

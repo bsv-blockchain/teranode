@@ -37,6 +37,9 @@ var improvedCacheGetScratchPool = sync.Pool{
 type improvedCacheBackend struct {
 	cache           *ImprovedCache
 	unmarshalErrors atomic.Uint64
+	// positions is set with lane positions on (shadow or later), when Get reads an entry's own
+	// lane position.
+	positions bool
 }
 
 // Compile-time check that *improvedCacheBackend satisfies the contract.
@@ -130,7 +133,9 @@ func (b *improvedCacheBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool
 
 	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
 	// does not read.
-	data.LanePosition = meta.CachedPositionOf(scratch)
+	if b.positions {
+		data.LanePosition = meta.CachedPositionOf(scratch)
+	}
 
 	return data, true, nil
 }

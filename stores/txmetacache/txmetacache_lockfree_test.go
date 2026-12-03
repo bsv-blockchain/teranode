@@ -292,14 +292,21 @@ func TestTxMetaCache_KeepsTheOwnLanePositionInEveryBackend(t *testing.T) {
 	}
 }
 
-// Both byte backends hand back the own lane position from the cache form, and 0 for plain MetaBytes.
+// Both byte backends hand back the own lane position from the cache form at shadow, and 0 for plain
+// MetaBytes. With lane positions off nothing reads it, so Get does not look for it.
 func TestTxMetaCache_ByteBackendsGetReturnTheCachedLanePosition(t *testing.T) {
 	for _, bt := range []struct {
-		name   string
-		bucket BucketType
-	}{{"unallocated", Unallocated}, {"lockfree", Lockfree}} {
+		name      string
+		bucket    BucketType
+		migration settings.LaneMigration
+	}{
+		{"unallocated", Unallocated, settings.LaneMigrationShadow},
+		{"lockfree", Lockfree, settings.LaneMigrationShadow},
+		{"unallocated, lane positions off", Unallocated, settings.LaneMigrationOff},
+		{"lockfree, lane positions off", Lockfree, settings.LaneMigrationOff},
+	} {
 		t.Run(bt.name, func(t *testing.T) {
-			c := newTestTxMetaCache(t, bt.bucket)
+			c := newLaneInputCache(t, bt.bucket, bt.migration, false)
 
 			for _, position := range []uint64{lane.None, lane.Pack(9, 1234)} {
 				hash := mixedKey(position + 1)
@@ -316,6 +323,11 @@ func TestTxMetaCache_ByteBackendsGetReturnTheCachedLanePosition(t *testing.T) {
 
 				got, ok := c.cache.Get(hash)
 				require.True(t, ok)
+
+				if !bt.migration.Stamps() {
+					position = lane.None
+				}
+
 				require.Equal(t, position, got.LanePosition)
 				require.Equal(t, uint64(7), got.Fee)
 			}
