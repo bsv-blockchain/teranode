@@ -230,6 +230,8 @@ func newRetryHarness(t *testing.T, store utxo.Store) (*Validator, *utxo.MockUtxo
 			Height:        100,
 			Satoshis:      parentOutput.Satoshis,
 			LockingScript: parentOutput.LockingScript,
+			// Strict lane input at rows and lanes refuses a parent without a valid lane position.
+			LanePosition: lane.Pack(9, 1),
 		}}, nil)
 
 	tSettings := test.CreateBaseTestSettings(t)
@@ -528,7 +530,7 @@ func TestValidateWithOptions_ClearsStuckLockedOnSQL(t *testing.T) {
 				parent, child := txs[0], txs[1]
 				parentHash := *parent.TxIDChainHash()
 
-				_, err = store.Create(ctx, parent, 1, utxo.WithLocked(true),
+				_, err = store.Create(ctx, parent, 1, utxo.WithLocked(true), utxo.WithLanePosition(lane.Pack(1, 1)),
 					utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1, OnLongestChain: true}))
 				require.NoError(t, err)
 

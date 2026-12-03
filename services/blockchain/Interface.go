@@ -126,6 +126,11 @@ type ClientI interface {
 	// at utxostore_laneMigration shadow starts its window there.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
 
+	// LaneConversionFinished reports whether the newest recorded historical lane conversion segment
+	// is complete, false when none is recorded. At utxostore_laneMigration shadow it makes a
+	// process's lane input strict (settings.UtxoStoreSettings.LaneStrict).
+	LaneConversionFinished(ctx context.Context) (bool, error)
+
 	// SendNotification broadcasts a notification to subscribers.
 	//
 	// This method publishes a notification message to all active subscribers of the

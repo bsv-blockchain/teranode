@@ -145,7 +145,13 @@ func NewClientWithAddress(ctx context.Context, logger ulogger.Logger, tSettings 
 				retries++
 				backoff := time.Duration(retries*retrySleep) * time.Millisecond
 				logger.Debugf("[Blockchain] failed to connect to blockchain service for '%s', retrying %d in %s: %v", source, retries, backoff, err)
-				time.Sleep(backoff)
+
+				// A caller with a deadline gets its answer by that deadline, whatever the backoff.
+				select {
+				case <-ctx.Done():
+					return nil, errors.NewServiceError("[Blockchain] gave up connecting to blockchain service for '%s' after %d attempts", source, retries, errors.Join(err, ctx.Err()))
+				case <-time.After(backoff):
+				}
 
 				continue
 			}
@@ -552,6 +558,17 @@ func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Has
 	}
 
 	return nil
+}
+
+// LaneConversionFinished reports whether the newest recorded historical lane conversion segment is
+// complete, false when none is recorded.
+func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
+	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetFinished(), nil
 }
 
 // LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).

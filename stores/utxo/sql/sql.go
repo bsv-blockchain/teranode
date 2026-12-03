@@ -484,6 +484,14 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 
 	options.LanePosition = position
 
+	// The record is written with position as its lane_position, and the caller reads it back from
+	// the metadata returned, as from the other stores.
+	defer func() {
+		if err == nil && txMeta != nil && lane.Valid(position) {
+			txMeta.LanePosition = position
+		}
+	}()
+
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "sql:Create")
 	defer deferFn()
 

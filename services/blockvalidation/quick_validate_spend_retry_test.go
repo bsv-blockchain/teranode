@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -48,6 +49,8 @@ type spendRetrySpyStore struct {
 	expiredCalls atomic.Int64
 	// callsByTx counts the spend-phase calls for each transaction.
 	callsByTx map[chainhash.Hash]int
+	// spendLanes[txid] is the lane position the last spend-phase call named.
+	spendLanes map[chainhash.Hash]uint64
 }
 
 // SpendAndCreateMulti runs the list one transaction at a time through this store's
@@ -86,6 +89,11 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	if s.callsByTx != nil {
 		s.callsByTx[h]++
 	}
+
+	if s.spendLanes != nil {
+		s.spendLanes[h] = options.LanePosition
+	}
+
 	if fails := s.failFirst[h]; len(fails) > 0 {
 		s.failFirst[h] = fails[1:]
 		return nil, fails[0].spends, fails[0].err
@@ -248,6 +256,45 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		require.True(t, errors.IsContextError(err), "a cancel must surface as a context error, got: %v", err)
 		require.Equal(t, int64(0), spy.spendCalls.Load())
 	})
+
+	// The transactions spendBatchWithRetry spends have no record. At shadow, below the highest
+	// checkpoint and with no catch-up checkpoint override, their spends write the checkpoint marker
+	// into each parent's slot; otherwise none.
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		height    uint32
+		override  bool
+		want      uint64
+	}{
+		{"shadow below the checkpoint: the checkpoint marker", settings.LaneMigrationShadow, 100, false, lane.CheckpointSpender},
+		{"shadow above the checkpoint: nothing", settings.LaneMigrationShadow, 2000, false, lane.None},
+		{"off: nothing", settings.LaneMigrationOff, 100, false, lane.None},
+		{"a catch-up checkpoint override: nothing", settings.LaneMigrationShadow, 100, true, lane.None},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, spendLanes: map[chainhash.Hash]uint64{}}
+			u, block, txs := newSpendRetryHarness(t, spy)
+
+			params := *u.settings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{0xff}}}
+			u.settings.ChainCfgParams = &params
+			u.settings.UtxoStore.LaneMigration = tc.migration
+			block.Height = tc.height
+
+			if tc.override {
+				u.settings.BlockValidation.CatchupCheckpointHash = (&chainhash.Hash{0xee}).String()
+				u.settings.BlockValidation.CatchupCheckpointHeight = 500
+			}
+
+			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+			require.Len(t, spy.spendLanes, len(txs))
+
+			for _, position := range spy.spendLanes {
+				require.Equal(t, tc.want, position)
+			}
+		})
+	}
 
 	t.Run("no progress: permanently-retryable tx gives up with error", func(t *testing.T) {
 		spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}

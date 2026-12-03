@@ -195,6 +195,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
+
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
@@ -211,6 +215,10 @@ jobs:
         run: go test -v -count=1 -timeout=20m -run '^(TestShouldAllowSubmitMiningSolutionUsingMiningCandidateFromRPC|TestMultistreamLongestChainSelection)$' ./test/e2e/daemon/ready
         env:
           GITHUB_ACTIONS: true
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
   chaostest:
     name: chaostest
@@ -402,6 +410,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
+
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
@@ -426,6 +438,10 @@ jobs:
           SOAK_GOROUTINE_TOLERANCE: '0.02'
           SOAK_GOROUTINE_TOLERANCE_ABS: '12'
         continue-on-error: false
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload soaktest results
         if: always()
