@@ -63,6 +63,57 @@ Small-4                         2.000n ± 1%   2.100n ± 1%   +5.00% (p=0.002 n=
 Latency/latency=0s-4            1.000Mi ± 0%  2.000Mi ± 0%  +100.00% (p=0.002 n=6)
 `
 	rows := flaggedRows(parseBenchstat(out, 10.0, 0.05))
-	require.Equal(t, "Latency/latency=0s-4\t^BenchmarkLatency$/^latency=0s$\n"+
-		"Pool/size=1.5Mi/workers_8-4\t^BenchmarkPool$/^size=1\\.5Mi$/^workers_8$\n", rows)
+	require.Equal(t, "Latency/latency=0s-4\t^BenchmarkLatency$/^latency=0s$\tregressed\n"+
+		"Pool/size=1.5Mi/workers_8-4\t^BenchmarkPool$/^size=1\\.5Mi$/^workers_8$\timproved\n", rows)
+	require.Equal(t, map[string]string{"Latency/latency=0s-4": regressed, "Pool/size=1.5Mi/workers_8-4": improved}, parseFlaggedRows(rows))
+}
+
+// A second measurement must flag a row in the first one's direction, or the row is not
+// flagged; a row the first measurement did not flag keeps its flag.
+func TestKeepAgreeingFlags(t *testing.T) {
+	tests := []struct {
+		name               string
+		first              map[string]string
+		degraded, improved bool
+		wantDeg, wantImp   bool
+	}{
+		{"regressed twice", map[string]string{"A-4": regressed}, true, false, true, false},
+		{"improved then regressed", map[string]string{"A-4": improved}, true, false, false, false},
+		{"regressed then improved", map[string]string{"A-4": regressed}, false, true, false, false},
+		{"improved twice", map[string]string{"A-4": improved}, false, true, false, true},
+		{"not flagged first", map[string]string{}, true, false, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := keepAgreeingFlags([]comparison{{Name: "A-4", Metric: secOpUnit, Degraded: tt.degraded, Improved: tt.improved}}, tt.first)
+			require.Equal(t, tt.wantDeg, got[0].Degraded)
+			require.Equal(t, tt.wantImp, got[0].Improved)
+		})
+	}
+}
+
+// The second measurement replaces only the flagged row: a row nested below it, which its
+// pattern also ran, keeps its first samples and gains none.
+func TestReplaceRowLines(t *testing.T) {
+	const first = "pkg: p\n" +
+		"BenchmarkA/x-4 \t 10 \t 100 ns/op\n" +
+		"BenchmarkA/x/nested-4 \t 10 \t 300 ns/op\n" +
+		"BenchmarkB-4 \t 10 \t 200 ns/op\n" +
+		"BenchmarkA/x-4 \t 10 \t 101 ns/op\n"
+	const again = "pkg: p\n" +
+		"BenchmarkA/x-4 \t 10 \t 150 ns/op\n" +
+		"BenchmarkA/x/nested-4 \t 10 \t 350 ns/op\n" +
+		"PASS\n"
+
+	got, err := replaceRowLines(first, again, "A/x-4")
+	require.NoError(t, err)
+	require.Equal(t, "pkg: p\n"+
+		"BenchmarkA/x/nested-4 \t 10 \t 300 ns/op\n"+
+		"BenchmarkB-4 \t 10 \t 200 ns/op\n"+
+		"pkg: p\n"+
+		"BenchmarkA/x-4 \t 10 \t 150 ns/op\n"+
+		"PASS\n", got)
+
+	_, err = replaceRowLines(first, "pkg: p\nPASS\n", "A/x-4")
+	require.Error(t, err)
 }

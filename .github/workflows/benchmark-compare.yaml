@@ -37,8 +37,9 @@ jobs:
         #
         # In 3,778 same-code comparisons of one row on 2026-12-03, 4.5% reached p < 0.05, as
         # chance predicts, so a noisy row can be flagged with no change behind it. The run step
-        # therefore measures a flagged row a second time and reports the second measurement,
-        # unless over 20 rows in the part are flagged or the second run produces no such row.
+        # therefore measures a flagged row a second time and flags it only if both measurements
+        # flag it the same way, unless over 20 rows in the part are flagged or the second run
+        # produces no such row.
         # Of rows given 20% extra work, one measurement at 300ms flagged 39 of 46 and two
         # independent ones 34 of 46, against 0 of 42 at the old default of 3 samples at 1s.
         include:
@@ -318,9 +319,9 @@ jobs:
           # Same-code runs put about 4% of rows at p < 0.05 by chance, and a noisy row whose
           # medians then differ by over 10% is flagged. So a flagged row is measured again
           # here, the same number of alternating rounds, and its new samples replace its first
-          # ones, so the report flags it only if both measurements do. Two cases keep the first
-          # samples: over 20 flagged rows in the part, read as a real change, and a second run
-          # that produces no such row.
+          # ones, so the report flags it only if both measurements flag it the same way. Two
+          # cases keep the first samples: over 20 flagged rows in the part, read as a real
+          # change, and a second run that produces no such row.
           g=${{ matrix.group }}
           "$RUNNER_TEMP/compare-benchmarks" -baseline "main-$g.txt" -current "pr-$g.txt" \
             -output /dev/null -flagged flagged.txt > /dev/null || true
@@ -332,31 +333,26 @@ jobs:
             echo "::notice::$g: $(wc -l < flagged.txt) rows flagged, kept without a second measurement"
           else
             # The list is read on fd 3, so a benchmark that reads stdin cannot eat it.
-            while IFS=$'\t' read -r name pattern <&3; do
+            while IFS=$'\t' read -r name pattern direction <&3; do
               : > pr-again.txt
               : > main-again.txt
               for round in $(seq ${{ matrix.count || 6 }}); do
                 BENCH_FILTER="$pattern" run_side pr . pr-again.txt
                 BENCH_FILTER="$pattern" run_side main main main-again.txt
               done
-              row="Benchmark$name"
-              # Keep the first samples if the pattern selected nothing on either side.
-              if ! awk -v row="$row" '$1 == row {found = 1} END {exit !found}' pr-again.txt ||
-                 ! awk -v row="$row" '$1 == row {found = 1} END {exit !found}' main-again.txt; then
-                echo "::warning::$g: $pattern re-ran no $row, kept its first samples"
-                continue
+              # Changes neither side's file unless both second runs produced the row.
+              if "$RUNNER_TEMP/compare-benchmarks" -replace-row "$name" \
+                -baseline "main-$g.txt" -baseline-again main-again.txt \
+                -current "pr-$g.txt" -current-again pr-again.txt; then
+                echo "$name" >> "measured-twice-$g.txt"
+                echo "::notice::$g: measured $name, first $direction, a second time"
+              else
+                echo "::warning::$g: kept the first samples of $name"
               fi
-              # A pattern also runs rows nested below the flagged one (go-subtree runs
-              # go-subtree/parallel), so only the flagged row's lines and the headers are kept.
-              for side in pr main; do
-                awk -v row="$row" '$1 != row' "$side-$g.txt" > kept.txt
-                awk -v row="$row" '$1 == row || $1 !~ /^Benchmark/' "$side-again.txt" >> kept.txt
-                mv kept.txt "$side-$g.txt"
-              done
-              echo "$name" >> "measured-twice-$g.txt"
-              echo "::notice::$g: measured $name a second time after a first flag"
             done 3< flagged.txt
           fi
+          # The report job reads each row's first direction, to require the same one again.
+          mv flagged.txt "flagged-$g.txt"
 
       - name: Upload results
         if: always()
@@ -367,6 +363,7 @@ jobs:
             pr-${{ matrix.group }}.txt
             main-${{ matrix.group }}.txt
             measured-twice-${{ matrix.group }}.txt
+            flagged-${{ matrix.group }}.txt
           retention-days: 30
 
   report:
@@ -426,10 +423,14 @@ jobs:
           test -n "$sha"
           echo "value=$sha" >> "$GITHUB_OUTPUT"
 
+      # first-flags.txt lists what each bench job's first measurement flagged, so a row is
+      # flagged only if its second measurement flags it in the same direction.
       - name: Compare benchmarks
         id: compare
         run: |
+          cat flagged-*.txt > first-flags.txt 2> /dev/null || true
           go run ./cmd/compare-benchmarks \
+            -first-flags first-flags.txt \
             -baseline main-benchmark-output.txt \
             -current pr-benchmark-output.txt \
             -output benchmark-report.md \
