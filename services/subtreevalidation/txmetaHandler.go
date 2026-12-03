@@ -288,7 +288,14 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 				err   error
 			)
 
-			if laneShadow {
+			if strict {
+				err = txmetacache.CheckLaneContent(data[offset:end:end])
+			}
+
+			switch {
+			case err != nil:
+				// Refused by the strict check, and reported below.
+			case laneShadow:
 				if laneCacheValues == nil {
 					laneCacheValues = make([]byte, 0, len(data))
 				}
@@ -297,7 +304,7 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 				if laneCacheValues, err = txmetacache.AppendLaneCacheContent(laneCacheValues, data[offset:end:end]); err == nil {
 					value = laneCacheValues[start:len(laneCacheValues):len(laneCacheValues)]
 				}
-			} else {
+			default:
 				value, err = txmetacache.LaneMetaContent(data[offset:end:end])
 			}
 

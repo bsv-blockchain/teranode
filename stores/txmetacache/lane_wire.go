@@ -111,6 +111,20 @@ func LaneMetaContent(content []byte) ([]byte, error) {
 	return legacy, nil
 }
 
+// CheckLaneContent fully decodes a WireActionADDLane entry (meta.NewDataFromLaneMetaBytes), which
+// beyond the checks of LaneMetaContent also refuses a parent listed twice. Strict lane input runs
+// it on every entry; it allocates, which the non-strict path avoids.
+func CheckLaneContent(content []byte) error {
+	var d meta.Data
+
+	if _, err := meta.NewDataFromLaneMetaBytes(content, &d); err != nil {
+		prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode).Inc()
+		return err
+	}
+
+	return nil
+}
+
 // AppendLaneCacheContent appends the txmeta cache form of a WireActionADDLane entry, its MetaBytes
 // and own lane position (meta.CacheBytesInto), to dst, for a receiver at shadow whose cache keeps
 // the position for the block gate. The form is shorter than the entry, so a dst with room for the

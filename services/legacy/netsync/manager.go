@@ -5557,7 +5557,16 @@ func (sm *SyncManager) processTXmetaBatchMessage(data []byte) error {
 
 			switch action {
 			case txmetacache.WireActionADDLane:
-				legacy, err := txmetacache.LaneMetaContent(content)
+				var err error
+				if strict {
+					err = txmetacache.CheckLaneContent(content)
+				}
+
+				var legacy []byte
+				if err == nil {
+					legacy, err = txmetacache.LaneMetaContent(content)
+				}
+
 				if err != nil {
 					if strict {
 						refused.Add(lane.StrictReasonMalformed)

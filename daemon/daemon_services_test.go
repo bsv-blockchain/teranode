@@ -55,31 +55,32 @@ func TestLaneServicesWanted(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		service               string
-		local                 bool
-		wantReader, wantLease bool
+		service                           string
+		local                             bool
+		wantReader, wantLease, wantStrict bool
 	}{
-		{"", true, false, false},
-		{serviceSubtreeValidationFormal, false, true, true},
-		{serviceBlockValidationFormal, false, true, true},
-		{serviceValidatorFormal, false, true, true},
-		{serviceBlockAssemblyFormal, false, true, true},
-		{servicePrunerFormal, true, true, false},
-		{servicePropagationFormal, true, true, true},
-		{servicePropagationFormal, false, false, false},
-		{serviceLegacyFormal, true, true, true},
-		{serviceLegacyFormal, false, false, false},
-		{serviceRPCFormal, true, true, true},
-		{serviceRPCFormal, false, false, false},
-		{serviceAssetFormal, true, false, false},
-		{serviceAlertFormal, true, false, false},
-		{serviceBlockPersisterFormal, true, false, false},
-		{serviceUtxoPersisterFormal, true, false, false},
-		{serviceNameP2PFormal, true, false, false},
-		{serviceBlockchainFormal, true, false, false},
+		{"", true, false, false, false},
+		{serviceSubtreeValidationFormal, false, true, true, true},
+		{serviceBlockValidationFormal, false, true, true, true},
+		{serviceValidatorFormal, false, true, true, true},
+		{serviceBlockAssemblyFormal, false, true, true, true},
+		{servicePrunerFormal, true, true, false, false},
+		{servicePropagationFormal, true, true, true, true},
+		{servicePropagationFormal, false, false, false, false},
+		{serviceLegacyFormal, true, true, true, true},
+		{serviceLegacyFormal, false, false, false, true},
+		{serviceRPCFormal, true, true, true, true},
+		{serviceRPCFormal, false, false, false, false},
+		{serviceAssetFormal, true, false, false, false},
+		{serviceAlertFormal, true, false, false, false},
+		{serviceBlockPersisterFormal, true, false, false, false},
+		{serviceUtxoPersisterFormal, true, false, false, false},
+		{serviceNameP2PFormal, true, false, false, false},
+		{serviceBlockchainFormal, true, false, false, false},
 	} {
 		require.Equal(t, c.wantReader, laneReaderWanted(only(c.service), c.local), "lane index: %q, local validator %t", c.service, c.local)
 		require.Equal(t, c.wantLease, laneLeaseWanted(only(c.service), c.local), "lane lease: %q, local validator %t", c.service, c.local)
+		require.Equal(t, c.wantStrict, laneStrictWanted(only(c.service), c.local), "strict decision: %q, local validator %t", c.service, c.local)
 	}
 }
 

@@ -1,6 +1,7 @@
 package netsync
 
 import (
+	"bytes"
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-batcher/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -843,15 +845,27 @@ func TestProcessTXmetaBatchMessage_StrictAnnouncesOnlyLaneEntries(t *testing.T) 
 	ownHash := chainhash.Hash{0x52}
 	laneHash := chainhash.Hash{0x53}
 	badHash := chainhash.Hash{0x54}
+	dupHash := chainhash.Hash{0x55}
 
 	plainBytes, err := (&meta.Data{Fee: 1, SizeInBytes: 250}).MetaBytes()
 	require.NoError(t, err)
+
+	// A lane entry listing one parent twice, which the encoder refuses, so it is built with two
+	// parents and the second overwritten: the view accepts it, the full decoder does not.
+	first, second := chainhash.Hash{0x60}, chainhash.Hash{0x61}
+	twoParents := meta.Data{Fee: 400, SizeInBytes: 250, LanePosition: lane.Pack(9, 101),
+		TxInpoints: subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{first, second}, []uint32{1, 0, 1, 1})}
+
+	dupContent, err := twoParents.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
+	require.NoError(t, err)
+	copy(dupContent[bytes.Index(dupContent, second[:]):], first[:])
 
 	entries := []txmetaTestEntry{
 		{hash: plainHash, action: txmetacache.WireActionADD, meta: meta.Data{Fee: 100, SizeInBytes: 250}},
 		{hash: ownHash, action: txmetacache.WireActionADDOwn, meta: meta.Data{Fee: 200, SizeInBytes: 250, LanePosition: lane.Pack(8, 14)}},
 		{hash: laneHash, action: txmetacache.WireActionADDLane, meta: meta.Data{Fee: 300, SizeInBytes: 250, LanePosition: lane.Pack(9, 100)}},
 		{hash: badHash, action: txmetacache.WireActionADDLane, raw: plainBytes},
+		{hash: dupHash, action: txmetacache.WireActionADDLane, raw: dupContent},
 	}
 
 	shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
@@ -864,8 +878,8 @@ func TestProcessTXmetaBatchMessage_StrictAnnouncesOnlyLaneEntries(t *testing.T) 
 		settings *settings.Settings
 		want     map[chainhash.Hash]uint64
 	}{
-		{name: "off", settings: &settings.Settings{}, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300}},
-		{name: "shadow", settings: shadow, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300}},
+		{name: "off", settings: &settings.Settings{}, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300, dupHash: 400}},
+		{name: "shadow", settings: shadow, want: map[chainhash.Hash]uint64{plainHash: 100, ownHash: 200, laneHash: 300, dupHash: 400}},
 		{name: "strict", settings: strict, want: map[chainhash.Hash]uint64{laneHash: 300}},
 	} {
 		for format, build := range map[string]func(*testing.T, []txmetaTestEntry) []byte{

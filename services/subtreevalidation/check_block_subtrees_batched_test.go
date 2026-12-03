@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -401,6 +402,21 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 		require.True(t, ok, "txmeta must be published for created tx %d", i)
 		require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
 	}
+}
+
+// Under strict lane input a parent the store holds without a lane position sends its transaction,
+// and every descendant, to the per-transaction path, so nothing goes through SpendAndCreateMulti.
+func TestCheckBlockSubtreesBatched_StrictLaneInputSendsPositionlessParentsBack(t *testing.T) {
+	f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+
+	roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue)}
+	txs := chainedTxs(t, roots, 4)
+
+	f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	_ = checkBlock(t, f, storeBlock(t, f, txs, false))
+	require.Zero(t, f.store.multiCalls.Load(), "no transaction with a positionless parent is written by the batch path")
 }
 
 // The batch path hands nothing to block assembly, so a short catchup from RUNNING that keeps

@@ -174,6 +174,9 @@ func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
 
 	lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing, 1)
 
+	// Evicted, so a later read misses and goes to the store instead of failing again.
+	t.cache.Del(hash[:])
+
 	return errors.NewProcessingError("txmeta cache entry for %s has no valid own lane position under strict lane input", hash)
 }
 
@@ -729,6 +732,7 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			if t.laneStrict {
 				// A present entry that does not decode is an error, not a miss.
 				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+				t.cache.Del(hashes[i][:])
 
 				return hits, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err)
 			}

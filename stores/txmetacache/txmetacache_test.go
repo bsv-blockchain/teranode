@@ -1617,6 +1617,16 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 
 				c.laneStrict = strict
 
+				// present reads the raw entry, which, unlike Get, does not itself evict one that does not decode.
+				present := func(h chainhash.Hash) bool {
+					var raw []byte
+
+					spans := make([][2]int, 1)
+					c.cache.GetRawMulti([]chainhash.Hash{h}, nil, &raw, spans)
+
+					return spans[0][0] >= 0
+				}
+
 				call := func(h chainhash.Hash) (CachedMeta, bool, error) {
 					out := make([]CachedMeta, 1)
 					found := make([]bool, 1)
@@ -1633,6 +1643,8 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				_, found, err = call(plainHash)
 				if strict {
 					require.Error(t, err, "an entry without a position is an error")
+
+					require.False(t, present(plainHash), "and is evicted, so a later read goes to the store")
 				} else {
 					require.NoError(t, err)
 					require.True(t, found)
@@ -1641,6 +1653,8 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				_, found, err = call(badHash)
 				if strict {
 					require.Error(t, err, "an entry that does not decode is an error")
+
+					require.False(t, present(badHash), "and is evicted, so a later read goes to the store")
 				} else {
 					require.NoError(t, err)
 					require.False(t, found, "a non-strict cache misses on an entry that does not decode")
@@ -1654,6 +1668,13 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 
 				require.NoError(t, c.GetMeta(ctx, &validHash, &got))
 				require.Equal(t, valid.LanePosition, got.LanePosition)
+
+				if strict {
+					// Put back the entry the strict reads above evicted.
+					plainBytes, err := plain.MetaBytes()
+					require.NoError(t, err)
+					require.NoError(t, c.cache.SetFromBytes(plainHash[:], plainBytes))
+				}
 
 				err = c.GetMeta(ctx, &plainHash, &meta.Data{})
 				if strict {
@@ -1670,8 +1691,7 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 					require.NotContains(t, err.Error(), "does not decode")
 				}
 
-				_, found = c.cache.Get(badForGetMeta)
-				require.False(t, found, "either way the entry is evicted")
+				require.False(t, present(badForGetMeta), "either way the entry is evicted")
 			})
 		}
 	}

@@ -125,8 +125,9 @@ func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 
 	want := lane.Pack(200, 12345)
 
-	_, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
+	created, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
 	require.NoError(t, err)
+	require.Equal(t, want, created.LanePosition, "the create returns the position it wrote")
 
 	hash := w.Txs[0].TxIDChainHash()
 

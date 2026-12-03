@@ -67,6 +67,10 @@ type Stores struct {
 	// its UTXO store gets no lane position source, so it takes no lease and its creates fail.
 	skipLaneLease bool
 
+	// skipLaneStrict is set for a process that reads no lane input (laneStrictWanted): it does not
+	// ask whether lane input is strict, so it never does.
+	skipLaneStrict bool
+
 	// constructedClients retains every gRPC client the daemon constructs
 	// (both daemonStores singletons and the fresh-per-construction clients
 	// otherwise discarded into locals) so daemon.closeClients can close each
@@ -111,9 +115,9 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 		return nil, err
 	}
 
-	// Every process that reads lane input decides whether it is strict, including one that creates
-	// no records and so takes no lane lease, such as legacy with a remote validator.
-	if appSettings.UtxoStore.LaneMigration.Stamps() {
+	// A process that reads lane input decides whether it is strict, including one that creates no
+	// records and so takes no lane lease, such as legacy with a remote validator.
+	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneStrict {
 		if err := d.decideLaneStrict(ctx, logger, appSettings); err != nil {
 			if closeErr := store.Close(ctx); closeErr != nil {
 				logger.Warnf("[lane] could not close the UTXO store after failing to decide strict lane input: %v", closeErr)

@@ -585,6 +585,95 @@ func TestValidate_PanicDuringBlockAssemblyDeliveryKeepsLock(t *testing.T) {
 	require.True(t, txMeta.Locked, "a tx must stay locked when a panic unwinds before it was actually delivered to block assembly")
 }
 
+// Under strict lane input, validating a child whose parent record has no lane position fails with a
+// processing error before any spend: the parent output stays unspent and the child is not created.
+// A parent with a position validates. Real sqlitememory store, through Validate.
+func TestValidate_StrictLaneInputParentPosition(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	for _, tc := range []struct {
+		name           string
+		strict         bool
+		parentPosition uint64
+		wantErr        bool
+	}{
+		{name: "strict, parent without a position", strict: true, wantErr: true},
+		{name: "strict, parent with a position", strict: true, parentPosition: lane.Pack(5, 1)},
+		{name: "shadow, parent without a position"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger := ulogger.NewErrorTestLogger(t)
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			tSettings.UtxoStore.SetLaneConversionFinished(tc.strict)
+
+			storeURL, err := url.Parse("sqlitememory:///validate_strict_lane_" + strings.NewReplacer(" ", "_", ",", "").Replace(tc.name))
+			require.NoError(t, err)
+
+			utxoStore, err := sql.New(ctx, logger, tSettings, storeURL)
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = utxoStore.Close(ctx) })
+
+			require.NoError(t, utxoStore.SetBlockHeight(123))
+			require.NoError(t, utxoStore.SetMedianBlockTime(1700000000))
+
+			opts := []utxostore.CreateOption{utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 1, BlockHeight: 122})}
+			if tc.parentPosition != lane.None {
+				opts = append(opts, utxostore.WithLanePosition(tc.parentPosition))
+			}
+
+			// The parent is created before the store has a position source, so it holds only the
+			// position the case names. The source then gives the child's own position.
+			_, err = utxoStore.Create(ctx, tests.ParentTx, 122, opts...)
+			require.NoError(t, err)
+
+			utxoStore.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 2)))
+
+			v := &Validator{
+				logger:                        logger,
+				settings:                      tSettings,
+				txValidator:                   NewTxValidator(logger, tSettings),
+				utxoStore:                     utxoStore,
+				blockAssembler:                &MockBlockAssemblyStore{},
+				stats:                         gocore.NewStat("validator"),
+				txmetaKafkaProducerClient:     kafka.NewKafkaAsyncProducerMock(),
+				rejectedTxKafkaProducerClient: kafka.NewKafkaAsyncProducerMock(),
+			}
+
+			childMeta, err := v.Validate(ctx, tests.Tx, 123, WithSkipPolicyChecks(true), WithAddTXToBlockAssembly(false))
+
+			if !tc.wantErr {
+				require.NoError(t, err)
+				require.NotNil(t, childMeta)
+
+				return
+			}
+
+			require.Error(t, err)
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.False(t, errors.Is(err, errors.ErrTxInvalid), "a missing position says nothing about the transaction")
+
+			for _, input := range tests.Tx.Inputs {
+				vout := input.PreviousTxOutIndex
+
+				utxoHash, err := util.UTXOHashFromOutput(tests.ParentTx.TxIDChainHash(), tests.ParentTx.Outputs[vout], vout)
+				require.NoError(t, err)
+
+				spendStatus, err := utxoStore.GetSpend(ctx, &utxostore.Spend{TxID: tests.ParentTx.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+				require.NoError(t, err)
+				require.Nil(t, spendStatus.SpendingData, "the parent output must stay unspent")
+			}
+
+			_, err = utxoStore.Get(ctx, tests.Tx.TxIDChainHash(), fields.Fee)
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must not be created")
+		})
+	}
+}
+
 // TestValidate_ConsensusRejectsUnconfirmedParent: a tx whose parent exists in
 // the UTXO store but has no recorded BlockHeights (i.e. parent UTXO is not yet
 // confirmed) must be rejected in consensus mode with

@@ -1,6 +1,7 @@
 package subtreevalidation
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
@@ -904,12 +905,30 @@ func TestServer_txmetaHandler_StrictLaneInput(t *testing.T) {
 	lanedCached, err := laned.CacheBytes()
 	require.NoError(t, err)
 
+	// A lane entry listing one parent twice: the view accepts it, the full decoder does not.
+	// The encoder refuses it, so it is built with two parents and the second overwritten.
+	first, second := chainhash.Hash{6}, chainhash.Hash{7}
+	dup := &meta.Data{TxInpoints: subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{first, second}, []uint32{1, 0, 1, 1}), Fee: 5, SizeInBytes: 6, LanePosition: lane.Pack(3, 78)}
+
+	dupContent, err := dup.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2), lane.Pack(9, 3)})
+	require.NoError(t, err)
+
+	dupLegacy, err := dup.MetaBytes()
+	require.NoError(t, err)
+
+	dupCached, err := dup.CacheBytes()
+	require.NoError(t, err)
+
+	for _, b := range [][]byte{dupContent, dupLegacy, dupCached} {
+		copy(b[bytes.Index(b, second[:]):], first[:])
+	}
+
 	shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
 
 	strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
 	strict.UtxoStore.SetLaneConversionFinished(true)
 
-	plainKey, ownKey, laneKey, badKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}
+	plainKey, ownKey, laneKey, badKey, dupKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}, chainhash.Hash{5}
 
 	for _, tc := range []struct {
 		name     string
@@ -918,8 +937,8 @@ func TestServer_txmetaHandler_StrictLaneInput(t *testing.T) {
 		values   [][]byte
 		logs     string
 	}{
-		{name: "off", settings: &settings.Settings{}, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:]}, values: [][]byte{legacy, legacy, lanedLegacy}, logs: "Debugf"},
-		{name: "shadow", settings: shadow, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:]}, values: [][]byte{legacy, ownCached, lanedCached}, logs: "Debugf"},
+		{name: "off", settings: &settings.Settings{}, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:], dupKey[:]}, values: [][]byte{legacy, legacy, lanedLegacy, dupLegacy}, logs: "Debugf"},
+		{name: "shadow", settings: shadow, keys: [][]byte{plainKey[:], ownKey[:], laneKey[:], dupKey[:]}, values: [][]byte{legacy, ownCached, lanedCached, dupCached}, logs: "Debugf"},
 		{name: "strict", settings: strict, keys: [][]byte{laneKey[:]}, values: [][]byte{lanedCached}, logs: "Errorf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -935,6 +954,7 @@ func TestServer_txmetaHandler_StrictLaneInput(t *testing.T) {
 				txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
 				txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
 				txmetaEntry{hash: laneKey, action: txmetacache.WireActionADDLane, content: laneContent},
+				txmetaEntry{hash: dupKey, action: txmetacache.WireActionADDLane, content: dupContent},
 				txmetaEntry{hash: badKey, action: txmetacache.WireActionADDLane, content: legacy},
 			)
 
