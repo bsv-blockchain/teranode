@@ -1244,8 +1244,8 @@ func (j *moveBackJudge) Basis() string { return j.inner.Basis() }
 
 // StuckLockedFlag pins utxo.CheckAndClearStuckFlags on the locked flag every store has: an unmined
 // lock is left alone, a lock on a transaction mined on the main chain is cleared and its output
-// spends again, check-only clears nothing, and a coinbase move-back's lock written between the
-// judgement and the clear is never undone.
+// spends again, check-only clears nothing, and a coinbase move-back racing the clear leaves the
+// transaction locked. Each store's own tests pin when the move-back lands against the clear.
 //
 // ctx bounds the whole test, so a lock wait that never ends fails by name.
 func StuckLockedFlag(t *testing.T, ctx context.Context, db utxostore.Store) {

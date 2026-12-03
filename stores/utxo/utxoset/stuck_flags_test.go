@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/stretchr/testify/require"
@@ -142,15 +143,9 @@ func stampedLockRace(t *testing.T, s *Store, ctx context.Context, age func(t *te
 func TestStuckLockClearSeesAnUnlockItWaitedFor(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newUncheckpointedStore(t)
+	s, ctx, tx, hash := newCreatedStuckTx(t)
 
-	tx := mkTx(t, 1, 5_000)
-	hash := *tx.TxIDChainHash()
-
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	_, err := s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
 
@@ -199,15 +194,9 @@ func (minedJudge) Basis() string { return utxo.StuckFlagBasisBlockIDs }
 func TestStuckLockClearRejudgesARecreatedTransaction(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newUncheckpointedStore(t)
+	s, ctx, tx, hash := newCreatedStuckTx(t)
 
-	tx := mkTx(t, 1, 5_000)
-	hash := *tx.TxIDChainHash()
-
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	_, err := s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
 
@@ -236,15 +225,9 @@ func TestStuckLockClearRejudgesARecreatedTransaction(t *testing.T) {
 func TestStuckLockClearOnAnIdentityRowAlone(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newUncheckpointedStore(t)
+	s, ctx, _, hash := newCreatedStuckTx(t)
 
-	tx := mkTx(t, 1, 5_000)
-	hash := *tx.TxIDChainHash()
-
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-
-	_, err = s.pool.Exec(ctx, `DELETE FROM utxo WHERE txid = $1`, hash[:])
+	_, err := s.pool.Exec(ctx, `DELETE FROM utxo WHERE txid = $1`, hash[:])
 	require.NoError(t, err)
 	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{hash}, true))
 
@@ -262,21 +245,29 @@ func TestStuckLockClearOnAnIdentityRowAlone(t *testing.T) {
 	require.True(t, data.Locked, "the lock written during the clear must not be undone")
 }
 
+// newCreatedStuckTx returns a store with no checkpoint and a created single-output transaction.
+func newCreatedStuckTx(t *testing.T) (*Store, context.Context, *bt.Tx, chainhash.Hash) {
+	t.Helper()
+
+	s, ctx := newUncheckpointedStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+
+	_, err := s.Create(ctx, tx, 99)
+	require.NoError(t, err)
+
+	return s, ctx, tx, *tx.TxIDChainHash()
+}
+
 // A lock left on one of the transaction's rows counts, whichever row holds it, and the clear removes it.
 func TestStuckLockClearOnALockInOneRow(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	for _, table := range []string{"tx_ident", "utxo"} {
 		t.Run(table, func(t *testing.T) {
-			s, ctx := newUncheckpointedStore(t)
+			s, ctx, _, hash := newCreatedStuckTx(t)
 
-			tx := mkTx(t, 1, 5_000)
-			hash := *tx.TxIDChainHash()
-
-			_, err := s.Create(ctx, tx, 99)
-			require.NoError(t, err)
-
-			_, err = s.pool.Exec(ctx, "UPDATE "+table+" SET flags = flags | $1 WHERE txid = $2", FlagLocked, hash[:])
+			_, err := s.pool.Exec(ctx, "UPDATE "+table+" SET flags = flags | $1 WHERE txid = $2", FlagLocked, hash[:])
 			require.NoError(t, err)
 
 			res, err := utxo.CheckAndClearStuckFlags(ctx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
@@ -298,15 +289,9 @@ func TestStuckLockClearOnALockInOneRow(t *testing.T) {
 func TestStuckLockClearKeepsItsLookupFloor(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newUncheckpointedStore(t)
+	s, ctx, tx, hash := newCreatedStuckTx(t)
 
-	tx := mkTx(t, 1, 5_000)
-	hash := *tx.TxIDChainHash()
-
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	_, err := s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 
 	// One partition above the reach, so the floor is the second partition and the row at 100 is below it.
