@@ -357,7 +357,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, not mined: no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, parents: []chainhash.Hash{parent}},
 		{name: "lanes, one of two parents refused: no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: &turningJudge{}, parents: []chainhash.Hash{parent, {0x53}}, wantClears: 1},
 		{name: "lanes, a failed check: no retry, warned", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
-		{name: "lanes, no judge: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}},
+		{name: "lanes, no judge: nothing read, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}

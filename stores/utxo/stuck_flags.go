@@ -508,7 +508,13 @@ func (c RefusedSpendCheck) Active() bool { return c.Step.Stamps() }
 // keeps the spend's own error. It logs what it could not do and never returns an error, so a check
 // never changes the verdict the spend already has.
 func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) bool {
-	if !c.Active() || c.Judge == nil || c.Store == nil || len(parents) == 0 {
+	if !c.Active() || len(parents) == 0 {
+		return false
+	}
+
+	if c.Judge == nil {
+		logger.Warnf("[StuckFlags] no way to tell whether a parent is mined, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
+
 		return false
 	}
 
