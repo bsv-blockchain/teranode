@@ -49,6 +49,9 @@ func NewSettings(alternativeContext ...string) *Settings {
 
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
+	warnRemovedKey("blockvalidation_legacy_unified_below_checkpoint",
+		"blockvalidation_quick_validate_below_checkpoint decides whether legacy blocks below the checkpoint are quick-validated", alternativeContext...)
+
 	return &Settings{
 		Commit:              gocore.GetCommit(),
 		Version:             gocore.GetVersion(),
@@ -472,9 +475,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			QuickValidateNetRange:                 getInt("blockvalidation_quick_validate_net_range", 65536, alternativeContext...),
 			SkipUnspendableTxStorageDuringCatchup: getBool("blockvalidation_skipUnspendableTxStorageDuringCatchup", false, alternativeContext...),
 			QuickValidateCreateConcurrency:        getInt("blockvalidation_quick_validate_create_concurrency", 0, alternativeContext...),
-			CatchupAllowQuickValidation:           getBool("blockvalidation_catchup_allow_quick_validation", true, alternativeContext...),
+			QuickValidateBelowCheckpoint:          getBoolRenamed("blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation", true, alternativeContext...),
 			OutpointOnlyBelowCheckpoint:           getBool("blockvalidation_outpoint_only_below_checkpoint", false, alternativeContext...),
-			LegacyUnifiedBelowCheckpoint:          getBool("blockvalidation_legacy_unified_below_checkpoint", false, alternativeContext...),
 			// Catchup circuit breaker configuration
 			CircuitBreakerFailureThreshold: getInt("blockvalidation_circuit_breaker_failure_threshold", 5, alternativeContext...),
 			CircuitBreakerSuccessThreshold: getInt("blockvalidation_circuit_breaker_success_threshold", 2, alternativeContext...),
@@ -639,6 +641,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SeenHashMaxSize:        getInt("p2p_seen_hash_max_size", 10000, alternativeContext...),
 			SeenHashTTL:            getDuration("p2p_seen_hash_ttl", 2*time.Minute, alternativeContext...),
 			SeenHashMaxPublishers:  getInt("p2p_seen_hash_max_publishers", 3, alternativeContext...),
+			RejectedTxPublishRate:  getInt("p2p_rejected_tx_publish_rate", 10, alternativeContext...),
+			RejectedTxPublishBurst: getInt("p2p_rejected_tx_publish_burst", 100, alternativeContext...),
 			// Centralized peer registry (services/blockchain) TTL+LRU cleanup
 			// configuration. Defaults match the struct tag defaults, so wiring
 			// these keys does not change behaviour for a deployment that never

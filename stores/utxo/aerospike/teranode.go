@@ -72,14 +72,20 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
+
+// responseLanePos is the spendMulti reply key carrying the spent record's own lane position, an
+// Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned), or 0 when the
+// record has no such bin.
+const responseLanePos = "lanePos"
 
 //go:embed teranode.lua
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v74" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v75" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -346,6 +352,15 @@ type LuaMapResponse struct {
 	// Kept is true when an unspend that carried keepBelowHeight left the spend in place, because
 	// the spend was recorded below it. The unspend is then a success that cleared nothing.
 	Kept bool `json:"kept,omitempty"`
+	// LanePosition is the spent record's own lane position (util/lane), set (HasLanePosition) only
+	// on a spendMulti reply that carries one: the server reports it for a record with a lanePos bin
+	// when a spend item of the call carried the spender's lane position. A value that is not a
+	// valid position is dropped, so the spends get no position rather than a wrong one.
+	LanePosition    uint64 `json:"lanePos,omitempty"`
+	HasLanePosition bool   `json:"-"`
+	// NoLanePosition is set when the reply carries lanePos 0: the server reports positions and the
+	// spent record has none. A server that does not report them sends no lanePos at all.
+	NoLanePosition bool `json:"-"`
 	// DeleteAtHeight is the master record's stamped delete-at-height, present only with a DAHSET signal from a Lua package that reports it.
 	DeleteAtHeight    int  `json:"deleteAtHeight,omitempty"`
 	HasDeleteAtHeight bool `json:"-"`
@@ -385,6 +400,9 @@ func (r *LuaMapResponse) Reset() {
 	r.Idempotent = nil
 	r.IdempotentHeights = nil
 	r.Kept = false
+	r.LanePosition = 0
+	r.HasLanePosition = false
+	r.NoLanePosition = false
 	r.ErrorCode = ""
 	r.Message = ""
 	r.Signal = ""
@@ -577,6 +595,17 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 
 	if kept, ok := respMap["kept"].(bool); ok {
 		result.Kept = kept
+	}
+
+	if v, ok := respMap[responseLanePos]; ok {
+		if p, ok := luaResponseInt(v); ok && p == 0 {
+			result.NoLanePosition = true
+		} else if ok {
+			if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+				result.LanePosition = position
+				result.HasLanePosition = true
+			}
+		}
 	}
 
 	// Parse childCount

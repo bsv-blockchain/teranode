@@ -3,7 +3,6 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +30,6 @@ import (
 	aerospikestore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	aerospiketest "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -437,11 +435,11 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 }
 
 // finishByCatchupWithQuickValidationOff runs block through catch-up's block loop with
-// blockvalidation_catchup_allow_quick_validation off and a checkpoint proven at the block's height.
+// blockvalidation_quick_validate_below_checkpoint off and a checkpoint proven at the block's height.
 func (h *preBindHarness) finishByCatchupWithQuickValidationOff(block *model.Block) error {
 	h.t.Helper()
 
-	h.bv.settings.BlockValidation.CatchupAllowQuickValidation = false
+	h.bv.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 	h.bv.settings.BlockValidation.OptimisticMining = false
 	subtrees := &subtreevalidation.MockSubtreeValidation{}
 	subtrees.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -1350,7 +1348,7 @@ func crashRun(t *testing.T, mode crashMode, at int, lostReply bool, recoverBlock
 // crashRunOf is crashRun, on a block with an unspendable transaction when unspendable, with quick
 // validation skipping such a transaction's record as blockvalidation_skipUnspendableTxStorageDuringCatchup does.
 func crashRunOf(t *testing.T, mode crashMode, unspendable bool, at int, lostReply bool, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = unspendable
 	h.openFileChain()
@@ -1459,6 +1457,8 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error { return h.recoverByCatchup(f.block) })
 					require.Empty(t, failure)
 				})
@@ -1471,7 +1471,7 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 // stored without the records its cut quick validation never wrote, then runs the step again in the
 // next process.
 func crashHealRun(t *testing.T, mode crashMode, leave func(h *preBindHarness, f interruptedBlock), at int, lostReply bool) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 
 	f := h.interruptedBlock()
 	leave(h, f)
@@ -1540,6 +1540,8 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 				for at := 1; at <= len(names); at++ {
 					for _, lostReply := range []bool{false, true} {
 						t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+							t.Parallel() // each kill run has stores of its own
+
 							_, failure := crashHealRun(t, mode, start.leave, at, lostReply)
 							require.Empty(t, failure)
 						})
@@ -1560,6 +1562,8 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
 						if stored, _ := h.chain.GetBlockExists(h.ctx, f.block.Hash()); !stored {
 							h.fullValidationCreates(f)
@@ -1594,12 +1598,10 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 type crashMode struct {
 	backend  string
 	skipLock bool
-	url      *url.URL
-	sets     *atomic.Int64
 }
 
-// forEachCrashMode runs fn on SQLite and on one Aerospike container, each with the UTXO lock taken
-// and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
+// forEachCrashMode runs fn on SQLite and on the shared Aerospike container, each with the UTXO lock
+// taken and skipped. Each run on Aerospike gets a set of its own, since every run writes the same
 // transactions.
 func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 	forEachCrashModeOn(t, []string{"sqlite", "aerospike"}, fn)
@@ -1607,33 +1609,10 @@ func forEachCrashMode(t *testing.T, fn func(t *testing.T, mode crashMode)) {
 
 // forEachCrashModeOn is forEachCrashMode on the named backends only.
 func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, mode crashMode)) {
-	var aerospikeURL *url.URL
-
-	parent := t
-	sets := &atomic.Int64{}
-
 	for _, backend := range backends {
 		for _, skipLock := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s skip lock %t", backend, skipLock), func(t *testing.T) {
-				mode := crashMode{backend: backend, skipLock: skipLock, sets: sets}
-
-				if backend == "aerospike" {
-					if aerospikeURL == nil {
-						raw, cleanup, err := aerospiketest.InitAerospikeContainer()
-						if err != nil {
-							t.Skipf("Aerospike container not available: %v", err)
-						}
-
-						parent.Cleanup(func() { _ = cleanup() })
-
-						aerospikeURL, err = url.Parse(raw)
-						require.NoError(t, err)
-					}
-
-					mode.url = aerospikeURL
-				}
-
-				fn(t, mode)
+				fn(t, crashMode{backend: backend, skipLock: skipLock})
 			})
 		}
 	}
@@ -1641,25 +1620,32 @@ func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, m
 
 // newCrashHarness is a preBindHarness on mode's store and lock setting.
 func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
-	h := newPreBindHarness(t, nil)
+	h := newCrashHarnessWithoutChain(t, mode)
+	h.openMemoryChain()
+
+	return h
+}
+
+// newCrashHarnessWithoutChain is newCrashHarness with no blockchain store, for a kill run, which
+// opens its own in a file before it stores a block.
+func newCrashHarnessWithoutChain(t *testing.T, mode crashMode) *preBindHarness {
+	h := newPreBindHarnessWithoutStores(t, nil)
 	h.useCheckpointAbove()
 	h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = mode.skipLock
 
 	if mode.backend != "aerospike" {
+		h.useUtxoStore(h.openSQLUtxoStore())
+
 		return h
 	}
 
-	u := *mode.url
-	q := u.Query()
-	q.Set("set", fmt.Sprintf("crash%d", mode.sets.Add(1)))
-	u.RawQuery = q.Encode()
-
-	store, err := aerospikestore.New(h.ctx, ulogger.TestLogger{}, h.bv.settings, &u)
+	// t.Context ends with the test, and with it the store's background index self-test, while the
+	// Aerospike client, shared by every set on the container, stays open.
+	store, err := aerospikestore.New(t.Context(), ulogger.TestLogger{}, h.bv.settings, sharedAerospikeSet(t, "crash"))
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
-	h.utxoStore = store
-	h.bv.utxoStore = store
+	h.useUtxoStore(store)
 
 	return h
 }
@@ -1878,6 +1864,8 @@ func TestQuickValidate_CombinedCallLandsInPart_RetryFinishes(t *testing.T) {
 // as catch-up does: the block must end as a clean run leaves it, with every record cleared to spend.
 func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *testing.T) {
 	forEachCrashModeOn(t, []string{"aerospike"}, func(t *testing.T, mode crashMode) {
+		waits := 0
+
 		for _, wide := range []struct {
 			name string
 			tx   int
@@ -1901,10 +1889,15 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 
 					for _, name := range inner {
 						for _, lostReply := range []bool{false, true} {
-							// One kill that leaves the lock waits out its real TTL; the rest delete it.
+							// One kill that leaves the lock waits out a short TTL of its own; the rest delete it.
 							waitTTL := name == "aerospike create record 0" && lostReply && !mode.skipLock && wide.tx == 0 && order[0] == 0
+							if waitTTL {
+								waits++
+							}
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
+								t.Parallel() // each kill run has stores of its own
+
 								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
 								require.Empty(t, failure)
 								require.Equal(t, want, got, "every record and spend must match a clean run")
@@ -1914,13 +1907,17 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 				})
 			}
 		}
+
+		if !mode.skipLock {
+			require.Equal(t, 1, waits, "one kill must wait out the lock's TTL on the server")
+		}
 	})
 }
 
 // wideCrashRun is crashRun with txs[wideTx] three records long on an Aerospike store, killed at
 // the write named target, or never when target is "". It returns the recovered records and spends.
 func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target string, lostReply, waitTTL bool) (got map[string]string, names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.openFileChain()
 
@@ -1954,6 +1951,10 @@ func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target 
 		return spendFromEveryRecord(h, f.txs[wideTx], f.block.Height+1)
 	})
 
+	if waitTTL && failure == "" {
+		require.True(t, w.expiredByTTL, "the kill must leave the lock held, and the server must expire it")
+	}
+
 	return got, names, failure
 }
 
@@ -1973,7 +1974,14 @@ type wideCreateKill struct {
 	lockBins []*aerospike.Bin
 	lockTTL  uint32
 	inFlight bool // the lock is taken and the master's clear has not returned
+
+	// expiredByTTL is set once a lock still held when expireLock began has expired on the server.
+	expiredByTTL bool
 }
+
+// waitedLockTTL is the TTL in seconds expireLock cuts a held lock to before waiting it out. Its
+// deadline is bound to it, so a wait that falls back to the store's own TTL fails.
+const waitedLockTTL = 3
 
 func armWideCreateKill(t *testing.T, store *aerospikestore.Store, tx *bt.Tx, order []int, k *killSwitch) *wideCreateKill {
 	w := &wideCreateKill{t: t, k: k, store: store, external: store.GetExternalStore(), order: order, records: map[string]int{}}
@@ -2151,10 +2159,24 @@ func (w *wideCreateKill) expireLock(waitTTL bool) {
 		return
 	}
 
+	held, err := client.Exists(nil, w.lockKey)
+	require.NoError(w.t, err)
+	require.True(w.t, held, "the lock must still be held when the wait for its TTL begins")
+
+	// The lock kept the store's own TTL while quick validation ran against it; only now is it cut
+	// to seconds, so a slow run cannot see it expire early.
+	require.NoError(w.t, client.Touch(aerospike.NewWritePolicy(0, waitedLockTTL), w.lockKey))
+
+	lock, err := client.Get(nil, w.lockKey)
+	require.NoError(w.t, err)
+	require.LessOrEqual(w.t, lock.Expiration, uint32(waitedLockTTL), "the lock a test waits out must carry the short TTL")
+
 	require.Eventually(w.t, func() bool {
 		exists, err := client.Exists(nil, w.lockKey)
 		return err == nil && !exists
-	}, time.Duration(w.lockTTL+15)*time.Second, time.Second, "the lock must expire with its TTL")
+	}, (waitedLockTTL+15)*time.Second, 250*time.Millisecond, "the lock must expire with its %d s TTL", waitedLockTTL)
+
+	w.expiredByTTL = true
 }
 
 // recordsAndSpends describes each of f's records, and who spends each of its outputs, in a form
@@ -2323,7 +2345,7 @@ func TestHealIncompleteQuickValidation_RewritesLaneBitmaps(t *testing.T) {
 			}
 
 			require.True(t, blockMined(t, f))
-			require.Equal(t, rowsOf(t, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position")
+			require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position and the coinbase's")
 		})
 	}
 }

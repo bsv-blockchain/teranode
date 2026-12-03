@@ -182,3 +182,47 @@ func TestCreateFirstLane_ARefusedPrunedReplayReturnsThePosition(t *testing.T) {
 	_, ok := recordBin(t, f.client, f.store, f.child, 0, fields.LanePosition)
 	require.False(t, ok, "no record carries it")
 }
+
+// A paginated create-first record keeps its pages creating until the finalize, so the finalize is
+// what writes the position of the master onto each page. A page that is spendable holds it.
+func TestCreateFirstLane_TheFinalizeGivesEachPageThePositionOfItsMaster(t *testing.T) {
+	ctx := context.Background()
+	position := lane.Pack(212, 1)
+
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UseCreateFirstOrder = true
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	parent := laneParent(t, 33, 1)
+	_, err := store.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	child := laneChild(t, parent, 0)
+	for range 9 {
+		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 10))
+	}
+
+	store.SetLanePositionSource(tests.NewReturningLanePositions(position))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	md, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+	require.Equal(t, position, md.LanePosition)
+
+	hash := child.TxIDChainHash()
+
+	for page := uint32(0); page <= 2; page++ {
+		_, ok := recordBins(t, client, store, hash, page, fields.Creating)[fields.Creating.String()]
+		require.Falsef(t, ok, "record %d is final", page)
+	}
+
+	for page := uint32(1); page <= 2; page++ {
+		got := recordBins(t, client, store, hash, page, fields.LanePosition)[fields.LanePosition.String()]
+		require.Equalf(t, int(lane.ToSigned(position)), got, "page %d holds the position of its master", page)
+	}
+}

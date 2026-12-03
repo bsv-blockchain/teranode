@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
@@ -156,6 +157,28 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 	return (n + s.utxoBatchSize - 1) / s.utxoBatchSize
 }
 
+// masterLanePosition is the lane position of the master record of txHash, lane.None when the
+// record has none or cannot be read. The finalize of a paginated record writes it onto the pages it
+// clears, so a page holds the position of its master before it can be spent. A failed read gives
+// the pages none, as a clear by another attempt does.
+func (s *Store) masterLanePosition(txHash *chainhash.Hash) uint64 {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
+	if err != nil {
+		return lane.None
+	}
+
+	rec, err := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.LanePosition.String())
+	if err != nil || rec == nil {
+		return lane.None
+	}
+
+	if p, ok := rec.Bins[fields.LanePosition.String()].(int); ok {
+		return lane.FromSigned(int64(p))
+	}
+
+	return lane.None
+}
+
 // removeUnminedSinceIfMinedOp returns the master-record write that removes unminedSince
 // when the record has block IDs. A creating record created with mined block info carries
 // unminedSince so the sweep can find it; once it is no longer creating it is an ordinary
@@ -216,7 +239,8 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 			// Multi-record: reuse the create-path phase-2 clearer (children first,
 			// master last) so the master's creating flag stays the atomic completion
 			// indicator, exactly as at create time.
-			item.complete(s.clearCreatingFlag(item.ctx, item.tx.TxIDChainHash(), numRecords, item.attempt, item.lease))
+			hash := item.tx.TxIDChainHash()
+			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, s.masterLanePosition(hash), item.attempt, item.lease))
 			continue
 		}
 

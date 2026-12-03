@@ -1133,9 +1133,10 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	// add the created at bin in milliseconds to the first record
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(time.Now().UnixMilli()))))
 
-	// The lane position goes on the master record only, in the same write that
-	// creates it. lane.None writes no bin, so a record created without one is
-	// identical to what it was before lane positions existed.
+	// The lane position goes on the master record here. A page record gets it later, in the write
+	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
+	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
 	}
@@ -1646,7 +1647,9 @@ func (s *Store) storeExternallyWithLock(
 		}
 
 		if masterToken := s.masterAttempt(bItem.txHash); len(masterToken) == 0 {
-			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), masterToken, nil))
+			// The master is another attempt's, so this one does not know its lane position: the
+			// pages it clears get none.
+			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), lane.None, masterToken, nil))
 			if clearErr != nil {
 				// A mined create's caller may read ErrTxExists as done: the seeder and
 				// block assembly's coinbase store do. See creatingNotClearedError.
@@ -1671,7 +1674,7 @@ func (s *Store) storeExternallyWithLock(
 		return
 	}
 
-	clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), bItem.attempt, nil))
+	clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), bItem.lanePosition(), bItem.attempt, nil))
 	if clearErr != nil && len(bItem.blockIDs) > 0 {
 		// A create that carries mined block info is not reliably reached by the
 		// recovery paths listed below. See creatingNotClearedError.
@@ -1934,7 +1937,11 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 // cleared only when it is no longer creating. One that is still creating, under another attempt's
 // token or this one, fails the call before the master is written, so the master stays creating
 // while any child is.
-func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, attempt, lease []byte) error {
+//
+// A pageLanePosition other than lane.None is written onto each page record in the same write, so
+// a page holds the master's position before it can be spent. A create that wrote the master passes
+// its own position, and a finalize reads the position from the master.
+func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, pageLanePosition uint64, attempt, lease []byte) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
 	// Expression filter: only update records where creating bin exists, the token matches and the record is not rolling back
@@ -1967,6 +1974,10 @@ func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, n
 		ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))}
 		if i == 0 {
 			ops = append(finalizeMasterOps(attempt, lease), aerospike.PutOp(aerospike.NewBin(fields.Finalizing.String(), nil)))
+		}
+
+		if i > 0 && pageLanePosition != lane.None {
+			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(pageLanePosition))))))
 		}
 
 		writeOp := aerospike.NewBatchWrite(writePolicy, key, ops...)

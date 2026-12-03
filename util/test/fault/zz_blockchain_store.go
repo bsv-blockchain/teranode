@@ -765,6 +765,19 @@ func (w *BlockchainStore) LaneConversionSegments(p0 context.Context) (r0 []lane.
 	return r0, r1
 }
 
+func (w *BlockchainStore) LaneGrantAtOrAbove(p0 context.Context, p1 uint32) (r0 lane.CapGrant, r1 bool, r2 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneGrantAtOrAbove", true, p1)
+	if err := c.before(); err != nil {
+		r2 = c.after(err)
+		return r0, r1, r2
+	}
+
+	r0, r1, r2 = w.inner.LaneGrantAtOrAbove(p0, p1)
+	r2 = c.after(r2)
+
+	return r0, r1, r2
+}
+
 func (w *BlockchainStore) LaneMapRows(p0 context.Context, p1 uint32) (r0 []lane.MapRow, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRows", true, p1)
 	if err := c.before(); err != nil {
