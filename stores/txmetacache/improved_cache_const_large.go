@@ -17,9 +17,9 @@ const MapInitialCapacity = 100_000
 // ChunkSize defines the memory chunk size (maxValueSizeKB * 2 * 1024 = ~4MB per chunk).
 const ChunkSize = maxValueSizeKB * 2 * 1024
 
-// LogCacheConfig logs which cache configuration is active and its bucket/capacity constants.
-func LogCacheConfig(bucketsCount, mapInitialCapacity int) {
-	logger := ulogger.NewZeroLogger("improved_cache")
+// LogCacheConfig logs which cache configuration is active and its bucket/capacity constants,
+// to the caller's logger, so a caller that silences its logger silences this line too.
+func LogCacheConfig(logger ulogger.Logger, bucketsCount, mapInitialCapacity int) {
 	logger.Debugf("Using improved_cache_const_large.go")
 	logger.Infof("txmetacache: BucketsCount=%d MapInitialCapacity=%d", bucketsCount, mapInitialCapacity)
 }

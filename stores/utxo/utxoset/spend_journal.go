@@ -146,12 +146,13 @@ SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d`
 // spend_journal (Store.laneCoinColumn). The journal row copies the deleted UTXO's lane_position,
 // the position of the transaction that created the output, so Unspend can put it back; utxoset has
 // no slot for the spender's own position, which a reader finds by following spending_txid to the
-// spender's record. The last column says whether the row carried one, for the coverage counter.
+// spender's record. The last column is that position, NULL for an output written without one: the
+// spend's answer of its parent's position (utxo.Spend.ParentLanePosition), and the coverage counter.
 var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 	"u.script, u.hash_override\n),", "u.script, u.hash_override, u.lane_position\n),",
 	"script, hash_override)\n    SELECT d.spent_height", "script, hash_override, lane_position)\n    SELECT d.spent_height",
 	"d.hash_override\n      FROM del d\n)", "d.hash_override, d.lane_position\n      FROM del d\n)",
-	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position IS NOT NULL FROM del d",
+	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position FROM del d",
 )
 
 // ensureSpendJournalPartition creates the spend-journal leaf covering height, if absent.

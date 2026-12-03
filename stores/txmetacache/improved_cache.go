@@ -315,8 +315,6 @@ type ImprovedCache struct {
 // The cache distributes data across multiple buckets to reduce lock contention,
 // with each bucket initialized according to the specified allocation strategy.
 func New(maxBytes int, bucketType BucketType, trimRatio ...int) (*ImprovedCache, error) {
-	LogCacheConfig(BucketsCount, MapInitialCapacity)
-
 	if maxBytes <= 0 {
 		return nil, errors.NewServiceError("maxBytes must be greater than 0; got %d", maxBytes)
 	}
