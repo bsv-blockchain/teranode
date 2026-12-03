@@ -30,9 +30,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSetTxMinedStatus_FetchesMissingSubtree marks a block whose subtree and subtree data files the
-// pruner deleted: setMined fetches them from a teranode peer, checks them and uses them. A body with
-// the wrong hash is refused, no peer is struck, and a legacy peer, which has no URL, is passed over.
+// TestSetTxMinedStatus_FetchesMissingSubtree marks a block whose subtree file the pruner deleted:
+// setMined fetches it from a teranode peer, checks it and uses it. A body with the wrong hash is
+// refused, no peer is struck, and a legacy peer, which has no URL, is passed over.
 func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	const (
 		goodURL      = "http://good-peer:8090/api/v1"
@@ -102,34 +102,26 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			unspendable := 2
-			if tt.validatedPadded {
-				unspendable = 0
-			}
 
 			var fixtureOpts []setMinedFixtureOption
 
 			switch {
 			case tt.offByOneCount:
-				fixtureOpts = append(fixtureOpts, withStoredTxCount(uint64(10+unspendable))) // coinbase aside
+				fixtureOpts = append(fixtureOpts, withStoredTxCount(10)) // coinbase aside
 			case tt.zeroCount:
 				fixtureOpts = append(fixtureOpts, withStoredTxCount(0))
 			}
 
-			f := newSetMinedFixture(t, 10, unspendable, fixtureOpts...)
+			f := newSetMinedFixture(t, 10, fixtureOpts...)
 			subtreeHash := f.subtree.RootHash()
 
 			if tt.lanes {
 				f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 			}
 
-			subtreeData, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
-			require.NoError(t, err)
-
-			// The pruner took both files by height.
+			// The pruner took the subtree file by height.
 			if !tt.validatedPadded {
 				require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtree))
-				require.NoError(t, f.subtreeStore.Del(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData))
 			}
 
 			nodes := make([]byte, 0, len(f.subtree.Nodes)*chainhash.HashSize)
@@ -186,14 +178,11 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			t.Cleanup(httpmock.DeactivateAndReset)
 
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", goodURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", badURL, subtreeHash), httpmock.NewBytesResponder(200, wrong))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", secondURL, subtreeHash), httpmock.NewBytesResponder(200, nodes))
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", maliciousURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", paddedURL, subtreeHash), httpmock.NewBytesResponder(200, repeated))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", zeroURL, subtreeHash), httpmock.NewBytesResponder(200, zeroNode))
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", poisonedURL, subtreeHash), httpmock.NewBytesResponder(200, subtreeData))
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", slowURL, subtreeHash), httpmock.NewErrorResponder(context.DeadlineExceeded))
 
 			// The cache in front of this peer replays a truncated body until the request misses it.
@@ -232,7 +221,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 				p2pClient:        p2pClient,
 			}}
 
-			err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
 
 			require.Empty(t, p2pClient.struck(), "a peer is never struck for a subtree it could not serve")
 
@@ -292,13 +281,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 			require.NoError(t, parseErr)
 			require.Equal(t, len(f.subtree.Nodes), loaded.Length(), "the stored list has the block's nodes")
 
-			dataStored, existsErr := f.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
-			require.NoError(t, existsErr)
-			require.True(t, dataStored, "the subtree data, needed to judge the skipped records, is fetched too")
-
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeToCheck], "kept a retention past the best height")
-			require.Equal(t, 500+retention, recording.dah[fileformat.FileTypeSubtreeData], "kept a retention past the best height")
 		})
 	}
 }
@@ -323,7 +307,7 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newSetMinedFixture(t, 4, 0)
+			f := newSetMinedFixture(t, 4)
 			subtreeHash := f.subtree.RootHash()
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 
@@ -618,7 +602,7 @@ func (s *deleteAtRecordingStore) SetFromReader(ctx context.Context, key []byte, 
 // TestPeerSubtreeRecovery_DeleteAtHeight pins the height a recovered file is kept until: the
 // retention counted from the best height, since the block's own height may already be passed.
 func TestPeerSubtreeRecovery_DeleteAtHeight(t *testing.T) {
-	f := newSetMinedFixture(t, 1, 0)
+	f := newSetMinedFixture(t, 1)
 
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("GetBestHeightAndTime", mock.Anything).Return(500, 0, nil)

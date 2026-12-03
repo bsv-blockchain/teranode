@@ -2009,7 +2009,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		ctx,
 		u.logger,
 		u.settings,
-		u.minedStatusStore(block, len(unsetMined) > 0 && unsetMined[0], onLongestChain),
+		u.utxoStore,
 		block,
 		ids[0],
 		ids[0:], // recent ancestor block IDs - older blocks checked via blockchain client

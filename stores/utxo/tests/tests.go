@@ -368,8 +368,9 @@ func SetMined(t *testing.T, db utxostore.Store) {
 }
 
 // SetMinedMissingRecord pins that a missing record fails SetMinedMulti with ErrTxNotFound, alone and
-// among records that exist. Block validation tells a record quick validation skipped on purpose by
-// that error (skip_unspendable.go). Pebble skips a missing record instead and is not run here.
+// among records that exist. A failed setMined is what sends a block whose records a cut quick
+// validation never wrote to its heal (quick_validate_heal.go). Pebble skips a missing record instead
+// and is not run here.
 func SetMinedMissingRecord(t *testing.T, db utxostore.Store) {
 	ctx := context.Background()
 

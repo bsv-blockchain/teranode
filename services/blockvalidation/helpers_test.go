@@ -32,8 +32,7 @@ import (
 
 // setMinedFixture is a block stored the way legacy stores it: its subtree and subtree data files
 // are on disk, the block is stored with subtrees_set true and mined_set false, and the UTXO store
-// holds a record for each spendable transaction but none for the unspendable ones, as quick
-// validation leaves them when it skips their create below the checkpoint.
+// holds a record for each of its transactions.
 type setMinedFixture struct {
 	bv               *BlockValidation
 	blockchainClient blockchain.ClientI
@@ -41,8 +40,7 @@ type setMinedFixture struct {
 	subtreeStore     blob.Store
 	block            *model.Block
 	subtree          *subtreepkg.Subtree
-	spendable        []*bt.Tx
-	unspendable      []*bt.Tx
+	txs              []*bt.Tx
 }
 
 // setMinedFixtureCheckpoint is the checkpoint height the fixture's chain parameters carry, so its
@@ -65,7 +63,7 @@ func withStoredTxCount(txCount uint64) setMinedFixtureOption {
 	return func(o *setMinedFixtureOptions) { o.storedTxCount = &txCount }
 }
 
-func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMinedFixtureOption) *setMinedFixture {
+func newSetMinedFixture(tb testing.TB, txs int, opts ...setMinedFixtureOption) *setMinedFixture {
 	tb.Helper()
 
 	var fixtureOpts setMinedFixtureOptions
@@ -79,7 +77,6 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMi
 	logger := ulogger.TestLogger{}
 
 	tSettings := test.CreateBaseTestSettings(tb)
-	tSettings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
 	tSettings.BlockValidation.QuickValidateSkipUtxoLock = true
 
 	params := *tSettings.ChainCfgParams
@@ -114,7 +111,7 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMi
 
 	// Each transaction spends a stored parent, so a pass that applies the block again, such as the
 	// heal of a block whose records name an unstored block, finds the outputs it spends.
-	newTx := func(i int, spendableOutput bool) *bt.Tx {
+	newTx := func(i int) *bt.Tx {
 		const parentScript = "76a914000000000000000000000000000000000000000088ac"
 
 		grandparent := chainhash.HashH([]byte{byte(i), byte(i >> 8), byte(i >> 16), 0x5e})
@@ -133,34 +130,22 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMi
 		require.NoError(tb, tx.From(parent.TxIDChainHash().String(), 0, parentScript, 1000))
 		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
 
-		if spendableOutput {
-			require.NoError(tb, tx.AddP2PKHOutputFromAddress(address.AddressString, 900))
-		} else {
-			require.NoError(tb, tx.AddOpReturnOutput([]byte("skipped by quick validation")))
-		}
+		require.NoError(tb, tx.AddP2PKHOutputFromAddress(address.AddressString, 900))
 
 		return tx
 	}
 
 	f := &setMinedFixture{blockchainClient: blockchainClient, utxoStore: utxoStore, subtreeStore: subtreeStore}
 
-	for i := 0; i < spendable; i++ {
-		tx := newTx(i, true)
+	for i := 0; i < txs; i++ {
+		tx := newTx(i)
 		_, err = utxoStore.Create(ctx, tx, blockHeight)
 		require.NoError(tb, err)
 
-		f.spendable = append(f.spendable, tx)
+		f.txs = append(f.txs, tx)
 	}
 
-	for i := 0; i < unspendable; i++ {
-		f.unspendable = append(f.unspendable, newTx(spendable+i, false))
-	}
-
-	// The unspendable transactions sit between the spendable ones, so a batch holds both kinds.
-	ordered := make([]*bt.Tx, 0, spendable+unspendable)
-	ordered = append(ordered, f.spendable[:spendable/2]...)
-	ordered = append(ordered, f.unspendable...)
-	ordered = append(ordered, f.spendable[spendable/2:]...)
+	ordered := f.txs
 
 	leaves := 2
 	for leaves < len(ordered)+1 {
@@ -252,44 +237,4 @@ func newSetMinedFixture(tb testing.TB, spendable, unspendable int, opts ...setMi
 	tb.Cleanup(f.bv.StopCaches)
 
 	return f
-}
-
-// storeLongerBranch stores two coinbase-only blocks on genesis, so the fixture's block is no longer
-// on the current chain.
-func (f *setMinedFixture) storeLongerBranch(tb testing.TB) {
-	tb.Helper()
-
-	ctx := context.Background()
-	prev := f.bv.settings.ChainCfgParams.GenesisHash
-
-	nBits, err := model.NewNBitFromString("207fffff")
-	require.NoError(tb, err)
-
-	for height := uint32(1); height <= 2; height++ {
-		scriptSig := util.EncodeCoinbaseHeightPush(height)
-		scriptSig = append(scriptSig, "/other branch"...)
-
-		coinbaseTx := bt.NewTx()
-		require.NoError(tb, coinbaseTx.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
-		coinbaseTx.Inputs[0].UnlockingScript = bscript.NewFromBytes(scriptSig)
-		coinbaseTx.AddOutput(&bt.Output{Satoshis: 50 * 100000000, LockingScript: bscript.NewFromBytes([]byte{0x51})})
-
-		hdr := &model.BlockHeader{
-			Version:        4,
-			HashPrevBlock:  prev,
-			HashMerkleRoot: coinbaseTx.TxIDChainHash(),
-			Timestamp:      uint32(time.Now().Unix()) + height, //nolint:gosec
-			Bits:           *nBits,
-		}
-
-		for ok, _, _ := hdr.HasMetTargetDifficulty(); !ok; ok, _, _ = hdr.HasMetTargetDifficulty() {
-			hdr.Nonce++
-		}
-
-		block, err := model.NewBlock(hdr, coinbaseTx, []*chainhash.Hash{}, 1, uint64(coinbaseTx.Size()), height, 0) //nolint:gosec
-		require.NoError(tb, err)
-		require.NoError(tb, f.blockchainClient.AddBlock(ctx, block, "other-branch"))
-
-		prev = block.Hash()
-	}
 }

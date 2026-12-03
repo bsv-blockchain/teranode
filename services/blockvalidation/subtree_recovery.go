@@ -19,11 +19,8 @@ import (
 // mined, and a block that came through legacy has no peer URL to fetch them from again.
 type subtreeRecovery interface {
 	// fetchSubtree writes the subtree as FileTypeSubtreeToCheck, after checking it hashes to
-	// subtreeHash and has nodes nodes, none of them zero. A list that fails is never stored.
+	// subtreeHash and has nodes nodes, none of them zero or repeated. A list that fails is never stored.
 	fetchSubtree(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, nodes uint64) error
-	// fetchSubtreeData writes the subtree's transactions as FileTypeSubtreeData, after checking
-	// each one against its node in subtree.
-	fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error
 }
 
 // maxSubtreeRecoveries is how many times one setMined attempt fetches subtrees and loads them again.
@@ -186,19 +183,6 @@ func wellFormedList(subtree *subtreepkg.Subtree) bool {
 	}
 
 	return true
-}
-
-func (r *peerSubtreeRecovery) fetchSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree) error {
-	dah, err := r.deleteAtHeight(ctx, block)
-	if err != nil {
-		return err
-	}
-
-	freshness := newSubtreeFreshness()
-
-	return r.fromAnyPeer(ctx, "subtree data", subtreeHash, func(peerID, baseURL string, bypassCache bool) error {
-		return r.server.fetchAndStoreSubtreeDataWith(ctx, block, subtreeHash, subtree, peerID, baseURL, freshness, peerFetch{bypassCache: bypassCache, dah: dah})
-	})
 }
 
 // deleteAtHeight is the delete-at height a recovered file gets: the retention counted from the

@@ -545,7 +545,7 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 	return contributingPeers, freshness.snapshot(), nil
 }
 
-// peerFetch is how fetchAndStoreSubtreeWith and fetchAndStoreSubtreeDataWith fetch and store a file.
+// peerFetch is how fetchAndStoreSubtreeWith fetches and stores a subtree list.
 type peerFetch struct {
 	// bypassCache adds a cache-busting query parameter to the request.
 	bypassCache bool
@@ -964,19 +964,14 @@ func subtreeDataFetchTimeout(tSettings *settings.Settings) time.Duration {
 
 // fetchAndStoreSubtreeData fetches and stores only the subtreeData
 func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
-	subtree *subtreepkg.Subtree, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) error {
-	return u.fetchAndStoreSubtreeDataWith(ctx, block, subtreeHash, subtree, peerID, baseURL, freshness, u.catchupFetch(block, bypassCache))
-}
-
-// fetchAndStoreSubtreeDataWith is fetchAndStoreSubtreeData with the request, strike and delete-at
-// height given by fetch.
-func (u *Server) fetchAndStoreSubtreeDataWith(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash,
-	subtree *subtreepkg.Subtree, peerID, baseURL string, freshness *subtreeFreshness, fetch peerFetch) (err error) {
+	subtree *subtreepkg.Subtree, peerID, baseURL string, bypassCache bool, freshness *subtreeFreshness) (err error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "fetchAndStoreSubtreeData",
 		tracing.WithParentStat(u.stats),
 		tracing.WithDebugLogMessage(u.logger, "[catchup:fetchAndStoreSubtreeData][%s] Fetching subtree data from peer %s (%s) for subtree %s", block.Hash().String(), peerID, baseURL, subtreeHash.String()),
 	)
 	defer deferFn()
+
+	dah := block.Height + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	// Check if we already have the subtreeData
 	subtreeDataExists, err := u.subtreeStore.Exists(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
@@ -1041,7 +1036,7 @@ func (u *Server) fetchAndStoreSubtreeDataWith(ctx context.Context, block *model.
 		}
 	}()
 
-	subtreeDataReader, err := u.fetchSubtreeDataFromPeer(ctx, subtreeHash, peerID, baseURL, fetch.bypassCache)
+	subtreeDataReader, err := u.fetchSubtreeDataFromPeer(ctx, subtreeHash, peerID, baseURL, bypassCache)
 	if err != nil {
 		return errors.NewNetworkError("[catchup:fetchAndStoreSubtreeData] Failed to fetch subtreeData for %s", subtreeHash.String(), err)
 	}
@@ -1106,7 +1101,7 @@ func (u *Server) fetchAndStoreSubtreeDataWith(ctx context.Context, block *model.
 	if idx, expected, got, mismatched := model.FirstMismatchedSubtreeDataTx(subtree, subtreeData, true); mismatched {
 		// Struck only on the cache-busted retry, for the reason the wrong-root check in
 		// fetchAndStoreSubtree sets out.
-		if fetch.strike && u.blockValidation != nil {
+		if bypassCache && u.blockValidation != nil {
 			u.blockValidation.penalizeCorruptBlockPeer(ctx, peerID, block, "subtree_data transaction mismatch on catchup fetch")
 		}
 
@@ -1167,7 +1162,7 @@ func (u *Server) fetchAndStoreSubtreeDataWith(ctx context.Context, block *model.
 		fileformat.FileTypeSubtreeData,
 		pr,
 		options.WithAllowOverwrite(true),
-		options.WithDeleteAt(fetch.dah),
+		options.WithDeleteAt(dah),
 	)
 
 	// Order matters. Close the read side FIRST: if SetFromReader returned before draining the

@@ -5527,22 +5527,6 @@ func TestQuickValidateOutpointOnly_GateBounds(t *testing.T) {
 	require.False(t, u.quickValidateOutpointOnly(&model.Block{Height: 150}), "unsupported store keeps it off")
 }
 
-// BenchmarkSetTxMinedStatus marks a legacy-stored block of 1,000 transactions mined with every record
-// present: the normal path, with the unspendable-skip settings on.
-func BenchmarkSetTxMinedStatus(b *testing.B) {
-	f := newSetMinedFixture(b, 1000, 0)
-	ctx := context.Background()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		if err := f.bv.setTxMinedStatus(ctx, f.block.Hash()); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 // BenchmarkSetTxMinedStatusOneSubtree times setMined over a stored block of 511 transactions in one subtree,
 // each spending its own stored parent: the worker's run for one block, record writes and the block's
 // mined_set write included.
