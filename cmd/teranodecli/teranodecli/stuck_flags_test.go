@@ -6,6 +6,7 @@ import (
 	"flag"
 	"io"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,7 +186,12 @@ func TestDescribeAPartlyClearedRefusal(t *testing.T) {
 }
 
 // partlyClearingStore clears page 1, then fails on the master, as an Aerospike write error would.
-type partlyClearingStore struct{ utxostore.Store }
+type partlyClearingStore struct {
+	utxostore.Store
+
+	// cancel, when set, stops the run's context before the clear returns, as a SIGINT would.
+	cancel context.CancelFunc
+}
 
 func (partlyClearingStore) ReadStuckFlags(_ context.Context, hash chainhash.Hash) (*utxostore.StuckFlagState, error) {
 	return &utxostore.StuckFlagState{TxHash: hash, Records: []utxostore.StuckFlagRecord{{Index: 0, Locked: true}, {Index: 1, Locked: true}}}, nil
@@ -197,10 +203,14 @@ func (s partlyClearingStore) ClearStuckFlags(ctx context.Context, hash chainhash
 		return state, nil, err
 	}
 
+	if s.cancel != nil {
+		s.cancel()
+	}
+
 	return state, []utxostore.StuckFlagRecord{state.Records[1]}, errors.NewStorageError("master write failed")
 }
 
-// A clear that fails after writing a page names the page it already cleared.
+// A clear that fails after writing a page names the page it already cleared, also when the run is stopped.
 func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	var out bytes.Buffer
 
@@ -209,6 +219,13 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	require.ErrorContains(t, err, "1 failed")
 	require.Contains(t, out.String(), "ERROR     "+hash.String()+": ")
 	require.Contains(t, out.String(), "master write failed (already cleared: locked on page 1)\n")
+
+	out.Reset()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	err = clearStuckFlags(ctx, partlyClearingStore{cancel: cancel}, fixedMinedJudge{}, []chainhash.Hash{hash, hash}, false, &out)
+	require.ErrorContains(t, err, "stopped at")
+	require.Equal(t, 1, strings.Count(out.String(), "(already cleared: locked on page 1)\n"), "the stop is printed with its progress, and the run goes no further")
 }
 
 // fixedMinedJudge judges every transaction mined on the main chain.

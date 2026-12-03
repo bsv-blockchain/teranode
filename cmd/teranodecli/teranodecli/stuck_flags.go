@@ -38,7 +38,8 @@ one (pages first, the master last), or names what blocked the clear:
   not_mined           the transaction is not mined on the main chain; nothing is ever cleared
                       before it is, which is the node's normal rule
   creation_lock_held  a process holds the transaction's creation lock, so its create may still
-                      be running; try again once the lock's TTL (at most 300 s) has passed
+                      be running; try again once the lock's TTL (at most 300 s) has passed. With
+                      aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
   conflict_lock_held  on SQL, conflict resolution has locked the transaction
   not_found           the store has no record of the transaction
   no_position, not_ready
@@ -269,18 +270,18 @@ func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore
 		cancel()
 
 		if err != nil {
-			if ctx.Err() != nil {
-				return errors.NewProcessingError("stopped at %s", txID.String(), err)
-			}
-
-			failed++
-
 			var partly string
 			if result != nil {
 				partly = describePartlyCleared(result.Cleared)
 			}
 
 			_, _ = fmt.Fprintf(out, "ERROR     %s: %v%s\n", txID.String(), err, partly)
+
+			if ctx.Err() != nil {
+				return errors.NewProcessingError("stopped at %s", txID.String(), err)
+			}
+
+			failed++
 
 			continue
 		}
