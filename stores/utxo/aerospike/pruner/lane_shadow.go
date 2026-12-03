@@ -62,12 +62,12 @@ type laneShadow struct {
 	// deleted are the records today deletes, in chunk order: processRecordChunk keeps the chunk's
 	// order through every step, so run walks both lists together instead of hashing each record.
 	deleted []*aerospike.Result
-	// paged are the chunk's paged masters with their pages, read before the delete batch (readPages);
-	// pagesRead is whether readPages ran.
+	// paged are the chunk's paged masters with their pages as readPages read them, before or after the
+	// delete batch (readPagesBeforeDelete); pagesRead is whether readPages ran.
 	paged     map[*aerospike.Result]*lanePaged
 	pagesRead bool
-	// deletesPages is whether the delete batch takes a page: a paged master's, or a record with no
-	// totalExtraRecs, which may be a page of a master the chunk keeps (in defensive mode).
+	// deletesPages is whether the delete batch may take a page: it deletes a paged master, or a record
+	// with no totalExtraRecs, which may be a page of a master the chunk keeps (in defensive mode).
 	deletesPages bool
 }
 
