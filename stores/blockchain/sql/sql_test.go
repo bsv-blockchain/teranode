@@ -352,8 +352,8 @@ func TestClose_WaitsForTheBackgroundGoroutines(t *testing.T) {
 				select {
 				case err := <-closed:
 					require.NoError(t, err)
-				case <-time.After(5 * time.Second):
-					t.Fatal("Close did not return at its deadline")
+				case <-time.After(time.Second):
+					t.Fatal("Close did not return within a second of its 50 ms deadline")
 				}
 
 				g.release()

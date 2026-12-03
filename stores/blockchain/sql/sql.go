@@ -209,7 +209,8 @@ type SQL struct {
 	// backgroundDone signals the background refresh goroutine to stop.
 	backgroundDone chan struct{}
 	// background holds the goroutines New starts, which use the logger and the database. Close
-	// waits for them, so none logs or queries the closed database after Close returns.
+	// waits for them until its context's deadline, so none logs or queries the closed database
+	// after Close returns unless that deadline passed first.
 	background sync.WaitGroup
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
