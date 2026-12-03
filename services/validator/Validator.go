@@ -386,6 +386,8 @@ type Validator struct {
 	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
 	// step, so a test can judge at rows and lanes without a lane index.
 	stuckFlagJudge utxo.StuckFlagJudge
+	// stuckFlagChecks limits each refused parent to one stuck-flag check a window; nil checks every time.
+	stuckFlagChecks *utxo.RecentStuckFlagChecks
 }
 
 // mtpLoadWindow is a half-open height range [From, To) that an in-flight
@@ -418,6 +420,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoStore:                           store,
 		blockAssembler:                      ba,
 		stats:                               gocore.NewStat("validator"),
+		stuckFlagChecks:                     utxo.NewRecentStuckFlagChecks(refusedSpendCheckWindow),
 		txmetaKafkaProducerClient:           txMetaKafkaProducerClient,
 		rejectedTxKafkaProducerClient:       rejectedTxKafkaProducerClient,
 		policyRejectedTxKafkaProducerClient: policyRejectedTxKafkaProducerClient,
@@ -2544,6 +2547,10 @@ func createCaller(validationOptions *Options) utxo.Caller {
 // refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
 // labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
 // does).
+// refusedSpendCheckWindow is how long the validator waits before checking the same refused parent
+// again: anyone can submit children of a parent, and each check reads every record of it.
+const refusedSpendCheckWindow = 30 * time.Second
+
 // retryAfterStuckFlags checks the parents the spends were refused on for stuck flags, and reports
 // whether the spend should be tried once more.
 func (v *Validator) retryAfterStuckFlags(ctx context.Context, logger ulogger.Logger, validationOptions *Options, spends []*utxo.Spend) bool {
@@ -2561,6 +2568,7 @@ func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSp
 	}
 
 	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, v.blockchainClient, lanereader.Current(), createCaller(validationOptions).String())
+	check.Recent = v.stuckFlagChecks
 	if v.stuckFlagJudge != nil && check.Active() {
 		check.Judge = v.stuckFlagJudge
 	}

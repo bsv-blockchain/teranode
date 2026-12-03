@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -421,7 +422,7 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			v := &Validator{blockchainClient: tc.chain, stuckFlagJudge: tc.override}
+			v := &Validator{blockchainClient: tc.chain, stuckFlagJudge: tc.override, stuckFlagChecks: utxo.NewRecentStuckFlagChecks(time.Minute)}
 			if !tc.noSettings {
 				v.settings = test.CreateBaseTestSettings(t)
 				v.settings.UtxoStore.LaneMigration = tc.step
@@ -445,9 +446,22 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 
 			if !tc.noSettings {
 				require.Equal(t, utxo.CallerSubtreeValidation.String(), check.Caller)
+				require.Same(t, v.stuckFlagChecks, check.Recent, "each parent is checked once a window")
 			}
 		})
 	}
+
+	t.Run("New gives the validator its window", func(t *testing.T) {
+		store, err := nullstore.NewNullStore()
+		require.NoError(t, err)
+
+		built, err := New(context.Background(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), store, nil, nil, nil, nil, nil)
+		require.NoError(t, err)
+
+		v, ok := built.(*Validator)
+		require.True(t, ok)
+		require.NotNil(t, v.stuckFlagChecks)
+	})
 }
 
 // TestValidateWithOptions_ClearsStuckLockedOnSQL validates, on a real SQLite store, a child of a

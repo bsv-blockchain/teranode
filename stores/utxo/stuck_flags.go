@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -466,8 +467,12 @@ func RefusedSpendParents(spends []*Spend) []chainhash.Hash {
 //     mined write still runs and clears a mined transaction's flags itself;
 //   - lanes: a check that clears, after which the caller retries the spend once.
 type RefusedSpendCheck struct {
-	Store Store
-	Step  settings.LaneMigration
+	// Recent, when set, limits each parent to one check a window.
+	Recent *RecentStuckFlagChecks
+	// Timeout bounds Check; zero means RefusedSpendCheckTimeout.
+	Timeout time.Duration
+	Store   Store
+	Step    settings.LaneMigration
 	// Judge decides whether a parent is mined on the main chain; NewStuckFlagJudge gives the one for
 	// Step. A nil judge checks nothing.
 	Judge StuckFlagJudge
@@ -524,6 +529,14 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 		return false
 	}
 
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = RefusedSpendCheckTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	retry := c.Clears()
 
 	for i, parent := range parents {
@@ -531,6 +544,13 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 			logger.Warnf("[StuckFlags] stopped before checking %d of the parents a spend was refused on (%s): %v", len(parents)-i, c.Caller, ctx.Err())
 
 			return false
+		}
+
+		if !c.Recent.claim(parent) {
+			// Checked within the window, or being checked now: its answer is not known here.
+			retry = false
+
+			continue
 		}
 
 		res, err := CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
@@ -542,12 +562,68 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 			continue
 		}
 
+		if res.Refusal == StuckFlagNotFound {
+			logger.Warnf("[StuckFlags][%s] a parent a spend was refused on no longer exists (%s)", parent.String(), c.Caller)
+		}
+
 		if res.Refusal != "" {
 			retry = false
 		}
 	}
 
 	return retry
+}
+
+// RefusedSpendCheckTimeout bounds one RefusedSpendCheck.Check, so a check that waits on a lock
+// another process holds gives up, and the spend keeps its own error.
+const RefusedSpendCheckTimeout = 10 * time.Second
+
+// RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
+// checked at most once a window, however many of its children are refused, one after another or at
+// once. A check reads every record of the parent, which a child refused again and again must not
+// make the node repeat.
+type RecentStuckFlagChecks struct {
+	mu        sync.Mutex
+	window    time.Duration
+	checked   map[chainhash.Hash]time.Time
+	lastSweep time.Time
+	now       func() time.Time
+}
+
+// NewRecentStuckFlagChecks returns a RecentStuckFlagChecks with the given window.
+func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
+	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]time.Time), now: time.Now}
+}
+
+// claim reports whether parent may be checked now and, if so, marks it checked. A nil receiver
+// allows every check.
+func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
+	if r == nil {
+		return true
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+
+	if now.Sub(r.lastSweep) >= r.window {
+		for hash, at := range r.checked {
+			if now.Sub(at) >= r.window {
+				delete(r.checked, hash)
+			}
+		}
+
+		r.lastSweep = now
+	}
+
+	if at, ok := r.checked[parent]; ok && now.Sub(at) < r.window {
+		return false
+	}
+
+	r.checked[parent] = now
+
+	return true
 }
 
 // Outcomes of teranode_utxo_stuck_flags_total.

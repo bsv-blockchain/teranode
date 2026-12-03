@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -22,10 +23,18 @@ type fakeStuckStore struct {
 	reads   int
 	// afterRead, when set, runs after each read.
 	afterRead func()
+	// waitForDone makes a read wait until its context is done, as a read blocked on a lock does.
+	waitForDone bool
 }
 
-func (f *fakeStuckStore) ReadStuckFlags(context.Context, chainhash.Hash) (*StuckFlagState, error) {
+func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (*StuckFlagState, error) {
 	f.reads++
+
+	if f.waitForDone {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
 
 	if f.afterRead != nil {
 		f.afterRead()
@@ -347,10 +356,14 @@ func TestRefusedSpendCheck(t *testing.T) {
 		noClearer bool
 		// cancelAfterReads cancels the check's context once the store has read this many parents.
 		cancelAfterReads int
-		judge            StuckFlagJudge
-		parents          []chainhash.Hash
-		wantRetry        bool
-		wantReads        int
+		// timeout is the check's bound; zero leaves the default.
+		timeout time.Duration
+		// recent gives the check a window, so each parent is checked once.
+		recent    bool
+		judge     StuckFlagJudge
+		parents   []chainhash.Hash
+		wantRetry bool
+		wantReads int
 		// wantClears counts the store clears that got past the decision.
 		wantClears     int
 		wantWarnings   int
@@ -368,6 +381,10 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, no judge: nothing read, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
 		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
+		{name: "shadow, a read that outlasts the check's bound: stopped, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), waitForDone: true}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWarnings: 1},
+		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
+		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
+		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}
 
@@ -379,7 +396,10 @@ func TestRefusedSpendCheck(t *testing.T) {
 			wouldClear := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeWouldClear, StuckFlagCreating, "master", caller, StuckFlagCheckOnly)
 			wouldClearBefore := testutil.ToFloat64(wouldClear)
 
-			check := RefusedSpendCheck{Store: tc.store, Step: tc.step, Judge: tc.judge, Caller: caller}
+			check := RefusedSpendCheck{Store: tc.store, Step: tc.step, Judge: tc.judge, Caller: caller, Timeout: tc.timeout}
+			if tc.recent {
+				check.Recent = NewRecentStuckFlagChecks(time.Minute)
+			}
 			if tc.noClearer {
 				check.Store = struct{ Store }{}
 			}
@@ -445,4 +465,32 @@ func TestNewRefusedSpendCheck(t *testing.T) {
 			require.Same(t, store, check.Store)
 		})
 	}
+}
+
+// TestRecentStuckFlagChecks pins the window: a parent is checked again only once its window has
+// passed, other parents are not held back, old entries are swept, and nil allows every check.
+func TestRecentStuckFlagChecks(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	recent := NewRecentStuckFlagChecks(30 * time.Second)
+	recent.now = func() time.Time { return now }
+
+	a, b := chainhash.Hash{0xa}, chainhash.Hash{0xb}
+
+	require.True(t, recent.claim(a), "first check of a")
+	require.False(t, recent.claim(a), "a again within the window")
+	require.True(t, recent.claim(b), "b is not held back by a")
+
+	now = now.Add(29 * time.Second)
+	require.False(t, recent.claim(a), "a one second before its window ends")
+
+	now = now.Add(time.Second)
+	require.True(t, recent.claim(a), "a once its window has passed")
+
+	now = now.Add(31 * time.Second)
+	require.True(t, recent.claim(a), "a again after another window")
+	require.NotContains(t, recent.checked, b, "b's old entry is swept")
+
+	var none *RecentStuckFlagChecks
+	require.True(t, none.claim(a))
+	require.True(t, none.claim(a), "nil allows every check")
 }

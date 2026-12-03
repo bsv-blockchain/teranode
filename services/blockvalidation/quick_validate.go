@@ -3026,7 +3026,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 	limit := u.settings.UtxoStore.SpendBatcherSize * u.settings.UtxoStore.SpendBatcherConcurrency * 2
 
-	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(ctx context.Context, item txApply) error {
+	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(storeCtx context.Context, item txApply) error {
 		spend := func(callCtx context.Context) ([]*utxo.Spend, error) {
 			_, spends, err := u.utxoStore.SpendAndCreate(callCtx, item.tx, block.Height, utxo.WithSpendOnly(),
 				utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly))
@@ -3034,11 +3034,12 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 			return spends, err
 		}
 
-		spends, err := spend(ctx)
-		if err != nil && u.retryAfterStuckFlags(ctx, spends) {
+		spends, err := spend(storeCtx)
+		// A retry starts a new store call, so not once the block's context is done.
+		if err != nil && u.retryAfterStuckFlags(storeCtx, spends) && ctx.Err() == nil {
 			// The retry gets a store-call bound of its own, since the first spend and the check
-			// may have used up the one ctx carries.
-			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), u.detachedStoreCallBound())
+			// may have used up the one storeCtx carries.
+			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(storeCtx), u.detachedStoreCallBound())
 			defer cancel()
 
 			_, err = spend(retryCtx)
@@ -3357,7 +3358,7 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 		}
 
 		// A spend refused for a parent's stuck flag gets one more call once the flag is cleared.
-		if err != nil && !errors.Is(err, errors.ErrTxExists) && u.retryAfterStuckFlags(ctx, spends) {
+		if err != nil && !errors.Is(err, errors.ErrTxExists) && u.retryAfterStuckFlags(ctx, spends) && ctx.Err() == nil {
 			apply()
 		}
 

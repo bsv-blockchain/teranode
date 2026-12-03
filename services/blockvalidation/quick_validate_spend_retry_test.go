@@ -46,6 +46,8 @@ type spendRetrySpyStore struct {
 	spendCalls atomic.Int64
 	// expiredCalls counts spend calls made with a context already done.
 	expiredCalls atomic.Int64
+	// callsByTx counts the spend-phase calls for each transaction.
+	callsByTx map[chainhash.Hash]int
 }
 
 // SpendAndCreateMulti runs the list one transaction at a time through this store's
@@ -81,6 +83,9 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	h := *tx.TxIDChainHash()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.callsByTx != nil {
+		s.callsByTx[h]++
+	}
 	if fails := s.failFirst[h]; len(fails) > 0 {
 		s.failFirst[h] = fails[1:]
 		return nil, fails[0].spends, fails[0].err
@@ -278,6 +283,8 @@ type stuckSpyStore struct {
 	clears  int
 	// clearDelay is how long a clear takes.
 	clearDelay time.Duration
+	// onClear, when set, runs as a clear finishes.
+	onClear func()
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
@@ -304,6 +311,10 @@ func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, d
 	s.mu.Lock()
 	s.clears++
 	s.mu.Unlock()
+
+	if s.onClear != nil {
+		s.onClear()
+	}
 
 	return s.state, s.state.StuckRecords(), nil
 }
@@ -346,24 +357,24 @@ func (j blockJudge) Basis() string { return utxo.StuckFlagBasisRows }
 // quickSpendSite is one of quick validation's three spend sites, applying txs as block's.
 type quickSpendSite struct {
 	name  string
-	apply func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error
+	apply func(ctx context.Context, u *BlockValidation, block *model.Block, txs []*bt.Tx) error
 }
 
 func quickSpendSites() []quickSpendSite {
 	return []quickSpendSite{
-		{name: "spendBatchWithRetry", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
-			return u.spendBatchWithRetry(context.Background(), block, txs, false)
+		{name: "spendBatchWithRetry", apply: func(ctx context.Context, u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+			return u.spendBatchWithRetry(ctx, block, txs, false)
 		}},
-		{name: "applyOneByOne", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
-			return u.applyOneByOne(context.Background(), block, txs, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
+		{name: "applyOneByOne", apply: func(ctx context.Context, u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+			return u.applyOneByOne(ctx, block, txs, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
 		}},
-		{name: "applyList", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+		{name: "applyList", apply: func(ctx context.Context, u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
 			txids := make([]chainhash.Hash, len(txs))
 			for i, tx := range txs {
 				txids[i] = *tx.TxIDChainHash()
 			}
 
-			return u.applyList(context.Background(), block, txs, txids, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
+			return u.applyList(ctx, block, txs, txids, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
 		}},
 	}
 }
@@ -396,6 +407,8 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		minedFrom int
 		// slowClear makes the clear outlast the store-call bound.
 		slowClear bool
+		// cancelDuringClear cancels the block's context as the clear finishes, so no retry may start.
+		cancelDuringClear bool
 		// withStorageErr adds a storage error on another input to each refusal, as Aerospike joins
 		// the inputs' errors, so the refusal's error is also retryable.
 		withStorageErr bool
@@ -424,6 +437,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		{name: "shadow: a parent refused on two passes is counted once", step: settings.LaneMigrationShadow, mined: true, refusals: 2, withStorageErr: true, wantErr: true, wantTouched: 1, wantReads: 1,
 			skipSites: map[string]bool{"applyOneByOne": true, "spendBatchWithRetry": true}},
 		{name: "lanes: a slow clear leaves the retry a store-call bound of its own", step: settings.LaneMigrationLanes, mined: true, refusals: 1, slowClear: true, wantTouched: 1, wantClears: 1},
+		{name: "lanes: a block cancelled during the clear starts no retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, cancelDuringClear: true, wantErr: true, wantTouched: 1, wantClears: 1},
 		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
@@ -441,7 +455,7 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					t.Skip("the site cannot reach this case")
 				}
 
-				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]spyFailure{}}
+				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]spyFailure{}, callsByTx: map[chainhash.Hash]int{}}
 				store := &stuckSpyStore{spendRetrySpyStore: spy}
 
 				u, block, txs := newSpendRetryHarness(t, spy)
@@ -517,8 +531,19 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 					wantTouched = n
 				}
 
-				err := site.apply(u, block, txs)
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+
+				if tc.cancelDuringClear {
+					store.onClear = cancel
+				}
+
+				err := site.apply(ctx, u, block, txs)
 				switch {
+				case tc.cancelDuringClear:
+					// The refused transaction's spend is not called again.
+					require.Error(t, err)
+					require.Equal(t, 1, spy.callsByTx[h], "spend calls of the refused transaction")
 				case tc.wantErr && tc.withStorageErr:
 					// The list gives up on the storage error, which it names; the refusal is beside it.
 					require.ErrorContains(t, err, "giving up")
@@ -686,7 +711,7 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 
 				block := &model.Block{Height: spendHeight, ID: blockID + 2, Header: model.GenesisBlockHeader}
 
-				err = site.apply(u, block, []*bt.Tx{child})
+				err = site.apply(ctx, u, block, []*bt.Tx{child})
 				if tc.wantErr {
 					require.ErrorIs(t, err, errors.ErrTxCreating)
 				} else {
