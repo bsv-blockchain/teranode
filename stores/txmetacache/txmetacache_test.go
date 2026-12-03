@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -1488,11 +1489,14 @@ func laneInputMeta(i uint64, position uint64) (chainhash.Hash, *meta.Data) {
 func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 	ctx := context.Background()
 
+	// single marks a method that takes one value per call, so a valid value before a refused one
+	// goes in; a batch method must take all of a batch or none of it.
 	methods := []struct {
-		name string
-		set  func(c *TxMetaCache, keys [][]byte, values [][]byte, datas []*meta.Data) error
+		name   string
+		single bool
+		set    func(c *TxMetaCache, keys [][]byte, values [][]byte, datas []*meta.Data) error
 	}{
-		{"SetCache", func(c *TxMetaCache, keys, _ [][]byte, datas []*meta.Data) error {
+		{"SetCache", true, func(c *TxMetaCache, keys, _ [][]byte, datas []*meta.Data) error {
 			for i, d := range datas {
 				h, err := chainhash.NewHash(keys[i])
 				if err != nil {
@@ -1506,7 +1510,7 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 
 			return nil
 		}},
-		{"SetCacheFromBytes", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+		{"SetCacheFromBytes", true, func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
 			for i := range keys {
 				if err := c.SetCacheFromBytes(keys[i], values[i]); err != nil {
 					return err
@@ -1515,13 +1519,13 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 
 			return nil
 		}},
-		{"SetCacheMulti", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+		{"SetCacheMulti", false, func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
 			return c.SetCacheMulti(keys, values)
 		}},
-		{"SetCacheMultiSequential", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+		{"SetCacheMultiSequential", false, func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
 			return c.SetCacheMultiSequential(keys, values)
 		}},
-		{"SetCacheMultiSequentialWithHashes", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+		{"SetCacheMultiSequentialWithHashes", false, func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
 			hashes := make([]uint64, len(keys))
 			for i := range keys {
 				hashes[i] = xxhash.Sum64(keys[i])
@@ -1529,20 +1533,21 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 
 			return c.SetCacheMultiSequentialWithHashes(keys, values, hashes)
 		}},
-		{"SetCacheMultiValuesRaw", func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
+		{"SetCacheMultiValuesRaw", false, func(c *TxMetaCache, keys, values [][]byte, _ []*meta.Data) error {
 			return c.SetCacheMultiValuesRaw(keys, values)
 		}},
 	}
 
-	// The first entry of the mixed batch has no position, so the strict refusal comes before the
-	// valid second entry could go in, and a batch method that wrote entry by entry would show it.
+	// The refused value comes first in one mixed batch and last in the other, so a batch method that
+	// checked and wrote value by value would leave the valid one in.
 	batches := []struct {
 		name      string
 		positions []uint64
 		refused   bool
 	}{
 		{"all valid", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false},
-		{"one without a position", []uint64{lane.None, lane.Pack(4, 11)}, true},
+		{"one without a position, first", []uint64{lane.None, lane.Pack(4, 11)}, true},
+		{"one without a position, last", []uint64{lane.Pack(3, 10), lane.None}, true},
 	}
 
 	for _, mode := range laneInputModes {
@@ -1572,9 +1577,12 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 						if batch.refused && mode.strict {
 							require.Error(t, err)
 
-							for _, h := range hashes {
+							for i, h := range hashes {
 								_, found := c.GetMetaCached(ctx, h)
-								require.False(t, found, "a refused batch inserts nothing")
+
+								// A one-value method has already put in each valid value before the refused one.
+								wantFound := method.single && lane.Valid(batch.positions[i]) && !slices.Contains(batch.positions[:i], lane.None)
+								require.Equal(t, wantFound, found, "a refused batch inserts nothing")
 							}
 
 							return
@@ -1609,8 +1617,16 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				plainHash, plain := laneInputMeta(2, lane.None)
 				badHash := mixedKey(3)
 				badForGetMeta := mixedKey(4)
+				flagHash := mixedKey(5)
+
+				// The cache form of a valid entry with an unknown flag bit set, which the batch decoder ignores.
+				flagged, err := valid.CacheBytes()
+				require.NoError(t, err)
+
+				flagged[16] |= 0b100000
 
 				require.NoError(t, c.SetCache(&validHash, valid))
+				require.NoError(t, c.cache.SetFromBytes(flagHash[:], flagged))
 				require.NoError(t, c.SetCache(&plainHash, plain))
 				require.NoError(t, c.cache.SetFromBytes(badHash[:], []byte{1, 2, 3}))
 				require.NoError(t, c.cache.SetFromBytes(badForGetMeta[:], []byte{1, 2, 3}))
@@ -1648,6 +1664,16 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				} else {
 					require.NoError(t, err)
 					require.True(t, found)
+				}
+
+				_, found, err = call(flagHash)
+				if strict {
+					require.Error(t, err, "an entry with an unknown flag bit is not the cache form")
+
+					require.False(t, present(flagHash), "and is evicted")
+				} else {
+					require.NoError(t, err)
+					require.True(t, found, "a non-strict cache reads it as before")
 				}
 
 				_, found, err = call(badHash)

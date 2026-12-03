@@ -752,6 +752,17 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 			return hits, err
 		}
 
+		// The decoder above ignores unknown flag bits; strict input holds the entry to the whole
+		// cache form, as admission and the single read do.
+		if t.laneStrict {
+			if _, _, err = meta.OwnCacheBytesView(entry); err != nil {
+				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
+				t.cache.Del(hashes[i][:])
+
+				return hits, errors.NewProcessingError("txmeta cache entry for %s is not the cache form under strict lane input", hashes[i], err)
+			}
+		}
+
 		carver.advance(np, nv)
 		out[i], found[i] = m, true
 		hits++
