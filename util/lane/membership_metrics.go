@@ -14,7 +14,7 @@ import (
 // mined step decides.
 
 // GateStageMembership is the gate stage of the membership comparison, after the rows are built and
-// inserted.
+// any are inserted.
 const GateStageMembership = "membership"
 
 // Kinds of membership mismatch: under and over count positions, shared counts extra answers.
