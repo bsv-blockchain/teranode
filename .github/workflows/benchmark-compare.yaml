@@ -6,6 +6,7 @@ on:
 
 env:
   GO_VERSION: "1.27.0"
+  BENCHSTAT: golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
 
 jobs:
   bench:
@@ -31,10 +32,14 @@ jobs:
         # needs 4 samples a side before any difference can reach p < 0.05. At 3, the old
         # default, its smallest p is 0.1, so those rows could never be flagged. 6 samples at
         # 300ms took a fifth to two fifths less time than 3 at 1s did, since much of a sample
-        # is setup that costs the same at any benchtime. On 2026-12-03, 12 same-code runs of
-        # each part, at the settings below, flagged no regression, and benchmarks given 20%
-        # extra work were flagged in 39 of 44 rows, against 0 of 42 at the old default. A
-        # benchmark whose op takes longer than 300ms runs one op a sample.
+        # is setup that costs the same at any benchtime. A benchmark whose op takes longer than
+        # 300ms runs one op a sample.
+        #
+        # In 3,778 same-code comparisons of one row on 2026-12-03, 4.5% reached p < 0.05, as
+        # chance predicts, so a noisy row can be flagged with no change behind it. The run step
+        # therefore measures each flagged row a second time and reports the second measurement.
+        # Of rows given 20% extra work, one measurement at 300ms flagged 39 of 46 and two
+        # independent ones 34 of 46, against 0 of 42 at the old default of 3 samples at 1s.
         include:
           # 86 s
           - group: model-1
@@ -229,6 +234,13 @@ jobs:
             i=$((i + 1))
           done
 
+      # The run step below asks compare-benchmarks, as the report job will, which rows it
+      # flags. Built here so nothing compiles while benchmarks are timed.
+      - name: Build the flag check
+        run: |
+          go install "$BENCHSTAT"
+          go build -o "$RUNNER_TEMP/compare-benchmarks" ./cmd/compare-benchmarks
+
       # Fails when a benchmark function or one of its closures (where b.Run loops live) does
       # not start on a 64-byte boundary, so an edit or a toolchain that drops -funcalign=64
       # shows up here. In these cgo-linked binaries nm prints Go functions as t, not T.
@@ -302,6 +314,45 @@ jobs:
             exit 1
           fi
 
+          # Same-code runs put about 4% of rows at p < 0.05 by chance, and a noisy row whose
+          # medians then differ by over 10% is flagged. So each flagged row is measured again
+          # here, the same number of alternating rounds, and its new samples replace its first
+          # ones: the report flags it only if both measurements do. Over 20 flagged rows is
+          # read as a real change and kept as measured.
+          g=${{ matrix.group }}
+          "$RUNNER_TEMP/compare-benchmarks" -baseline "main-$g.txt" -current "pr-$g.txt" \
+            -output /dev/null -flagged flagged.txt > /dev/null || true
+          if [ ! -f flagged.txt ]; then
+            echo "::error::compare-benchmarks wrote no list of flagged rows"
+            exit 1
+          fi
+          if [ "$(wc -l < flagged.txt)" -gt 20 ]; then
+            echo "::notice::$g: $(wc -l < flagged.txt) rows flagged, kept without a second measurement"
+          else
+            # The list is read on fd 3, so a benchmark that reads stdin cannot eat it.
+            while IFS=$'\t' read -r name pattern <&3; do
+              : > pr-again.txt
+              : > main-again.txt
+              for round in $(seq ${{ matrix.count || 6 }}); do
+                BENCH_FILTER="$pattern" run_side pr . pr-again.txt
+                BENCH_FILTER="$pattern" run_side main main main-again.txt
+              done
+              row="Benchmark$name"
+              # Keep the first samples if the pattern selected nothing on either side.
+              if ! awk -v row="$row" '$1 == row {found = 1} END {exit !found}' pr-again.txt ||
+                 ! awk -v row="$row" '$1 == row {found = 1} END {exit !found}' main-again.txt; then
+                echo "::warning::$g: $pattern re-ran no $row, kept its first samples"
+                continue
+              fi
+              for side in pr main; do
+                awk -v row="$row" '$1 != row' "$side-$g.txt" > kept.txt
+                cat kept.txt "$side-again.txt" > "$side-$g.txt"
+              done
+              echo "$name" >> "measured-twice-$g.txt"
+              echo "::notice::$g: measured $name a second time after a first flag"
+            done 3< flagged.txt
+          fi
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -310,6 +361,7 @@ jobs:
           path: |
             pr-${{ matrix.group }}.txt
             main-${{ matrix.group }}.txt
+            measured-twice-${{ matrix.group }}.txt
           retention-days: 30
 
   report:
@@ -334,7 +386,7 @@ jobs:
       # fetch their few modules from the module proxy, where restoring the whole 1.7 GB
       # module cache took about 30 s of this job's 60.
       - name: Install benchstat
-        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
+        run: go install "$BENCHSTAT"
 
       - name: Download all benchmark results
         uses: actions/download-artifact@v4
@@ -382,6 +434,18 @@ jobs:
             -current-sha "${{ github.sha }}" \
             -baseline-ref "${{ github.event.pull_request.base.ref }}" \
             -current-ref "PR-${{ github.event.pull_request.number }}"
+
+      # Names the rows measured twice, so a reader can tell a flag that held on a second
+      # measurement from one that cleared.
+      - name: List rows measured twice
+        if: always()
+        run: |
+          if cat measured-twice-*.txt > measured-twice.txt 2> /dev/null && [ -s measured-twice.txt ]; then
+            {
+              echo
+              echo "Measured a second time after a first flag, and reported from the second: $(sort measured-twice.txt | paste -sd, - | sed 's/,/, /g')"
+            } >> benchmark-report.md
+          fi
 
       - name: Display report
         if: always()

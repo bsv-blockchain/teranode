@@ -46,3 +46,23 @@ func TestParseBenchstatCustomUnitTable(t *testing.T) {
 	require.Contains(t, report, "- **Unchanged:** 0\n")
 	require.False(t, strings.Contains(report, "13.04"), "a Mtx/s value must not appear among the sec/op rows")
 }
+
+// The bench job re-measures each flagged row alone, so each pattern must select its own
+// row and no other, and unflagged rows and non-sec/op tables must not be listed.
+func TestFlaggedRows(t *testing.T) {
+	const out = `pkg: github.com/bsv-blockchain/teranode/services/blockvalidation
+                              │ main.txt │              pr.txt               │
+                              │  sec/op  │  sec/op   vs base                 │
+Latency/latency=0s-4            180.0m ± 3%   207.2m ± 9%  +15.10% (p=0.015 n=6)
+Latency/latency=20ms-4          1.010 ± 1%    1.020 ± 1%        ~ (p=0.310 n=6)
+Pool/size=1.5Mi/workers_8-4     10.00µ ± 1%   8.000µ ± 1%  -20.00% (p=0.002 n=6)
+Small-4                         2.000n ± 1%   2.100n ± 1%   +5.00% (p=0.002 n=6)
+
+                              │ main.txt │              pr.txt               │
+                              │   B/op   │   B/op    vs base                 │
+Latency/latency=0s-4            1.000Mi ± 0%  2.000Mi ± 0%  +100.00% (p=0.002 n=6)
+`
+	rows := flaggedRows(parseBenchstat(out, 10.0, 0.05))
+	require.Equal(t, "Latency/latency=0s-4\t^BenchmarkLatency$/^latency=0s$\n"+
+		"Pool/size=1.5Mi/workers_8-4\t^BenchmarkPool$/^size=1\\.5Mi$/^workers_8$\n", rows)
+}

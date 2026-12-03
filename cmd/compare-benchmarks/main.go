@@ -45,6 +45,7 @@ func main() {
 		currentSHA   = flag.String("current-sha", "", "Current commit SHA")
 		baselineRef  = flag.String("baseline-ref", "main", "Baseline branch/ref name")
 		currentRef   = flag.String("current-ref", "PR", "Current branch/ref name")
+		flaggedFile  = flag.String("flagged", "", "If set, write each flagged sec/op row to this file, one a line: its name, a tab, and a -test.bench pattern that selects it alone")
 	)
 
 	flag.Parse()
@@ -64,6 +65,12 @@ func main() {
 	comparisons := parseBenchstat(benchstatOut, *threshold, *alpha)
 
 	fmt.Printf("Parsed %d comparisons from benchstat\n", len(comparisons))
+
+	if *flaggedFile != "" {
+		if err := os.WriteFile(*flaggedFile, []byte(flaggedRows(comparisons)), 0o600); err != nil {
+			log.Fatalf("Failed to write flagged rows: %v", err)
+		}
+	}
 
 	// Generate report
 	report := generateReport(comparisons, *threshold, *alpha, *baselineRef, *baselineSHA, *currentRef, *currentSHA)
@@ -356,6 +363,37 @@ func headerMetric(line string) string {
 	}
 
 	return fields[0]
+}
+
+// procsSuffixRe matches the -GOMAXPROCS suffix go test adds to every benchmark name.
+var procsSuffixRe = regexp.MustCompile(`-\d+$`)
+
+// flaggedRows lists the sec/op rows the report flags as regressed or improved, one a
+// line: the name as benchstat prints it, a tab, and the row's benchPattern.
+func flaggedRows(comparisons []comparison) string {
+	var sb strings.Builder
+
+	for _, c := range comparisons {
+		if c.Metric == secOpUnit && (c.Degraded || c.Improved) {
+			sb.WriteString(c.Name + "\t" + benchPattern(c.Name) + "\n")
+		}
+	}
+
+	return sb.String()
+}
+
+// benchPattern turns a benchstat row name such as "Foo/size=1.5-4" into the -test.bench
+// pattern "^BenchmarkFoo$/^size=1\.5$". go test matches each level of a name on its own,
+// so each level is quoted and anchored by itself.
+func benchPattern(name string) string {
+	levels := strings.Split(procsSuffixRe.ReplaceAllString(name, ""), "/")
+	levels[0] = "Benchmark" + levels[0]
+
+	for i, level := range levels {
+		levels[i] = "^" + regexp.QuoteMeta(level) + "$"
+	}
+
+	return strings.Join(levels, "/")
 }
 
 func formatName(name string) string {
