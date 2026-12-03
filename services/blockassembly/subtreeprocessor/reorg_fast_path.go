@@ -172,7 +172,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	preparedWinners, preparedConflicting, usePrepared := stp.takePreparedForkSet(moveForwardBlocks)
+	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes := stp.takePreparedForkSet(moveForwardBlocks)
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -180,6 +180,8 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	for _, block := range moveForwardBlocks {
 		setBytes += block.TransactionCount * fastPathSetBytesPerHash
 	}
+	// A canceled prepare can remain allocated until GC, even after its builder has ended.
+	setBytes += cancelledSetBytes
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install.

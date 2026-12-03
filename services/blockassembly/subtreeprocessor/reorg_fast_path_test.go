@@ -956,6 +956,51 @@ func TestReorgFastPath_MemoryGateChargesAPreparedSetToo(t *testing.T) {
 	require.Equal(t, []string{"memory"}, rec.reasons, "prepared, the set is charged all the same")
 }
 
+// A canceled build can leave its partial set allocated until GC, so a replacement build must
+// reserve room for that set as well as the new winners set.
+func TestReorgFastPath_MemoryGateChargesCancelledPrepare(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unfinished bool
+	}{
+		{"canceled while unfinished", true},
+		{"cancellation finished just before taking", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newReorgScenario(t, smallScenarioConfig())
+			sc.prepareForwardSet(t, len(sc.forward))
+			e := forkEntries(sc.stp)[0]
+
+			if tc.unfinished {
+				// Hold the entry unfinished until the reorg cancels it. Its set remains allocated.
+				e.done = make(chan struct{})
+				var once sync.Once
+				e.cancel = func() { once.Do(func() { close(e.done) }) }
+			} else {
+				e.err = errors.NewProcessingError("canceled build")
+			}
+
+			live := uint64(1 << 20)
+			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+			base := live + sc.lost.TransactionCount*fastPathSetBytesPerHash +
+				2*nodeCount*fastPathBytesPerPending
+			for _, block := range sc.forward {
+				base += block.TransactionCount * fastPathSetBytesPerHash
+			}
+			limit := int64((base + e.txCount*fastPathSetBytesPerHash/2) / 3 * 4)
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return live, limit }
+			defer func() { reorgMemoryStats = old }()
+
+			var rec fastPathRun
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, []string{"memory"}, rec.reasons)
+			require.Empty(t, forkEntries(sc.stp))
+		})
+	}
+}
+
 // The differential harness still matches the slow path on prepared sets, over what the fast path's own
 // differential cases run.
 func TestReorgDifferential_FastPathWithPreparedSetsMatchesSlow(t *testing.T) {
