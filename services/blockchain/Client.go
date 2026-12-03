@@ -145,7 +145,13 @@ func NewClientWithAddress(ctx context.Context, logger ulogger.Logger, tSettings 
 				retries++
 				backoff := time.Duration(retries*retrySleep) * time.Millisecond
 				logger.Debugf("[Blockchain] failed to connect to blockchain service for '%s', retrying %d in %s: %v", source, retries, backoff, err)
-				time.Sleep(backoff)
+
+				// A caller with a deadline gets its answer by that deadline, whatever the backoff.
+				select {
+				case <-ctx.Done():
+					return nil, errors.NewServiceError("[Blockchain] gave up connecting to blockchain service for '%s' after %d attempts", source, retries, errors.Join(err, ctx.Err()))
+				case <-time.After(backoff):
+				}
 
 				continue
 			}
