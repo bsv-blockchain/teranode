@@ -543,7 +543,20 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			continue
 		}
 
-		creators = append(creators, &createItem{tx: item.tx, blockHeight: item.blockHeight, options: item.options})
+		// The child's copy of its parents' lane positions from what this attempt's spends answered,
+		// when the caller brought none: the bulk paths spend parents they never read. It goes on a
+		// copy of the options, so an item run again (spendAndCreateOne) builds its own from its own
+		// spends rather than finding this attempt's.
+		options := item.options
+		if s.laneShadow && !options.CreateOnly && options.ParentLanePositions == nil {
+			if parents := utxo.SpendLanePositions(item.tx, results[i].spends); parents != nil {
+				withParents := *options
+				withParents.ParentLanePositions = parents
+				options = &withParents
+			}
+		}
+
+		creators = append(creators, &createItem{tx: item.tx, blockHeight: item.blockHeight, options: options})
 		owners = append(owners, i)
 	}
 
