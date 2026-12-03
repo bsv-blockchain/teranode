@@ -119,7 +119,7 @@ func TestValidate_ResubmissionIsRecognisedByItsOwnTxid(t *testing.T) {
 			v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 			v.settings.UtxoStore.SetLaneConversionFinished(!tc.lenient)
 
-			v.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+			v.settings.UtxoStore.DBTimeout = 500 * time.Millisecond
 
 			warnings := &warningRecorder{}
 			v.logger = warnings

@@ -141,9 +141,6 @@ func (t *TxMetaCache) admitStrict(values [][]byte) error {
 	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
 }
 
-// readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
-// missing or invalid: such an entry can only have got in before strict input, and is an error, not
-// a miss.
 // checkedGetter is a byte backend whose read tells a present entry that does not decode from a miss.
 type checkedGetter interface {
 	GetChecked(hash chainhash.Hash) (*meta.Data, bool, error)
@@ -169,6 +166,9 @@ func (t *TxMetaCache) cacheGet(hash chainhash.Hash) (*meta.Data, bool, error) {
 	return data, ok, nil
 }
 
+// readStrict refuses, under strict lane input, a cached entry for hash whose own lane position is
+// missing or invalid: such an entry can only have got in before strict input, and is an error, not
+// a miss.
 func (t *TxMetaCache) readStrict(hash *chainhash.Hash, position uint64) error {
 	if !t.laneStrict || lane.Valid(position) {
 		return nil

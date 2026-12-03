@@ -17,7 +17,8 @@ import (
 const (
 	// StrictTxMetaReceived: a txmeta entry a consumer received from Kafka.
 	StrictTxMetaReceived = "txmeta_received"
-	// StrictTxMetaSent: a txmeta entry the validator would have published.
+	// StrictTxMetaSent: a txmeta entry the validator, or subtree validation's batched path, would
+	// have published.
 	StrictTxMetaSent = "txmeta_sent"
 	// StrictCacheAdmit: a value offered to the txmeta cache.
 	StrictCacheAdmit = "cache_admit"

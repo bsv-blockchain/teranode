@@ -432,6 +432,9 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			})
 
 			asked := 0
+
+			var window time.Duration
+
 			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
 				asked++
 
@@ -444,7 +447,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				// The real read, through the in-process client, against a store that never answers.
 				laneConversionFinished = realLaneConversionFinished
 				d.blockchainInProcess = true
-				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked}
+				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked, window: &window}
 			}
 
 			if tt.silentService {
@@ -457,6 +460,11 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 
 			store, err := d.GetUtxoStore(ctx, ulogger.TestLogger{}, appSettings)
 			require.Equal(t, tt.wantAsked, asked)
+
+			if tt.hang {
+				require.Positive(t, window, "the read has a deadline")
+				require.LessOrEqual(t, window, laneStrictReadWait, "no later than the start's wait")
+			}
 
 			if tt.silentService {
 				// Unbounded, the client gives up on its own after about 30 s.
@@ -807,10 +815,16 @@ var realLaneConversionFinished = laneConversionFinished
 type silentConversionStore struct {
 	blockchainstore.Store
 	asked *int
+	// window is how long the read had left before its deadline when it was asked; 0 for no deadline.
+	window *time.Duration
 }
 
 func (s *silentConversionStore) LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error) {
 	*s.asked++
+
+	if deadline, ok := ctx.Deadline(); ok {
+		*s.window = time.Until(deadline)
+	}
 
 	<-ctx.Done()
 

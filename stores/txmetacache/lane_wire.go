@@ -138,8 +138,8 @@ func AppendLaneCacheContent(dst, content []byte) ([]byte, error) {
 	return out, nil
 }
 
-// AppendStrictLaneCacheContent is AppendLaneCacheContent with the checks of CheckLaneContent, for
-// strict lane input, in one walk of the entry.
+// AppendStrictLaneCacheContent is AppendLaneCacheContent that also refuses an entry listing a parent
+// twice (meta.StrictLaneMetaBytesView), for strict lane input, in one walk of the entry.
 func AppendStrictLaneCacheContent(dst, content []byte) ([]byte, error) {
 	out, err := meta.AppendCacheFromStrictLaneMetaBytes(dst, content)
 	if err != nil {
