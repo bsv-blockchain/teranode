@@ -10,7 +10,9 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -161,19 +163,28 @@ func TestRetiredIndexHelpers_ReturnDatabaseErrors(t *testing.T) {
 	require.Contains(t, err.Error(), "could not drop idx_inserted_at index")
 }
 
-// heldWarnLogger holds the first warning of the reservation sweep until release is closed, so a
-// test can keep that background goroutine of the store inside a log call.
-type heldWarnLogger struct {
+// heldLogger holds the first log line whose format starts with prefix until release is closed, so
+// a test can keep a background goroutine of the store inside a log call.
+type heldLogger struct {
 	ulogger.TestLogger
+	prefix  string
 	held    chan struct{}
 	release chan struct{}
 	first   sync.Once
 }
 
-func (l *heldWarnLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+func newHeldLogger(prefix string) *heldLogger {
+	return &heldLogger{prefix: prefix, held: make(chan struct{}), release: make(chan struct{})}
+}
 
-func (l *heldWarnLogger) Warnf(format string, _ ...interface{}) {
-	if !strings.HasPrefix(format, "sweep stale block-id reservations") {
+func (l *heldLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+
+func (l *heldLogger) Infof(format string, _ ...interface{})  { l.hold(format) }
+func (l *heldLogger) Warnf(format string, _ ...interface{})  { l.hold(format) }
+func (l *heldLogger) Errorf(format string, _ ...interface{}) { l.hold(format) }
+
+func (l *heldLogger) hold(format string) {
+	if !strings.HasPrefix(format, l.prefix) {
 		return
 	}
 
@@ -183,48 +194,187 @@ func (l *heldWarnLogger) Warnf(format string, _ ...interface{}) {
 	})
 }
 
-// Close waits for the goroutines New started. One still running after Close logs through a logger
+// heldGoroutine is one background goroutine of a store, held in flight until release is called.
+type heldGoroutine struct {
+	store   *SQL
+	held    <-chan struct{}
+	release func()
+}
+
+func holdInLogger(s *SQL, logger *heldLogger) heldGoroutine {
+	return heldGoroutine{store: s, held: logger.held, release: func() { close(logger.release) }}
+}
+
+func openHeldStore(t *testing.T, logger ulogger.Logger, tSettings *settings.Settings, storeURL string) *SQL {
+	t.Helper()
+
+	u, err := url.Parse(storeURL)
+	require.NoError(t, err)
+
+	s, err := New(logger, u, tSettings)
+	require.NoError(t, err)
+
+	return s
+}
+
+// Close waits for each goroutine New started. One still running after Close logs through a logger
 // whose owner may be gone (a test's, under -race) or queries the database Close has closed.
 func TestClose_WaitsForTheBackgroundGoroutines(t *testing.T) {
-	oldInterval := reservationSweepInterval
-	reservationSweepInterval = 10 * time.Millisecond
+	oldSweep, oldRefresh := reservationSweepInterval, offChainRefreshInterval
+	reservationSweepInterval, offChainRefreshInterval = 10*time.Millisecond, 10*time.Millisecond
 
-	defer func() { reservationSweepInterval = oldInterval }()
+	t.Cleanup(func() { reservationSweepInterval, offChainRefreshInterval = oldSweep, oldRefresh })
 
-	storeURL, err := url.Parse("sqlitememory:///")
-	require.NoError(t, err)
+	sweep := func(t *testing.T) heldGoroutine {
+		logger := newHeldLogger("sweep stale block-id reservations")
+		s := openHeldStore(t, logger, test.CreateBaseTestSettings(t), "sqlitememory:///")
 
-	logger := &heldWarnLogger{held: make(chan struct{}), release: make(chan struct{})}
-
-	s, err := New(logger, storeURL, test.CreateBaseTestSettings(t))
-	require.NoError(t, err)
-
-	// Without its table the reservation sweep fails and warns, and the logger holds it there.
-	_, err = s.db.ExecContext(context.Background(), `DROP TABLE block_id_reservations`)
-	require.NoError(t, err)
-
-	select {
-	case <-logger.held:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the reservation sweep never warned")
-	}
-
-	closed := make(chan error, 1)
-
-	go func() { closed <- s.Close(context.Background()) }()
-
-	select {
-	case err := <-closed:
-		t.Fatalf("Close returned (%v) while the reservation sweep goroutine was still running", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	close(logger.release)
-
-	select {
-	case err := <-closed:
+		// Without its table the reservation sweep fails and warns, and the logger holds it there.
+		_, err := s.db.ExecContext(context.Background(), `DROP TABLE block_id_reservations`)
 		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close did not return once the sweep goroutine could finish")
+
+		return holdInLogger(s, logger)
+	}
+
+	cases := []struct {
+		name     string
+		start    func(t *testing.T) heldGoroutine
+		closeCtx func(t *testing.T) context.Context
+		waits    bool
+	}{
+		{name: "reservation sweep", start: sweep, waits: true},
+		{
+			name:  "off-chain refresh",
+			waits: true,
+			start: func(t *testing.T) heldGoroutine {
+				tSettings := test.CreateBaseTestSettings(t)
+				tSettings.BlockChain.UseInMemoryChainCheck = true
+				logger := newHeldLogger("background rebuildOffChainSet")
+				s := openHeldStore(t, logger, tSettings, "sqlitememory:///")
+				waitForStartupRebuild(t, s)
+
+				// Without the blocks table the refresh's rebuild fails and logs, and the logger holds it.
+				_, err := s.db.ExecContext(context.Background(), `ALTER TABLE blocks RENAME TO blocks_moved`)
+				require.NoError(t, err)
+
+				return holdInLogger(s, logger)
+			},
+		},
+		{
+			name:  "on_main_chain repair",
+			waits: true,
+			start: func(t *testing.T) heldGoroutine {
+				s := openHeldStore(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), "sqlitememory:///")
+				waitForStartupRebuild(t, s)
+
+				held, release := make(chan struct{}), make(chan struct{})
+
+				var once sync.Once
+
+				s.rebuildTxHook = func(context.Context, bool, int64) error {
+					once.Do(func() { close(held) })
+					<-release
+
+					return errors.NewStorageError("held repair attempt")
+				}
+				s.markOnMainChainDirty(false, 0, "test", errors.NewStorageError("injected"))
+
+				return heldGoroutine{store: s, held: held, release: func() { close(release) }}
+			},
+		},
+		{
+			name:  "startup rebuild",
+			waits: true,
+			start: func(t *testing.T) heldGoroutine {
+				tSettings := test.CreateBaseTestSettings(t)
+
+				const storeURL = "sqlite:///close_waits_for_startup"
+
+				// A previous process left no row on the main chain, so the next start logs from its
+				// startup goroutine that it rebuilds the whole column.
+				previous := openHeldStore(t, ulogger.TestLogger{}, tSettings, storeURL)
+				waitForStartupRebuild(t, previous)
+
+				_, err := previous.db.ExecContext(context.Background(), `UPDATE blocks SET on_main_chain = false`)
+				require.NoError(t, err)
+				require.NoError(t, previous.Close(context.Background()))
+
+				logger := newHeldLogger("startup: on_main_chain appears unpopulated")
+
+				return holdInLogger(openHeldStore(t, logger, tSettings, storeURL), logger)
+			},
+		},
+		{
+			name:  "reservation sweep, context cancelled before Close",
+			start: sweep,
+			waits: true,
+			closeCtx: func(*testing.T) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return ctx
+			},
+		},
+		{
+			name:  "reservation sweep, Close deadline passes",
+			start: sweep,
+			waits: false,
+			closeCtx: func(t *testing.T) context.Context {
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				t.Cleanup(cancel)
+
+				return ctx
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := tc.start(t)
+
+			select {
+			case <-g.held:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the background goroutine was never held")
+			}
+
+			closeCtx := context.Background()
+			if tc.closeCtx != nil {
+				closeCtx = tc.closeCtx(t)
+			}
+
+			closed := make(chan error, 1)
+
+			go func() { closed <- g.store.Close(closeCtx) }()
+
+			if !tc.waits {
+				// Past its deadline Close closes the database and returns, the goroutine still held.
+				select {
+				case err := <-closed:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("Close did not return at its deadline")
+				}
+
+				g.release()
+
+				return
+			}
+
+			select {
+			case err := <-closed:
+				t.Fatalf("Close returned (%v) while the held goroutine was still running", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			g.release()
+
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close did not return once the held goroutine could finish")
+			}
+		})
 	}
 }
