@@ -210,6 +210,46 @@ func TestGetBlockSubtrees(t *testing.T) {
 		assert.Equal(t, "INVALID_ARGUMENT (1): invalid limit format -> UNKNOWN (0): strconv.Atoi: parsing \"invalid\": invalid syntax", echoErr.Message)
 	})
 
+	// The page is sized from the block's subtrees, never from the requested limit or offset.
+	t.Run("Oversized limit and offset are clamped to the block", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			limit     string
+			offset    string
+			wantLimit int
+			wantRows  int
+		}{
+			{name: "limit far above the cap", limit: "1000000000", offset: "0", wantLimit: 100, wantRows: len(testBlock.Subtrees)},
+			{name: "offset past the last subtree", limit: "100", offset: "1000000000", wantLimit: 100, wantRows: 0},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				httpServer, mockRepo, echoContext, responseRecorder := GetMockHTTP(t, nil)
+
+				mockRepo.On("GetBlockByHash", mock.Anything, mock.Anything).Return(testBlock, nil)
+				mockRepo.On("GetSubtreeHead", mock.Anything, mock.Anything).Return(testSubtree, 4, nil)
+
+				echoContext.SetPath("/block/subtrees/:hash")
+				echoContext.SetParamNames("hash")
+				echoContext.SetParamValues("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+				echoContext.QueryParams().Set("limit", tt.limit)
+				echoContext.QueryParams().Set("offset", tt.offset)
+
+				require.NoError(t, httpServer.GetBlockSubtrees(JSON)(echoContext))
+				require.Equal(t, http.StatusOK, responseRecorder.Code)
+
+				var response ExtendedResponse
+				require.NoError(t, json.Unmarshal(responseRecorder.Body.Bytes(), &response))
+				require.Equal(t, tt.wantLimit, response.Pagination.Limit)
+
+				rows, ok := response.Data.([]interface{})
+				require.True(t, ok || response.Data == nil, "unexpected data type %T", response.Data)
+				require.Len(t, rows, tt.wantRows)
+			})
+		}
+	})
+
 	t.Run("Invalid read mode", func(t *testing.T) {
 		httpServer, mockRepo, echoContext, _ := GetMockHTTP(t, nil)
 
