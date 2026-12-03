@@ -63,6 +63,11 @@ func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Has
 		f.beforeClear()
 	}
 
+	// As a SQL clear does, give up on a context already done.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	time.Sleep(f.clearDelay)
 
 	if err := decide(ctx, f.state); err != nil {
