@@ -4247,6 +4247,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#24-lane-positions-at-utxostore_lanemigrationshadow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Lane positions at utxostore_laneMigration=shadow
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -7026,6 +7037,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#24-lane-positions-at-utxostore_lanemigrationshadow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Lane positions at utxostore_laneMigration=shadow
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -7225,6 +7247,7 @@
 <li><a href="#21-command-initialization">2.1 Command Initialization</a></li>
 <li><a href="#22-processing-headers">2.2 Processing Headers</a></li>
 <li><a href="#23-processing-utxos">2.3 Processing UTXOs</a></li>
+<li><a href="#24-lane-positions-at-utxostore_lanemigrationshadow">2.4 Lane positions at <code>utxostore_laneMigration=shadow</code></a></li>
 </ul>
 </li>
 <li><a href="#3-data-model">Data Model</a></li>
@@ -7293,6 +7316,45 @@
 </ul>
 </li>
 </ol>
+<h3 id="24-lane-positions-at-utxostore_lanemigrationshadow">2.4 Lane positions at <code>utxostore_laneMigration=shadow</code><a class="headerlink" href="#24-lane-positions-at-utxostore_lanemigrationshadow" title="Permanent link">&para;</a></h3>
+<p>At <code>off</code> the seeder writes no lane positions. At <code>shadow</code> it also:</p>
+<ol>
+<li>Reads the UTXO file once more to count its records by block height. A
+   snapshot is sorted by transaction ID, so this lets each block's records
+   take one run of positions.</li>
+<li>Takes one grant of positions from the blockchain store, sized to the
+   file's record count, and records it under the snapshot's tip hash. A
+   re-run of the same snapshot reuses it, so each record gets the same
+   position again. The grant is handed out at height 0 under the holder
+   <code>seeder@&lt;host&gt;</code>, which the blockchain service refuses to any other
+   process. Block assembly's restart leaves such a grant out of its cap
+   grants, so it never sets where the restart window starts. Its records
+   count as capped while their lane holds no other grant, or once the lane's
+   cap grant is above them.</li>
+<li>Gives each record the next position of its height; coinbases take the
+   positions after every height.</li>
+<li>After the import and the header pass, and before the BlockAssembler
+   checkpoint, writes one seeded lane map row for each block that has a record
+   other than its coinbase in the snapshot. The row covers exactly those
+   records, so it leaves out the block's fully spent transactions, and a block
+   with no such record gets no row.</li>
+</ol>
+<p>Taking a new grant needs a blockchain database that has never handed out a
+lane position. A re-run of the same snapshot reuses its recorded grant, and
+one that follows an attempt stopped before it recorded its grant may take a
+new one while every earlier grant is at height 0, where seeds record theirs, and
+no other snapshot's seed has opened a lease since. A seed
+at <code>shadow</code> also refuses a named pipe as its snapshot, because it reads the
+file more than once, and a snapshot whose tip height is above 2^24. A
+compressed set is decompressed again on each of those reads.
+A plain re-run that finishes an imported seed's rows keeps a BlockAssembler
+checkpoint already above the snapshot's tip. It refuses unless the seeder's
+imported-tip record names the snapshot's tip, and unless the UTXO store holds
+at least one of the snapshot's first 16 records, each it holds at this seed's
+position. At <code>shadow</code> a plain re-run of a completed seed, a done one included,
+reads the snapshot's first records from the UTXO store, so the UTXO store must
+be up; at <code>off</code> such a re-run never opens it. On utxoset, run <code>teranode-cli prepare-lane-schema</code>
+first.</p>
 <h2 id="3-data-model">3. Data Model<a class="headerlink" href="#3-data-model" title="Permanent link">&para;</a></h2>
 <p>The Seeder works with the following key data structures:</p>
 <ol>
@@ -7445,9 +7507,12 @@ mandatory; a missing sidecar always falls back to a warning.</p>
 <li><code>seeder_externalStoreFsyncMode</code>: fsync mode for a <code>file://</code> external store whose
   URL does not set <code>fsyncMode</code> (default: <code>data</code>). See <code>cmd/seeder/README.md</code> for
   the durability trade-off of <code>none</code>.</li>
-<li><code>skipStore</code>: Boolean flag to skip storing UTXOs (for testing purposes).</li>
+<li><code>skipStore</code>: Boolean flag to skip storing UTXOs (for testing purposes); refused at
+  <code>utxostore_laneMigration=shadow</code>.</li>
+<li><code>utxostore_laneMigration</code>: At <code>shadow</code> the seeder writes lane positions and rows
+  (see 2.4); <code>rows</code> and <code>lanes</code> are refused.</li>
 </ul>
-<p><code>cmd/seeder/README.md</code> has the same settings with more detail.</p>
+<p><code>cmd/seeder/README.md</code> has the worker-count and external-store settings with more detail. Lane migration is in section 2.4.</p>
 <h2 id="8-known-limitations">8. Known Limitations<a class="headerlink" href="#8-known-limitations" title="Permanent link">&para;</a></h2>
 <h3 id="missing-miner-information-in-v1-format">Missing Miner Information in V1 Format<a class="headerlink" href="#missing-miner-information-in-v1-format" title="Permanent link">&para;</a></h3>
 <p><strong>Current Behavior (V1 format - U-H-1.0):</strong></p>
