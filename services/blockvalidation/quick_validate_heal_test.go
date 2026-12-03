@@ -288,15 +288,20 @@ func (h *preBindHarness) cutQuickValidation(f interruptedBlock, cut interruption
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
-	store := h.bv.utxoStore
-	h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
-
-	defer func() { h.bv.utxoStore = store }()
-
 	h.bv.settings.BlockValidation.SubtreeBatchPrefetchDepth = 0
 
-	_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
-	require.Error(h.t, err, "precondition: the cut must stop the run")
+	if cut == notCut {
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		require.NoError(h.t, err, "precondition: the run finishes")
+	} else {
+		store := h.bv.utxoStore
+		h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
+
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		h.bv.utxoStore = store
+
+		require.Error(h.t, err, "precondition: the cut must stop the run")
+	}
 
 	root := f.block.Subtrees[0]
 
@@ -312,6 +317,9 @@ type interruptionCut struct {
 	firstWave int
 	spends    int
 }
+
+// notCut is a run that finishes: quick validation writes every record it does not skip.
+var notCut = interruptionCut{name: "not cut", firstWave: -1}
 
 var interruptionCuts = []interruptionCut{
 	{name: "cut after zero creates", firstWave: 0},
@@ -752,6 +760,30 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 
 		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
 		h.requireEveryRecordTagged(f)
+	})
+
+	// The race that stalled a mainnet node: quick validation finishes without the record it skips,
+	// and another route stores the block first, so setMined fails on that record.
+	t.Run("a finished run's skipped record is written by the heal", func(t *testing.T) {
+		h := newPreBindHarness(t, nil)
+		h.useCheckpointAbove()
+		h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+		f := h.interruptedBlockBuilt(-1, true)
+		h.storedWithoutItsRecords(f, notCut)
+
+		unspendable := f.txs[7]
+		in := unspendable.Inputs[0]
+		spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
+		require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "precondition: the finished run spent the input")
+
+		err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+		require.Error(t, err, "precondition: setMined fails on the skipped record")
+
+		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
+		h.requireEveryRecordTagged(f)
+		require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the input keeps its spender")
 	})
 
 	// Quick validation spends an unspendable transaction's inputs after the batch's creates, so a cut
