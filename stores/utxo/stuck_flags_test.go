@@ -139,7 +139,10 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		wantReason  string
 		// wantWarnings are the result's warnings; each is counted once when the check clears or refuses.
 		wantWarnings []string
+		// wantPageLocked: a locked page is counted under record page.
+		wantPageLocked bool
 	}{
+		{name: "page locked: counted as a page's", store: &fakeStuckStore{state: &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{{Index: 0}, {Index: 1, Locked: true}}}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{1}, wantClears: 1, wantPageLocked: true},
 		{name: "mined: cleared", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
 		{name: "not mined: refused", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
 		{name: "the judge's own reason is the refusal", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotReady}, wantRefusal: StuckFlagNotReady, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotReady},
@@ -169,6 +172,7 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 			}
 
 			pageCreating := prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagCreating, "page", caller, tc.wantReason)
+			pageLocked := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeCleared, StuckFlagLocked, "page", caller, StuckFlagBasisBlockIDs)
 			notFound := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeRefused, "none", "master", caller, StuckFlagNotFound)
 			rawDataWarning := prometheusStuckWarning.WithLabelValues(StuckFlagMissingRawData, caller)
 
@@ -182,6 +186,10 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.wantRefusal, res.Refusal)
 			require.Equal(t, tc.wantWarnings, res.Warnings)
+
+			if tc.wantPageLocked {
+				require.InDelta(t, 1, testutil.ToFloat64(pageLocked), 0)
+			}
 
 			if tc.wantRefusal == StuckFlagNotFound {
 				require.InDelta(t, 1, testutil.ToFloat64(notFound), 0, "a missing master counts once under flag none")

@@ -349,9 +349,11 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	h.createTagged(seeded, 0)
 	require.NoError(t, h.utxo.SetLocked(h.ctx, []chainhash.Hash{*seeded.TxIDChainHash()}, true))
 
+	seededTx, clearIt := seeded.TxID(), false
+
 	out.Reset()
-	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, []chainhash.Hash{*seeded.TxIDChainHash()}, false, &out))
-	require.Contains(t, out.String(), "1 cleared")
+	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &seededTx, block: &noTx, checkOnly: &clearIt}, chain, h.utxo, openSubtrees, &out))
+	require.Contains(t, out.String(), "1 transaction(s): 1 cleared")
 
 	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
 

@@ -587,6 +587,13 @@ func TestClearStuckFlags(t *testing.T) {
 				meta, err := f.store.Get(f.ctx, &singleHash, fields.Locked)
 				require.NoError(t, err)
 				require.True(t, meta.Locked)
+
+				// At a mined position the same judgement clears it.
+				require.NoError(t, f.client.PutBins(nil, masterKey, aerospike.NewBin(fields.LanePosition.String(), 1001)))
+
+				res, err = utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.RowJudge{Rows: stuckRows{lane.FromSigned(1001): true}}, singleHash, utxo.StuckFlagOptions{Caller: "test"})
+				require.NoError(t, err)
+				require.Equal(t, []uint32{0}, indexes(res.Cleared))
 			},
 		},
 		{
