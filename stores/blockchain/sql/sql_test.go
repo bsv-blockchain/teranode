@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
@@ -375,6 +376,93 @@ func TestClose_WaitsForTheBackgroundGoroutines(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("Close did not return once the held goroutine could finish")
 			}
+		})
+	}
+}
+
+// A Close during a refresh or sweep tick cancels the tick's query, so Close does not wait out the
+// tick's 30 s timeout. Another session's table lock holds the query in flight. PostgreSQL only:
+// SQLite fails a query on a locked table at once instead of waiting on it.
+func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping PostgreSQL tests in short mode")
+	}
+
+	oldSweep, oldRefresh := reservationSweepInterval, offChainRefreshInterval
+
+	t.Cleanup(func() { reservationSweepInterval, offChainRefreshInterval = oldSweep, oldRefresh })
+
+	cases := []struct {
+		name     string
+		sweep    time.Duration
+		refresh  time.Duration
+		inMemory bool
+		lock     string
+	}{
+		{name: "reservation sweep", sweep: 10 * time.Millisecond, refresh: time.Hour, lock: "block_id_reservations"},
+		{name: "off-chain refresh", sweep: time.Hour, refresh: 10 * time.Millisecond, inMemory: true, lock: "blocks"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			connStr, teardown, err := postgres.SetupTestPostgresContainer()
+			if err != nil {
+				t.Skipf("PostgreSQL container not available: %v", err)
+			}
+
+			t.Cleanup(func() { _ = teardown() })
+
+			storeURL, err := url.Parse(connStr)
+			require.NoError(t, err)
+
+			reservationSweepInterval, offChainRefreshInterval = tc.sweep, tc.refresh
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockChain.UseInMemoryChainCheck = tc.inMemory
+
+			s, err := New(ulogger.TestLogger{}, storeURL, tSettings)
+			require.NoError(t, err)
+
+			waitForStartupRebuild(t, s)
+
+			ctx := context.Background()
+
+			holder, err := s.db.Conn(ctx)
+			require.NoError(t, err)
+
+			t.Cleanup(func() {
+				_, _ = holder.ExecContext(ctx, "ROLLBACK")
+				_ = holder.Close()
+			})
+
+			_, err = holder.ExecContext(ctx, "BEGIN")
+			require.NoError(t, err)
+			_, err = holder.ExecContext(ctx, "LOCK TABLE "+tc.lock+" IN ACCESS EXCLUSIVE MODE")
+			require.NoError(t, err)
+
+			waiting := func() int {
+				var n int
+
+				require.NoError(t, holder.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database() AND pid <> pg_backend_pid()`).Scan(&n))
+
+				return n
+			}
+
+			require.Eventually(t, func() bool { return waiting() > 0 }, 10*time.Second, 10*time.Millisecond, "the tick's query never waited on the lock")
+
+			closed := make(chan error, 1)
+
+			go func() { closed <- s.Close(ctx) }()
+
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close waited on the tick's query instead of cancelling it")
+			}
+
+			// The client gives up on cancel at once; the server drops the waiting query just after.
+			require.Eventually(t, func() bool { return waiting() == 0 }, 5*time.Second, 10*time.Millisecond, "the tick's query is still waiting on the lock after Close returned")
 		})
 	}
 }
