@@ -571,6 +571,13 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 		}
 	}
 
+	// A check that ran past its bound asks for no retry, even if its last clear went through.
+	if retry && ctx.Err() != nil {
+		logger.Warnf("[StuckFlags] the check of the parents a spend was refused on ran past its bound (%s): %v", c.Caller, ctx.Err())
+
+		return false
+	}
+
 	return retry
 }
 
@@ -617,9 +624,7 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 		r.lastSweep = now
 	}
 
-	// The sweep above has removed every entry as old as the window, since none is older than the
-	// last sweep.
-	if _, ok := r.checked[parent]; ok {
+	if at, ok := r.checked[parent]; ok && now.Sub(at) < r.window {
 		return false
 	}
 

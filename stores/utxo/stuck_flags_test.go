@@ -25,6 +25,8 @@ type fakeStuckStore struct {
 	afterRead func()
 	// waitForDone makes a read wait until its context is done, as a read blocked on a lock does.
 	waitForDone bool
+	// clearDelay is how long a clear takes, whatever its context says, as an Aerospike write does.
+	clearDelay time.Duration
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (*StuckFlagState, error) {
@@ -47,6 +49,8 @@ func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Has
 	if f.readErr != nil {
 		return nil, nil, f.readErr
 	}
+
+	time.Sleep(f.clearDelay)
 
 	if err := decide(ctx, f.state); err != nil {
 		return f.state, nil, err
@@ -382,6 +386,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
 		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
 		{name: "shadow, a read that outlasts the check's bound: stopped, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), waitForDone: true}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWarnings: 1},
+		{name: "lanes, a clear that ends past the check's bound: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), clearDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantClears: 1, wantWarnings: 1},
 		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
@@ -489,6 +494,15 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	now = now.Add(31 * time.Second)
 	require.True(t, recent.claim(a), "a again after another window")
 	require.NotContains(t, recent.checked, b, "b's old entry is swept")
+
+	// A parent claimed after a sweep expires on its own age, not at the next sweep.
+	c, d := chainhash.Hash{0xc}, chainhash.Hash{0xd}
+	now = now.Add(time.Second)
+	require.True(t, recent.claim(c), "c, a second after the last sweep")
+	now = now.Add(29 * time.Second)
+	require.True(t, recent.claim(d), "d, whose claim sweeps but keeps c")
+	now = now.Add(time.Second)
+	require.True(t, recent.claim(c), "c once its own window has passed, before the next sweep")
 
 	var none *RecentStuckFlagChecks
 	require.True(t, none.claim(a))
