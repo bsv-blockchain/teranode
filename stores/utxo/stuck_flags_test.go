@@ -294,3 +294,132 @@ func TestStuckFlagStateWarnings(t *testing.T) {
 	require.Equal(t, "master", state.Records[0].Kind())
 	require.Equal(t, "page", state.Records[1].Kind())
 }
+
+// TestRefusedSpendParents pins which refused spends name a parent to check: only a spend whose own
+// code is TX_LOCKED or TX_CREATING, each parent once, though the stores join later spends' errors
+// into the first one's chain.
+func TestRefusedSpendParents(t *testing.T) {
+	p1, p2, p3 := chainhash.Hash{0x01}, chainhash.Hash{0x02}, chainhash.Hash{0x03}
+	creating := errors.NewTxCreatingError("creating")
+	locked := errors.NewTxLockedError("locked")
+
+	spends := []*Spend{
+		{TxID: &p1, Vout: 0, Err: creating},
+		{TxID: &p1, Vout: 1, Err: creating},
+		{TxID: &p2, Err: locked},
+		{TxID: &p3, Err: errors.NewTxConflictingError("conflicting", creating)},
+		{TxID: &p3, Err: context.Canceled},
+		{TxID: &p3},
+		{TxID: nil, Err: creating},
+		nil,
+	}
+
+	require.Equal(t, []chainhash.Hash{p1, p2}, RefusedSpendParents(spends))
+	require.Empty(t, RefusedSpendParents(nil))
+}
+
+// warnCounter is the logger RefusedSpendCheck.Check reports a failed check to.
+type warnCounter struct{ warnings int }
+
+func (w *warnCounter) Warnf(string, ...interface{}) { w.warnings++ }
+
+// TestRefusedSpendCheck pins what a refused spend's check does at each utxostore_laneMigration step:
+// nothing is read at off, shadow and rows read and count would_clear without writing, and only
+// lanes clears and asks for the retry, and only when every parent was cleared.
+func TestRefusedSpendCheck(t *testing.T) {
+	ctx := context.Background()
+	parent := chainhash.Hash{0x52}
+
+	stuck := func() *StuckFlagState {
+		return &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}
+	}
+
+	cases := []struct {
+		name      string
+		step      settings.LaneMigration
+		store     *fakeStuckStore
+		noClearer bool
+		judge     StuckFlagJudge
+		parents   []chainhash.Hash
+		wantRetry bool
+		wantReads int
+		// wantClears counts the store clears that got past the decision.
+		wantClears     int
+		wantWarnings   int
+		wantWouldClear float64
+	}{
+		{name: "off reads nothing", step: settings.LaneMigrationOff, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
+		{name: "an unknown step reads nothing", step: "", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
+		{name: "shadow checks only", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1},
+		{name: "rows checks only", step: settings.LaneMigrationRows, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1},
+		{name: "lanes clears and retries", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1},
+		{name: "lanes with nothing stuck any more retries", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1},
+		{name: "lanes, not mined: no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, parents: []chainhash.Hash{parent}},
+		{name: "lanes, one of two parents refused: no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: &turningJudge{}, parents: []chainhash.Hash{parent, {0x53}}, wantClears: 1},
+		{name: "lanes, a failed check: no retry, warned", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
+		{name: "lanes, no judge: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}},
+		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
+		{name: "lanes, a store that cannot clear: nothing read", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initStuckFlagMetrics()
+
+			caller := "refused_" + tc.name
+			wouldClear := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeWouldClear, StuckFlagCreating, "master", caller, StuckFlagCheckOnly)
+
+			check := RefusedSpendCheck{Store: tc.store, Step: tc.step, Judge: tc.judge, Caller: caller}
+			if tc.noClearer {
+				check.Store = struct{ Store }{}
+			}
+
+			logger := &warnCounter{}
+
+			require.Equal(t, tc.wantRetry, check.Check(ctx, logger, tc.parents))
+			require.Equal(t, tc.wantWarnings, logger.warnings)
+			require.Equal(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear))
+
+			if tc.store != nil {
+				require.Equal(t, tc.wantReads, tc.store.reads, "check-only reads")
+				require.Equal(t, tc.wantClears, tc.store.clears, "clears past the decision")
+			}
+		})
+	}
+}
+
+// TestNewRefusedSpendCheck pins the judge each utxostore_laneMigration step gets: none at off, the
+// block-ID judge at shadow (none without a blockchain client), the rows judge at rows and lanes.
+func TestNewRefusedSpendCheck(t *testing.T) {
+	chain := &fakeChainChecker{}
+	rows := fakeRows{}
+
+	cases := []struct {
+		name       string
+		step       settings.LaneMigration
+		chain      ChainChecker
+		wantJudge  StuckFlagJudge
+		wantActive bool
+		wantClears bool
+	}{
+		{name: "off", step: settings.LaneMigrationOff, chain: chain},
+		{name: "unknown", step: "on", chain: chain},
+		{name: "shadow", step: settings.LaneMigrationShadow, chain: chain, wantJudge: BlockIDJudge{Chain: chain}, wantActive: true},
+		{name: "shadow without a chain", step: settings.LaneMigrationShadow, wantActive: true},
+		{name: "rows", step: settings.LaneMigrationRows, chain: chain, wantJudge: RowJudge{Rows: rows}, wantActive: true},
+		{name: "lanes", step: settings.LaneMigrationLanes, wantJudge: RowJudge{Rows: rows}, wantActive: true, wantClears: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStuckStore{}
+			check := NewRefusedSpendCheck(store, tc.step, tc.chain, rows, "validator")
+
+			require.Equal(t, tc.wantJudge, check.Judge)
+			require.Equal(t, tc.wantActive, check.Active())
+			require.Equal(t, tc.wantClears, check.Clears())
+			require.Equal(t, "validator", check.Caller)
+			require.Same(t, store, check.Store)
+		})
+	}
+}

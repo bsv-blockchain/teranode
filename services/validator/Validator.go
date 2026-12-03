@@ -382,6 +382,10 @@ type Validator struct {
 	// inBlockShedRecoveryDelay overrides inBlockShedRecoveryDelay for tests; zero means the default.
 	shedRecovery             shedRecovery
 	inBlockShedRecoveryDelay time.Duration
+
+	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
+	// step, so a test can judge at rows and lanes without a lane index.
+	stuckFlagJudge utxo.StuckFlagJudge
 }
 
 // mtpLoadWindow is a half-open height range [From, To) that an in-flight
@@ -860,8 +864,12 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 
 	// Loop runs maxRetries+1 times: 1 initial attempt + maxRetries retries.
 	// e.g. maxRetries=3 → attempts 0,1,2,3 → 1 initial + 3 retries with 10/20/40ms backoff.
+	// refusedSpends is what the last attempt's spend returned when the store refused it.
+	var refusedSpends []*utxo.Spend
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+		refusedSpends = nil
+		txMetaData, err = v.validateInternalSpends(ctx, tx, blockHeight, validationOptions, &refusedSpends)
 
 		// If no error, or the error is neither TX_LOCKED nor TX_CREATING, break immediately (don't retry)
 		locked := errors.Is(err, errors.ErrTxLocked)
@@ -885,6 +893,14 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 		if attempt >= maxRetries {
 			prometheusValidatorParentCommitExhausted.WithLabelValues(condition).Inc()
 			ctxLogger.Warnf("[ValidateWithOptions] %s for tx %s after %d retries, giving up: %v", condition, tx.TxID(), attempt, err)
+
+			// Only now, so the normal race with a parent still committing never pays for a check: a
+			// flag left by a failed unlock or a killed create, on a parent mined on the main chain,
+			// is checked here (lanes design, "Stuck locked and creating flags"). At lanes a clear
+			// earns the spend one more try.
+			if v.refusedSpendCheck(validationOptions).Check(ctx, ctxLogger, utxo.RefusedSpendParents(refusedSpends)) {
+				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+			}
 
 			break
 		}
@@ -1103,9 +1119,15 @@ func (v *Validator) publishRejectedTx(ctx context.Context, ctxLogger ulogger.Log
 // Returns:
 //   - *meta.Data: Transaction metadata if validation succeeds, includes fee calculations
 //   - error: Detailed validation error with specific reason if validation fails
+func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options) (*meta.Data, error) {
+	return v.validateInternalSpends(ctx, tx, blockHeight, validationOptions, nil)
+}
+
+// validateInternalSpends is validateInternal, and when the store refuses the spend, refused (if not
+// nil) receives the spends it returned, so ValidateWithOptions can name the refused parents.
 //
 //gocognit:ignore
-func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options) (txMetaData *meta.Data, err error) {
+func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options, refused *[]*utxo.Spend) (txMetaData *meta.Data, err error) {
 	// this caches the tx hash in the object for the duration of all operations. It's immutable, so not a problem
 	tx.SetTxHash(tx.TxIDChainHash())
 	txID := tx.TxIDChainHash().String()
@@ -1311,6 +1333,10 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	// operation; the store reverses the spends if the create fails (except on
 	// ErrTxExists, which leaves the spends in place and is handled below)
 	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes); err != nil {
+		if refused != nil {
+			*refused = spentUtxos
+		}
+
 		if errors.Is(err, errors.ErrTxExists) {
 			// create phase: the tx already exists in the store
 			prometheusValidatorExistingTx.Inc()
@@ -2507,6 +2533,27 @@ func createCaller(validationOptions *Options) utxo.Caller {
 	}
 
 	return utxo.CallerValidator
+}
+
+// refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
+// labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
+// does).
+func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSpendCheck {
+	if v.settings == nil {
+		return utxo.RefusedSpendCheck{}
+	}
+
+	var chain utxo.ChainChecker
+	if v.blockchainClient != nil {
+		chain = v.blockchainClient
+	}
+
+	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, chain, lanereader.Current(), createCaller(validationOptions).String())
+	if v.stuckFlagJudge != nil && check.Active() {
+		check.Judge = v.stuckFlagJudge
+	}
+
+	return check
 }
 
 // CreateInUtxoStore stores transaction metadata in the UTXO store without

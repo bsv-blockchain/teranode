@@ -153,7 +153,10 @@ teranode-cli clear-stuck-flags --tx <txid>
 
 Use `--block <hash>` for every transaction of a block. A refusal of
 `not_mined` is correct: an unmined transaction keeps its flags. See
-"Clear Stuck Flags" in the developer's CLI guide for the other reasons.
+"Clear Stuck Flags" in the developer's CLI guide for the other reasons. At
+`utxostore_laneMigration` `shadow`, a refused spend the command would have
+cleared is counted as `outcome="would_clear"` in
+`teranode_utxo_stuck_flags_total`.
 
 ## Grafana Shows No Data
 

@@ -11,6 +11,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
@@ -28,7 +30,9 @@ type spendRetrySpyStore struct {
 	// failuresLeft[txid] = how many times a spend-phase call should fail with failErr[txid]
 	failuresLeft map[chainhash.Hash]int
 	failErr      map[chainhash.Hash]error
-	spendCalls   atomic.Int64
+	// failSpends[txid] is returned beside failErr[txid], as a store returns the refused spends.
+	failSpends map[chainhash.Hash][]*utxo.Spend
+	spendCalls atomic.Int64
 }
 
 // SpendAndCreateMulti runs the list one transaction at a time through this store's
@@ -54,7 +58,7 @@ func (s *spendRetrySpyStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, bloc
 	defer s.mu.Unlock()
 	if n, ok := s.failuresLeft[h]; ok && n > 0 {
 		s.failuresLeft[h] = n - 1
-		return nil, nil, s.failErr[h]
+		return nil, s.failSpends[h], s.failErr[h]
 	}
 	return nil, nil, nil
 }
@@ -225,4 +229,161 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		// 3 first-attempt calls + 1 retry call = 4
 		require.Equal(t, int64(4), spy.spendCalls.Load())
 	})
+}
+
+// stuckSpyStore is the spy with a stuck-flag clear over one parent's state, counting what quick
+// validation's check does to it.
+type stuckSpyStore struct {
+	*spendRetrySpyStore
+	state   *utxo.StuckFlagState
+	touched int
+	reads   int
+	clears  int
+}
+
+func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
+	s.touched++
+	s.reads++
+
+	return s.state, nil
+}
+
+func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	s.touched++
+
+	if err := decide(ctx, s.state); err != nil {
+		return s.state, nil, err
+	}
+
+	s.clears++
+
+	return s.state, s.state.StuckRecords(), nil
+}
+
+// blockJudge answers every stuck-flag judgement with mined.
+type blockJudge bool
+
+func (j blockJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (bool, string, error) {
+	if j {
+		return true, "", nil
+	}
+
+	return false, utxo.StuckFlagNotMined, nil
+}
+
+func (j blockJudge) Basis() string { return utxo.StuckFlagBasisRows }
+
+// TestQuickValidateStuckFlagRetry pins the stuck-flag check at quick validation's three spend sites,
+// for a spend refused TX_CREATING: nothing at off, a check that writes nothing at shadow, and at
+// lanes a clear of a mined parent and one more try, which is the only one even if it fails again.
+func TestQuickValidateStuckFlagRetry(t *testing.T) {
+	sites := []struct {
+		name  string
+		apply func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error
+	}{
+		{name: "spendBatchWithRetry", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+			return u.spendBatchWithRetry(context.Background(), block, txs, false)
+		}},
+		{name: "applyOneByOne", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+			return u.applyOneByOne(context.Background(), block, txs, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
+		}},
+		{name: "applyList", apply: func(u *BlockValidation, block *model.Block, txs []*bt.Tx) error {
+			txids := make([]chainhash.Hash, len(txs))
+			for i, tx := range txs {
+				txids[i] = *tx.TxIDChainHash()
+			}
+
+			return u.applyList(context.Background(), block, txs, txids, make([]int, len(txs)), false, false, func(*bt.Tx, int) {})
+		}},
+	}
+
+	cases := []struct {
+		name  string
+		step  settings.LaneMigration
+		mined bool
+		// refusals is how many calls the store refuses before it accepts the spend.
+		refusals    int
+		wantErr     bool
+		wantTouched int
+		wantReads   int
+		wantClears  int
+	}{
+		{name: "off: no check", step: settings.LaneMigrationOff, mined: true, refusals: 1, wantErr: true},
+		{name: "shadow: check only", step: settings.LaneMigrationShadow, mined: true, refusals: 1, wantErr: true, wantTouched: 1, wantReads: 1},
+		{name: "lanes: cleared and retried", step: settings.LaneMigrationLanes, mined: true, refusals: 1, wantTouched: 1, wantClears: 1},
+		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusals: 1, wantErr: true, wantTouched: 1},
+		{name: "lanes: refused again after the clear, checked once", step: settings.LaneMigrationLanes, mined: true, refusals: 2, wantErr: true, wantTouched: 1, wantClears: 1},
+	}
+
+	for _, site := range sites {
+		for _, tc := range cases {
+			t.Run(site.name+"/"+tc.name, func(t *testing.T) {
+				spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}}
+				store := &stuckSpyStore{spendRetrySpyStore: spy}
+
+				u, block, txs := newSpendRetryHarness(t, spy)
+				u.utxoStore = store
+				u.settings.UtxoStore.LaneMigration = tc.step
+				u.stuckFlagJudge = blockJudge(tc.mined)
+
+				parent := chainhash.Hash{0x7a}
+				store.state = &utxo.StuckFlagState{TxHash: parent, Records: []utxo.StuckFlagRecord{{Index: 0, Creating: true}}}
+
+				refusal := errors.NewTxCreatingError("creating")
+				h := *txs[1].TxIDChainHash()
+				spy.failuresLeft[h] = tc.refusals
+				spy.failErr[h] = errors.NewUtxoError("failed to spend utxos", refusal)
+				spy.failSpends[h] = []*utxo.Spend{{TxID: &parent, Err: refusal}}
+
+				err := site.apply(u, block, txs)
+				if tc.wantErr {
+					require.ErrorIs(t, err, errors.ErrTxCreating)
+				} else {
+					require.NoError(t, err)
+				}
+
+				require.Equal(t, tc.wantTouched, store.touched, "stuck-flag store calls")
+				require.Equal(t, tc.wantReads, store.reads, "check-only reads")
+				require.Equal(t, tc.wantClears, store.clears, "clears")
+			})
+		}
+	}
+}
+
+// TestBlockRefusedSpendCheckJudge pins the judge block validation's check gets at each step: none at
+// off, the block-ID judge at shadow (none without a blockchain client), the rows judge at lanes.
+func TestBlockRefusedSpendCheckJudge(t *testing.T) {
+	cases := []struct {
+		name       string
+		noSettings bool
+		step       settings.LaneMigration
+		chain      blockchain.ClientI
+		wantBasis  string
+	}{
+		{name: "no settings", noSettings: true},
+		{name: "off", step: settings.LaneMigrationOff, chain: &blockchain.Mock{}},
+		{name: "shadow", step: settings.LaneMigrationShadow, chain: &blockchain.Mock{}, wantBasis: utxo.StuckFlagBasisBlockIDs},
+		{name: "shadow without a blockchain client", step: settings.LaneMigrationShadow},
+		{name: "lanes", step: settings.LaneMigrationLanes, wantBasis: utxo.StuckFlagBasisRows},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &BlockValidation{blockchainClient: tc.chain}
+			if !tc.noSettings {
+				u.settings = test.CreateBaseTestSettings(t)
+				u.settings.UtxoStore.LaneMigration = tc.step
+			}
+
+			check := u.refusedSpendCheck()
+			if tc.wantBasis == "" {
+				require.Nil(t, check.Judge)
+
+				return
+			}
+
+			require.Equal(t, tc.wantBasis, check.Judge.Basis())
+			require.Equal(t, utxo.CallerBlockValidation.String(), check.Caller)
+		})
+	}
 }

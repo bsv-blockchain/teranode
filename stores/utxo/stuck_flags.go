@@ -17,7 +17,8 @@ import (
 // transaction, and is the backstop when the path that normally clears one fails: the unlock after
 // block assembly takes a transaction, the end of a multi-record create, quick validation's unlock.
 // The lanes design drops the mined write at utxostore_laneMigration lanes, which this build refuses.
-// teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags; no spend path calls it yet.
+// teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags, and so does RefusedSpendCheck, which
+// the validator and block validation run on a spend the store refused for a stuck flag.
 //
 // The rule: clear only when the transaction is mined on the main chain and no process holds its
 // creation lock. Nothing is cleared before the transaction is mined, which is today's behaviour.
@@ -416,6 +417,123 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 			return result, err
 		}
 	}
+}
+
+// RefusedSpendParents returns the parents of the spends the store refused for a stuck flag
+// (TX_LOCKED or TX_CREATING), each once, in the order of the spends. It reads each spend's own
+// top-level code, as the validator's spendConflicts does, because the stores join the failed spends'
+// errors into the first one's chain, so errors.Is on one spend's error also matches the inputs after it.
+func RefusedSpendParents(spends []*Spend) []chainhash.Hash {
+	var (
+		parents []chainhash.Hash
+		seen    map[chainhash.Hash]struct{}
+	)
+
+	for _, s := range spends {
+		if s == nil || s.TxID == nil || s.Err == nil {
+			continue
+		}
+
+		var spendErr *errors.Error
+		if !errors.As(s.Err, &spendErr) {
+			continue
+		}
+
+		if code := spendErr.Code(); code != errors.ERR_TX_LOCKED && code != errors.ERR_TX_CREATING {
+			continue
+		}
+
+		if _, ok := seen[*s.TxID]; ok {
+			continue
+		}
+
+		if seen == nil {
+			seen = make(map[chainhash.Hash]struct{})
+		}
+
+		seen[*s.TxID] = struct{}{}
+		parents = append(parents, *s.TxID)
+	}
+
+	return parents
+}
+
+// RefusedSpendCheck runs the check-and-clear on the parents of a spend the store refused, for the
+// validator, block validation and subtree validation. What it does follows the
+// utxostore_laneMigration step:
+//   - off (or an unknown value): nothing, and nothing is read;
+//   - shadow and rows: a check-only run, counted would_clear, which writes nothing, because the
+//     mined write still runs and clears a mined transaction's flags itself;
+//   - lanes: a check that clears, after which the caller retries the spend once.
+type RefusedSpendCheck struct {
+	Store Store
+	Step  settings.LaneMigration
+	// Judge decides whether a parent is mined on the main chain; NewStuckFlagJudge gives the one for
+	// Step. A nil judge checks nothing.
+	Judge StuckFlagJudge
+	// Caller is the metric's caller label.
+	Caller string
+}
+
+// NewRefusedSpendCheck builds the check for step. At off (or an unknown value) it has no judge and
+// checks nothing. At shadow it judges from the block IDs through chain, and checks nothing when chain
+// is nil. At rows and lanes it judges from rows, the process's lane index.
+func NewRefusedSpendCheck(store Store, step settings.LaneMigration, chain ChainChecker, rows LaneRowLookup, caller string) RefusedSpendCheck {
+	check := RefusedSpendCheck{Store: store, Caller: caller}
+
+	if !step.Stamps() {
+		return check
+	}
+
+	check.Step = step
+
+	if step == settings.LaneMigrationShadow && chain == nil {
+		return check
+	}
+
+	check.Judge = NewStuckFlagJudge(step, chain, rows)
+
+	return check
+}
+
+// Clears reports whether the step clears flags (lanes), so a caller retries the spend after Check.
+func (c RefusedSpendCheck) Clears() bool { return c.Step == settings.LaneMigrationLanes }
+
+// Active reports whether the step runs a check at all: shadow, rows or lanes.
+func (c RefusedSpendCheck) Active() bool { return c.Step.Stamps() }
+
+// Check runs the check on each parent and reports whether the caller should retry the spend: only at
+// lanes, and only when every parent's check finished with nothing left stuck (cleared, or found
+// clear). A refusal, a failed check or a store with no clear makes it return false, and the caller
+// keeps the spend's own error. It logs what it could not do and never returns an error, so a check
+// never changes the verdict the spend already has.
+func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) bool {
+	if !c.Active() || c.Judge == nil || c.Store == nil || len(parents) == 0 {
+		return false
+	}
+
+	if _, ok := As[StuckFlagClearer](c.Store); !ok {
+		return false
+	}
+
+	retry := c.Clears()
+
+	for _, parent := range parents {
+		res, err := CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		if err != nil {
+			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)
+
+			retry = false
+
+			continue
+		}
+
+		if res.Refusal != "" {
+			retry = false
+		}
+	}
+
+	return retry
 }
 
 // Outcomes of teranode_utxo_stuck_flags_total.

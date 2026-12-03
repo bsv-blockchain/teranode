@@ -12,8 +12,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -157,6 +159,33 @@ func TestClearStuckFlags(t *testing.T) {
 
 				require.NoError(t, spend(t, f, 9, false), "the mempool spends page 2")
 				require.NoError(t, spend(t, f, 0, true), "a block spends the master")
+			},
+		},
+		{
+			// The callers' path on the same create: a spend refused CREATING names its parent, a check
+			// at shadow writes nothing, and at lanes the check clears and the spend goes through.
+			name: "a refused spend's parent checked by its caller",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 2, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				spends, err := f.store.Spend(f.ctx, stuckChild(t, f.parent, 9), spendHeight, utxo.IgnoreFlags{IgnoreLocked: true})
+				require.ErrorIs(t, err, errors.ErrTxCreating, "a block spend of page 2")
+
+				parents := utxo.RefusedSpendParents(spends)
+				require.Equal(t, []chainhash.Hash{f.hash}, parents)
+
+				check := utxo.RefusedSpendCheck{Store: f.store, Step: settings.LaneMigrationShadow, Judge: utxo.BlockIDJudge{Chain: f.chain}, Caller: "test"}
+				require.False(t, check.Check(f.ctx, ulogger.TestLogger{}, parents), "shadow never retries")
+
+				_, creating := flags(t, f, 2)
+				require.True(t, creating, "shadow writes nothing")
+
+				check.Step = settings.LaneMigrationLanes
+				require.True(t, check.Check(f.ctx, ulogger.TestLogger{}, parents))
+
+				require.NoError(t, spend(t, f, 9, true), "the block spends page 2 again")
+				require.NoError(t, spend(t, f, 0, false), "the mempool spends the master")
 			},
 		},
 		{

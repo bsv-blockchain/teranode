@@ -274,6 +274,10 @@ type BlockValidation struct {
 	// blockchainClient interfaces with the blockchain for operations
 	blockchainClient blockchain.ClientI
 
+	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
+	// step, so a test can judge at rows and lanes without a lane index.
+	stuckFlagJudge utxo.StuckFlagJudge
+
 	// subtreeStore provides persistent storage for block subtrees
 	subtreeStore blob.Store
 

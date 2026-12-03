@@ -174,7 +174,7 @@ If a third party service fails, you must restore its functionality. Once it is b
 
 ### A Spend Is Refused TX_LOCKED or TX_CREATING
 
-A transaction mined on the main chain whose outputs are refused with `TX_CREATING` (error 41) or `TX_LOCKED` (error 37) has a flag its create or its unlock failed to clear. Run `teranode-cli clear-stuck-flags --tx <txid> --check-only` in a Teranode pod, then again without `--check-only` to clear it, or `--block <hash>` for every transaction of a block. A refusal of `not_mined` is correct: an unmined transaction keeps its flags. See "Clear Stuck Flags" in the [developer's CLI guide](../../developersHowToTeranodeCLI.md) for the other reasons.
+A transaction mined on the main chain whose outputs are refused with `TX_CREATING` (error 41) or `TX_LOCKED` (error 37) has a flag its create or its unlock failed to clear. Run `teranode-cli clear-stuck-flags --tx <txid> --check-only` in a Teranode pod, then again without `--check-only` to clear it, or `--block <hash>` for every transaction of a block. A refusal of `not_mined` is correct: an unmined transaction keeps its flags. See "Clear Stuck Flags" in the [developer's CLI guide](../../developersHowToTeranodeCLI.md) for the other reasons. At `utxostore_laneMigration` `shadow`, a refused spend the command would have cleared is counted as `outcome="would_clear"` in `teranode_utxo_stuck_flags_total`.
 
 ------
 
