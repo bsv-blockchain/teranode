@@ -1,13 +1,19 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 4e88aab4b..69826a84f 100644
+index f6dbd8e09..f72b27cf3 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -311,7 +311,7 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
- 		// for, which is short because the reads stop with their context, so its partial set is
- 		// garbage before the rebuild starts and not a second set alive beside it.
+@@ -344,13 +344,13 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
+ 	case <-taken.done:
+ 	default:
+ 		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
+ 		// for, which is short because the reads stop with their context. Its partial set may
+ 		// remain allocated until GC, so the reorg gate charges the full set as a bound.
  		taken.cancel()
 -		<-taken.done
 +		_ = taken // mutant: the build is not waited for
  
- 		return nil, nil, false
+ 		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash
  	}
+ 
+ 	if taken.err != nil || stp.forkStale(taken) {
+ 		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash

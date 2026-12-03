@@ -1,13 +1,20 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index b541d1a47..c5cff7a5c 100644
+index f6dbd8e09..1fd195f9d 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -294,7 +294,7 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
+@@ -325,14 +325,13 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
+ 		if taken == nil && e.matches(blocks) {
+ 			taken = e
  			continue
  		}
  
+ 		// cancelled, its build ended, and its set charged: it can stay allocated until a GC
 -		e.cancel()
-+		_ = e // mutant: a set that is not taken keeps building
+-		<-e.done
++		_ = e // mutant: a set that is not taken keeps building and is not waited for
+ 
+ 		unmatched += e.txCount * fastPathSetBytesPerHash
  	}
  
  	if taken == nil {
+ 		return nil, nil, false, unmatched
