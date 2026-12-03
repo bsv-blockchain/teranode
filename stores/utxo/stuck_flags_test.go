@@ -29,10 +29,13 @@ type fakeStuckStore struct {
 	clearDelay time.Duration
 	// readDelay is how long a read takes, whatever its context says.
 	readDelay time.Duration
+	// deadline is the last read's context deadline, zero when it had none.
+	deadline time.Time
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (*StuckFlagState, error) {
 	f.reads++
+	f.deadline, _ = ctx.Deadline()
 
 	time.Sleep(f.readDelay)
 
@@ -378,10 +381,12 @@ func TestRefusedSpendCheck(t *testing.T) {
 		wantWouldClear float64
 		// wantReached is how many parents the check reached, when not all of them.
 		wantReached int
+		// wantDeadline, when set, is the deadline the store's read must see, from the check's start.
+		wantDeadline time.Duration
 	}{
 		{name: "off reads nothing", step: settings.LaneMigrationOff, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
 		{name: "an unknown step reads nothing", step: "", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}},
-		{name: "shadow checks only", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1},
+		{name: "shadow checks only", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1, wantDeadline: RefusedSpendCheckTimeout},
 		{name: "rows checks only", step: settings.LaneMigrationRows, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1},
 		{name: "lanes clears and retries", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1},
 		{name: "lanes with nothing stuck any more retries", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantRetry: true, wantClears: 1},
@@ -432,7 +437,13 @@ func TestRefusedSpendCheck(t *testing.T) {
 				}
 			}
 
+			start := time.Now()
 			retry, reached := check.CheckParents(checkCtx, logger, tc.parents)
+
+			if tc.wantDeadline > 0 {
+				require.WithinDuration(t, start.Add(tc.wantDeadline), tc.store.deadline, time.Second, "the store sees the check's default deadline")
+				require.Equal(t, 10*time.Second, RefusedSpendCheckTimeout)
+			}
 			require.Equal(t, tc.wantRetry, retry)
 
 			if tc.wantReached > 0 {
@@ -486,38 +497,68 @@ func TestNewRefusedSpendCheck(t *testing.T) {
 }
 
 // TestRecentStuckFlagChecks pins the window: a parent is checked again only once its window has
-// passed, other parents are not held back, old entries are swept, and nil allows every check.
+// passed and its check has finished, other parents are not held back, old entries are swept, and
+// nil allows every check.
 func TestRecentStuckFlagChecks(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	recent := NewRecentStuckFlagChecks(30 * time.Second)
 	recent.now = func() time.Time { return now }
 
+	checkOf := func(parent chainhash.Hash) bool {
+		if !recent.claim(parent) {
+			return false
+		}
+
+		recent.release(parent)
+
+		return true
+	}
+
 	a, b := chainhash.Hash{0xa}, chainhash.Hash{0xb}
 
-	require.True(t, recent.claim(a), "first check of a")
-	require.False(t, recent.claim(a), "a again within the window")
-	require.True(t, recent.claim(b), "b is not held back by a")
+	require.True(t, checkOf(a), "first check of a")
+	require.False(t, checkOf(a), "a again within the window")
+	require.True(t, checkOf(b), "b is not held back by a")
 
 	now = now.Add(29 * time.Second)
-	require.False(t, recent.claim(a), "a one second before its window ends")
+	require.False(t, checkOf(a), "a one second before its window ends")
 
 	now = now.Add(time.Second)
-	require.True(t, recent.claim(a), "a once its window has passed")
+	require.True(t, checkOf(a), "a once its window has passed")
 
 	now = now.Add(31 * time.Second)
-	require.True(t, recent.claim(a), "a again after another window")
+	require.True(t, checkOf(a), "a again after another window")
 	require.NotContains(t, recent.checked, b, "b's old entry is swept")
 
 	// A parent claimed after a sweep expires on its own age, not at the next sweep.
 	c, d := chainhash.Hash{0xc}, chainhash.Hash{0xd}
 	now = now.Add(time.Second)
-	require.True(t, recent.claim(c), "c, a second after the last sweep")
+	require.True(t, checkOf(c), "c, a second after the last sweep")
 	now = now.Add(29 * time.Second)
-	require.True(t, recent.claim(d), "d, whose claim sweeps but keeps c")
+	require.True(t, checkOf(d), "d, whose claim sweeps but keeps c")
 	now = now.Add(time.Second)
-	require.True(t, recent.claim(c), "c once its own window has passed, before the next sweep")
+	require.True(t, checkOf(c), "c once its own window has passed, before the next sweep")
+
+	// A check still running holds its parent past the window, through a sweep, until it finishes.
+	e := chainhash.Hash{0xe}
+	require.True(t, recent.claim(e), "e's check starts")
+	now = now.Add(time.Minute)
+	require.False(t, recent.claim(e), "e's check is still running a window later")
+	require.Contains(t, recent.checked, e, "a running check is not swept")
+	recent.release(e)
+	require.True(t, recent.claim(e), "e once its check has finished and its window passed")
+
+	// Check releases what it claims, so the parent is checked again once its window has passed.
+	f := chainhash.Hash{0xf}
+	store := &fakeStuckStore{state: &StuckFlagState{TxHash: f, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
+	check := RefusedSpendCheck{Store: store, Step: settings.LaneMigrationShadow, Judge: fixedJudge{mined: true}, Caller: "recent", Recent: recent}
+	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
+	now = now.Add(time.Minute)
+	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
+	require.Equal(t, 2, store.reads, "f is checked again after its window")
 
 	var none *RecentStuckFlagChecks
 	require.True(t, none.claim(a))
 	require.True(t, none.claim(a), "nil allows every check")
+	none.release(a)
 }

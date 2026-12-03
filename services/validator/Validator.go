@@ -2569,7 +2569,11 @@ func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSp
 	}
 
 	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, v.blockchainClient, lanereader.Current(), createCaller(validationOptions).String())
-	check.Recent = v.stuckFlagChecks
+	// A block's transactions are checked every time: a block carries proof of work, and a check
+	// skipped there would fail the block although another transaction's check cleared the parent.
+	if !validationOptions.InBlock {
+		check.Recent = v.stuckFlagChecks
+	}
 	if v.stuckFlagJudge != nil && check.Active() {
 		check.Judge = v.stuckFlagJudge
 	}

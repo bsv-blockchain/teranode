@@ -562,6 +562,8 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 		}
 
 		res, err := CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		c.Recent.release(parent)
+
 		if err != nil {
 			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)
 
@@ -597,22 +599,28 @@ const RefusedSpendCheckTimeout = 10 * time.Second
 // RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
 // checked at most once a window, however many of its children are refused, one after another or at
 // once. A check reads every record of the parent, which a child refused again and again must not
-// make the node repeat.
+// make the node repeat. A parent stays claimed while its check runs, however long that takes.
 type RecentStuckFlagChecks struct {
 	mu        sync.Mutex
 	window    time.Duration
-	checked   map[chainhash.Hash]time.Time
+	checked   map[chainhash.Hash]*recentStuckFlagCheck
 	lastSweep time.Time
 	now       func() time.Time
 }
 
-// NewRecentStuckFlagChecks returns a RecentStuckFlagChecks with the given window.
-func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
-	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]time.Time), now: time.Now}
+// recentStuckFlagCheck is when a parent's check started, and whether it is still running.
+type recentStuckFlagCheck struct {
+	at      time.Time
+	running bool
 }
 
-// claim reports whether parent may be checked now and, if so, marks it checked. A nil receiver
-// allows every check.
+// NewRecentStuckFlagChecks returns a RecentStuckFlagChecks with the given window.
+func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
+	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]*recentStuckFlagCheck), now: time.Now}
+}
+
+// claim reports whether parent may be checked now and, if so, marks its check started; release
+// marks it finished. A nil receiver allows every check.
 func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 	if r == nil {
 		return true
@@ -624,8 +632,8 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 	now := r.now()
 
 	if now.Sub(r.lastSweep) >= r.window {
-		for hash, at := range r.checked {
-			if now.Sub(at) >= r.window {
+		for hash, check := range r.checked {
+			if !check.running && now.Sub(check.at) >= r.window {
 				delete(r.checked, hash)
 			}
 		}
@@ -633,13 +641,27 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) bool {
 		r.lastSweep = now
 	}
 
-	if at, ok := r.checked[parent]; ok && now.Sub(at) < r.window {
+	if check, ok := r.checked[parent]; ok && (check.running || now.Sub(check.at) < r.window) {
 		return false
 	}
 
-	r.checked[parent] = now
+	r.checked[parent] = &recentStuckFlagCheck{at: now, running: true}
 
 	return true
+}
+
+// release marks parent's check finished; its window still runs from when the check started.
+func (r *RecentStuckFlagChecks) release(parent chainhash.Hash) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if check, ok := r.checked[parent]; ok {
+		check.running = false
+	}
 }
 
 // Outcomes of teranode_utxo_stuck_flags_total.

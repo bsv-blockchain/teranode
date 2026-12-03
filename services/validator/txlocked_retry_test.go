@@ -446,7 +446,8 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 
 			if !tc.noSettings {
 				require.Equal(t, utxo.CallerSubtreeValidation.String(), check.Caller)
-				require.Same(t, v.stuckFlagChecks, check.Recent, "each parent is checked once a window")
+				require.Nil(t, check.Recent, "a block's transactions are checked every time")
+				require.Same(t, v.stuckFlagChecks, v.refusedSpendCheck(&Options{}).Recent, "other parents are checked once a window")
 			}
 		})
 	}
