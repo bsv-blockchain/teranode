@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -312,6 +313,12 @@ func TestCachedPositionOf(t *testing.T) {
 	unknownFlags := append([]byte(nil), valid...)
 	unknownFlags[metaBytesHeader-1] |= 0b1000_0000
 
+	// Cut two bytes into the first parent's vout count, so the walk runs out partway through it.
+	parentCount := int(binary.LittleEndian.Uint32(valid[metaBytesHeader:]))
+	require.Positive(t, parentCount, "the sample has parents")
+
+	cutInVouts := valid[:metaBytesHeader+4+parentCount*chainhash.HashSize+2]
+
 	tests := []struct {
 		name string
 		in   []byte
@@ -324,6 +331,7 @@ func TestCachedPositionOf(t *testing.T) {
 		{"trailing byte after the position", append(append([]byte(nil), valid...), 0), 0},
 		{"position without a position part", append(append([]byte(nil), plain...), lane.AppendPosition(nil, lane.Pack(9, 0))...), 0},
 		{"unknown flag bits", unknownFlags, 0},
+		{"cut inside a vout count", cutInVouts, 0},
 	}
 
 	for _, tc := range tests {
@@ -515,12 +523,30 @@ func TestCheckLaneMetaBytes(t *testing.T) {
 		{name: "forty parents, the last repeats the first", parents: 40, dupAt: 39, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := CheckLaneMetaBytes(entry(tc.parents, tc.dupAt))
+			e := entry(tc.parents, tc.dupAt)
+
+			_, err := AppendCacheFromLaneMetaBytes(nil, e)
+			require.NoError(t, err, "the lenient conversion does not look for a parent listed twice")
+
+			view, viewErr := StrictLaneMetaBytesView(e)
+			_, strictAppendErr := AppendCacheFromStrictLaneMetaBytes(nil, e)
+
+			err = CheckLaneMetaBytes(e)
 			if tc.wantErr {
 				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
+				require.Error(t, viewErr)
+				require.Error(t, strictAppendErr)
+
+				return
 			}
+
+			require.NoError(t, err)
+			require.NoError(t, strictAppendErr)
+			require.NoError(t, viewErr)
+
+			legacy, err := LaneMetaBytesView(e)
+			require.NoError(t, err)
+			require.Equal(t, legacy, view, "the strict view is the lenient one's MetaBytes")
 		})
 	}
 

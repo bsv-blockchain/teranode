@@ -1554,6 +1554,7 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 		{"all valid", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false},
 		{"one without a position, first", []uint64{lane.None, lane.Pack(4, 11)}, true},
 		{"one without a position, last", []uint64{lane.Pack(3, 10), lane.None}, true},
+		{"two without a position", []uint64{lane.None, lane.Pack(4, 11), lane.None}, true},
 	}
 
 	for _, mode := range laneInputModes {
@@ -1578,10 +1579,29 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 							require.NoError(t, err)
 						}
 
+						admitted := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing)
+
 						err := method.set(c, keys, values, datas)
 
 						if batch.refused && mode.strict {
 							require.Error(t, err)
+
+							// A one-value method stops at the first refusal; a batch counts every value it
+							// refuses and names the first.
+							counted := 1
+							if !method.single {
+								counted = 0
+
+								for _, position := range batch.positions {
+									if !lane.Valid(position) {
+										counted++
+									}
+								}
+
+								require.ErrorContains(t, err, fmt.Sprintf("the first at %d", slices.Index(batch.positions, lane.None)))
+							}
+
+							require.InDelta(t, admitted+float64(counted), lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing), 0)
 
 							for i, h := range hashes {
 								_, found := c.GetMetaCached(ctx, h)
@@ -1638,6 +1658,10 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 
 				flagged[16] |= 0b100000
 
+				inBlockHash, inBlock := laneInputMeta(6, lane.Pack(2, 8))
+				inBlock.InBlock = true
+
+				require.NoError(t, c.SetCache(&inBlockHash, inBlock))
 				require.NoError(t, c.SetCache(&validHash, valid))
 				require.NoError(t, c.cache.SetFromBytes(flagHash[:], flagged))
 				require.NoError(t, c.SetCache(&plainHash, plain))
@@ -1656,22 +1680,37 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 					return spans[0][0] >= 0
 				}
 
-				call := func(h chainhash.Hash) (CachedMeta, bool, error) {
-					out := make([]CachedMeta, 1)
-					found := make([]bool, 1)
-					_, err := c.GetMetaCachedInto(ctx, []chainhash.Hash{h}, nil, out, found)
+				// call reads the valid entry, then h, and returns h's answer and the hits counted.
+				call := func(h chainhash.Hash) (CachedMeta, bool, int, error) {
+					out := make([]CachedMeta, 2)
+					found := make([]bool, 2)
+					hits, err := c.GetMetaCachedInto(ctx, []chainhash.Hash{validHash, h}, nil, out, found)
 
-					return out[0], found[0], err
+					return out[1], found[1], hits, err
 				}
 
-				m, found, err := call(validHash)
+				refusals := func(reason string) float64 {
+					return lane.StrictRefusals("txmetacache", lane.StrictCacheRead, reason)
+				}
+
+				m, found, hits, err := call(validHash)
 				require.NoError(t, err)
 				require.True(t, found)
+				require.Equal(t, 2, hits)
 				require.Equal(t, valid.LanePosition, m.LanePosition)
 
-				_, found, err = call(plainHash)
+				// The last of the five flags the cache form knows, set, is no unknown flag.
+				_, found, _, err = call(inBlockHash)
+				require.NoError(t, err)
+				require.True(t, found)
+
+				ownMissing, malformed := refusals(lane.StrictReasonOwnMissing), refusals(lane.StrictReasonMalformed)
+
+				_, found, hits, err = call(plainHash)
 				if strict {
 					require.Error(t, err, "an entry without a position is an error")
+					require.Equal(t, 1, hits, "the hit before it still counts")
+					require.InDelta(t, ownMissing+1, refusals(lane.StrictReasonOwnMissing), 0)
 
 					require.False(t, present(plainHash), "and is evicted, so a later read goes to the store")
 				} else {
@@ -1679,9 +1718,11 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 					require.True(t, found)
 				}
 
-				_, found, err = call(flagHash)
+				_, found, hits, err = call(flagHash)
 				if strict {
 					require.Error(t, err, "an entry with an unknown flag bit is not the cache form")
+					require.Equal(t, 1, hits)
+					require.InDelta(t, malformed+1, refusals(lane.StrictReasonMalformed), 0)
 
 					require.False(t, present(flagHash), "and is evicted")
 				} else {
@@ -1689,9 +1730,11 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 					require.True(t, found, "a non-strict cache reads it as before")
 				}
 
-				_, found, err = call(badHash)
+				_, found, hits, err = call(badHash)
 				if strict {
 					require.Error(t, err, "an entry that does not decode is an error")
+					require.Equal(t, 1, hits)
+					require.InDelta(t, malformed+2, refusals(lane.StrictReasonMalformed), 0)
 
 					require.False(t, present(badHash), "and is evicted, so a later read goes to the store")
 				} else {
@@ -1723,14 +1766,35 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				}
 
 				// GetMeta on an entry that does not decode: strict refuses it, non-strict reads the store.
+				malformed = refusals(lane.StrictReasonMalformed)
+
 				err = c.GetMeta(ctx, &badForGetMeta, &meta.Data{})
 				if strict {
 					require.ErrorContains(t, err, "does not decode")
+					require.InDelta(t, malformed+1, refusals(lane.StrictReasonMalformed), 0)
 				} else if err != nil {
 					require.NotContains(t, err.Error(), "does not decode")
 				}
 
 				require.False(t, present(badForGetMeta), "either way the entry is evicted")
+
+				// A key demoted to conflicting is read from the store whatever its entry holds, and a
+				// write without a position is still refused for it.
+				demoted := mixedKey(7)
+				c.DeleteDemoted([]chainhash.Hash{demoted})
+				require.NoError(t, c.cache.SetFromBytes(demoted[:], []byte{1, 2, 3}))
+
+				if err = c.GetMeta(ctx, &demoted, &meta.Data{}); err != nil {
+					require.NotContains(t, err.Error(), "does not decode")
+				}
+
+				if strict {
+					plainBytes, err := plain.MetaBytes()
+					require.NoError(t, err)
+
+					require.Error(t, c.SetCache(&demoted, plain))
+					require.Error(t, c.SetCacheFromBytes(demoted[:], plainBytes))
+				}
 			})
 		}
 	}

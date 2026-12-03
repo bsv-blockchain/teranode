@@ -94,9 +94,23 @@ func TestLaneMetaContentCountsWhatDoesNotDecode(t *testing.T) {
 	} {
 		_, err := LaneMetaContent(bad)
 		require.Error(t, err, name)
+
+		_, err = StrictLaneMetaContent(bad)
+		require.Error(t, err, name)
+
+		// The cache conversions leave dst as it was.
+		dst := []byte{0xaa}
+
+		out, err := AppendLaneCacheContent(dst, bad)
+		require.Error(t, err, name)
+		require.Equal(t, dst, out, name)
+
+		out, err = AppendStrictLaneCacheContent(dst, bad)
+		require.Error(t, err, name)
+		require.Equal(t, dst, out, name)
 	}
 
-	require.Equal(t, before+7, testutil.ToFloat64(prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode)))
+	require.Equal(t, before+28, testutil.ToFloat64(prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode)))
 }
 
 // The sender counts every entry at shadow, lane, own or legacy, and the reason for each one that
