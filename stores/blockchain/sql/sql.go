@@ -208,6 +208,10 @@ type SQL struct {
 	lastSuccessfulRebuild atomic.Int64
 	// backgroundDone signals the background refresh goroutine to stop.
 	backgroundDone chan struct{}
+	// background holds the goroutines New starts, which use the logger and the database. Close
+	// waits for them until its context's deadline, so none logs or queries the closed database
+	// after Close returns unless that deadline passed first.
+	background sync.WaitGroup
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
 	// Read once at construction from settings; not changed at runtime.
@@ -442,7 +446,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 	// asynchronously so startup is not blocked. The first rebuild after the column is
 	// added (migration) walks the whole chain; subsequent starts walk only the last
 	// 10×CoinbaseMaturity blocks.
-	go func() {
+	s.background.Go(func() {
 		defer s.mainChainRebuilding.Add(-1) // release the guard held by New()
 
 		// Detection is a COUNT comparison — always fast, so the standard bounded
@@ -504,22 +508,24 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 				s.lastSuccessfulRebuild.Store(time.Now().Unix())
 			}
 		}
-	}()
+	})
 
 	if useInMemory {
 		// Start periodic background refresh of the off-chain set as a safety net.
 		// This catches any missed rebuilds (e.g. due to transient DB errors during
 		// event-driven rebuilds) without requiring a process restart.
-		go s.backgroundRefreshLoop()
+		refreshInterval := offChainRefreshInterval
+		s.background.Go(func() { s.backgroundRefreshLoop(refreshInterval) })
 	}
 
 	// Always run the reservation sweep, which reclaims an old reservation beside a stored block: the
 	// table is written regardless of useInMemoryChainCheck, so its sweep must run regardless too.
-	go s.reservationSweepLoop(reservationSweepInterval)
+	sweepInterval := reservationSweepInterval
+	s.background.Go(func() { s.reservationSweepLoop(sweepInterval) })
 
 	// Every node reads on_main_chain, so the repair of a failed write to it runs on
 	// every node too. Started last so the error returns above leak nothing.
-	go s.onMainChainRepairLoop()
+	s.background.Go(s.onMainChainRepairLoop)
 
 	return s, nil
 }
@@ -542,7 +548,11 @@ func (s *SQL) GetDBEngine() util.SQLEngine {
 	return s.engine
 }
 
-func (s *SQL) Close(_ context.Context) error {
+// Close stops the goroutines New started and waits for them before it closes the database, so none
+// logs or queries after Close returns. A deadline on ctx bounds the wait: past it Close closes the
+// database with them still running. A cancel without a deadline does not end the wait, because a
+// caller's cleanup often runs on a context it has already cancelled.
+func (s *SQL) Close(ctx context.Context) error {
 	// Signal the background refresh goroutine to stop.
 	if s.backgroundDone != nil {
 		select {
@@ -552,6 +562,11 @@ func (s *SQL) Close(_ context.Context) error {
 			close(s.backgroundDone)
 		}
 	}
+	// The goroutines New started stop on backgroundDone; one left running would log through a
+	// logger whose owner is gone, or query the database closed below.
+	if !s.waitForBackground(ctx) {
+		s.logger.Warnf("[blockchain store] closing the database at the close deadline with background goroutines still running")
+	}
 	s.responseCache.Stop()
 	if s.chainWalkCache != nil {
 		s.chainWalkCache.Stop()
@@ -560,6 +575,34 @@ func (s *SQL) Close(_ context.Context) error {
 		s.blockIDReservations.Stop()
 	}
 	return s.db.Close()
+}
+
+// waitForBackground waits for the goroutines New started, until ctx's deadline if it has one. It
+// reports whether they all finished.
+func (s *SQL) waitForBackground(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		s.background.Wait()
+
+		return true
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		s.background.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Advisory lock IDs for schema creation serialization across pods.
@@ -1841,11 +1884,11 @@ const rebuildGroupKey = "rebuild"
 // expires or when Close() is called (s.backgroundDone is closed). Callers must call
 // the returned cancel function to release resources.
 //
-// One goroutine is spawned per call. This is intentionally unbounded because
-// shutdownAwareContext is only called from startup and Close paths, and from the
-// on_main_chain repair loop once per attempt, so lifetime calls stay small. The
-// spawned goroutine is always bounded by ctx.Done (via timeout or caller cancel)
-// or backgroundDone close, so it cannot leak past Close().
+// One goroutine is spawned per call. Callers are the startup goroutine, the
+// on_main_chain repair loop once per attempt, and the off-chain refresh and
+// reservation sweep loops once per tick, so calls stay few. The spawned goroutine
+// ends on ctx.Done (via timeout or caller cancel) or backgroundDone close, so it
+// cannot leak past Close().
 func (s *SQL) shutdownAwareContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	go func() {
@@ -2674,12 +2717,17 @@ func (s *SQL) updateMaxBlockID(newID uint64) {
 	}
 }
 
+// offChainRefreshInterval is how often backgroundRefreshLoop rebuilds the off-chain set. A var
+// (not const) only so tests can shorten it; production never reassigns it.
+var offChainRefreshInterval = 2 * time.Minute
+
 // backgroundRefreshLoop periodically rebuilds the off-chain set as a safety net.
 // This catches cases where an event-driven rebuild failed (DB timeout, transient error)
 // and the off-chain set became stale. The interval is 2 minutes — cheap because the
-// rebuild is deduplicated via singleflight and the off-chain set is tiny.
-func (s *SQL) backgroundRefreshLoop() {
-	ticker := time.NewTicker(2 * time.Minute)
+// rebuild is deduplicated via singleflight and the off-chain set is tiny. New reads the
+// interval and passes it in, as it does for reservationSweepLoop.
+func (s *SQL) backgroundRefreshLoop(interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -2687,7 +2735,7 @@ func (s *SQL) backgroundRefreshLoop() {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
 			if err := s.triggerRebuildOffChainSet(ctx); err != nil {
 				s.logger.Errorf("background rebuildOffChainSet: %v", err)
 			} else {
@@ -2744,8 +2792,8 @@ var reservationSweepInterval = 10 * time.Minute
 // block_id_reservations is written by AssignBlockID regardless of that toggle, so its sweep must
 // run regardless too.
 //
-// The interval is passed as a parameter (evaluated synchronously at the go
-// statement in New) rather than read from the reservationSweepInterval global,
+// The interval is passed as a parameter (read synchronously in New, before the
+// goroutine starts) rather than read from the reservationSweepInterval global,
 // so a test reassigning the global cannot race with a loop goroutine from a
 // previously created store.
 func (s *SQL) reservationSweepLoop(interval time.Duration) {
@@ -2757,7 +2805,7 @@ func (s *SQL) reservationSweepLoop(interval time.Duration) {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
 			s.SweepStaleReservations(ctx)
 			cancel()
 		}
