@@ -3184,6 +3184,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			// cleared is whether this pass cleared a refused parent's stuck flag, which earns its
 			// transaction one more pass even when no fewer transactions failed.
 			cleared bool
+			// stuckFree is this pass's answer for each refused parent checked, so the other children
+			// refused on it in the same pass reuse the answer instead of reading the parent again.
+			stuckFree = make(map[chainhash.Hash]bool)
 		)
 
 		for i, r := range results {
@@ -3196,7 +3199,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
-			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(ctx, stuckChecked, txids[i], r.Spends):
+			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(ctx, stuckChecked, stuckFree, txids[i], r.Spends):
 				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
 				// before the retryable case, since a storage error on another input puts a retryable
 				// code in the same error.
@@ -3960,25 +3963,52 @@ type stuckCheck struct {
 // at lanes one that cleared, which earns a pass, so the passes this earns are bounded; at shadow and
 // rows the first, so each parent is counted once. A check that did not clear at lanes runs again,
 // since a creation lock held at the first check may have expired by the next pass.
-func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[stuckCheck]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
-	var parents []chainhash.Hash
+func (u *BlockValidation) retryAfterStuckFlagsOnce(ctx context.Context, checked map[stuckCheck]bool, passFree map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
+	check := u.refusedSpendCheck()
+
+	var (
+		unchecked bool
+		toCheck   []chainhash.Hash
+		retry     = check.Clears()
+	)
+
+	// note records a parent's answer for this transaction: at lanes a parent left free is checked
+	// for it, at shadow and rows any parent the check reached is.
+	note := func(parent chainhash.Hash, free bool) {
+		if free || !check.Clears() {
+			checked[stuckCheck{tx: txid, parent: parent}] = true
+		}
+
+		retry = retry && free
+	}
 
 	for _, parent := range utxo.RefusedSpendParents(spends) {
-		if !checked[stuckCheck{tx: txid, parent: parent}] {
-			parents = append(parents, parent)
+		if checked[stuckCheck{tx: txid, parent: parent}] {
+			continue
+		}
+
+		unchecked = true
+
+		if free, answered := passFree[parent]; answered {
+			note(parent, free)
+		} else {
+			toCheck = append(toCheck, parent)
 		}
 	}
 
-	if len(parents) == 0 {
+	if !unchecked {
 		return false
 	}
 
-	check := u.refusedSpendCheck()
-	retry, reached := check.CheckParents(ctx, u.logger, parents)
+	if len(toCheck) > 0 {
+		free, reached := check.CheckEach(ctx, u.logger, toCheck)
+		for i, parent := range toCheck[:reached] {
+			passFree[parent] = free[i]
+			note(parent, free[i])
+		}
 
-	if retry || !check.Clears() {
-		for _, parent := range parents[:reached] {
-			checked[stuckCheck{tx: txid, parent: parent}] = true
+		if reached < len(toCheck) {
+			retry = false
 		}
 	}
 

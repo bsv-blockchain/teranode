@@ -290,15 +290,16 @@ type stuckSpyStore struct {
 }
 
 func (s *stuckSpyStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
-	time.Sleep(s.readDelay)
-
+	// Counted as the read starts, since a caller past its deadline does not wait for the end.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	s.touched++
 	s.reads++
+	state := s.state
+	s.mu.Unlock()
 
-	return s.state, nil
+	time.Sleep(s.readDelay)
+
+	return state, nil
 }
 
 func (s *stuckSpyStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
@@ -421,8 +422,9 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		withStorageErr bool
 		wantErr        bool
 		wantTouched    int
-		// touchedBySite overrides wantTouched for a site.
+		// touchedBySite overrides wantTouched for a site, and clearsBySite wantClears.
 		touchedBySite map[string]int
+		clearsBySite  map[string]int
 		// mayShareBySite marks a site whose checks run at once or one after the other; at once they
 		// share one clear, so the store sees one call or two.
 		mayShareBySite map[string]bool
@@ -450,8 +452,12 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 		{name: "lanes: a block cancelled during the clear starts no retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, cancelDuringClear: true, wantErr: true, wantTouched: 1, wantClears: 1},
 		{name: "shadow: a parent a timed-out check never reached is checked on the next pass", step: settings.LaneMigrationShadow, mined: true, withStorageErr: true, slowTwoParents: true, wantErr: true, wantTouched: 2, wantReads: 1,
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
-		{name: "lanes: two transactions refused on one parent are each checked", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2,
-			mayShareBySite: map[string]bool{"spendBatchWithRetry": true}},
+		{name: "shadow: two transactions refused on one parent in one pass read it once", step: settings.LaneMigrationShadow, mined: true, refusals: 1, sharedParent: true, wantErr: true, wantTouched: 1, wantReads: 1,
+			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
+		{name: "lanes: two transactions refused on one parent each get their retry", step: settings.LaneMigrationLanes, mined: true, refusals: 1, sharedParent: true, wantTouched: 2, wantClears: 2,
+			mayShareBySite: map[string]bool{"spendBatchWithRetry": true},
+			// The list refuses both in one pass, and the second reuses the first's answer.
+			touchedBySite: map[string]int{"applyList": 1}, clearsBySite: map[string]int{"applyList": 1}},
 		{name: "lanes: a second parent refused on a later pass is checked too", step: settings.LaneMigrationLanes, mined: true, secondParent: true, wantTouched: 2, wantClears: 2,
 			// They check once per call and retry once; a second refusal fails as it does today.
 			skipSites: map[string]bool{"spendBatchWithRetry": true, "applyOneByOne": true}},
@@ -590,7 +596,12 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 
 				require.Equal(t, wantTouched, store.touched, "stuck-flag store calls")
 				require.Equal(t, wantTouched*tc.wantReads, store.reads, "check-only reads")
-				require.Equal(t, tc.wantClears, store.clears, "clears")
+				wantClears := tc.wantClears
+				if n, ok := tc.clearsBySite[site.name]; ok {
+					wantClears = n
+				}
+
+				require.Equal(t, wantClears, store.clears, "clears")
 			})
 		}
 	}

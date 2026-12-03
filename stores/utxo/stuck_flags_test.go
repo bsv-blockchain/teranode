@@ -401,11 +401,11 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a failed check: no retry, warned", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no judge: nothing read, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, no parents: nothing read", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}},
-		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
+		{name: "shadow, a context done after the first parent: the rest unread, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck()}, cancelAfterReads: 1, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}, {0x54}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 2, wantReached: 1},
 		{name: "shadow, a read that outlasts the check's bound: stopped, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), waitForDone: true}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWarnings: 2},
-		{name: "lanes, a clear that ends past the check's bound: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), clearDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantClears: 1, wantWarnings: 1},
-		{name: "shadow, a read that ends past the check's bound: counted, a warning, the next parent unread", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1, wantReached: 1},
-		{name: "shadow, the last read ends past the check's bound: counted, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1, wantWarnings: 1},
+		{name: "lanes, a clear that ends past the check's bound: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), clearDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantClears: 1, wantWarnings: 2},
+		{name: "shadow, a read that ends past the check's bound: counted, a warning, the next parent unread", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, {0x53}}, wantReads: 1, wantWouldClear: 1, wantWarnings: 2, wantReached: 1},
+		{name: "shadow, the last read ends past the check's bound: counted, a warning", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: stuck(), readDelay: 40 * time.Millisecond}, timeout: 20 * time.Millisecond, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1, wantWouldClear: 1, wantWarnings: 2},
 		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
@@ -439,12 +439,22 @@ func TestRefusedSpendCheck(t *testing.T) {
 				tc.store.afterRead = func() {
 					if tc.store.reads >= tc.cancelAfterReads {
 						cancel()
+						// The read ends after the caller has seen its context done.
+						time.Sleep(50 * time.Millisecond)
 					}
 				}
 			}
 
 			start := time.Now()
 			retry, reached := check.CheckParents(checkCtx, logger, tc.parents)
+
+			// A caller stops waiting at its own deadline; the check it started runs on to its end.
+			require.Eventually(t, func() bool {
+				stuckFlagChecksInFlight.mu.Lock()
+				defer stuckFlagChecksInFlight.mu.Unlock()
+
+				return len(stuckFlagChecksInFlight.calls) == 0
+			}, 5*time.Second, time.Millisecond, "the checks finish")
 
 			if tc.wantDeadline > 0 {
 				require.WithinDuration(t, start.Add(tc.wantDeadline), tc.store.deadline, time.Second, "the store sees the check's default deadline")
@@ -523,18 +533,22 @@ func TestRefusedSpendCheckSharesAConcurrentCheck(t *testing.T) {
 		return true, call.waiters
 	}
 
-	results := make(chan bool, 2)
-	spend := func() { results <- check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{parent}) }
+	first, second := make(chan bool, 1), make(chan bool, 1)
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	t.Cleanup(cancelFirst)
 
-	go spend()
+	go func() { first <- check.Check(firstCtx, &warnCounter{}, []chainhash.Hash{parent}) }()
 	require.Eventually(t, func() bool { running, _ := inFlight(); return running }, 5*time.Second, time.Millisecond, "the first check starts")
 
-	go spend()
+	go func() { second <- check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{parent}) }()
 	require.Eventually(t, func() bool { _, waiters := inFlight(); return waiters == 1 }, 5*time.Second, time.Millisecond, "the second waits on the first")
 
+	// The spend that started the check gives up; the check runs on for the one still waiting.
+	cancelFirst()
+	require.False(t, <-first, "the spend that gave up gets no retry")
+
 	close(gate)
-	require.True(t, <-results)
-	require.True(t, <-results, "both spends retry on the one clear")
+	require.True(t, <-second, "the waiting spend retries on the clear")
 	require.Equal(t, 1, store.clears, "one clear for both spends")
 
 	running, _ := inFlight()

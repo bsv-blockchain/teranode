@@ -521,20 +521,39 @@ func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(st
 // CheckParents is Check, and also reports how many of parents, from the first, it reached: a check
 // that runs out of time stops before the rest, and one that cannot run reaches none.
 func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (retry bool, reached int) {
+	free, reached := c.CheckEach(ctx, logger, parents)
+	if !c.Clears() || len(free) == 0 || reached < len(parents) {
+		return false, reached
+	}
+
+	for _, ok := range free {
+		if !ok {
+			return false, reached
+		}
+	}
+
+	return true, reached
+}
+
+// CheckEach checks parents in order and reports, for each parent it reached, whether its check
+// ended with nothing left stuck. It reaches none when the step is inactive, there is no judge, or
+// the store cannot clear; it stops early when ctx is done, and a check that ends past its bound
+// leaves every parent not free.
+func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (free []bool, reached int) {
 	if !c.Active() || len(parents) == 0 {
-		return false, 0
+		return nil, 0
 	}
 
 	if c.Judge == nil {
 		logger.Warnf("[StuckFlags] no way to tell whether a parent is mined, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
 
-		return false, 0
+		return nil, 0
 	}
 
 	if _, ok := As[StuckFlagClearer](c.Store); !ok {
 		logger.Warnf("[StuckFlags] the store cannot clear stuck flags, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
 
-		return false, 0
+		return nil, 0
 	}
 
 	timeout := c.Timeout
@@ -545,13 +564,13 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	retry = c.Clears()
+	free = make([]bool, len(parents))
 
 	for i, parent := range parents {
 		if ctx.Err() != nil {
 			logger.Warnf("[StuckFlags] stopped before checking %d of the parents a spend was refused on (%s): %v", len(parents)-i, c.Caller, ctx.Err())
 
-			return false, i
+			return free[:i], i
 		}
 
 		if skipped := c.Recent.claim(parent); skipped != "" {
@@ -559,20 +578,16 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 			initStuckFlagMetrics()
 			prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", c.Caller, skipped).Inc()
 
-			retry = false
-
 			continue
 		}
 
-		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), func() (*StuckFlagResult, error) {
-			return CheckAndClearStuckFlags(ctx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), timeout, func(checkCtx context.Context) (*StuckFlagResult, error) {
+			return CheckAndClearStuckFlags(checkCtx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
 		})
 		c.Recent.release(parent)
 
 		if err != nil {
 			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)
-
-			retry = false
 
 			continue
 		}
@@ -581,24 +596,23 @@ func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ W
 			logger.Warnf("[StuckFlags][%s] a parent a spend was refused on no longer exists (%s)", parent.String(), c.Caller)
 		}
 
-		if res.Refusal != "" {
-			retry = false
-		}
+		free[i] = res.Refusal == ""
 	}
 
-	// A check that ran past its bound asks for no retry, even if its last clear went through.
+	// A check that ran past its bound frees nothing, even if its last clear went through.
 	if ctx.Err() != nil {
 		logger.Warnf("[StuckFlags] the check of the parents a spend was refused on ran past its bound (%s): %v", c.Caller, ctx.Err())
 
-		return false, len(parents)
+		return make([]bool, len(parents)), len(parents)
 	}
 
-	return retry, len(parents)
+	return free, len(parents)
 }
 
-// RefusedSpendCheckTimeout is the deadline of one RefusedSpendCheck.Check's context. A store call
-// that honours its context (SQL, waiting on a row lock another process holds) stops at it, and the
-// check stops between parents; an Aerospike call runs to its own policy timeout.
+// RefusedSpendCheckTimeout bounds how long a refused spend waits on its check. The check of each
+// parent runs under its own context with this deadline: a store call that honours its context
+// (SQL, waiting on a row lock another process holds) stops at it, while an Aerospike call runs on
+// to its own policy timeout after the spend has stopped waiting.
 const RefusedSpendCheckTimeout = 10 * time.Second
 
 // RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
@@ -688,39 +702,44 @@ type inFlightStuckFlagCall struct {
 	waiters int
 }
 
-// do runs check for parent, or, when a check of parent is already running, waits for its answer
-// until ctx ends.
-func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash, checkOnly bool, check func() (*StuckFlagResult, error)) (*StuckFlagResult, error) {
+// do runs check for parent, or joins the check of parent already running, and waits for its
+// answer until ctx ends. The check runs under a context of its own, bounded by timeout, so a caller
+// that gives up does not end it for the others.
+func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash, checkOnly bool, timeout time.Duration, check func(context.Context) (*StuckFlagResult, error)) (*StuckFlagResult, error) {
 	key := inFlightStuckFlagKey{parent: parent, checkOnly: checkOnly}
 
 	g.mu.Lock()
 
-	if call, ok := g.calls[key]; ok {
+	call, ok := g.calls[key]
+	if ok {
 		call.waiters++
-		g.mu.Unlock()
+	} else {
+		call = &inFlightStuckFlagCall{done: make(chan struct{})}
+		g.calls[key] = call
 
-		select {
-		case <-call.done:
-			return call.res, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+
+		go func() {
+			defer cancel()
+
+			res, err := check(checkCtx)
+
+			g.mu.Lock()
+			delete(g.calls, key)
+			call.res, call.err = res, err
+			g.mu.Unlock()
+			close(call.done)
+		}()
 	}
 
-	call := &inFlightStuckFlagCall{done: make(chan struct{})}
-	g.calls[key] = call
 	g.mu.Unlock()
 
-	defer func() {
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
-		close(call.done)
-	}()
-
-	call.res, call.err = check()
-
-	return call.res, call.err
+	select {
+	case <-call.done:
+		return call.res, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // release marks parent's check finished; its window still runs from when the check started.
