@@ -1726,6 +1726,7 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 					// The position goes into the subtree's lane bitmaps; fill it if the answer
 					// came without one.
 					if fillErr := u.fillLanePosition(gCtx, tx.TxIDChainHash(), txMeta); fillErr != nil {
+						errorsFound.Add(1)
 						failures.add(*tx.TxIDChainHash(), fillErr)
 
 						firstErrorOnce.Do(func() {
