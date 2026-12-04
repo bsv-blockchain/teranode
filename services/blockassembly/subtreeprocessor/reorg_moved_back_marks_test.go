@@ -22,41 +22,66 @@ func nodesOf(hashes ...chainhash.Hash) []subtreepkg.Node {
 	return nodes
 }
 
+// The forward blocks split into the hashes the lost blocks lacked and those they moved back, and what
+// assembly still holds is the moved-back hashes no forward block mined; the placeholder is never either.
 func TestMovedBackMarks_SplitsForwardBlocksAndLeavesTheUnmined(t *testing.T) {
 	a, b, c, d, x, y := h("a"), h("b"), h("c"), h("d"), h("x"), h("y")
 	coinbase := subtreepkg.CoinbasePlaceholderHashValue
 
-	m := newMovedBackMarks(8)
-	// the placeholder is the first node of the lost block's first subtree and is never moved back
-	m.add(nodesOf(coinbase, a, b))
-	m.add(nodesOf(c, d))
-	require.NoError(t, m.freeze(2))
+	tests := []struct {
+		name         string
+		workers      int
+		lost         [][]subtreepkg.Node
+		forward      [][]chainhash.Hash // one entry per forward block, mined in order
+		wantNotMoved [][]chainhash.Hash // per forward block, ascending
+		held         heldHashes
+		wantLeft     []chainhash.Hash
+	}{
+		{
+			name: "forward blocks mine some of the lost block",
+			// the placeholder is the first node of the lost block's first subtree and is never moved back
+			workers: 2,
+			lost:    [][]subtreepkg.Node{nodesOf(coinbase, a, b), nodesOf(c, d)},
+			// block one mines b, and x and y which the lost block lacked; block two mines c
+			forward:      [][]chainhash.Hash{{b, x, y, coinbase}, {c, coinbase}},
+			wantNotMoved: [][]chainhash.Hash{sortedDistinct([]chainhash.Hash{x, y}), nil},
+			// the assembly holds a, c and d, and not b: a and d were never mined forward
+			held:     heldHashes{a: {}, c: {}, d: {}},
+			wantLeft: []chainhash.Hash{a, d},
+		},
+		{
+			name:     "no forward blocks leaves everything held",
+			workers:  1,
+			lost:     [][]subtreepkg.Node{nodesOf(a, b)},
+			held:     heldHashes{a: {}, b: {}},
+			wantLeft: []chainhash.Hash{a, b},
+		},
+	}
 
-	// a forward block mines b, and x and y which the lost block lacked
-	forward := buildSet(t, []chainhash.Hash{b, x, y, coinbase}, 8, 2)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newMovedBackMarks(8)
+			for _, nodes := range tt.lost {
+				m.add(nodes)
+			}
 
-	notMovedBack := m.markForward(forward, 2)
-	require.Equal(t, sortedDistinct([]chainhash.Hash{x, y}), notMovedBack, "ascending, without the placeholder and the moved-back hash")
+			require.NoError(t, m.freeze(tt.workers))
 
-	// a second block mines c
-	require.Empty(t, m.markForward(buildSet(t, []chainhash.Hash{c, coinbase}, 8, 2), 2))
+			for i, block := range tt.forward {
+				notMovedBack := m.markForward(buildSet(t, block, 8, 2), tt.workers)
+				if len(tt.wantNotMoved[i]) == 0 {
+					require.Empty(t, notMovedBack)
+				} else {
+					require.Equal(t, tt.wantNotMoved[i], notMovedBack, "ascending, without the placeholder and the moved-back hash")
+				}
+			}
 
-	// the assembly holds a, c and d, and not b: a and d were never mined forward
-	left := m.stillIn(heldHashes{a: {}, c: {}, d: {}}, 2)
-	require.ElementsMatch(t, []chainhash.Hash{a, d}, left)
-
-	require.NotContains(t, left, coinbase)
-}
-
-func TestMovedBackMarks_NoForwardBlocksLeavesEverythingHeld(t *testing.T) {
-	a, b := h("a"), h("b")
-
-	m := newMovedBackMarks(2)
-	m.add(nodesOf(a, b))
-	require.NoError(t, m.freeze(1))
-
-	require.ElementsMatch(t, []chainhash.Hash{a, b}, m.stillIn(heldHashes{a: {}, b: {}}, 1))
-	require.Empty(t, m.stillIn(heldHashes{}, 1))
+			left := m.stillIn(tt.held, tt.workers)
+			require.ElementsMatch(t, tt.wantLeft, left)
+			require.NotContains(t, left, coinbase)
+			require.Empty(t, m.stillIn(heldHashes{}, tt.workers))
+		})
+	}
 }
 
 func TestMovedBackMarks_MatchesGoMapOnRandomSets(t *testing.T) {
