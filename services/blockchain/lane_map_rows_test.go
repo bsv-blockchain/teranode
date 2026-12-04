@@ -490,6 +490,9 @@ func TestInsertLaneMapRowsInPartsInsertsOnlyAWholeStream(t *testing.T) {
 		{"fewer rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 4, rows[0], rows[1]), part(h, 4, rows[2])}
 		}, io.EOF, true, 0, 0},
+		{"a row count past the bound, refused at the first part", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, laneMapRowsStreamMaxRows+1, rows[0]), part(h, laneMapRowsStreamMaxRows+1, rows[1])}
+		}, io.EOF, true, 0, 1},
 		{"no part", func([]byte) []*blockchain_api.InsertLaneMapRowsPart { return nil }, io.EOF, true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

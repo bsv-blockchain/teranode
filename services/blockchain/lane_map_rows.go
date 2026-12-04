@@ -29,6 +29,12 @@ var laneMapRowsPartBytes = 256 << 20
 // small.
 var laneMapRowsStreamMaxBytes uint64 = 4 << 30
 
+// laneMapRowsStreamMaxRows bounds the row count one InsertLaneMapRowsInParts stream may give, so the
+// decoded rows it holds stay small however few bytes each row is encoded in. A block has a row per
+// lane it took from, at most 256, plus a row each time a lane's hole data passes another 64 MB, about
+// 64 more within laneMapRowsStreamMaxBytes, so 65,536 is far above any block.
+const laneMapRowsStreamMaxRows = 1 << 16
+
 // laneMapRowsToProto encodes lane map rows for an InsertLaneMapRows request or a GetLaneMapRows
 // response. The bytes are shared, not copied.
 func laneMapRowsToProto(rows []lane.MapRow) []*blockchain_api.LaneMapRow {
@@ -128,9 +134,10 @@ func splitLaneMapRows(rows []*blockchain_api.LaneMapRow, maxBytes int) [][]*bloc
 
 // receiveLaneMapRowsParts reads an InsertLaneMapRowsInParts stream to its end and returns the block
 // it names and its rows. It returns rows only when the client ended the stream after its last part:
-// a stream that breaks first, a part that names another block or another row count, parts holding
-// more or fewer rows than the count they give, and parts past laneMapRowsStreamMaxBytes are errors,
-// so nothing is inserted. It stops reading at the first part with too many rows or bytes.
+// a stream that breaks first or holds no part, a part that names another block or another row count,
+// a row count past laneMapRowsStreamMaxRows, parts holding more or fewer rows than the count they
+// give, and parts past laneMapRowsStreamMaxBytes are errors, so nothing is inserted. It stops
+// reading at the first part with too many rows or bytes.
 func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) (*chainhash.Hash, []lane.MapRow, error) {
 	var (
 		blockHash []byte
@@ -152,6 +159,10 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 
 		if parts == 0 {
 			blockHash, rowCount = part.GetBlockHash(), part.GetRowCount()
+
+			if rowCount > laneMapRowsStreamMaxRows {
+				return nil, nil, errors.NewInvalidArgumentError("lane map rows stream gives %d rows, more than %d", rowCount, laneMapRowsStreamMaxRows)
+			}
 		} else if !bytes.Equal(part.GetBlockHash(), blockHash) || part.GetRowCount() != rowCount {
 			return nil, nil, errors.NewInvalidArgumentError("lane map rows part %d names another block or row count than the first part", parts)
 		}
@@ -168,10 +179,6 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 		}
 
 		protoRows = append(protoRows, part.GetRows()...)
-	}
-
-	if parts == 0 {
-		return nil, nil, errors.NewInvalidArgumentError("lane map rows stream holds no part")
 	}
 
 	if uint64(len(protoRows)) != uint64(rowCount) {
