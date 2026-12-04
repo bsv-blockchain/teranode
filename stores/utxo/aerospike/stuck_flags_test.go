@@ -436,6 +436,16 @@ func TestClearStuckFlags(t *testing.T) {
 				held, err := f.store.creationLockHeld(f.hash)
 				require.NoError(t, err)
 				require.False(t, held)
+
+				// A page's clear stops at its master recheck, which has only the time before the margin.
+				setFlag(t, f, 0, fields.Creating.String(), nil)
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				_, err = utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorContains(t, err, "no time left to recheck the master")
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
 			},
 		},
 		{

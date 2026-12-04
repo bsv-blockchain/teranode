@@ -117,14 +117,16 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			continue
 		}
 
-		if time.Until(lockExpiry) < stuckFlagLockMargin {
-			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
-		}
-
+		// The master's recheck first, bounded by the margin, so the margin check below also covers the
+		// time the recheck took.
 		if record.Index != 0 {
-			if err = s.checkStuckMasterFence(ctx, hash, fence, lockExpiry); err != nil {
+			if err = s.checkStuckMasterFence(ctx, hash, fence, lockExpiry.Add(-stuckFlagLockMargin)); err != nil {
 				return state, cleared, err
 			}
+		}
+
+		if time.Until(lockExpiry) < stuckFlagLockMargin {
+			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
 		}
 
 		var recordFence *aerospike.Expression
@@ -168,7 +170,8 @@ func (s *Store) checkStuckMasterFence(ctx context.Context, hash chainhash.Hash, 
 }
 
 // stuckMasterRecheckPolicy is checkStuckMasterFence's read policy: the fence as its filter, and a total
-// timeout that ends by lockExpiry or the caller's deadline, whichever comes first. A read with no time
+// timeout that ends by lockExpiry (the caller passes the expiry less stuckFlagLockMargin) or the
+// caller's deadline, whichever comes first. A read with no time
 // left is refused, since a zero timeout would turn the client's deadline off.
 func (s *Store) stuckMasterRecheckPolicy(ctx context.Context, hash chainhash.Hash, fence *aerospike.Expression, lockExpiry time.Time) (*aerospike.BasePolicy, error) {
 	remaining := time.Until(lockExpiry)
