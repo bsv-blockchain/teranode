@@ -310,6 +310,12 @@ func runReorgScaleDelta(t *testing.T, report *reorgScaleReport) {
 	subtreesPerWinner := max(1, (perBlock+size-1)/size)
 	subtreesLost := max(1, (report.Lost+size-1)/size)
 
+	// newDeltaBlocks shares at most as many hashes as the winners hold, so a larger overlap would be
+	// reported but not built
+	lostHashes, winnerHashes := subtreesLost*size-1, report.ForwardBlocks*(subtreesPerWinner*size-1)
+	require.LessOrEqual(t, report.LostInWinners*float64(lostHashes), float64(winnerHashes),
+		"REORG_SCALE_LOST_IN_F %.3f needs %d lost hashes in winners that hold %d", report.LostInWinners, int(report.LostInWinners*float64(lostHashes)), winnerHashes)
+
 	stp, store := newTxMapTestProcessor(t)
 
 	start := time.Now()
