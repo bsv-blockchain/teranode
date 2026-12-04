@@ -149,7 +149,7 @@ func (cm *ContainerManager) initializePostgres(ctx context.Context) (*url.URL, e
 		}
 
 		postgresC, err = postgres.Run(ctx,
-			"docker.io/postgres:16-alpine",
+			"postgres:16-alpine",
 			postgres.WithDatabase(dbName),
 			postgres.WithUsername(dbUser),
 			postgres.WithPassword(dbPassword),

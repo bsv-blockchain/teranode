@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/legacy/bsvutil"
 	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -71,21 +73,11 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 
 	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx), feeOf: make(map[chainhash.Hash]uint64)}
 
-	// Four non-coinbase parents with a fabricated input each. Not coinbases on
-	// purpose: the full route enforces coinbase maturity, and a parent stored
-	// at height 0 would be a hundred blocks too young to spend.
+	// Four non-coinbase parents. Not coinbases on purpose: the full route enforces
+	// coinbase maturity, and a parent stored at height 0 would be a hundred blocks
+	// too young to spend.
 	for seed := byte(1); seed <= 4; seed++ {
-		parent := bt.NewTx()
-		// Extended with the value it spends, so a store that computes the parent's fee on
-		// create (Aerospike) can; the txid does not cover these fields.
-		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
-		require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
-		parent.Inputs = append(parent.Inputs, in)
-		parent.Outputs = append(parent.Outputs,
-			&bt.Output{Satoshis: 10_000, LockingScript: payTo},
-			&bt.Output{Satoshis: 10_000, LockingScript: payTo},
-		)
-		f.parents = append(f.parents, parent)
+		f.parents = append(f.parents, newSeamParent(t, seed, payTo, 2))
 	}
 
 	spend := func(parent *bt.Tx, vout uint32, sats uint64) *bt.Tx {
@@ -119,32 +111,53 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 		transactions.WithP2PKHOutputs(1, seamSubsidy+f.fees, pub),
 	)
 
-	msgBlock := &wire.MsgBlock{
-		Header: wire.BlockHeader{
-			Version:   1,
-			PrevBlock: *s.params.GenesisHash,
-			Timestamp: time.Now().Truncate(time.Second),
-			Bits:      s.params.PowLimitBits,
-		},
+	f.block = newSeamBlock(t, s, *s.params.GenesisHash, 1, time.Now().Truncate(time.Second), append([]*bt.Tx{coinbase}, f.spends...))
+	f.hash = *f.block.Hash()
+
+	return f
+}
+
+// newSeamParent is a non-coinbase transaction with a fabricated input and outputs of 10,000
+// satoshis to payTo. Its input is extended with the value it spends, so a store that computes the
+// parent's fee on create (Aerospike) can; the txid does not cover those fields.
+func newSeamParent(t *testing.T, seed byte, payTo *bscript.Script, outputs int) *bt.Tx {
+	t.Helper()
+
+	parent := bt.NewTx()
+	in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
+	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
+	parent.Inputs = append(parent.Inputs, in)
+
+	for range outputs {
+		parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 10_000, LockingScript: payTo})
 	}
 
-	for _, tx := range append([]*bt.Tx{coinbase}, f.spends...) {
+	return parent
+}
+
+// newSeamBlock builds a regtest block at height on prev from txs, coinbase first, with its merkle
+// root computed by the builder the sink drives and its proof of work met.
+func newSeamBlock(t *testing.T, s *settingsForSeam, prev chainhash.Hash, height uint32, timestamp time.Time, txs []*bt.Tx) *bsvutil.Block {
+	t.Helper()
+
+	msgBlock := &wire.MsgBlock{Header: wire.BlockHeader{Version: 1, Timestamp: timestamp, Bits: s.params.PowLimitBits}}
+
+	for _, tx := range txs {
 		msgTx := wire.NewMsgTx(1)
 		require.NoError(t, msgTx.Deserialize(bytes.NewReader(tx.Bytes())))
 		msgBlock.Transactions = append(msgBlock.Transactions, msgTx)
 	}
 
-	f.block = bsvutil.NewBlock(msgBlock)
-	f.block.SetHeight(1)
+	block := bsvutil.NewBlock(msgBlock)
+	block.SetHeight(int32(height)) //nolint:gosec // small test height
 
-	// The merkle root is computed by the same builder the sink drives, over a
-	// throwaway manager that carries only what pipelineHeaderFixture reads.
-	pipelineHeaderFixture(t, &SyncManager{logger: ulogger.TestLogger{}, settings: s.settings, chainParams: s.params}, f.block)
-	mineRegtestPoW(t, f.block)
+	// pipelineHeaderFixture runs over a throwaway manager carrying only what it reads, and points
+	// the block at genesis, so prev is set after it.
+	pipelineHeaderFixture(t, &SyncManager{logger: ulogger.TestLogger{}, settings: s.settings, chainParams: s.params}, block)
+	block.MsgBlock().Header.PrevBlock = prev
+	mineRegtestPoW(t, block)
 
-	f.hash = *f.block.Hash()
-
-	return f
+	return block
 }
 
 // settingsForSeam is the settings and chain-params pair every seam subtest
@@ -356,4 +369,234 @@ func requireSeamFile(t *testing.T, stack *legacyValidationStack, key chainhash.H
 	got, err := stack.subtrees.Exists(stack.ctx, key[:], fileType)
 	require.NoError(t, err)
 	require.Equal(t, want, got, "%s under %s: %s", fileType, key, why)
+}
+
+// seamChain is a run of regtest blocks over genesis in which each block spends the one before:
+// block 1 spends a stored parent, and every later block's one transaction spends the previous
+// block's, so each block reads outputs the block before it created.
+type seamChain struct {
+	blocks []*bsvutil.Block
+	hashes []chainhash.Hash
+	// parent is the stored transaction block 1 spends, one 10,000 satoshi P2PKH output.
+	parent *bt.Tx
+	// spends[i] is the non-coinbase transaction of block i+1.
+	spends []*bt.Tx
+}
+
+func newSeamChain(t *testing.T, s *settingsForSeam, length int) *seamChain {
+	t.Helper()
+
+	priv, pub := bec.PrivateKeyFromBytes([]byte("SEAM_CHAIN_KEY"))
+
+	payTo, err := bscript.NewP2PKHFromPubKeyBytes(pub.Compressed())
+	require.NoError(t, err)
+
+	parent := newSeamParent(t, 0x51, payTo, 1)
+	c := &seamChain{parent: parent}
+	start := time.Now().Truncate(time.Second)
+
+	prevTx, prevHash, sats := parent, *s.params.GenesisHash, uint64(10_000)
+
+	for height := uint32(1); height <= uint32(length); height++ { //nolint:gosec // small test length
+		sats -= 1_000
+
+		spend := transactions.Create(t,
+			transactions.WithPrivateKey(priv),
+			transactions.WithInput(prevTx, 0),
+			transactions.WithP2PKHOutputs(1, sats, pub),
+		)
+		coinbase := transactions.Create(t,
+			transactions.WithCoinbaseData(height, "/seam-chain/"),
+			transactions.WithP2PKHOutputs(1, seamSubsidy+1_000, pub),
+		)
+
+		block := newSeamBlock(t, s, prevHash, height, start.Add(time.Duration(height)*time.Second), []*bt.Tx{coinbase, spend})
+
+		c.blocks = append(c.blocks, block)
+		c.hashes = append(c.hashes, *block.Hash())
+		c.spends = append(c.spends, spend)
+
+		prevTx, prevHash = spend, *block.Hash()
+	}
+
+	return c
+}
+
+// isMinedCountingChain counts netsync's GetBlockIsMined calls, which only its parent-mined wait
+// makes on the commit path.
+type isMinedCountingChain struct {
+	blockchain.ClientI
+	calls atomic.Int64
+}
+
+func (c *isMinedCountingChain) GetBlockIsMined(ctx context.Context, hash *chainhash.Hash) (bool, error) {
+	c.calls.Add(1)
+
+	return c.ClientI.GetBlockIsMined(ctx, hash)
+}
+
+// Three blocks that each spend the one before commit through netsync and the real block validation
+// server. The last two cases split Legacy's and Block Validation's route setting, which BV-QUICK-028
+// forbids, to pin what that costs.
+func TestSeam_DependentBlocksCommitThroughRealBlockValidation(t *testing.T) {
+	tests := []struct {
+		name                         string
+		legacyQuick, validationQuick bool
+		aerospike                    bool
+	}{
+		{name: "quick validation on aerospike", legacyQuick: true, validationQuick: true, aerospike: true},
+		{name: "full validation"},
+		{name: "legacy on, block validation off", legacyQuick: true},
+		{name: "legacy off, block validation on", validationQuick: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const length = 3
+
+			cfg := newSettingsForSeam(t, seamRoute{quick: tt.validationQuick})
+			chain := newSeamChain(t, cfg, length)
+
+			// The last block is the checkpoint, so one header run proves all three.
+			cfg.params.Checkpoints = []chaincfg.Checkpoint{{Height: length, Hash: &chain.hashes[length-1]}}
+
+			var stack *legacyValidationStack
+			if tt.aerospike {
+				stack = newLegacyValidationStack(t, cfg.settings, openSeamAerospike(t, cfg.settings))
+			} else {
+				stack = newLegacyValidationStack(t, cfg.settings)
+			}
+
+			ctx := stack.ctx
+
+			_, _, err := stack.utxos.SpendAndCreate(ctx, chain.parent, 0, utxo.WithCreateOnly(),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: model.GenesisBlockID, BlockHeight: 0}),
+				utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+
+			// Legacy's own copy of the settings, taken after the stack has filled in the addresses
+			// both services need, so only the route setting can differ.
+			legacySettings := *cfg.settings
+			legacySettings.BlockValidation.QuickValidateBelowCheckpoint = tt.legacyQuick
+
+			sm := newLegacySyncManager(t, stack, &legacySettings, cfg.params)
+			isMined := &isMinedCountingChain{ClientI: stack.chain}
+			sm.blockchainClient = isMined
+
+			headers := make([]*wire.BlockHeader, 0, length)
+			for _, block := range chain.blocks {
+				headers = append(headers, &block.MsgBlock().Header)
+			}
+
+			require.True(t, sm.headerCache.Fill(*cfg.params.GenesisHash, 1, headers))
+
+			quickBefore := quickCommits(t)
+			prev := *cfg.params.GenesisHash
+			// Full validation leaves the parent's stamping to the setMined worker, which this stack
+			// runs only when told, so each block arrives before its parent is mined.
+			parentLeftUnmined := !tt.validationQuick
+
+			for i, block := range chain.blocks {
+				height := uint32(i + 1) //nolint:gosec // small test height
+				hash := chain.hashes[i]
+
+				origin := sm.blockOrigin(hash)
+				require.True(t, origin.headerProven, "every block must be proven, or the route is not the one under test")
+				require.Equal(t, height > 1 && !tt.legacyQuick, sm.needsParentMinedWait(origin, height), "Legacy's copy of the setting decides the parent-mined wait")
+
+				if parentLeftUnmined && i > 0 {
+					mined, err := stack.chain.GetBlockIsMined(ctx, &prev)
+					require.NoError(t, err)
+					require.False(t, mined, "precondition: block %d arrives before its parent is mined", height)
+				}
+
+				body := blockBodyBytes(t, block)
+				converted, err := sm.pipelineBlockSink(hash, &block.MsgBlock().Header, bytes.NewReader(body), sinkPayloadLen(body))
+				require.NoError(t, err)
+				require.True(t, converted)
+
+				attempts := 1
+				for !sm.commitParkedBlock(parkedBlock{hash: hash, prevBlock: prev}) {
+					t.Logf("block %d: commit attempt %d failed", height, attempts)
+
+					exists, err := stack.chain.GetBlockExists(ctx, &hash)
+					require.NoError(t, err)
+					require.False(t, exists, "block %d: a failed commit must store nothing, valid or invalid", height)
+
+					_, err = sm.blockPark.ReadConverted(ctx, hash)
+					require.NoError(t, err, "block %d: a failed commit must keep the record for the retry", height)
+
+					if parentLeftUnmined && i > 0 {
+						requireBlockMinedByValidation(t, stack, prev)
+					}
+
+					require.Less(t, attempts, 5, "block %d must commit on a retry", height)
+					attempts++
+
+					time.Sleep(100 * time.Millisecond)
+				}
+
+				t.Logf("block %d committed after %d attempt(s)", height, attempts)
+
+				if parentLeftUnmined && i > 0 {
+					if tt.legacyQuick {
+						// Full validation asks Block Validation's setMined worker for the parent before it
+						// gives up waiting, so the parent is mined by the time the block commits.
+						require.Equal(t, 1, attempts, "block %d: Legacy does not wait, and full validation has its parent mined", height)
+
+						mined, err := stack.chain.GetBlockIsMined(ctx, &prev)
+						require.NoError(t, err)
+						require.True(t, mined, "block %d's full validation must have had its parent mined", height)
+					} else {
+						require.Equal(t, 2, attempts, "block %d: Legacy's wait holds it, unvalidated, until its parent is mined", height)
+					}
+				}
+
+				// The full route leaves the stamping to block validation's setMined worker, which
+				// this stack has to be told to run; quick validation commits with mined_set. With
+				// Legacy on and Block Validation off nothing runs it, so the next block meets a
+				// parent that is not mined, and Legacy does not wait for it.
+				if !parentLeftUnmined || i == length-1 {
+					requireBlockMinedByValidation(t, stack, hash)
+				}
+
+				prev = hash
+			}
+
+			wantQuick := uint64(0)
+			if tt.validationQuick {
+				wantQuick = length
+			}
+
+			require.Equal(t, quickBefore+wantQuick, quickCommits(t), "Block Validation's copy of the setting decides the route")
+
+			if tt.legacyQuick {
+				require.Zero(t, isMined.calls.Load(), "a proven block on Legacy's quick route skips the parent-mined wait")
+			} else {
+				require.GreaterOrEqual(t, isMined.calls.Load(), int64(length-1), "every block above height 1 waits for its parent")
+			}
+
+			best, bestMeta, err := stack.chain.GetBestBlockHeader(ctx)
+			require.NoError(t, err)
+			require.Equal(t, chain.hashes[length-1].String(), best.Hash().String(), "the last block must be the tip")
+			require.Equal(t, uint32(length), bestMeta.Height)
+
+			spentOutputs := append([]*bt.Tx{chain.parent}, chain.spends[:length-1]...)
+
+			for i, tx := range chain.spends {
+				_, meta, err := stack.chain.GetBlockHeader(ctx, &chain.hashes[i])
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "block %d must carry no invalid mark", i+1)
+
+				md, err := stack.utxos.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+				require.NoError(t, err)
+				require.Contains(t, md.BlockIDs, meta.ID, "block %d's transaction must be stamped with it", i+1)
+
+				resp, err := stack.utxos.GetSpend(ctx, &utxo.Spend{TxID: spentOutputs[i].TxIDChainHash(), Vout: 0})
+				require.NoError(t, err)
+				require.NotNil(t, resp.SpendingData, "block %d must spend the output before it", i+1)
+				require.Equal(t, tx.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+			}
+		})
+	}
 }
