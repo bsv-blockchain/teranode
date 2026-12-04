@@ -18,6 +18,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -57,102 +59,141 @@ func (s *decorateSpyStore) BatchPreviousOutputsDecorate(ctx context.Context, txs
 func TestValidate_OutpointOnlySpend(t *testing.T) {
 	tracing.SetupMockTracer()
 
-	ctx := context.Background()
-	logger := ulogger.NewErrorTestLogger(t)
-	tSettings := test.CreateBaseTestSettings(t)
-	// OutpointOnlySpend is only legitimate at or below a checkpoint; model a checkpoint
-	// above the test height so the validator's below-checkpoint guard permits the fast path.
-	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
+	for _, row := range []struct{ strict, skipPublishing bool }{{false, false}, {true, false}, {true, true}} {
+		strict := row.strict
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///outpointonly_spend")
-	require.NoError(t, err)
+		t.Run(fmt.Sprintf("strict %t, skip txmeta publishing %t", strict, row.skipPublishing), func(t *testing.T) {
+			ctx := context.Background()
+			logger := ulogger.NewErrorTestLogger(t)
+			tSettings := test.CreateBaseTestSettings(t)
+			// OutpointOnlySpend is only legitimate at or below a checkpoint; model a checkpoint
+			// above the test height so the validator's below-checkpoint guard permits the fast path.
+			tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
 
-	store, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
-	require.NoError(t, err)
-	require.NoError(t, store.SetBlockHeight(500))
-	require.NoError(t, store.SetMedianBlockTime(1700000000))
+			if strict {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+			}
 
-	// parentTx: coinbase-style with one P2PKH output (500 sat).
-	// Stored without extended inputs so it carries no satoshi metadata —
-	// any path that tries to read parent satoshis would fail.
-	parentTx := bt.NewTx()
-	coinbaseScript, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
-	require.NoError(t, err)
-	coinbaseInput := &bt.Input{
-		PreviousTxOutIndex: 0xffffffff,
-		SequenceNumber:     0xffffffff,
-		UnlockingScript:    bscript.NewFromBytes([]byte{0x00}),
+			utxoStoreURL, err := url.Parse(fmt.Sprintf("sqlitememory:///outpointonly_spend_%t_%t", strict, row.skipPublishing))
+			require.NoError(t, err)
+
+			store, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
+			require.NoError(t, err)
+			require.NoError(t, store.SetBlockHeight(500))
+			require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+			// parentTx: coinbase-style with one P2PKH output (500 sat).
+			// Stored without extended inputs so it carries no satoshi metadata —
+			// any path that tries to read parent satoshis would fail.
+			parentTx := bt.NewTx()
+			coinbaseScript, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
+			require.NoError(t, err)
+			coinbaseInput := &bt.Input{
+				PreviousTxOutIndex: 0xffffffff,
+				SequenceNumber:     0xffffffff,
+				UnlockingScript:    bscript.NewFromBytes([]byte{0x00}),
+			}
+			zeroHash := new(chainhash.Hash)
+			err = coinbaseInput.PreviousTxIDAdd(zeroHash)
+			require.NoError(t, err)
+			parentTx.Inputs = append(parentTx.Inputs, coinbaseInput)
+			parentTx.Outputs = append(parentTx.Outputs, &bt.Output{
+				Satoshis:      500,
+				LockingScript: coinbaseScript,
+			})
+
+			// Store parent with WithSkipExtendedInputs so no fee/extension is required.
+			_, err = store.Create(ctx, parentTx, 499, utxostore.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+
+			// childTx: spends parentTx output:0.
+			// Inputs are NOT extended (no PreviousTxScript, no PreviousTxSatoshis).
+			childTx := bt.NewTx()
+			childInput := &bt.Input{
+				PreviousTxOutIndex: 0,
+				SequenceNumber:     0xfffffffe,
+				UnlockingScript:    bscript.NewFromBytes([]byte{0x00}),
+			}
+			err = childInput.PreviousTxIDAdd(parentTx.TxIDChainHash())
+			require.NoError(t, err)
+			childTx.Inputs = append(childTx.Inputs, childInput)
+			childTx.Outputs = append(childTx.Outputs, &bt.Output{
+				Satoshis:      400,
+				LockingScript: coinbaseScript,
+			})
+
+			v := &Validator{
+				logger:      logger,
+				utxoStore:   store,
+				settings:    tSettings,
+				txValidator: NewTxValidator(logger, tSettings),
+				stats:       gocore.NewStat("validator"),
+			}
+
+			// Under strict lane input the txmeta of a spend that created no record is skipped and counted,
+			// with no error line and nothing on the topic.
+			producer := kafka.NewKafkaAsyncProducerMock()
+			captured := &capturingLogger{}
+
+			if strict {
+				v.txmetaKafkaProducerClient = producer
+				v.logger = captured
+			}
+
+			skippedBefore := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing)
+
+			opts := &Options{
+				SkipUtxoCreation:     true,
+				SkipScriptValidation: true,
+				SkipPolicyChecks:     true,
+				OutpointOnlySpend:    true,
+				IgnoreLocked:         true,
+				SkipTxMetaPublishing: row.skipPublishing,
+			}
+
+			_, err = v.ValidateWithOptions(ctx, childTx, 500, opts)
+			require.NoError(t, err, "outpoint-only spend on un-extended input must succeed")
+
+			if strict {
+				// A request that publishes no txmeta has nothing to skip, so nothing is counted.
+				wantSkipped := skippedBefore + 1
+				if row.skipPublishing {
+					wantSkipped = skippedBefore
+				}
+
+				require.InDelta(t, wantSkipped, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing), 0)
+				require.Empty(t, producer.PublishChannel())
+
+				for _, line := range captured.lines {
+					require.NotContains(t, line, "txmeta", "a skipped txmeta logs nothing")
+				}
+			}
+
+			// Verify the parent output is now spent by attempting to spend it with a
+			// different competing transaction. The store records childTx's spending_data
+			// on the output; any other spender must be rejected with ErrSpent.
+			competingTx := bt.NewTx()
+			competingInput := &bt.Input{
+				PreviousTxOutIndex: 0,
+				SequenceNumber:     0xfffffffe,
+				UnlockingScript:    bscript.NewFromBytes([]byte{0x01}), // different unlocking script → different txid
+			}
+			err = competingInput.PreviousTxIDAdd(parentTx.TxIDChainHash())
+			require.NoError(t, err)
+			competingTx.Inputs = append(competingTx.Inputs, competingInput)
+			competingTx.Outputs = append(competingTx.Outputs, &bt.Output{
+				Satoshis:      300,
+				LockingScript: coinbaseScript,
+			})
+
+			_, err = store.Spend(ctx, competingTx, 500, utxostore.IgnoreFlags{
+				IgnoreLocked:      true,
+				SkipUTXOHashCheck: true,
+			})
+			require.Error(t, err, "competing spender must be rejected after outpoint-only spend committed the first spender")
+		})
 	}
-	zeroHash := new(chainhash.Hash)
-	err = coinbaseInput.PreviousTxIDAdd(zeroHash)
-	require.NoError(t, err)
-	parentTx.Inputs = append(parentTx.Inputs, coinbaseInput)
-	parentTx.Outputs = append(parentTx.Outputs, &bt.Output{
-		Satoshis:      500,
-		LockingScript: coinbaseScript,
-	})
-
-	// Store parent with WithSkipExtendedInputs so no fee/extension is required.
-	_, err = store.Create(ctx, parentTx, 499, utxostore.WithSkipExtendedInputs(true))
-	require.NoError(t, err)
-
-	// childTx: spends parentTx output:0.
-	// Inputs are NOT extended (no PreviousTxScript, no PreviousTxSatoshis).
-	childTx := bt.NewTx()
-	childInput := &bt.Input{
-		PreviousTxOutIndex: 0,
-		SequenceNumber:     0xfffffffe,
-		UnlockingScript:    bscript.NewFromBytes([]byte{0x00}),
-	}
-	err = childInput.PreviousTxIDAdd(parentTx.TxIDChainHash())
-	require.NoError(t, err)
-	childTx.Inputs = append(childTx.Inputs, childInput)
-	childTx.Outputs = append(childTx.Outputs, &bt.Output{
-		Satoshis:      400,
-		LockingScript: coinbaseScript,
-	})
-
-	v := &Validator{
-		logger:      logger,
-		utxoStore:   store,
-		settings:    tSettings,
-		txValidator: NewTxValidator(logger, tSettings),
-		stats:       gocore.NewStat("validator"),
-	}
-
-	opts := &Options{
-		SkipUtxoCreation:     true,
-		SkipScriptValidation: true,
-		SkipPolicyChecks:     true,
-		OutpointOnlySpend:    true,
-		IgnoreLocked:         true,
-	}
-
-	_, err = v.ValidateWithOptions(ctx, childTx, 500, opts)
-	require.NoError(t, err, "outpoint-only spend on un-extended input must succeed")
-
-	// Verify the parent output is now spent by attempting to spend it with a
-	// different competing transaction. The store records childTx's spending_data
-	// on the output; any other spender must be rejected with ErrSpent.
-	competingTx := bt.NewTx()
-	competingInput := &bt.Input{
-		PreviousTxOutIndex: 0,
-		SequenceNumber:     0xfffffffe,
-		UnlockingScript:    bscript.NewFromBytes([]byte{0x01}), // different unlocking script → different txid
-	}
-	err = competingInput.PreviousTxIDAdd(parentTx.TxIDChainHash())
-	require.NoError(t, err)
-	competingTx.Inputs = append(competingTx.Inputs, competingInput)
-	competingTx.Outputs = append(competingTx.Outputs, &bt.Output{
-		Satoshis:      300,
-		LockingScript: coinbaseScript,
-	})
-
-	_, err = store.Spend(ctx, competingTx, 500, utxostore.IgnoreFlags{
-		IgnoreLocked:      true,
-		SkipUTXOHashCheck: true,
-	})
-	require.Error(t, err, "competing spender must be rejected after outpoint-only spend committed the first spender")
 }
 
 // TestValidate_OutpointOnlySpend_ConflictingFallbackMinimalCreate is the regression

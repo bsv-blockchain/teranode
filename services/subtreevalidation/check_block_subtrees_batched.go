@@ -510,7 +510,10 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	}
 
 	// Under strict lane input a parent without a position goes to the per-transaction path, whose
-	// parent read refuses it before any spend.
+	// parent read refuses it before any spend. The position itself is not kept: SpendAndCreateMulti
+	// writes the child's copy from the positions its own spends return (or, for a parent in the same
+	// list, the position the list gave it), and this path sends no parent positions in txmeta. The check only makes sure a parent without one never
+	// reaches the bulk write.
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil
@@ -639,22 +642,12 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 
 	created := 0
 
-	// Under strict lane input the validator refuses a txmeta entry without its parents' positions,
-	// which this path does not yet send, so it skips the entry and counts it here once per list
-	// instead of an error line per transaction.
-	strict := u.laneStrict()
-	unpublished := 0
-
 	for n, r := range results {
 		if r.Status == utxo.MultiTxCreated {
 			created++
 
-			if strict {
-				unpublished++
-
-				continue
-			}
-
+			// This path sends no parent positions, so under strict lane input the validator skips
+			// the entry and counts it (parents_not_read); with no txmeta producer it does nothing.
 			checker.PublishTxMeta(r.Meta, &txids[n], true)
 
 			continue
@@ -663,11 +656,6 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		// Existed, failed or parent failed: today's path decides, including the
 		// already-mined-on-our-chain and conflicting checks.
 		b.fallback[list[n]] = true
-	}
-
-	if unpublished > 0 {
-		lane.CountStrictRefusal("subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, unpublished)
-		u.logger.Warnf("[processTransactionsBatched] strict lane input: published no txmeta for %d created transactions, whose parent lane positions this path does not send", unpublished)
 	}
 
 	prometheusSubtreeValidationBatchTxs.WithLabelValues("created").Add(float64(created))
