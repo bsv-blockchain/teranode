@@ -114,7 +114,7 @@ func TestRawRecordHandler(t *testing.T) {
 			{fields.Utxos.String(), particle_type.LIST, wireBlobList([]byte{1, 2}, []byte{3})},
 		}})
 
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 		require.Len(t, *chunks, 1)
 		require.Len(t, (*chunks)[0], 1)
 
@@ -141,7 +141,7 @@ func TestRawRecordHandler(t *testing.T) {
 		set, chunks := newSet(1024)
 		feedRaw(t, set.newHandler(), rawTestRecord{digest: 1, end: true})
 
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 		require.Len(t, *chunks, 1)
 		require.Nil(t, (*chunks)[0][0].Record.Bins)
 	})
@@ -157,7 +157,7 @@ func TestRawRecordHandler(t *testing.T) {
 		feedRaw(t, h2, rawTestRecord{digest: 9, end: true})
 		require.Len(t, *chunks, 2, "two full chunks from the first handler")
 
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 		require.Len(t, *chunks, 4)
 
 		var digests []byte
@@ -171,7 +171,7 @@ func TestRawRecordHandler(t *testing.T) {
 		require.Len(t, (*chunks)[0], 2)
 		require.Len(t, (*chunks)[1], 2)
 
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 		require.Len(t, *chunks, 4, "a second flushAll sends nothing")
 	})
 
@@ -187,7 +187,7 @@ func TestRawRecordHandler(t *testing.T) {
 		h.DiscardRecord()
 		require.Nil(t, h.(*rawRecordHandler).cur, "DiscardRecord drops the record it was building")
 
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 		require.Len(t, *chunks, 1)
 		require.Len(t, (*chunks)[0], 1)
 		require.Equal(t, byte(2), (*chunks)[0][0].Record.Key.Digest()[0])
@@ -204,7 +204,7 @@ func TestRawRecordHandler(t *testing.T) {
 		require.NoError(t, h.BeginRecord(make([]byte, 20), 0, 0))
 		require.ErrorIs(t, h.EndRecord(), context.Canceled, "the full chunk is not submitted")
 
-		set.flushAll()
+		require.ErrorIs(t, set.flushAll(), context.Canceled, "the unsubmitted chunk is dropped")
 		require.Empty(t, *chunks)
 	})
 
@@ -228,7 +228,7 @@ func TestRawRecordHandler(t *testing.T) {
 		}
 
 		wg.Wait()
-		set.flushAll()
+		require.NoError(t, set.flushAll())
 
 		total := 0
 		for _, chunk := range *chunks {

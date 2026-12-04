@@ -14,9 +14,10 @@ import (
 // of different nodes concurrently. Each handler decodes its records in the goroutine that read them
 // off the wire, with no per-record channel, and passes every full chunk to submit there. submit blocks
 // while the worker's chunk group is full, so a slow delete batch slows the wire read rather than
-// letting records pile up. Once ctx is done a handler starts no new submit, because the worker has
-// stopped waiting for the query. A submit already waiting for a slot in the chunk group still hands
-// its chunk over when the slot frees, as the record stream's processor did.
+// letting records pile up. A handler checks ctx before each submit and submits nothing once it is
+// done, because the worker has stopped waiting for the query. A submit begun before that, including
+// one waiting for a slot in the chunk group, still hands its chunk over, as the record stream's
+// processor could.
 type rawRecordHandlerSet struct {
 	ctx       context.Context
 	namespace string
@@ -55,17 +56,20 @@ func (s *rawRecordHandlerSet) newHandler() aerospike.RawRecordHandler {
 }
 
 // flushAll submits every handler's partial chunk. It is called once the query has returned, when no
-// handler is running.
-func (s *rawRecordHandlerSet) flushAll() {
+// handler is running. Once ctx is done it stops and returns ctx's error, and the chunks it has not
+// submitted are dropped.
+func (s *rawRecordHandlerSet) flushAll() error {
 	s.mu.Lock()
 	handlers := append([]*rawRecordHandler(nil), s.handlers...)
 	s.mu.Unlock()
 
 	for _, h := range handlers {
 		if err := h.flush(); err != nil {
-			return
+			return err
 		}
 	}
+
+	return nil
 }
 
 // binName is the query's own string for a bin name, so the map key costs no allocation.
