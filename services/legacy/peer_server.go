@@ -3514,7 +3514,7 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		activeNetParams.DefaultPort = cfg.Port
 	}
 
-	workingDir, _ := config.Get("legacy_workingDir", "../../data")
+	workingDir := tSettings.Legacy.WorkingDir
 
 	// get the full path to the data directory
 	cfg.DataDir, err = filepath.Abs(workingDir)
