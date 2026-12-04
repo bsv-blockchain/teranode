@@ -473,6 +473,46 @@ func TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockPro
 	}
 }
 
+// With Block Validation's route setting off and Legacy's on, Legacy skips the parent-mined wait
+// (BV-QUICK-028). A parent still not mined when full validation gives up must leave the block
+// unjudged and retry-later, not invalid.
+func TestProcessBlockFound_AnUnminedParentOnTheLegacyFullRouteIsRetryLater(t *testing.T) {
+	us := newUnifiedRouteServer(t, "unified_route_parent_not_mined")
+
+	ctx := context.Background()
+
+	us.s.settings.BlockValidation.QuickValidateBelowCheckpoint = false
+	us.s.settings.BlockValidation.IsParentMinedRetryMaxRetry = 1
+	us.s.settings.BlockValidation.IsParentMinedRetryBackoffDuration = time.Millisecond
+
+	// Full validation asks the setMined worker for the parent before it gives up; drop that
+	// request, as a worker busy with earlier blocks would not reach it in time.
+	us.s.blockValidation.setMinedDisabled = true
+
+	parent := unifiedRouteCoinbaseOnlyBlock(t, us, us.genesis, 1)
+	require.NoError(t, us.client.AddBlock(ctx, parent, "legacy"))
+
+	mined, err := us.client.GetBlockIsMined(ctx, parent.Hash())
+	require.NoError(t, err)
+	require.False(t, mined, "precondition: the parent is in the chain and not mined")
+
+	block := unifiedRouteCoinbaseOnlyBlock(t, us, *parent.Hash(), 2)
+	for ok, _, _ := block.Header.HasMetTargetDifficulty(); !ok; ok, _, _ = block.Header.HasMetTargetDifficulty() {
+		block.Header.Nonce++
+	}
+
+	err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "given up waiting on previous blocks")
+	require.True(t, errors.IsTransientLocalError(err), "an unmined parent is a local condition the park keeps the block for: %v", err)
+	require.False(t, errors.Is(err, errors.ErrBlockInvalid), "an unmined parent is not a verdict on the block: %v", err)
+
+	exists, err := us.client.GetBlockExists(ctx, block.Hash())
+	require.NoError(t, err)
+	require.False(t, exists, "the block must not be stored, valid or invalid")
+	require.Equal(t, []chainhash.Hash{*parent.Hash()}, us.addedBlocks(), "only the parent reached AddBlock")
+}
+
 // TestProcessBlockFound_AKeyMismatchingLocalSubtreeFileIsACorruptRecordOnTheLegacyRoute pins the
 // unified branch's treatment of a structure file that does not hash to the key it is stored under.
 // The read that rejects it returns a bare ProcessingError carrying only a data marker, which the

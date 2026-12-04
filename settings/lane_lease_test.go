@@ -49,6 +49,35 @@ func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
 	require.False(t, LaneMigration("").Stamps())
 }
 
+// Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
+// node mid-conversion keeps counting what is missing instead of refusing it.
+func TestLaneStrict(t *testing.T) {
+	tests := []struct {
+		name     string
+		step     LaneMigration
+		finished bool
+		want     bool
+	}{
+		{"off", LaneMigrationOff, false, false},
+		{"off with the conversion finished", LaneMigrationOff, true, false},
+		{"shadow", LaneMigrationShadow, false, false},
+		{"shadow with the conversion finished", LaneMigrationShadow, true, true},
+		{"rows", LaneMigrationRows, false, true},
+		{"lanes", LaneMigrationLanes, false, true},
+		{"unknown value", LaneMigration("on"), true, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := NewSettings()
+			s.UtxoStore.LaneMigration = tt.step
+			s.UtxoStore.SetLaneConversionFinished(tt.finished)
+
+			require.Equal(t, tt.want, s.UtxoStore.LaneStrict())
+		})
+	}
+}
+
 func TestLaneLeaseDefaults(t *testing.T) {
 	s := NewSettings()
 

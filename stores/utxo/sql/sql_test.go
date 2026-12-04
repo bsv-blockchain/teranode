@@ -998,6 +998,7 @@ func Test_SmokeTests(t *testing.T) {
 		require.NoError(t, err)
 
 		tests.SetMined(t, db)
+		tests.SetMinedMissingRecord(t, db)
 	})
 
 	t.Run("sql conflicting tx", func(t *testing.T) {
