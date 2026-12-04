@@ -719,6 +719,80 @@ func TestApplyLockClearWorkReportsEveryFailure(t *testing.T) {
 	})
 }
 
+// TestSetMinedMultiRepeatReportsOlderBlocks checks that marking a record mined again in the same
+// block still reports the blocks it was mined in before, which the double-spend check reads.
+func TestSetMinedMultiRepeatReportsOlderBlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+	}{
+		{name: "lua"},
+		{name: "expressions", expressions: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnableSetMinedFilterExpressions = tc.expressions
+
+			store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://./data/external&block_retention=100")
+
+			tx := txWithOutputs(t, 2)
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+			older := utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true}
+			this := utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 101, OnLongestChain: true}
+
+			_, err = store.SetMinedMulti(ctx, hashes, older)
+			require.NoError(t, err)
+
+			ids, err := store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()])
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			// The same repeat beside a missing record, as setMined resends a failed batch.
+			missing := &chainhash.Hash{0xDE, 0xAD, 0xBE, 0xEF}
+			ids, err = store.SetMinedMulti(ctx, append(hashes, missing), this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			if !tc.expressions {
+				return
+			}
+
+			// A record that is gone when its block ids are read is reported not found, with no list.
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if err := client.BatchOperate(policy, records); err != nil {
+					return err
+				}
+
+				for _, r := range records {
+					if read, ok := r.(*aerospike.BatchRead); ok && slices.Equal(read.BinNames, []string{fields.BlockIDs.String()}) {
+						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
+					}
+				}
+
+				return nil
+			}
+
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.NotContains(t, ids, *tx.TxIDChainHash())
+		})
+	}
+}
+
 // TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup checks that a cleanup
 // failure after a successful mined update leaves SetMinedMulti as a StorageError,
 // so legacy sync keeps the block for a retry instead of rejecting it.

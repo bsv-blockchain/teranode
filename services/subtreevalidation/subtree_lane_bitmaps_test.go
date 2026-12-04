@@ -462,6 +462,7 @@ func TestBlessMissingTransactions_KeepsThePositionTheCreateReturns(t *testing.T)
 // At shadow subtree validation fills the lane position of metadata that came back without one,
 // GetMeta's, from the store; a record that has its position, or lanes off, needs no read, and a
 // failure to read it leaves it at zero without an error, because the position is only measured.
+// Under strict lane input a read that gives no position, or fails, is an error.
 func TestFillLanePosition(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -469,6 +470,8 @@ func TestFillLanePosition(t *testing.T) {
 		has     uint64
 		getErr  error
 		getNone bool
+		strict  bool
+		wantErr bool
 		want    uint64
 		reads   bool
 	}{
@@ -477,10 +480,15 @@ func TestFillLanePosition(t *testing.T) {
 		{name: "shadow, the position not read", mode: settings.LaneMigrationShadow, getErr: errors.NewStorageError("down"), reads: true},
 		{name: "shadow, the store returns no record and no error", mode: settings.LaneMigrationShadow, getNone: true, reads: true},
 		{name: "off", mode: settings.LaneMigrationOff},
+		{name: "strict", mode: settings.LaneMigrationShadow, strict: true, want: lane.Pack(8, 14), reads: true},
+		{name: "strict, the position already there", mode: settings.LaneMigrationShadow, strict: true, has: lane.Pack(3, 7), want: lane.Pack(3, 7)},
+		{name: "strict, the position not read", mode: settings.LaneMigrationShadow, strict: true, getErr: errors.NewStorageError("down"), reads: true, wantErr: true},
+		{name: "strict, the store returns no record and no error", mode: settings.LaneMigrationShadow, strict: true, getNone: true, reads: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.UtxoStore.LaneMigration = tc.mode
+			tSettings.UtxoStore.SetLaneConversionFinished(tc.strict)
 
 			store := &utxo.MockUtxostore{}
 
@@ -494,7 +502,17 @@ func TestFillLanePosition(t *testing.T) {
 			server := &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: store}
 
 			md := &meta.Data{Fee: 1, LanePosition: tc.has}
-			server.fillLanePosition(context.Background(), &chainhash.Hash{0x01}, md)
+			err := server.fillLanePosition(context.Background(), &chainhash.Hash{0x01}, md)
+
+			switch {
+			case tc.wantErr && tc.getErr != nil:
+				require.ErrorIs(t, err, tc.getErr, "the store's own error stays in the chain")
+			case tc.wantErr:
+				require.Error(t, err)
+			default:
+				require.NoError(t, err)
+			}
+
 			require.Equal(t, tc.want, md.LanePosition)
 
 			if !tc.reads {
