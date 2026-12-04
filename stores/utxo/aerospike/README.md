@@ -666,8 +666,15 @@ rollback of such a record would delete a page under the spend of a descendant.
   conflicting record at that height although it is still creating. That height is the height of
   the node plus the retention, and the pruner runs as the chain advances. So a block that is the
   next block of the chain, and finds such a record in its way, is refused on every attempt until
-  other blocks advance the chain or the spender gets its record. No production sequence that
-  leaves a spender with no record for good is known.
+  other blocks advance the chain or the spender gets its record. While every writer runs
+  create-first no sequence that leaves a spender with no record for good is known: a combined call
+  writes the record before it spends. Two writers still leave one. A spend-first writer whose
+  create is lost keeps the spends, which names a spender with no record until the same call is
+  repeated, and this is what a node does for the records of the other ordering after
+  `utxostore_useCreateFirstOrder` is turned off, or on a node that has not taken a fleet-wide flip
+  yet. A caller that passes `SkipUtxoCreation` writes a spender with no record whatever the
+  ordering. The operator exit in both cases is `teranodecli free-spent-output`, which frees the
+  output the missing spender holds.
 - **A record that belongs to a block never ends as conflicting.** A record that carries the
   `markOwed` stamp or a block ID is the record of a transaction in a block, and the roll-forward
   cannot tell which chain that block is on. Marking it conflicting, with every transaction that
