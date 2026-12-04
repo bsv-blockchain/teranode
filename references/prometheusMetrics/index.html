@@ -7790,6 +7790,11 @@
 <td>Total conflict-resolution WAL intent replays at startup, by result (label: <code>result</code>)</td>
 </tr>
 <tr>
+<td><code>teranode_blockassembly_subtree_store_step_seconds</code></td>
+<td>HistogramVec</td>
+<td>Wall time of each step of storing a subtree: meta_build, meta_write, subtree_write (label: <code>step</code>)</td>
+</tr>
+<tr>
 <td><code>teranode_blockassembly_last_mining_candidate_timestamp_seconds</code></td>
 <td>Gauge</td>
 <td>Unix time at which block assembly last served a mining candidate</td>
@@ -9599,6 +9604,11 @@
 <td><code>teranode_subtreeprocessor_late_mined_dropped_total</code></td>
 <td>Counter</td>
 <td>Handed-off transactions dropped, on arrival or when placed, because a block applied within <code>blockassembly_minedTxSetRetention</code>, plus any double-spend window, already mined them. Each one would otherwise have gone back into block assembly</td>
+</tr>
+<tr>
+<td><code>teranode_subtreeprocessor_reorg_phase_seconds</code></td>
+<td>HistogramVec</td>
+<td>Wall time of each phase of a fork reorg (op=reorgBlocks) or reset (op=reset) (labels: <code>op</code>, <code>phase</code>). <code>after_last_phase</code> is recorded only when the operation failed, and is the time spent in the phase that failed</td>
 </tr>
 </tbody>
 </table>
