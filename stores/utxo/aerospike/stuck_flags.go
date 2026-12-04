@@ -190,8 +190,11 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 	}
 
 	if binIsTrue(master.Bins[fields.External.String()]) {
-		if state.RawDataMissing, err = s.rawDataMissing(ctx, hash); err != nil {
-			return nil, nil, err
+		missing, probeErr := s.rawDataMissing(ctx, hash)
+		if probeErr != nil {
+			s.logger.Warnf("[StuckFlags][%s] raw data diagnostic failed: %v", hash.String(), probeErr)
+		} else {
+			state.RawDataMissing = missing
 		}
 	}
 

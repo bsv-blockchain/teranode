@@ -13,6 +13,8 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -67,6 +69,12 @@ func (j *hookJudge) MinedOnMainChain(ctx context.Context, state *utxo.StuckFlagS
 }
 
 func (j *hookJudge) Basis() string { return j.inner.Basis() }
+
+type failingExistsBlobStore struct{ blob.Store }
+
+func (s failingExistsBlobStore) Exists(context.Context, []byte, fileformat.FileType, ...options.FileOption) (bool, error) {
+	return false, context.DeadlineExceeded
+}
 
 // stuckChild spends one output of parent.
 func stuckChild(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
@@ -598,6 +606,19 @@ func TestClearStuckFlags(t *testing.T) {
 					res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
 					require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData, kept)
 				}
+			},
+		},
+		{
+			name: "a failed raw data probe does not prevent clearing a mined parent",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+				f.store.externalStore = failingExistsBlobStore{Store: f.store.externalStore}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Empty(t, res.Refusal)
+				require.Equal(t, []uint32{1}, indexes(res.Cleared))
+				require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData)
+				require.NoError(t, spend(t, f, 5, false))
 			},
 		},
 		{
