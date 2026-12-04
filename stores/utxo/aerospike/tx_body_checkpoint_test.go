@@ -90,8 +90,8 @@ func rawBins(t *testing.T, store *Store, hash *chainhash.Hash) aerospike.BinMap 
 	return rec.Bins
 }
 
-// requireBodyShape checks the stored record: no inputs bin and an empty outputs slot where utxos
-// has one when the body was skipped, the whole body otherwise.
+// requireBodyShape checks the stored record: no inputs bin and an empty outputs slot wherever the
+// utxos slot is empty when the body was skipped, the whole body otherwise.
 func requireBodyShape(t *testing.T, store *Store, tx *bt.Tx, skipped bool) {
 	t.Helper()
 
