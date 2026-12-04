@@ -331,6 +331,17 @@ func TestTrimExternalTx(t *testing.T) {
 		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
 	})
 
+	t.Run("fails when the record is external but neither file exists", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		require.NoError(t, store.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx))
+
+		_, err := store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+	})
+
 	t.Run("keeps .tx when an .outputs file with other bytes is already there", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
@@ -376,4 +387,65 @@ func TestTrimExternalTx(t *testing.T) {
 			require.Equal(t, tc.outcome, outcome)
 		})
 	}
+}
+
+// TestTrimExternalRecordChecks pins the record checks that run before any file is touched: which
+// records are skipped, and the malformed slots and mismatches that stop a conversion.
+func TestTrimExternalRecordChecks(t *testing.T) {
+	hash := chainhash.HashH([]byte("trim-check"))
+
+	t.Run("skips", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			bins    aerospike.BinMap
+			outcome TrimExternalOutcome
+		}{
+			{"not external", aerospike.BinMap{}, TrimExternalNotExternal},
+			{"mid-create", aerospike.BinMap{fields.External.String(): true, fields.Creating.String(): true}, TrimExternalCreating},
+			{"conflicting", aerospike.BinMap{fields.External.String(): true, fields.Conflicting.String(): true}, TrimExternalConflicting},
+			{"no block", aerospike.BinMap{fields.External.String(): true}, TrimExternalNotMined},
+		}
+
+		for _, tc := range cases {
+			outcome, skip := trimExternalSkip(tc.bins, trimTestCheckpoint)
+			require.True(t, skip, tc.name)
+			require.Equal(t, tc.outcome, outcome, tc.name)
+		}
+	})
+
+	t.Run("utxo slots", func(t *testing.T) {
+		hashBytes := make([]byte, chainhash.HashSize)
+		hashBytes[0] = 7
+		spent := append(append([]byte{}, hashBytes...), make([]byte, 36)...)
+
+		slots := make([][]byte, 3)
+		require.NoError(t, fillUtxoHashes(&hash, aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, hashBytes, spent}}, 0, slots))
+		require.Nil(t, slots[0])
+		require.Equal(t, hashBytes, slots[1])
+		require.Equal(t, hashBytes, slots[2], "a spent slot keeps only its utxo hash")
+
+		bad := []struct {
+			name string
+			bins aerospike.BinMap
+		}{
+			{"no utxos bin", aerospike.BinMap{}},
+			{"more slots than totalUtxos", aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, nil, nil, nil}}},
+			{"a slot shorter than a hash", aerospike.BinMap{fields.Utxos.String(): []interface{}{[]byte{1, 2, 3}}}},
+		}
+
+		for _, tc := range bad {
+			require.Error(t, fillUtxoHashes(&hash, tc.bins, 0, make([][]byte, 3)), tc.name)
+		}
+	})
+
+	t.Run("record and transaction disagree", func(t *testing.T) {
+		tx := bt.NewTx()
+		tx.Outputs = []*bt.Output{nil}
+
+		_, err := spendableOutputsFromRecord(&hash, tx, make([][]byte, 2), 500, false)
+		require.Error(t, err, "slot count differs from output count")
+
+		_, err = spendableOutputsFromRecord(&hash, tx, [][]byte{make([]byte, chainhash.HashSize)}, 500, false)
+		require.Error(t, err, "a hash for an output the transaction lacks")
+	})
 }
