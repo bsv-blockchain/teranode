@@ -215,6 +215,18 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	killed := restartedBlockValidation(t, f, &minedKillUtxoStore{Store: utxoStore, k: k}, &minedKillBlobStore{Store: subtreeStore, k: k}, &minedKillChain{ClientI: chain, k: k})
 
+	// The check compares a block's members with rows already stored, so it never reports on rows
+	// whose insert failed.
+	var checkedWithoutRows bool
+
+	rowsStoredAtCheck := func(_ *model.Block, _ membershipResult) {
+		if !reflect.DeepEqual(storedRows(t, f), want) {
+			checkedWithoutRows = true
+		}
+	}
+
+	killed.laneMembershipChecked = rowsStoredAtCheck
+
 	firstErr := killed.setTxMinedStatus(ctx, f.block.Hash())
 
 	k.mu.Lock()
@@ -227,12 +239,36 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
 
+	// The retry's mined write repeats the block on records the killed run may already have marked,
+	// and must still return every member's position: the membership check matches.
+	var membership []membershipResult
+
+	next.laneMembershipChecked = func(b *model.Block, res membershipResult) {
+		rowsStoredAtCheck(b, res)
+		membership = append(membership, res)
+	}
+
 	notMined, err := chain.GetBlocksMinedNotSet(ctx)
 	require.NoError(t, err)
 
 	for _, b := range notMined {
 		if err = next.setTxMinedStatus(ctx, b.Hash()); err != nil {
 			return minedKillResult{names: names, failure: "the retry failed: " + err.Error(), firstErr: firstErr, died: died}
+		}
+	}
+
+	if checkedWithoutRows {
+		return minedKillResult{names: names, failure: "the membership check ran before the block's rows were stored", firstErr: firstErr, died: died}
+	}
+
+	if len(membership) != len(notMined) {
+		return minedKillResult{names: names, failure: fmt.Sprintf("the retry checked %d of its %d blocks' lanes membership", len(membership), len(notMined)), firstErr: firstErr, died: died}
+	}
+
+	for _, res := range membership {
+		onlyCoinbase := len(res.exceptions) == 1 && res.exceptions[0].reason == lane.MembershipCoinbase && res.exceptions[0].n == 1
+		if res.outcome() != lane.MembershipMatch || !onlyCoinbase {
+			return minedKillResult{names: names, failure: fmt.Sprintf("the retry's membership check: %+v", res), firstErr: firstErr, died: died}
 		}
 	}
 
@@ -510,14 +546,22 @@ func TestMinedStepRowsRule(t *testing.T) {
 	cases := []struct {
 		name string
 		// prepare stores f's block as the case needs it.
-		prepare   func(t *testing.T, f quickLaneCommitFixture)
-		mined     bool
-		rows      bool
+		prepare func(t *testing.T, f quickLaneCommitFixture)
+		mined   bool
+		rows    bool
+		// checked is whether the lanes membership check ran, and outcome what it found; allUnder is
+		// whether every member is an under-claim.
+		checked   bool
+		outcome   string
+		allUnder  bool
 		absentInc float64
 		failures  float64
 	}{
 		{
-			name: "a block whose lane bitmaps files hold no position",
+			name:     "a block whose lane bitmaps files hold no position",
+			checked:  true,
+			outcome:  lane.MembershipMismatch,
+			allUnder: true,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, make([]lane.LaneBitmaps, len(f.block.Subtrees))))
@@ -540,9 +584,11 @@ func TestMinedStepRowsRule(t *testing.T) {
 			failures: 1,
 		},
 		{
-			name:  "a block whose lane bitmaps files hold one position fewer than its transactions",
-			mined: true,
-			rows:  true,
+			name:    "a block whose lane bitmaps files hold one position fewer than its transactions",
+			mined:   true,
+			rows:    true,
+			checked: true,
+			outcome: lane.MembershipMismatch,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				bitmaps := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
@@ -563,10 +609,14 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.block.Subtrees, f.block.TransactionCount = nil, 1
 				storeByFullValidation(t, f)
 			},
-			mined: true,
+			mined:   true,
+			checked: true,
+			outcome: lane.MembershipMatch,
 		},
 		{
-			name: "a block with transactions and no subtree list",
+			name:    "a block with transactions and no subtree list",
+			checked: true,
+			outcome: lane.MembershipPartial,
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				f.block.Subtrees = nil
 				storeByFullValidation(t, f)
@@ -584,6 +634,18 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 			absent := laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent)
 			failures := laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer)
+
+			checked, outcome, under := false, "", uint64(0)
+			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) {
+				checked, outcome = true, res.outcome()
+
+				for _, m := range res.mismatches {
+					if m.kind == lane.MembershipUnder {
+						under += m.count
+					}
+				}
+			}
+
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
 
 			require.Equal(t, c.mined, err == nil, "%v", err)
@@ -599,6 +661,12 @@ func TestMinedStepRowsRule(t *testing.T) {
 			}
 			require.Equal(t, absent+c.absentInc, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsAbsent))
 			require.Equal(t, failures+c.failures, laneMetric(t, "teranode_lane_row_insert_failures_total", "block", lane.BlockPeer))
+			require.Equal(t, c.checked, checked, "membership check ran")
+			require.Equal(t, c.outcome, outcome)
+
+			if c.allUnder {
+				require.Equal(t, f.block.TransactionCount-1, under, "every member is an under-claim")
+			}
 		})
 	}
 }
@@ -620,6 +688,8 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 		wantErr bool
 		// failFirstInsert fails the step's first row insert, as a transient store error would.
 		failFirstInsert bool
+		// checkedWithoutRows is a block that takes no rows and is still checked.
+		checkedWithoutRows bool
 	}{
 		{name: "a block that takes rows", rows: true},
 		{name: "a run that unmarks the block", unset: true},
@@ -635,6 +705,10 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			return rowsOf(t, []uint64{lane.Pack(3, 999)})
 		}},
 		{name: "a failed insert with nothing stored", wantErr: true, failFirstInsert: true},
+		// Block ID 0 has no coinbase position, so with no subtrees the block takes no rows.
+		{name: "a block stored as ID 0 with no subtrees", checkedWithoutRows: true, alter: func(_ quickLaneCommitFixture, block *model.Block, meta *model.BlockHeaderMeta) {
+			block.Subtrees, meta.ID = nil, 0
+		}},
 		{name: "lanes off", alter: func(f quickLaneCommitFixture, _ *model.Block, _ *model.BlockHeaderMeta) {
 			f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff
 		}},
@@ -668,7 +742,21 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 				f.bv.blockchainClient = &failFirstInsertChain{ClientI: f.bv.blockchainClient}
 			}
 
-			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0)
+			// The mined write's answers: each member's own position, none for a block of only its coinbase.
+			members := utxo.NewMinedLanePositions()
+			if !c.onlyCoinbase {
+				answers := members.Batch(utxo.MinedLaneRouteUtxoset)
+				for _, p := range distinctPositions(t, f) {
+					answers.Position(p)
+				}
+
+				answers.Flush()
+			}
+
+			var checked *membershipResult
+			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked = &res }
+
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0, members)
 			if c.wantErr {
 				require.Error(t, err)
 			} else {
@@ -684,6 +772,21 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 
 			if c.onlyCoinbase {
 				require.Equal(t, []lane.MapRow{coinbaseRowOf(t, f)}, rows)
+			}
+
+			// The membership check compares the rows the block keeps: they match its members, and it
+			// counts the coinbase's row position only when one is stored.
+			if c.checkedWithoutRows {
+				require.NotNil(t, checked, "membership check ran with no rows")
+				require.Equal(t, lane.MembershipMismatch, checked.outcome(), "every member is an under-claim: %+v", *checked)
+			}
+
+			if c.rows && !c.wantErr {
+				require.NotNil(t, checked, "membership check ran")
+				require.Equal(t, lane.MembershipMatch, checked.outcome(), "%+v", *checked)
+				storedCoinbase := slices.ContainsFunc(rows, func(r lane.MapRow) bool { return r.Lane == lane.CoinbaseLane })
+				countedCoinbase := slices.ContainsFunc(checked.exceptions, func(e membershipException) bool { return e.reason == lane.MembershipCoinbase })
+				require.Equal(t, storedCoinbase, countedCoinbase, "%+v", *checked)
 			}
 		})
 	}
