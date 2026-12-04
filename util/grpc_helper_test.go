@@ -960,16 +960,15 @@ func TestRetryTransient(t *testing.T) {
 	})
 
 	t.Run("no backoff given waits the default", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultRetryBackoff/2)
-		defer cancel()
+		var calls []time.Time
 
-		calls := 0
-		err := RetryTransient(ctx, 40, 0, "test", func(context.Context) error {
-			calls++
+		err := RetryTransient(context.Background(), 2, 0, "test", func(context.Context) error {
+			calls = append(calls, time.Now())
 			return unavailable
 		})
-		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
-		require.Equal(t, 1, calls)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Len(t, calls, 2)
+		require.GreaterOrEqual(t, calls[1].Sub(calls[0]), defaultRetryBackoff)
 	})
 }
 
