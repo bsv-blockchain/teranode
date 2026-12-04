@@ -38,6 +38,7 @@ var AssetStat = gocore.NewStat("Asset")
 //
 // Thread-safe: Echo framework and repository handle concurrent requests safely.
 type HTTP struct {
+	closePaidUTXOStatus func()
 	logger              ulogger.Logger
 	settings            *settings.Settings
 	repository          repository.Interface
@@ -209,7 +210,24 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 		logger.Warnf("[Asset] asset_corsAllowOrigins is empty: every browser origin is reflected and credentialed cross-origin responses are refused; list the operator origins that need cookie or Authorization access")
 	}
 
-	e.Use(middleware.CORSWithConfig(assetCORSConfig(corsAllowedOrigins)))
+	cors := middleware.CORSWithConfig(assetCORSConfig(corsAllowedOrigins))
+	if tSettings.Asset.UTXOStatusPriceSatoshis > 0 {
+		// Select exactly one CORS policy before Echo answers a preflight.
+		base := cors
+		paid := middleware.CORSWithConfig(paidStatusCORS(corsAllowedOrigins))
+		statusPath := tSettings.Asset.APIPrefix + "/utxos/status"
+		cors = func(next echo.HandlerFunc) echo.HandlerFunc {
+			ordinary, protected := base(next), paid(next)
+			return func(c echo.Context) error {
+				path := c.Request().URL.Path
+				if path == statusPath || path == "/.well-known/auth" {
+					return protected(c)
+				}
+				return ordinary(c)
+			}
+		}
+	}
+	e.Use(cors)
 
 	e.Use(middleware.GzipWithConfig(middleware.GzipConfig{
 		Skipper: shouldSkipGzipForLargeBinaryAssetResponse,
@@ -520,10 +538,6 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 	apiGroup.POST("/utxos/hex", h.GetUTXOs(HEX), heavyMW()...)
 	apiGroup.POST("/utxos/json", h.GetUTXOs(JSON), heavyMW()...)
 
-	// Bulk outpoint status with value, funding block and best-block binding.
-	// Same heavy-route limiter and request body as the routes above.
-	apiGroup.POST("/utxos/status", h.GetUTXOStatuses(), heavyMW()...)
-
 	apiGroup.GET("/bestblockheader", h.GetBestBlockHeader(BINARY_STREAM))
 	apiGroup.GET("/bestblockheader/hex", h.GetBestBlockHeader(HEX))
 	apiGroup.GET("/bestblockheader/json", h.GetBestBlockHeader(JSON))
@@ -651,6 +665,9 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 		return c.NoContent(http.StatusOK)
 	})
 
+	if err := h.registerPaidUTXOStatus(apiGroup, heavyMW()); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 
@@ -783,7 +800,11 @@ func (h *HTTP) Start(ctx context.Context, addr string) error {
 }
 
 func (h *HTTP) Stop(ctx context.Context) error {
-	return h.e.Shutdown(ctx)
+	err := h.e.Shutdown(ctx)
+	if h.closePaidUTXOStatus != nil {
+		h.closePaidUTXOStatus()
+	}
+	return err
 }
 
 func (h *HTTP) AddHTTPHandler(pattern string, handler http.Handler) error {

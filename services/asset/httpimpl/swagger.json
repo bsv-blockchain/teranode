@@ -1955,6 +1955,60 @@
         }
       }
     },
+    "/api/v1/utxos/status": {
+      "post": {
+        "description": "Request body is identical to POST /api/v1/utxos (concatenated 36-byte records).\nResponse body is a JSON object with the best block read, a bestBlockChanged flag\nand one result per record in input order, each with status unspent, spent or\nunknown (with a reason), and where known the output value, the funding block and\nthe spender. At the default zero price the route accepts plain HTTP. Operators\ncan set a fixed price per batch, requiring an authenticated BRC-105 payment.",
+        "consumes": [
+          "application/octet-stream"
+        ],
+        "tags": [
+          "utxo"
+        ],
+        "summary": "Bulk outpoint status lookup for clients that run no node (JSON response).",
+        "operationId": "getUTXOStatuses",
+        "parameters": [
+          {
+            "description": "Concatenated 36-byte outpoints, each a wire-order txid and little-endian vout.",
+            "name": "Body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/responses/utxoStatusResponse"
+          },
+          "400": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "401": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "402": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "409": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "413": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "429": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "500": {
+            "$ref": "#/responses/errorResponse"
+          },
+          "503": {
+            "$ref": "#/responses/errorResponse"
+          }
+        }
+      }
+    },
     "/api/v1/utxos/{hash}/json": {
       "get": {
         "description": "Returns detailed UTXO information for each output.",
@@ -3524,6 +3578,142 @@
       },
       "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
     },
+    "UTXOStatusBlockRef": {
+      "type": "object",
+      "title": "UTXOStatusBlockRef names the best block the batch was read against.",
+      "properties": {
+        "hash": {
+          "type": "string",
+          "x-go-name": "Hash"
+        },
+        "height": {
+          "type": "integer",
+          "format": "uint32",
+          "x-go-name": "Height"
+        }
+      },
+      "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
+    },
+    "UTXOStatusFunding": {
+      "type": "object",
+      "title": "UTXOStatusFunding describes the transaction that created the output.",
+      "properties": {
+        "blockHash": {
+          "type": "string",
+          "x-go-name": "BlockHash"
+        },
+        "blockHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "x-go-name": "BlockHeight"
+        },
+        "mined": {
+          "description": "Mined is true when the transaction is in a block on the current main chain.",
+          "type": "boolean",
+          "x-go-name": "Mined"
+        },
+        "unconfirmed": {
+          "description": "Unconfirmed is true when the node holds the transaction but it is not in a\nmain-chain block: it is unmined, or only in blocks that were reorged out. It\ndoes not claim the transaction sits in any mempool.",
+          "type": "boolean",
+          "x-go-name": "Unconfirmed"
+        }
+      },
+      "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
+    },
+    "UTXOStatusRecord": {
+      "type": "object",
+      "title": "UTXOStatusRecord is the answer for one requested outpoint.",
+      "properties": {
+        "funding": {
+          "$ref": "#/definitions/UTXOStatusFunding"
+        },
+        "immature": {
+          "description": "Immature is true when the output is not yet spendable: coinbase maturity,\nor a spend-height hold set by the alert system or a reassignment. A coinbase\noutput whose maturity cannot be checked, and a hold that may hide another\nstate, are reported as unknown instead.",
+          "type": "boolean",
+          "x-go-name": "Immature"
+        },
+        "lockingScriptSha256": {
+          "type": "string",
+          "x-go-name": "LockingScriptSha256"
+        },
+        "reason": {
+          "description": "Reason is set only when Status is \"unknown\".",
+          "type": "string",
+          "x-go-name": "Reason"
+        },
+        "satoshis": {
+          "description": "Satoshis and LockingScriptSha256 are set when the node still holds the\nfunding transaction body. Absent means \"not known\", not zero.",
+          "type": "integer",
+          "format": "uint64",
+          "x-go-name": "Satoshis"
+        },
+        "spender": {
+          "$ref": "#/definitions/UTXOStatusSpender"
+        },
+        "status": {
+          "type": "string",
+          "x-go-name": "Status"
+        },
+        "txid": {
+          "type": "string",
+          "x-go-name": "TxID"
+        },
+        "vout": {
+          "type": "integer",
+          "format": "uint32",
+          "x-go-name": "Vout"
+        }
+      },
+      "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
+    },
+    "UTXOStatusResponse": {
+      "type": "object",
+      "title": "UTXOStatusResponse is the body of POST /api/v1/utxos/status.",
+      "properties": {
+        "bestBlock": {
+          "$ref": "#/definitions/UTXOStatusBlockRef"
+        },
+        "bestBlockChanged": {
+          "description": "BestBlockChanged is true when the best block read after the lookups differs\nfrom BestBlock, i.e. the chain moved while the batch was being answered.\nCallers that need a single consistent view should retry.",
+          "type": "boolean",
+          "x-go-name": "BestBlockChanged"
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UTXOStatusRecord"
+          },
+          "x-go-name": "Results"
+        }
+      },
+      "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
+    },
+    "UTXOStatusSpender": {
+      "type": "object",
+      "title": "UTXOStatusSpender describes the input that spent the output.",
+      "properties": {
+        "blockHeight": {
+          "type": "integer",
+          "format": "uint32",
+          "x-go-name": "BlockHeight"
+        },
+        "mined": {
+          "description": "Mined is true when the spending transaction is in a main-chain block whose\nID matches the stored block at that height, and false when the spender is\nknown to be unmined (or only in blocks off the main chain). It is absent\nwhen that cannot be established: the spender's record is not held or cannot\nbe read, or a main-chain or block check failed. BlockHeight is only set when\nMined is true.",
+          "type": "boolean",
+          "x-go-name": "Mined"
+        },
+        "txid": {
+          "type": "string",
+          "x-go-name": "TxID"
+        },
+        "vin": {
+          "type": "integer",
+          "format": "int64",
+          "x-go-name": "Vin"
+        }
+      },
+      "x-go-package": "github.com/bsv-blockchain/teranode/services/asset/httpimpl"
+    },
     "ValidateBlockRequest": {
       "type": "object",
       "properties": {
@@ -4139,6 +4329,12 @@
       "schema": {
         "type": "object",
         "additionalProperties": {}
+      }
+    },
+    "utxoStatusResponse": {
+      "description": "UTXO status lookup result",
+      "schema": {
+        "$ref": "#/definitions/UTXOStatusResponse"
       }
     },
     "utxosByTxIDResponse": {

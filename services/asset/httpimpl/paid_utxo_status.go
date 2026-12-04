@@ -1,0 +1,348 @@
+package httpimpl
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+
+	bsvpay "github.com/bsv-blockchain/go-bsv-middleware/pkg/middleware"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
+	"github.com/bsv-blockchain/go-sdk/wallet"
+)
+
+const (
+	paidStatusFreshness    = 10 * time.Second
+	maxStatusPaymentHeader = 96 << 10
+	paidStatusObservedAt   = "X-BSV-Outpoint-Observed-At"
+)
+
+var (
+	errPaymentReused = errors.New("payment already redeemed")
+	errStatusExpired = errors.New("paid observation expired")
+)
+
+type paidStatusResponse struct {
+	Status    int
+	Body      []byte
+	CreatedAt time.Time
+}
+
+// Redeem serializes concurrent uses of the same Bitcoin payment. It returns an
+// existing response only to the same authenticated principal and operation.
+type paidStatusReceipts interface {
+	Redeem(ctx context.Context, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error)
+}
+
+// Keep only the bounded response needed to atomically persist the observation.
+type paidStatusCapture struct {
+	header   http.Header
+	Code     int
+	Body     bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (c *paidStatusCapture) Header() http.Header { return c.header }
+func (c *paidStatusCapture) WriteHeader(status int) {
+	if c.Code == 0 {
+		c.Code = status
+	}
+}
+func (c *paidStatusCapture) Write(p []byte) (int, error) {
+	if len(p) > c.limit-c.Body.Len() {
+		c.overflow = true
+		return 0, errors.New("paid status response exceeded bound")
+	}
+	if c.Code == 0 {
+		c.Code = http.StatusOK
+	}
+	return c.Body.Write(p)
+}
+
+type unfulfilledPayment struct{ response *paidStatusCapture }
+
+func (e *unfulfilledPayment) Error() string { return "payment or lookup was not fulfilled" }
+
+func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidStatusReceipts, next http.Handler, recordLimit ...int) http.Handler {
+	maxRecords := utxoStatusMaxRecords
+	if len(recordLimit) != 0 {
+		maxRecords = min(maxRecords, recordLimit[0])
+	}
+	if payee == nil || price <= 0 || receipts == nil || next == nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Paid status unavailable", http.StatusServiceUnavailable)
+		})
+	}
+	payment := bsvpay.NewPayment(receiptWallet{payee}, bsvpay.WithRequestPriceCalculator(func(*http.Request) (int, error) { return price, nil })).
+		HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			info, err := bsvpay.ShouldGetPaymentInfo(r.Context())
+			if err != nil || info == nil || !info.Accepted {
+				w.Header().Del("X-BSV-Payment-Satoshis-Paid")
+				http.Error(w, "Wallet did not accept the payment", http.StatusBadRequest)
+				return
+			}
+			attempt, ok := r.Context().Value(receiptAttemptKey{}).(*receiptAttempt)
+			if !ok {
+				http.Error(w, "Missing payment receipt", http.StatusServiceUnavailable)
+				return
+			}
+			attempt.observedAt = time.Now().UTC()
+			next.ServeHTTP(w, r)
+		}))
+
+	paid := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payer, err := bsvpay.ShouldGetAuthenticatedIdentity(r.Context())
+		if err != nil || payer == nil {
+			http.Error(w, "Authentication required", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			http.Error(w, "Invalid status request", http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) == 0 || len(body)%utxosRequestRecordSize != 0 {
+			http.Error(w, "Invalid outpoint batch", http.StatusBadRequest)
+			return
+		}
+		if len(body)/utxosRequestRecordSize > maxRecords {
+			http.Error(w, "Batch exceeds operator limits", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		// NUL-separated fields bind this one paid operation to its payer,
+		// exact HTTP target, price and ordered outpoint bytes.
+		digest := sha256.New()
+		_, _ = fmt.Fprintf(digest, "%s\x00%s\x00%s\x00%d\x00", payer.ToDERHex(), r.Method, r.URL.RequestURI(), price)
+		_, _ = digest.Write(body)
+		requestHash := hex.EncodeToString(digest.Sum(nil))
+		r = r.WithContext(context.WithValue(r.Context(), paidStatusChallengeKey{}, requestHash))
+		headers := r.Header.Values("X-BSV-Payment")
+		if len(headers) == 0 {
+			payment.ServeHTTP(w, r)
+			return
+		}
+		if len(headers) != 1 || len(headers[0]) > maxStatusPaymentHeader {
+			http.Error(w, "Invalid payment header", http.StatusBadRequest)
+			return
+		}
+
+		tx := verifiedStatusPayment(w, r.Context(), headers[0], payee, payer, price)
+		if tx == nil {
+			return
+		}
+		txid := tx.TxID().String()
+
+		reply, err := receipts.Redeem(r.Context(), txid, requestHash, func() (paidStatusResponse, error) {
+			attempt := &receiptAttempt{txid: txid, label: fmt.Sprintf("utxo-status-%x", sha256.Sum256([]byte(txid+requestHash)))}
+			r = r.WithContext(context.WithValue(r.Context(), receiptAttemptKey{}, attempt))
+			captured := &paidStatusCapture{header: make(http.Header), limit: maxRecords*utxoStatusRecordMaxBytes + 1024}
+			payment.ServeHTTP(captured, r)
+			if attempt.invalidChallenge {
+				return paidStatusResponse{}, errStatusExpired
+			}
+
+			if captured.overflow {
+				return paidStatusResponse{}, errors.New("status response exceeded bound")
+			}
+			if captured.Code != http.StatusOK {
+				return paidStatusResponse{}, &unfulfilledPayment{captured}
+			}
+			return paidStatusResponse{Status: captured.Code, Body: captured.Body.Bytes(), CreatedAt: attempt.observedAt}, nil
+		})
+		writePaidStatusResponse(w, reply, err, tx.Outputs[0].Satoshis)
+	})
+	auth := bsvpay.NewAuth(payee, bsvpay.WithAuthDisallowUnauthenticated()).HTTPHandler(paid)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
+		limit := int64(utxosRequestRecordSize * utxoStatusMaxRecords)
+		if r.URL.Path == "/.well-known/auth" {
+			limit = 64 << 10
+		}
+		if r.ContentLength > limit || len(r.Header.Get("X-BSV-Payment")) > maxStatusPaymentHeader {
+			http.Error(w, "Request too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		auth.ServeHTTP(w, r)
+	})
+}
+
+func verifiedStatusPayment(w http.ResponseWriter, ctx context.Context, header string, payee wallet.Interface, payer *ec.PublicKey, price int) *transaction.Transaction {
+	// BRC-105 identifies output zero. The price field in the upstream
+	// middleware is the quote; independently inspect the actual payment.
+	var remittance struct {
+		DerivationPrefix, DerivationSuffix string
+		Transaction                        []byte
+	}
+	if err := json.Unmarshal([]byte(header), &remittance); err != nil || len(remittance.DerivationPrefix) > 256 || len(remittance.DerivationSuffix) > 256 || len(remittance.DerivationPrefix) == 0 || len(remittance.DerivationSuffix) == 0 {
+		http.Error(w, "Invalid BRC-105 remittance", http.StatusBadRequest)
+		return nil
+	}
+
+	beef, id, err := transaction.NewBeefFromAtomicBytes(remittance.Transaction)
+	if err != nil || id == nil {
+		http.Error(w, "Invalid atomic payment BEEF", http.StatusBadRequest)
+		return nil
+	}
+	tx := beef.FindTransactionByHash(id)
+	if tx == nil || len(tx.Outputs) == 0 || tx.Outputs[0] == nil || tx.Outputs[0].LockingScript == nil || tx.Outputs[0].Satoshis < uint64(price) {
+		http.Error(w, "Insufficient payment", http.StatusBadRequest)
+		return nil
+	}
+	forSelf := true
+	key, err := payee.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
+		ProtocolID:   wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "3241645161d8"},
+		KeyID:        remittance.DerivationPrefix + " " + remittance.DerivationSuffix,
+		Counterparty: wallet.Counterparty{Type: wallet.CounterpartyTypeOther, Counterparty: payer}}, ForSelf: &forSelf}, "")
+	if err != nil || key == nil || key.PublicKey == nil {
+		http.Error(w, "Payment wallet unavailable", http.StatusServiceUnavailable)
+		return nil
+	}
+	address, err := script.NewAddressFromPublicKey(key.PublicKey, true)
+	if err != nil {
+		http.Error(w, "Payment wallet unavailable", http.StatusServiceUnavailable)
+		return nil
+	}
+	lock, err := p2pkh.Lock(address)
+	if err != nil || !bytes.Equal(*lock, *tx.Outputs[0].LockingScript) {
+		http.Error(w, "Incorrect payment recipient", http.StatusBadRequest)
+		return nil
+	}
+
+	return tx
+}
+
+func writePaidStatusResponse(w http.ResponseWriter, reply paidStatusResponse, err error, satoshis uint64) {
+	var unfinished *unfulfilledPayment
+	switch {
+	case errors.As(err, &unfinished):
+		for k, values := range unfinished.response.Header() {
+			for _, v := range values {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(unfinished.response.Code)
+		_, _ = w.Write(unfinished.response.Body.Bytes())
+		return
+	case errors.Is(err, errPaymentReused), errors.Is(err, errStatusExpired):
+		http.Error(w, "Payment expired or bound to another request", http.StatusConflict)
+		return
+	case err != nil:
+		http.Error(w, "Payment receipt service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if time.Since(reply.CreatedAt) >= paidStatusFreshness {
+		http.Error(w, "Paid observation expired", http.StatusConflict)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(paidStatusObservedAt, strconv.FormatInt(reply.CreatedAt.UnixMilli(), 10))
+	w.Header().Set("X-BSV-Payment-Satoshis-Paid", strconv.FormatUint(satoshis, 10))
+	w.WriteHeader(reply.Status)
+	_, _ = w.Write(reply.Body)
+}
+
+type receiptAttemptKey struct{}
+type receiptAttempt struct {
+	txid, label      string
+	observedAt       time.Time
+	invalidChallenge bool
+}
+
+// Recording the request-bound label with the wallet payment lets a retry
+// recover a wallet acceptance whose acknowledgement or later SQL commit was lost.
+type receiptWallet struct{ wallet.Interface }
+
+// BRC-105 leaves the payee's derivation prefix opaque. Keep the standard
+// random nonce and HMAC encoding, but scope its BRC-100 key to this authenticated
+// request and time window. The transaction therefore binds the operation even if
+// the server crashes after accepting payment and before committing any SQL row.
+type paidStatusChallengeKey struct{}
+
+const paidStatusEpoch = 5 * time.Minute
+
+func statusChallengeKey(ctx context.Context, now time.Time) (string, error) {
+	key, ok := ctx.Value(paidStatusChallengeKey{}).(string)
+	if !ok || key == "" {
+		return "", errors.New("missing paid status challenge binding")
+	}
+	return fmt.Sprintf("teranode utxo status %s %d", key, now.Unix()/int64(paidStatusEpoch/time.Second)), nil
+}
+
+func (w receiptWallet) CreateHMAC(ctx context.Context, a wallet.CreateHMACArgs, origin string) (*wallet.CreateHMACResult, error) {
+	key, err := statusChallengeKey(ctx, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	a.KeyID = key
+	return w.Interface.CreateHMAC(ctx, a, origin)
+}
+func (w receiptWallet) VerifyHMAC(ctx context.Context, a wallet.VerifyHMACArgs, origin string) (*wallet.VerifyHMACResult, error) {
+	res, err := w.verifyStatusHMAC(ctx, a, origin, time.Now())
+	if attempt, ok := ctx.Value(receiptAttemptKey{}).(*receiptAttempt); ok && err == nil && !res.Valid {
+		attempt.invalidChallenge = true
+	}
+	return res, err
+}
+func (w receiptWallet) verifyStatusHMAC(ctx context.Context, a wallet.VerifyHMACArgs, origin string, now time.Time) (*wallet.VerifyHMACResult, error) {
+	// The SDK distinguishes wallet unavailability from an invalid HMAC. Some
+	// BRC-100 wallets throw on a mismatch, so compare the payee's MAC directly.
+	for _, bucket := range []time.Time{now, now.Add(-paidStatusEpoch)} {
+		key, err := statusChallengeKey(ctx, bucket)
+		if err != nil {
+			return nil, err
+		}
+		a.KeyID = key
+		res, err := w.Interface.CreateHMAC(ctx, wallet.CreateHMACArgs{EncryptionArgs: a.EncryptionArgs, Data: a.Data}, origin)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			return nil, errors.New("payee wallet did not return a MAC")
+		}
+		if hmac.Equal(a.HMAC[:], res.HMAC[:]) {
+			return &wallet.VerifyHMACResult{Valid: true}, nil
+		}
+	}
+	return &wallet.VerifyHMACResult{}, nil
+}
+
+func (w receiptWallet) InternalizeAction(ctx context.Context, args wallet.InternalizeActionArgs, origin string) (*wallet.InternalizeActionResult, error) {
+	a, ok := ctx.Value(receiptAttemptKey{}).(*receiptAttempt)
+	if !ok {
+		return nil, errors.New("missing paid request binding")
+	}
+	// A pending row may have been accepted by a different replica before its
+	// wallet acknowledgement or database write was lost.
+	one, includeLabels := uint32(1), true
+	rows, err := w.ListActions(ctx, wallet.ListActionsArgs{Labels: []string{a.label}, IncludeLabels: &includeLabels, Limit: &one}, origin)
+	if err != nil || rows == nil {
+		return nil, errors.New("unable to reconcile the payee wallet receipt")
+	}
+	if rows.TotalActions == 1 && len(rows.Actions) == 1 {
+		action := rows.Actions[0]
+		if action.Txid.String() == a.txid && slices.Contains(action.Labels, a.label) && !action.IsOutgoing && (action.Status == wallet.ActionStatusCompleted || action.Status == wallet.ActionStatusUnproven) {
+			return &wallet.InternalizeActionResult{Accepted: true}, nil
+		}
+	}
+
+	args.Labels = []string{a.label}
+	return w.Interface.InternalizeAction(ctx, args, origin)
+}

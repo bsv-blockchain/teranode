@@ -270,9 +270,11 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// except asset_maxBatchRecords, which defaults to 16384. Several keys are already wired
 			// (enforced for any non-default value) while others remain warn-only prep - see each key's
 			// own longdesc for its current status.
-			MaxBatchRecords:       getInt("asset_maxBatchRecords", 16384, alternativeContext...),
-			MaxBatchResponseBytes: getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),
-			MaxUTXOsPerTx:         getInt("asset_maxUTXOsPerTx", 0, alternativeContext...),
+			UTXOStatusPriceSatoshis: getInt("asset_utxoStatusPriceSatoshis", 0, alternativeContext...),
+			UTXOStatusWalletURL:     getString("asset_utxoStatusWalletURL", "", alternativeContext...),
+			MaxBatchRecords:         getInt("asset_maxBatchRecords", 16384, alternativeContext...),
+			MaxBatchResponseBytes:   getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),
+			MaxUTXOsPerTx:           getInt("asset_maxUTXOsPerTx", 0, alternativeContext...),
 
 			// Numeric bounds, enforced by their handlers now (see asset_settings.go)
 			MaxBlockHeaders: getInt("asset_maxBlockHeaders", 0, alternativeContext...),

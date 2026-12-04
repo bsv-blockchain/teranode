@@ -826,6 +826,28 @@ Error responses include a JSON object with an error message:
     - Limits: the heavy-route tiered rate limiter, as for `POST /api/v1/utxos`, and `asset_maxBatchRecords` / `asset_maxBatchResponseBytes` (the response is charged at 1024 bytes per record, which covers the indented `?pretty` form). Each distinct funding transaction is read in full, body included and possibly from an external blob; neither `asset_maxBatchRecords` nor the per-record response charge bounds the size of those reads. At most 32 of them run at once in the whole process, across all requests to this route, and each also takes a `asset_concurrency_get_transaction_meta` permit, shared with the other routes that read transaction records. Only the requested outputs' value, script hash and commitment are kept after each read. Each distinct block height costs one header lookup per request. Store failures are logged once per request. The request reveals the queried outpoints to the node operator.
     - Error responses: `400` (empty body, or length not a multiple of 36), `413` (too many records, or body over `asset_httpBodyLimit`), `429` (rate-limited), `503` (best block cannot be read), `500` (transport error or recovered panic).
 
+#### Paid outpoint status
+
+An operator can charge a fixed price for each valid batch on `POST /api/v1/utxos/status`. The default price is zero. At zero the existing binary request works over ordinary HTTP without a payee wallet or receipt database. A positive price uses BRC-105 with the same binary request and JSON result. [BRC-105 specification](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0105.md)
+
+| Operator setting | Purpose |
+| --- | --- |
+| `asset_utxoStatusPriceSatoshis` | Nonnegative integer satoshis per batch. |
+| `asset_utxoStatusWalletURL` | Operator’s BRC-100 WalletWire HTTP endpoint. Every replica serving one paid endpoint needs access to the same durable wallet action history and payee identity. Startup checks its identity and network. A mainnet node requires a mainnet wallet. Other networks require a testnet wallet on the WalletWire interface. |
+| `TERANODE_UTXO_STATUS_WALLET_TOKEN` | Wallet service credential. Supply through the process environment. A remote wallet requires HTTPS and a bearer token. A loopback wallet may use HTTP. |
+| `TERANODE_UTXO_STATUS_RECEIPTS_DSN` | PostgreSQL connection for payment receipts. Configure each replica to use the same durable receipt database. |
+
+Clients use the SDK's `AuthFetch` with a BRC-100 wallet. Expose `POST /.well-known/auth` and the paid route on the same HTTPS origin. Keep each authentication session on its handling replica. Forward the binary body and BRC-103/104 authentication and BRC-105 payment headers unchanged. Clients can inspect an authenticated `402` quote with `allowPayments: false`. Clients pin the operator's identity and can enforce a ceiling on the quote. The caller’s BRC-100 wallet decides whether to authorize spending. A quote applies to the entire batch, including outputs the node reports as `unknown`. Each independent operator sets its own price.
+
+The quote binds the payer, price and exact request. The operator accepts an unused quote from the current or preceding five-minute interval. The payee validates the payment to its own derived BRC-29 output and checks wallet acceptance before fulfilling the lookup. A retry using the same payer, payment and request receives the original response within ten seconds of observation. Its signed `x-bsv-outpoint-observed-at` header contains the original Unix timestamp in milliseconds. Clients check this age before using the response. After ten seconds, or if the request changes, the server returns `409`. After the result expires, a durable receipt identifies the used transaction. A fresh query requires a newly authorized payment. After a transport or wallet error with an uncertain payment outcome, reconcile the existing payment before authorizing another. The payee wallet must support exact-label `listActions` with `includeLabels` so a replica can reconcile an accepted payment after a lost acknowledgement. If the quote has expired and the payment outcome is uncertain, reconcile it with the operator. Preserve both wallet actions and PostgreSQL receipts when restoring or moving the payee. The existing chain-tip, pending-state and independent-operator checks apply to paid and free results alike.
+
+To exercise the Go endpoint with the TypeScript reference client, use an installation of `@bsv/sdk` with `AuthFetch.withPaymentAuthorization` and run the following from the Teranode repository. The test starts loopback servers and uses fixture wallets with no external broadcast. Set `TERANODE_AUTHFETCH_TOOLBOX` to the TS Stack `e2e/explorer-migration/paid-teranode.cjs` script to also verify the production wallet service against the paid endpoint and a canonically proven funding output. To exercise the shared PostgreSQL receipt store as well, supply `TERANODE_TEST_UTXO_STATUS_RECEIPTS_DSN` for a disposable database where the test can create its schema.
+
+```sh
+TERANODE_AUTHFETCH_SDK=/absolute/path/to/node_modules/@bsv/sdk \
+  go test -tags testtxmetacache ./services/asset/httpimpl -run '^TestPaidUTXOStatusAuthFetch$' -v
+```
+
 ### Subtree Endpoints
 
 - **GET `/api/v1/subtree/:hash`**

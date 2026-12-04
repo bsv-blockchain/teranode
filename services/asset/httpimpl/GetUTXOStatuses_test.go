@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -1465,4 +1468,104 @@ func TestGetUTXOStatusesSummariseHoles(t *testing.T) {
 	require.True(t, fr.holes[0])
 	require.True(t, fr.holes[1])
 	require.Empty(t, fr.outputs)
+}
+
+// TestPaidUTXOStatusAuthFetch crosses the Go/TypeScript HTTP boundary. Set
+// TERANODE_AUTHFETCH_SDK to the absolute path of an installed @bsv/sdk package.
+// Both wallets use test keys and all requests stay on loopback.
+func TestPaidUTXOStatusAuthFetch(t *testing.T) {
+	if os.Getenv("TERANODE_AUTHFETCH_SDK") == "" {
+		t.Skip("set TERANODE_AUTHFETCH_SDK to run the TypeScript AuthFetch interoperability fixture")
+	}
+	initPrometheusMetrics()
+	chain := newStatusChain(t)
+	const fundingHeight = 50
+	fundingBlock, err := chain.client.GetBlockByHeight(t.Context(), fundingHeight)
+	require.NoError(t, err)
+	tipBlock, err := chain.client.GetBlockByHeight(t.Context(), statusChainTip)
+	require.NoError(t, err)
+	tx := fundingBlock.CoinbaseTx
+	require.Equal(t, tx.TxIDChainHash(), fundingBlock.Header.HashMerkleRoot)
+	asset, repo, _, _, _ := statusHTTP(t, chain, nil)
+	repo.On("GetBestBlockHeader").Return(tipBlock.Header, &model.BlockHeaderMeta{Height: statusChainTip}, nil)
+	repo.On("GetUtxo", mock.Anything).Return(&utxo.SpendResponse{Status: int(utxo.Status_OK)}, nil)
+	repo.On("GetTxFundingRecord", mock.Anything, mock.Anything).Return(chain.minedAt(tx, fundingHeight), nil)
+
+	const route = "/api/v1/utxos/status"
+	free := echo.New()
+	free.POST(route, asset.GetUTXOStatuses())
+	freeServer := httptest.NewServer(free)
+	defer freeServer.Close()
+
+	var accepted, denied atomic.Int32
+	payee := wallet.NewTestWalletForRandomKey(t)
+	payee.OnListActions().ReturnSuccess(&wallet.ListActionsResult{})
+	payee.OnInternalizeAction().Do(func(context.Context, wallet.InternalizeActionArgs, string) (*wallet.InternalizeActionResult, error) {
+		accepted.Add(1)
+		return &wallet.InternalizeActionResult{Accepted: true}, nil
+	})
+	refusingPayee := wallet.NewTestWalletForRandomKey(t)
+	refusingPayee.OnListActions().ReturnSuccess(&wallet.ListActionsResult{})
+	refusingPayee.OnInternalizeAction().Do(func(context.Context, wallet.InternalizeActionArgs, string) (*wallet.InternalizeActionResult, error) {
+		denied.Add(1)
+		return &wallet.InternalizeActionResult{Accepted: false}, nil
+	})
+	var receipts paidStatusReceipts = &authFetchTestReceipts{rows: make(map[string]authFetchTestReceipt)}
+	if dsn := os.Getenv("TERANODE_TEST_UTXO_STATUS_RECEIPTS_DSN"); dsn != "" {
+		receipts = newPaidStatusTestStore(t, dsn)
+	}
+	startPaid := func(recipient wallet.Interface) *httptest.Server {
+		server := httptest.NewServer(newPaidUTXOStatusHandler(recipient, 7, receipts, free, 1))
+		t.Cleanup(server.Close)
+		return server
+	}
+	paid, replica, reject := startPaid(payee), startPaid(payee), startPaid(refusingPayee)
+	body, err := io.ReadAll(statusBody(statusOutpoint{*tx.TxIDChainHash(), 0}))
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_status.cjs", freeServer.URL, paid.URL, replica.URL, reject.URL, hex.EncodeToString(body), payee.Name, refusingPayee.Name)
+	result, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", result)
+	t.Log(strings.TrimSpace(string(result)))
+	// Each funded client should buy one lookup. Declined wallet operations and replays read no outpoints.
+	wantPaid := 1
+	if helper := os.Getenv("TERANODE_AUTHFETCH_TOOLBOX"); helper != "" {
+		command := exec.CommandContext(ctx, "node", helper, paid.URL, payee.Name, hex.EncodeToString(body), tx.String(),
+			hex.EncodeToString(fundingBlock.Header.Bytes()), hex.EncodeToString(tipBlock.Header.Bytes()),
+			fmt.Sprint(fundingHeight), fmt.Sprint(statusChainTip))
+		result, err = command.CombinedOutput()
+		require.NoError(t, err, "%s", result)
+		t.Log(strings.TrimSpace(string(result)))
+		wantPaid++
+	}
+	repo.AssertNumberOfCalls(t, "GetUtxo", 1+wantPaid)
+	require.EqualValues(t, wantPaid, accepted.Load())
+	require.EqualValues(t, 1, denied.Load())
+}
+
+type authFetchTestReceipt struct {
+	requestHash string
+	response    paidStatusResponse
+}
+
+type authFetchTestReceipts struct {
+	mu   sync.Mutex
+	rows map[string]authFetchTestReceipt
+}
+
+func (r *authFetchTestReceipts) Redeem(_ context.Context, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if previous, ok := r.rows[txid]; ok {
+		if previous.requestHash != requestHash {
+			return paidStatusResponse{}, errPaymentReused
+		}
+		return previous.response, nil
+	}
+	response, err := run()
+	if err == nil {
+		r.rows[txid] = authFetchTestReceipt{requestHash: requestHash, response: response}
+	}
+	return response, err
 }
