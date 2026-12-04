@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	particle_type "github.com/bsv-blockchain/aerospike-client-go/v8/types/particle_type"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // wireInt, wireBlobList: bin values as the server sends them to a RawRecordHandler.
@@ -206,6 +209,46 @@ func TestRawRecordHandler(t *testing.T) {
 
 		require.ErrorIs(t, set.flushAll(), context.Canceled, "the unsubmitted chunk is dropped")
 		require.Empty(t, *chunks)
+	})
+
+	t.Run("a flush stopped by ctx fails only after the chunks already started finish", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		release := make(chan struct{})
+
+		var (
+			group     errgroup.Group
+			submitted atomic.Int32
+			finished  atomic.Bool
+		)
+
+		set := newRawRecordHandlerSet(ctx, "ns", "set", binNames, 1024, func([]*aerospike.Result) {
+			submitted.Add(1)
+			group.Go(func() error {
+				<-release
+				finished.Store(true)
+
+				return nil
+			})
+			cancel() // lands between the two handlers' flushes
+		})
+
+		feedRaw(t, set.newHandler(), rawTestRecord{digest: 1, end: true})
+		feedRaw(t, set.newHandler(), rawTestRecord{digest: 2, end: true})
+
+		done := make(chan error, 1)
+
+		go func() { done <- set.finish(group.Wait) }()
+
+		select {
+		case err := <-done:
+			t.Fatalf("finish returned %v while a started chunk was still running", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(release)
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.True(t, finished.Load())
+		require.Equal(t, int32(1), submitted.Load(), "the second handler's chunk is not submitted")
 	})
 
 	t.Run("handlers of one set run concurrently", func(t *testing.T) {

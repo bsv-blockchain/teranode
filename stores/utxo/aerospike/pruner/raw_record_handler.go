@@ -71,6 +71,19 @@ func (s *rawRecordHandlerSet) flushAll() error {
 	return nil
 }
 
+// finish submits every handler's partial chunk, then waits for every chunk started, with wait, so no
+// delete batch outlives the worker. It returns a chunk's error first, else the error of a flush that
+// ctx stopped, which left records unsubmitted.
+func (s *rawRecordHandlerSet) finish(wait func() error) error {
+	flushErr := s.flushAll()
+
+	if err := wait(); err != nil {
+		return err
+	}
+
+	return flushErr
+}
+
 // binName is the query's own string for a bin name, so the map key costs no allocation.
 func (s *rawRecordHandlerSet) binName(name []byte) string {
 	for _, n := range s.binNames {

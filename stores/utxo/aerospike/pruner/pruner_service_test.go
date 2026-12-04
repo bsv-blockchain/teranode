@@ -683,6 +683,18 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 		require.Equal(t, len(later), countExisting(t, client, later))
 	})
 
+	t.Run("a failed delete batch fails the worker", func(t *testing.T) {
+		service.batchOperateFn = func(_ *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) error {
+			return errors.NewProcessingError("delete batch failed")
+		}
+
+		defer func() { service.batchOperateFn = nil }()
+
+		_, _, err := service.partitionWorker(context.Background(), 9, 0, 4096)
+		require.Error(t, err)
+		require.Equal(t, len(later), countExisting(t, client, later))
+	})
+
 	t.Run("cancelling returns at once while a delete batch is held", func(t *testing.T) {
 		held := putPrunableRecords(t, client, "held", 1050, 9)
 

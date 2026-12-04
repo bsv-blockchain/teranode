@@ -567,14 +567,8 @@ func (s *Service) partitionWorker(
 	// From here the worker waits for the chunks it has started, as it did once the record stream
 	// ended, and a cancellation does not cut that wait short. A flush the cancellation stopped leaves
 	// records unsubmitted, so the worker then fails rather than report the range pruned.
-	flushErr := handlers.flushAll()
-
-	if err := chunkGroup.Wait(); err != nil {
+	if err := handlers.finish(chunkGroup.Wait); err != nil {
 		return 0, 0, err
-	}
-
-	if flushErr != nil {
-		return 0, 0, flushErr
 	}
 
 	if err := s.queryErrorOutcome(queryErr, partitionStart, partitionCount); err != nil {
