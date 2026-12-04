@@ -161,6 +161,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 		var deletedCount, notFoundCount, failCount, heldCount int64
 
+		// Deletions dropped because their file is still missing, by store type: counted once the
+		// batch completes, since a failed completion leaves them queued.
+		droppedMissing := make(map[storetypes.BlobStoreType]int)
+
 		// Process all deletions in the batch
 		for i, deletion := range deletions {
 			storeType := storetypes.BlobStoreType(deletion.StoreType)
@@ -213,7 +217,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 				if missingForTooLong(safeHeight, deletion.DeleteAtHeight, maxRetries) {
 					completedIDs = append(completedIDs, deletion.Id)
-					blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
+					droppedMissing[storeType]++
 					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk, dropping its deletion",
 						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
 				} else {
@@ -258,6 +262,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			blobDeletionErrorsTotal.WithLabelValues("completion").Inc()
 			// Batch will be released when token expires - deletions will be retried
 			break
+		}
+
+		for storeType, dropped := range droppedMissing {
+			blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Add(float64(dropped))
 		}
 
 		duration := time.Since(batchStartTime).Round(time.Second)

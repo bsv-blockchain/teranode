@@ -467,9 +467,11 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 	tests := []struct {
 		name          string
 		appearsBefore uint32 // the safe height of the pass before which the file is written; 0 means never
+		completeFails bool   // the pass that would drop the deletion fails to complete its batch
 	}{
-		{"file published after the first pass is deleted by the next", deleteAt + 1},
-		{"file that never appears is dropped maxRetries blocks after it was due", 0},
+		{"file published after the first pass is deleted by the next", deleteAt + 1, false},
+		{"file that never appears is dropped maxRetries blocks after it was due", 0, false},
+		{"a failed completion keeps the deletion and does not count it", 0, true},
 	}
 
 	for _, tc := range tests {
@@ -505,6 +507,10 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 					require.NoError(t, fileStore.Set(ctx, key, fileformat.FileTypeTesting, []byte("published late"), bloboptions.WithDeleteAt(0)))
 				}
 
+				if tc.completeFails && height == deleteAt+maxRetries {
+					server.blockchainClient.(*blobDeletionServiceClient).completeErr = errors.NewServiceError("blockchain service unavailable")
+				}
+
 				server.processBlobDeletionsAtHeight(height+safetyWindow, chainhash.Hash{})
 
 				event, err := observer.waitFor(5 * time.Second)
@@ -530,6 +536,9 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 				if height < deleteAt+maxRetries {
 					require.Len(t, pending, 1, "the pass at %d keeps the deletion", height)
 					require.Zero(t, pending[0].RetryCount, "a missing file is not a failed attempt")
+				} else if tc.completeFails {
+					require.Len(t, pending, 1, "a failed completion leaves the deletion queued")
+					require.Zero(t, testutil.ToFloat64(notFoundTotal)-notFoundBefore, "a deletion still queued is not counted")
 				} else {
 					require.Empty(t, pending, "the pass maxRetries blocks after the delete height drops it")
 					require.Equal(t, float64(1), testutil.ToFloat64(notFoundTotal)-notFoundBefore, "the dropped deletion is counted once")
@@ -718,6 +727,8 @@ type blobDeletionServiceClient struct {
 	service *blockchain.Blockchain
 	// limits are the batch sizes the pruner asked for, in order.
 	limits []int
+	// completeErr, when set, fails every batch completion.
+	completeErr error
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
@@ -742,6 +753,10 @@ func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context
 }
 
 func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Context, batchToken string, completedIDs []int64, failedIDs []int64, maxRetries int) error {
+	if c.completeErr != nil {
+		return c.completeErr
+	}
+
 	_, err := c.service.CompleteBlobDeletionBatch(ctx, &blockchain_api.CompleteBlobDeletionBatchRequest{
 		BatchToken:   batchToken,
 		CompletedIds: completedIDs,
