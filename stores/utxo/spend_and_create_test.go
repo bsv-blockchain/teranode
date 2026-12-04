@@ -4335,3 +4335,24 @@ func TestEndConflictingKeepsAFinalizeDeadlineOutOfItsError(t *testing.T) {
 		})
 	}
 }
+
+// A spend-only call that completes the tentative record of a crashed create-first attempt names
+// that record's lane position, so its re-spend records the position in each parent's slot. The Lua
+// spend writes no slot on the idempotent branch, so a re-spend that carried none would leave the
+// slots of the inputs the attempt already spent empty for good.
+func TestCompleteCreatingBySpendCarriesTheRecordsLanePosition(t *testing.T) {
+	position := lane.Pack(7, 3)
+
+	f := &laneSpenderStore{}
+	f.existing = meta.Data{Creating: true, Attempt: []byte("attempt"), LanePosition: position}
+	f.spends = []*Spend{{}, {}}
+
+	_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, scriptedTwoInputTx(t), 100, false,
+		WithSpendOnly(), withCompleteCreating(), WithLanePosition(position))
+	require.NoError(t, err)
+	require.NotNil(t, spends)
+
+	require.Equal(t, 1, f.laneSpendCalls, "the roll-forward re-spend carries the position")
+	require.Equal(t, position, f.laneSpendPos, "and it is the position of the record it completes")
+	require.Zero(t, f.spendCalls, "the plain spend records no slot")
+}

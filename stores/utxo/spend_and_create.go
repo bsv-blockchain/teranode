@@ -443,7 +443,7 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 		if !options.CreateOnly {
 			if options.SpendOnly && options.CompleteCreating {
-				if rfSpends, handled, rfErr := completeCreatingBySpend(ctx, logger, s, tx, blockHeight, options.IgnoreFlags); handled {
+				if rfSpends, handled, rfErr := completeCreatingBySpend(ctx, logger, s, tx, blockHeight, spender, options.IgnoreFlags); handled {
 					return nil, rfSpends, rfErr
 				}
 			}
@@ -634,7 +634,7 @@ func SpendLanePositions(tx *bt.Tx, spends []*Spend) []uint64 {
 // transaction, and one that is rolling back is not one, so both are retryable errors and nothing
 // is spent. The re-spend does not require the parent outputs, as no roll-forward does: the record
 // it completes exists by design.
-func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, flags IgnoreFlags) (spends []*Spend, handled bool, err error) {
+func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, spender uint64, flags IgnoreFlags) (spends []*Spend, handled bool, err error) {
 	hash := tx.TxIDChainHash()
 
 	existing := &meta.Data{}
@@ -661,8 +661,15 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 
 	flags.RequireParentOutputs = false
 
+	// The caller named the position of the record it found, so the re-spend records it in each
+	// parent's slot as the spend of a call that creates the record does. A slot is written once:
+	// the Lua spend takes the idempotent branch for an input this attempt already spent, and
+	// writes no slot there, so a re-spend that carried no position would leave those slots empty
+	// for good.
 	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, func(rfCtx context.Context) ([]*Spend, error) {
-		return s.Spend(rfCtx, tx, blockHeight, flags)
+		rfSpends, _, rfErr := spendWithPosition(rfCtx, s, tx, blockHeight, spender, flags)
+
+		return rfSpends, rfErr
 	})
 
 	return spends, true, err
