@@ -2152,10 +2152,10 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, u.logger, u.blockAssemblyClient, block.Height, u.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
 		if baseURL == "legacy" {
 			// A parked gate is a local condition for every legacy block, on any route and
-			// proven or not: the wait returns a ProcessingError, which legacy sync's park
-			// reads as a rejection and answers by deleting its only copy of the block. Wrap
-			// so legacy sync neither rejects the block nor rotates the peer. Other callers
-			// keep the bare error.
+			// proven or not: when the wait runs out of retries it returns a ProcessingError,
+			// which legacy sync's park reads as a rejection and answers by deleting its only
+			// copy of the block. Wrap every wait failure so legacy sync neither rejects the
+			// block nor rotates the peer. Other callers keep the wait's own error.
 			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d", hash.String(), block.Height, err)
 		}
 

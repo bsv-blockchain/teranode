@@ -288,8 +288,8 @@ func (sm *SyncManager) HandleConvertedBlock(ctx context.Context, peer *peer.Peer
 		deferFn(err)
 	}()
 
-	// Wait for block assembly to be ready. The wait gives up with a ProcessingError,
-	// which parkCommitFailure would read as a rejected block: it would delete the only
+	// Wait for block assembly to be ready. When the wait runs out of retries it returns
+	// a ProcessingError, which parkCommitFailure would read as a rejected block: it would delete the only
 	// copy, blame the peer and refuse the block for recentlyFailedBlocksTTL. A block
 	// assembly that is behind says nothing about the block on any route, so the
 	// give-up is a ServiceError, which the park reads as retry-later.

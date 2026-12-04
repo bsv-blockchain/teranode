@@ -36,7 +36,7 @@ func TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault(t *testing.
 		quickValidate   bool
 		aboveCheckpoint bool
 		// deadline ends the wait on a context deadline, which the park reads as retry-later
-		// even unwrapped. Without it the wait runs its 100 tries on fake time and gives up.
+		// even unwrapped. Without it the wait runs out of retries on fake time and gives up.
 		deadline bool
 	}{
 		{name: "unified route, deadline", quickValidate: true, deadline: true},

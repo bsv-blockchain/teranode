@@ -444,6 +444,7 @@ func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(
 		quickValidate   bool
 		aboveCheckpoint bool
 		deadline        bool
+		baseURL         string // "legacy" when empty
 	}{
 		{name: "eligible and proven, deadline", headerProven: true, quickValidate: true, deadline: true},
 		{name: "eligible and unproven, deadline", quickValidate: true, deadline: true},
@@ -451,6 +452,8 @@ func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(
 		// Also the BV-QUICK-028 mismatch: legacy sync with the setting on, block validation off.
 		{name: "below the checkpoint with quick validation off, gives up", headerProven: true},
 		{name: "above the checkpoint, gives up", headerProven: true, quickValidate: true, aboveCheckpoint: true},
+		// Only a legacy block is wrapped; any other caller gets the wait's own error.
+		{name: "a non-legacy block, gives up", quickValidate: true, baseURL: "http://peer:8000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_ba_behind")
@@ -486,7 +489,13 @@ func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(
 			}
 
 			block.Height = height
-			require.Equal(t, tc.quickValidate && !tc.aboveCheckpoint, us.s.legacyUnifiedEligible(block, "legacy"), "precondition: eligibility")
+
+			baseURL := tc.baseURL
+			if baseURL == "" {
+				baseURL = "legacy"
+			}
+
+			require.Equal(t, tc.quickValidate && !tc.aboveCheckpoint && baseURL == "legacy", us.s.legacyUnifiedEligible(block, baseURL), "precondition: eligibility")
 
 			blockBytes, err := block.Bytes()
 			require.NoError(t, err)
@@ -500,7 +509,7 @@ func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(
 				}
 
 				_, err = us.s.ProcessBlock(ctx, &blockvalidation_api.ProcessBlockRequest{
-					Block: blockBytes, Height: height, BaseUrl: "legacy", PeerId: "peer-1", HeaderProven: tc.headerProven,
+					Block: blockBytes, Height: height, BaseUrl: baseURL, PeerId: "peer-1", HeaderProven: tc.headerProven,
 				})
 			})
 
@@ -510,6 +519,14 @@ func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(
 			if !tc.deadline {
 				require.False(t, errors.IsContextError(err), "precondition: the wait gave up, no deadline ended it: %v", err)
 				require.Contains(t, err.Error(), "block assembly is behind")
+			}
+
+			if baseURL != "legacy" {
+				require.True(t, errors.Is(err, errors.ErrProcessing), "a non-legacy caller gets the wait's own error: %v", err)
+				require.False(t, errors.IsTransientLocalError(err), "a non-legacy caller's error is not wrapped: %v", err)
+				requireNothingApplied(t, us, block, parent, child)
+
+				return
 			}
 
 			require.True(t, errors.IsTransientLocalError(err), "a block assembly that is behind is a local condition for every legacy block: %v", err)
