@@ -129,11 +129,14 @@ func TestValidate_OutpointOnlySpend(t *testing.T) {
 				stats:       gocore.NewStat("validator"),
 			}
 
-			// Under strict lane input the txmeta of a spend that created no record is skipped and counted:
-			// no error line, which this logger would fail on, and nothing on the topic.
+			// Under strict lane input the txmeta of a spend that created no record is skipped and counted,
+			// with no error line and nothing on the topic.
 			producer := kafka.NewKafkaAsyncProducerMock()
+			captured := &capturingLogger{}
+
 			if strict {
 				v.txmetaKafkaProducerClient = producer
+				v.logger = captured
 			}
 
 			skippedBefore := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing)
@@ -152,6 +155,10 @@ func TestValidate_OutpointOnlySpend(t *testing.T) {
 			if strict {
 				require.InDelta(t, skippedBefore+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing), 0)
 				require.Empty(t, producer.PublishChannel())
+
+				for _, line := range captured.lines {
+					require.NotContains(t, line, "txmeta", "a skipped txmeta logs nothing")
+				}
 			}
 
 			// Verify the parent output is now spent by attempting to spend it with a
