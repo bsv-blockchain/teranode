@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -363,7 +364,10 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 	storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
 	require.NoError(t, err)
 
-	store, err := New(ctx, ulogger.NewErrorTestLogger(t), tSettings, storeURL)
+	// Set before New: the store's background self-test reads the logger.
+	logger := &capturingLogger{}
+
+	store, err := New(ctx, logger, tSettings, storeURL)
 	require.NoError(t, err)
 	t.Cleanup(store.StopConflictingIndexSelfTest)
 
@@ -416,9 +420,6 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 	require.NoError(t, plain.Close())
 
 	// The pruner cannot preserve its parents: it leaves the record out, and says so.
-	logger := &capturingLogger{}
-	store.logger = logger
-
 	pruner, err := store.GetPrunableUnminedTxIterator(1_000_000)
 	require.NoError(t, err)
 
@@ -439,12 +440,21 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 
 	logger.mu.Lock()
 	defer logger.mu.Unlock()
-	require.Len(t, logger.warns, 1)
-	require.Contains(t, logger.warns[0], tx.TxIDChainHash().String())
+
+	var preservationWarns []string
+
+	for _, warn := range logger.warns {
+		if strings.Contains(warn, "its parents cannot be preserved") {
+			preservationWarns = append(preservationWarns, warn)
+		}
+	}
+
+	require.Len(t, preservationWarns, 1)
+	require.Contains(t, preservationWarns[0], tx.TxIDChainHash().String())
 }
 
 // TestBodylessRecordIsPruned prunes a spent body-less record the way it prunes a whole one: the
-// pruner reads no inputs from an inline record, so the missing bin must not hold it back.
+// pruner's delete pass reads no inputs from an inline record, so the missing bin must not hold it back.
 func TestBodylessRecordIsPruned(t *testing.T) {
 	ctx := context.Background()
 	tSettings := bodyTestSettings(t, true, func(s *settings.Settings) {

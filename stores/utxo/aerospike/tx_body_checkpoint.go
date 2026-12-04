@@ -44,7 +44,7 @@ func bodyNotRetained(bins aerospike.BinMap) bool {
 }
 
 // keptOutputs is the outputs bin of a body-less record: each output that has a utxo hash, and an
-// empty slot where utxos has one, so the outputs and utxos bins agree slot for slot.
+// empty slot where the utxos slot is empty, so the outputs and utxos bins agree slot for slot.
 func keptOutputs(outputs, utxos []interface{}) []interface{} {
 	kept := make([]interface{}, len(outputs))
 
