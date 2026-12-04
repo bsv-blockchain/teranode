@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -718,6 +719,80 @@ func TestApplyLockClearWorkReportsEveryFailure(t *testing.T) {
 	})
 }
 
+// TestSetMinedMultiRepeatReportsOlderBlocks checks that marking a record mined again in the same
+// block still reports the blocks it was mined in before, which the double-spend check reads.
+func TestSetMinedMultiRepeatReportsOlderBlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+	}{
+		{name: "lua"},
+		{name: "expressions", expressions: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnableSetMinedFilterExpressions = tc.expressions
+
+			store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://./data/external&block_retention=100")
+
+			tx := txWithOutputs(t, 2)
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+			older := utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true}
+			this := utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 101, OnLongestChain: true}
+
+			_, err = store.SetMinedMulti(ctx, hashes, older)
+			require.NoError(t, err)
+
+			ids, err := store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()])
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			// The same repeat beside a missing record, as setMined resends a failed batch.
+			missing := &chainhash.Hash{0xDE, 0xAD, 0xBE, 0xEF}
+			ids, err = store.SetMinedMulti(ctx, append(hashes, missing), this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			if !tc.expressions {
+				return
+			}
+
+			// A record that is gone when its block ids are read is reported not found, with no list.
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if err := client.BatchOperate(policy, records); err != nil {
+					return err
+				}
+
+				for _, r := range records {
+					if read, ok := r.(*aerospike.BatchRead); ok && slices.Equal(read.BinNames, []string{fields.BlockIDs.String()}) {
+						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
+					}
+				}
+
+				return nil
+			}
+
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.NotContains(t, ids, *tx.TxIDChainHash())
+		})
+	}
+}
+
 // TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup checks that a cleanup
 // failure after a successful mined update leaves SetMinedMulti as a StorageError,
 // so legacy sync keeps the block for a retry instead of rejecting it.
@@ -1117,4 +1192,84 @@ func TestLockedPageRefusesAStaleRepair(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "the stale repair must not give the page a DAH back")
 	require.Equal(t, 2, rec.Bins[fields.DAHVersion.String()], "the refused repair leaves the page's version as it was")
+}
+
+// TestAnswerMinedLanePosition: what one setMined reply says about the record's own lane position, at
+// shadow: a position, none (lanePos 0), or nothing from a server that predates laneReply, as the
+// fork server's C module until it ships lanePos, or a value that is not a valid position.
+func TestAnswerMinedLanePosition(t *testing.T) {
+	position := lane.Pack(200, 12_345)
+
+	cases := []struct {
+		name  string
+		reply map[interface{}]interface{}
+		want  utxo.MinedLaneAnswers
+	}{
+		{"a position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(position))}, utxo.MinedLaneAnswers{Positions: 1}},
+		{"none", map[interface{}]interface{}{"status": "OK", "lanePos": 0}, utxo.MinedLaneAnswers{NoPosition: 1}},
+		{"a server that cannot say", map[interface{}]interface{}{"status": "OK"}, utxo.MinedLaneAnswers{Unanswered: 1}},
+		{"not a valid position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(lane.Pack(1, 0)))}, utxo.MinedLaneAnswers{Unanswered: 1}},
+	}
+
+	s := &Store{}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := &LuaMapResponse{}
+			require.NoError(t, s.parseLuaMapResponseInto(c.reply, res))
+
+			collected := utxo.NewMinedLanePositions()
+			b := collected.Batch(utxo.MinedLaneRouteNative)
+			answerMinedLanePosition(b, res)
+			b.Flush()
+
+			got := collected.Routes()[utxo.MinedLaneRouteNative]
+			require.Equal(t, c.want.Positions, got.Positions)
+			require.Equal(t, c.want.NoPosition, got.NoPosition)
+			require.Equal(t, c.want.Unanswered, got.Unanswered)
+		})
+	}
+
+	t.Run("no reply", func(t *testing.T) {
+		collected := utxo.NewMinedLanePositions()
+		b := collected.Batch(utxo.MinedLaneRouteLua)
+		answerMinedLanePosition(b, nil)
+		b.Flush()
+		require.Equal(t, uint64(1), collected.Routes()[utxo.MinedLaneRouteLua].Unanswered)
+	})
+}
+
+// TestSetMinedAsksForLanePositionsOnlyAtShadow: setMined gets its laneReply argument only when the
+// caller collects positions and is marking, so its arguments at off, and when unmarking, are the
+// seven they always were.
+func TestSetMinedAsksForLanePositionsOnlyAtShadow(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	s := &Store{settings: tSettings, namespace: "test", setName: "utxo", logger: ulogger.TestLogger{}}
+
+	hash := chainhash.Hash{1}
+
+	for _, c := range []struct {
+		name string
+		info utxo.MinedBlockInfo
+		args int
+	}{
+		{"off", utxo.MinedBlockInfo{BlockID: 3}, 7},
+		{"shadow", utxo.MinedBlockInfo{BlockID: 3, LanePositions: utxo.NewMinedLanePositions()}, 8},
+		{"shadow, unmarking", utxo.MinedBlockInfo{BlockID: 3, UnsetMined: true, LanePositions: utxo.NewMinedLanePositions()}, 7},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := make([]aerospike.BatchRecordIfc, 1)
+			keys := make([]*aerospike.Key, 1)
+
+			require.NoError(t, s.prepareBatchRecordsForSetMined(records, keys, []*chainhash.Hash{&hash}, c.info, 10))
+
+			udf, ok := records[0].(*aerospike.BatchUDF)
+			require.True(t, ok, "%T", records[0])
+			require.Len(t, udf.FunctionArgs, c.args)
+
+			if c.args == 8 {
+				require.Equal(t, aerospike.NewValue(int64(setMinedLaneReplyOwn)), udf.FunctionArgs[7])
+			}
+		})
+	}
 }

@@ -49,3 +49,18 @@ type BlobDeletionScheduler interface {
 	//   - error: Any error that occurred during cancellation
 	CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error)
 }
+
+// BlobDeletionLaterKeeper is what the file store uses, when the scheduler has it (the blockchain
+// Client does), for a finite-DAH write of a subtree, subtree-to-check, subtree data or subtree lane
+// bitmaps file: it schedules the deletion, or keeps one already due later, in one store statement.
+type BlobDeletionLaterKeeper interface {
+	ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error)
+}
+
+// BlobDeletionExtender is the part of a BlobDeletionScheduler that an extend-only SetDAH needs
+// (see WithExtendOnly). blockchain.ClientI satisfies it.
+type BlobDeletionExtender interface {
+	// ExtendBlobDeletion moves the blob's scheduled deletion to deleteAtHeight unless it is already
+	// due later. It never schedules one, and reports whether the blob had one.
+	ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error)
+}
