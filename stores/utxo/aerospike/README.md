@@ -673,7 +673,7 @@ rollback of such a record would delete a page under the spend of a descendant.
   repeated, and this is what a node does for the records of the other ordering after
   `utxostore_useCreateFirstOrder` is turned off, or on a node that has not taken a fleet-wide flip
   yet. A caller that passes `SkipUtxoCreation` writes a spender with no record whatever the
-  ordering. The operator exit in both cases is `teranodecli free-spent-output`, which frees the
+  ordering. The operator exit in both cases is `teranode-cli free-spent-output`, which frees the
   output the missing spender holds.
 - **A record that belongs to a block never ends as conflicting.** A record that carries the
   `markOwed` stamp or a block ID is the record of a transaction in a block, and the roll-forward
