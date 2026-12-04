@@ -3264,6 +3264,17 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 		require.Equal(t, plain.TxInpoints, data.TxInpoints)
 	})
 
+	// Under strict input an empty read is refused and counted like the position read's.
+	t.Run("strict, read empty", func(t *testing.T) {
+		v := laneShadowValidator(t, &nilGetStore{Store: base})
+		v.settings.UtxoStore.SetLaneConversionFinished(true)
+		before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+
+		_, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
+		require.ErrorContains(t, err, "returned no record")
+		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0)
+	})
+
 	// The fallback read is bounded too: it runs under the same lock.
 	t.Run("lenient, the fallback read stalls", func(t *testing.T) {
 		stalling := &stallingGetStore{Store: base, stallMeta: true}

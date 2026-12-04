@@ -2160,7 +2160,9 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	defer cancel()
 
 	data, err := v.utxoStore.Get(readCtx, hash, existingTxMetaFields...)
-	if err == nil && data == nil {
+
+	noRecord := err == nil && data == nil
+	if noRecord {
 		err = errors.NewProcessingError("the store returned no record for existing transaction %s", hash)
 	}
 
@@ -2175,6 +2177,11 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 			defer metaCancel()
 
 			return getMeta(metaCtx)
+		}
+
+		if noRecord {
+			// Counted as existingLanePosition counts it: no record confirms the position.
+			lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
 		}
 
 		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
