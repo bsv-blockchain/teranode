@@ -1,6 +1,7 @@
 package pruner
 
 import (
+	"context"
 	"sync"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -13,8 +14,10 @@ import (
 // of different nodes concurrently. Each handler decodes its records in the goroutine that read them
 // off the wire, with no per-record channel, and passes every full chunk to submit there. submit blocks
 // while the worker's chunk group is full, so a slow delete batch slows the wire read rather than
-// letting records pile up.
+// letting records pile up. Once ctx is done nothing more is submitted: the worker has stopped
+// waiting for the query.
 type rawRecordHandlerSet struct {
+	ctx       context.Context
 	namespace string
 	setName   string
 
@@ -28,8 +31,9 @@ type rawRecordHandlerSet struct {
 	handlers []*rawRecordHandler
 }
 
-func newRawRecordHandlerSet(namespace, setName string, binNames []string, chunkSize int, submit func([]*aerospike.Result)) *rawRecordHandlerSet {
+func newRawRecordHandlerSet(ctx context.Context, namespace, setName string, binNames []string, chunkSize int, submit func([]*aerospike.Result)) *rawRecordHandlerSet {
 	return &rawRecordHandlerSet{
+		ctx:       ctx,
 		namespace: namespace,
 		setName:   setName,
 		binNames:  binNames,
@@ -57,7 +61,9 @@ func (s *rawRecordHandlerSet) flushAll() {
 	s.mu.Unlock()
 
 	for _, h := range handlers {
-		h.flush()
+		if err := h.flush(); err != nil {
+			return
+		}
 	}
 }
 
@@ -111,13 +117,14 @@ func (h *rawRecordHandler) Bin(name []byte, particleType int, value []byte) erro
 	return nil
 }
 
-// EndRecord adds the record to the chunk and submits the chunk once it holds chunkSize records.
+// EndRecord adds the record to the chunk and submits the chunk once it holds chunkSize records. Once
+// ctx is done it returns ctx's error, which aborts the query.
 func (h *rawRecordHandler) EndRecord() error {
 	h.chunk = append(h.chunk, &aerospike.Result{Record: h.cur})
 	h.cur = nil
 
 	if len(h.chunk) >= h.set.chunkSize {
-		h.flush()
+		return h.flush()
 	}
 
 	return nil
@@ -128,13 +135,20 @@ func (h *rawRecordHandler) DiscardRecord() {
 	h.cur = nil
 }
 
-func (h *rawRecordHandler) flush() {
+// flush submits the chunk, unless ctx is done.
+func (h *rawRecordHandler) flush() error {
 	if len(h.chunk) == 0 {
-		return
+		return nil
+	}
+
+	if err := h.set.ctx.Err(); err != nil {
+		return err
 	}
 
 	chunk := h.chunk
 	h.chunk = make([]*aerospike.Result, 0, h.set.chunkSize)
 
 	h.set.submit(chunk)
+
+	return nil
 }

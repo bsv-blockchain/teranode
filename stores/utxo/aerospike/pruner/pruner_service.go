@@ -530,13 +530,27 @@ func (s *Service) partitionWorker(
 	// The query hands each record to a handler in the goroutine of the node command that read it, and
 	// the handler submits full chunks there, so there is no per-record channel. A full chunk group
 	// blocks that goroutine, which slows the wire read.
-	handlers := newRawRecordHandlerSet(s.namespace, s.set, stmt.BinNames, s.chunkSize, submitChunk)
-	queryErr := s.client.QueryPartitionsRawContext(ctx, &policy, stmt, partitionFilter, handlers.newHandler)
+	handlers := newRawRecordHandlerSet(ctx, s.namespace, s.set, stmt.BinNames, s.chunkSize, submitChunk)
+
+	queryDone := make(chan error, 1)
+
+	go func() {
+		queryDone <- s.client.QueryPartitionsRawContext(ctx, &policy, stmt, partitionFilter, handlers.newHandler)
+	}()
+
+	var queryErr error
+
+	select {
+	case queryErr = <-queryDone:
+	case <-ctx.Done():
+		// The query sees the cancellation at its next record, or only at SocketTimeout when a node
+		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for,
+		// and the handlers submit nothing more.
+		return 0, 0, ctx.Err()
+	}
 
 	// The records read before a query error are pruned, as they were when the record stream stopped.
-	if ctx.Err() == nil {
-		handlers.flushAll()
-	}
+	handlers.flushAll()
 
 	if err := chunkGroup.Wait(); err != nil {
 		return 0, 0, err

@@ -1,7 +1,9 @@
 package pruner
 
 import (
+	"context"
 	"encoding/binary"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -79,14 +81,23 @@ func feedRaw(t *testing.T, h aerospike.RawRecordHandler, records ...rawTestRecor
 func TestRawRecordHandler(t *testing.T) {
 	binNames := []string{fields.TxID.String(), fields.TotalExtraRecs.String(), fields.External.String(), fields.Utxos.String()}
 
-	newSet := func(chunkSize int) (*rawRecordHandlerSet, *[][]*aerospike.Result) {
-		var chunks [][]*aerospike.Result
+	newSetCtx := func(ctx context.Context, chunkSize int) (*rawRecordHandlerSet, *[][]*aerospike.Result) {
+		var (
+			mu     sync.Mutex
+			chunks [][]*aerospike.Result
+		)
 
-		set := newRawRecordHandlerSet("ns", "set", binNames, chunkSize, func(chunk []*aerospike.Result) {
+		set := newRawRecordHandlerSet(ctx, "ns", "set", binNames, chunkSize, func(chunk []*aerospike.Result) {
+			mu.Lock()
 			chunks = append(chunks, chunk)
+			mu.Unlock()
 		})
 
 		return set, &chunks
+	}
+
+	newSet := func(chunkSize int) (*rawRecordHandlerSet, *[][]*aerospike.Result) {
+		return newSetCtx(context.Background(), chunkSize)
 	}
 
 	txID := make([]byte, 32)
@@ -179,6 +190,51 @@ func TestRawRecordHandler(t *testing.T) {
 		require.Len(t, *chunks, 1)
 		require.Len(t, (*chunks)[0], 1)
 		require.Equal(t, byte(2), (*chunks)[0][0].Record.Key.Digest()[0])
+	})
+
+	t.Run("submits nothing once ctx is done, and aborts the query", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		set, chunks := newSetCtx(ctx, 2)
+		h := set.newHandler()
+
+		feedRaw(t, h, rawTestRecord{digest: 1, end: true})
+		cancel()
+
+		require.NoError(t, h.BeginRecord(make([]byte, 20), 0, 0))
+		require.ErrorIs(t, h.EndRecord(), context.Canceled, "the full chunk is not submitted")
+
+		set.flushAll()
+		require.Empty(t, *chunks)
+	})
+
+	t.Run("handlers of one set run concurrently", func(t *testing.T) {
+		set, chunks := newSet(3)
+
+		var wg sync.WaitGroup
+
+		for g := byte(0); g < 8; g++ {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				h := set.newHandler()
+
+				for i := byte(0); i < 10; i++ {
+					feedRaw(t, h, rawTestRecord{digest: g*10 + i, end: true, bins: []rawTestBin{{fields.TxID.String(), particle_type.BLOB, txID}}})
+				}
+			}()
+		}
+
+		wg.Wait()
+		set.flushAll()
+
+		total := 0
+		for _, chunk := range *chunks {
+			total += len(chunk)
+		}
+
+		require.Equal(t, 80, total)
 	})
 
 	t.Run("a bin that does not decode fails the record", func(t *testing.T) {
