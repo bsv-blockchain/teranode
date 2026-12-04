@@ -53,7 +53,8 @@ func TestExternalStoreDir(t *testing.T) {
 		wantErr              bool
 	}{
 		{"absolute file path", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file:///root/data/external", "/root/data/external", false},
-		{"relative file path", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://./data/external", "./data/external", false},
+		{"file URL with host", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://localhost/root/data/external", "/root/data/external", false},
+		{"relative file path", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://./data/external", "data/external", false},
 		{"no external store", "aerospike://localhost:3000/utxo-store?set=utxo", "", true},
 		{"not a file store", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=s3://bucket/external", "", true},
 	}

@@ -138,7 +138,11 @@ func externalStoreDir(storeURL *url.URL) (string, error) {
 		return "", errors.NewConfigurationError("externalStore is %q, not a file store", ext.Scheme)
 	}
 
-	return ext.Host + ext.Path, nil
+	if ext.Host == "." {
+		return strings.TrimPrefix(ext.Path, "/"), nil
+	}
+
+	return ext.Path, nil
 }
 
 // listExternalTxFiles returns every <txid>.tx file under dir, largest first.
