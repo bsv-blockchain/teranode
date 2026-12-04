@@ -90,30 +90,18 @@ func (listRefusingStore) SpendAndCreateMulti(_ context.Context, txs []*bt.Tx, _ 
 func openQuickLaneUtxoset(t *testing.T, tSettings *settings.Settings) utxo.Store {
 	t.Helper()
 
-	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
-	if err != nil {
-		testutil.SkipIfContainerUnavailable(t, err)
-		t.Fatalf("postgres container unavailable: %v", err)
-	}
-
-	t.Cleanup(func() { _ = cleanup() })
-
-	storeURL, err := url.Parse(dsn)
-	require.NoError(t, err)
-
-	store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
-	require.NoError(t, err)
-
-	t.Cleanup(func() { _ = store.Close(context.Background()) })
-
-	require.NoError(t, store.SetBlockHeight(100))
-
-	return store
+	return openQuickLaneUtxosetWith(t, tSettings, false)
 }
 
 // openQuickLaneUtxosetPrepared is openQuickLaneUtxoset on a database with every lane column, as
 // after prepare-lane-schema and a restart, so its coin rows carry their transactions' positions.
 func openQuickLaneUtxosetPrepared(t *testing.T, tSettings *settings.Settings) utxo.Store {
+	t.Helper()
+
+	return openQuickLaneUtxosetWith(t, tSettings, true)
+}
+
+func openQuickLaneUtxosetWith(t *testing.T, tSettings *settings.Settings, prepare bool) utxo.Store {
 	t.Helper()
 
 	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
@@ -127,10 +115,12 @@ func openQuickLaneUtxosetPrepared(t *testing.T, tSettings *settings.Settings) ut
 	storeURL, err := url.Parse(dsn)
 	require.NoError(t, err)
 
-	first, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
-	require.NoError(t, err)
-	require.NoError(t, first.PrepareLaneSchema(context.Background()))
-	require.NoError(t, first.Close(context.Background()))
+	if prepare {
+		first, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+		require.NoError(t, err)
+		require.NoError(t, first.PrepareLaneSchema(context.Background()))
+		require.NoError(t, first.Close(context.Background()))
+	}
 
 	store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
 	require.NoError(t, err)
@@ -824,7 +814,16 @@ func TestQuickValidationRefusesAParentWithoutALanePosition(t *testing.T) {
 
 			a0 := spendOf(t, key, root, 0, 90_000)
 			a1 := spendOf(t, keyNone, rootNone, 0, 90_000)
-			layout := [][]*bt.Tx{{a0, a1}}
+			// c spends a0, earlier in the list, and rootNone: on Aerospike a child of a parent in the
+			// list is created before its spends, so the refusal must come before that create.
+			outKey, _ := bec.PrivateKeyFromBytes([]byte("netted-out"))
+			c := transactions.Create(t,
+				transactions.WithPrivateKey(outKey),
+				transactions.WithInput(a0, 0),
+				transactions.WithInput(rootNone, 1),
+				transactions.WithP2PKHOutputs(1, 150_000, outKey.PubKey()),
+			)
+			layout := [][]*bt.Tx{{a0, a1, c}}
 			block := netBlockFor(layout)
 
 			refusals := func() float64 {
@@ -840,9 +839,13 @@ func TestQuickValidationRefusesAParentWithoutALanePosition(t *testing.T) {
 
 			require.Equal(t, before+2, refusals())
 
-			_, err := store.Get(context.Background(), a1.TxIDChainHash(), fields.Fee)
-			require.ErrorIs(t, err, errors.ErrTxNotFound, "the refused transaction is not written")
+			for _, refused := range []*bt.Tx{a1, c} {
+				_, err := store.Get(context.Background(), refused.TxIDChainHash(), fields.Fee)
+				require.ErrorIs(t, err, errors.ErrTxNotFound, "the refused transaction is not written")
+			}
+
 			requireUnspentOutput(t, store, rootNone, 0)
+			requireUnspentOutput(t, store, rootNone, 1)
 
 			// Lenient again, the same block applies: the refusals left nothing in its way.
 			bv.settings.UtxoStore.SetLaneConversionFinished(false)

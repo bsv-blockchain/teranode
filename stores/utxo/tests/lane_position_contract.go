@@ -12,6 +12,8 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -1238,13 +1240,20 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 	setStrict(true)
 	t.Cleanup(func() { setStrict(false) })
 
+	// The refusal comes back as itself, not inside a UtxoError, which callers read as a bad spend.
+	requireLaneRefusal := func(t *testing.T, err error, msgAndArgs ...interface{}) {
+		t.Helper()
+
+		require.True(t, utxostore.IsLaneParentMissing(err), append([]interface{}{"%v", err}, msgAndArgs...)...)
+		require.False(t, errors.Is(err, errors.ErrUtxoError), "%v", err)
+	}
+
 	requireRefused := func(t *testing.T, tx *bt.Tx, opts ...utxostore.CreateOption) {
 		t.Helper()
 
 		for attempt := 0; attempt < 2; attempt++ {
 			_, _, err := db.SpendAndCreate(ctx, tx, 901, opts...)
-			require.Error(t, err, "attempt %d", attempt)
-			require.True(t, utxostore.IsLaneParentMissing(err), "attempt %d: %v", attempt, err)
+			requireLaneRefusal(t, err, "attempt %d", attempt)
 		}
 	}
 
@@ -1265,6 +1274,8 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 	t.Run("one parent of two holds none", func(t *testing.T) {
 		child := multiSpend(t, 4, []*bt.Tx{root1, root0}, []uint32{0, 1}, 1)
 		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)))
+		// A caller's copy that leaves a parent out is no proof the parents were checked.
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)), utxostore.WithParentLanePositions([]uint64{positioned}))
 		requireNotStored(t, db, child)
 		requireUnspent(t, db, root1, 0)
 		requireUnspent(t, db, root0, 1)
@@ -1281,11 +1292,22 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 				err = results[0].Err
 			}
 
-			require.True(t, utxostore.IsLaneParentMissing(err), "attempt %d: %v", attempt, err)
+			requireLaneRefusal(t, err, "attempt %d", attempt)
 		}
 
 		requireNotStored(t, db, child)
 		requireUnspent(t, db, root0, 0)
+	})
+
+	t.Run("a conflict restoration", func(t *testing.T) {
+		child := multiSpend(t, 7, []*bt.Tx{root0}, []uint32{1}, 1)
+
+		utxoHash, err := util.UTXOHashFromOutput(root0.TxIDChainHash(), root0.Outputs[1], 1)
+		require.NoError(t, err)
+
+		restored := []*utxostore.Spend{{TxID: root0.TxIDChainHash(), Vout: 1, UTXOHash: utxoHash, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0)}}
+		requireLaneRefusal(t, db.RestoreConflictSpends(ctx, restored, 901))
+		requireUnspent(t, db, root0, 1)
 	})
 
 	t.Run("a repeat of a child stored before", func(t *testing.T) {

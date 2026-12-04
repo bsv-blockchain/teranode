@@ -3,6 +3,7 @@ package utxoset
 import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 var _ utxo.LaneStrictStore = (*Store)(nil)
@@ -13,6 +14,11 @@ var _ utxo.LaneStrictStore = (*Store)(nil)
 // position (utxo.NewLaneParentMissingError), on every route, and nothing of the spend is written.
 func (s *Store) laneStrict() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneStrict()
+}
+
+// validLanePosition reports whether a lane_position column holds a valid position (lane.Valid).
+func validLanePosition(position *int64) bool {
+	return position != nil && lane.Valid(lane.FromSigned(*position))
 }
 
 // LaneStrict implements utxo.LaneStrictStore.

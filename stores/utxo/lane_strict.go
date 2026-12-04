@@ -95,19 +95,13 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 	}
 
 	reader, ok := findIn[LanePositionReader](s)
-	if !ok || tx == nil || len(tx.Inputs) == 0 || allValid(options.ParentLanePositions) {
+	if !ok || tx == nil || len(tx.Inputs) == 0 || options.laneParentsChecked {
 		return nil, nil
 	}
 
-	parents := make([]chainhash.Hash, 0, len(tx.Inputs))
-	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
-
-	for _, in := range tx.Inputs {
-		parent := *in.PreviousTxIDChainHash()
-		if _, dup := seen[parent]; !dup {
-			seen[parent] = struct{}{}
-			parents = append(parents, parent)
-		}
+	parents := distinctParents(tx)
+	if len(options.ParentLanePositions) == len(parents) && allValid(options.ParentLanePositions) {
+		return nil, nil
 	}
 
 	positions, err := reader.ReadLanePositions(ctx, parents)
@@ -123,6 +117,86 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 	}
 
 	return positions, nil
+}
+
+// checkListParentLanes is checkParentLanes for a whole below-checkpoint list, in one read before the
+// list writes anything (writeCreateThenSpend): refused[i] is the refusal of transaction i, for a
+// parent without a lane position, or of a parent in the list that is refused, and nil otherwise.
+// checked is false, and refused nil, when lane input is not strict or the store does not read
+// positions, so each call checks for itself as before.
+func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiList, txs []*bt.Tx) (refused []error, checked bool, err error) {
+	strict, ok := findIn[LaneStrictStore](s)
+	if !ok || !strict.LaneStrict() {
+		return nil, false, nil
+	}
+
+	reader, ok := findIn[LanePositionReader](s)
+	if !ok {
+		return nil, false, nil
+	}
+
+	var parents []chainhash.Hash
+
+	seen := make(map[chainhash.Hash]struct{})
+
+	for _, tx := range txs {
+		for _, parent := range distinctParents(tx) {
+			if _, dup := seen[parent]; !dup {
+				seen[parent] = struct{}{}
+				parents = append(parents, parent)
+			}
+		}
+	}
+
+	positions, err := reader.ReadLanePositions(ctx, parents)
+	if err != nil {
+		return nil, false, errors.NewStorageError("[SpendAndCreateMulti] reading the lane positions of the list's parents", err)
+	}
+
+	refused = make([]error, len(txs))
+
+	for i, tx := range txs {
+		for _, p := range list.ParentsInList[i] {
+			if refused[p] != nil {
+				refused[i] = errors.NewProcessingError("SpendAndCreateMulti: a parent of %s earlier in the list was refused", list.TxIDs[i], refused[p])
+
+				break
+			}
+		}
+
+		if refused[i] != nil {
+			continue
+		}
+
+		// A parent not yet written, such as one earlier in the list, is not found; its record takes
+		// a position when the list writes it.
+		for _, in := range tx.Inputs {
+			if position, found := positions[*in.PreviousTxIDChainHash()]; found && !lane.Valid(position) {
+				refused[i] = NewLaneParentMissingError(in.PreviousTxIDChainHash(), in.PreviousTxOutIndex)
+
+				break
+			}
+		}
+	}
+
+	return refused, true, nil
+}
+
+// distinctParents is the distinct transactions tx's inputs spend from, in the order the inputs
+// first name them.
+func distinctParents(tx *bt.Tx) []chainhash.Hash {
+	parents := make([]chainhash.Hash, 0, len(tx.Inputs))
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+
+	for _, in := range tx.Inputs {
+		parent := *in.PreviousTxIDChainHash()
+		if _, dup := seen[parent]; !dup {
+			seen[parent] = struct{}{}
+			parents = append(parents, parent)
+		}
+	}
+
+	return parents
 }
 
 // fillSpendLanes answers, from the parent positions checkParentLanes read, each spend that did not

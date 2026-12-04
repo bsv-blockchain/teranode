@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"sort"
+	"strconv"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
@@ -417,10 +419,10 @@ DELETE FROM utxo u USING unnest($1::smallint[], $2::uuid[], $3::bytea[]) AS k(le
    AND u.txid = k.txid`
 
 // nettedOwnSpentLaneSQL is nettedOwnSpentSQL returning the txid of each deleted coin that holds no
-// lane position, for the strict lane check (Store.laneStrict).
-const nettedOwnSpentLaneSQL = `WITH d AS (` + nettedOwnSpentSQL + `
+// valid lane position (lane.Valid), for the strict lane check (Store.laneStrict).
+var nettedOwnSpentLaneSQL = `WITH d AS (` + nettedOwnSpentSQL + `
 RETURNING u.txid, u.lane_position)
-SELECT txid FROM d WHERE lane_position IS NULL`
+SELECT txid FROM d WHERE lane_position IS NULL OR (lane_position & ` + strconv.FormatUint(lane.MaxPosition, 10) + `) = 0`
 
 // nettedMinedSQL is the claim: the mined record of each transaction, inserted unless it exists.
 // The returned txids are the transactions this attempt writes.
@@ -793,7 +795,7 @@ func (s *Store) netBelowDeletes(ctx context.Context, dbTx pgx.Tx, chunk []*netBe
 
 		done[k] = struct{}{}
 
-		if strict && lanePosition == nil {
+		if strict && !validLanePosition(lanePosition) {
 			unpositioned = append(unpositioned, k)
 		}
 	}

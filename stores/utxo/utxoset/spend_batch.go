@@ -516,7 +516,7 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 		// Under strict lane input a parent without a lane position is a fault, so the spend is
 		// refused like any other failed input, and its caller rolls the transaction back.
-		if strict && lanePosition == nil && p.perItem[item][vin].Err == nil {
+		if strict && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
 			sp := p.perItem[item][vin]
 			sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 		}
@@ -772,7 +772,9 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			// one, as the first spend was.
 			if s.laneShadow && lanePosition != nil {
 				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
-			} else if sp.Err == nil && s.laneStrict() {
+			}
+
+			if sp.Err == nil && s.laneStrict() && !validLanePosition(lanePosition) {
 				sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 			}
 

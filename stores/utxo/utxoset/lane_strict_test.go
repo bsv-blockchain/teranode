@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,6 +41,29 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 			tests.LaneStrictRefusesAParentWithoutAPosition(t, full, full.settings.UtxoStore.SetLaneConversionFinished)
 		})
 	}
+
+	t.Run("a coin row whose position is not valid", func(t *testing.T) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+
+		parent := tests.BuildMultiWorkload(t, 0xfa, 1, 1).Roots[0]
+		_, _, err := full.SpendAndCreate(ctx, parent, 900, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(5, 62_100)))
+		require.NoError(t, err)
+
+		// Lane 5 at position 0: not NULL, and not a valid position either.
+		pool, err := pgxpool.New(ctx, storeDSN(t, full))
+		require.NoError(t, err)
+		t.Cleanup(pool.Close)
+
+		_, err = pool.Exec(ctx, `UPDATE utxo SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(5, 0)), parent.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		_, _, err = full.SpendAndCreate(ctx, childOf(t, parent, 0), 901, utxo.WithLanePosition(lane.Pack(5, 62_101)))
+		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+	})
 
 	t.Run("no lane column on the coin rows", func(t *testing.T) {
 		s, ctx := newLaneStore(t)

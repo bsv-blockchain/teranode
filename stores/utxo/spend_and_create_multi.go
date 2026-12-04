@@ -374,6 +374,14 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	// for its transactions while it runs; the wave's own are built once here.
 	createOnly, spendOnly, requireParentOutputs := WithCreateOnly(), WithSpendOnly(), withRequireParentOutputs()
 
+	// Under strict lane input every parent's lane position is read in one read before anything is
+	// written, so a transaction spending a parent without one, and its descendants in the list, are
+	// refused before the first wave creates their records.
+	refused, laneChecked, err := checkListParentLanes(ctx, s, list, txs)
+	if err != nil {
+		return results, err
+	}
+
 	// At shadow the list takes its lane positions before the first wave, so a child created before
 	// its spends carries its parents' positions when they are all in the list (listLanes).
 	lanes, err := takeListLanes(ctx, s, list, txs)
@@ -381,9 +389,26 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		return results, err
 	}
 
-	all := make([]int, len(txs))
-	for i := range all {
-		all[i] = i
+	all := make([]int, 0, len(txs))
+
+	for i := range txs {
+		switch {
+		case refused == nil || refused[i] == nil:
+			all = append(all, i)
+		case failedParentIn(refused, parentsInList[i]):
+			results[i] = SpendAndCreateMultiResult{Status: MultiTxParentFailed, Err: refused[i]}
+		default:
+			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Err: refused[i]}
+		}
+	}
+
+	// The list has checked every parent, so no call reads them again.
+	checked := func(opts []CreateOption) []CreateOption {
+		if laneChecked {
+			return append(opts, withLaneParentsChecked())
+		}
+
+		return opts
 	}
 
 	notStarted := runDetachedWave(ctx, bound, widths.Create, all, func(callCtx context.Context, i int) {
@@ -394,9 +419,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		)
 
 		if len(parentsInList[i]) == 0 {
-			md, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
+			md, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked(lanes.options(i, items.option(i)))...)
 		} else {
-			md, _, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), createOnly)...)
+			md, _, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked(lanes.options(i, items.option(i), createOnly))...)
 		}
 
 		lanes.created(i, err == nil)
@@ -482,9 +507,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		}
 
 		if position != lane.None {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked([]CreateOption{items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position)})...)
 		} else {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked([]CreateOption{items.option(i), spendOnly, requireParentOutputs})...)
 		}
 
 		if err != nil {
@@ -1089,6 +1114,17 @@ func PrepareSpendAndCreateMulti(txs []*bt.Tx, opts ...CreateOption) (*SpendAndCr
 	}
 
 	return &SpendAndCreateMultiList{Options: options, TxIDs: txids, ParentsInList: parentsInList}, nil
+}
+
+// failedParentIn reports whether any of parents was refused (checkListParentLanes).
+func failedParentIn(refused []error, parents []int) bool {
+	for _, p := range parents {
+		if refused[p] != nil {
+			return true
+		}
+	}
+
+	return false
 }
 
 func failedParent(results []SpendAndCreateMultiResult, parents []int) bool {

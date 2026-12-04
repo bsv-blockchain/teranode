@@ -334,6 +334,11 @@ type CreateOptions struct {
 	// see WithCaller. It sits after the bools so this struct does not grow.
 	Caller Caller
 
+	// laneParentsChecked is set by a below-checkpoint list that has checked every parent's lane
+	// position for strict lane input in one read (checkListParentLanes), so the call reads none.
+	// It sits in the padding before LanePosition.
+	laneParentsChecked bool
+
 	// LanePosition is a lane position (util/lane) the caller names for this one record, which
 	// takes the place of the one the store's source would give it. It is 8 bytes of what was
 	// padding, so this struct, which every create allocates, stays the size it was: the bools above
@@ -415,6 +420,13 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	}
 
 	return &c
+}
+
+// withLaneParentsChecked marks a call whose parents' lane positions its list has checked.
+func withLaneParentsChecked() CreateOption {
+	return func(o *CreateOptions) {
+		o.laneParentsChecked = true
+	}
 }
 
 // withRequireParentOutputs sets IgnoreFlags.RequireParentOutputs, for the spend wave of a

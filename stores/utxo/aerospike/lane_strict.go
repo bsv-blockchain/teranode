@@ -53,3 +53,35 @@ func (s *Store) ReadLanePositions(ctx context.Context, txids []chainhash.Hash) (
 
 	return positions, nil
 }
+
+// checkRestoredParentLanes refuses, under strict lane input, a conflict restoration that would spend
+// an output of a parent without a lane position, before anything is restored, as every other spend
+// is refused (utxo.NewLaneParentMissingError).
+func (s *Store) checkRestoredParentLanes(ctx context.Context, spends []*utxo.Spend) error {
+	if !s.LaneStrict() {
+		return nil
+	}
+
+	parents := make([]chainhash.Hash, 0, len(spends))
+	seen := make(map[chainhash.Hash]struct{}, len(spends))
+
+	for _, sp := range spends {
+		if _, dup := seen[*sp.TxID]; !dup {
+			seen[*sp.TxID] = struct{}{}
+			parents = append(parents, *sp.TxID)
+		}
+	}
+
+	positions, err := s.ReadLanePositions(ctx, parents)
+	if err != nil {
+		return errors.NewStorageError("[RestoreConflictSpends] reading the lane positions of the restored spends' parents", err)
+	}
+
+	for _, sp := range spends {
+		if position, found := positions[*sp.TxID]; found && !lane.Valid(position) {
+			return utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
+		}
+	}
+
+	return nil
+}
