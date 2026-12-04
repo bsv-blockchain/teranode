@@ -705,6 +705,13 @@ func (m *Mock) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash,
 	return args.Error(0)
 }
 
+// LaneConversionFinished mocks the LaneConversionFinished method
+func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
+	args := m.Called(ctx)
+
+	return args.Bool(0), args.Error(1)
+}
+
 // LaneCapGrants mocks the LaneCapGrants method
 func (m *Mock) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	args := m.Called(ctx, height)
@@ -1392,6 +1399,12 @@ func (m *Mock) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 // CancelBlobDeletion mocks the CancelBlobDeletion method
 func (m *Mock) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
 	args := m.Called(ctx, blobKey, fileType, storeType)
+	return args.Bool(0), args.Error(1)
+}
+
+// ExtendBlobDeletion mocks the ExtendBlobDeletion method
+func (m *Mock) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	args := m.Called(ctx, blobKey, fileType, storeType, deleteAtHeight)
 	return args.Bool(0), args.Error(1)
 }
 

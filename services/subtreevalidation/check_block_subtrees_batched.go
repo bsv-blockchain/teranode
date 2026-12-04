@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -299,6 +300,7 @@ func (u *Server) resolveAndCheckBatch(ctx context.Context, checker validator.Blo
 	// goroutines and checkers set it concurrently; it is folded into b.fallback
 	// once both are done.
 	sentBack := make([]atomic.Bool, len(b.txs))
+	strict := u.laneStrict()
 
 	// A failed read stops the checkers; a failed check stops the reads through
 	// the errgroup's context. Whichever failed first is the error returned.
@@ -362,7 +364,7 @@ func (u *Server) resolveAndCheckBatch(ctx context.Context, checker validator.Blo
 				ref := refs[chunkStart+n]
 				op := outpoints[chunkStart+n]
 
-				if err := applyParentOutput(b, ref, op, answer, sentBack); err != nil {
+				if err := applyParentOutput(b, ref, op, answer, sentBack, strict); err != nil {
 					return fail(err)
 				}
 
@@ -485,7 +487,7 @@ func resolveFromMemory(b *batchState, blockHeight uint32) ([]storeInputRef, []ut
 
 // applyParentOutput fills one input from the store's answer. Each input belongs
 // to exactly one read, so no two goroutines write the same slot.
-func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answer utxo.ParentOutput, sentBack []atomic.Bool) error {
+func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answer utxo.ParentOutput, sentBack []atomic.Bool, strict bool) error {
 	in := b.txs[ref.tx].Inputs[ref.input]
 
 	switch {
@@ -505,6 +507,13 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 		b.heights[ref.tx][ref.input] = unconfirmedParentHeight
 	default:
 		return errors.NewProcessingError("[processTransactionsBatched] store gave no answer for parent output %s:%d", op.TxID, op.Vout)
+	}
+
+	// Under strict lane input a parent without a position goes to the per-transaction path, whose
+	// parent read refuses it before any spend.
+	if strict && !lane.Valid(answer.LanePosition) {
+		sentBack[ref.tx].Store(true)
+		return nil
 	}
 
 	in.PreviousTxSatoshis = answer.Satoshis
@@ -630,9 +639,21 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 
 	created := 0
 
+	// Under strict lane input the validator refuses a txmeta entry without its parents' positions,
+	// which this path does not yet send, so it skips the entry and counts it here once per list
+	// instead of an error line per transaction.
+	strict := u.laneStrict()
+	unpublished := 0
+
 	for n, r := range results {
 		if r.Status == utxo.MultiTxCreated {
 			created++
+
+			if strict {
+				unpublished++
+
+				continue
+			}
 
 			checker.PublishTxMeta(r.Meta, &txids[n], true)
 
@@ -642,6 +663,11 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		// Existed, failed or parent failed: today's path decides, including the
 		// already-mined-on-our-chain and conflicting checks.
 		b.fallback[list[n]] = true
+	}
+
+	if unpublished > 0 {
+		lane.CountStrictRefusal("subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, unpublished)
+		u.logger.Warnf("[processTransactionsBatched] strict lane input: published no txmeta for %d created transactions, whose parent lane positions this path does not send", unpublished)
 	}
 
 	prometheusSubtreeValidationBatchTxs.WithLabelValues("created").Add(float64(created))

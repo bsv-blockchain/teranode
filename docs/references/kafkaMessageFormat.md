@@ -858,6 +858,8 @@ For `ADDLane` entries, `content` is produced by `(*meta.Data).LaneMetaBytesInto`
 
 For `ADDOwn` entries, `content` is produced by `(*meta.Data).CacheBytesInto` and checked by `meta.OwnCacheBytesView`: the `MetaBytes` layout, then the transaction's 8-byte lane position, which must be a valid position. The position's place is found by walking the `TxInpoints`, never by the bytes themselves. Subtree validation at shadow caches the content as it is, and with lane positions off it caches the `MetaBytes`; `txmetacache.OwnCacheContent` returns them without copying.
 
+Under strict lane input (`utxostore_laneMigration` at `rows` or `lanes`, or at `shadow` once the historical lane conversion has recorded its newest segment complete), only `ADDLane` entries are accepted. The validator sends nothing else, and the consumers refuse an `ADD` entry, an `ADDOwn` entry and an `ADDLane` entry that does not decode. A refused entry is never cached or announced: it is counted in `teranode_lane_strict_refusals_total` and logged once per message at error level, and the message's other entries are processed. `DELETE` entries are unchanged.
+
 ### Code Examples
 
 #### Producing Messages
