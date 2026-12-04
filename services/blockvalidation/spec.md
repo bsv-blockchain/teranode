@@ -1544,11 +1544,11 @@ A limit between 1 and 999,999 bytes is accepted and applied: nothing checks it a
 `processBlockFound` hands the block to catchup and returns nil (`Server.go` `processBlockFound`, the missing-parent branch); only `base_url = legacy` gets `ERR_SERVICE_ERROR`. A synchronous `ProcessBlock` caller with an http(s) `base_url` therefore sees success for a block that was not stored. `BlockFound` with `wait_to_complete` is not affected, because its answer is read from the store. No in-tree caller sends a non-legacy URL, but the gRPC API accepts one. Verified against main.
 *Work required:* return the not-committed catchup error for every synchronous caller.
 
-**GAP-BV-065.** A give-up on the block-assembly wait drops a legacy block that is not on the quick route. **Resolved** by the PR that closes bsv-blockchain/teranode#2445.
+**GAP-BV-065.** A give-up on the block-assembly wait drops a legacy block that is not on the quick route. **Resolved** by bsv-blockchain/teranode#2454.
 *Affects:* BV-QUICK-028.
 Legacy and Block Validation each wait for block assembly before validating (`WaitForBlockAssemblyReady`, 100 tries over about 6.6 minutes). Each wraps the give-up as `ERR_SERVICE_ERROR` only for a legacy block below the checkpoint, and only when its own copy of `blockvalidation_quick_validate_below_checkpoint` is on or the UTXO store nets below the checkpoint (`HandleConvertedBlock`, `processBlockFound`). Otherwise the bare `ERR_PROCESSING` reaches Legacy's park, which reads it as a rejected block: it deletes its only copy, blames the peer and refuses the block for ten minutes. On a store that does not net, this hits every legacy block above the checkpoint, every one below it with the setting off, and Block Validation's wait when only Legacy has the setting on. Verified by passing those error shapes to `parkCommitFailure`. Tracked as bsv-blockchain/teranode#2445.
 *Work required:* wrap the give-up as `ERR_SERVICE_ERROR` for every legacy block on both services.
-*Resolved:* fixed by the PR that closes bsv-blockchain/teranode#2445; regression tests: `TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock`, and on Legacy's side `TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault` and `TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock`. The text above describes the behaviour before the fix.
+*Resolved:* fixed by bsv-blockchain/teranode#2454; regression tests: `TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock`, and on Legacy's side `TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault` and `TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock`. The text above describes the behaviour before the fix.
 
 ---
 
