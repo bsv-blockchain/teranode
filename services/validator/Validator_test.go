@@ -3202,12 +3202,29 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 	_, err = laneShadowValidator(t, base).existingTxMeta(ctx, &chainhash.Hash{0xff})
 	require.Error(t, err, "a record the store does not hold is an error, not empty metadata")
 
-	// The read is bounded by the store's per-operation timeout: the caller may hold the lock forever.
-	stalled := laneShadowValidator(t, &stallingGetStore{Store: base})
-	stalled.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+	// The read is bounded by the store's per-operation timeout, 5 s when unset: the caller may hold
+	// the transaction's lock on a context that never ends.
+	for _, timeout := range []time.Duration{50 * time.Millisecond, 0} {
+		t.Run(fmt.Sprintf("bounded, store timeout %s", timeout), func(t *testing.T) {
+			stalling := &stallingGetStore{Store: base, stall: timeout > 0}
+			v := laneShadowValidator(t, stalling)
+			v.settings.UtxoStore.DBTimeout = timeout
 
-	_, err = stalled.existingTxMeta(ctx, stored.TxIDChainHash())
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+			bound := timeout
+			if bound == 0 {
+				bound = 5 * time.Second
+			}
+
+			_, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
+			require.Error(t, err)
+			require.LessOrEqual(t, stalling.window, bound)
+			require.Greater(t, stalling.window, bound/2)
+
+			if stalling.stall {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+		})
+	}
 
 	// Under strict lane input a record without a position is refused as that, not as a failed read.
 	storeURL, err := url.Parse("sqlitememory:///" + t.Name() + "_unpositioned")
@@ -3267,12 +3284,23 @@ func (nilGetStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*
 	return nil, nil
 }
 
-// stallingGetStore never answers a Get until its context ends.
+// stallingGetStore records how long each Get's context had left when it was asked. With stall set
+// it then waits for that context to end; without, it fails at once.
 type stallingGetStore struct {
 	utxostore.Store
+	stall  bool
+	window time.Duration
 }
 
-func (stallingGetStore) Get(ctx context.Context, _ *chainhash.Hash, _ ...fields.FieldName) (*meta.Data, error) {
+func (s *stallingGetStore) Get(ctx context.Context, _ *chainhash.Hash, _ ...fields.FieldName) (*meta.Data, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		s.window = time.Until(deadline)
+	}
+
+	if !s.stall {
+		return nil, errors.NewStorageError("not answered")
+	}
+
 	<-ctx.Done()
 
 	return nil, ctx.Err()
