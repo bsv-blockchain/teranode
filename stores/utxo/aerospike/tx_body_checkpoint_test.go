@@ -353,7 +353,7 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 }
 
 // TestUnminedBodylessRecordIsLeftOutOfTheLoad un-mines a body-less record: block assembly's scan
-// leaves it out, as it leaves out a record with no parents on utxoset, and the plain scan still fails.
+// leaves it out, the plain scan still fails, and the pruner warns that it cannot preserve its parents.
 func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 	ctx := context.Background()
 	tSettings := bodyTestSettings(t, true)
@@ -414,6 +414,33 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 
 	require.Error(t, plainErr, "outside block assembly's load the record still fails the scan")
 	require.NoError(t, plain.Close())
+
+	// The pruner cannot preserve its parents: it leaves the record out, and says so.
+	logger := &capturingLogger{}
+	store.logger = logger
+
+	pruner, err := store.GetPrunableUnminedTxIterator(1_000_000)
+	require.NoError(t, err)
+
+	for {
+		batch, err := pruner.Next(ctx)
+		require.NoError(t, err)
+
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, unmined := range batch {
+			require.NotEqual(t, *tx.TxIDChainHash(), unmined.Hash)
+		}
+	}
+
+	require.NoError(t, pruner.Close())
+
+	logger.mu.Lock()
+	defer logger.mu.Unlock()
+	require.Len(t, logger.warns, 1)
+	require.Contains(t, logger.warns[0], tx.TxIDChainHash().String())
 }
 
 // TestBodylessRecordIsPruned prunes a spent body-less record the way it prunes a whole one: the

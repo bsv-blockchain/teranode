@@ -667,6 +667,12 @@ func (it *unminedTxIterator) processPrunerRecord(ctx context.Context, bins map[s
 
 	txInpoints, err := it.processTransactionInpoints(ctx, &transactionData{hash: hash, unminedSince: unminedSince}, bins)
 	if err != nil {
+		if external, _ := bins[fields.External.String()].(bool); !external && bodyNotRetained(bins) {
+			// Stored without its body below the checkpoint (utxostore_skipTxBodyBelowCheckpoint)
+			// and since un-mined: its parents are unknown, so they cannot be preserved.
+			it.store.logger.Warnf("[unminedTxIterator][%s] unmined transaction stored without its inputs: its parents cannot be preserved", hash.String())
+		}
+
 		// In pruner mode, skip records with inpoint errors rather than failing
 		return nil, nil
 	}
