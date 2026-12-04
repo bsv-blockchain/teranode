@@ -51,10 +51,10 @@ func (s *File) sweepStaleTempFilesOnce() {
 	go s.sweepStaleTempFiles(time.Now().Add(-staleTempAge))
 }
 
-// sweepStaleTempFiles removes the temp files of writes that a process died in the middle of,
-// whose modification time is before cutoff. A write that fails cleans up its own temp, so these
-// come only from an OOM, a kill or a crash, and from the crash window in renameTempFile, where
-// the temp is a second link to a published blob and removing it frees only that name.
+// sweepStaleTempFiles removes temp files whose modification time is before cutoff. A write that
+// fails cleans up its own temp, so most of these are left by an OOM, a kill or a crash, or by the
+// crash window in renameTempFile, where the temp is a second link to a published blob and removing
+// it frees only that name. A live write inactive since cutoff is removed too, and its publish fails.
 func (s *File) sweepStaleTempFiles(cutoff time.Time) (files int, bytes int64) {
 	start := time.Now()
 

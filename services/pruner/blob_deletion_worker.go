@@ -105,7 +105,8 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	for {
 		// Each acquisition hands back the rows this pass already tried before any new ones. Once more
 		// than a batch of them are held, the rest wait for the next pass, so no acquisition asks for
-		// more than two batches. Held rows leave the queue within maxRetries passes.
+		// more than two batches. A held missing file's row leaves the queue once a pass finds it
+		// maxRetries blocks or more past its delete height; a failed row after maxRetries failures.
 		if len(triedThisPass) > int(batchSize) {
 			s.logger.Infof("[pruner][%s:%d] blob deletion: %d deletions this pass could not complete are still queued, leaving the rest for the next pass", blockHashStr, blockHeight, len(triedThisPass))
 			break
@@ -205,9 +206,9 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			} else if result == deletionNotFound {
 				// The file may not be published yet: a plain write schedules its deletion before it
 				// writes the body, and a body due at once can be found missing in between. The
-				// deletion stays queued for maxRetries passes, counted in blocks from its delete
-				// height, so a later pass deletes the file once it has appeared. After that the file
-				// is taken as never coming, and the deletion is dropped.
+				// deletion stays queued, so a later pass deletes the file once it has appeared, until
+				// a pass finds it still missing maxRetries blocks or more past its delete height.
+				// Then the file is taken as never coming, and the deletion is dropped.
 				notFoundCount++
 				blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
 
@@ -426,9 +427,9 @@ func (s *Server) updateBlobDeletionMetrics() {
 	}
 }
 
-// missingForTooLong reports whether a deletion whose file is missing has waited maxRetries passes
-// already: one pass a block from its delete height up to the pass at safeHeight. With maxRetries 0
-// the deletion is dropped the first time its file is found missing.
+// missingForTooLong reports whether a deletion whose file is missing is maxRetries blocks or more
+// past its delete height at safeHeight. It counts blocks, not passes: passes usually run once a
+// block, but need not. With maxRetries 0 it is dropped the first time its file is found missing.
 func missingForTooLong(safeHeight, deleteAtHeight uint32, maxRetries int) bool {
 	if maxRetries <= 0 {
 		return true
