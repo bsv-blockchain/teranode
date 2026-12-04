@@ -120,7 +120,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
 		}
 
-		if record.Index != 0 && !state.Records[0].Stuck() {
+		if record.Index != 0 {
 			if err = s.checkStuckMasterFence(hash, fence); err != nil {
 				return state, cleared, err
 			}
@@ -141,8 +141,8 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	return state, cleared, nil
 }
 
-// checkStuckMasterFence revalidates the mined basis before a page-only clear, where no
-// master write would otherwise apply the decision fence.
+// checkStuckMasterFence revalidates the mined basis before each page write: only the master's own
+// write applies the decision fence, and it comes after the pages.
 func (s *Store) checkStuckMasterFence(hash chainhash.Hash, fence *aerospike.Expression) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
 	if err != nil {
