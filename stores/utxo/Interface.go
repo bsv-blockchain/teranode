@@ -397,12 +397,12 @@ func WithBelowCheckpoint() CreateOption {
 	}
 }
 
-// WithCheckpointProven tells the store that block validation's quick path, which handles only
-// blocks at or below a hardcoded checkpoint, supplied the mined-block information. Unlike
-// WithBelowCheckpoint it is kept per transaction, on SpendAndCreate and on every transaction of a
-// SpendAndCreateMulti list. The aerospike store skips a transaction's body under
-// utxostore_skipTxBodyBelowCheckpoint only with it, on utxoset's premise that such a block is not
-// un-mined later.
+// WithCheckpointProven tells the store that block validation's quick path supplied the mined-block
+// information. Unlike WithBelowCheckpoint it is kept per transaction, on SpendAndCreate and on every
+// transaction of a SpendAndCreateMulti list. Under utxostore_skipTxBodyBelowCheckpoint the aerospike
+// store skips a transaction's body only with it, only at or below the highest hardcoded checkpoint,
+// and never while a catch-up checkpoint is configured, on utxoset's premise that such a block is
+// not un-mined later.
 func WithCheckpointProven() CreateOption {
 	return func(o *CreateOptions) {
 		o.CheckpointProven = true
