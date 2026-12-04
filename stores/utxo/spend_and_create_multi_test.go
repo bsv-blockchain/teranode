@@ -129,6 +129,9 @@ type listLaneFakeStore struct {
 	unreadable   bool
 	// cannotSay makes every spend answer none the way a route or server that cannot report does.
 	cannotSay bool
+	// createFirst makes the store report create-first ordering, where a transaction with no
+	// parent in the list is written before its spends can answer its parents' positions.
+	createFirst bool
 
 	mu        sync.Mutex
 	created   map[chainhash.Hash]*CreateOptions
@@ -195,6 +198,8 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 }
 
 func (s *listLaneFakeStore) LanePositionsOn() bool { return true }
+
+func (s *listLaneFakeStore) CreateFirstOrder() bool { return s.createFirst }
 
 func (s *listLaneFakeStore) TakeListLanePositions(_ context.Context, list *SpendAndCreateMultiList) ([]uint64, error) {
 	return s.take[:len(list.TxIDs)], nil
@@ -444,6 +449,51 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 			if tc.readErr == nil && !tc.unreadable {
 				require.Equal(t, lane.Pack(1, 5), store.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
 			}
+		})
+	}
+}
+
+// A create-first store writes a transaction with no parent in the list before its inputs are
+// spent, so the create carries no copy of its parents' positions and settle writes it from the
+// spends' answers. A spend-first store builds that copy in the create itself, so settle leaves it.
+func TestBelowCheckpointListCopiesAnOutsideParentUnderCreateFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		createFirst bool
+		wantRepair  bool
+	}{
+		{name: "create-first writes the copy settle could not put in the create", createFirst: true, wantRepair: true},
+		{name: "spend-first already wrote it in the create", createFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := outsideOutpoint(1)
+			root := multiTx(t, 1, 2, outside)
+			child := multiTx(t, 2, 1, outOf(root, 0))
+
+			taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2)}
+			real := map[chainhash.Hash]uint64{outside.TxID: lane.Pack(2, 77)}
+
+			store := newListLaneFakeStore(taken, real)
+			store.createFirst = tc.createFirst
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{root, child}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Equal(t, MultiTxCreated, results[0].Status)
+
+			require.Nil(t, store.created[*root.TxIDChainHash()].ParentLanePositions,
+				"a transaction whose only parent is outside the list has no copy at create")
+
+			if !tc.wantRepair {
+				require.Empty(t, store.repairs, "the create already carries the copy its spends would answer")
+				return
+			}
+
+			require.Equal(t, map[chainhash.Hash][]uint64{*root.TxIDChainHash(): {lane.Pack(2, 77)}}, store.repairs,
+				"settle writes the copy the create could not")
+			require.Equal(t, taken[0], store.own[*root.TxIDChainHash()],
+				"the repair is fenced on the position the record was created with")
+			require.Nil(t, store.held[*root.TxIDChainHash()], "it held no copy before")
 		})
 	}
 }

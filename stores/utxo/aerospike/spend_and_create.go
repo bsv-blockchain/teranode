@@ -16,6 +16,13 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return utxo.SequentialSpendAndCreate(ctx, s.logger, s, tx, blockHeight, createFirst, opts...)
 }
 
+// CreateFirstOrder implements utxo.createFirstOrderStore: it reports whether this store's
+// combined calls run create-first, so a list knows that a transaction with no parent in it is
+// written before its inputs are spent and so carries no copy of its parents' lane positions.
+func (s *Store) CreateFirstOrder() bool {
+	return s.SupportsCreateFirst() && s.settings != nil && s.settings.UtxoStore.UseCreateFirstOrder
+}
+
 // SpendAndCreateMulti implements utxo.Store through the shared
 // DefaultSpendAndCreateMulti, writing each dependency level's transactions
 // concurrently, as wide as subtree validation writes a level today. A

@@ -542,6 +542,16 @@ type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
 
+// createFirstOrderStore is a store that runs its combined SpendAndCreate calls create-first:
+// the record is written before its inputs are spent. Such a call cannot copy its parents'
+// lane positions out of its spends' answers, because it creates before it spends, so a
+// transaction with no parent in the list is written without the copy and settle writes it.
+// A store that does not implement it is taken to spend first, where the copy is written by
+// the create itself (SequentialSpendAndCreate).
+type createFirstOrderStore interface {
+	CreateFirstOrder() bool
+}
+
 // listLaneRepairTimeout bounds the repair write of a list's copies. It runs on a context the
 // caller cannot cancel, since the records are already written.
 const listLaneRepairTimeout = 10 * time.Second
@@ -556,10 +566,14 @@ const listLaneRepairTimeout = 10 * time.Second
 // stored keeps its older position, and a child that also spends a parent from outside the list
 // cannot know that parent's position at its create.
 type listLanes struct {
-	store     listLaneStore
-	list      *SpendAndCreateMultiList
-	txs       []*bt.Tx
-	positions []uint64
+	// createFirst is set when the store writes a record before spending its inputs, so a
+	// transaction with no parent in the list has no copy of its parents' positions until
+	// settle writes one.
+	createFirst bool
+	store       listLaneStore
+	list        *SpendAndCreateMultiList
+	txs         []*bt.Tx
+	positions   []uint64
 	// copies[i] is the copy of its parents' positions transaction i was created with, nil for none.
 	copies [][]uint64
 	// wrote[i] is whether the first wave created record i, which then holds positions[i].
@@ -596,6 +610,10 @@ func takeListLanes(ctx context.Context, s SpendAndCreateMultiStore, list *SpendA
 
 	l := &listLanes{store: store, list: list, txs: txs, positions: positions,
 		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs))}
+
+	if cf, ok := s.(createFirstOrderStore); ok {
+		l.createFirst = cf.CreateFirstOrder()
+	}
 
 	for i, parents := range list.ParentsInList {
 		l.copies[i] = inListParentLanes(txs[i], parents, positions)
@@ -715,7 +733,12 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 
 	for i := range l.positions {
 		if l.wrote[i] {
-			if len(l.list.ParentsInList[i]) > 0 {
+			// A transaction with a parent in the list was created with a copy built from the
+			// positions the list took, which its own spends may contradict. One with no parent in
+			// the list was created with no copy at all, and only a create-first store leaves it
+			// that way: a spend-first create builds it from the same spends this would repair
+			// from, so repairing it there would rewrite what the record already holds.
+			if len(l.list.ParentsInList[i]) > 0 || l.createFirst {
 				want := SpendLanePositions(l.txs[i], results[i].Spends)
 
 				switch {
