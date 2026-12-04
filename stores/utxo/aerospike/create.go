@@ -634,6 +634,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 
 				// store the tx data externally, it is not in our aerospike record
 				blob, fileType := s.externalTxBlob(bItem)
+				if fileType == fileformat.FileTypeOutputs {
+					binsToStore[0] = append(binsToStore[0], aerospike.NewBin(fields.Inputs.String(), trimmedInputReferences(bItem.tx.Inputs)))
+				}
 
 				if err = s.externalStore.Set(
 					ctx,
@@ -1124,6 +1127,9 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 //  5. Releases lock
 func (s *Store) StoreTransactionExternally(ctx context.Context, bItem *BatchStoreItem, binsToStore [][]*aerospike.Bin) {
 	blob, fileType := s.externalTxBlob(bItem)
+	if fileType == fileformat.FileTypeOutputs {
+		binsToStore[0] = append(binsToStore[0], aerospike.NewBin(fields.Inputs.String(), trimmedInputReferences(bItem.tx.Inputs)))
+	}
 
 	s.storeExternallyWithLock(
 		ctx,

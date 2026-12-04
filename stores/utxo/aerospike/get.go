@@ -1037,6 +1037,14 @@ NEXT_BATCH_RECORD:
 
 			case fields.TxInpoints:
 				if external {
+					if bins[fields.Inputs.String()] != nil {
+						items[idx].Data.TxInpoints, err = trimmedTxInpoints(bins)
+						if err != nil {
+							items[idx].Err = err
+							continue NEXT_BATCH_RECORD
+						}
+						continue
+					}
 					// If we already fetched the full external tx (for fields.Tx or fields.Inputs), reuse it
 					// Otherwise use optimized function that skips scripts (90%+ memory savings)
 					if externalTx != nil {

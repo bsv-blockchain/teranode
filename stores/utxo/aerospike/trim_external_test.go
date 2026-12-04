@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
@@ -17,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -206,6 +208,12 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 	require.NotNil(t, data.Tx)
 	require.Empty(t, data.Tx.Inputs, "a trimmed transaction keeps no inputs")
 	require.False(t, data.TxIsSerializable())
+
+	metadata := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, hash, metadata))
+	wantInpoints, err := subtree.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+	require.Equal(t, wantInpoints.GetTxInpoints(), metadata.TxInpoints.GetTxInpoints(), "trimmed metadata keeps the parents needed by DAH grace")
 }
 
 func createMined(t *testing.T, store *Store, outputs []trimOutput, height uint32) *bt.Tx {

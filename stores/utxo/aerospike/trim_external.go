@@ -3,10 +3,12 @@ package aerospike
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -54,7 +56,7 @@ func catchupCheckpointOverridden(tSettings *settings.Settings) bool {
 // hash, judged at the same height, so the outputs file and the record agree slot for slot. A
 // transaction whose .outputs file would not be smaller than the transaction keeps .tx.
 func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
-	if !s.trimsExternalAtCreate(bItem) {
+	if !s.trimsExternalAtCreate(bItem) || len(bItem.tx.Inputs) > maxTrimmedInputReferences {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
 	}
 
@@ -78,6 +80,49 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 	}
 
 	return blob, fileformat.FileTypeOutputs
+}
+
+// Keep the reference bin small enough to fit alongside the master record's other bins.
+// Transactions with more inputs retain their full .tx file.
+const maxTrimmedInputReferences = 1024
+
+func trimmedInputReferences(inputs []*bt.Input) []interface{} {
+	references := make([]interface{}, len(inputs))
+	for i, input := range inputs {
+		ref := make([]byte, 36)
+		copy(ref, input.PreviousTxIDChainHash()[:])
+		binary.LittleEndian.PutUint32(ref[32:], input.PreviousTxOutIndex)
+		references[i] = ref
+	}
+
+	return references
+}
+
+func trimmedTxInpoints(bins aerospike.BinMap) (subtree.TxInpoints, error) {
+	references, ok := bins[fields.Inputs.String()].([]interface{})
+	if !ok {
+		return subtree.TxInpoints{}, errors.NewStorageError("trimmed transaction has no input references")
+	}
+
+	inputs := make([]*bt.Input, len(references))
+	for i, value := range references {
+		ref, ok := value.([]byte)
+		if !ok || len(ref) != 36 {
+			return subtree.TxInpoints{}, errors.NewStorageError("trimmed transaction input reference %d is malformed", i)
+		}
+
+		hash, err := chainhash.NewHash(ref[:32])
+		if err != nil {
+			return subtree.TxInpoints{}, errors.NewStorageError("trimmed transaction input reference %d has an invalid hash", i, err)
+		}
+
+		inputs[i] = &bt.Input{PreviousTxOutIndex: binary.LittleEndian.Uint32(ref[32:])}
+		if err := inputs[i].PreviousTxIDAdd(hash); err != nil {
+			return subtree.TxInpoints{}, errors.NewStorageError("trimmed transaction input reference %d could not be decoded", i, err)
+		}
+	}
+
+	return subtree.NewTxInpointsFromInputs(inputs)
 }
 
 // TrimExternalOutcome says what TrimExternalTx did with one transaction.
@@ -177,7 +222,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 
 	// As at create: a transaction whose .outputs file would not be smaller keeps .tx.
 	blob := wrapper.Bytes()
-	if len(blob) >= tx.Size() {
+	if len(blob) >= tx.Size() || len(tx.Inputs) > maxTrimmedInputReferences {
 		return TrimExternalNoSaving, nil
 	}
 
@@ -202,6 +247,14 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 
 	if !bytes.Equal(written, blob) {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
+	}
+
+	// Publish parent references before removing .tx, so GetMeta remains complete.
+	writePolicy := util.GetAerospikeWritePolicy(s.settings, 0)
+	writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
+	writePolicy.Expiration = aerospike.TTLDontUpdate
+	if err = s.client.Put(writePolicy, key, aerospike.BinMap{fields.Inputs.String(): trimmedInputReferences(tx.Inputs)}); err != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not store input references; .tx kept", txHash.String(), err)
 	}
 
 	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {
