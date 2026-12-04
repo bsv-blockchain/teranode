@@ -489,12 +489,18 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			var (
 				clientCloses atomic.Int64
 				afterClose   error
+				ctxAtClose   error
 			)
 
 			if tt.remoteRecord {
 				laneConversionFinished = realLaneConversionFinished
 
 				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings)
+
+				// The full wait, so the read's context outlives the check made inside Close.
+				laneStrictReadWait = time.Minute
+
+				t.Cleanup(func() { laneStrictReadWait = 50 * time.Millisecond })
 
 				origClient := newLaneStrictClient
 				newLaneStrictClient = func(ctx context.Context, logger ulogger.Logger, s *settings.Settings) (blockchain.ClientI, error) {
@@ -503,7 +509,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 						return nil, err
 					}
 
-					return &closeCountingClient{ClientI: client, closes: &clientCloses, afterClose: &afterClose}, nil
+					return &closeCountingClient{ClientI: client, closes: &clientCloses, ctx: ctx, afterClose: &afterClose, ctxAtClose: &ctxAtClose}, nil
 				}
 
 				t.Cleanup(func() { newLaneStrictClient = origClient })
@@ -542,7 +548,8 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			if tt.remoteRecord {
 				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
 
-				// Checked inside Close, before the read's context ends, since that end also closes it.
+				// Checked inside Close while the read's context is live, since its end also closes it.
+				require.NoError(t, ctxAtClose, "the read's context was live when the connection was checked")
 				require.Error(t, afterClose, "the close shuts the client's connection")
 				for _, retained := range d.constructedClients {
 					_, isLaneStrict := retained.(*closeCountingClient)
@@ -904,11 +911,14 @@ func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Sto
 }
 
 // closeCountingClient wraps a real blockchain client, counts its closes and closes the client. Right
-// after it closes the client it calls it once more and keeps that call's error in afterClose.
+// after it closes the client it calls it once more and keeps that call's error in afterClose, and
+// the error of ctx, the context the client was built on, in ctxAtClose.
 type closeCountingClient struct {
 	blockchain.ClientI
 	closes     *atomic.Int64
+	ctx        context.Context
 	afterClose *error
+	ctxAtClose *error
 }
 
 func (c *closeCountingClient) Close() error {
@@ -923,6 +933,7 @@ func (c *closeCountingClient) Close() error {
 
 	if c.afterClose != nil {
 		_, *c.afterClose = c.ClientI.LaneConversionFinished(context.Background())
+		*c.ctxAtClose = c.ctx.Err()
 	}
 
 	return err
