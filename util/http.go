@@ -175,7 +175,8 @@ func dialAttemptContext(ctx context.Context, remainingCandidates int) (context.C
 //     169.254.169.254 lives here;
 //   - loopback (127.0.0.0/8, ::1), since a peer should never make us dial our own
 //     localhost admin/RPC services, and no legitimate peer advertises a loopback source;
-//   - unspecified (0.0.0.0, ::).
+//   - unspecified (0.0.0.0, ::) and the rest of 0.0.0.0/8, which net.IP's predicates do
+//     not classify and which a peer's hostname could otherwise resolve to.
 //
 // Private-network ranges (RFC1918, IPv6 ULA fc00::/7 and shared address space
 // 100.64.0.0/10) are blocked unless SetSSRFAllowPrivateNetworks(true), which the daemon
@@ -192,6 +193,8 @@ func DefaultSSRFDialPolicy(ip net.IP) string {
 		return "link-local address"
 	case ip.IsUnspecified():
 		return "unspecified address"
+	case thisNetwork.Contains(ip):
+		return "this-network address"
 	default:
 		return privateNetworkDialPolicy(ip)
 	}
@@ -222,6 +225,9 @@ func SetSSRFAllowPrivateNetworks(allowed bool) {
 func SSRFAllowPrivateNetworks() bool {
 	return ssrfAllowPrivateNetworks.Load()
 }
+
+// thisNetwork is RFC 1122's 0.0.0.0/8. Contains also matches the IPv4-mapped form.
+var thisNetwork = &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(8, 32)}
 
 // sharedAddressSpace is RFC 6598's 100.64.0.0/10. Carrier NAT and some Kubernetes pod
 // networks (EKS custom networking among them) use it for internal addresses, which
