@@ -22,18 +22,17 @@ import (
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
 // returns an error, which leaves mined_set false for the retry.
-// withoutRecord is the number of the block's transactions stored without a record (laneRows):
-// quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
-// as a mismatch there, and the rows still go in. members is what the block's mined write returned
+// meta.TxsWithoutRecord is the number of the block's transactions stored without a record
+// (laneRows), which the block's row in the blockchain store keeps, nil when unknown. members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
 // commit); once the rows are in, the membership check compares the two (checkLaneMembership).
-func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64,
+func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool,
 	members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
 
-	rows, err := u.laneBlockRows(ctx, block, meta.ID, withoutRecord)
+	rows, err := u.laneBlockRows(ctx, block, meta.ID, meta.TxsWithoutRecord)
 	if err != nil {
 		return err
 	}

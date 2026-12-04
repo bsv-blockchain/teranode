@@ -48,14 +48,15 @@ var laneBitmapReadTimeout = 5 * time.Second
 // block's transactions stored without a record, as catch-up stores one it skipped as unspendable,
 // which the member count leaves out.
 func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) ([]lane.MapRow, error) {
-	rows, err := u.laneBlockRows(ctx, block, blockID, withoutRecord)
+	rows, err := u.laneBlockRows(ctx, block, blockID, &withoutRecord)
 
 	return rows.Rows, err
 }
 
 // laneBlockRows is laneRows returning the rows with what was measured building them, the positions
 // they hold per lane included, which the membership check compares with the block's members.
-func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) (lane.BlockRows, error) {
+// withoutRecord is nil when the block was stored without the count, which counts as 0.
+func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord *uint64) (lane.BlockRows, error) {
 	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
 		return lane.BlockRows{}, nil
 	}
@@ -88,7 +89,12 @@ func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block,
 	// A mismatch is counted and logged, and the rows still go in (plan P2 and P2b): in Phase 1 a
 	// transaction can lack a position, and every retry would find the same count. Step 5's strict
 	// gate returns this error instead, once every member has a position.
-	_ = u.checkLaneRowCount(block, rows.Members, withoutRecord, coinbaseMembers)
+	var knownWithoutRecord uint64
+	if withoutRecord != nil {
+		knownWithoutRecord = *withoutRecord
+	}
+
+	_ = u.checkLaneRowCount(block, rows.Members, knownWithoutRecord, coinbaseMembers)
 
 	return rows, nil
 }

@@ -756,7 +756,7 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			var checked *membershipResult
 			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked = &res }
 
-			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, 0, members)
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, members)
 			if c.wantErr {
 				require.Error(t, err)
 			} else {

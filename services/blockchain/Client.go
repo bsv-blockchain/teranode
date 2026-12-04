@@ -365,6 +365,8 @@ func (c *Client) AddBlock(ctx context.Context, block *model.Block, peerID string
 		OptionInvalid:     storeBlockOptions.Invalid,
 		OptionID:          storeBlockOptions.ID,
 		CoinbaseBump:      block.CoinbaseBUMP,
+
+		OptionTxsWithoutRecord: storeBlockOptions.TxsWithoutRecord,
 	}
 
 	for _, subtreeHash := range block.Subtrees {
@@ -941,6 +943,7 @@ func (c *Client) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) 
 		MedianTimePast: resp.MedianTimePast,
 
 		MinedSetGeneration: resp.MinedSetGeneration,
+		TxsWithoutRecord:   resp.TxsWithoutRecord,
 	}
 
 	if resp.ProcessedAt != nil {

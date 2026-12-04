@@ -440,7 +440,7 @@ func (u *BlockValidation) writeQuickLaneBitmaps(ctx context.Context, block *mode
 // and the block is queued for the setMined worker, whose full run is the retry the mined-not-set
 // sweep also reaches. A block AddBlock found stored, possibly by another route under another id,
 // is left to that worker too: only it marks the records with the stored block's id.
-func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.Block, withoutRecord uint64, storedHere bool, caller string) {
+func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.Block, withoutRecord *uint64, storedHere bool, caller string) {
 	if !storedHere {
 		u.enqueueSetMined(block.Hash())
 
@@ -448,7 +448,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	}
 
 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
-	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord, nil)
+	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID, TxsWithoutRecord: withoutRecord}, false, nil)
 	if err == nil {
 		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
 	}

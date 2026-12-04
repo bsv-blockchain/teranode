@@ -23,6 +23,7 @@ import (
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -160,7 +161,8 @@ func TestLaneRowsAreNotBuiltAtOff(t *testing.T) {
 	u, block := laneRowsFixture(t, settings.LaneMigrationOff)
 
 	require.Nil(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0, 0)))
-	require.Nil(t, u.buildAddBlockOpts(context.Background(), block), "AddBlock gets the options it got without lanes")
+	require.Equal(t, fullValidationStoreOptions(), blockchainoptions.ProcessStoreBlockOptions(u.buildAddBlockOpts(context.Background(), block)...),
+		"AddBlock gets the options it got without lanes")
 }
 
 func TestLaneRowsAreNotBuiltWithoutASubtreeStore(t *testing.T) {
@@ -282,8 +284,16 @@ func TestLaneRowsSkipABlockWithMissingBitmaps(t *testing.T) {
 		require.Equal(t, before+2, laneMetric(t, "teranode_lane_missing_bitmaps_total", "reason", lane.MissingBitmapsUnreadable))
 
 		// The block is still stored, by the options it has without lanes.
-		require.Nil(t, u.buildAddBlockOpts(context.Background(), block))
+		require.Equal(t, fullValidationStoreOptions(), blockchainoptions.ProcessStoreBlockOptions(u.buildAddBlockOpts(context.Background(), block)...))
 	})
+}
+
+// fullValidationStoreOptions is what full validation stores a block with no id under: no flags, and
+// no transaction stored without a record.
+func fullValidationStoreOptions() *blockchainoptions.StoreBlockOptions {
+	var none uint64
+
+	return &blockchainoptions.StoreBlockOptions{TxsWithoutRecord: &none}
 }
 
 func withOverwrite() []bloboptions.FileOption {

@@ -785,6 +785,11 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 		require.NoError(t, bv.commitBlock(attempt, block, "", "test"))
 
+		_, meta, err := client.GetBlockHeader(ctx, block.Hash())
+		require.NoError(t, err)
+		require.NotNil(t, meta.TxsWithoutRecord, "the attempt counted its transactions without a record and stored the count")
+		require.Equal(t, uint64(0), *meta.TxsWithoutRecord)
+
 		positions := storedLanePositions(t, store, txs)
 
 		stored, err := client.LaneMapRows(ctx, block.ID)

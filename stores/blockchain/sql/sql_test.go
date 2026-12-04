@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -504,6 +505,73 @@ func TestClose_CancelsAPeriodicTickInFlight_PostgreSQL(t *testing.T) {
 			// A timeout shorter than the allowance above would also end the query; only a cancel says why.
 			require.True(t, logger.anyContains(tc.logged, "context canceled"), "the tick's query did not end on Close's cancel")
 			require.False(t, logger.anyContains(tc.logged, "deadline exceeded"), "a tick's query ran out its own timeout")
+		})
+	}
+}
+
+// A block's count of transactions stored without a record reads back as stored, 0 included, and a
+// block stored without it reads as unknown, as does every row a database from before the column holds.
+func TestTxsWithoutRecordColumn(t *testing.T) {
+	cases := []struct {
+		name  string
+		store func(t *testing.T) (*SQL, func(*SQL) error)
+	}{
+		{"sqlite", func(t *testing.T) (*SQL, func(*SQL) error) {
+			storeURL, err := url.Parse("sqlitememory:///")
+			require.NoError(t, err)
+
+			s, err := New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+			require.NoError(t, err)
+
+			return s, func(s *SQL) error { return createSqliteSchema(s.db) }
+		}},
+		{"postgres", func(t *testing.T) (*SQL, func(*SQL) error) {
+			if testing.Short() {
+				t.Skip("skipping postgres-backed test in -short mode")
+			}
+
+			s, cleanup := setupLanePostgresStore(t)
+			t.Cleanup(cleanup)
+
+			return s, func(s *SQL) error { return createPostgresSchema(ulogger.TestLogger{}, s.db, true) }
+		}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+
+			s, upgrade := c.store(t)
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+			withoutRecord := func(hash *chainhash.Hash) *uint64 {
+				s.ResetResponseCache()
+
+				_, meta, err := s.GetBlockHeader(ctx, hash)
+				require.NoError(t, err)
+
+				return meta.TxsWithoutRecord
+			}
+
+			_, _, err := s.StoreBlock(ctx, block1, "", options.WithTxsWithoutRecord(3))
+			require.NoError(t, err)
+			_, _, err = s.StoreBlock(ctx, block2, "", options.WithTxsWithoutRecord(0))
+			require.NoError(t, err)
+			_, _, err = s.StoreBlock(ctx, block3, "")
+			require.NoError(t, err)
+
+			require.Equal(t, uint64(3), *withoutRecord(block1.Hash()))
+			require.NotNil(t, withoutRecord(block2.Hash()), "zero is a known count")
+			require.Equal(t, uint64(0), *withoutRecord(block2.Hash()))
+			require.Nil(t, withoutRecord(block3.Hash()), "a block stored without the count holds an unknown one")
+
+			_, err = s.db.ExecContext(ctx, `ALTER TABLE blocks DROP COLUMN txs_without_record`)
+			require.NoError(t, err)
+			require.NoError(t, upgrade(s))
+
+			require.Nil(t, withoutRecord(block1.Hash()), "a row from before the column has an unknown count, not zero")
+			require.Nil(t, withoutRecord(block2.Hash()))
 		})
 	}
 }

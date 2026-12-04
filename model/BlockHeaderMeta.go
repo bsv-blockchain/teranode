@@ -29,6 +29,11 @@ type BlockHeaderMeta struct {
 	// to SetBlockMinedSet, which refuses the write if it has moved. Only GetBlockHeader
 	// fills it; it is not part of Bytes(), so list endpoints leave it zero.
 	MinedSetGeneration uint64 `json:"mined_set_generation"`
+
+	// TxsWithoutRecord is the number of the block's transactions stored without a UTXO record, nil
+	// when unknown: a block stored before the column existed, or by a writer that did not say. Only
+	// GetBlockHeader fills it; it is not part of Bytes().
+	TxsWithoutRecord *uint64 `json:"txs_without_record,omitempty"`
 }
 
 func (m *BlockHeaderMeta) Bytes() []byte {

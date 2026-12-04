@@ -821,6 +821,16 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 		options.WithID(uint64(block.ID)),
 	}
 
+	// The count of transactions stored without a record goes in with the block, so the setMined
+	// worker's retry of the mined step subtracts it too. Only an attempt that collected positions
+	// counted them; any other leaves the count unknown.
+	var storedWithoutRecord *uint64
+
+	if lanes && quickLanePositionsFrom(ctx) != nil {
+		storedWithoutRecord = &withoutRecord
+		addOpts = append(addOpts, options.WithTxsWithoutRecord(withoutRecord))
+	}
+
 	// storedHere is cleared when AddBlock found the block stored, by this attempt or by another
 	// route, which then owns its mined step.
 	storedHere := true
@@ -858,7 +868,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
 
 	if lanes {
-		u.commitMinedLaneRows(ctx, block, withoutRecord, storedHere, caller)
+		u.commitMinedLaneRows(ctx, block, storedWithoutRecord, storedHere, caller)
 	}
 
 	start = time.Now()

@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -69,6 +70,8 @@ func Test_AddBlock(t *testing.T) {
 		TransactionCount: mockBlk.TransactionCount,
 		SizeInBytes:      mockBlk.SizeInBytes,
 		PeerId:           "test-peer",
+
+		OptionTxsWithoutRecord: proto.Uint64(4),
 	}
 
 	// Call AddBlock
@@ -76,6 +79,11 @@ func Test_AddBlock(t *testing.T) {
 	response, err := ctx.server.AddBlock(c, request)
 	require.NoError(t, err)
 	require.NotNil(t, response)
+
+	headerResp, err := ctx.server.GetBlockHeader(c, &blockchain_api.GetBlockHeaderRequest{BlockHash: mockBlk.Hash().CloneBytes()})
+	require.NoError(t, err)
+	require.NotNil(t, headerResp.TxsWithoutRecord, "the count goes into the store with the block")
+	require.Equal(t, uint64(4), *headerResp.TxsWithoutRecord)
 
 	// Verify the block was added
 	addedBlock, err := ctx.server.GetBlock(c, &blockchain_api.GetBlockRequest{

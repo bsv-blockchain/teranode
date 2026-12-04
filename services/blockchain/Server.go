@@ -1342,6 +1342,9 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 	if request.OptionID != 0 {
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
+	if request.OptionTxsWithoutRecord != nil {
+		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithTxsWithoutRecord(*request.OptionTxsWithoutRecord))
+	}
 
 	// Lane map rows a request carries, which an older block assembly or block validation sends, are
 	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
@@ -2306,6 +2309,7 @@ func (b *Blockchain) GetBlockHeader(ctx context.Context, req *blockchain_api.Get
 		MedianTimePast: meta.MedianTimePast,
 
 		MinedSetGeneration: meta.MinedSetGeneration,
+		TxsWithoutRecord:   meta.TxsWithoutRecord,
 	}, nil
 }
 

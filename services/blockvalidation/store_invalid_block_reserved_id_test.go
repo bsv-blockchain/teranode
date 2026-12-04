@@ -67,6 +67,8 @@ func TestStoreInvalidBlock_KeepsTheReservedBlockID(t *testing.T) {
 	require.NoError(t, err, "storeInvalidBlock must have written the row")
 	require.True(t, meta.Invalid, "the row must carry the invalid verdict")
 	require.Equal(t, uint32(reserved), meta.ID, "the row must carry the id the block's transactions were stamped with") //nolint:gosec
+	require.NotNil(t, meta.TxsWithoutRecord, "a revalidated block is fully validated first, so it holds no transaction without a record")
+	require.Equal(t, uint64(0), *meta.TxsWithoutRecord)
 }
 
 // A block stored invalid without its id gets a fresh one, unless quick validation still holds a
