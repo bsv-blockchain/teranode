@@ -909,7 +909,82 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		}
 	}
 
+	// A FILTERED_OUT write ran no operation, so it read no block ids, and the processor reported
+	// only this block. The double-spend check needs every block the transaction is mined in, so
+	// read the stored list. Only a repeat of this block for a record pays the read.
+	if len(work.fullUnlock) > 0 {
+		if readErr := s.readStoredBlockIDs(work.fullUnlock, blockIDs); readErr != nil {
+			if err == nil {
+				err = readErr
+			} else {
+				err = errors.Join(readErr, err)
+			}
+		}
+	}
+
 	return blockIDs, err
+}
+
+// readStoredBlockIDs replaces each txID's entry in blockIDs with the block ids its record holds. A
+// txID whose read fails loses its entry, so no caller is given a list short of older blocks.
+func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockIDs map[chainhash.Hash][]uint32) error {
+	readPolicy := aerospike.NewBatchReadPolicy()
+	records := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
+
+	for i := range txIDs {
+		key, err := aerospike.NewKey(s.namespace, s.setName, txIDs[i][:])
+		if err != nil {
+			for _, txID := range txIDs {
+				delete(blockIDs, txID)
+			}
+
+			return errors.NewProcessingError("[readStoredBlockIDs][%s] failed to create key", txIDs[i].String(), err)
+		}
+
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.BlockIDs.String()}))
+	}
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		for _, txID := range txIDs {
+			delete(blockIDs, txID)
+		}
+
+		return errors.NewStorageError("[readStoredBlockIDs] failed to read the block ids of %d txs", len(txIDs), err)
+	}
+
+	var errs error
+
+	for i, rec := range records {
+		txID := txIDs[i]
+		br := rec.BatchRec()
+
+		switch {
+		case br.Err != nil && isKeyNotFound(br.Err):
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewTxNotFoundError("[readStoredBlockIDs][%s] record gone after its mined write", txID.String()))
+
+			continue
+		case br.Err != nil:
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] failed to read the block ids", txID.String(), br.Err))
+
+			continue
+		case br.Record == nil:
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] no record and no error returned", txID.String()))
+
+			continue
+		}
+
+		stored, _ := br.Record.Bins[fields.BlockIDs.String()].([]interface{})
+		blockIDs[txID] = s.parseBlockIDsFromSlice(stored)
+	}
+
+	if errs != nil {
+		return errors.NewError("aerospike block id read errors", errs)
+	}
+
+	return nil
 }
 
 // processBatchResultsForSetMinedExpressions processes the batch results and
@@ -954,7 +1029,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			var aErr *aerospike.AerospikeError
 			if errors.As(batchRec.Err, &aErr) {
 				if aErr.ResultCode == types.KEY_NOT_FOUND_ERROR {
-					errs = errors.Join(errs, errors.NewTxNotFoundError("aerospike batch record not found", hash.String()))
+					errs = joinRecordErr(errs, errors.NewTxNotFoundError("aerospike batch record not found", hash.String()))
 					nrErrors++
 					continue
 				}
@@ -963,7 +1038,8 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					// Filter condition: count(blockID in blockIDs) == 0 -> operation runs.
 					// FILTERED_OUT therefore proves the current blockID is already present
 					// in the durable list. Synthesize the map entry so the postcondition
-					// check at the end of this function sees this hash as covered.
+					// check at the end of this function sees this hash as covered;
+					// SetMinedMultiWithExpressions then replaces it with the stored list.
 					blockIDs[*hash] = []uint32{minedBlockInfo.BlockID}
 					okUpdates++
 
@@ -979,7 +1055,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					continue
 				}
 			}
-			errs = errors.Join(errs, errors.NewStorageError("aerospike batch record error", hash.String(), batchRec.Err))
+			errs = joinRecordErr(errs, errors.NewStorageError("aerospike batch record error", hash.String(), batchRec.Err))
 			nrErrors++
 			continue
 		}
@@ -991,7 +1067,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 		state, err := s.parseSetMinedState(batchRec.Record.Bins)
 		if err != nil {
-			errs = errors.Join(errs, errors.NewProcessingError("aerospike parseSetMinedState error", hash.String(), err))
+			errs = joinRecordErr(errs, errors.NewProcessingError("aerospike parseSetMinedState error", hash.String(), err))
 			nrErrors++
 			continue
 		}
@@ -1046,7 +1122,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		for _, h := range hashes {
 			bIDs, ok := blockIDs[*h]
 			if !ok {
-				errs = errors.Join(errs, errors.NewTxNotFoundError("setMinedMulti coverage gap: tx absent from store result", h.String()))
+				errs = joinRecordErr(errs, errors.NewTxNotFoundError("setMinedMulti coverage gap: tx absent from store result", h.String()))
 				nrErrors++
 
 				continue
@@ -1061,7 +1137,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			}
 
 			if !found {
-				errs = errors.Join(errs, errors.NewProcessingError("setMinedMulti coverage gap: tx present but missing current blockID", h.String()))
+				errs = joinRecordErr(errs, errors.NewProcessingError("setMinedMulti coverage gap: tx present but missing current blockID", h.String()))
 				nrErrors++
 			}
 		}
@@ -1086,7 +1162,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// sibling failure in this batch.
 	if errs != nil || nrErrors > 0 {
 		if postErr != nil {
-			errs = errors.Join(errs, postErr)
+			errs = joinRecordErr(errs, postErr)
 		}
 
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
@@ -1114,6 +1190,16 @@ func expressionsLockClearItem(hash *chainhash.Hash, state SetMinedState, master 
 	}
 
 	return item
+}
+
+// joinRecordErr adds err to errs. The first error is kept as it is, because errors.Join(nil, err)
+// would flatten it to its text and drop its code, which callers match with errors.Is.
+func joinRecordErr(errs, err error) error {
+	if errs == nil {
+		return err
+	}
+
+	return errors.Join(errs, err)
 }
 
 // debugBareDAH logs when the DAH bin comes back as a bare value on a path that always issues two

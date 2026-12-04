@@ -163,6 +163,9 @@ type Store struct {
 	// before the Spend call that hands the batch to the batcher goroutine, so
 	// that hand-off orders it before the read.
 	afterSpendSelect func()
+	// stuckFlagReadHook, when set, runs after the clear's read under the row lock. It is nil outside
+	// tests, which use it to write between that read and the decision.
+	stuckFlagReadHook func()
 	// conflictingIndexCancel and conflictingIndexDone stop and await the
 	// background px_transactions_conflicting build (Postgres only).
 	conflictingIndexCancel context.CancelFunc
@@ -494,6 +497,14 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 	}
 
 	options.LanePosition = position
+
+	// The record is written with position as its lane_position, and the caller reads it back from
+	// the metadata returned, as from the other stores.
+	defer func() {
+		if err == nil && txMeta != nil && lane.Valid(position) {
+			txMeta.LanePosition = position
+		}
+	}()
 
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "sql:Create")
 	defer deferFn()

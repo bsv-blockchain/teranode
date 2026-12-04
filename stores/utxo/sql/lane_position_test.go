@@ -78,26 +78,27 @@ func TestLanePositionContractSQLite(t *testing.T) {
 	t.Run("returns", func(t *testing.T) { tests.LanePositionReturns(t, db, "sql", sqlLaneRules, sqlLaneRows(db)) })
 }
 
-// Every Postgres create path writes the lane position: the create batcher's
-// pipelined CTEs, a single CTE, and the plain per-row INSERT.
+// lanePostgresCreateVariants are the Postgres create paths: the create batcher's pipelined CTEs, a
+// single CTE, and the plain per-row INSERT.
+var lanePostgresCreateVariants = []struct {
+	name   string
+	tweaks func(*settings.Settings)
+}{
+	{"create batcher", func(*settings.Settings) {}},
+	{"single CTE", func(s *settings.Settings) { s.UtxoStore.StoreBatcherSize = 1 }},
+	{"plain insert", func(s *settings.Settings) {
+		s.UtxoStore.StoreBatcherSize = 1
+		s.UtxoStore.BatchSQLOperations = false
+	}},
+}
+
+// Every Postgres create path writes the lane position.
 func TestLanePositionContractPostgres(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
 
-	variants := []struct {
-		name   string
-		tweaks func(*settings.Settings)
-	}{
-		{"create batcher", func(*settings.Settings) {}},
-		{"single CTE", func(s *settings.Settings) { s.UtxoStore.StoreBatcherSize = 1 }},
-		{"plain insert", func(s *settings.Settings) {
-			s.UtxoStore.StoreBatcherSize = 1
-			s.UtxoStore.BatchSQLOperations = false
-		}},
-	}
-
-	for _, v := range variants {
+	for _, v := range lanePostgresCreateVariants {
 		t.Run(v.name, func(t *testing.T) {
 			dbURL := startLanePositionPostgres(t)
 
@@ -114,30 +115,79 @@ func TestLanePositionContractPostgres(t *testing.T) {
 	}
 }
 
-// BatchDecorate returns the lane position when the caller names it, and a Get
-// that does not name it leaves the field zero.
+// BatchDecorate and the validator's parent read return the lane position, the parent read says
+// whether the parent is a coinbase, and a Get that does not name the position leaves it zero, on
+// SQLite and on every Postgres create path.
 func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
-	ctx := context.Background()
-	db, _ := setup(ctx, t)
+	type backend struct {
+		name string
+		open func(t *testing.T) *Store
+	}
 
-	w := tests.BuildMultiWorkload(t, 0xe0, 1, 1)
-	w.StoreRoots(t, db, 10)
+	backends := []backend{{"sqlite", func(t *testing.T) *Store {
+		db, _ := setup(context.Background(), t)
 
-	want := lane.Pack(200, 12345)
+		return db
+	}}}
 
-	_, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
-	require.NoError(t, err)
+	if !testing.Short() {
+		for _, v := range lanePostgresCreateVariants {
+			backends = append(backends, backend{"postgres/" + v.name, func(t *testing.T) *Store {
+				tSettings := lanePositionSettings(t)
+				v.tweaks(tSettings)
 
-	hash := w.Txs[0].TxIDChainHash()
+				db, err := New(context.Background(), ulogger.TestLogger{}, tSettings, startLanePositionPostgres(t))
+				require.NoError(t, err)
 
-	items := []*utxostore.UnresolvedMetaData{{Hash: *hash, Idx: 0}}
-	require.NoError(t, db.BatchDecorate(ctx, items, fields.LanePosition))
-	require.NoError(t, items[0].Err)
-	require.Equal(t, want, items[0].Data.LanePosition)
+				return db
+			}})
+		}
+	}
 
-	md, err := db.Get(ctx, hash, fields.Fee)
-	require.NoError(t, err)
-	require.Equal(t, lane.None, md.LanePosition, "not read unless named")
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+
+			db := b.open(t)
+
+			w := tests.BuildMultiWorkload(t, 0xe0, 1, 1)
+			w.StoreRoots(t, db, 10)
+
+			want := lane.Pack(200, 12345)
+
+			created, _, err := db.SpendAndCreate(ctx, w.Txs[0], 11, utxostore.WithLanePosition(want))
+			require.NoError(t, err)
+			require.Equal(t, want, created.LanePosition, "the create returns the position it wrote")
+
+			hash := w.Txs[0].TxIDChainHash()
+
+			items := []*utxostore.UnresolvedMetaData{{Hash: *hash, Idx: 0}}
+			require.NoError(t, db.BatchDecorate(ctx, items, fields.LanePosition))
+			require.NoError(t, items[0].Err)
+			require.Equal(t, want, items[0].Data.LanePosition)
+
+			parents, err := db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *hash, Vout: 0}})
+			require.NoError(t, err)
+			require.NoError(t, parents[0].Err)
+			require.Equal(t, want, parents[0].LanePosition, "strict lane input needs the parent's position from this read")
+
+			// The lanes shadow counts a coinbase parent outside the coinbase lane apart, so the read
+			// must tell one from an ordinary parent.
+			coinbase := tests.BuildMultiWorkload(t, 0xe1, 1, 1).Roots[0]
+			_, err = db.Create(ctx, coinbase, 11, utxostore.WithSetCoinbase(true))
+			require.NoError(t, err)
+
+			parents, err = db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *coinbase.TxIDChainHash(), Vout: 0}, {TxID: *hash, Vout: 0}})
+			require.NoError(t, err)
+			require.True(t, parents[0].IsCoinbase)
+			require.False(t, parents[1].IsCoinbase)
+
+			md, err := db.Get(ctx, hash, fields.Fee)
+			require.NoError(t, err)
+			require.Equal(t, lane.None, md.LanePosition, "not read unless named")
+		})
+	}
 }
 
 const oldSQLiteTransactionsTable = `

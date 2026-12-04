@@ -70,7 +70,7 @@ const (
 	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
 	// like any other parent: its block's mined step lists it, unless the block kept rows stored
 	// before coinbases took the coinbase lane. The validator's store answer gives the flag only
-	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike). Not a disagreement.
+	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike, SQL). Not a disagreement.
 	KindCoinbase = "coinbase"
 	// KindMinedPending: lanes says a row of the best block took the position and today says not
 	// mined, while today's mined write of that block has not finished: the block's rows commit

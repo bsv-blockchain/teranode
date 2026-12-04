@@ -335,9 +335,8 @@ type Server struct {
 	catchupPrefetchBudget      *semaphore.Weighted
 	catchupPrefetchBudgetBytes int64
 
-	// fetchSubtreeDataForBlockFn is the function used by blockWorker to fetch
-	// subtree data for a block. Production code always uses the real method;
-	// tests override this field before dispatching work to blockWorker.
+	// fetchSubtreeDataForBlockFn, when set, replaces fetchSubtreeDataForCatchup in blockWorker.
+	// Production leaves it nil; tests set it before dispatching work to blockWorker.
 	fetchSubtreeDataForBlockFn func(ctx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error)
 
 	// peerCircuitBreakers manages circuit breakers for each peer to prevent
@@ -574,7 +573,6 @@ func New(
 		p2pClient:           p2pClient,
 	}
 
-	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
 	bVal.catchupFunc = bVal.catchup
 
 	// Seed the cache-bust token randomly so a restarted node does not request
@@ -861,7 +859,7 @@ func (u *Server) Init(ctx context.Context) (err error) {
 	// that served a corrupt block body (bitcoin-sv/teranode#4692) with correct attribution to
 	// the serving peer — wired inside the constructor before any worker goroutine starts.
 	if u.blockValidation == nil {
-		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient)
+		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient, &peerSubtreeRecovery{server: u})
 	}
 
 	u.wireValidationInFlight()

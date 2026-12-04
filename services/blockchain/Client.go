@@ -7,6 +7,8 @@ package blockchain
 
 import (
 	"context"
+	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -145,7 +147,13 @@ func NewClientWithAddress(ctx context.Context, logger ulogger.Logger, tSettings 
 				retries++
 				backoff := time.Duration(retries*retrySleep) * time.Millisecond
 				logger.Debugf("[Blockchain] failed to connect to blockchain service for '%s', retrying %d in %s: %v", source, retries, backoff, err)
-				time.Sleep(backoff)
+
+				// A caller with a deadline gets its answer by that deadline, whatever the backoff.
+				select {
+				case <-ctx.Done():
+					return nil, errors.NewServiceError("[Blockchain] gave up connecting to blockchain service for '%s' after %d attempts", source, retries, errors.Join(err, ctx.Err()))
+				case <-time.After(backoff):
+				}
 
 				continue
 			}
@@ -535,23 +543,141 @@ func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, er
 	return resp.GetAlreadyClosed(), nil
 }
 
-// LaneMapRows returns one block's lane map rows.
+// LaneMapRows returns one block's lane map rows. It reads them as parts on a stream, so a block's
+// rows can pass the message size limit. The connection's retry interceptor covers only one-message
+// calls, so the stream gets the same retries through util.RetryTransient, and each attempt starts
+// the rows afresh. From a blockchain service that has no such stream yet (an older release) it
+// reads them in one message, as before.
 func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	resp, err := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	var protoRows []*blockchain_api.LaneMapRow
+
+	err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+		var attemptErr error
+
+		protoRows, attemptErr = c.laneMapRowsInParts(ctx, blockID)
+
+		return attemptErr
+	})
+
+	if status.Code(err) == codes.Unimplemented {
+		resp, unaryErr := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+		if unaryErr != nil {
+			return nil, errors.UnwrapGRPC(unaryErr)
+		}
+
+		protoRows, err = resp.GetRows(), nil
+	}
+
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)
 	}
 
-	return laneMapRowsFromProto(resp.GetRows())
+	return laneMapRowsFromProto(protoRows)
 }
 
-// InsertLaneMapRows stores the lane map rows of a block already stored.
+// laneMapRowsInParts reads one block's lane map rows from a GetLaneMapRowsInParts stream. Its
+// error is the stream's, as gRPC returned it.
+func (c *Client) laneMapRowsInParts(ctx context.Context, blockID uint32) ([]*blockchain_api.LaneMapRow, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.GetLaneMapRowsInParts(streamCtx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []*blockchain_api.LaneMapRow
+
+	for {
+		part, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return rows, nil
+		}
+
+		if recvErr != nil {
+			return nil, recvErr
+		}
+
+		rows = append(rows, part.GetRows()...)
+	}
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored. Rows that fit in one part
+// (laneMapRowsPartBytes) go in one message, as before. Larger rows go as parts on one stream, which
+// the service inserts in one transaction once every part has arrived; the stream is retried through
+// util.RetryTransient, as the connection retries a one-message call. An older blockchain service,
+// which has no such stream, gets them in one message, as before, which it takes up to the message
+// size limit.
 func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
-	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+	protoRows := laneMapRowsToProto(rows)
+
+	parts := splitLaneMapRows(protoRows, laneMapRowsPartBytes)
+	if len(parts) > 1 {
+		err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+			return c.insertLaneMapRowsInParts(ctx, blockHash, len(protoRows), parts)
+		})
+		if err == nil {
+			return nil
+		}
+
+		if status.Code(err) != codes.Unimplemented {
+			return errors.UnwrapGRPC(err)
+		}
+	}
+
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: protoRows}); err != nil {
 		return errors.UnwrapGRPC(err)
 	}
 
 	return nil
+}
+
+// insertLaneMapRowsInParts sends a block's rows, rowCount of them, as parts on one
+// InsertLaneMapRowsInParts stream and ends it after the last. A return before the last part is sent
+// cancels the stream, so the service sees it break and inserts nothing. An error after the stream is
+// ended leaves it unknown whether the rows went in; the insert is insert-only, so the caller's retry
+// settles it. Its error is the stream's, as gRPC returned it.
+func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainhash.Hash, rowCount int, parts [][]*blockchain_api.LaneMapRow) error {
+	if rowCount > math.MaxUint32 {
+		return errors.NewProcessingError("block %s has %d lane map rows, more than a stream can count", blockHash.String(), rowCount)
+	}
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.InsertLaneMapRowsInParts(streamCtx)
+	if err != nil {
+		return err
+	}
+
+	for _, part := range parts {
+		err = stream.Send(&blockchain_api.InsertLaneMapRowsPart{BlockHash: blockHash[:], RowCount: uint32(rowCount), Rows: part}) //nolint:gosec // checked above
+		if errors.Is(err, io.EOF) {
+			// The service ended the stream; its answer says why.
+			_, err = stream.CloseAndRecv()
+
+			return err
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	_, err = stream.CloseAndRecv()
+
+	return err
+}
+
+// LaneConversionFinished reports whether the newest recorded historical lane conversion segment is
+// complete, false when none is recorded.
+func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
+	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetFinished(), nil
 }
 
 // LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
@@ -2556,11 +2682,23 @@ func (c *Client) GetBlocksNotPersisted(ctx context.Context, limit int) ([]*model
 
 // ScheduleBlobDeletion schedules a blob for deletion at a specific block height.
 func (c *Client) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, false)
+}
+
+// ScheduleBlobDeletionKeepingLater schedules a blob's deletion at deleteAtHeight, or keeps an
+// existing one that is due later, in one store statement. A blockchain service that predates it
+// replaces the height, as ScheduleBlobDeletion does.
+func (c *Client) ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, true)
+}
+
+func (c *Client) scheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32, keepLater bool) (int64, bool, error) {
 	resp, err := c.client.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{
 		BlobKey:        blobKey,
 		FileType:       fileType,
 		StoreType:      int32(storeType),
 		DeleteAtHeight: deleteAtHeight,
+		KeepLater:      keepLater,
 	})
 	if err != nil {
 		return 0, false, errors.UnwrapGRPC(err)
@@ -2581,6 +2719,21 @@ func (c *Client) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 	}
 
 	return resp.Cancelled, nil
+}
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *Client) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	resp, err := c.client.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{
+		BlobKey:        blobKey,
+		FileType:       fileType,
+		StoreType:      int32(storeType),
+		DeleteAtHeight: deleteAtHeight,
+	})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.Extended, nil
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.

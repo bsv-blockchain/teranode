@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
 )
@@ -299,6 +300,7 @@ func (u *Server) resolveAndCheckBatch(ctx context.Context, checker validator.Blo
 	// goroutines and checkers set it concurrently; it is folded into b.fallback
 	// once both are done.
 	sentBack := make([]atomic.Bool, len(b.txs))
+	strict := u.laneStrict()
 
 	// A failed read stops the checkers; a failed check stops the reads through
 	// the errgroup's context. Whichever failed first is the error returned.
@@ -362,7 +364,7 @@ func (u *Server) resolveAndCheckBatch(ctx context.Context, checker validator.Blo
 				ref := refs[chunkStart+n]
 				op := outpoints[chunkStart+n]
 
-				if err := applyParentOutput(b, ref, op, answer, sentBack); err != nil {
+				if err := applyParentOutput(b, ref, op, answer, sentBack, strict); err != nil {
 					return fail(err)
 				}
 
@@ -485,7 +487,7 @@ func resolveFromMemory(b *batchState, blockHeight uint32) ([]storeInputRef, []ut
 
 // applyParentOutput fills one input from the store's answer. Each input belongs
 // to exactly one read, so no two goroutines write the same slot.
-func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answer utxo.ParentOutput, sentBack []atomic.Bool) error {
+func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answer utxo.ParentOutput, sentBack []atomic.Bool, strict bool) error {
 	in := b.txs[ref.tx].Inputs[ref.input]
 
 	switch {
@@ -505,6 +507,16 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 		b.heights[ref.tx][ref.input] = unconfirmedParentHeight
 	default:
 		return errors.NewProcessingError("[processTransactionsBatched] store gave no answer for parent output %s:%d", op.TxID, op.Vout)
+	}
+
+	// Under strict lane input a parent without a position goes to the per-transaction path, whose
+	// parent read refuses it before any spend. The position itself is not kept: SpendAndCreateMulti
+	// writes the child's copy from the positions its own spends return (or, for a parent in the same
+	// list, the position the list gave it), and this path sends no parent positions in txmeta. The check only makes sure a parent without one never
+	// reaches the bulk write.
+	if strict && !lane.Valid(answer.LanePosition) {
+		sentBack[ref.tx].Store(true)
+		return nil
 	}
 
 	in.PreviousTxSatoshis = answer.Satoshis
@@ -634,6 +646,8 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		if r.Status == utxo.MultiTxCreated {
 			created++
 
+			// This path sends no parent positions, so under strict lane input the validator skips
+			// the entry and counts it (parents_not_read); with no txmeta producer it does nothing.
 			checker.PublishTxMeta(r.Meta, &txids[n], true)
 
 			continue

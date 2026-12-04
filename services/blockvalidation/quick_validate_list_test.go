@@ -41,6 +41,7 @@ type recordedApply struct {
 	txID       chainhash.Hash
 	createOnly bool
 	spendOnly  bool
+	proven     bool
 	caller     utxo.Caller
 	err        error
 }
@@ -71,6 +72,7 @@ type recordedList struct {
 	txids           []chainhash.Hash
 	subtreeIdxs     []int
 	belowCheckpoint bool
+	proven          bool
 	caller          utxo.Caller
 	results         []utxo.SpendAndCreateMultiResult
 	err             error
@@ -80,7 +82,7 @@ func (a *applyRecorder) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, b
 	opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
 	options := parseCreateOptions(opts)
 
-	rec := recordedList{subtreeIdxs: options.SubtreeIdxs, belowCheckpoint: options.BelowCheckpoint, caller: options.Caller}
+	rec := recordedList{subtreeIdxs: options.SubtreeIdxs, belowCheckpoint: options.BelowCheckpoint, proven: options.CheckpointProven, caller: options.Caller}
 	for _, tx := range txs {
 		rec.txids = append(rec.txids, *tx.TxIDChainHash())
 	}
@@ -158,6 +160,7 @@ func (a *applyRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeig
 		txID:       *tx.TxIDChainHash(),
 		createOnly: options.CreateOnly,
 		spendOnly:  options.SpendOnly,
+		proven:     options.CheckpointProven,
 		caller:     options.Caller,
 		err:        err,
 	})
@@ -499,6 +502,7 @@ func TestBatchList_DeepChainIsBelowCheckpoint(t *testing.T) {
 		for _, l := range lists {
 			require.Equal(t, lists[0].txids, l.txids, "a repeat sends the same list")
 			require.True(t, l.belowCheckpoint, "quick validation marks its list below-checkpoint")
+			require.True(t, l.proven, "quick validation passes its checkpoint proof")
 		}
 
 		requireSpentBy(t, recorder.Store, root, 0, txs[0])
@@ -1096,7 +1100,8 @@ func TestBatchList_RetryKeepsAFailedChildsParent(t *testing.T) {
 }
 
 // TestBatchList_OneAtATimeNamesBlockValidation: a list the store refuses is applied one transaction
-// at a time, and each of those creates names block validation as its caller, as the list did.
+// at a time, and each of those creates names block validation as its caller and passes the
+// checkpoint proof, as the list did.
 func TestBatchList_OneAtATimeNamesBlockValidation(t *testing.T) {
 	bv, recorder, cleanup := newListHarness(t, "netted_one_at_a_time_caller", false)
 	defer cleanup()
@@ -1118,5 +1123,6 @@ func TestBatchList_OneAtATimeNamesBlockValidation(t *testing.T) {
 
 	for i, c := range calls {
 		require.Equal(t, utxo.CallerBlockValidation, c.caller, "call %d", i)
+		require.True(t, c.proven, "call %d passes the checkpoint proof", i)
 	}
 }

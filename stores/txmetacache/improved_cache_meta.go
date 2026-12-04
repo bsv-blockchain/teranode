@@ -37,6 +37,9 @@ var improvedCacheGetScratchPool = sync.Pool{
 type improvedCacheBackend struct {
 	cache           *ImprovedCache
 	unmarshalErrors atomic.Uint64
+	// positions is set with lane positions on (shadow or later), when Get reads an entry's own
+	// lane position.
+	positions bool
 }
 
 // Compile-time check that *improvedCacheBackend satisfies the contract.
@@ -86,6 +89,14 @@ func (b *improvedCacheBackend) Set(hash *chainhash.Hash, data *meta.Data) error 
 // corrupt entry would otherwise be reparsed on every subsequent Get for the
 // same key, masking format mismatches and chewing CPU.
 func (b *improvedCacheBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
+	data, ok, _ := b.GetChecked(hash)
+
+	return data, ok
+}
+
+// GetChecked is Get that returns the decode error of a present entry that does not decode, which
+// it evicts as Get does.
+func (b *improvedCacheBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool, error) {
 	scratchPtr := improvedCacheGetScratchPool.Get().(*[]byte)
 	scratch := (*scratchPtr)[:0]
 
@@ -101,7 +112,7 @@ func (b *improvedCacheBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
 	if err := b.cache.Get(&scratch, hash[:]); err != nil {
 		// ErrNotFound and any other backend error both surface as a miss to
 		// the caller — the cacheBackend.Get contract has no error channel.
-		return nil, false
+		return nil, false, nil
 	}
 
 	// NewMetaDataFromBytes handles short/empty input via its own length
@@ -117,10 +128,16 @@ func (b *improvedCacheBackend) Get(hash chainhash.Hash) (*meta.Data, bool) {
 		b.unmarshalErrors.Add(1)
 		b.cache.Del(hash[:])
 
-		return nil, false
+		return nil, false, err
 	}
 
-	return data, true
+	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
+	// does not read.
+	if b.positions {
+		data.LanePosition = meta.CachedPositionOf(scratch)
+	}
+
+	return data, true, nil
 }
 
 // getMultiValueSizeHint presizes the value buffer of a batched lookup; a

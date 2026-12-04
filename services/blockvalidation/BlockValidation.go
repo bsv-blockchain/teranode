@@ -274,6 +274,12 @@ type BlockValidation struct {
 	// blockchainClient interfaces with the blockchain for operations
 	blockchainClient blockchain.ClientI
 
+	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
+	// step, so a test can judge at rows and lanes without a lane index.
+	stuckFlagJudge utxo.StuckFlagJudge
+	// stuckFlagCheckTimeout bounds a refused spend's stuck-flag check; zero is the default bound.
+	stuckFlagCheckTimeout time.Duration
+
 	// subtreeStore provides persistent storage for block subtrees
 	subtreeStore blob.Store
 
@@ -314,6 +320,11 @@ type BlockValidation struct {
 	// (prepareBlockAssembly). Optional and may be nil; wired through NewBlockValidation's
 	// variadic opts like p2pClient.
 	blockAssemblyClient blockassembly.ClientI
+
+	// subtreeRecovery fetches a stored block's subtree files from teranode peers when setMined
+	// finds them gone from the subtree store. Optional and may be nil; wired through
+	// NewBlockValidation's variadic opts like p2pClient.
+	subtreeRecovery subtreeRecovery
 
 	// setMinedDisabled leaves the mined status of blocks to another BlockValidation
 	// on the same stores (see NoSetMined): nothing is queued for this instance's
@@ -641,6 +652,10 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 
 		if _, ok := o.(NoSetMined); ok {
 			bv.setMinedDisabled = true
+		}
+
+		if c, ok := o.(subtreeRecovery); ok {
+			bv.subtreeRecovery = c
 		}
 	}
 
@@ -1877,6 +1892,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}
 	}
 
+	// A failed attempt is retried; its subtree files must still be there for the retry. A re-queue
+	// is not a failure: the block's state moved, and the worker picks it up again after a backoff.
+	defer func() {
+		var requeue *setMinedRequeueError
+		if err != nil && !errors.As(err, &requeue) {
+			u.keepSubtreeFiles(ctx, block)
+		}
+	}()
+
 	_, blockHeaderMeta, err = u.blockchainClient.GetBlockHeader(ctx, blockHash)
 	if err != nil {
 		return errors.NewServiceError("[setTxMined][%s] failed to get block header from blockchain", blockHash.String(), err)
@@ -1942,8 +1966,32 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			}
 		}()
 	} else {
-		// All subtrees should already be available for fully processed blocks
+		// All subtrees should already be available for fully processed blocks. When one is gone,
+		// it is fetched from a peer and the load tried again, up to maxSubtreeRecoveries times.
+		storedTxCount := block.TransactionCount
+
 		_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+
+		// GetSubtrees counts the loaded nodes into TransactionCount. When that differs from the stored
+		// count, a peer's unvalidated list with the right root and a repeated or zero node is dropped
+		// and fetched the same way as a missing one; a list with other wrong nodes is kept. A
+		// validated FileTypeSubtree is left in place, and the block goes on with it.
+		for attempt := 0; u.subtreeRecovery != nil; attempt++ {
+			if err == nil && block.TransactionCount != storedTxCount {
+				err = u.dropWrongSubtreeLists(ctx, block, storedTxCount)
+			}
+
+			if err == nil || !errors.Is(err, errors.ErrNotFound) || attempt == maxSubtreeRecoveries {
+				break
+			}
+
+			if recoverErr := u.recoverMissingSubtrees(ctx, block, storedTxCount); recoverErr != nil {
+				return errors.NewProcessingError("[setTxMined][%s] subtrees of the block are missing and could not be fetched from a peer", block.Hash().String(), recoverErr)
+			}
+
+			_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
+		}
+
 		if err != nil {
 			return errors.NewProcessingError("[setTxMined][%s] failed to get subtrees from block", block.Hash().String(), err)
 		}

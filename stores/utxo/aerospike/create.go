@@ -134,6 +134,9 @@ type BatchStoreItem struct {
 	// Conflicting indicates if this transaction is conflicting with another transaction
 	conflicting bool
 
+	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction
+	proven bool
+
 	// Locked indicates if this transaction is locked for spending
 	locked bool
 
@@ -302,6 +305,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		blockHeights: blockHeights,
 		subtreeIdxs:  subtreeIdxs,
 		conflicting:  createOptions.Conflicting,
+		proven:       createOptions.CheckpointProven,
 		locked:       createOptions.Locked,
 		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions),
 		creating:     createOptions.Creating,
@@ -562,7 +566,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
-		binsToStore, err = s.GetBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
+		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem.parentLanes())
 		}
@@ -583,7 +587,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			// that outlives sendStoreBatch (and the per-batch arena). Rebuild its
 			// bins with heap-owned backing (nil arena) so the deferred arena reset
 			// cannot corrupt the bytes the goroutine still references.
-			binsToStore, err = s.GetBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.lanePosition(), nil)
+			binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.lanePosition(), nil)
 			if err == nil {
 				binsToStore, err = withParentLanes(binsToStore, bItem.parentLanes())
 			}
@@ -770,7 +774,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				}
 
 				if aErr.ResultCode == types.RECORD_TOO_BIG {
-					binsToStore, err = s.GetBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].creating, batch[idx].lanePosition(), nil) // true is to say this is a big record
+					binsToStore, err = s.getBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].creating, batch[idx].proven, batch[idx].lanePosition(), nil) // true is to say this is a big record
 					if err == nil {
 						binsToStore, err = withParentLanes(binsToStore, batch[idx].parentLanes())
 					}
@@ -989,6 +993,13 @@ func extendedTxSize(tx *bt.Tx) int {
 //   - Any error that occurred
 func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
 	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, isCreating bool, lanePosition uint64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
+	return s.getBinsToStore(tx, blockHeight, blockIDs, blockHeights, subtreeIdxs, external, txHash, isCoinbase, isConflicting, isLocked, isCreating, false, lanePosition, arena)
+}
+
+// getBinsToStore is GetBinsToStore for a create, with checkpointProven from its options
+// (utxo.WithCheckpointProven).
+func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
+	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, isCreating bool, checkpointProven bool, lanePosition uint64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
 	var (
 		fee          uint64
 		utxoHashes   []*chainhash.Hash
@@ -1021,9 +1032,13 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		return nil, errors.NewProcessingError("failed to get fees and utxo hashes for %s", txHash, err)
 	}
 
+	// Decided before the inputs are built, so a body-less create never builds them. A transaction
+	// that splits into page records becomes external below and leaves this unused.
+	skipBody := !external && s.skipsTxBodyAtCreate(tx, blockHeight, blockIDs, blockHeights, isConflicting, checkpointProven)
+
 	var inputs []interface{}
 
-	if !external {
+	if !external && !skipBody {
 		// create a tx interface[] map
 		inputs = make([]interface{}, len(tx.Inputs))
 
@@ -1146,9 +1161,16 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		external = true
 	}
 
-	if external {
+	switch {
+	case external:
 		batches[0] = append(batches[0], aerospike.NewBin(fields.External.String(), true))
-	} else {
+	case skipBody:
+		// No inputs bin, and only the outputs a spend can read, at their indexes: this record's
+		// outputs bin is the only copy of a parent output's value and script, and a spend above the
+		// checkpoint still reads them. bodyNotRetained recognises the shape.
+		batches[0] = append(batches[0], aerospike.NewBin(fields.Outputs.String(), keptOutputs(outputs, utxos)))
+		batches[0] = append(batches[0], aerospike.NewBin(binBodySkipped, true))
+	default:
 		batches[0] = append(batches[0], aerospike.NewBin(fields.Inputs.String(), inputs))
 		batches[0] = append(batches[0], aerospike.NewBin(fields.Outputs.String(), outputs))
 	}
