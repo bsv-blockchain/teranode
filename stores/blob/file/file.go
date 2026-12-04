@@ -888,7 +888,7 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 
 	merged := options.MergeOptions(s.options, opts)
 
-	filename, err := s.publishFilename(key, fileType, merged, opts)
+	filename, err := s.publishFilename(key, fileType, merged)
 	if err != nil {
 		return errors.NewStorageError("[File][SetFromReader] [%s] failed to get file name", util.ReverseAndHexEncodeSlice(key), err)
 	}
@@ -1107,25 +1107,8 @@ func (s *File) Set(ctx context.Context, key []byte, fileType fileformat.FileType
 	return err
 }
 
-func (s *File) constructFilename(key []byte, fileType fileformat.FileType, opts []options.FileOption) (string, error) {
-	merged := options.MergeOptions(s.options, opts)
-
-	fileName, err := s.filenameFor(key, fileType, merged)
-	if err != nil {
-		return "", err
-	}
-
-	// Use background context since SetFromReader might be cancelled but we still want the
-	// deletion to be scheduled. No lock is held here.
-	if err := s.scheduleDAH(context.Background(), key, fileType, merged); err != nil {
-		return "", err
-	}
-
-	return fileName, nil
-}
-
-// filenameFor is the blob's file name, creating its sub directory if it has one. Unlike
-// constructFilename it schedules no deletion.
+// filenameFor is the blob's file name, creating its sub directory if it has one. It schedules no
+// deletion: publish does that, just before the name appears.
 func (s *File) filenameFor(key []byte, fileType fileformat.FileType, merged *options.Options) (string, error) {
 	if merged.SubDirectory != "" {
 		if err := os.MkdirAll(filepath.Join(s.path, merged.SubDirectory), 0755); err != nil {
@@ -1167,22 +1150,19 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 	return nil
 }
 
-// publishFilename is the name a streamed write publishes under. A plain write schedules its
-// delete-at-height here, before the publish, as constructFilename always has. An exclusive
-// publish (options.WithExclusivePublish) does not: publish schedules it under the blob's key
-// lock, once it has found the name free, so a writer that loses the publish never replaces the
-// winner's delete-at-height with its own.
-func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged *options.Options, opts []options.FileOption) (string, error) {
-	if merged.ExclusivePublish {
-		return s.filenameFor(key, fileType, merged)
-	}
-
-	return s.constructFilename(key, fileType, opts)
+// publishFilename is the name a streamed write publishes under. It schedules nothing: every
+// write schedules its delete-at-height in publish, once its body is on disk.
+func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged *options.Options) (string, error) {
+	return s.filenameFor(key, fileType, merged)
 }
 
 // publish gives a finished temporary file its final name, the last step of SetFromReader and of
-// a pending file's Commit, so the two publish a blob identically. A plain write's
-// delete-at-height was scheduled in publishFilename, and this only publishes.
+// a pending file's Commit, so the two publish a blob identically. Both kinds of write schedule
+// the blob's delete-at-height here, after the body is written and just before the name appears.
+// A plain write used to schedule before it wrote the body. When the delete-at-height was already
+// due, as for a catch-up fetch of an old block, the pruner could take the row while the body was
+// still being written, find no file and drop it, and the body was then published with no
+// deletion at all. A plain write takes no lock: it schedules, then publishes.
 //
 // An exclusive publish holds the blob's key lock (blobKeyLocks) across three steps: it checks
 // the name is free, schedules the blob's delete-at-height, and publishes. SetDAH takes the same
@@ -1204,6 +1184,12 @@ func (s *File) publishFilename(key []byte, fileType fileformat.FileType, merged 
 // of the callers waiting on it, for that long and no longer.
 func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.FileType, tmpFilename, filename string, merged *options.Options, hasher hash.Hash) error {
 	if !merged.ExclusivePublish {
+		// Detached from ctx, so a cancelled write that got this far still schedules before it
+		// publishes. No lock is held here.
+		if err := s.scheduleDAH(context.WithoutCancel(ctx), key, fileType, merged); err != nil {
+			return err
+		}
+
 		return s.publishTempFile(tmpFilename, filename, merged, hasher)
 	}
 

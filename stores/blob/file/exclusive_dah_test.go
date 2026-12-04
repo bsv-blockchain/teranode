@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/url"
+	"path/filepath"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -128,4 +129,53 @@ func TestAPlainWriteStillSchedulesItsDeletion(t *testing.T) {
 
 	require.NoError(t, f.Set(ctx, key, fileformat.FileTypeTesting, []byte("x"), options.WithDeleteAt(300)))
 	require.Equal(t, []uint32{300}, scheduledFor(t, bc, key))
+}
+
+// probingScheduler records, at the moment a deletion is scheduled, whether the blob's body is
+// already on disk under a temporary name.
+type probingScheduler struct {
+	sqlDeletionScheduler
+	dir          string
+	bodyOnDiskAt []bool
+}
+
+func (s *probingScheduler) ScheduleBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (int64, bool, error) {
+	temps, err := filepath.Glob(filepath.Join(s.dir, ".*.tmp"))
+	if err != nil {
+		return 0, false, err
+	}
+
+	s.bodyOnDiskAt = append(s.bodyOnDiskAt, len(temps) == 1)
+
+	return s.sqlDeletionScheduler.ScheduleBlobDeletion(ctx, key, fileType, storeType, dah)
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.NewProcessingError("peer went away") }
+
+// A plain write used to schedule its deletion before writing the body. With a delete-at-height
+// already due, the pruner could find no file in between and drop the row, so the body was then
+// published with no deletion. It now schedules only once the body is on disk.
+func TestAPlainWriteSchedulesItsDeletionOnceItsBodyIsOnDisk(t *testing.T) {
+	ctx := context.Background()
+	_, bc := exclusiveDAHStores(t)
+	dir := t.TempDir()
+	scheduler := &probingScheduler{sqlDeletionScheduler: sqlDeletionScheduler{store: bc}, dir: dir}
+
+	blobURL, err := url.Parse("file://" + dir)
+	require.NoError(t, err)
+
+	f, err := file.New(ulogger.TestLogger{}, blobURL, options.WithBlobDeletionScheduler(scheduler))
+	require.NoError(t, err)
+
+	failed := []byte("plain-key-00000000000000000000002")
+	err = f.SetFromReader(ctx, failed, fileformat.FileTypeTesting, io.NopCloser(failingReader{}), options.WithDeleteAt(300))
+	require.Error(t, err)
+	require.Empty(t, scheduledFor(t, bc, failed), "a write that never got its body leaves no deletion")
+
+	written := []byte("plain-key-00000000000000000000003")
+	require.NoError(t, f.Set(ctx, written, fileformat.FileTypeTesting, []byte("body"), options.WithDeleteAt(300)))
+	require.Equal(t, []uint32{300}, scheduledFor(t, bc, written))
+	require.Equal(t, []bool{true}, scheduler.bodyOnDiskAt, "scheduled after the body was written")
 }
