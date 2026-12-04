@@ -42,7 +42,7 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	// block, so it keeps no rows and stays not yet mined. A run with no mined write has no answers
 	// to compare, so its rows rest on the member count alone.
 	if members != nil && u.settings.UtxoStore.LaneStrict() {
-		if res := u.checkLaneMembership(block, meta.ID, rows.Taken, members); len(res.mismatches) > 0 {
+		if res := u.checkLaneMembership(block, meta.ID, rows.Taken, members); res.outcome() == lane.MembershipMismatch {
 			return refuseMinedStep(block, lane.StrictReasonMembershipMismatch, 1,
 				errors.NewProcessingError("the block's lane rows and its mined write disagree on %d lane positions", res.mismatchedPositions()))
 		}

@@ -58,7 +58,8 @@ func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, bloc
 
 // minedLaneFiles is what a block's subtrees' lane bitmaps files hold, in subtree order: the
 // positions each took, by lane, and the node indexes of its transactions stored without a record,
-// nil for a file that does not list them (version 1, or written again from the records).
+// nil for a file that does not list them (version 1) or that was not read, as one written again
+// from the records.
 type minedLaneFiles struct {
 	bitmaps  []lane.LaneBitmaps
 	noRecord []*roaring64.Bitmap
@@ -88,7 +89,7 @@ func (f *minedLaneFiles) noRecordBySubtree() map[int]*roaring64.Bitmap {
 	out := make(map[int]*roaring64.Bitmap, len(f.noRecord))
 
 	for i, bm := range f.noRecord {
-		if bm != nil && !bm.IsEmpty() {
+		if bm != nil {
 			out[i] = bm
 		}
 	}
@@ -217,9 +218,6 @@ func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.B
 		if o != bitmapsAbsent && o != bitmapsUnreadable && o != bitmapsForeign {
 			continue
 		}
-
-		// Written again from the records, the file does not list the transactions without one.
-		noRecord[i] = nil
 
 		var err error
 		if bitmaps[i], err = u.rewriteSubtreeLaneBitmaps(ctx, block, i); err != nil {

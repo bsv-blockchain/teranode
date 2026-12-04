@@ -405,6 +405,29 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch))
 }
 
+// Skipped transactions read back in several chunks keep their own node indexes, so the file lists
+// each one, not the first chunk's indexes again.
+func TestQuickValidationNoRecordAcrossReadChunks(t *testing.T) {
+	bv := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: decorateFailingStore{item: errors.NewTxNotFoundError("no record")}}
+
+	n := quickLaneReadChunk + quickLaneReadChunk/2
+	hashes := make([]*chainhash.Hash, n)
+	nodes := make([]uint64, n)
+
+	for i := range hashes {
+		hashes[i] = &chainhash.Hash{byte(i), byte(i >> 8)}
+		nodes[i] = uint64(i) + 7 //nolint:gosec // a test index
+	}
+
+	q := newQuickLanePositions()
+	bv.readSkippedLanePositions(context.Background(), q, 0, hashes, nodes)
+	require.False(t, q.hasFailed())
+
+	noRecord, total := q.noRecordOf(1)
+	require.Equal(t, uint64(n), total) //nolint:gosec // a test count
+	require.Equal(t, nodes, noRecord[0].ToArray())
+}
+
 // At off an attempt collects nothing and the block gets no rows.
 func TestQuickValidationLaneRowsAtOff(t *testing.T) {
 	bv := &BlockValidation{logger: ulogger.TestLogger{}, settings: testutil.CreateBaseTestSettings(t)}
