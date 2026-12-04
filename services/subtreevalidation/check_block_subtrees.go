@@ -66,7 +66,10 @@ func (c *countingReadCloser) Close() error {
 // earlier batch. See the producer/consumer pipeline in CheckBlockSubtrees.
 //
 // On success it returns the batch's transactions consolidated into a single
-// slice plus the per-subtree arenas backing their script data. The caller MUST
+// slice plus the per-subtree arenas backing their script data, and, by index in
+// batchSubtrees, whether the slice carries every tx of that subtree: not for a
+// subtree skipped by optimistic adaptive fetch, nor for one whose kept-aside txs
+// alone were loaded. The caller MUST
 // release the arenas (putSubtreeArena) once processTransactionsInLevels has
 // consumed the txs. On error it releases any arenas it allocated before
 // returning, so the caller never has to clean up after a failed load.
@@ -80,9 +83,10 @@ func (c *countingReadCloser) Close() error {
 // cross-batch abort does not cancel an in-flight peer fetch and trigger the
 // peer's storer.Abort. Pass the same context for both only when there is no
 // pipeline (e.g. tests).
-func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtreevalidation_api.CheckBlockSubtreesRequest, batchSubtrees []chainhash.Hash, peerID string, dah uint32) (allTransactions []*bt.Tx, batchArenas []*bt.Arena, err error) {
+func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtreevalidation_api.CheckBlockSubtreesRequest, batchSubtrees []chainhash.Hash, peerID string, dah uint32) (allTransactions []*bt.Tx, batchArenas []*bt.Arena, carried []bool, err error) {
 	// Load transactions for this batch of subtrees in parallel
 	subtreeTxs := make([][]*bt.Tx, len(batchSubtrees))
+	carried = make([]bool, len(batchSubtrees))
 	batchArenas = make([]*bt.Arena, len(batchSubtrees))
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.SubtreeValidation.CheckBlockSubtreesConcurrency)
@@ -221,6 +225,9 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 						return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to extract transactions", subtreeHash.String(), err)
 					}
 				}
+
+				// the whole subtree data was read, so the batch carries every tx
+				carried[subtreeIdx] = !keptAsideLoaded
 			}
 
 			// Record a synthetic warm-up observation for the adaptive-fetch
@@ -244,7 +251,7 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 			}
 		}
 
-		return nil, nil, errors.NewProcessingError("[CheckBlockSubtrees] failed to load subtree transactions", err)
+		return nil, nil, nil, errors.NewProcessingError("[CheckBlockSubtrees] failed to load subtree transactions", err)
 	}
 
 	// Collect all transactions from this batch of subtrees
@@ -261,7 +268,7 @@ func (u *Server) loadSubtreeBatch(ctx, fetchCtx context.Context, request *subtre
 		}
 	}
 
-	return allTransactions, batchArenas, nil
+	return allTransactions, batchArenas, carried, nil
 }
 
 // getSubtreeToCheck returns the node list of subtreeHash: from a local subtree
@@ -703,6 +710,12 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 		}
 	}
 
+	// carried[i] is whether the batch that loaded missingSubtrees[i] held every tx of it and
+	// deferred none, so the pass over the batch checked every stored tx of that subtree
+	// (loadSubtreeBatch). The load and then the processing of a batch write its own range; it
+	// is read once the pipeline has finished.
+	carried := make([]bool, totalSubtrees)
+
 	err = runLoadProcessPipeline(ctx, numBatches,
 		func(loadCtx context.Context, batchIdx int) ([]*bt.Tx, []*bt.Arena, error) {
 			batchStart := batchIdx * subtreesBatchSize
@@ -718,12 +731,14 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			// cancelled on abort; ctx is the durable top-level request context
 			// passed as fetchCtx so an in-flight peer subtree_data download is not
 			// cancelled by a later batch's failure. See loadSubtreeBatch.
-			txs, arenas, loadErr := u.loadSubtreeBatch(loadCtx, ctx, request, batchSubtrees, peerID, dah)
+			txs, arenas, batchCarried, loadErr := u.loadSubtreeBatch(loadCtx, ctx, request, batchSubtrees, peerID, dah)
 			if loadErr != nil {
 				// Restore the batch context the pre-pipeline loop carried — with
 				// loads running ahead, knowing which batch failed matters more.
 				return nil, nil, errors.NewProcessingError("[CheckBlockSubtrees] failed to load subtree batch %d/%d", batchIdx+1, numBatches, loadErr)
 			}
+
+			copy(carried[batchStart:batchEnd], batchCarried)
 
 			return txs, arenas, nil
 		},
@@ -732,15 +747,31 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			u.logger.Debugf("[CheckBlockSubtrees] Batch %d/%d loaded %d transactions for block %s, now processing", batchIdx+1, numBatches, batchTxCount, block.Hash().String())
 
 			if batchTxCount > 0 {
-				var procErr error
+				// the coinbase slot, the first tx of the block's first subtree, is the first tx
+				// of the first batch when that subtree is missing (missingSubtrees is in block
+				// order)
+				coinbaseSlot := batchIdx == 0 && len(block.Subtrees) > 0 && missingSubtrees[0].Equal(*block.Subtrees[0])
+
+				var (
+					procErr  error
+					deferred int
+				)
+
 				if batched {
-					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, blockIds)
+					procErr = u.processTransactionsBatched(ctx, checker, allTransactions, *block.Hash(), block.Height, candidateBlockTime, candidateParentMedianTime, blockIds, coinbaseSlot, &deferred)
 				} else {
-					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, blockIds, addTXToBlockAssembly)
+					procErr = u.processTransactionsInLevels(ctx, allTransactions, *block.Hash(), chainhash.Hash{}, block.Height, candidateBlockTime, candidateParentMedianTime, blockIds, addTXToBlockAssembly, coinbaseSlot, &deferred)
 				}
 
 				if procErr != nil {
 					return errors.NewProcessingError("[CheckBlockSubtreesRequest] Failed to process transactions in batch %d", batchIdx+1, procErr)
+				}
+
+				// a tx deferred for a missing parent was not checked; another writer may
+				// store it before the pass over its subtree, which must then check it
+				if deferred > 0 {
+					batchStart := batchIdx * subtreesBatchSize
+					clear(carried[batchStart:min(batchStart+subtreesBatchSize, totalSubtrees)])
 				}
 
 				totalProcessedTxs += batchTxCount
@@ -755,6 +786,13 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	u.logger.Infof("[CheckBlockSubtrees] Completed processing %d transactions across %d subtree batches", totalProcessedTxs, numBatches)
+
+	storedTxsChecked := make(map[chainhash.Hash]bool, len(missingSubtrees))
+	for i, subtreeHash := range missingSubtrees {
+		if carried[i] {
+			storedTxsChecked[subtreeHash] = true
+		}
+	}
 
 	// validateSubtree is the per-subtree action used by both the parallel and
 	// sequential passes below. Extracted as a closure so the phase-2/phase-3
@@ -814,6 +852,10 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 			AllowFailFast: false,
 			PeerID:        peerID,
 			FromBlock:     true,
+			// the level or batched pass above checked every stored tx of a subtree its batch
+			// carried in full; it never saw the rest of a subtree optimistic fetch skipped or
+			// one whose kept-aside txs alone were loaded
+			StoredTxsChecked: storedTxsChecked[subtreeHash],
 		}
 
 		return u.ValidateSubtreeInternal(
@@ -841,7 +883,9 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 //
 // A stored subtree is reusable evidence for everything that does not depend on
 // chain context: the transactions parse, their scripts verify, their structure
-// is sound. None of that changes between blocks. Double-spend validity does.
+// is sound. Away from an activation height none of that changes between blocks
+// (inside the window of COST below, scripts can verify differently, and are
+// checked again). Double-spend validity does.
 //
 // A transaction can be legitimately blessed as conflicting while validating a
 // side-fork block, because its counter-spender is not in that fork's ancestry.
@@ -856,9 +900,14 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 // The store is asked once per block for the transactions it currently flags
 // Conflicting, from its conflicting index, and the block's cached subtrees are
 // matched against that set. Normally the set is empty and nothing else is read.
-// No transaction of a cached subtree is read from the UTXO store: on a big block
-// that was a read per transaction, over a billion per block, for an answer that
-// was almost always "none".
+// Outside the window cachedVerdictsNeedReading describes, no transaction of a
+// cached subtree is read from the UTXO store: on a big block that was a read per
+// transaction, over a billion per block, for an answer that was almost always
+// "none". Inside the window, around the heights where the script rules change,
+// every transaction's record is read, and a stored verdict that does not hold at
+// the block's height is checked again (checkStoredTxsAtHeight's rules, in
+// cachedSubtreeStoredChecks), scripts included: the same bytes can verify
+// differently across an activation.
 //
 // The stored ConflictingNodes trailer is still not used. It records what was true
 // at blessing time and is never rewritten for a loser that was never mined, so it
@@ -871,8 +920,10 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 // the server cannot hold one) the check falls back to reading every transaction's
 // Conflicting flag, which is correct but slow.
 //
-// The ancestry fetch and the counter-spend walk still happen only when a
-// conflicting transaction is actually present — effectively never.
+// Outside the window, the ancestry fetch and the counter-spend walk happen only
+// when a conflicting transaction is actually present — effectively never. Inside
+// it they also happen for any record mined somewhere, to reject a transaction
+// already mined on the candidate's chain.
 //
 // The ancestry window (retention*2) is deliberately wider than the subtree
 // retention window, so a cached subtree cannot outlive the range this check can
@@ -1808,7 +1859,11 @@ func (u *Server) readTransactionsFromSubtreeDataStream(subtree *subtreepkg.Subtr
 // the candidate block height before BDK/BIP68 consume the heights. See the
 // consensus-safety discussion on the validateSubtree closure in
 // CheckBlockSubtrees — the same three contract conditions apply here.
-func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, blockIds map[uint32]bool, addTXToBlockAssembly bool) error {
+//
+// coinbaseSlot says allTransactions starts with the block's coinbase slot; see
+// checkStoredTxsAtHeight. deferred, when not nil, is set to the number of txs
+// deferred for a missing parent: they return no error here, and nothing checked them.
+func (u *Server) processTransactionsInLevels(ctx context.Context, allTransactions []*bt.Tx, blockHash chainhash.Hash, subtreeHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, blockIds map[uint32]bool, addTXToBlockAssembly bool, coinbaseSlot bool, deferred *int) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "processTransactionsInLevels",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[processTransactionsInLevels] Processing %d transactions at block height %d", len(allTransactions), blockHeight),
@@ -1856,7 +1911,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		validator.WithUnconfirmedParentsAtCandidateHeight(true),
 	)
 
-	cleared, err := u.checkStoredTxsAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, blockIds, storedTxOptions)
+	cleared, err := u.checkStoredTxsAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, blockIds, coinbaseSlot, storedTxOptions)
 	if err != nil {
 		return err
 	}
@@ -2156,6 +2211,11 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		// 1,305 of 9,216 txs had cross-subtree parents).
 		if errorsFound.Load() == missingParentErrors.Load() {
 			u.logger.Infof("[processTransactionsInLevels] %d missing-parent errors (deferred to sequential revalidation)", errorsFound.Load())
+
+			if deferred != nil {
+				*deferred = int(missingParentErrors.Load())
+			}
+
 			return nil
 		}
 

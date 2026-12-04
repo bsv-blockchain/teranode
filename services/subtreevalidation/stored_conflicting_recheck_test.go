@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -116,11 +117,9 @@ func blockEntryPoints() map[string]storedTxEntryPoint {
 		}
 	}
 
-	viaCheckBlockSubtrees := func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
-		f.settings.AdaptiveFetch.BootstrapMode = "pessimistic"
-		server, subtreeStore := f.newServer(t)
-		server.adaptiveFetch.Arm()
-
+	// checkBlockSubtrees runs a block at 101 holding tx and the fixture's other tx, from a peer's
+	// subtree, through CheckBlockSubtrees on server.
+	checkBlockSubtrees := func(t *testing.T, f *conflictingFixture, server *Server, subtreeStore blob.Store, tx *bt.Tx) error {
 		root := servePeerSubtree(t, subtreeStore, tx, f.other)
 
 		header := &model.BlockHeader{
@@ -145,19 +144,36 @@ func blockEntryPoints() map[string]storedTxEntryPoint {
 		return err
 	}
 
+	// optimistic adaptive fetch loads no subtree data before the pass over each subtree, so
+	// that pass is the one that finds the stored txs
+	viaCheckBlockSubtrees := func(fetchMode string) storedTxEntryPoint {
+		return func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
+			f.settings.AdaptiveFetch.BootstrapMode = fetchMode
+			server, subtreeStore := f.newServer(t)
+			server.adaptiveFetch.Arm()
+			require.Equal(t, fetchMode, server.adaptiveFetch.Mode().String())
+
+			return checkBlockSubtrees(t, f, server, subtreeStore, tx)
+		}
+	}
+
 	// the catch-up path writes a batch through the store and sends the failures through the
 	// per-transaction path
 	viaBatched := func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
 		checker, ok := f.recorder.Interface.(validator.BlockBatchChecker)
 		require.True(t, ok)
 
-		return f.server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{})
+		server, _ := f.newServer(t)
+
+		return server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, nil)
 	}
 
 	// the level path runs before CheckBlockSubtrees validates each subtree, and on its own for the
 	// batched path's fallbacks
 	viaLevels := func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
-		return f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false)
+		server, _ := f.newServer(t)
+
+		return server.processTransactionsInLevels(t.Context(), []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, nil)
 	}
 
 	return map[string]storedTxEntryPoint{
@@ -165,7 +181,8 @@ func blockEntryPoints() map[string]storedTxEntryPoint {
 		"checkSubtreeFromBlock http":          viaSubtreeFromBlock("http://peer.invalid", false),
 		"checkSubtreeFromBlock legacy":        viaSubtreeFromBlock("legacy", false),
 		"checkSubtreeFromBlock cached record": viaSubtreeFromBlock("http://peer.invalid", true),
-		"CheckBlockSubtrees":                  viaCheckBlockSubtrees,
+		"CheckBlockSubtrees":                  viaCheckBlockSubtrees("pessimistic"),
+		"CheckBlockSubtrees optimistic":       viaCheckBlockSubtrees("optimistic"),
 		"processTransactionsBatched":          viaBatched,
 	}
 }

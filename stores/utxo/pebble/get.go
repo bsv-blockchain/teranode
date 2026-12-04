@@ -168,6 +168,10 @@ func (s *Store) recordToMeta(r reader, hash *chainhash.Hash, m *masterRecord, bi
 		data.Tx = &tx
 	}
 
+	if containsField(bins, fields.LockTime) {
+		data.LockTime = m.lockTime
+	}
+
 	if containsField(bins, fields.TxInpoints) {
 		txInpoints, err := subtree.NewTxInpointsFromInputs(tx.Inputs)
 		if err != nil {

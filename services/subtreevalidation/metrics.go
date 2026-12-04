@@ -46,9 +46,10 @@ var (
 	prometheusSubtreeValidationCachedConflictProbes prometheus.Counter
 
 	// prometheusSubtreeValidationStoredVerdictRechecks counts stored transactions a block
-	// checked again in full, scripts included, because the verdict the UTXO store holds for
-	// them does not hold at the block's height (txrules.Era.Holds): validated under other
-	// rules, above the block, with a lock time, or at a height no longer known.
+	// checked again in full, scripts included, because no height their record proves was
+	// under the block's script rules (txrules.Era.Holds), including a height no longer known
+	// (a backdated unmined_since). A tx validated above the block, or with a lock time, gets
+	// the narrower height checks instead and is not counted.
 	prometheusSubtreeValidationStoredVerdictRechecks prometheus.Counter
 
 	// prometheusSubtreeValidationValidateSubtree tracks the duration of complete subtree validation operations.

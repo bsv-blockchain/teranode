@@ -12,7 +12,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
 	"github.com/bsv-blockchain/teranode/services/validator"
-	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -255,25 +254,90 @@ func TestStoredCheckFor(t *testing.T) {
 	})
 }
 
+// TestCheckBlockSubtreesChecksAStoredTxOnce pins that CheckBlockSubtrees reads and checks a
+// stored tx's verdict once. Its level pass has checked every stored tx at the block's height by
+// the time ValidateSubtreeInternal runs on the same subtrees, so a second check would only read
+// the whole block's records again.
+func TestCheckBlockSubtreesChecksAStoredTxOnce(t *testing.T) {
+	f := newConflictingFixture(t)
+
+	// unmined_since moved back by a reorg: the tx is checked again in full, which counts
+	_, err := f.store.RawDB().ExecContext(t.Context(), "UPDATE transactions SET unmined_since = 1 WHERE hash = $1", f.winner.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	before := testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks)
+
+	require.NoError(t, blockEntryPoints()["CheckBlockSubtrees"](t, f, f.winner))
+	require.Equal(t, before+1, testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks),
+		"checked again in the level pass, and not again in the pass over the same subtrees")
+}
+
+// TestBlockPathReportsDeferredTxs pins that the level and batched passes report a tx they
+// deferred for a missing parent. CheckBlockSubtrees counts on a subtree's stored txs all having
+// been checked in that pass only when nothing in its batch was deferred: a deferred tx another
+// writer stores before the pass over its subtree would otherwise be taken unchecked.
+func TestBlockPathReportsDeferredTxs(t *testing.T) {
+	t.Run("level path", func(t *testing.T) {
+		f := newConflictingFixture(t)
+
+		var deferred int
+
+		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, &deferred)
+		require.NoError(t, err, "a missing parent is deferred, not an error")
+		require.Equal(t, 1, deferred, "the child of the unstored loser")
+
+		deferred = 0
+		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, &deferred)
+		require.NoError(t, err)
+		require.Zero(t, deferred)
+	})
+
+	t.Run("batched path", func(t *testing.T) {
+		f := newConflictingFixture(t)
+
+		checker, ok := f.recorder.Interface.(validator.BlockBatchChecker)
+		require.True(t, ok)
+
+		var deferred int
+
+		err := f.server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, &deferred)
+		require.NoError(t, err)
+		require.Equal(t, 1, deferred)
+	})
+}
+
 // TestBlockPathValidatesACachedTxWhoseRecordIsGone pins that a tx the txmeta cache holds but
 // the UTXO store no longer does is validated as a new tx, as on a node without the cache
-// entry. Failing on the missing record instead would retry the block for as long as the
-// cache entry lives.
+// entry, at every block entry point. Failing on the missing record instead would retry the
+// block for as long as the cache entry lives, and not counting the cleared entry as missing
+// would take the tx as validated though nothing validated or created it.
 func TestBlockPathValidatesACachedTxWhoseRecordIsGone(t *testing.T) {
-	f := newConflictingFixture(t)
-	server, _ := f.newServer(t)
+	for name, check := range blockEntryPoints() {
+		// seeds the cache from the store itself, which has no record left to read
+		if name == "checkSubtreeFromBlock cached record" {
+			continue
+		}
 
-	cache, ok := server.utxoStore.(*txmetacache.TxMetaCache)
-	require.True(t, ok)
+		t.Run(name, func(t *testing.T) {
+			f := newConflictingFixture(t)
 
-	stored := &meta.Data{}
-	require.NoError(t, f.store.GetMeta(t.Context(), f.winner.TxIDChainHash(), stored))
-	require.NoError(t, cache.SetCache(f.winner.TxIDChainHash(), stored))
-	require.NoError(t, f.store.Delete(t.Context(), f.winner.TxIDChainHash()))
+			// every other tx of the block is stored too, so only the cleared entry can make
+			// the block count a tx as still to validate
+			_, err := f.recorder.Interface.ValidateWithOptions(t.Context(), f.other.Clone(), 101,
+				validator.ProcessOptions(validator.WithSkipPolicyChecks(true), validator.WithAddTXToBlockAssembly(false)))
+			require.NoError(t, err)
 
-	err := server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false)
-	require.NoError(t, err)
-	require.True(t, f.recorder.validated(*f.winner.TxIDChainHash()), "validated as a new tx")
+			stored := &meta.Data{}
+			require.NoError(t, f.store.GetMeta(t.Context(), f.winner.TxIDChainHash(), stored))
+			f.cacheRecords = map[chainhash.Hash]*meta.Data{*f.winner.TxIDChainHash(): stored}
+			require.NoError(t, f.store.Delete(t.Context(), f.winner.TxIDChainHash()))
+
+			require.NoError(t, check(t, f, f.winner))
+			// the catch-up path writes through the store, not the validator: the record being
+			// back is what shows the tx was validated and created
+			require.NoError(t, f.store.GetMeta(t.Context(), f.winner.TxIDChainHash(), &meta.Data{}), "validated as a new tx and created")
+		})
+	}
 }
 
 // TestCachedSubtreeFullRecheckFailsWithoutAVerdictOnAPrunedParent pins that a block
@@ -290,14 +354,6 @@ func TestCachedSubtreeFullRecheckFailsWithoutAVerdictOnAPrunedParent(t *testing.
 	require.Error(t, err)
 	require.False(t, errors.Is(err, errors.ErrTxInvalid), "no verdict on the peer: %v", err)
 }
-
-// tipStore is a UTXO store at a fixed block height; nothing else is called on it.
-type tipStore struct {
-	utxostore.Store
-	tip uint32
-}
-
-func (s *tipStore) GetBlockHeight() uint32 { return s.tip }
 
 // TestCachedVerdictsNeedReading pins when the cached-subtree path reads every tx's record
 // instead of taking the subtree's stored verdicts: within a retention window of the block's
@@ -324,9 +380,13 @@ func TestCachedVerdictsNeedReading(t *testing.T) {
 		{"far past every activation", 5000, 4999, false},
 	}
 
+	f := newConflictingFixture(t)
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := &Server{settings: tSettings, utxoStore: &tipStore{tip: tt.tip}}
+			require.NoError(t, f.store.SetBlockHeight(tt.tip))
+
+			server := &Server{settings: tSettings, utxoStore: f.store}
 			require.Equal(t, tt.want, server.cachedVerdictsNeedReading(tt.blockHeight))
 		})
 	}
@@ -339,7 +399,10 @@ func TestCachedVerdictsNeedReading_NoRetention(t *testing.T) {
 	tSettings.GlobalBlockHeightRetention = 0
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 
-	server := &Server{settings: tSettings, utxoStore: &tipStore{tip: 4999}}
+	f := newConflictingFixture(t)
+	require.NoError(t, f.store.SetBlockHeight(4999))
+
+	server := &Server{settings: tSettings, utxoStore: f.store}
 	require.True(t, server.cachedVerdictsNeedReading(5000))
 }
 
@@ -367,7 +430,7 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 	t.Run("level path", func(t *testing.T) {
 		f := minedAndPruned(t)
 
-		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, onChain, false)
+		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, onChain, false, false, nil)
 		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 		require.ErrorContains(t, err, "already mined on our chain")
 	})
@@ -390,6 +453,49 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 		require.ErrorContains(t, err, "already mined on our chain")
 	})
 
+	// A BIP30 duplicate coinbase (mainnet 91842 and 91880) has the txid of an earlier block's
+	// coinbase, whose record is mined on the chain. The coinbase slot, the first tx of the
+	// block's first subtree, is never checked: neither pass validates or writes what it holds,
+	// and the block's coinbase is the one in its header message. A coinbase anywhere else is not
+	// the block's, and an earlier block's coinbase there is already mined.
+	coinbasePaths := map[string]func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error{
+		"level path": func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error {
+			return f.server.processTransactionsInLevels(t.Context(), txs, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, false, coinbaseSlot, nil)
+		},
+		"batched path": func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error {
+			checker, ok := f.recorder.Interface.(validator.BlockBatchChecker)
+			require.True(t, ok)
+
+			return f.server.processTransactionsBatched(t.Context(), checker, txs, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, coinbaseSlot, nil)
+		},
+	}
+
+	for name, run := range coinbasePaths {
+		t.Run(name+": a mined coinbase in the coinbase slot is not a duplicate", func(t *testing.T) {
+			f := newConflictingFixture(t)
+			require.True(t, f.parent.IsCoinbase())
+
+			require.NoError(t, run(t, f, []*bt.Tx{f.parent.Clone(), f.winner.Clone()}, true))
+		})
+
+		t.Run(name+": a mined coinbase elsewhere in a subtree is already mined", func(t *testing.T) {
+			f := newConflictingFixture(t)
+
+			err := run(t, f, []*bt.Tx{f.winner.Clone(), f.parent.Clone()}, true)
+			require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+			require.ErrorContains(t, err, "already mined on our chain")
+		})
+
+		// index 0 of a batch that does not start with the block's first subtree
+		t.Run(name+": a mined coinbase first in a later subtree is already mined", func(t *testing.T) {
+			f := newConflictingFixture(t)
+
+			err := run(t, f, []*bt.Tx{f.parent.Clone(), f.winner.Clone()}, false)
+			require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+			require.ErrorContains(t, err, "already mined on our chain")
+		})
+	}
+
 	t.Run("mined on another chain is not a duplicate", func(t *testing.T) {
 		f := newConflictingFixture(t)
 
@@ -397,60 +503,49 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 			utxostore.MinedBlockInfo{BlockID: minedBlockID, BlockHeight: 101, SubtreeIdx: 0, OnLongestChain: false})
 		require.NoError(t, err)
 
-		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, false)
+		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, false, false, nil)
 		require.NoError(t, err)
 	})
 }
 
-// recordStore answers BatchDecorate from fixed records, by the fields asked for: a record
-// listed in missing is not found. Nothing else is called on it.
-type recordStore struct {
+// emptyRecordStore is the fixture's store, except that the records of the txs in emptied come
+// back without the fields in dropped: a store path that keeps no inpoints for a record.
+type emptyRecordStore struct {
 	utxostore.Store
-	records map[chainhash.Hash]*meta.Data
-	missing map[chainhash.Hash]bool
+	emptied map[chainhash.Hash]bool
+	dropped map[fields.FieldName]bool
 }
 
-func (s *recordStore) BatchDecorate(_ context.Context, items []*utxostore.UnresolvedMetaData, readFields ...fields.FieldName) error {
-	for _, item := range items {
-		record, ok := s.records[item.Hash]
-		if !ok || s.missing[item.Hash] {
-			item.Err = errors.NewTxNotFoundError("transaction %s not found", item.Hash.String())
+func (s *emptyRecordStore) BatchDecorate(ctx context.Context, items []*utxostore.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, readFields...); err != nil {
+		return err
+	}
 
+	for _, item := range items {
+		if item.Data == nil || !s.emptied[item.Hash] {
 			continue
 		}
 
-		data := &meta.Data{}
-
-		for _, field := range readFields {
-			switch field {
-			case fields.Tx:
-				data.Tx = record.Tx
-			case fields.TxInpoints:
-				data.TxInpoints = record.TxInpoints
-			case fields.IsCoinbase:
-				data.IsCoinbase = record.IsCoinbase
-			case fields.BlockHeights:
-				data.BlockHeights = record.BlockHeights
-			}
+		if s.dropped[fields.TxInpoints] {
+			item.Data.TxInpoints = subtreepkg.TxInpoints{}
 		}
 
-		item.Data = data
+		if s.dropped[fields.Tx] {
+			item.Data.Tx = nil
+		}
 	}
 
 	return nil
 }
 
 // TestCheckCoinbaseMaturity pins the maturity check a verdict reached under the same rules
-// above the block gets: a coinbase spend immature at the block is TX_INVALID, a record that
-// lists no parents is read from its body, and a record missing for one candidate does not
-// hide another candidate's immature spend. The test maturity is 1.
+// above the block, without a lock time, gets, against a real store: a coinbase spend immature at
+// the block is TX_INVALID, a record that lists no parents is read from its body, and a record
+// missing for one candidate does not hide another candidate's immature spend. The fixture's
+// parent is a coinbase mined at 1; the test maturity is 1, so it is immature at block 1.
 func TestCheckCoinbaseMaturity(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	require.EqualValues(t, 1, tSettings.ChainCfgParams.CoinbaseMaturity)
-
-	coinbase := chainhash.HashH([]byte("coinbase mined at 101"))
-	plainParent := chainhash.HashH([]byte("non-coinbase parent"))
-	prunedParent := chainhash.HashH([]byte("pruned parent"))
+	f := newConflictingFixture(t)
+	require.EqualValues(t, 1, f.settings.ChainCfgParams.CoinbaseMaturity)
 
 	spending := func(parent chainhash.Hash) *bt.Tx {
 		tx := bt.NewTx()
@@ -462,63 +557,67 @@ func TestCheckCoinbaseMaturity(t *testing.T) {
 		return tx
 	}
 
-	immatureSpend := spending(coinbase)
-	plainSpend := spending(plainParent)
-	prunedSpend := spending(prunedParent)
+	// the fixture's winner is stored and spends the coinbase; a spend of the winner spends a
+	// plain tx, and a spend of a hash the store never held spends a pruned parent
+	immatureSpend := f.winner
+	plainSpend := spending(*f.winner.TxIDChainHash())
+	prunedSpend := spending(chainhash.HashH([]byte("pruned parent")))
 
-	newServer := func(records map[chainhash.Hash]*meta.Data) *Server {
-		return &Server{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: &recordStore{records: records}}
-	}
-
-	parents := map[chainhash.Hash]*meta.Data{
-		coinbase:    {IsCoinbase: true, BlockHeights: []uint32{101}},
-		plainParent: {BlockHeights: []uint32{50}},
-	}
+	candidate := func(tx *bt.Tx) maturityCandidate { return maturityCandidate{hash: *tx.TxIDChainHash(), tx: tx} }
 
 	t.Run("immature at the block, mature above it", func(t *testing.T) {
-		server := newServer(parents)
-		candidates := []maturityCandidate{{hash: *immatureSpend.TxIDChainHash(), tx: immatureSpend}}
+		candidates := []maturityCandidate{candidate(immatureSpend)}
 
-		err := server.checkCoinbaseMaturity(t.Context(), candidates, 101)
+		err := f.server.checkCoinbaseMaturity(t.Context(), candidates, 1)
 		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 		require.True(t, errors.Is(err, errors.ErrTxCoinbaseImmature), "%v", err)
 
-		require.NoError(t, server.checkCoinbaseMaturity(t.Context(), candidates, 102))
+		require.NoError(t, f.server.checkCoinbaseMaturity(t.Context(), candidates, 2))
+	})
+
+	t.Run("a candidate without a body is read from its record", func(t *testing.T) {
+		candidates := []maturityCandidate{{hash: *immatureSpend.TxIDChainHash()}}
+
+		err := f.server.checkCoinbaseMaturity(t.Context(), candidates, 1)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+
+		require.NoError(t, f.server.checkCoinbaseMaturity(t.Context(), candidates, 2))
 	})
 
 	t.Run("a record without inpoints is read from its body", func(t *testing.T) {
-		records := map[chainhash.Hash]*meta.Data{*immatureSpend.TxIDChainHash(): {Tx: immatureSpend}}
-		for hash, data := range parents {
-			records[hash] = data
-		}
+		server := &Server{logger: ulogger.TestLogger{}, settings: f.settings, utxoStore: &emptyRecordStore{
+			Store:   f.store,
+			emptied: map[chainhash.Hash]bool{*immatureSpend.TxIDChainHash(): true},
+			dropped: map[fields.FieldName]bool{fields.TxInpoints: true},
+		}}
 
-		err := newServer(records).checkCoinbaseMaturity(t.Context(), []maturityCandidate{{hash: *immatureSpend.TxIDChainHash()}}, 101)
+		err := server.checkCoinbaseMaturity(t.Context(), []maturityCandidate{{hash: *immatureSpend.TxIDChainHash()}}, 1)
 		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 	})
 
 	t.Run("a record with neither inpoints nor a body is no verdict", func(t *testing.T) {
-		records := map[chainhash.Hash]*meta.Data{*immatureSpend.TxIDChainHash(): {}}
+		server := &Server{logger: ulogger.TestLogger{}, settings: f.settings, utxoStore: &emptyRecordStore{
+			Store:   f.store,
+			emptied: map[chainhash.Hash]bool{*immatureSpend.TxIDChainHash(): true},
+			dropped: map[fields.FieldName]bool{fields.TxInpoints: true, fields.Tx: true},
+		}}
 
-		err := newServer(records).checkCoinbaseMaturity(t.Context(), []maturityCandidate{{hash: *immatureSpend.TxIDChainHash()}}, 101)
+		err := server.checkCoinbaseMaturity(t.Context(), []maturityCandidate{{hash: *immatureSpend.TxIDChainHash()}}, 1)
 		require.Error(t, err)
 		require.False(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 	})
 
 	t.Run("a missing parent of one candidate does not hide another's immature spend", func(t *testing.T) {
-		candidates := []maturityCandidate{
-			{hash: *prunedSpend.TxIDChainHash(), tx: prunedSpend},
-			{hash: *plainSpend.TxIDChainHash(), tx: plainSpend},
-			{hash: *immatureSpend.TxIDChainHash(), tx: immatureSpend},
-		}
+		candidates := []maturityCandidate{candidate(prunedSpend), candidate(plainSpend), candidate(immatureSpend)}
 
-		err := newServer(parents).checkCoinbaseMaturity(t.Context(), candidates, 101)
+		err := f.server.checkCoinbaseMaturity(t.Context(), candidates, 1)
 		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 	})
 
 	t.Run("a missing parent alone is no verdict", func(t *testing.T) {
-		candidates := []maturityCandidate{{hash: *prunedSpend.TxIDChainHash(), tx: prunedSpend}, {hash: *plainSpend.TxIDChainHash(), tx: plainSpend}}
+		candidates := []maturityCandidate{candidate(prunedSpend), candidate(plainSpend)}
 
-		err := newServer(parents).checkCoinbaseMaturity(t.Context(), candidates, 101)
+		err := f.server.checkCoinbaseMaturity(t.Context(), candidates, 1)
 		require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
 		require.False(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 	})

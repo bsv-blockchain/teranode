@@ -95,6 +95,8 @@ type conflictingFixture struct {
 	// parent is the mined tx winner and loser both spend
 	parent     *bt.Tx
 	privateKey *bec.PrivateKey
+	// cacheRecords are put in the txmeta cache of every server newServerWithStore builds
+	cacheRecords map[chainhash.Hash]*meta.Data
 }
 
 func newConflictingFixture(t *testing.T) *conflictingFixture {
@@ -199,6 +201,15 @@ func (f *conflictingFixture) newServerWithStore(t *testing.T, subtreeStore blob.
 
 	if server.keptAsideTxCache == nil {
 		server.keptAsideTxCache = newTxPolicyRejectedCache(1024 * 1024)
+	}
+
+	if len(f.cacheRecords) > 0 {
+		cache, ok := server.utxoStore.(*txmetacache.TxMetaCache)
+		require.True(t, ok)
+
+		for hash, data := range f.cacheRecords {
+			require.NoError(t, cache.SetCache(&hash, data))
+		}
 	}
 
 	return server, subtreeStore
@@ -306,7 +317,7 @@ func TestLoadSubtreeBatch_LoadsKeptAsideTxsInsteadOfSubtreeData(t *testing.T) {
 	// no subtree_data responder: a download fails the call
 	request := &subtreevalidation_api.CheckBlockSubtreesRequest{BaseUrl: "http://peer.invalid"}
 
-	txs, arenas, err := server.loadSubtreeBatch(t.Context(), t.Context(), request, []chainhash.Hash{root}, "peer-1", 200)
+	txs, arenas, carried, err := server.loadSubtreeBatch(t.Context(), t.Context(), request, []chainhash.Hash{root}, "peer-1", 200)
 	require.NoError(t, err)
 
 	defer func() {
@@ -323,12 +334,13 @@ func TestLoadSubtreeBatch_LoadsKeptAsideTxsInsteadOfSubtreeData(t *testing.T) {
 	}
 
 	require.Equal(t, []chainhash.Hash{*f.loser.TxIDChainHash(), *f.child.TxIDChainHash()}, hashes)
+	require.Equal(t, []bool{false}, carried, "the batch does not carry the txs the peer pass validated")
 
 	t.Run("a file with a tx that is not in the subtree is ignored", func(t *testing.T) {
 		require.NoError(t, subtreeStore.Del(t.Context(), root[:], fileformat.FileTypeSubtreeConflicting))
 		require.NoError(t, subtreeStore.Set(t.Context(), root[:], fileformat.FileTypeSubtreeConflicting, serializeConflictingTxs([]*bt.Tx{f.winner})))
 
-		_, _, err := server.loadSubtreeBatch(t.Context(), t.Context(), request, []chainhash.Hash{root}, "peer-1", 200)
+		_, _, _, err := server.loadSubtreeBatch(t.Context(), t.Context(), request, []chainhash.Hash{root}, "peer-1", 200)
 		require.Error(t, err, "the prewarm falls back to downloading subtreeData, which this peer does not serve")
 		require.Contains(t, err.Error(), "subtree_data", "the failure must be the download, not the file")
 	})
@@ -1397,6 +1409,37 @@ func TestBlockPathValidatesKeptAsideSubtree(t *testing.T) {
 			requireValidated(t, f, subtreeStore, root, true)
 		})
 	}
+	// The block's prewarm loads only the kept-aside txs of such a subtree; the txs the peer
+	// pass validated are found in the store by the pass over the subtree, which must check
+	// them at the block's height, as it does for any other subtree.
+	t.Run("CheckBlockSubtrees pessimistic: the txs the peer pass validated are checked at the block's height", func(t *testing.T) {
+		f, server, _, root := keptAsideSubtree(t, true, "pessimistic")
+
+		// unmined_since moved back by a reorg: no height the record proves holds, so the
+		// other tx is checked again in full
+		_, err := f.store.RawDB().ExecContext(t.Context(), "UPDATE transactions SET unmined_since = 1 WHERE hash = $1", f.other.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		before := testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks)
+
+		header := &model.BlockHeader{
+			Version:        1,
+			HashPrevBlock:  genesis(f),
+			HashMerkleRoot: &chainhash.Hash{},
+			Timestamp:      uint32(time.Now().Unix()), //nolint:gosec
+			Bits:           model.NBit{},
+		}
+
+		block, err := model.NewBlock(header, &bt.Tx{Version: 1}, []*chainhash.Hash{&root}, 4, 1000, 101, 0)
+		require.NoError(t, err)
+
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+
+		_, err = server.CheckBlockSubtrees(t.Context(), &subtreevalidation_api.CheckBlockSubtreesRequest{Block: blockBytes, BaseUrl: "http://peer.invalid"})
+		require.NoError(t, err)
+		require.Equal(t, before+1, testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks), "the other tx is checked again")
+	})
 }
 
 // clearForTest empties the cache, as on a pod that never saw its entries.

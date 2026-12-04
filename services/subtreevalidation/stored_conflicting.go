@@ -123,14 +123,27 @@ func (u *Server) storedCheckFor(data *meta.Data, era txrules.Era, tip func() uin
 // A tx the lookups found, in the txmeta cache, whose record is no longer in the store has no
 // verdict to check: its txMetaSlice entry is cleared, so the caller validates it as a new tx,
 // as a node without the cache entry does. It returns how many entries it cleared.
+//
+// coinbaseSlot says txs starts with the block's coinbase slot, the first tx of its first
+// subtree. A coinbase there is left alone, and only there: no pass validates or writes it, the
+// block's coinbase is the one in its header message, and a BIP30 duplicate coinbase (mainnet
+// blocks 91842 and 91880) has a record from the earlier block it duplicates, mined on the
+// candidate's chain, which is no reason to reject the block. A coinbase anywhere else is not
+// the block's, and an earlier block's coinbase there is rejected as already mined.
 func (u *Server) checkStoredTxsAtHeight(ctx context.Context, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem,
-	txs []*bt.Tx, blockHeight uint32, blockIds map[uint32]bool, opts *validator.Options) (int, error) {
+	txs []*bt.Tx, blockHeight uint32, blockIds map[uint32]bool, coinbaseSlot bool, opts *validator.Options) (int, error) {
 	stored := make([]int, 0, len(txMetaSlice))
 
 	for i := range txMetaSlice {
-		if txMetaSlice[i].isSet && !txHashes[i].Equal(subtreepkg.CoinbasePlaceholderHashValue) {
-			stored = append(stored, i)
+		if !txMetaSlice[i].isSet || txHashes[i].Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
 		}
+
+		if i == 0 && coinbaseSlot && txs != nil && txs[0].IsCoinbase() {
+			continue
+		}
+
+		stored = append(stored, i)
 	}
 
 	if len(stored) == 0 {
