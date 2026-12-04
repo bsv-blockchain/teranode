@@ -714,9 +714,11 @@ type inFlightStuckFlagKey struct {
 }
 
 type inFlightStuckFlagCall struct {
-	done    chan struct{}
-	res     *StuckFlagResult
-	err     error
+	done chan struct{}
+	res  *StuckFlagResult
+	err  error
+	// waiters counts the callers that joined the check. Only tests read it, to know a second caller
+	// is waiting.
 	waiters int
 	// finished runs when the check ends, however long after its callers stopped waiting.
 	finished []func()

@@ -3977,9 +3977,6 @@ func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
 	return check
 }
 
-// retryAfterStuckFlags checks the parents of the spends the store refused for a stuck flag, and
-// reports whether the spend should be tried once more: only at lanes, after every refused parent was
-// cleared. At shadow and rows the check clears nothing and it reports false.
 // refusedSpendChecksBudget bounds a site's stuck-flag checks together by one check's bound, so a
 // block with many refused transactions waits on its checks for that long at most, per call or pass.
 // The bound starts at the first check, so the spends before it do not use it up. A check started
@@ -4018,6 +4015,9 @@ func (c *refusedSpendChecks) stop() {
 	}
 }
 
+// retryAfterStuckFlags checks the parents of the spends the store refused for a stuck flag, and
+// reports whether the spend should be tried once more: only at lanes, after every refused parent was
+// cleared. At shadow and rows the check clears nothing and it reports false.
 func (u *BlockValidation) retryAfterStuckFlags(checks *refusedSpendChecks, spends []*utxo.Spend) bool {
 	parents := utxo.RefusedSpendParents(spends)
 	if len(parents) == 0 {

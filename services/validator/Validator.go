@@ -2619,9 +2619,6 @@ func createCaller(validationOptions *Options) utxo.Caller {
 	return utxo.CallerValidator
 }
 
-// refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
-// labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
-// does).
 // refusedSpendCheckWindow is how long the validator waits before checking the same refused parent
 // again: anyone can submit children of a parent, and each check reads every record of it.
 const refusedSpendCheckWindow = 30 * time.Second
@@ -2637,6 +2634,9 @@ func (v *Validator) retryAfterStuckFlags(ctx context.Context, logger ulogger.Log
 	return v.refusedSpendCheck(validationOptions).Check(ctx, logger, parents)
 }
 
+// refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
+// labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
+// does).
 func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSpendCheck {
 	if v.settings == nil {
 		return utxo.RefusedSpendCheck{}
