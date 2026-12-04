@@ -25,7 +25,7 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | SkipBlobDeletion | bool | false | pruner_skipBlobDeletion | Skip scheduled blob-store deletions |
 | BlobDeletionSafetyWindow | uint32 | 10 | pruner_blobDeletionSafetyWindow | Blocks behind the triggering height before a blob may be deleted |
 | BlobDeletionBatchSize | int | 1000 | pruner_blobDeletionBatchSize | Maximum blob deletions per pruning trigger |
-| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion |
+| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion. A deletion whose file is not on disk stays queued, and each pass that finds it missing uses one attempt; at 0 or 1 it is dropped at once |
 | SkipPreserveParents | bool | false | pruner_skipPreserveParents | Skip Phase 1 - parent preservation for unmined transactions |
 | SkipProcessExpiredPreservations | bool | false | pruner_skipProcessExpiredPreservations | Skip Phase 1b - expiry of old parent preservations |
 | MinBlockHeight | uint32 | 0 | pruner_min_block_height | Skip all pruning until block height exceeds this value |
