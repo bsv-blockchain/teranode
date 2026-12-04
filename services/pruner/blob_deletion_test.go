@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -529,6 +530,30 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 			}
 
 			require.Zero(t, tc.appearsBefore, "the file appeared but was never deleted")
+		})
+	}
+}
+
+// A missing file's deletion is dropped once the pruner is maxRetries blocks or more past its delete
+// height, for any setting an int holds, and at once with 0.
+func TestMissingForTooLong(t *testing.T) {
+	tests := []struct {
+		name       string
+		safeHeight uint32
+		maxRetries int
+		drop       bool
+	}{
+		{"due now", 100, 3, false},
+		{"two blocks late", 102, 3, false},
+		{"three blocks late", 103, 3, true},
+		{"not due yet", 99, 3, false},
+		{"zero drops at once", 100, 0, true},
+		{"a setting past uint32 is not cut short", 103, math.MaxUint32 + 1, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.drop, missingForTooLong(tc.safeHeight, 100, tc.maxRetries))
 		})
 	}
 }
