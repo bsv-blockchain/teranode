@@ -169,8 +169,8 @@ func laneRowsClient(t *testing.T, tc *testContext, srv blockchain_api.Blockchain
 	return &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: tc.logger, settings: tc.server.settings}
 }
 
-// laneRowsFlakyServer fails its first failures GetLaneMapRowsInParts calls with Unavailable, as a
-// service restarting does, after sending one row first when partial is set, then serves them.
+// laneRowsFlakyServer fails its first failures parts-stream calls with Unavailable, as a service
+// restarting does (a read after sending one row first when partial is set), then serves them.
 type laneRowsFlakyServer struct {
 	*Blockchain
 	failures int
@@ -193,19 +193,31 @@ func (s *laneRowsFlakyServer) GetLaneMapRowsInParts(req *blockchain_api.GetLaneM
 	return s.Blockchain.GetLaneMapRowsInParts(req, stream)
 }
 
-// A read retries the parts stream on a transient error, as the connection retries a one-message
-// call, and gives up after grpc_max_retries attempts.
+func (s *laneRowsFlakyServer) InsertLaneMapRowsInParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) error {
+	s.calls++
+	if s.calls <= s.failures {
+		return status.Error(codes.Unavailable, "restarting")
+	}
+
+	return s.Blockchain.InsertLaneMapRowsInParts(stream)
+}
+
+// A read, and an insert in parts, retries its stream on a transient error, as the connection retries
+// a one-message call, and gives up after grpc_max_retries attempts.
 func TestLaneMapRowsRetriesTheStreamOnATransientError(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
+		insert   bool
 		failures int
 		partial  bool
 		calls    int
 		err      bool
 	}{
-		{"one failure, then the rows", 1, false, 2, false},
-		{"one failure after a row, then the rows once", 1, true, 2, false},
-		{"failing every attempt", 10, false, 3, true},
+		{"one failure, then the rows", false, 1, false, 2, false},
+		{"one failure after a row, then the rows once", false, 1, true, 2, false},
+		{"failing every attempt", false, 10, false, 3, true},
+		{"an insert in parts: one failure, then the rows", true, 1, false, 2, false},
+		{"an insert in parts failing every attempt", true, 10, false, 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := setup(t)
@@ -213,16 +225,42 @@ func TestLaneMapRowsRetriesTheStreamOnATransientError(t *testing.T) {
 			s.server.settings.GRPCRetryBackoff = time.Millisecond
 
 			ctx := context.Background()
-			_, blockID := storedLaneRowsBlock(t, s)
-			rows := largeLaneRows(t, 1)
-			require.NoError(t, s.server.store.InsertLaneMapRows(ctx, blockID, rows))
-
+			blk, blockID := storedLaneRowsBlock(t, s)
 			srv := &laneRowsFlakyServer{Blockchain: s.server, failures: tc.failures, partial: tc.partial}
-			got, err := laneRowsClient(t, s, srv, 1<<20).LaneMapRows(ctx, blockID)
+			client := laneRowsClient(t, s, srv, 1<<20)
+
+			var (
+				rows []lane.MapRow
+				got  []lane.MapRow
+				err  error
+			)
+
+			if tc.insert {
+				setLaneMapRowsPartBytes(t, 32<<10)
+
+				rows = largeLaneRows(t, 6)
+				err = client.InsertLaneMapRows(ctx, blk.Hash(), rows)
+
+				stored, readErr := s.server.store.LaneMapRows(ctx, blockID)
+				require.NoError(t, readErr)
+
+				got = stored
+			} else {
+				rows = largeLaneRows(t, 1)
+				require.NoError(t, s.server.store.InsertLaneMapRows(ctx, blockID, rows))
+
+				got, err = client.LaneMapRows(ctx, blockID)
+			}
+
 			require.Equal(t, tc.calls, srv.calls)
 
 			if tc.err {
 				require.Error(t, err)
+
+				if tc.insert {
+					require.Empty(t, got)
+				}
+
 				return
 			}
 
@@ -554,6 +592,9 @@ func TestInsertLaneMapRowsInPartsInsertsOnlyAWholeStream(t *testing.T) {
 		{"fewer rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 4, rows[0], rows[1]), part(h, 4, rows[2])}
 		}, io.EOF, true, 0, 0},
+		{"a first part whose block hash does not parse, refused at once", func([]byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part([]byte{1, 2, 3}, 3, rows[0]), part([]byte{1, 2, 3}, 3, rows[1])}
+		}, io.EOF, true, 0, 1},
 		{"a row count past the bound, refused at the first part", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, laneMapRowsStreamMaxRows+1, rows[0]), part(h, laneMapRowsStreamMaxRows+1, rows[1])}
 		}, io.EOF, true, 0, 1},

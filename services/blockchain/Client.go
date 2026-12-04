@@ -604,7 +604,8 @@ func (c *Client) laneMapRowsInParts(ctx context.Context, blockID uint32) ([]*blo
 
 // InsertLaneMapRows stores the lane map rows of a block already stored. Rows that fit in one part
 // (laneMapRowsPartBytes) go in one message, as before. Larger rows go as parts on one stream, which
-// the service inserts in one transaction once every part has arrived. An older blockchain service,
+// the service inserts in one transaction once every part has arrived; the stream is retried through
+// util.RetryTransient, as the connection retries a one-message call. An older blockchain service,
 // which has no such stream, gets them in one message, as before, which it takes up to the message
 // size limit.
 func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
@@ -612,7 +613,9 @@ func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Has
 
 	parts := splitLaneMapRows(protoRows, laneMapRowsPartBytes)
 	if len(parts) > 1 {
-		err := c.insertLaneMapRowsInParts(ctx, blockHash, len(protoRows), parts)
+		err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+			return c.insertLaneMapRowsInParts(ctx, blockHash, len(protoRows), parts)
+		})
 		if err == nil {
 			return nil
 		}

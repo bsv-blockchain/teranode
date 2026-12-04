@@ -135,13 +135,14 @@ func splitLaneMapRows(rows []*blockchain_api.LaneMapRow, maxBytes int) [][]*bloc
 
 // receiveLaneMapRowsParts reads an InsertLaneMapRowsInParts stream to its end and returns the block
 // it names and its rows. It returns rows only when the client ended the stream after its last part:
-// a stream that breaks first or holds no part, a part that names another block or another row count,
-// a row count past laneMapRowsStreamMaxRows, parts holding more or fewer rows than the count they
-// give, and parts past laneMapRowsStreamMaxBytes are errors, so nothing is inserted. It stops
-// reading at the first part with too many rows or bytes.
+// a stream that breaks first or holds no part, a first part whose block hash does not parse, a part
+// that names another block or another row count, a row count past laneMapRowsStreamMaxRows, parts
+// holding more or fewer rows than the count they give, and parts past laneMapRowsStreamMaxBytes are
+// errors, so nothing is inserted. It stops reading at the first part with a bad hash, too many rows
+// or too many bytes.
 func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) (*chainhash.Hash, []lane.MapRow, error) {
 	var (
-		blockHash []byte
+		blockHash *chainhash.Hash
 		rowCount  uint32
 		protoRows []*blockchain_api.LaneMapRow
 		parts     int
@@ -159,12 +160,16 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 		}
 
 		if parts == 0 {
-			blockHash, rowCount = part.GetBlockHash(), part.GetRowCount()
+			if blockHash, err = chainhash.NewHash(part.GetBlockHash()); err != nil {
+				return nil, nil, errors.NewInvalidArgumentError("lane map rows block hash", err)
+			}
+
+			rowCount = part.GetRowCount()
 
 			if rowCount > laneMapRowsStreamMaxRows {
 				return nil, nil, errors.NewInvalidArgumentError("lane map rows stream gives %d rows, more than %d", rowCount, laneMapRowsStreamMaxRows)
 			}
-		} else if !bytes.Equal(part.GetBlockHash(), blockHash) || part.GetRowCount() != rowCount {
+		} else if !bytes.Equal(part.GetBlockHash(), blockHash[:]) || part.GetRowCount() != rowCount {
 			return nil, nil, errors.NewInvalidArgumentError("lane map rows part %d names another block or row count than the first part", parts)
 		}
 
@@ -182,13 +187,12 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 		protoRows = append(protoRows, part.GetRows()...)
 	}
 
-	if uint64(len(protoRows)) != uint64(rowCount) {
-		return nil, nil, errors.NewInvalidArgumentError("lane map rows parts hold %d rows, not the %d they give", len(protoRows), rowCount)
+	if parts == 0 {
+		return nil, nil, errors.NewInvalidArgumentError("lane map rows stream holds no part")
 	}
 
-	hash, err := chainhash.NewHash(blockHash)
-	if err != nil {
-		return nil, nil, errors.NewInvalidArgumentError("lane map rows block hash", err)
+	if uint64(len(protoRows)) != uint64(rowCount) {
+		return nil, nil, errors.NewInvalidArgumentError("lane map rows parts hold %d rows, not the %d they give", len(protoRows), rowCount)
 	}
 
 	rows, err := laneMapRowsFromProto(protoRows)
@@ -196,5 +200,5 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 		return nil, nil, err
 	}
 
-	return hash, rows, nil
+	return blockHash, rows, nil
 }
