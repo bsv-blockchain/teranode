@@ -7903,7 +7903,7 @@
 <td>int</td>
 <td>3</td>
 <td>pruner_blobDeletionMaxRetries</td>
-<td>Retry attempts for a failed blob deletion</td>
+<td>Retry attempts for a failed blob deletion. A deletion whose file is not on disk stays queued, and each pass that finds it missing uses one attempt; at 0 or 1 it is dropped at once</td>
 </tr>
 <tr>
 <td>SkipPreserveParents</td>
