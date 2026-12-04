@@ -158,8 +158,12 @@ func (s *StuckFlagState) StuckRecords() []StuckFlagRecord {
 	return records
 }
 
-// Warnings lists what the check reports without refusing the clear.
+// Warnings lists what the check reports without refusing the clear; a nil state has none.
 func (s *StuckFlagState) Warnings() []string {
+	if s == nil {
+		return nil
+	}
+
 	var warnings []string
 
 	for _, r := range s.Records {

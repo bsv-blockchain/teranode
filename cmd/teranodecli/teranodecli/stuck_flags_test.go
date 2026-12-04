@@ -474,6 +474,17 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &seededTx, block: &noTx, checkOnly: &clearIt}, chain, h.utxo, openSubtrees, &out))
 	require.Contains(t, out.String(), "1 transaction(s): 1 cleared")
 
+	// The store has the tip before its first read, even when no transaction is judged.
+	require.NoError(t, h.utxo.SetBlockHeight(1))
+
+	out.Reset()
+	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &seededTx, block: &noTx, checkOnly: &clearIt}, chain, h.utxo, openSubtrees, &out))
+	require.Contains(t, out.String(), "1 with no flag")
+
+	nowTip, _, err := chain.GetBestHeightAndTime(h.ctx)
+	require.NoError(t, err)
+	require.Equal(t, nowTip, h.utxo.GetBlockHeight())
+
 	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
 
 	none := func([]chainhash.Hash) error { return nil }

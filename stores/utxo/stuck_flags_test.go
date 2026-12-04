@@ -311,8 +311,11 @@ func TestStuckFlagJudges(t *testing.T) {
 	require.Equal(t, StuckFlagNotReady, reason)
 }
 
-// TestStuckFlagStateWarnings: a missing page and missing raw data are each reported once.
+// TestStuckFlagStateWarnings: a missing page and missing raw data are each reported once, and a nil
+// state reports none.
 func TestStuckFlagStateWarnings(t *testing.T) {
+	require.Nil(t, (*StuckFlagState)(nil).Warnings())
+
 	state := &StuckFlagState{Records: []StuckFlagRecord{{Index: 0, Creating: true}, {Index: 1, Missing: true, Creating: true}, {Index: 2, Missing: true}}, RawDataMissing: true}
 
 	require.Equal(t, []string{StuckFlagMissingPage, StuckFlagMissingRawData}, state.Warnings())
