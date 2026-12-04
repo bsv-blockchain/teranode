@@ -14,9 +14,10 @@ import (
 
 // staleTempAge is how old a leftover temp file must be before the sweep at store open removes
 // it. Several processes can share one store directory (the k8s operator mounts one volume into
-// every service pod), so a temp younger than this may be another process's live write. A live
-// write keeps its modification time fresh: whole bodies are written in seconds, and a streamed
-// body is written out at least every 1 MiB, with a peer that goes silent for 5 minutes dropped.
+// every service pod), so a temp younger than this may be another process's live write. Most
+// writes finish in seconds; a streamed body's file changes each time 1 MiB is written out, so
+// only a peer sending under about 290 bytes a second leaves a live temp untouched this long, and
+// removing it fails that write's publish rather than publishing a wrong file.
 const staleTempAge = time.Hour
 
 // tempFileName matches the names createTempSibling gives in-progress writes:
@@ -56,9 +57,18 @@ func (s *File) sweepStaleTempFilesOnce() {
 func (s *File) sweepStaleTempFiles(cutoff time.Time) (files int, bytes int64) {
 	start := time.Now()
 
+	var walkErrors int
+
+	var firstWalkErr error
+
 	_ = filepath.WalkDir(s.path, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			// A directory removed while walking, or one we cannot read: skip it, keep going.
+			// A directory we cannot read: note it, skip it, keep going.
+			walkErrors++
+			if firstWalkErr == nil {
+				firstWalkErr = err
+			}
+
 			return nil
 		}
 
@@ -84,6 +94,13 @@ func (s *File) sweepStaleTempFiles(cutoff time.Time) (files int, bytes int64) {
 
 		return nil
 	})
+	if walkErrors > 0 {
+		// Let the next store opened on this directory in this process try again.
+		sweptStorePaths.Delete(s.path)
+
+		s.logger.Warnf("[File] store %s: leftover temp file sweep could not read %d entries, first: %v", s.path, walkErrors, firstWalkErr)
+	}
+
 	if files > 0 {
 		prometheusBlobStoreStaleTempFilesRemoved.Add(float64(files))
 		prometheusBlobStoreStaleTempBytesRemoved.Add(float64(bytes))

@@ -97,3 +97,16 @@ func TestNewSweepsStaleTempFiles(t *testing.T) {
 		return os.IsNotExist(err)
 	}, 5*time.Second, 10*time.Millisecond)
 }
+
+// A sweep that cannot read the store leaves it unmarked, so the next store opened on it sweeps again.
+func TestSweepStaleTempFiles_UnreadableStoreIsSweptAgain(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "missing")
+	sweptStorePaths.Store(dir, struct{}{})
+
+	store := &File{path: dir, logger: ulogger.TestLogger{}}
+	files, _ := store.sweepStaleTempFiles(time.Now())
+	require.Zero(t, files)
+
+	_, marked := sweptStorePaths.Load(dir)
+	require.False(t, marked)
+}
