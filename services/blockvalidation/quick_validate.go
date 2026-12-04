@@ -4017,7 +4017,7 @@ func (c *refusedSpendChecks) stop() {
 
 // retryAfterStuckFlags checks the parents of the spends the store refused for a stuck flag, and
 // reports whether the spend should be tried once more: only at lanes, after every refused parent was
-// cleared. At shadow and rows the check clears nothing and it reports false.
+// cleared or found already clear. At shadow and rows the check clears nothing and it reports false.
 func (u *BlockValidation) retryAfterStuckFlags(checks *refusedSpendChecks, spends []*utxo.Spend) bool {
 	parents := utxo.RefusedSpendParents(spends)
 	if len(parents) == 0 {
