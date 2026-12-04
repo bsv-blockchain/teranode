@@ -80,12 +80,10 @@ func Test_buildBatchRecords_OptionalFields(t *testing.T) {
 	recs, err := s.buildBatchRecords(items, policy, []fields.FieldName{fields.Tx})
 	require.NoError(t, err)
 
-	// blockHeights is read but not decoded: it tells a record stored without its body below the
-	// checkpoint from a damaged one.
 	wantFields := s.addAbstractedBins([]fields.FieldName{fields.Tx})
 	for i, item := range items {
 		require.Equal(t, wantFields, item.Fields)
-		require.Equal(t, append(fields.FieldNamesToStrings(wantFields), fields.BlockHeights.String()), binNamesOf(t, recs[i]))
+		require.Equal(t, fields.FieldNamesToStrings(wantFields), binNamesOf(t, recs[i]))
 	}
 }
 

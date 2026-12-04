@@ -776,7 +776,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 	}
 
 	sharedExpanded := s.addAbstractedBins(sharedBins)
-	sharedNames := bodyCheckBinNames(sharedExpanded)
+	sharedNames := fields.FieldNamesToStrings(sharedExpanded)
 
 	for idx, item := range items {
 		key, err := aerospike.NewKey(s.namespace, s.setName, item.Hash[:])
@@ -790,7 +790,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 		if len(item.Fields) > 0 {
 			// Item-specific field set: expand and convert it on its own.
 			expanded = s.addAbstractedBins(item.Fields)
-			names = bodyCheckBinNames(expanded)
+			names = fields.FieldNamesToStrings(expanded)
 		}
 
 		item.Fields = expanded
@@ -882,7 +882,7 @@ NEXT_BATCH_RECORD:
 
 		// A record created below the checkpoint with utxostore_skipTxBodyBelowCheckpoint on holds no
 		// inputs. It answers like a utxoset record without a body: Tx nil and no inpoints, no error.
-		bodyless := !external && slices.Contains(items[idx].Fields, fields.Inputs) && s.bodyNotRetained(bins)
+		bodyless := bodyNotRetained(bins)
 
 		if ok && external {
 			if needsFullExternalTx {

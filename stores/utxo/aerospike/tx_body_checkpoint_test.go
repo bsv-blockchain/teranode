@@ -158,6 +158,23 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 			requireBodyShape(t, store, tx, tc.skipped)
 		})
 	}
+
+	// An external transaction keeps its file and reads back whole; trimming it is another setting's job.
+	t.Run("external", func(t *testing.T) {
+		store := newBodyTestStore(t, true)
+		tx := bodyTestTx(t)
+		require.NoError(t, tx.AddOpReturnOutput(make([]byte, 40*1024)))
+
+		_, err := store.Create(context.Background(), tx, 500, minedAt(500))
+		require.NoError(t, err)
+
+		bins := rawBins(t, store, tx.TxIDChainHash())
+		require.Equal(t, true, bins[fields.External.String()])
+
+		data, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Equal(t, tx.TxIDChainHash(), data.Tx.TxIDChainHash())
+	})
 }
 
 // TestBodylessRecordReaders pins what a body-less record answers: Tx nil and no inpoints without an
@@ -263,13 +280,31 @@ func TestBodylessRecordReaders(t *testing.T) {
 		require.Len(t, data.Tx.Outputs, 1)
 	})
 
-	t.Run("a missing inputs bin above the checkpoint is still an error", func(t *testing.T) {
-		key, err := aerospike.NewKey(store.namespace, store.setName, whole.TxIDChainHash()[:])
+	t.Run("stays body-less when its blocks change", func(t *testing.T) {
+		tx := bodyTestTx(t)
+		_, err := store.Create(ctx, tx, 500, minedAt(500))
 		require.NoError(t, err)
-		require.NoError(t, store.client.PutBins(nil, key, aerospike.NewBin(fields.Inputs.String(), nil)))
 
-		_, getErr := store.Get(ctx, whole.TxIDChainHash(), fields.TxInpoints)
-		require.Error(t, getErr)
+		hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+		requireBodyless := func(stage string) {
+			data, err := store.Get(ctx, tx.TxIDChainHash(), fields.Tx, fields.TxInpoints)
+			require.NoError(t, err, stage)
+			require.Nil(t, data.Tx, stage)
+			require.Empty(t, data.TxInpoints.ParentTxHashes, stage)
+		}
+
+		_, err = store.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 20_001, BlockHeight: bodyTestCheckpoint + 1, OnLongestChain: true})
+		require.NoError(t, err)
+		requireBodyless("a block above the checkpoint added")
+
+		for _, block := range []utxo.MinedBlockInfo{{BlockID: 20_001, BlockHeight: bodyTestCheckpoint + 1}, {BlockID: 10_500, BlockHeight: 500}} {
+			block.UnsetMined = true
+			_, err = store.SetMinedMulti(ctx, hashes, block)
+			require.NoError(t, err)
+		}
+
+		require.Empty(t, rawBins(t, store, tx.TxIDChainHash())[fields.BlockHeights.String()], "fixture: every block removed")
+		requireBodyless("every block removed")
 	})
 }
 
