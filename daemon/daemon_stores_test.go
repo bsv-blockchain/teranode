@@ -488,7 +488,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 
 			var (
 				clientCloses atomic.Int64
-				oneShot      blockchain.ClientI
+				afterClose   error
 			)
 
 			if tt.remoteRecord {
@@ -503,9 +503,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 						return nil, err
 					}
 
-					oneShot = client
-
-					return &closeCountingClient{ClientI: client, closes: &clientCloses}, nil
+					return &closeCountingClient{ClientI: client, closes: &clientCloses, afterClose: &afterClose}, nil
 				}
 
 				t.Cleanup(func() { newLaneStrictClient = origClient })
@@ -544,10 +542,8 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			if tt.remoteRecord {
 				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
 
-				// The client is built on the read's context, whose end also closes it; the count shows the
-				// explicit close, and the failed call shows the connection is gone either way.
-				_, err = oneShot.LaneConversionFinished(ctx)
-				require.Error(t, err, "its connection is closed")
+				// Checked inside Close, before the read's context ends, since that end also closes it.
+				require.Error(t, afterClose, "the close shuts the client's connection")
 				for _, retained := range d.constructedClients {
 					_, isLaneStrict := retained.(*closeCountingClient)
 					require.False(t, isLaneStrict, "and is not kept for shutdown")
@@ -907,20 +903,29 @@ func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Sto
 	return store
 }
 
-// closeCountingClient wraps a real blockchain client, counts its closes and closes the client.
+// closeCountingClient wraps a real blockchain client, counts its closes and closes the client. Right
+// after it closes the client it calls it once more and keeps that call's error in afterClose.
 type closeCountingClient struct {
 	blockchain.ClientI
-	closes *atomic.Int64
+	closes     *atomic.Int64
+	afterClose *error
 }
 
 func (c *closeCountingClient) Close() error {
 	c.closes.Add(1)
 
-	if closer, ok := c.ClientI.(interface{ Close() error }); ok {
-		return closer.Close()
+	closer, ok := c.ClientI.(interface{ Close() error })
+	if !ok {
+		return nil
 	}
 
-	return nil
+	err := closer.Close()
+
+	if c.afterClose != nil {
+		_, *c.afterClose = c.ClientI.LaneConversionFinished(context.Background())
+	}
+
+	return err
 }
 
 // conversionBlockchainService serves a blockchain service over gRPC on a local port, over a real
