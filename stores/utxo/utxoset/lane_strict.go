@@ -1,12 +1,19 @@
 package utxoset
 
 import (
+	"context"
+	"strconv"
+
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 )
 
-var _ utxo.LaneStrictStore = (*Store)(nil)
+var (
+	_ utxo.LaneStrictStore  = (*Store)(nil)
+	_ utxo.SpendLaneChecker = (*Store)(nil)
+)
 
 // laneStrict reports whether lane input is strict in this process
 // (settings.UtxoStoreSettings.LaneStrict). It is read at each call: the daemon decides it after
@@ -35,4 +42,69 @@ func spendsFailed(spends []*utxo.Spend, failures, n int, first error) error {
 	}
 
 	return errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, n, first)
+}
+
+// spendLanesSQL is the 1-based place in its arrays of the first spend whose coin, live or taken into
+// the spend journal by its current spender, holds no valid lane position (lane.Valid).
+var spendLanesSQL = `SELECT k.n
+  FROM unnest($1::uuid[], $2::bytea[]) WITH ORDINALITY AS k(ukey, txid, n)
+ WHERE EXISTS (SELECT 1 FROM utxo u
+                WHERE u.leaf = (get_byte(k.txid, 0) & 7)::smallint AND u.ukey = k.ukey AND u.txid = k.txid
+                  AND (u.lane_position IS NULL OR (u.lane_position & ` + laneMask + `) = 0))
+    OR EXISTS (SELECT 1 FROM spend_journal j
+                WHERE j.ukey = k.ukey AND j.txid = k.txid
+                  AND (j.lane_position IS NULL OR (j.lane_position & ` + laneMask + `) = 0))
+ ORDER BY k.n
+ LIMIT 1`
+
+// laneMask is lane.MaxPosition as SQL, the bits of a lane_position that must not all be zero.
+var laneMask = strconv.FormatUint(lane.MaxPosition, 10)
+
+// CheckSpendLanes implements utxo.SpendLaneChecker: under strict lane input it refuses the first of
+// spends whose coin holds no valid lane position, the check every spend makes of its coin
+// (runSpendPlan), so conflict processing can make it before it unspends anything. A database
+// without the coin column refuses, as every spend there does.
+func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error {
+	if !s.laneStrict() {
+		return nil
+	}
+
+	ukeys := make([][16]byte, 0, len(spends))
+	txids := make([][]byte, 0, len(spends))
+	checked := make([]*utxo.Spend, 0, len(spends))
+
+	for _, sp := range spends {
+		if sp == nil || sp.TxID == nil {
+			continue
+		}
+
+		ukeys = append(ukeys, Pack(sp.TxID[:], sp.Vout))
+		txids = append(txids, sp.TxID[:])
+		checked = append(checked, sp)
+	}
+
+	if len(checked) == 0 {
+		return nil
+	}
+
+	if !s.laneCoinColumn {
+		return utxo.NewLaneParentMissingError(checked[0].TxID, checked[0].Vout)
+	}
+
+	var n int64
+
+	err := s.pool.QueryRow(ctx, spendLanesSQL, ukeys, txids).Scan(&n)
+
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil
+	case err != nil:
+		return errors.NewStorageError("[utxoset][CheckSpendLanes] reading the lane positions of %d coins", len(checked), err)
+	case n < 1 || int(n) > len(checked):
+		return errors.NewProcessingError("[utxoset][CheckSpendLanes] the check named place %d of %d coins", n, len(checked))
+	}
+
+	sp := checked[n-1]
+
+	return utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -63,6 +65,43 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 		_, _, err = full.SpendAndCreate(ctx, childOf(t, parent, 0), 901, utxo.WithLanePosition(lane.Pack(5, 62_101)))
 		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+	})
+
+	t.Run("conflict processing whose winner's coin holds no valid position", func(t *testing.T) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+
+		parent := tests.BuildMultiWorkload(t, 0xfb, 1, 1).Roots[0]
+		_, _, err := full.SpendAndCreate(ctx, parent, 900, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(5, 62_200)))
+		require.NoError(t, err)
+
+		loser, winner := childOf(t, parent, 0), childOf(t, parent, 0)
+		winner.Outputs[0].Satoshis--
+
+		_, _, err = full.SpendAndCreate(ctx, loser, 901, utxo.WithLanePosition(lane.Pack(5, 62_201)))
+		require.NoError(t, err)
+		_, _, err = full.SpendAndCreate(ctx, winner, 901, utxo.WithCreateOnly(), utxo.WithConflicting(true), utxo.WithLanePosition(lane.Pack(5, 62_202)))
+		require.NoError(t, err)
+
+		// The parent's own row keeps its position; the spent coin, in the journal, holds none valid.
+		pool, err := pgxpool.New(ctx, storeDSN(t, full))
+		require.NoError(t, err)
+		t.Cleanup(pool.Close)
+
+		tag, err := pool.Exec(ctx, `UPDATE spend_journal SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(5, 0)), parent.TxIDChainHash()[:])
+		require.NoError(t, err)
+		require.EqualValues(t, 1, tag.RowsAffected())
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		_, _, err = utxo.ProcessConflicting(ctx, full, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxo.NoAncestryGuard)
+		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+
+		md, err := full.Get(ctx, parent.TxIDChainHash(), fields.Utxos)
+		require.NoError(t, err)
+		require.NotNil(t, md.SpendingDatas[0])
+		require.Equal(t, loser.TxIDChainHash(), md.SpendingDatas[0].TxID, "the loser keeps the output")
 	})
 
 	t.Run("no lane column on the coin rows", func(t *testing.T) {

@@ -184,15 +184,27 @@ func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiL
 	return refused, positions, nil
 }
 
+// SpendLaneChecker is a store that checks, under strict lane input, the lane position each spend's
+// coin holds, as its own spends do, for conflict processing to check its winners before it
+// unspends anything (checkConflictLanes). It returns the refusal of the first that holds none.
+type SpendLaneChecker interface {
+	CheckSpendLanes(ctx context.Context, spends []*Spend) error
+}
+
 // checkConflictLanes is the strict refusal of conflict processing (ProcessConflicting): under strict
-// lane input it refuses a winner's spend of a parent without a lane position before anything is
-// saved or unspent. The restore that follows, and a rollback's restore of the original owners, then
-// never meet a refusal halfway, which would leave an output with no owner. It reads the store that
-// is strict, not a cache in front of it.
+// lane input it refuses a winner's spend of a parent without a lane position before the recovery
+// checklist is saved or any owner unspent. The restore that follows, and a rollback's restore of
+// the original owners, then never meet a refusal halfway, which would leave an output with no
+// owner. A store that checks coins (SpendLaneChecker) checks the winners' coins; otherwise the
+// parents' own positions are read, from the store that is strict, not a cache in front of it.
 func checkConflictLanes(ctx context.Context, s Store, spends []*Spend) error {
 	strict, ok := findIn[LaneStrictStore](s)
 	if !ok || !strict.LaneStrict() || len(spends) == 0 {
 		return nil
+	}
+
+	if checker, ok := strict.(SpendLaneChecker); ok {
+		return checker.CheckSpendLanes(ctx, spends)
 	}
 
 	store, ok := strict.(Store)

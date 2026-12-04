@@ -84,4 +84,36 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.True(t, ok, "a child of the list's own transaction and of the page record holds its copy")
 		require.Equal(t, []interface{}{int(lane.ToSigned(listPositions[0])), int(lane.ToSigned(position))}, grandCopy)
 	})
+
+	t.Run("a retried list whose stored parent's page record lacks the master's position", func(t *testing.T) {
+		batch := tSettings.UtxoStore.UtxoBatchSize
+
+		// An earlier attempt of the list stored the parent; its master holds a position its page
+		// record never copied.
+		parent := laneParent(t, 32, batch+2)
+		_, err := store.Create(ctx, parent, 100)
+		require.NoError(t, err)
+
+		position := lane.Pack(6, 7_200)
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parent.TxIDChainHash(), 0))
+		require.NoError(t, err)
+		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.LanePosition.String(), lane.ToSigned(position))))
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(6, 7_201), lane.Pack(6, 7_202)))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		tSettings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { tSettings.UtxoStore.SetLaneConversionFinished(false) })
+
+		child := laneChild(t, parent, uint32(batch+1)) //nolint:gosec // a small test batch size
+
+		results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child}, 101, utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, utxo.MultiTxExisted, results[0].Status)
+		require.Equal(t, utxo.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+
+		copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.True(t, ok, "the child holds a copy of the position the stored parent holds")
+		require.Equal(t, []interface{}{int(lane.ToSigned(position))}, copied)
+	})
 }

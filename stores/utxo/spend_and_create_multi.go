@@ -417,6 +417,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 			md, _, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), createOnly)...)
 		}
 
+		// A spend of an output on an Aerospike page record without its master's position answers
+		// none; the list's read answers it, so settle can check the copy.
+		fillSpendLanes(spends, parentLanes)
 		lanes.created(i, err == nil)
 
 		switch {
@@ -504,6 +507,8 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		} else {
 			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, items.option(i), spendOnly, requireParentOutputs)...)
 		}
+
+		fillSpendLanes(spends, parentLanes)
 
 		if err != nil {
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
@@ -672,19 +677,43 @@ func (l *listLanes) completeCopies(positions map[chainhash.Hash]uint64) {
 			continue
 		}
 
+		inList := l.list.ParentsInList[i]
+
+		// A wide transaction's parents in the list are looked up in a set, so the cost stays
+		// linear in its inputs.
+		var inListSet map[chainhash.Hash]uint64
+
+		if len(inList) > parentLaneLinearMax {
+			inListSet = make(map[chainhash.Hash]uint64, len(inList))
+			for _, p := range inList {
+				inListSet[l.list.TxIDs[p]] = l.positions[p]
+			}
+		}
+
 		inputLanes := make([]uint64, len(tx.Inputs))
 
 		for k, in := range tx.Inputs {
 			parent := *in.PreviousTxIDChainHash()
 
-			position, found := positions[parent]
+			var (
+				position uint64
+				found    bool
+			)
 
-			for _, p := range l.list.ParentsInList[i] {
-				if l.list.TxIDs[p] == parent {
-					position, found = l.positions[p], true
+			if inListSet != nil {
+				position, found = inListSet[parent]
+			} else {
+				for _, p := range inList {
+					if l.list.TxIDs[p] == parent {
+						position, found = l.positions[p], true
 
-					break
+						break
+					}
 				}
+			}
+
+			if !found {
+				position, found = positions[parent]
 			}
 
 			if !found || !lane.Valid(position) {
