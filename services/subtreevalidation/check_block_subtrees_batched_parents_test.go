@@ -3,6 +3,7 @@ package subtreevalidation
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -12,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,4 +211,32 @@ func TestCheckBlockSubtrees_LevelPathRejectsSpendOfMissingOutput(t *testing.T) {
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrTxInvalid, "a spend of a nonexistent output is a verdict on the block, not a retry: %v", err)
 	require.Zero(t, f.store.multiCalls.Load(), "RUNNING takes the level path")
 	requireAbsent(t, f, []*bt.Tx{child})
+}
+
+// Under strict lane input a store answer without a lane position sends its transaction to the
+// per-transaction path, whose parent read refuses it; a position, or non-strict input, keeps it here.
+func TestApplyParentOutput_StrictLaneInputSendsBackAParentWithoutAPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		strict       bool
+		position     uint64
+		wantSentBack bool
+	}{
+		{name: "strict, no position", strict: true, position: lane.None, wantSentBack: true},
+		{name: "strict, a position", strict: true, position: lane.Pack(4, 9)},
+		{name: "not strict, no position", position: lane.None},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := outsideTx(t, 7, 1)
+			b := parentsBatch([]*bt.Tx{child})
+			b.heights[0] = make([]uint32, len(child.Inputs))
+			sentBack := make([]atomic.Bool, 1)
+
+			answer := utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: 5, Satoshis: 1000, LockingScript: opTrue, LanePosition: tc.position}
+			op := utxo.Outpoint{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: 0}
+
+			require.NoError(t, applyParentOutput(b, storeInputRef{tx: 0, input: 0}, op, answer, sentBack, tc.strict))
+			require.Equal(t, tc.wantSentBack, sentBack[0].Load())
+		})
+	}
 }

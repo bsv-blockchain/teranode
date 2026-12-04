@@ -1680,6 +1680,7 @@ func TestSmokeTests(t *testing.T) {
 		store := newStore(t, true)
 
 		tests.SetMined(t, store)
+		tests.SetMinedMissingRecord(t, store)
 	})
 
 	t.Run("aerospike_conflicting", func(t *testing.T) {
