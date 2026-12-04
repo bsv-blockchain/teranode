@@ -95,6 +95,12 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	// acquisition in this pass, so they cannot fill the batches that deletions for other stores need.
 	misconfigured := make(map[storetypes.BlobStoreType]struct{})
 
+	// Deletions this pass has already tried. A deletion that fails, or whose file is not there yet,
+	// stays queued, and the next acquisition hands it straight back: the query takes every due row,
+	// oldest first. Trying it again in the same pass would spend its whole retry budget within
+	// milliseconds, so it waits for the next pass, and a batch with nothing new ends this one.
+	tried := make(map[int64]struct{})
+
 	// Loop through batches until no more deletions available
 	for {
 		batchNum++
@@ -126,6 +132,18 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			}
 		}
 
+		var untried int
+		for _, d := range deletions {
+			if _, done := tried[d.Id]; !done {
+				untried++
+			}
+		}
+
+		if untried == 0 {
+			s.logger.Debugf("[pruner][%s:%d] blob deletion: batch %d holds only deletions this pass already tried, leaving them for the next pass", blockHashStr, blockHeight, batchNum)
+			break
+		}
+
 		batchStartTime := time.Now()
 		s.logger.Infof("[pruner][%s:%d] blob deletion: acquired batch %d with %s deletions", blockHashStr, blockHeight, batchNum, util.FormatComma(int64(len(deletions))))
 
@@ -143,6 +161,12 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				heldCount++
 				continue
 			}
+
+			if _, done := tried[deletion.Id]; done {
+				continue
+			}
+
+			tried[deletion.Id] = struct{}{}
 
 			s.logger.Debugf("[pruner][%s:%d] blob deletion: processing deletion %s/%s (id=%d, key=%x)",
 				blockHashStr, blockHeight, util.FormatComma(int64(i+1)), util.FormatComma(int64(len(deletions))), deletion.Id, deletion.BlobKey)
@@ -172,17 +196,22 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 					blobDeletionErrorsTotal.WithLabelValues(storeType.String()).Inc()
 					failCount++
 				}
+			} else if result == deletionNotFound {
+				// The file may not be published yet: a plain write schedules its deletion before it
+				// writes the body, and a body due at once can be found missing in between. Keep the
+				// deletion and try again next pass; if the file appears, it is deleted then.
+				notFoundCount++
+				blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
+				failedIDs = append(failedIDs, deletion.Id)
+
+				if int(deletion.RetryCount)+1 >= maxRetries {
+					s.logger.Warnf("[pruner][%s:%d] blob deletion: %s blob %x of type %s was not on disk in %d passes, dropping its deletion",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, maxRetries)
+				}
 			} else {
 				completedIDs = append(completedIDs, deletion.Id)
-				storeID := storetypes.BlobStoreType(deletion.StoreType).String()
-				switch result {
-				case deletionDeleted:
-					deletedCount++
-					blobDeletionProcessedTotal.Inc()
-				case deletionNotFound:
-					notFoundCount++
-					blobDeletionNotFoundTotal.WithLabelValues(storeID).Inc()
-				}
+				deletedCount++
+				blobDeletionProcessedTotal.Inc()
 			}
 		}
 
@@ -245,7 +274,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 	// Notify observer if registered (for testing)
 	if s.blobDeletionObserver != nil {
-		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted+totalNotFound, totalFail)
+		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted, totalFail)
 	}
 }
 
