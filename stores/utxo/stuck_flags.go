@@ -199,9 +199,9 @@ type StuckFlagClearer interface {
 	// transaction with no master record returns ErrTxNotFound.
 	ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*StuckFlagState, error)
 	// ClearStuckFlags reads as ReadStuckFlags does, asks decide, and on nil clears both flags on every
-	// record that has one: pages first, then the master. On SQL and utxoset a transaction the first read
-	// finds stuck is read again, judged and written under the rows' write locks. On Aerospike each write expects the generation decide's
-	// read saw, and returns *StuckFlagsChangedError when it finds another; the caller then reads again.
+	// record that has one: pages first, then the master. A store that finds a record changed since the
+	// read decide judged returns *StuckFlagsChangedError, and the caller reads again. How each store
+	// keeps its writes to the state decide judged is described in its implementation.
 	// It returns the state decide judged and the records it cleared, with their flags as they were.
 	// decide's refusal is returned as it is.
 	ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error)
