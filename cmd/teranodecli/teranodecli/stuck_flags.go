@@ -49,16 +49,18 @@ one (pages first, the master last), or names what blocked the clear:
   changed             a record kept changing between the check and the clear
 
 "Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined
-block list at off and shadow, and from the lane rows at rows and lanes, which this build's node
-refuses at start. At rows and lanes the command's lane index loads the last 288 blocks and no older
-history, so a transaction mined before them is refused not_mined. Each clear expects the record
-unchanged since the check, so a lock written in between is never undone.
+block list at off and shadow, and from the lane rows at rows and lanes, which this build refuses
+at start, for the node and for this command alike. At rows and lanes the command's lane index
+loads the last 288 blocks and no older history, so a transaction mined before them is refused
+not_mined. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
+its locked read to its write. On Aerospike each flagged record's write expects the generation the
+check read; a write that finds another fails, and the clear reads and judges the transaction again.
 
 It also warns, without refusing the clear, about a page record the master counts that does not exist
 and about an externally stored transaction whose raw data is missing from the blob store. It never
-finishes a create or writes anything but the two flags: a missing page stays missing, and a spend of
-its outputs fails as not found. On the SQL store the clear is the store's own unlock, which also
-recomputes the row's delete-at height.
+finishes a create: a missing page stays missing, a retried create no longer rebuilds it, and a spend
+of its outputs fails as not found. On Aerospike the clear writes only the two flags. On the SQL
+store it is the store's own unlock, which also recomputes the row's delete-at height.
 
 --check-only reports what it would clear and clears nothing. The command can run beside a running
 node. It exits 1 when a transaction it was asked to clear is refused, not found or fails.`
@@ -189,6 +191,12 @@ func runClearStuckFlags(ctx context.Context, logger ulogger.Logger, tSettings *s
 	}
 
 	judge = chainTipJudge{StuckFlagJudge: judge, chain: chain, store: store}
+
+	// Before the first read too: the utxoset store's first read of a transaction picks its partitions
+	// from the store's height, which is 0 until it is given one.
+	if err = setStoreChainTip(ctx, chain, store); err != nil {
+		return err
+	}
 
 	targets, err := clearStuckFlagsTargets(ctx, f, chain, openSubtrees)
 	if err != nil {
