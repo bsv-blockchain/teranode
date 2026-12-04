@@ -106,6 +106,15 @@ func TestSupersedeStoreRequests_EveryRequestSiteIsStamped(t *testing.T) {
 
 			go func() { _ = stp.storeAndAnnounceChainedSubtrees(t.Context(), "test", 1, false, 0) }()
 		}},
+		{"processCompleteSubtree", true, func(t *testing.T, stp *SubtreeProcessor) {
+			stp.announcementTicker.Stop() // the full subtree is the only request
+
+			st, err := stp.newSubtree(4)
+			require.NoError(t, err)
+			stp.currentSubtree.Store(st)
+
+			addTxs(t, stp, 4)
+		}},
 		{"parallelBuildRemainderSubtrees", false, func(t *testing.T, stp *SubtreeProcessor) {
 			kept := make([]subtreepkg.Node, 2*stp.currentSubtree.Load().Size())
 			for i := range kept {
