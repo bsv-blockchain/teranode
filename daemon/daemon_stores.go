@@ -212,7 +212,13 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 
 		client, err = blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
 	} else {
-		client, err = d.GetBlockchainClient(readCtx, logger, appSettings, "lane-strict")
+		// A client of its own, closed once it has answered rather than retained until shutdown.
+		// Its connect gives up after one attempt and blockchain_maxRetries retries, which can be
+		// before the wait.
+		client, err = newLaneStrictClient(readCtx, logger, appSettings)
+		if err == nil {
+			defer closeLaneStrictClient(logger, client)
+		}
 	}
 
 	if err != nil {
@@ -220,6 +226,24 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 	}
 
 	return client.LaneConversionFinished(readCtx)
+}
+
+// newLaneStrictClient connects the one-shot blockchain client laneConversionFinished asks. A var so
+// a test can see the client closed.
+var newLaneStrictClient = func(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (blockchain.ClientI, error) {
+	return blockchain.NewClient(ctx, logger, appSettings, "lane-strict")
+}
+
+// closeLaneStrictClient closes the one-shot client, which also ends its subscription.
+func closeLaneStrictClient(logger ulogger.Logger, client blockchain.ClientI) {
+	closer, ok := client.(interface{ Close() error })
+	if !ok {
+		return
+	}
+
+	if err := closer.Close(); err != nil {
+		logger.Warnf("[lane] could not close the blockchain client that read whether the historical lane conversion has finished: %v", err)
+	}
 }
 
 // decideLaneStrict records on appSettings, before any service reads it, whether this process's lane
