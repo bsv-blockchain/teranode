@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -387,9 +388,19 @@ func TestRefusedSpendParents(t *testing.T) {
 }
 
 // warnCounter is the logger RefusedSpendCheck.Check reports a failed check to.
-type warnCounter struct{ warnings int }
+type warnCounter struct {
+	warnings int
+	errors   int
+	// lastError is the last Errorf line, formatted.
+	lastError string
+}
 
 func (w *warnCounter) Warnf(string, ...interface{}) { w.warnings++ }
+
+func (w *warnCounter) Errorf(format string, args ...interface{}) {
+	w.errors++
+	w.lastError = fmt.Sprintf(format, args...)
+}
 
 // TestRefusedSpendCheck pins what a refused spend's check does at each utxostore_laneMigration step:
 // nothing is read at off, shadow and rows read and count would_clear without writing, and only
@@ -450,7 +461,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "shadow, a parent with nothing stuck: read, no retry", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1},
-		{name: "lanes, a clear that panics: no retry, the panic logged and counted, the claim released", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), beforeClear: func() { panic("store fault") }}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 2, wantPanics: 1},
+		{name: "lanes, a clear that panics: no retry, the panic logged with its stack and counted, the claim released", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), beforeClear: func() { panic("store fault") }}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1, wantPanics: 1},
 	}
 
 	for _, tc := range cases {
@@ -526,6 +537,12 @@ func TestRefusedSpendCheck(t *testing.T) {
 			require.Equal(t, tc.wantWarnings, logger.warnings)
 			require.InDelta(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear)-wouldClearBefore, 0)
 			require.InDelta(t, tc.wantPanics, testutil.ToFloat64(panics)-panicsBefore, 0, "panics counted")
+			require.Equal(t, int(tc.wantPanics), logger.errors, "a panic is logged once at Error level")
+
+			if tc.wantPanics > 0 {
+				require.Contains(t, logger.lastError, "store fault", "the panic value is logged")
+				require.Contains(t, logger.lastError, "goroutine ", "the stack is logged")
+			}
 
 			if tc.store != nil {
 				require.Equal(t, tc.wantReads, tc.store.reads, "check-only reads")

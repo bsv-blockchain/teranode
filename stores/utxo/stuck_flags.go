@@ -594,8 +594,8 @@ func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warn
 			continue
 		}
 
-		// Only a claim needs releasing, and the window allows one claim of a parent at a time, so a
-		// check holds at most one release, however many callers join it.
+		// Only a claim needs releasing, and a window allows one claim of a parent at a time, so each
+		// window joined to a shared check adds one release, and all of them run when the check ends.
 		var release func()
 		if c.Recent != nil {
 			release = func() { c.Recent.release(parent) }
