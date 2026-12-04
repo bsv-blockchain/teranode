@@ -171,7 +171,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "pruner",
 			Name:      "blob_deletion_not_found_total",
-			Help:      "Total blob deletions dropped because their file was not on disk, counted once per deletion. A sustained high rate may indicate a volume mount misconfiguration.",
+			Help:      "Total blob deletions the pruner dropped because their file was not on disk. A sustained high rate may indicate a volume mount misconfiguration.",
 		},
 		[]string{"store_id"},
 	)
