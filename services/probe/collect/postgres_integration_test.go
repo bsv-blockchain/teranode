@@ -291,7 +291,7 @@ func TestReadLatencyIsIntervalMeanWithExtension(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	container, err := tcpostgres.Run(ctx, "docker.io/postgres:16-alpine",
+	container, err := tcpostgres.Run(ctx, "postgres:16-alpine",
 		tcpostgres.WithDatabase("stmts"),
 		tcpostgres.WithUsername("postgres"),
 		tcpostgres.WithPassword("password"),

@@ -48,15 +48,23 @@ var laneBitmapReadTimeout = 5 * time.Second
 // block's transactions stored without a record, as catch-up stores one it skipped as unspendable,
 // which the member count leaves out.
 func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) ([]lane.MapRow, error) {
+	rows, err := u.laneBlockRows(ctx, block, blockID, withoutRecord)
+
+	return rows.Rows, err
+}
+
+// laneBlockRows is laneRows returning the rows with what was measured building them, the positions
+// they hold per lane included, which the membership check compares with the block's members.
+func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) (lane.BlockRows, error) {
 	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
-		return nil, nil
+		return lane.BlockRows{}, nil
 	}
 
 	start := time.Now()
 
 	bitmaps, err := u.subtreeLaneBitmaps(ctx, block)
 	if err != nil {
-		return nil, err
+		return lane.BlockRows{}, err
 	}
 
 	var coinbaseMembers uint64
@@ -72,7 +80,7 @@ func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, bloc
 	if err != nil {
 		lane.CountRowInsertFailure(lane.BlockPeer)
 
-		return nil, errors.NewProcessingError("[laneRows][%s] building the block's lane map rows", block.Hash().String(), err)
+		return lane.BlockRows{}, errors.NewProcessingError("[laneRows][%s] building the block's lane map rows", block.Hash().String(), err)
 	}
 
 	lane.ObserveGate(lane.BlockPeer, lane.GateStageBuild, time.Since(start))
@@ -82,7 +90,7 @@ func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, bloc
 	// gate returns this error instead, once every member has a position.
 	_ = u.checkLaneRowCount(block, rows.Members, withoutRecord, coinbaseMembers)
 
-	return rows.Rows, nil
+	return rows, nil
 }
 
 // subtreeLaneBitmaps reads the lane bitmaps file of each of block's subtrees, writing a missing or
