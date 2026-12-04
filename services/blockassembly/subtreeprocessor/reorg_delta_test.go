@@ -284,14 +284,17 @@ func TestReorgDelta_UnreadableSubtreeFails(t *testing.T) {
 		})
 	}
 
-	t.Run("cancelled context", func(t *testing.T) {
-		cancelled, cancel := context.WithCancel(ctx)
-		cancel()
+	// with no lost subtree no read sees the context, so the walk over the winners must
+	for name, lost := range map[string][]*model.Block{"cancelled context": d.lost, "cancelled context, no lost subtree": nil} {
+		t.Run(name, func(t *testing.T) {
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
 
-		got, err := stp.computeReorgDelta(cancelled, d.lost, winners, 4)
-		require.ErrorIs(t, err, context.Canceled)
-		require.Nil(t, got)
-	})
+			got, err := stp.computeReorgDelta(cancelled, lost, winners, 4)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, got)
+		})
+	}
 }
 
 // TestReorgDelta_FallsBackToSubtreeToCheck pins the read order of CreateTransactionMap: a

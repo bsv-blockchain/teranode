@@ -176,5 +176,10 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 		delta.D2 = append(delta.D2, p...)
 	}
 
+	// the walk does not check ctx, and with no lost subtree no read did either
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	return delta, nil
 }
