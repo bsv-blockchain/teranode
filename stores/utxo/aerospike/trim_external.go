@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -22,7 +23,7 @@ import (
 // (.outputs) rather than in full (.tx): utxostore_trimExternalBelowCheckpoint is on and the create
 // carries a block at or below the highest hardcoded checkpoint, where nothing can be un-mined.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
-	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || len(bItem.blockIDs) == 0 || bItem.conflicting {
+	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || len(bItem.blockIDs) == 0 || bItem.conflicting || catchupCheckpointOverridden(s.settings) {
 		return false
 	}
 
@@ -39,6 +40,13 @@ func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 	}
 
 	return true
+}
+
+// catchupCheckpointOverridden reports whether catch-up may prove headers against a configured
+// checkpoint instead of the hardcoded ones, in which case a height at or below the hardcoded
+// checkpoint does not prove the block is on the checkpointed chain, and nothing is trimmed.
+func catchupCheckpointOverridden(tSettings *settings.Settings) bool {
+	return tSettings.BlockValidation.CatchupCheckpointHash != "" || tSettings.BlockValidation.CatchupCheckpointHeight != 0
 }
 
 // externalTxBlob returns the bytes and file type the external store keeps for a large
@@ -65,7 +73,7 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 	}
 
 	blob := wrapper.Bytes()
-	if len(blob) >= bItem.tx.Size() || !outputsFileReadable(&wrapper, maxExternalOutputCount(s.settings)) {
+	if len(blob) >= bItem.tx.Size() || !outputsFileReadable(&wrapper, s.trimOutputBound()) {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
 	}
 
@@ -87,6 +95,20 @@ const (
 	TrimExternalCreating        TrimExternalOutcome = "creating"
 	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
 	TrimExternalBeyondReadBound TrimExternalOutcome = "beyond-read-bound"
+	TrimExternalWritten         TrimExternalOutcome = "written"
+	TrimExternalOverridden      TrimExternalOutcome = "checkpoint-override"
+)
+
+// TrimExternalMode says how far TrimExternalTx goes.
+type TrimExternalMode int
+
+const (
+	// TrimExternalCheck checks the record and the files and writes nothing.
+	TrimExternalCheck TrimExternalMode = iota
+	// TrimExternalWrite writes .outputs and reads it back, and keeps .tx.
+	TrimExternalWrite
+	// TrimExternalFinish does what TrimExternalWrite does, then deletes .tx.
+	TrimExternalFinish
 )
 
 var trimExternalBins = []string{
@@ -101,11 +123,11 @@ var trimExternalBins = []string{
 // files written before that setting was on, and it is meant to run with the node stopped.
 //
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
-// that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
-// outputs file is written and read back before .tx is deleted, so a crash at any step leaves a
-// file every reader takes. It refuses to delete .tx when the external store does not sync a
-// written file to disk (fsyncMode data or none). With dryRun it checks everything and writes nothing.
-func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
+// that hash must equal the one computed from the re-hashed .tx, or nothing is written. Write
+// leaves both files. Finish deletes .tx after reading .outputs back, so call it only once the
+// .outputs file is on disk: a successful write is not proof of that, because the file store
+// only logs a failed directory sync. trim-external-txs syncs the filesystem between the two.
+func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode TrimExternalMode) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
 		return "", errors.NewProcessingError("[TrimExternalTx][%s] could not build the record key", txHash.String(), keyErr)
@@ -122,6 +144,10 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 
 	if outcome, skip := trimExternalSkip(rec.Bins, model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)); skip {
 		return outcome, nil
+	}
+
+	if catchupCheckpointOverridden(s.settings) {
+		return TrimExternalOverridden, nil
 	}
 
 	txExists, err := s.externalStore.Exists(ctx, txHash[:], fileformat.FileTypeTx)
@@ -169,16 +195,12 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return TrimExternalNoSaving, nil
 	}
 
-	if !outputsFileReadable(wrapper, maxExternalOutputCount(s.settings)) {
+	if !outputsFileReadable(wrapper, s.trimOutputBound()) {
 		return TrimExternalBeyondReadBound, nil
 	}
 
-	if dryRun {
+	if mode == TrimExternalCheck {
 		return TrimExternalWouldTrim, nil
-	}
-
-	if !s.externalPublishDurable {
-		return "", errors.NewConfigurationError("[TrimExternalTx][%s] the external store does not sync written files (fsyncMode data or none), so a crash could lose .outputs after .tx is deleted; .tx kept", txHash.String())
 	}
 
 	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
@@ -196,11 +218,25 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
 	}
 
+	if mode == TrimExternalWrite {
+		return TrimExternalWritten, nil
+	}
+
 	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not delete the .tx file", txHash.String(), err)
 	}
 
 	return TrimExternalTrimmed, nil
+}
+
+// trimOutputBound is the output index from which readExternalTransaction refuses an outputs
+// file. A test may lower it to reach the guard without a 16-million-output transaction.
+func (s *Store) trimOutputBound() uint64 {
+	if s.trimOutputBoundForTest > 0 {
+		return s.trimOutputBoundForTest
+	}
+
+	return maxExternalOutputCount(s.settings)
 }
 
 // outputsFileReadable reports whether readExternalTransaction will rebuild an outputs file

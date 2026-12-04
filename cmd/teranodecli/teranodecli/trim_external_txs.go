@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/cmd/seeder"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -31,9 +32,10 @@ creates. On mainnet most of a .tx file is OP_FALSE OP_RETURN data that no spend 
 For each file the command reads the transaction's record and skips it unless the record is
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
 re-hashes the .tx file against its txid and checks every kept output against the utxo hash the
-record holds for it. Only then does it write the .outputs file, read it back and delete the .tx
-file. A file that fails a check is left as it is and counted as an error. A file whose spendable
-outputs are not smaller than the transaction is left as it is and counted as no-saving.
+record holds for it. Only then does it write the .outputs file and read it back. After each batch of
+files it syncs the filesystem to disk, then checks each file again and deletes its .tx file. A file
+that fails a check is left as it is and counted as an error. A file whose .outputs file would not
+be smaller than the transaction is left as it is and counted as no-saving.
 
 Afterwards a request for the full transaction answers that it is not retained, as for a record
 seeded from a UTXO snapshot. Files are taken largest first, so a full disk gains space quickly.
@@ -69,8 +71,11 @@ type externalTxFile struct {
 
 // externalTxTrimmer is the store call the command makes for each file.
 type externalTxTrimmer interface {
-	TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (aerospike.TrimExternalOutcome, error)
+	TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode aerospike.TrimExternalMode) (aerospike.TrimExternalOutcome, error)
 }
+
+// trimExternalBatchFiles is how many files are written before each filesystem sync.
+const trimExternalBatchFiles = 1000
 
 func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings, f *trimExternalTxsFlags, out io.Writer) func(args []string) error {
 	return func(_ []string) error {
@@ -102,7 +107,9 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			return errors.NewStorageError("could not open the aerospike utxo store", err)
 		}
 
-		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, out)
+		syncDisk := func() error { return seeder.SyncFilesystem(dir) }
+
+		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, syncDisk, out)
 	}
 }
 
@@ -172,57 +179,80 @@ func listExternalTxFiles(dir string) ([]externalTxFile, error) {
 }
 
 // trimExternalTxs runs TrimExternalTx over files with the given number of workers, prints a line
-// per error and a summary, and fails if any file failed.
-func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, dryRun bool, limit, workers int, out io.Writer) error {
+// per error and a summary, and fails if any file failed. Files go in batches: each batch is
+// written with .tx kept, the filesystem is synced, and only then are the .tx files deleted.
+func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, dryRun bool, limit, workers int, syncDisk func() error, out io.Writer) error {
 	if limit > 0 && limit < len(files) {
 		files = files[:limit]
 	}
 
-	if workers < 1 {
-		workers = 1
+	run := &trimExternalRun{trimmer: trimmer, workers: max(workers, 1), total: len(files), out: out, counts: map[aerospike.TrimExternalOutcome]int{}}
+
+	firstPass := aerospike.TrimExternalWrite
+	if dryRun {
+		firstPass = aerospike.TrimExternalCheck
 	}
 
-	var (
-		mu       sync.Mutex
-		counts   = map[aerospike.TrimExternalOutcome]int{}
-		bytes    int64
-		failures int
-		done     int
-	)
+	for start := 0; start < len(files) && ctx.Err() == nil; start += trimExternalBatchFiles {
+		batch := files[start:min(start+trimExternalBatchFiles, len(files))]
+
+		written := run.pass(ctx, batch, firstPass, true)
+		if len(written) == 0 {
+			continue
+		}
+
+		if err := syncDisk(); err != nil {
+			run.summary()
+			return errors.NewStorageError("could not sync the external store to disk; %d written .outputs files keep their .tx", len(written), err)
+		}
+
+		run.pass(ctx, written, aerospike.TrimExternalFinish, false)
+	}
+
+	run.summary()
+
+	if err := ctx.Err(); err != nil {
+		return errors.NewProcessingError("stopped after %d of %d files", run.done, len(files), err)
+	}
+
+	if run.failures > 0 {
+		return errors.NewProcessingError("%d of %d files failed and were left as .tx", run.failures, len(files))
+	}
+
+	return nil
+}
+
+// trimExternalRun holds the counts of one trim-external-txs run.
+type trimExternalRun struct {
+	trimmer  externalTxTrimmer
+	workers  int
+	total    int
+	out      io.Writer
+	mu       sync.Mutex
+	counts   map[aerospike.TrimExternalOutcome]int
+	bytes    int64
+	failures int
+	done     int
+}
+
+// pass runs one mode over files and returns the files it wrote, whose .tx still has to go. The
+// first pass over a file counts it as done.
+func (r *trimExternalRun) pass(ctx context.Context, files []externalTxFile, mode aerospike.TrimExternalMode, first bool) []externalTxFile {
+	var written []externalTxFile
 
 	jobs := make(chan externalTxFile)
 
 	var wg sync.WaitGroup
 
-	for i := 0; i < workers; i++ {
+	for i := 0; i < r.workers; i++ {
 		wg.Add(1)
 
 		go func() {
 			defer wg.Done()
 
 			for file := range jobs {
-				outcome, err := trimmer.TrimExternalTx(ctx, &file.hash, dryRun)
-
-				mu.Lock()
-
-				done++
-
-				if err != nil {
-					failures++
-					_, _ = fmt.Fprintf(out, "error %s: %v\n", file.hash.String(), err)
-				} else {
-					counts[outcome]++
-
-					if outcome == aerospike.TrimExternalTrimmed || outcome == aerospike.TrimExternalWouldTrim {
-						bytes += file.size
-					}
-				}
-
-				if done%10000 == 0 {
-					_, _ = fmt.Fprintf(out, "%d of %d files, %d errors\n", done, len(files), failures)
-				}
-
-				mu.Unlock()
+				outcome, err := r.trimmer.TrimExternalTx(ctx, &file.hash, mode)
+				r.record(file, outcome, err, first, &written)
 			}
 		}()
 	}
@@ -239,26 +269,49 @@ feed:
 	close(jobs)
 	wg.Wait()
 
-	outcomes := make([]string, 0, len(counts))
-	for outcome := range counts {
+	return written
+}
+
+// record counts one file's outcome.
+func (r *trimExternalRun) record(file externalTxFile, outcome aerospike.TrimExternalOutcome, err error, first bool, written *[]externalTxFile) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if first {
+		r.done++
+
+		if r.done%10000 == 0 {
+			_, _ = fmt.Fprintf(r.out, "%d of %d files, %d errors\n", r.done, r.total, r.failures)
+		}
+	}
+
+	switch {
+	case err != nil:
+		r.failures++
+		_, _ = fmt.Fprintf(r.out, "error %s: %v\n", file.hash.String(), err)
+	case outcome == aerospike.TrimExternalWritten:
+		*written = append(*written, file)
+	default:
+		r.counts[outcome]++
+
+		if outcome == aerospike.TrimExternalTrimmed || outcome == aerospike.TrimExternalWouldTrim {
+			r.bytes += file.size
+		}
+	}
+}
+
+// summary prints the count of each outcome, the bytes converted and the errors.
+func (r *trimExternalRun) summary() {
+	outcomes := make([]string, 0, len(r.counts))
+	for outcome := range r.counts {
 		outcomes = append(outcomes, string(outcome))
 	}
 
 	sort.Strings(outcomes)
 
 	for _, outcome := range outcomes {
-		_, _ = fmt.Fprintf(out, "%s: %d\n", outcome, counts[aerospike.TrimExternalOutcome(outcome)])
+		_, _ = fmt.Fprintf(r.out, "%s: %d\n", outcome, r.counts[aerospike.TrimExternalOutcome(outcome)])
 	}
 
-	_, _ = fmt.Fprintf(out, ".tx bytes converted: %d, errors: %d\n", bytes, failures)
-
-	if err := ctx.Err(); err != nil {
-		return errors.NewProcessingError("stopped after %d of %d files", done, len(files), err)
-	}
-
-	if failures > 0 {
-		return errors.NewProcessingError("%d of %d files failed and were left as .tx", failures, len(files))
-	}
-
-	return nil
+	_, _ = fmt.Fprintf(r.out, ".tx bytes converted: %d, errors: %d\n", r.bytes, r.failures)
 }

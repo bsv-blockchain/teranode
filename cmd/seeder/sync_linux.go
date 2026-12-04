@@ -7,9 +7,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// syncFilesystem flushes the filesystem containing path to stable storage with
+// SyncFilesystem flushes the filesystem containing path to stable storage with
 // syncfs(2), which (unlike sync(2)) reports writeback errors (Linux 5.8+).
-func syncFilesystem(path string) error {
+func SyncFilesystem(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return errors.NewStorageError("failed to open %s for syncfs", path, err)

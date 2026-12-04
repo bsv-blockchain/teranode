@@ -2,7 +2,6 @@ package aerospike
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -12,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -29,7 +29,7 @@ const (
 
 // newTrimTestStore is a store on the shared server whose network has one checkpoint at
 // trimTestCheckpoint, with utxostore_trimExternalBelowCheckpoint set to trimAtCreate.
-func newTrimTestStore(t *testing.T, trimAtCreate bool, externalQuery ...string) *Store {
+func newTrimTestStore(t *testing.T, trimAtCreate bool, adjust ...func(*settings.Settings)) *Store {
 	t.Helper()
 
 	// Set before New: the store starts goroutines that read its settings.
@@ -40,8 +40,12 @@ func newTrimTestStore(t *testing.T, trimAtCreate bool, externalQuery ...string) 
 	tSettings.ChainCfgParams = &params
 	tSettings.UtxoStore.TrimExternalBelowCheckpoint = trimAtCreate
 
+	for _, apply := range adjust {
+		apply(tSettings)
+	}
+
 	// A directory of its own: lock times restart with each test process, so txids repeat across runs.
-	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+strings.Join(externalQuery, "")+"&block_retention=100")
+	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+"&block_retention=100")
 
 	return store
 }
@@ -190,6 +194,19 @@ func createMined(t *testing.T, store *Store, outputs []trimOutput, height uint32
 
 // TestTrimExternalAtCreate pins which large creates keep only spendable outputs (the setting on,
 // a block attached, at or below the highest checkpoint) and what they keep.
+// trimGuardCases are stores on which neither create nor the converter trims a transaction whose
+// data output is first and payment second, mined below the checkpoint.
+var trimGuardCases = []struct {
+	name    string
+	adjust  []func(*settings.Settings)
+	bound   uint64
+	outcome TrimExternalOutcome
+}{
+	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHash = "00" }}, 0, TrimExternalOverridden},
+	{"catch-up checkpoint override height set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 5 }}, 0, TrimExternalOverridden},
+	{"a kept output index at the reader bound", nil, 1, TrimExternalBeyondReadBound},
+}
+
 func TestTrimExternalAtCreate(t *testing.T) {
 	t.Parallel()
 
@@ -235,6 +252,16 @@ func TestTrimExternalAtCreate(t *testing.T) {
 		})
 	}
 
+	for _, tc := range trimGuardCases {
+		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
+			store := newTrimTestStore(t, true, tc.adjust...)
+			store.trimOutputBoundForTest = tc.bound
+			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
+
+			requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+		})
+	}
+
 	t.Run("keeps .tx: the spendable outputs are not smaller", func(t *testing.T) {
 		store := newTrimTestStore(t, true)
 		tx := createMined(t, store, []trimOutput{bigSpendable, payOutput}, 500)
@@ -274,36 +301,41 @@ func TestTrimExternalTx(t *testing.T) {
 			hash := tx.TxIDChainHash()
 			requireExternalFiles(t, store, hash, true, false)
 
-			outcome, err := store.TrimExternalTx(ctx, hash, true)
+			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalCheck)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalWouldTrim, outcome)
 			requireExternalFiles(t, store, hash, true, false)
 
-			outcome, err = store.TrimExternalTx(ctx, hash, false)
+			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalWrite)
+			require.NoError(t, err)
+			require.Equal(t, TrimExternalWritten, outcome)
+			requireExternalFiles(t, store, hash, true, true)
+
+			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalTrimmed, outcome)
 			requireExternalFiles(t, store, hash, false, true)
 			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
 
-			outcome, err = store.TrimExternalTx(ctx, hash, false)
+			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalAlreadyTrimmed, outcome)
 		})
 	}
 
-	t.Run("keeps .tx when the external store does not sync written files", func(t *testing.T) {
-		store := newTrimTestStore(t, false, "%3FfsyncMode%3Ddata")
-		tx := createMined(t, store, trimLayouts[0].outputs, 500)
-		hash := tx.TxIDChainHash()
+	for _, tc := range trimGuardCases {
+		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
+			store := newTrimTestStore(t, false, tc.adjust...)
+			store.trimOutputBoundForTest = tc.bound
+			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
+			hash := tx.TxIDChainHash()
 
-		outcome, err := store.TrimExternalTx(ctx, hash, true)
-		require.NoError(t, err)
-		require.Equal(t, TrimExternalWouldTrim, outcome)
-
-		_, err = store.TrimExternalTx(ctx, hash, false)
-		require.Error(t, err)
-		requireExternalFiles(t, store, hash, true, false)
-	})
+			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, outcome)
+			requireExternalFiles(t, store, hash, true, false)
+		})
+	}
 
 	t.Run("keeps .tx when an output does not match the record", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
@@ -322,7 +354,7 @@ func TestTrimExternalTx(t *testing.T) {
 		slots[1] = wrong
 		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.Utxos.String(): slots}))
 
-		_, err := store.TrimExternalTx(ctx, hash, false)
+		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 		require.Error(t, err)
 		requireExternalFiles(t, store, hash, true, false)
 	})
@@ -332,7 +364,7 @@ func TestTrimExternalTx(t *testing.T) {
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
 		hash := tx.TxIDChainHash()
 
-		outcome, err := store.TrimExternalTx(ctx, hash, false)
+		outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 		require.NoError(t, err)
 		require.Equal(t, TrimExternalTrimmed, outcome)
 
@@ -340,7 +372,7 @@ func TestTrimExternalTx(t *testing.T) {
 		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeTx, tx.ExtendedBytes()))
 		requireExternalFiles(t, store, hash, true, true)
 
-		outcome, err = store.TrimExternalTx(ctx, hash, false)
+		outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 		require.NoError(t, err)
 		require.Equal(t, TrimExternalTrimmed, outcome)
 		requireExternalFiles(t, store, hash, false, true)
@@ -354,7 +386,7 @@ func TestTrimExternalTx(t *testing.T) {
 
 		require.NoError(t, store.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx))
 
-		_, err := store.TrimExternalTx(ctx, hash, false)
+		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 		require.Error(t, err)
 	})
 
@@ -365,7 +397,7 @@ func TestTrimExternalTx(t *testing.T) {
 
 		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeOutputs, []byte("not these outputs")))
 
-		_, err := store.TrimExternalTx(ctx, hash, false)
+		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 		require.Error(t, err)
 		requireExternalFiles(t, store, hash, true, true)
 	})
@@ -398,7 +430,7 @@ func TestTrimExternalTx(t *testing.T) {
 			store := newTrimTestStore(t, false)
 			hash := tc.create(t, store)
 
-			outcome, err := store.TrimExternalTx(ctx, hash, false)
+			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
 			require.NoError(t, err)
 			require.Equal(t, tc.outcome, outcome)
 		})
