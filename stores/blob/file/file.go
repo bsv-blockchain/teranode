@@ -680,6 +680,8 @@ func newStore(logger ulogger.Logger, storeURL *url.URL, opts ...options.StoreOpt
 		}()
 	}
 
+	fileStore.sweepStaleTempFilesOnce()
+
 	return fileStore, nil
 }
 

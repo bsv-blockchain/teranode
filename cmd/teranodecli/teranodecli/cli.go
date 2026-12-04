@@ -73,15 +73,17 @@ var commandHelp = map[string]string{
 	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
 	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to outputs-only files, dropping data outputs nothing can spend (node must be stopped; see --help)",
+	clearStuckFlagsCommand:    "Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)",
 }
 
 // commandLongHelp is printed by <command> --help above the flags, for a command whose
 // one-line description in commandHelp is not enough to use it safely.
 var commandLongHelp = map[string]string{
-	"audit-mined-set":     minedSetAuditLongHelp,
-	"prepare-lane-schema": laneSchemaLongHelp,
-	"free-spent-output":   freeSpentOutputLongHelp,
-	"trim-external-txs":   trimExternalTxsLongHelp,
+	"audit-mined-set":      minedSetAuditLongHelp,
+	"prepare-lane-schema":  laneSchemaLongHelp,
+	"free-spent-output":    freeSpentOutputLongHelp,
+	"trim-external-txs":    trimExternalTxsLongHelp,
+	clearStuckFlagsCommand: clearStuckFlagsLongHelp,
 }
 
 var dangerousCommands = map[string]bool{}
@@ -520,6 +522,8 @@ func Start(args []string, version, commit string) {
 		cmd.Execute = freeSpentOutputExecute(logger, tSettings, registerFreeSpentOutputFlags(cmd.FlagSet), os.Stdout)
 	case "trim-external-txs":
 		cmd.Execute = trimExternalTxsExecute(logger, tSettings, registerTrimExternalTxsFlags(cmd.FlagSet), os.Stdout)
+	case clearStuckFlagsCommand:
+		cmd.Execute = clearStuckFlagsExecute(logger, tSettings, registerClearStuckFlagsFlags(cmd.FlagSet), os.Stdout)
 	case "validate-utxo-set":
 		verbose := cmd.FlagSet.Bool("verbose", false, "verbose output showing individual UTXOs")
 

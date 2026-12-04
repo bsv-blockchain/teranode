@@ -1450,6 +1450,47 @@ func Test_txMetaCache_GetMetaAtShadowCachesNoEntryWithoutAPosition(t *testing.T)
 	}
 }
 
+// The validator and block validation hold the UTXO store wrapped in the cache, so the stuck-flag
+// clear reaches the store through it, and a wrapped store without the clear is an error.
+func TestTxMetaCacheClearsStuckFlagsThroughTheStore(t *testing.T) {
+	ctx := context.Background()
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///stuck_flags")
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), utxoStoreURL)
+	require.NoError(t, err)
+
+	c, err := NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, utxoStore, Unallocated)
+	require.NoError(t, err)
+
+	stuckCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	tests.StuckLockedFlag(t, stuckCtx, c)
+
+	cacheClearer, ok := c.(utxo.StuckFlagClearer)
+	require.True(t, ok)
+
+	_, err = cacheClearer.ReadStuckFlags(ctx, chainhash.Hash{0xee})
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "the wrapped store's error is passed on")
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	c, err = NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, ns, Unallocated)
+	require.NoError(t, err)
+
+	clearer, ok := c.(utxo.StuckFlagClearer)
+	require.True(t, ok)
+
+	_, err = clearer.ReadStuckFlags(ctx, chainhash.Hash{})
+	require.ErrorContains(t, err, "cannot clear stuck flags")
+
+	_, _, err = clearer.ClearStuckFlags(ctx, chainhash.Hash{}, nil)
+	require.ErrorContains(t, err, "cannot clear stuck flags")
+}
+
 // laneInputModes are the lane migration steps and whether each refuses input without a position.
 var laneInputModes = []struct {
 	name      string
@@ -1633,6 +1674,25 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 			}
 		}
 	}
+
+	// Plain MetaBytes are counted as a missing own position, and a value that does not check out at
+	// all as malformed.
+	t.Run("refusals counted by reason", func(t *testing.T) {
+		c := newLaneInputCache(t, Unallocated, settings.LaneMigrationShadow, true)
+
+		plainHash, plain := laneInputMeta(1, lane.None)
+		plainBytes, err := plain.MetaBytes()
+		require.NoError(t, err)
+
+		badHash := mixedKey(2)
+
+		ownMissing := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing)
+		malformed := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed)
+
+		require.Error(t, c.SetCacheMulti([][]byte{plainHash[:], badHash[:]}, [][]byte{plainBytes, {1, 2, 3}}))
+		require.InDelta(t, ownMissing+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing), 0)
+		require.InDelta(t, malformed+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed), 0)
+	})
 }
 
 // Under strict lane input a present entry without an own position, or one that does not decode, is
@@ -1797,6 +1857,58 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Under strict lane input one batched read evicts and counts every bad entry it meets and returns one
+// error after the whole batch, so a single retry reads them all from the store; good entries in the
+// same batch are still returned.
+func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoWalksTheWholeBatch(t *testing.T) {
+	ctx := context.Background()
+
+	for _, bucket := range []BucketType{Unallocated, Lockfree} {
+		t.Run(fmt.Sprintf("%d", bucket), func(t *testing.T) {
+			// Built non-strict so the bad entries get in, then switched.
+			c := newLaneInputCache(t, bucket, settings.LaneMigrationShadow, false)
+
+			plainHash, plain := laneInputMeta(1, lane.None)
+			firstHash, first := laneInputMeta(2, lane.Pack(2, 7))
+			badHash := mixedKey(3)
+			secondHash, second := laneInputMeta(4, lane.Pack(2, 8))
+
+			require.NoError(t, c.SetCache(&plainHash, plain))
+			require.NoError(t, c.SetCache(&firstHash, first))
+			require.NoError(t, c.cache.SetFromBytes(badHash[:], []byte{1, 2, 3}))
+			require.NoError(t, c.SetCache(&secondHash, second))
+
+			c.laneStrict = true
+
+			hashes := []chainhash.Hash{plainHash, firstHash, badHash, secondHash}
+			out := make([]CachedMeta, len(hashes))
+			// Reused slices: a refused entry must read as not found whatever the slot held.
+			found := []bool{true, true, true, true}
+			hitsBefore := c.metrics.hits.Load()
+
+			ownMissing := lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing)
+			malformed := lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed)
+
+			hits, err := c.GetMetaCachedInto(ctx, hashes, nil, out, found)
+			require.ErrorContains(t, err, "refused 2 of 4 present entries")
+			require.ErrorContains(t, err, plainHash.String(), "the error carries the first refusal")
+			require.NotContains(t, err.Error(), "does not decode", "not the last one")
+			require.Equal(t, hitsBefore, c.metrics.hits.Load(), "a refused batch counts no hits: its retry reads them")
+			require.Equal(t, 2, hits)
+			require.Equal(t, []bool{false, true, false, true}, found)
+			require.Equal(t, second.LanePosition, out[3].LanePosition, "an entry after a bad one is still read")
+			require.InDelta(t, ownMissing+1, lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing), 0)
+			require.InDelta(t, malformed+1, lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed), 0)
+
+			// Both bad entries were evicted by the one call, so the retry finds only misses and hits.
+			hits, err = c.GetMetaCachedInto(ctx, hashes, nil, out, found)
+			require.NoError(t, err)
+			require.Equal(t, 2, hits)
+			require.Equal(t, []bool{false, true, false, true}, found)
+		})
 	}
 }
 

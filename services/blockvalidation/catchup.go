@@ -3055,10 +3055,20 @@ func (u *Server) runQuickValidation(ctx context.Context, block *model.Block, cat
 type subtreeFreshness struct {
 	mu   sync.Mutex
 	data map[chainhash.Hash]map[fileformat.FileType]struct{}
+
+	// skipStoredBlock is set by catch-up: a subtree data body is not written when its block was
+	// stored by another path while the body was being fetched. Revalidation leaves it unset, because
+	// it fetches the files of a block that is already stored.
+	skipStoredBlock bool
 }
 
 func newSubtreeFreshness() *subtreeFreshness {
 	return &subtreeFreshness{data: make(map[chainhash.Hash]map[fileformat.FileType]struct{})}
+}
+
+// skipsStoredBlock reports whether this attempt skips writing the body of a block stored meanwhile.
+func (f *subtreeFreshness) skipsStoredBlock() bool {
+	return f != nil && f.skipStoredBlock
 }
 
 // markFresh records that this attempt itself just wrote (hash, fileType). Nil-safe: a nil tracker

@@ -22,7 +22,7 @@ env:
 jobs:
   smoketest:
     name: smoketest (shard ${{ matrix.shard }})
-    runs-on: teranode-runner-8-core
+    runs-on: bsva-aws-x64-8
     strategy:
       fail-fast: false
       matrix:
@@ -70,7 +70,7 @@ jobs:
     name: prunertest
     # arm64: TestPruner/TestBlobDeletion use aerospike (8.1, arm64) but no
     # SV-node, so this moves to arm unlike smoketest/legacy-sync/sequential.
-    runs-on: teranode-runner-8-core-arm
+    runs-on: bsva-aws-arm64-8
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -113,7 +113,7 @@ jobs:
 
   legacy-sync:
     name: legacy-sync
-    runs-on: teranode-runner-8-core
+    runs-on: bsva-aws-x64-8
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -161,7 +161,7 @@ jobs:
     name: chainintegrity
     # arm64: no SV-node; images all arm64-capable (teranode multi-arch,
     # aerospike-server:8.1 arm64, postgres + redpanda arm64).
-    runs-on: teranode-runner-8-core-arm
+    runs-on: bsva-aws-arm64-8
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -204,7 +204,7 @@ jobs:
 
   sequential:
     name: sequential (shard ${{ matrix.shard }})
-    runs-on: teranode-runner-8-core
+    runs-on: bsva-aws-x64-8
     strategy:
       fail-fast: false
       matrix:
