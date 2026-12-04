@@ -29,7 +29,7 @@ jobs:
   consensus-library-gate:
     name: consensus-library-gate
     # arm64-safe: gobdk ships arm64 libraries; the PR unit tests run there too.
-    runs-on: teranode-runner-8-core-arm
+    runs-on: bsva-aws-arm64-8
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 

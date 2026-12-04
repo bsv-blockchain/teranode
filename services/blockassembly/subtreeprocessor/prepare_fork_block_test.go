@@ -748,15 +748,18 @@ func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
 }
 
 // The child keeps the competitor's set for the first-winner mask only if the memory still fits when
-// the child's set is built: the heap is sampled again after the child's own gate has passed.
+// the child's set is built, with the probe's delta and the mask charged: the heap is sampled again
+// after the child's own gate has passed.
 func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		grows bool // the live heap has grown past the limit by the second sample
+		delta bool // by the second sample, the sets fit and the probe's delta does not
 		kept  bool
 	}{
-		{"the heap grew since the child's own gate", true, false},
-		{"both fit", false, true},
+		{"the heap grew since the child's own gate", true, false, false},
+		{"the probe's delta does not fit beside the sets", false, true, false},
+		{"both fit", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -768,13 +771,14 @@ func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.
 			var (
 				armed   atomic.Bool
 				samples atomic.Int32
+				second  atomic.Uint64
 			)
 
 			old := reorgMemoryStats
 			reorgMemoryStats = func() (uint64, int64) {
 				live := uint64(0)
-				if tc.grows && armed.Load() && samples.Add(1) > 1 {
-					live = limitHashes * fastPathSetBytesPerHash
+				if (tc.grows || tc.delta) && armed.Load() && samples.Add(1) > 1 {
+					live = second.Load()
 				}
 
 				return live, int64(limitHashes * fastPathSetBytesPerHash / 3 * 4)
@@ -787,6 +791,17 @@ func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.
 			waitLostDelta(t, competitor.lost)
 			require.True(t, competitor.lost.ready())
 
+			second.Store(limitHashes * fastPathSetBytesPerHash)
+			if tc.delta {
+				// one byte over: the child's set (the competitor's hashes and as many again) beside the
+				// competitor's, the delta's D1 and D2 and the mask, so leaving out any one of them keeps the set
+				childTxCount := 2 * competitor.txCount
+				kept := uint64(cap(competitor.lost.delta.D1))*forkLostNodeBytes + uint64(cap(competitor.lost.delta.D2))*chainhash.HashSize + (childTxCount+63)/64*8
+				require.NotZero(t, len(competitor.lost.delta.D1))
+				require.NotZero(t, len(competitor.lost.delta.D2))
+				second.Store(limitHashes*fastPathSetBytesPerHash - (competitor.txCount+childTxCount)*fastPathSetBytesPerHash - f.stp.TxCount()*fastPathBytesPerPending - kept + 1)
+			}
+
 			armed.Store(true)
 
 			f.stp.PrepareBlock(f2)
@@ -794,6 +809,7 @@ func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.
 
 			child := waitForkDone(t, f.stp, 1)[0]
 			require.NoError(t, child.err)
+			require.Equal(t, 2*competitor.txCount, child.txCount)
 			require.Equal(t, tc.kept, child.firstMask != nil)
 			require.Equal(t, tc.kept, child.lost != nil)
 		})

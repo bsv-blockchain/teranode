@@ -343,10 +343,13 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	e.gateLive = live
 
 	// The competitor's set is kept through this build only to mark its hashes in this one's, for the
-	// lost block's delta, and only if that delta is ready and the room is there.
+	// lost block's delta, and only if that delta is ready and the room is there. The delta and the mask
+	// are charged too: they are kept through the build, and a delta made since the last GC is not in
+	// the live figure.
 	keepFirst := false
 	if parent != nil && e.lost.ready() {
-		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash, parent)
+		kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize + (e.txCount+63)/64*8
+		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash+kept, parent)
 	}
 
 	if parent != nil && !keepFirst {
@@ -462,11 +465,11 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // subtree lists, if it is built and the tip is still the one it was prepared against. A set that
 // is still being built is not used: it runs on a quarter of the cores and the reorg's own build
 // runs on all of them, so its build is cancelled, and ended, instead. The wait for that end has no
-// limit: it lasts until the build's subtree reads end, which the slow path would wait on in the same
-// store, and, once the reads are done, through the freeze of the set, which does not stop on
-// cancellation. Every prepared set is let go, taken or not, and a set for other blocks is ended the
-// same way. The final return value bounds a discarded set's allocation, which can remain in the heap
-// until GC after cancellation.
+// limit. A cancel stops only the work that checks the context: a subtree already opened is still
+// read, checked and inserted, depending on the store, and the set can still be frozen. Every
+// prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
+// reorg can also wait on the build of a set it does not need. The final return value
+// bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
 func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
 	taken, discarded := stp.takePreparedFork(blocks)
 	if taken == nil {
@@ -511,9 +514,8 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 	case <-taken.done:
 	default:
 		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
-		// for, so its partial set is garbage before the rebuild starts and not a second set alive beside
-		// it. Subtree jobs queued before the cancel still call the store, and a freeze under way runs on.
-		// Its partial set may remain allocated until GC, so the reorg gate charges the full set as a bound.
+		// for, for as long as the work the cancel does not stop takes (see above). Its partial set may
+		// remain allocated until GC, so the reorg gate charges the full set as a bound.
 		taken.cancel()
 		<-taken.done
 

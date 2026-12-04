@@ -71,16 +71,16 @@ import (
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
-// responseLanePos is the spendMulti reply key carrying the spent record's own lane position, an
-// Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned), or 0 when the
-// record has no such bin.
+// responseLanePos is the spendMulti and setMined reply key carrying the record's own lane
+// position, an Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned), or 0
+// when the record has no such bin.
 const responseLanePos = "lanePos"
 
 //go:embed teranode.lua
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v73" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v74" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -298,14 +298,14 @@ type LuaMapResponse struct {
 	// which never counts as historical (utxo.IsHistoricalSpend). A native-op server that does not
 	// report it fails probeNativeReplayProtection.
 	IdempotentHeights map[int]uint32 `json:"-"`
-	// LanePosition is the spent record's own lane position (util/lane), set (HasLanePosition) only
-	// on a spendMulti reply that carries one: the server reports it for a record with a lanePos bin
-	// when a spend item of the call carried the spender's lane position. A value that is not a
-	// valid position is dropped, so the spends get no position rather than a wrong one.
+	// LanePosition is the record's own lane position (util/lane), set (HasLanePosition) when the
+	// reply carries one: a spendMulti reply when a spend item of the call carried the spender's lane
+	// position, or a setMined reply when its laneReply argument asked. A value that is not a valid
+	// position is dropped, so the caller gets no position rather than a wrong one.
 	LanePosition    uint64 `json:"lanePos,omitempty"`
 	HasLanePosition bool   `json:"-"`
 	// NoLanePosition is set when the reply carries lanePos 0: the server reports positions and the
-	// spent record has none. A server that does not report them sends no lanePos at all.
+	// record has none. A server that does not report them sends no lanePos at all.
 	NoLanePosition bool `json:"-"`
 	// DeleteAtHeight is the master record's stamped delete-at-height, present only with a DAHSET signal from a Lua package that reports it.
 	DeleteAtHeight    int  `json:"deleteAtHeight,omitempty"`

@@ -148,10 +148,8 @@ func reorgReadingTheLostBlock(t *testing.T, cfg reorgScenarioConfig, prepare fun
 	return read, fileBytes
 }
 
-// With the lost block probed while it was the tip, the reorg does not read it again. What it still reads
-// of it are two reads that exist without the probe: the conflicting nodes of every subtree
-// (collectMoveBackConflictingNodes, once each) and the subtrees that hold effective D1
-// (readEffectiveD1, once each). computeReorgDelta's read of every subtree is the one that goes.
+// With the lost block probed while it was the tip, computeReorgDelta's read of every lost subtree goes.
+// The conflicting-node read and readEffectiveD1's read stay: they exist without the probe.
 func TestReorgScenario_ForkLostDeltaSavesTheReadOfTheLostBlock(t *testing.T) {
 	for _, forward := range []int{1, 2} {
 		for _, inWinners := range []float64{1, 0.9, 0.2} {
