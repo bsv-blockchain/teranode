@@ -87,7 +87,8 @@ func TestReorgScale(t *testing.T) {
 		dir, err := os.MkdirTemp(base, name+"-")
 		require.NoError(t, err)
 
-		seconds := fx.runner(t, path)(dir).Seconds()
+		run, _ := fx.runner(t, path)
+		seconds := run(dir).Seconds()
 		require.NoError(t, os.RemoveAll(dir))
 
 		report.Rows = append(report.Rows, storeScaleRow{Path: name, Workers: path.workers, Writers: path.writers, Seconds: seconds, SubtreesPerSec: float64(subtrees) / seconds})

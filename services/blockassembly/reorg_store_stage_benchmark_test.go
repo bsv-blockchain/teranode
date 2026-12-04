@@ -96,14 +96,17 @@ type storeStagePath struct {
 // runner makes the server of a path once and returns a function that stores every subtree into a fresh
 // file blob store under the directory it is given, and returns the time from the first request to the
 // last settled result. The server is made outside the timer, and once per path, not per run.
-func (fx *storeStageFixture) runner(t *testing.T, path storeStagePath) func(blobDir string) time.Duration {
+func (fx *storeStageFixture) runner(t *testing.T, path storeStagePath) (run func(blobDir string) time.Duration, stop func()) {
 	t.Helper()
 
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	server, _ := setupServerWithContext(t, serverCtx, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = path.staged
 		s.BlockAssembly.SubtreeStorageWorkers = path.workers
 		s.BlockAssembly.SubtreeStorageWriters = path.writers
 	})
+
+	stopListener := func() {}
 
 	var push func(subtreeprocessor.NewSubtreeRequest)
 
@@ -122,13 +125,21 @@ func (fx *storeStageFixture) runner(t *testing.T, path storeStagePath) func(blob
 		go func() { defer wg.Done(); server.runSubtreeRetryProcessor(ctx, retry) }()
 		go func() { defer wg.Done(); server.runNewSubtreeListener(ctx, in, retry) }()
 
-		t.Cleanup(func() {
+		stopListener = func() {
 			cancel()
 			wg.Wait()
-		})
+		}
 
 		push = func(r subtreeprocessor.NewSubtreeRequest) { in <- r }
 	}
+
+	stop = sync.OnceFunc(func() {
+		stopListener()
+		cancelServer()
+		_ = server.Stop(context.Background())
+		server.blockAssembler.Wait()
+	})
+	t.Cleanup(stop)
 
 	return func(blobDir string) time.Duration {
 		storeURL, err := url.Parse("file://" + blobDir)
@@ -160,7 +171,7 @@ func (fx *storeStageFixture) runner(t *testing.T, path storeStagePath) func(blob
 		}
 
 		return time.Since(start)
-	}
+	}, stop
 }
 
 // BenchmarkReorgStoreStage compares 4 workers on the old path with the staged path (CPU-wide meta
@@ -185,10 +196,11 @@ func BenchmarkReorgStoreStage(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			var total time.Duration
 
-			// setupServerWithSettings wants a *testing.T; the cleanups of this one never run, as in
-			// BenchmarkAddTxBatchColumnar_Validation. b.Run calls this function once per b.N it tries,
-			// and each call builds a server
-			run := fx.runner(&testing.T{}, c.path)
+			// setupServerWithContext wants a *testing.T, whose cleanups never run here, as in
+			// BenchmarkAddTxBatchColumnar_Validation. b.Run calls this function once per b.N it tries:
+			// each call builds a server, and stops it so the next try runs without its goroutines
+			run, stop := fx.runner(&testing.T{}, c.path)
+			defer stop()
 
 			for range b.N {
 				total += run(b.TempDir())
