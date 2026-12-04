@@ -19,7 +19,7 @@ const (
 	// LaneMissOwn: the record has no valid lane position of its own.
 	LaneMissOwn = "own_missing"
 	// LaneMissParentsNotRead: the caller read no parent positions for a transaction that has
-	// parents, as on the list path, which reads parents itself, and an outpoint-only spend.
+	// parents, as on an outpoint-only spend.
 	LaneMissParentsNotRead = "parents_not_read"
 	// LaneMissParent: a parent read gave no valid position, as for a parent created before lane
 	// positions were on.

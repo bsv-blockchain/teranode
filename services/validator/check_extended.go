@@ -26,7 +26,10 @@ type BlockBatchChecker interface {
 
 	// PublishTxMeta publishes the metadata of a transaction the caller created
 	// in the UTXO store, as ValidateWithOptions publishes it after a create.
-	PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool)
+	// parentLanes is the lane position of each distinct parent in TxInpoints
+	// parent order, as utxo.ParentLanePositions builds it, or nil when the
+	// caller has none.
+	PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool, parentLanes []uint64)
 }
 
 var _ BlockBatchChecker = (*Validator)(nil)
@@ -78,14 +81,14 @@ func (v *Validator) CheckExtendedTransaction(ctx context.Context, tx *bt.Tx, blo
 }
 
 // PublishTxMeta implements BlockBatchChecker.
-func (v *Validator) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool) {
+func (v *Validator) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool, parentLanes []uint64) {
 	if v.txmetaKafkaProducerClient == nil || txMeta == nil {
 		return
 	}
 
 	txMeta.InBlock = inBlock
 
-	if err := v.sendTxMetaToKafka(txMeta, txHash, nil); err != nil {
+	if err := v.sendTxMetaToKafka(txMeta, txHash, parentLanes); err != nil {
 		v.logger.Errorf("[PublishTxMeta][%s] failed to serialize/enqueue txmeta for kafka: %v", txHash, err)
 	}
 }

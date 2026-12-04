@@ -18,8 +18,8 @@ import (
 const (
 	// StrictTxMetaReceived: a txmeta entry a consumer received from Kafka.
 	StrictTxMetaReceived = "txmeta_received"
-	// StrictTxMetaSent: a txmeta entry the validator, or subtree validation's batched path, would
-	// have published.
+	// StrictTxMetaSent: a txmeta entry the validator would have published, for itself or for
+	// subtree validation's batched path.
 	StrictTxMetaSent = "txmeta_sent"
 	// StrictCacheAdmit: a value offered to the txmeta cache.
 	StrictCacheAdmit = "cache_admit"
@@ -114,7 +114,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing). The txmeta consumers also log one error line per message, and subtree validation's batched catch-up path, which skips the txmeta it cannot send (txmeta_sent), logs one warning per list and carries on; every other refusal is an error returned to the caller",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing). The txmeta consumers also log one error line per message. A txmeta entry the validator does not send (txmeta_sent) is logged, and the transaction it has already stored stands; every other refusal is an error returned to the caller",
 		}, []string{"service", "boundary", "reason"})
 	})
 

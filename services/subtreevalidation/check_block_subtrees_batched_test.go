@@ -2,8 +2,10 @@ package subtreevalidation
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,10 +25,16 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	testaerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -71,12 +79,12 @@ type publishSpy struct {
 	published map[chainhash.Hash]bool
 }
 
-func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool) {
+func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool, parentLanes []uint64) {
 	p.mu.Lock()
 	p.published[*txHash] = inBlock
 	p.mu.Unlock()
 
-	p.Validator.PublishTxMeta(txMeta, txHash, inBlock)
+	p.Validator.PublishTxMeta(txMeta, txHash, inBlock, parentLanes)
 }
 
 // spyChecker records which transactions reached the script check.
@@ -115,6 +123,8 @@ func newBatchedFixture(t *testing.T, state blockchain.FSMStateType) *batchedFixt
 type fixtureWraps struct {
 	client    func(blockchain.ClientI) blockchain.ClientI
 	validator func(*publishSpy) validator.Interface
+	// store builds the UTXO store in place of the sqlitememory one.
+	store func(t *testing.T) utxo.Store
 }
 
 // newBatchedFixtureWithParams is newBatchedFixture with the regtest chain params adjusted by
@@ -132,11 +142,20 @@ func newBatchedFixtureWithParams(t *testing.T, state blockchain.FSMStateType, ad
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.Disabled = true
 
-	storeURL, err := url.Parse("sqlitememory:///" + t.Name())
-	require.NoError(t, err)
+	var base utxo.Store
 
-	base, err := sql.New(ctx, logger, tSettings, storeURL)
-	require.NoError(t, err)
+	if wraps.store != nil {
+		base = wraps.store(t)
+	} else {
+		storeURL, err := url.Parse("sqlitememory:///" + t.Name())
+		require.NoError(t, err)
+
+		sqlStore, err := sql.New(ctx, logger, tSettings, storeURL)
+		require.NoError(t, err)
+
+		base = sqlStore
+	}
+
 	require.NoError(t, base.SetBlockHeight(batchedTestHeight-1))
 	require.NoError(t, base.SetMedianBlockTime(uint32(time.Now().Unix()))) //nolint:gosec
 
@@ -209,6 +228,9 @@ func storedRoot(t *testing.T, f *batchedFixture, seed uint32, script *bscript.Sc
 
 	input := &bt.Input{PreviousTxOutIndex: 0, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), SequenceNumber: 0xffffffff}
 	require.NoError(t, input.PreviousTxIDAdd(&chainhash.Hash{0xaa, byte(seed)}))
+	// The parent output it names is never read; a store that prices a create (Aerospike) needs it.
+	input.PreviousTxSatoshis = 3_000_000
+	input.PreviousTxScript = script
 	root.Inputs = append(root.Inputs, input)
 	root.AddOutput(&bt.Output{Satoshis: 1_000_000, LockingScript: script})
 	root.AddOutput(&bt.Output{Satoshis: 1_000_000, LockingScript: script})
@@ -380,34 +402,20 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 
 // Catch-up above the checkpoint writes the block through SpendAndCreateMulti, records unmined, with
 // no block assembly hand-off. Under strict input, parents without positions send the block to the
-// per-transaction path, which refuses it, and parents with positions publish no txmeta.
+// per-transaction path, which refuses it (TestCheckBlockSubtreesBatched_PublishesParentLanePositions
+// covers parents with positions).
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		strict bool
-		// positioned stores the roots with lane positions and gives the store a position source,
-		// so under strict input the batch path runs, creates every record and publishes nothing.
-		positioned bool
 	}{
 		{name: "lane positions off"},
 		{name: "strict, parents without positions", strict: true},
-		{name: "strict, parents with positions", strict: true, positioned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
 
 			var roots []*bt.Tx
-
-			if tc.positioned {
-				positions := make([]uint64, 64)
-				for i := range positions {
-					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
-				}
-
-				f.store.Store.(*sql.Store).SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
-
-				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-			}
 
 			for seed := uint32(1); seed <= 4; seed++ {
 				roots = append(roots, storedRoot(t, f, seed, opTrue))
@@ -418,21 +426,6 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 			if tc.strict {
 				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 				f.server.settings.UtxoStore.SetLaneConversionFinished(true)
-			}
-
-			if tc.positioned {
-				refusedBefore := strictTxMetaSentRefusals(t)
-
-				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
-				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
-				requireCreatedUnmined(t, f, txs)
-				require.Empty(t, f.server.validatorClient.(*publishSpy).published, "no txmeta goes out without its parents' positions")
-				require.InDelta(t, refusedBefore+float64(len(txs)), strictTxMetaSentRefusals(t), 0, "each skipped entry is counted")
-
-				return
-			}
-
-			if tc.strict {
 
 				refusedBefore := strictParentRefusals(t)
 
@@ -462,6 +455,219 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 				require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
 			}
 		})
+	}
+}
+
+// At shadow and under strict lane input the batch path publishes each created transaction's txmeta
+// in the lane encoding, with every parent's position in TxInpoints order: parents read from the
+// store, created in the same or an earlier list, or stored before the block, and two inputs from
+// one parent. Aerospike keeps one output per record, so a spend of output 1 answers no position.
+func TestCheckBlockSubtreesBatched_PublishesParentLanePositions(t *testing.T) {
+	for _, backend := range []struct {
+		name  string
+		store func(t *testing.T) utxo.Store
+	}{
+		{"sqlite", nil},
+		{"utxoset", batchedUtxosetStore},
+		{"aerospike", batchedAerospikeStore},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/strict=%t", backend.name, strict), func(t *testing.T) {
+				ctx := t.Context()
+
+				f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS,
+					func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{store: backend.store})
+
+				positions := make([]uint64, 256)
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
+
+				source := f.store.Store.(interface {
+					SetLanePositionSource(utxo.LanePositionSource)
+				})
+				source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+				t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				f.server.settings.UtxoStore.SetLaneConversionFinished(strict)
+				// Lists of 5, so a parent can come from an earlier list.
+				f.server.settings.SubtreeValidation.SpendAndCreateMultiMaxTxs = 5
+
+				var roots []*bt.Tx
+				for seed := uint32(1); seed <= 4; seed++ {
+					roots = append(roots, storedRoot(t, f, seed, opTrue))
+				}
+
+				txs := chainedTxs(t, roots, 4)
+				last := txs[len(txs)-1]
+				txs = append(txs, opTrueTx(t, 9_001, []*bt.Tx{last, last, roots[3]}, []uint32{0, 1, 1}))
+
+				// Stored before the block: the pre-check drops it, and its children name the position
+				// the pre-check read. It spends output 0 of roots[1].
+				stored := txs[1].Clone()
+				stored.Inputs[0].PreviousTxSatoshis = roots[1].Outputs[0].Satoshis
+				stored.Inputs[0].PreviousTxScript = roots[1].Outputs[0].LockingScript
+
+				_, _, err := f.store.SpendAndCreate(ctx, stored, batchedTestHeight, utxo.WithIgnoreLocked(true))
+				require.NoError(t, err)
+
+				refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
+				requireCreatedUnmined(t, f, txs)
+
+				created := append([]*bt.Tx{txs[0]}, txs[2:]...)
+				entries := publishedTxMeta(t, f, created)
+
+				for i, tx := range created {
+					entry := entries[*tx.TxIDChainHash()]
+					require.Equal(t, txmetacache.WireActionADDLane, entry.action, "tx %d goes out in the lane encoding", i)
+
+					var data meta.Data
+
+					parents, err := meta.NewDataFromLaneMetaBytes(entry.content, &data)
+					require.NoError(t, err)
+					require.Equal(t, storedLanePosition(t, f, tx.TxIDChainHash()), data.LanePosition, "tx %d names its own position", i)
+					require.Equal(t, storedParentPositions(t, f, tx), parents, "tx %d names each parent's position", i)
+				}
+
+				require.InDelta(t, refusedBefore, strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0)
+			})
+		}
+	}
+}
+
+// batchedUtxosetStore is a utxoset store at shadow on a database with every lane column, as after
+// prepare-lane-schema and a restart, so a spend answers its parent's position.
+func batchedUtxosetStore(t *testing.T) utxo.Store {
+	t.Helper()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	ts := test.CreateBaseTestSettings(t)
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	prepare, err := utxoset.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+	require.NoError(t, prepare.PrepareLaneSchema(t.Context()))
+	require.NoError(t, prepare.Close(t.Context()))
+
+	s, err := utxoset.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	return s
+}
+
+// batchedAerospikeStore is an Aerospike store at shadow that keeps one output on the master record,
+// so every later output lives on a page record.
+func batchedAerospikeStore(t *testing.T) utxo.Store {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testaerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	ts := test.CreateBaseTestSettings(t)
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ts.UtxoStore.UtxoBatchSize = 1
+
+	s, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+
+	return s
+}
+
+// storedLanePosition is the lane position the store holds for hash's record.
+func storedLanePosition(t *testing.T, f *batchedFixture, hash *chainhash.Hash) uint64 {
+	t.Helper()
+
+	data, err := f.store.Get(t.Context(), hash, fields.LanePosition)
+	require.NoError(t, err)
+	require.True(t, lane.Valid(data.LanePosition), "%s has a position", hash)
+
+	return data.LanePosition
+}
+
+// storedParentPositions is the stored lane position of each distinct parent of tx, in TxInpoints
+// order: the order its inputs first name them.
+func storedParentPositions(t *testing.T, f *batchedFixture, tx *bt.Tx) []uint64 {
+	t.Helper()
+
+	var (
+		seen      []chainhash.Hash
+		positions []uint64
+	)
+
+	for _, in := range tx.Inputs {
+		parent := *in.PreviousTxIDChainHash()
+		if slices.Contains(seen, parent) {
+			continue
+		}
+
+		seen = append(seen, parent)
+		positions = append(positions, storedLanePosition(t, f, &parent))
+	}
+
+	return positions
+}
+
+// publishedTxMeta reads the validator's txmeta messages, in the v1 batch format (txmetaMessage),
+// until there is an entry for every one of txs, and returns the last entry for each hash.
+func publishedTxMeta(t *testing.T, f *batchedFixture, txs []*bt.Tx) map[chainhash.Hash]txmetaEntry {
+	t.Helper()
+
+	entries := map[chainhash.Hash]txmetaEntry{}
+	deadline := time.After(10 * time.Second)
+
+	for {
+		missing := 0
+
+		for _, tx := range txs {
+			if _, ok := entries[*tx.TxIDChainHash()]; !ok {
+				missing++
+			}
+		}
+
+		if missing == 0 {
+			return entries
+		}
+
+		select {
+		case msg := <-f.txmeta.PublishChannel():
+			b := msg.Value
+			require.GreaterOrEqual(t, len(b), 4)
+
+			count := binary.LittleEndian.Uint32(b)
+			b = b[4:]
+
+			for range count {
+				require.GreaterOrEqual(t, len(b), 37)
+
+				hash := chainhash.Hash(b[:32])
+				action := b[32]
+				size := binary.LittleEndian.Uint32(b[33:37])
+				b = b[37:]
+
+				require.GreaterOrEqual(t, len(b), int(size))
+				entries[hash] = txmetaEntry{hash: hash, action: action, content: b[:size]}
+				b = b[size:]
+			}
+		case <-deadline:
+			t.Fatalf("txmeta for %d of %d transactions was never published", missing, len(txs))
+		}
 	}
 }
 
@@ -1201,13 +1407,6 @@ func strictParentRefusals(t *testing.T) float64 {
 	t.Helper()
 
 	return strictRefusals(t, "validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
-}
-
-// strictTxMetaSentRefusals reads it for the txmeta entries the batch path skipped.
-func strictTxMetaSentRefusals(t *testing.T) float64 {
-	t.Helper()
-
-	return strictRefusals(t, "subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
 }
 
 // strictRefusals reads teranode_lane_strict_refusals_total{service, boundary, reason}.
