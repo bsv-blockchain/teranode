@@ -19,8 +19,10 @@ type fakeStuckStore struct {
 	state   *StuckFlagState
 	readErr error
 	changes []bool
-	clears  int
-	reads   int
+	// vanishAfter, when set, makes every clear call after that many find the transaction gone.
+	vanishAfter int
+	clears      int
+	reads       int
 }
 
 func (f *fakeStuckStore) ReadStuckFlags(context.Context, chainhash.Hash) (*StuckFlagState, error) {
@@ -32,6 +34,10 @@ func (f *fakeStuckStore) ReadStuckFlags(context.Context, chainhash.Hash) (*Stuck
 func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error) {
 	if f.readErr != nil {
 		return nil, nil, f.readErr
+	}
+
+	if f.vanishAfter > 0 && f.clears >= f.vanishAfter {
+		return nil, nil, errors.NewTxNotFoundError("gone")
 	}
 
 	if err := decide(ctx, f.state); err != nil {
@@ -159,6 +165,7 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		{name: "changed once: judged again and cleared", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{1, 0, 1}, wantClears: 2, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
 		{name: "page cleared, then refused: the page stays reported", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: &turningJudge{}, wantRefusal: StuckFlagNotMined, wantCleared: []uint32{1}, wantClears: 1, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantStillSet: []uint32{0, 1}},
 		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged, wantStillSet: []uint32{0}},
+		{name: "changed, then gone: nothing reported still set", store: &fakeStuckStore{state: stuck(), changes: []bool{true}, vanishAfter: 1}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound, wantCleared: []uint32{1}, wantClears: 1},
 		{name: "not found", store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound},
 		{name: "judge failure is an error", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{err: errors.NewServiceError("chain down")}, wantErr: true},
 		{name: "read failure is an error", store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, wantErr: true},
