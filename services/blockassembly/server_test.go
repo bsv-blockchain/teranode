@@ -422,13 +422,19 @@ func setupServer(t *testing.T) (*BlockAssembly, *memory.Memory) {
 }
 
 func setupServerWithSettings(t *testing.T, configure func(*settings.Settings)) (*BlockAssembly, *memory.Memory) {
+	return setupServerWithContext(t, context.Background(), configure)
+}
+
+// setupServerWithContext is setupServerWithSettings under parent, for a caller whose t never runs its
+// cleanups (a benchmark's): ending parent stops the server's background goroutines.
+func setupServerWithContext(t *testing.T, parent context.Context, configure func(*settings.Settings)) (*BlockAssembly, *memory.Memory) {
 	common := testutil.NewCommonTestSetup(t)
 	configure(common.Settings)
 
 	subtreeStore := testutil.NewMemoryBlobStore()
 
 	// Create a cancellable context for proper cleanup
-	ctx, cancel := context.WithCancel(common.Ctx)
+	ctx, cancel := context.WithCancel(parent)
 
 	// Use real blockchain client with memory SQLite instead of mock
 	blockchainClient := testutil.NewMemorySQLiteBlockchainClient(common.Logger, common.Settings, t)

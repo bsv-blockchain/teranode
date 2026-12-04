@@ -1246,7 +1246,7 @@ func acquireStage(ctx context.Context, stage chan struct{}) (release func(), err
 
 // setStaged is a write to the subtree store that holds a slot of the writer stage while it runs. It
 // observes the step metric of the write (subtree_write, meta_write) from the moment it has the slot,
-// so the metric is the write alone, as meta_build is the build alone.
+// so the metric leaves out the slot wait, as meta_build does.
 func (ba *BlockAssembly) setStaged(ctx context.Context, stage chan struct{}, step string, key []byte, fileType fileformat.FileType, value []byte, dah uint32) error {
 	release, err := acquireStage(ctx, stage)
 	if err != nil {
@@ -1302,7 +1302,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 
 	metaStage, writeStage := ba.stagesFor(subtreeRequest)
 
-	// the slot is taken before the timer starts, so meta_build stays the build alone
+	// the slot is taken before the timer starts: meta_build is the build and its retries, without the slot wait
 	releaseBuild, acquireErr := acquireStage(ctx, metaStage)
 	if acquireErr != nil {
 		// ctx ended while waiting for a slot: nothing was built, which is no store failure
