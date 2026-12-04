@@ -492,7 +492,9 @@ func TestSeam_DependentBlocksCommitThroughRealBlockValidation(t *testing.T) {
 
 			quickBefore := quickCommits(t)
 			prev := *cfg.params.GenesisHash
-			parentLeftUnmined := tt.legacyQuick && !tt.validationQuick
+			// Full validation leaves the parent's stamping to the setMined worker, which this stack
+			// runs only when told, so each block arrives before its parent is mined.
+			parentLeftUnmined := !tt.validationQuick
 
 			for i, block := range chain.blocks {
 				height := uint32(i + 1) //nolint:gosec // small test height
@@ -517,13 +519,16 @@ func TestSeam_DependentBlocksCommitThroughRealBlockValidation(t *testing.T) {
 				for !sm.commitParkedBlock(parkedBlock{hash: hash, prevBlock: prev}) {
 					t.Logf("block %d: commit attempt %d failed", height, attempts)
 
-					_, meta, err := stack.chain.GetBlockHeader(ctx, &hash)
-					if err == nil {
-						require.False(t, meta.Invalid, "block %d: a failed commit must not mark the block invalid", height)
-					}
+					exists, err := stack.chain.GetBlockExists(ctx, &hash)
+					require.NoError(t, err)
+					require.False(t, exists, "block %d: a failed commit must store nothing, valid or invalid", height)
 
 					_, err = sm.blockPark.ReadConverted(ctx, hash)
 					require.NoError(t, err, "block %d: a failed commit must keep the record for the retry", height)
+
+					if parentLeftUnmined && i > 0 {
+						requireBlockMinedByValidation(t, stack, prev)
+					}
 
 					require.Less(t, attempts, 5, "block %d must commit on a retry", height)
 					attempts++
@@ -534,11 +539,17 @@ func TestSeam_DependentBlocksCommitThroughRealBlockValidation(t *testing.T) {
 				t.Logf("block %d committed after %d attempt(s)", height, attempts)
 
 				if parentLeftUnmined && i > 0 {
-					// Full validation asks Block Validation's setMined worker for the parent before it
-					// gives up waiting, so the parent is mined by the time the block commits.
-					mined, err := stack.chain.GetBlockIsMined(ctx, &prev)
-					require.NoError(t, err)
-					require.True(t, mined, "block %d's full validation must have had its parent mined", height)
+					if tt.legacyQuick {
+						// Full validation asks Block Validation's setMined worker for the parent before it
+						// gives up waiting, so the parent is mined by the time the block commits.
+						require.Equal(t, 1, attempts, "block %d: Legacy does not wait, and full validation has its parent mined", height)
+
+						mined, err := stack.chain.GetBlockIsMined(ctx, &prev)
+						require.NoError(t, err)
+						require.True(t, mined, "block %d's full validation must have had its parent mined", height)
+					} else {
+						require.Equal(t, 2, attempts, "block %d: Legacy's wait holds it, unvalidated, until its parent is mined", height)
+					}
 				}
 
 				// The full route leaves the stamping to block validation's setMined worker, which
