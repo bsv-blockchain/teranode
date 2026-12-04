@@ -73,8 +73,10 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 }
 
 // checkIdentityLanes is the strict check of the transactions of a netted chunk stored before it
-// (the identity route), which the chunk does not spend again: each spend such a transaction made
-// of a parent outside the list is checked as a repeat of it is on every other route.
+// (the identity route), which the chunk does not spend again: each spend such a transaction made is
+// checked as a repeat of it is on every other route. That includes an input netted against a parent
+// in the list, since a parent stored before the list holds that coin, in the spend journal once the
+// stored child took it; a parent the list writes holds none, and the check finds nothing.
 func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx) error {
 	var spends []*utxo.Spend
 
@@ -83,11 +85,7 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 			continue
 		}
 
-		for vin, in := range it.tx.Inputs {
-			if it.netted != nil && it.netted[vin] {
-				continue
-			}
-
+		for _, in := range it.tx.Inputs {
 			spends = append(spends, &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
 		}
 	}

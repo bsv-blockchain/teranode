@@ -123,17 +123,20 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		full.settings.UtxoStore.SetLaneConversionFinished(true)
 		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
 
-		full.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 62_302), lane.Pack(5, 62_303)))
+		full.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 62_302), lane.Pack(5, 62_303), lane.Pack(5, 62_304), lane.Pack(5, 62_305), lane.Pack(5, 62_306), lane.Pack(5, 62_307)))
 		t.Cleanup(func() { full.SetLanePositionSource(nil) })
 
-		for attempt := 0; attempt < 2; attempt++ {
-			results, err := full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{child}), height, belowCheckpointOptions(height)...)
-			if err == nil {
-				require.Len(t, results, 1)
-				err = results[0].Err
-			}
+		// With the parent in the list too, the child's input is netted against it.
+		for _, list := range [][]*bt.Tx{{child}, {parent, child}} {
+			for attempt := 0; attempt < 2; attempt++ {
+				results, err := full.SpendAndCreateMulti(ctx, outpointOnly(list), height, belowCheckpointOptions(height)...)
+				if err == nil {
+					require.Len(t, results, len(list))
+					err = results[len(list)-1].Err
+				}
 
-			require.True(t, utxo.IsLaneParentMissing(err), "attempt %d: %v", attempt, err)
+				require.True(t, utxo.IsLaneParentMissing(err), "list of %d, attempt %d: %v", len(list), attempt, err)
+			}
 		}
 	})
 
