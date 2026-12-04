@@ -290,8 +290,8 @@ jobs:
   # FUZZ_TARGETS at the PR budget, one after another, in one job. make fuzz
   # stops at the first crasher, so the targets after it do not run on that
   # push; the job fails either way and the nightly still fuzzes all of them.
-  # No corpus cache and no crasher artifact here: the failing input and its
-  # `go test -run=...` reproducer are in the log.
+  # No corpus cache here. The log names the crasher's file but not its bytes,
+  # so the file is uploaded as in the matrix job.
   fuzz-all:
     name: all targets (make fuzz)
     needs: plan
@@ -316,3 +316,14 @@ jobs:
 
       - name: Fuzz every target in FUZZ_TARGETS
         run: make fuzz FUZZTIME="$FUZZTIME" FUZZMINIMIZETIME="$FUZZMINIMIZETIME"
+
+      # No seeds are committed under testdata/fuzz/, so this holds only the
+      # crasher. failure() || cancelled(): see "Upload crashers and log" above.
+      - name: Upload crashers
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crashers-all
+          path: '**/testdata/fuzz/'
+          if-no-files-found: warn
+          retention-days: 30
