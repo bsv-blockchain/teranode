@@ -326,6 +326,21 @@ var interruptionCuts = []interruptionCut{
 	{name: "cut during the spends", firstWave: 7, spends: 2},
 }
 
+// interruptionCutNamed returns the interruptionCut called name.
+func interruptionCutNamed(t *testing.T, name string) interruptionCut {
+	t.Helper()
+
+	for _, cut := range interruptionCuts {
+		if cut.name == name {
+			return cut
+		}
+	}
+
+	t.Fatalf("no interruption cut named %q", name)
+
+	return interruptionCut{}
+}
+
 // outputSpenders reads who spends each output f's transactions spend: the stored parents' and
 // the in-block ones'. An unspent output maps to "".
 func (h *preBindHarness) outputSpenders(f interruptedBlock) map[string]string {
@@ -760,53 +775,46 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 		h.requireEveryRecordTagged(f)
 	})
 
-	// The race that stalled a mainnet node: quick validation finishes without the record it skips,
-	// and another route stores the block first, so setMined fails on that record.
-	t.Run("a finished run's skipped record is written by the heal", func(t *testing.T) {
-		h := newPreBindHarness(t, nil)
-		h.useCheckpointAbove()
-		h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
-		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+	// Quick validation writes no record for an unspendable transaction and spends its input after the
+	// batch's creates. Finished or cut before that spend, setMined fails on the missing record, and the
+	// heal writes it with its input spent by it.
+	for _, tc := range []struct {
+		name string
+		cut  interruptionCut
+		// inputSpent is whether the run spent the unspendable transaction's input before the heal.
+		inputSpent bool
+	}{
+		{name: "a finished run's skipped record is written by the heal", cut: notCut, inputSpent: true},
+		{name: "cut before the unspendable transaction's spend, the heal spends its input", cut: interruptionCutNamed(t, "cut after all creates")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+			h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+			h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
 
-		f := h.interruptedBlockBuilt(-1, true)
-		h.storedWithoutItsRecords(f, notCut)
+			f := h.interruptedBlockBuilt(-1, true)
+			h.storedWithoutItsRecords(f, tc.cut)
 
-		unspendable := f.txs[7]
-		in := unspendable.Inputs[0]
-		spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
-		require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "precondition: the finished run spent the input")
+			unspendable := f.txs[7]
+			in := unspendable.Inputs[0]
+			spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
 
-		err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
-		require.Error(t, err, "precondition: setMined fails on the skipped record")
+			spenderBefore := ""
+			if tc.inputSpent {
+				spenderBefore = unspendable.TxID()
+			}
 
-		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
-		h.requireEveryRecordTagged(f)
-		require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the input keeps its spender")
-	})
+			require.Equal(t, spenderBefore, h.outputSpenders(f)[spent], "precondition: the input's spender before the heal")
 
-	// Quick validation spends an unspendable transaction's inputs after the batch's creates, so a cut
-	// between the two leaves only its record missing; setMined must not mark the block over it.
-	t.Run("cut before the unspendable transaction's spend, the heal spends its input", func(t *testing.T) {
-		h := newPreBindHarness(t, nil)
-		h.useCheckpointAbove()
-		h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
-		h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+			err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+			require.Error(t, err, "precondition: setMined fails on the missing record")
 
-		f := h.interruptedBlockBuilt(-1, true)
-		h.storedWithoutItsRecords(f, interruptionCuts[2])
-
-		unspendable := f.txs[7]
-		in := unspendable.Inputs[0]
-		spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
-		require.Empty(t, h.outputSpenders(f)[spent], "precondition: the cut left the unspendable transaction's input unspent")
-
-		err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
-		require.Error(t, err, "a missing record fails setMined, whatever its outputs")
-
-		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
-		h.requireEveryRecordTagged(f)
-		require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the heal spends the unspendable transaction's input")
-	})
+			require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
+			h.requireEveryRecordTagged(f)
+			require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the input is spent by the unspendable transaction")
+		})
+	}
 
 	// Each case leaves setMined's failure and then heals the block with a second call where it says.
 	for _, tc := range []struct {

@@ -1886,9 +1886,11 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}
 	}
 
-	// A failed attempt is retried; its subtree files must still be there for the retry.
+	// A failed attempt is retried; its subtree files must still be there for the retry. A re-queue
+	// is not a failure: the block's state moved, and the worker picks it up again after a backoff.
 	defer func() {
-		if err != nil {
+		var requeue *setMinedRequeueError
+		if err != nil && !errors.As(err, &requeue) {
 			u.keepSubtreeFiles(ctx, block)
 		}
 	}()
@@ -1959,16 +1961,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}()
 	} else {
 		// All subtrees should already be available for fully processed blocks. When one is gone,
-		// it is fetched from a peer and the load is tried once more.
+		// it is fetched from a peer and the load tried again, up to maxSubtreeRecoveries times.
 		storedTxCount := block.TransactionCount
 
 		_, err = block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 
-		// A missing subtree is fetched from a peer and the load tried again. GetSubtrees counts the
-		// loaded nodes into TransactionCount, and a count that differs from the stored one can mean
-		// a peer's unvalidated list with the right root and the wrong nodes, which is dropped and
-		// fetched the same way. A validated FileTypeSubtree is left in place, and the block goes on
-		// with it.
+		// GetSubtrees counts the loaded nodes into TransactionCount. When that differs from the stored
+		// count, a peer's unvalidated list with the right root and a repeated or zero node is dropped
+		// and fetched the same way as a missing one; a list with other wrong nodes is kept. A
+		// validated FileTypeSubtree is left in place, and the block goes on with it.
 		for attempt := 0; u.subtreeRecovery != nil; attempt++ {
 			if err == nil && block.TransactionCount != storedTxCount {
 				err = u.dropWrongSubtreeLists(ctx, block, storedTxCount)

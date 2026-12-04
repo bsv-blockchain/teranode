@@ -56,6 +56,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 	slow := &p2p.PeerInfo{ID: peer.ID("peer-that-times-out"), DataHubURL: slowURL}
 
 	storeFailure := errors.NewStorageError("injected subtree store failure")
+	storeTimeout := errors.NewStorageError("injected subtree store timeout", context.DeadlineExceeded)
 
 	tests := []struct {
 		name    string
@@ -86,6 +87,7 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 		{name: "only a body with the wrong hash leaves the block unmarked", peers: []*p2p.PeerInfo{bad}, wantErr: true},
 		{name: "a peer recorded as malicious is not asked", peers: []*p2p.PeerInfo{malicious}, wantErr: true},
 		{name: "a failure of our own store asks no other peer", peers: []*p2p.PeerInfo{good, second}, failSet: storeFailure, wantErr: true},
+		{name: "a timeout of our own store asks no other peer", peers: []*p2p.PeerInfo{good, second}, failSet: storeTimeout, wantErr: true},
 		{name: "a list with the last node repeated is refused and the next peer asked", peers: []*p2p.PeerInfo{padded, good}},
 		{name: "only a list with a zero node leaves the block unmarked", peers: []*p2p.PeerInfo{zero}, wantErr: true},
 		{name: "a peer behind a poisoned cache is asked again past the cache", peers: []*p2p.PeerInfo{poisoned}},
@@ -309,11 +311,14 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 		belowBlock bool
 		// cancelled cancels the attempt's context once it reads the block's subtree, as a shutdown does.
 		cancelled bool
+		// requeued starts the attempt believing the block invalid, so it is re-queued, not failed.
+		requeued bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
 		{name: "a block above the best height counts from its own height", failing: true, belowBlock: true},
 		{name: "an attempt cancelled after it reads its subtree still extends its files", failing: true, cancelled: true},
 		{name: "a marked block extends nothing"},
+		{name: "a re-queued attempt extends nothing", requeued: true},
 		{name: "on real stores the data file's deletion moves past the best height", failing: true, realStore: true},
 		{name: "on real stores a permanent file stays permanent", failing: true, realStore: true, permanent: true},
 	} {
@@ -378,7 +383,15 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 				recording.onRead = cancel
 			}
 
-			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			err := f.bv.setTxMinedStatus(ctx, f.block.Hash(), tt.requeued)
+
+			if tt.requeued {
+				var requeue *setMinedRequeueError
+				require.ErrorAs(t, err, &requeue)
+				require.Empty(t, recording.calls, "a re-queue is not a failure")
+
+				return
+			}
 
 			if !tt.failing {
 				require.NoError(t, err)

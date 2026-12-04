@@ -102,7 +102,7 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	hash := block.Subtrees[i]
 
 	reader, err := u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
-	if err != nil && errors.Is(err, errors.ErrNotFound) {
+	if subtreeAbsent(err) {
 		reader, err = u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck)
 	}
 

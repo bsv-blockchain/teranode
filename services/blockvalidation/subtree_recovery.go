@@ -236,8 +236,9 @@ func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subt
 			return nil
 		}
 
-		// A request that timed out while our own context is alive is the peer's, not ours.
-		peerTimedOut := errors.IsContextError(fetchErr) && ctx.Err() == nil
+		// A request that timed out while our own context is alive is the peer's, unless our own store
+		// is what timed out.
+		peerTimedOut := errors.IsContextError(fetchErr) && ctx.Err() == nil && !errors.Is(fetchErr, errors.ErrStorageError)
 
 		if (errors.IsLocalError(fetchErr) || isLocalProcessingFault(fetchErr)) && !peerTimedOut {
 			return fetchErr
@@ -289,7 +290,7 @@ func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Blo
 		}
 
 		for _, fileType := range setMinedSubtreeFileTypes {
-			if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !errors.Is(setErr, errors.ErrNotFound) {
+			if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
 				failed++
 				lastErr = setErr
 			}
