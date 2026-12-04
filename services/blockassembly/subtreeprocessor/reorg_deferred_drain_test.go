@@ -307,8 +307,14 @@ func TestReorgScenario_FastPathDispatcherAnswersBeforeTheDrainRuns(t *testing.T)
 	require.EqualValues(t, 30, sc.stp.QueueLength(), "the queue is still full")
 
 	start := time.Now()
-	_ = sc.stp.GetIncompleteSubtreeMiningData(ctx)
+	data := sc.stp.GetIncompleteSubtreeMiningData(ctx)
 	require.Less(t, time.Since(start), time.Second, "a mining candidate asked for meanwhile is not held behind the drain")
+	require.Nil(t, data, "with completed subtrees there is no incomplete snapshot: candidates use the precomputed data")
+
+	precomputed := sc.stp.GetPrecomputedMiningData()
+	require.NotNil(t, precomputed, "a caller gets mining data while the drain runs")
+	require.NotEmpty(t, precomputed.Subtrees)
+	require.Equal(t, sc.forward[len(sc.forward)-1].Header.Hash(), precomputed.PreviousHeader.Hash(), "the mining data builds on the new tip")
 
 	close(release)
 

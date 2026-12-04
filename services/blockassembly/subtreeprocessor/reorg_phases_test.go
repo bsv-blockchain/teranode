@@ -1001,10 +1001,10 @@ func BenchmarkReorgPath(b *testing.B) {
 }
 
 // BenchmarkReorgPathUnderIntake is BenchmarkReorgPath's fast=on case while transactions arrive at 0.3,
-// 0.75 and 1.3M tx/s, the rates of the design's drain estimate. critical_path_ms is what block
-// assembly waits for (every phase of the reorgBlocks op); drain_off_path_ms is the queue drain that runs
-// after the reorg has answered (the reorgDrain op), which is zero while the drain is still part of the
-// reorg. ns/pending_tx covers both, and the intake generator's own shutdown.
+// 0.75 and 1.3M tx/s, the rates of the design's drain estimate. critical_path_ms is every phase of the
+// reorgBlocks op; drain_off_path_ms is the queue drain that runs after the reorg has answered (the
+// reorgDrain op), which is zero while the drain is still part of the reorg. ns/pending_tx covers both,
+// and the intake generator's own shutdown.
 func BenchmarkReorgPathUnderIntake(b *testing.B) {
 	if testing.Short() {
 		b.Skip("three intake rates; the benchmark-compare job runs with -short")
