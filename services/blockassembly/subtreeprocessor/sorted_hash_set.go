@@ -444,8 +444,9 @@ func (s *SortedHashSet) Positions() uint64 {
 // IterPositions calls f once for every distinct hash with the position Find answers
 // for it, on up to workers goroutines, one partition per goroutine at a time. Within
 // a partition the hashes come in ascending order; partitions run concurrently, so f
-// must be safe for concurrent use, and part tells it which partition it is in. It
-// panics if the set is not frozen.
+// must be safe for concurrent use, and part tells it which partition it is in. hash
+// points into the frozen set, to save a copy per hash: f must not write through it,
+// or the order Find relies on breaks. It panics if the set is not frozen.
 func (s *SortedHashSet) IterPositions(workers int, f func(part int, pos uint64, hash *chainhash.Hash)) {
 	if !s.frozen.Load() {
 		panic(errNotFrozen)
