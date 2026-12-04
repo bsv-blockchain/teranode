@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -179,7 +180,7 @@ func TestProcessBatchResultsForSetMinedExpressions_KeyNotFoundIsHardError(t *tes
 		utxo.MinedBlockInfo{BlockID: 99},
 	)
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "setMined callers match a missing record by its code")
 	assert.NotContains(t, got, *hash, "KEY_NOT_FOUND must not synthesize a result-map entry")
 }
 

@@ -620,8 +620,8 @@ type ParentOutput struct {
 	// Height is the creation height, valid only when Status is ParentOutputMined.
 	Height uint32
 	// LanePosition is the parent transaction's own lane position (util/lane), read in the same
-	// call. Zero means the store did not read it or holds none: a store reads it only with lane
-	// positions on (utxostore_laneMigration shadow), and a parent created before that has none.
+	// call. Zero means the store did not read it or holds none, as for a parent created before
+	// lane positions were on.
 	LanePosition uint64
 	// IsCoinbase is whether the parent is a coinbase, read in the same call, for the lanes shadow
 	// only. Like LanePosition it is filled only with lane positions on, by the stores that give
@@ -645,6 +645,11 @@ type MinedBlockInfo struct {
 	SubtreeIdx     int
 	OnLongestChain bool
 	UnsetMined     bool // if true, the mined info will be removed from the tx
+	// LanePositions, set only at utxostore_laneMigration shadow and never with UnsetMined, asks the
+	// store to report each record's own lane position from the mined write's reply into it, for
+	// block validation's lanes membership check. Nil asks nothing: the write and its reply are as
+	// before. The SQL store ignores it.
+	LanePositions *MinedLanePositions
 }
 
 // Store defines the interface for UTXO management operations.
