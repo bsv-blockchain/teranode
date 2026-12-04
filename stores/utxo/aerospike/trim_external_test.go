@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,6 +158,15 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 		require.Equal(t, tx.Outputs[i].Satoshis, parent.Outputs[i].Satoshis)
 		require.Equal(t, *tx.Outputs[i].LockingScript, *parent.Outputs[i].LockingScript)
 	}
+
+	// The file records the transaction's creation height and that it is not a coinbase.
+	blob, err := store.externalStore.Get(ctx, hash[:], fileformat.FileTypeOutputs)
+	require.NoError(t, err)
+
+	wrapper, err := utxopersister.NewUTXOWrapperFromBytes(blob)
+	require.NoError(t, err)
+	require.Equal(t, height, wrapper.Height)
+	require.False(t, wrapper.Coinbase)
 
 	// The spend path: a kept output answers as mined, any other index as no such output.
 	outpoints := make([]utxo.Outpoint, len(tx.Outputs)+1)
@@ -325,6 +336,7 @@ func TestTrimExternalTx(t *testing.T) {
 			require.Len(t, writes.sets, 1)
 			require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
 			require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
+			require.Zero(t, writes.sets[0].DAH, ".outputs lives as long as the record")
 
 			outcome, err = store.TrimExternalTx(ctx, hash, false)
 			require.NoError(t, err)
@@ -368,19 +380,47 @@ func TestTrimExternalTx(t *testing.T) {
 		requireExternalFiles(t, store, hash, true, false)
 	})
 
-	t.Run("keeps .tx when a paged record has lost its page count", func(t *testing.T) {
+	// A paged record whose page count or page slots are not what its outputs need keeps .tx.
+	pageFaults := []struct {
+		name      string
+		recordNum uint32
+		bins      aerospike.BinMap
+	}{
+		{"lost its page count", 0, aerospike.BinMap{fields.TotalExtraRecs.String(): nil}},
+		{"a page holds too few slots", 1, aerospike.BinMap{fields.Utxos.String(): []interface{}{}}},
+	}
+
+	for _, tc := range pageFaults {
+		t.Run("keeps .tx when a paged record "+tc.name, func(t *testing.T) {
+			store := newTrimTestStore(t, false)
+			store.utxoBatchSize = 2
+			tx := createMined(t, store, []trimOutput{dataOutput, payOutput, payOutput}, 500)
+			hash := tx.TxIDChainHash()
+
+			keySource := hash[:]
+			if tc.recordNum > 0 {
+				keySource = uaerospike.CalculateKeySourceInternal(hash, tc.recordNum)
+			}
+
+			key, keyErr := aerospike.NewKey(store.namespace, store.setName, keySource)
+			require.NoError(t, keyErr)
+			require.NoError(t, store.client.Put(nil, key, tc.bins))
+
+			_, err := store.TrimExternalTx(ctx, hash, false)
+			require.Error(t, err)
+			requireExternalFiles(t, store, hash, true, false)
+		})
+	}
+
+	t.Run("fails when .tx cannot be deleted", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
-		store.utxoBatchSize = 2
-		tx := createMined(t, store, []trimOutput{dataOutput, payOutput, payOutput}, 500)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
 		hash := tx.TxIDChainHash()
 
-		key, keyErr := aerospike.NewKey(store.namespace, store.setName, hash[:])
-		require.NoError(t, keyErr)
-		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.TotalExtraRecs.String(): nil}))
+		store.externalStore = &optionsRecordingStore{Store: store.externalStore, delErr: errors.NewStorageError("disk")}
 
 		_, err := store.TrimExternalTx(ctx, hash, false)
 		require.Error(t, err)
-		requireExternalFiles(t, store, hash, true, false)
 	})
 
 	t.Run("keeps .tx when .outputs reads back other bytes", func(t *testing.T) {
@@ -493,6 +533,7 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 			{"mid-create", aerospike.BinMap{fields.External.String(): true, fields.Creating.String(): true}, TrimExternalCreating},
 			{"conflicting", aerospike.BinMap{fields.External.String(): true, fields.Conflicting.String(): true}, TrimExternalConflicting},
 			{"no block", aerospike.BinMap{fields.External.String(): true}, TrimExternalNotMined},
+			{"unmined since set", aerospike.BinMap{fields.External.String(): true, fields.BlockHeights.String(): []interface{}{500}, fields.UnminedSince.String(): 600}, TrimExternalNotMined},
 		}
 
 		for _, tc := range cases {
@@ -528,6 +569,23 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 		}
 	})
 
+	t.Run("record slot counts", func(t *testing.T) {
+		store := &Store{utxoBatchSize: 2}
+		bad := []struct {
+			name string
+			bins aerospike.BinMap
+		}{
+			{"no totalUtxos", aerospike.BinMap{fields.Utxos.String(): []interface{}{nil}}},
+			{"negative totalUtxos", aerospike.BinMap{fields.TotalUtxos.String(): -1, fields.Utxos.String(): []interface{}{}}},
+			{"master holds a malformed slot", aerospike.BinMap{fields.TotalUtxos.String(): 1, fields.Utxos.String(): []interface{}{[]byte{1}}}},
+		}
+
+		for _, tc := range bad {
+			_, err := store.recordUtxoHashes(&hash, tc.bins)
+			require.Error(t, err, tc.name)
+		}
+	})
+
 	t.Run("reader bound", func(t *testing.T) {
 		wrapper := &utxopersister.UTXOWrapper{UTXOs: []*utxopersister.UTXO{{Index: 3}, {Index: 9}}}
 		require.True(t, outputsFileReadable(&utxopersister.UTXOWrapper{}, 10), "no kept output")
@@ -547,12 +605,21 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 	})
 }
 
-// optionsRecordingStore records the options of each .outputs write it passes on and, when
-// outputsRead is set, answers a read of .outputs with it.
+// optionsRecordingStore records the options of each .outputs write it passes on. When set,
+// outputsRead answers a read of .outputs and delErr answers a delete.
 type optionsRecordingStore struct {
 	blob.Store
 	sets        []*options.Options
 	outputsRead []byte
+	delErr      error
+}
+
+func (s *optionsRecordingStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	if s.delErr != nil {
+		return s.delErr
+	}
+
+	return s.Store.Del(ctx, key, fileType, opts...)
 }
 
 func (s *optionsRecordingStore) Get(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) ([]byte, error) {
