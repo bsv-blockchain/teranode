@@ -9576,6 +9576,11 @@
 <td>Duration of resetting subtree processor</td>
 </tr>
 <tr>
+<td><code>teranode_subtreeprocessor_reorg_tip_to_start_seconds</code></td>
+<td>Histogram</td>
+<td>Time from the start of the block-announcement pass behind a fork reorg to the processor starting it, the processor's queue wait included. One pass can run several moves, so a fork reorg after an earlier catch-up or reset in the same pass also counts that earlier work. Not a phase of <code>reorg_phase_seconds</code>: those add up to the reorg's own total, and this wait comes before it</td>
+</tr>
+<tr>
 <td><code>teranode_subtreeprocessor_dynamic_subtree_size</code></td>
 <td>Gauge</td>
 <td>Size of the dynamic subtree in the subtree processor</td>
