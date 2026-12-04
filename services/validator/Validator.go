@@ -1891,9 +1891,10 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		txMetaData.InBlock = validationOptions.InBlock
 
 		// An outpoint-only spend read no parent, so its parents' positions are the ones its spends
-		// answered, which the store has checked under strict lane input.
+		// answered, which the store has checked under strict lane input. A store whose spends answer
+		// none, as SQL's do, gives no list, and the txmeta is skipped as parents_not_read.
 		if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneShadow() {
-			parentLanes = spendParentLanes(tx, spentUtxos)
+			parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
 		}
 
 		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
@@ -2905,25 +2906,6 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecor
 	b, err := data.MetaBytes()
 
 	return b, txmetacache.WireActionADD, err
-}
-
-// spendParentLanes is the lane position of each distinct parent of tx, in TxInpoints parent order,
-// from what its spends answered, with zero for a parent whose spend answered none; nil when the
-// spends do not match the inputs.
-func spendParentLanes(tx *bt.Tx, spends []*utxo.Spend) []uint64 {
-	if len(spends) == 0 || len(spends) != len(tx.Inputs) {
-		return nil
-	}
-
-	inputLanes := make([]uint64, len(spends))
-
-	for i, sp := range spends {
-		if sp != nil {
-			inputLanes[i] = sp.ParentLanePosition
-		}
-	}
-
-	return utxo.ParentLanePositions(tx, inputLanes)
 }
 
 // laneTxMetaMiss is why data's txmeta cannot carry lane positions, or "" when it can.

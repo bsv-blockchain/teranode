@@ -999,3 +999,51 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
 		require.Equal(t, []uint64{parentPosition}, parents)
 	})
 }
+
+// SQL's spends answer no parent positions, so under strict lane input an outpoint-only spend there
+// skips its txmeta as parents_not_read, not as a parent without a position.
+func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnSQL(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	u, err := url.Parse("sqlitememory:///outpointonly_strict_sql")
+	require.NoError(t, err)
+
+	store, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBlockHeight(500))
+	require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+	script := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x64})
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(14, 1), lane.Pack(14, 2)))
+	parent := storedParent(t, store, 0x64, 0, script)
+
+	tSettings.UtxoStore.SetLaneConversionFinished(true)
+
+	producer := kafka.NewKafkaAsyncProducerMock()
+	v := &Validator{
+		logger:                    ulogger.NewErrorTestLogger(t),
+		utxoStore:                 store,
+		settings:                  tSettings,
+		txValidator:               NewTxValidator(ulogger.NewErrorTestLogger(t), tSettings),
+		stats:                     gocore.NewStat("validator"),
+		txmetaKafkaProducerClient: producer,
+	}
+
+	notRead := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead)
+	missing := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+	child := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
+	_, err = v.ValidateWithOptions(ctx, child, 500, &Options{SkipScriptValidation: true, SkipPolicyChecks: true, OutpointOnlySpend: true, IgnoreLocked: true})
+	require.NoError(t, err)
+
+	require.InDelta(t, notRead+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
+	require.InDelta(t, missing, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0)
+	require.Empty(t, producer.PublishChannel())
+}

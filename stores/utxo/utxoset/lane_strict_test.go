@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -102,6 +103,38 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, md.SpendingDatas[0])
 		require.Equal(t, loser.TxIDChainHash(), md.SpendingDatas[0].TxID, "the loser keeps the output")
+	})
+
+	t.Run("a netted list holding a child stored before, whose parent holds no position", func(t *testing.T) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+
+		const height = 831
+
+		parent := tests.BuildMultiWorkload(t, 0xfc, 1, 1).Roots[0]
+		_, _, err := full.SpendAndCreate(ctx, parent, height-1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		// Stored unmined while lane input was lenient: its spend took the parent's coin then.
+		child := childOf(t, parent, 0)
+		_, _, err = full.SpendAndCreate(ctx, child, height-1, utxo.WithLanePosition(lane.Pack(5, 62_301)))
+		require.NoError(t, err)
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		full.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 62_302), lane.Pack(5, 62_303)))
+		t.Cleanup(func() { full.SetLanePositionSource(nil) })
+
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{child}), height, belowCheckpointOptions(height)...)
+			if err == nil {
+				require.Len(t, results, 1)
+				err = results[0].Err
+			}
+
+			require.True(t, utxo.IsLaneParentMissing(err), "attempt %d: %v", attempt, err)
+		}
 	})
 
 	t.Run("no lane column on the coin rows", func(t *testing.T) {

@@ -69,6 +69,40 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 		return nil
 	}
 
+	return s.checkSpendLanes(ctx, s.pool, spends)
+}
+
+// checkIdentityLanes is the strict check of the transactions of a netted chunk stored before it
+// (the identity route), which the chunk does not spend again: each spend such a transaction made
+// of a parent outside the list is checked as a repeat of it is on every other route.
+func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx) error {
+	var spends []*utxo.Spend
+
+	for _, it := range chunk {
+		if !it.ident {
+			continue
+		}
+
+		for vin, in := range it.tx.Inputs {
+			if it.netted != nil && it.netted[vin] {
+				continue
+			}
+
+			spends = append(spends, &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return s.checkSpendLanes(ctx, dbTx, spends)
+}
+
+// rowQuerier is a pool or a database transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// checkSpendLanes refuses the first of spends whose coin, live or in the spend journal, holds no
+// valid lane position, or the first of them on a database without the coin column.
+func (s *Store) checkSpendLanes(ctx context.Context, q rowQuerier, spends []*utxo.Spend) error {
 	ukeys := make([][16]byte, 0, len(spends))
 	txids := make([][]byte, 0, len(spends))
 	checked := make([]*utxo.Spend, 0, len(spends))
@@ -93,7 +127,7 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 
 	var n int64
 
-	err := s.pool.QueryRow(ctx, spendLanesSQL, ukeys, txids).Scan(&n)
+	err := q.QueryRow(ctx, spendLanesSQL, ukeys, txids).Scan(&n)
 
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):

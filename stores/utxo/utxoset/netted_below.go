@@ -731,6 +731,12 @@ func (s *Store) netBelowClaim(ctx context.Context, dbTx pgx.Tx, p *createPlan) (
 // must be there: a new transaction has never spent before, so a missing coin is a store fault.
 func (s *Store) netBelowDeletes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool,
 	flags utxo.IgnoreFlags, blockHeight uint32) error {
+	if s.laneStrict() {
+		if err := s.checkIdentityLanes(ctx, dbTx, chunk); err != nil {
+			return err
+		}
+	}
+
 	var items []*spendItem
 
 	for _, it := range chunk {
