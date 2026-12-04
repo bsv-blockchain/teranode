@@ -4297,3 +4297,41 @@ func TestSequentialSpendAndCreateCopiesTheParentsPositionsFromItsSpends(t *testi
 		})
 	}
 }
+
+// endConflicting leaves the text of a failed finalize out of the error it returns, for the same
+// reason its mark branch does: the retry predicate reads a context error in the text and would
+// classify a timeout of the finalize's own bound as not retryable, so the pass would not repeat.
+func TestEndConflictingKeepsAFinalizeDeadlineOutOfItsError(t *testing.T) {
+	tx := scriptedTwoInputTx(t)
+
+	for _, tc := range []struct {
+		name      string
+		finalize  error
+		retryable bool
+	}{
+		{
+			name:      "a finalize that reached its own bound is retryable",
+			finalize:  errors.NewStorageError("finalize: %v", context.DeadlineExceeded),
+			retryable: true,
+		},
+		{
+			name:      "an ordinary finalize failure is retryable too",
+			finalize:  errors.NewStorageError("finalize: the store refused the write"),
+			retryable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSequentialStore{finalizeErr: tc.finalize}
+
+			err := endConflicting(context.Background(), ulogger.TestLogger{}, f, tx,
+				[]byte("attempt"), []byte("lease"), true,
+				errors.NewTxConflictingError("an input was taken"))
+
+			require.Error(t, err)
+			require.Equal(t, tc.retryable, errors.IsRetryableError(err),
+				"the pass is repeated; got %v", err)
+			require.NotContains(t, err.Error(), context.DeadlineExceeded.Error(),
+				"no context error reaches the text the predicate matches")
+		})
+	}
+}

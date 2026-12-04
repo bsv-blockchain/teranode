@@ -2144,6 +2144,17 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 		// Another actor's finalize of this attempt cleared the creating state, and the record is
 		// conflicting all the same.
 		if !IsAlreadyFinal(err) {
+			// A finalize that reached its own bound (rollbackContext) ends in a context error,
+			// and the retry predicate refuses an error that holds one, matched by its text too.
+			// Such an error is replaced, for the reason the mark branch above gives, so the pass
+			// is repeated; its text goes to the log. Every other failure is passed on as it is,
+			// because callers read what it says about the record.
+			if errors.IsContextError(err) {
+				logger.Errorf("RollForwardCreating: tx %s is conflicting and its record could not be completed within the bound of the finalize: %v", hash.String(), err)
+
+				return errors.NewStorageError("RollForwardCreating: tx %s is conflicting and its record could not be completed, it is left creating for a later pass", hash.String())
+			}
+
 			return err
 		}
 	}
