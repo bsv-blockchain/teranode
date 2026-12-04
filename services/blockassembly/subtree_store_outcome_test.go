@@ -1008,7 +1008,7 @@ func storedSetServer(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoredSet)
 }
 
 // A stored subtree and its meta add the root to the set when the result is posted, whether the
-// first write or a retry stored it, or the prefix stalls; a settled retry is no longer in flight.
+// first write or a retry stored it; a settled retry is no longer in flight.
 func TestStoredSet_AStoredSubtreeAddsTheRoot(t *testing.T) {
 	tests := []struct {
 		name      string
