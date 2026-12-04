@@ -95,9 +95,9 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	// acquisition in this pass, so they cannot fill the batches that deletions for other stores need.
 	misconfigured := make(map[storetypes.BlobStoreType]struct{})
 
-	// Deletions this pass tried that are still queued: files not on disk yet, within maxRetries blocks of
-	// their delete height, and failures waiting for their next attempt. The query hands out the oldest due rows first, so they come straight back in
-	// the next acquisition. Each is tried once per pass, and each acquisition asks for that many more
+	// Deletions this pass tried that are still queued: failures and files not on disk yet, each with
+	// attempts left. The query hands out the oldest due rows first, so they come straight back in the
+	// next acquisition. Each is tried once per pass, and each acquisition asks for that many more
 	// rows, so the pass still reaches the deletions behind them.
 	triedThisPass := make(map[int64]struct{})
 
@@ -105,8 +105,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	for {
 		// Each acquisition hands back the rows this pass already tried before any new ones. Once more
 		// than a batch of them are held, the rest wait for the next pass, so no acquisition asks for
-		// more than two batches. A held missing file's row leaves the queue once a pass finds it
-		// maxRetries blocks or more past its delete height; a failed row after maxRetries failures.
+		// more than two batches. A held row leaves the queue on its maxRetries-th attempt.
 		if len(triedThisPass) > int(batchSize) {
 			s.logger.Infof("[pruner][%s:%d] blob deletion: %d deletions this pass could not complete are still queued, leaving the rest for the next pass", blockHashStr, blockHeight, len(triedThisPass))
 			break
@@ -132,24 +131,26 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			break
 		}
 
-		var untried int
+		// Rows of a type that was already excluded are not new work: a blockchain service that
+		// predates excludeStoreTypes returns them anyway. Nor are rows this pass already tried.
+		var untried, alreadyHeld int
 		for _, d := range deletions {
+			if _, held := misconfigured[storetypes.BlobStoreType(d.StoreType)]; held {
+				alreadyHeld++
+				continue
+			}
+
 			if _, tried := triedThisPass[d.Id]; !tried {
 				untried++
 			}
 		}
 
 		if untried == 0 {
-			break
-		}
-
-		// Rows of a type that was already excluded: a blockchain service that predates
-		// excludeStoreTypes returns them anyway
-		var alreadyHeld int
-		for _, d := range deletions {
-			if _, held := misconfigured[storetypes.BlobStoreType(d.StoreType)]; held {
-				alreadyHeld++
+			if alreadyHeld > 0 {
+				s.logger.Warnf("[pruner][%s:%d] blob deletion: blockchain service returned deletions for held store types %v and none this pass has not tried, stopping this pass", blockHashStr, blockHeight, excluded)
 			}
+
+			break
 		}
 
 		batchStartTime := time.Now()
@@ -158,6 +159,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		// Track completed and failed deletions for this batch
 		completedIDs := make([]int64, 0, len(deletions))
 		failedIDs := make([]int64, 0, len(deletions))
+		missingIDs := make([]int64, 0)
 		terminalIDs := make([]int64, 0)
 
 		var deletedCount, notFoundCount, failCount, heldCount int64
@@ -211,21 +213,22 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				}
 			} else if result == deletionNotFound {
 				// The file may not be published yet: a plain write schedules its deletion before it
-				// writes the body, and a body due at once can be found missing in between. The
-				// deletion stays queued, so a later pass deletes the file once it has appeared, until
-				// a pass finds it still missing maxRetries blocks or more past its delete height.
-				// Then the file is taken as never coming, and the deletion is dropped.
+				// writes the body, and a body due at once can be found missing in between. A missing
+				// file uses one attempt, as a failure does, so a later pass deletes the file once it
+				// has appeared. On its maxRetries-th attempt the file is taken as never coming, and
+				// the deletion is dropped. Scheduling the deletion again resets its attempts.
 				notFoundCount++
+				missingIDs = append(missingIDs, deletion.Id)
+				triedThisPass[deletion.Id] = struct{}{}
 
-				if missingForTooLong(safeHeight, deletion.DeleteAtHeight, maxRetries) {
-					completedIDs = append(completedIDs, deletion.Id)
+				if int(deletion.RetryCount)+1 >= maxRetries {
+					terminalIDs = append(terminalIDs, deletion.Id)
 					droppedMissing[storeType]++
-					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk, dropping its deletion",
-						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk after %d attempts, dropping its deletion",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1)
 				} else {
-					triedThisPass[deletion.Id] = struct{}{}
-					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet, leaving its deletion for the next pass",
-						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet (attempt %d/%d), leaving its deletion for the next pass",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1, maxRetries)
 				}
 			} else {
 				completedIDs = append(completedIDs, deletion.Id)
@@ -258,7 +261,8 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		s.logger.Infof("[pruner][%s:%d] blob deletion: completing batch %d - %s deleted, %s not found, %s failed",
 			blockHashStr, blockHeight, batchNum, util.FormatComma(deletedCount), util.FormatComma(notFoundCount), util.FormatComma(int64(len(failedIDs))))
 
-		err = s.blockchainClient.CompleteBlobDeletionBatch(ctx, batchToken, completedIDs, failedIDs, maxRetries)
+		// A missing file's attempt is counted the way a failure's is, by the service
+		err = s.blockchainClient.CompleteBlobDeletionBatch(ctx, batchToken, completedIDs, append(failedIDs, missingIDs...), maxRetries)
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] blob deletion: failed to complete batch %d: %v", blockHashStr, blockHeight, batchNum, err)
 			blobDeletionErrorsTotal.WithLabelValues("completion").Inc()
@@ -282,13 +286,6 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		totalNotFound += notFoundCount
 		totalFail += failCount
 		totalHeld += heldCount
-
-		// A blockchain service that predates excludeStoreTypes hands held deletions straight back. Once a
-		// batch is nothing but those, stop: the next trigger tries again.
-		if alreadyHeld == len(deletions) {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: blockchain service returned only deletions for held store types %v, stopping this pass", blockHashStr, blockHeight, excluded)
-			break
-		}
 	}
 
 	// Log overall summary if we processed multiple batches
@@ -438,15 +435,4 @@ func (s *Server) updateBlobDeletionMetrics() {
 			}
 		}
 	}
-}
-
-// missingForTooLong reports whether a deletion whose file is missing is maxRetries blocks or more
-// past its delete height at safeHeight. It counts blocks, not passes: passes usually run once a
-// block, but need not. With maxRetries 0 it is dropped the first time its file is found missing.
-func missingForTooLong(safeHeight, deleteAtHeight uint32, maxRetries int) bool {
-	if maxRetries <= 0 {
-		return true
-	}
-
-	return safeHeight >= deleteAtHeight && uint64(safeHeight-deleteAtHeight) >= uint64(maxRetries)
 }
