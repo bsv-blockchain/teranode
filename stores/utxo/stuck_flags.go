@@ -650,7 +650,8 @@ func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
 	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]*recentStuckFlagCheck), now: time.Now}
 }
 
-// Window is how long after a parent's check starts the next check of it is skipped.
+// Window is the shortest time from the start of a parent's check to the next one; a check still
+// running after it keeps the parent claimed until it ends.
 func (r *RecentStuckFlagChecks) Window() time.Duration {
 	return r.window
 }
