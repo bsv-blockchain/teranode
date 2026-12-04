@@ -324,9 +324,19 @@ func TestFailedForkReorg_CatchUpIsRefusedUntilAReset(t *testing.T) {
 func TestFailedForkReorg_PanicIsRefusedUntilAReset(t *testing.T) {
 	f := newFailedForkReorgFixture(t)
 	f.onFirstForwardStep(func(_ *SubtreeProcessor) { panic("injected") })
+	logger := &phaseLogger{}
+	f.stp.logger = logger
+	metricBefore := phaseSampleCount(t, "reorgBlocks", "after_last_phase")
 
 	err := f.stp.Reorg([]*model.Block{f.blockA}, []*model.Block{f.blockF})
 	require.ErrorContains(t, err, "panicked")
+	require.Equal(t, metricBefore+1, phaseSampleCount(t, "reorgBlocks", "after_last_phase"))
+	phases := logger.phases("reorgBlocks")
+	require.NotEmpty(t, phases)
+	failedAt := slices.Index(phases, "after_last_phase")
+	require.GreaterOrEqual(t, failedAt, 0, "the panic records the failing phase")
+	require.Subset(t, []string{"disk_map_cleanup"}, phases[failedAt+1:], "only the disk map cleanup follows it")
+	require.Contains(t, logger.summary("reorgBlocks"), " after_last_phase=")
 
 	before := f.state(t)
 
