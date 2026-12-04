@@ -544,6 +544,8 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			if tt.remoteRecord {
 				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
 
+				// The client is built on the read's context, whose end also closes it; the count shows the
+				// explicit close, and the failed call shows the connection is gone either way.
 				_, err = oneShot.LaneConversionFinished(ctx)
 				require.Error(t, err, "its connection is closed")
 				for _, retained := range d.constructedClients {
