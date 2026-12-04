@@ -447,6 +447,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
+		{name: "lanes, a clear that panics: no retry, a warning, the claim released", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), beforeClear: func() { panic("store fault") }}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}
 
 	for _, tc := range cases {
@@ -492,6 +493,21 @@ func TestRefusedSpendCheck(t *testing.T) {
 
 				return len(stuckFlagChecksInFlight.calls) == 0
 			}, 5*time.Second, time.Millisecond, "the checks finish")
+
+			if check.Recent != nil {
+				require.Eventually(t, func() bool {
+					check.Recent.mu.Lock()
+					defer check.Recent.mu.Unlock()
+
+					for _, p := range tc.parents {
+						if claim, ok := check.Recent.checked[p]; ok && claim.running {
+							return false
+						}
+					}
+
+					return true
+				}, 5*time.Second, time.Millisecond, "every claim is released")
+			}
 
 			if tc.wantDeadline > 0 {
 				require.WithinDuration(t, start.Add(tc.wantDeadline), tc.store.deadline, time.Second, "the store sees the check's default deadline")

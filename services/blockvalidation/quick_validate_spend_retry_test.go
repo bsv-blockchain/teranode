@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -715,6 +717,12 @@ func TestBlockRefusedSpendCheckJudge(t *testing.T) {
 	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
+	tSettings := test.CreateBaseTestSettings(t)
+	chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+	chain, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+	require.NoError(t, err)
+
 	cases := []struct {
 		name       string
 		noSettings bool
@@ -723,8 +731,8 @@ func TestBlockRefusedSpendCheckJudge(t *testing.T) {
 		wantBasis  string
 	}{
 		{name: "no settings", noSettings: true},
-		{name: "off", step: settings.LaneMigrationOff, chain: &blockchain.Mock{}},
-		{name: "shadow", step: settings.LaneMigrationShadow, chain: &blockchain.Mock{}, wantBasis: utxo.StuckFlagBasisBlockIDs},
+		{name: "off", step: settings.LaneMigrationOff, chain: chain},
+		{name: "shadow", step: settings.LaneMigrationShadow, chain: chain, wantBasis: utxo.StuckFlagBasisBlockIDs},
 		{name: "shadow without a blockchain client", step: settings.LaneMigrationShadow},
 		{name: "lanes", step: settings.LaneMigrationLanes, wantBasis: utxo.StuckFlagBasisRows},
 	}

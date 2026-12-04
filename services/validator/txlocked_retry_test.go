@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
@@ -410,7 +411,11 @@ func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
 // off, the block-ID judge over the blockchain client at shadow (none without one), the rows judge at
 // rows and lanes, and the test's judge only where a judge is used at all.
 func TestRefusedSpendCheckJudge(t *testing.T) {
-	chain := &blockchain.Mock{}
+	tSettings := test.CreateBaseTestSettings(t)
+	chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+	chain, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+	require.NoError(t, err)
 
 	// The rows judge must read the process's lane reader.
 	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
@@ -458,7 +463,11 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 
 			if !tc.noSettings {
 				require.Equal(t, utxo.CallerSubtreeValidation.String(), check.Caller)
-				require.Nil(t, check.Recent, "a block's transactions are checked every time")
+				if tc.step == settings.LaneMigrationLanes {
+					require.Nil(t, check.Recent, "at lanes a block's transactions are checked every time")
+				} else {
+					require.Same(t, v.stuckFlagChecks, check.Recent, "where a check clears nothing, a block's transactions are checked once a window")
+				}
 				require.Same(t, v.stuckFlagChecks, v.refusedSpendCheck(&Options{}).Recent, "other parents are checked once a window")
 			}
 		})

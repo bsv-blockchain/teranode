@@ -470,8 +470,8 @@ func RefusedSpendParents(spends []*Spend) []chainhash.Hash {
 }
 
 // RefusedSpendCheck runs the check-and-clear on the parents of a spend the store refused, for the
-// validator, block validation and subtree validation. What it does follows the
-// utxostore_laneMigration step:
+// validator and block validation. Subtree validation has no check of its own: the transactions it
+// sends the validator are checked there. What it does follows the utxostore_laneMigration step:
 //   - off (or an unknown value): nothing, and nothing is read;
 //   - shadow and rows: a check-only run, which writes nothing and counts would_clear for a stuck
 //     flag the clear would take off, because the mined write still runs and clears a mined
@@ -710,7 +710,9 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) string {
 
 // stuckFlagChecksInFlight shares one check of a parent among the refused spends in this process
 // that ask for it at once. On Aerospike a second clear would meet the first's creation lock and
-// refuse, failing a block whose parent the first clear frees.
+// refuse, failing a block whose parent the first clear frees. A caller with a window (Recent) skips a
+// parent its window has claimed, so it joins only a check that a caller without one started. The
+// shared check's metrics carry the caller label of the caller that started it.
 var stuckFlagChecksInFlight = &inFlightStuckFlagChecks{calls: make(map[inFlightStuckFlagKey]*inFlightStuckFlagCall)}
 
 type inFlightStuckFlagChecks struct {
@@ -755,7 +757,7 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 		go func() {
 			defer cancel()
 
-			res, err := check(checkCtx)
+			res, err := runStuckFlagCheck(checkCtx, check)
 
 			g.mu.Lock()
 			delete(g.calls, key)
@@ -782,6 +784,18 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// runStuckFlagCheck runs check and turns a panic in it into the check's error, so the check still
+// ends: its callers get the error and what waits on its end still runs.
+func runStuckFlagCheck(ctx context.Context, check func(context.Context) (*StuckFlagResult, error)) (res *StuckFlagResult, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			res, err = nil, errors.NewProcessingError("the stuck-flag check panicked: %v", recovered)
+		}
+	}()
+
+	return check(ctx)
 }
 
 // release marks parent's check finished; its window still runs from when the check started.
