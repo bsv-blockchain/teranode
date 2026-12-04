@@ -86,6 +86,13 @@ jobs:
             }
 
             const [, numberText, mergeSha, claimedBaseSha, baseRef] = match;
+            // Branch names reach the scanner arguments, so only plain ASCII
+            // ref characters are accepted.
+            const refPattern = /^[A-Za-z0-9._\/-]{1,255}$/;
+            if (!refPattern.test(baseRef)) {
+              core.setFailed('Run-name base ref has characters outside [A-Za-z0-9._/-] or is too long.');
+              return;
+            }
             const prNumber = Number(numberText);
             const runHeadRepo = run.head_repository?.full_name || '';
 
@@ -215,7 +222,12 @@ jobs:
 
             core.setOutput('active', 'true');
             core.setOutput('number', String(prNumber));
-            core.setOutput('head_ref', pr.head.ref);
+            // A display label in SonarCloud only: characters outside the
+            // allowed set become '_' and the length is capped.
+            const headLabel = refPattern.test(pr.head.ref)
+              ? pr.head.ref
+              : (pr.head.ref.replace(/[^A-Za-z0-9._\/-]/g, '_').slice(0, 255) || 'pr-head');
+            core.setOutput('head_ref', headLabel);
             core.setOutput('head_sha', run.head_sha);
             core.setOutput('base_ref', baseRef);
             core.setOutput('base_sha', baseSha);
@@ -268,6 +280,14 @@ jobs:
             exit 1
           fi
 
+          # The repository tracks no symbolic links, and the scanner reads the
+          # tree as regular files only.
+          SYMLINK_COUNT="$(git ls-tree -r "${MERGE_SHA}" | awk '$1 == "120000" { n++ } END { print n + 0 }')"
+          if [ "${SYMLINK_COUNT}" -ne 0 ]; then
+            echo "::error::The tested tree contains ${SYMLINK_COUNT} symbolic link(s); refusing to scan."
+            exit 1
+          fi
+
           git checkout --detach "${MERGE_SHA}"
           git show "${BASE_SHA}:sonar-project.properties" > "${RUNNER_TEMP}/sonar-project.properties"
 
@@ -302,6 +322,13 @@ jobs:
             const matches = (data.artifacts || []).filter((a) => a.name === name && !a.expired);
             if (matches.length !== 1) {
               core.setFailed(`Expected exactly one artifact named ${name}, found ${matches.length}.`);
+              return;
+            }
+            // The zip is held in memory. 1 GiB is about 12x the bundle's size
+            // today (around 87 MB compressed), leaving room for coverage growth.
+            const maxBytes = 1024 * 1024 * 1024;
+            if (!(matches[0].size_in_bytes > 0 && matches[0].size_in_bytes <= maxBytes)) {
+              core.setFailed(`Artifact ${name} is ${matches[0].size_in_bytes} bytes; the limit is ${maxBytes}.`);
               return;
             }
             const zip = await github.rest.actions.downloadArtifact({
@@ -451,4 +478,5 @@ jobs:
               target_url: `https://sonarcloud.io/summary/new_code?id=${projectKey}&pullRequest=${pr}`,
             });
 
-            core.info(`Posted commit status '${state}' (tests=${testsConclusion || 'none'}, qg=${qg || 'none'}, merge=${mergeSha || 'none'}) to ${sha}`);
+            const qgLabel = ['PASSED', 'WARN', 'FAILED'].includes(qg) ? qg : (qg ? 'unrecognised' : 'none');
+            core.info(`Posted commit status '${state}' (tests=${testsConclusion || 'none'}, qg=${qgLabel}, merge=${mergeSha || 'none'}) to ${sha}`);
