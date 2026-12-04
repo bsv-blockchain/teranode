@@ -3123,8 +3123,8 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 
 	var lastErr error
 
-	// stuckChecked marks a transaction whose refused parents were checked for stuck flags, so each
-	// transaction gets one check and one more pass, not one per pass.
+	// stuckChecked records a transaction and a refused parent once a check of that parent counts, so
+	// the parent is not checked again on every pass (retryAfterStuckFlagsOnce says what counts).
 	stuckChecked := make(map[stuckCheck]bool)
 
 	// carried marks, on a retry, the parents withParentsInList put back beside a failed child.
@@ -4034,9 +4034,10 @@ type stuckCheck struct {
 
 // retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A parent the
 // transaction's spends were refused on is checked on each pass that names it until a check counts:
-// at lanes one that cleared, which earns a pass, so the passes this earns are bounded; at shadow and
-// rows the first, so each parent is counted once. A check that did not clear at lanes runs again,
-// since a creation lock held at the first check may have expired by the next pass.
+// at lanes one that leaves it free, cleared or found already clear, which earns a pass, so the passes
+// this earns are bounded; at shadow and rows the first, so each parent is counted once. A check that
+// leaves it stuck at lanes runs again, since a creation lock held at the first check may have expired
+// by the next pass.
 func (u *BlockValidation) retryAfterStuckFlagsOnce(checks *refusedSpendChecks, checked map[stuckCheck]bool, passFree map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
 	check := u.refusedSpendCheck()
 

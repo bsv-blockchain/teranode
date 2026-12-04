@@ -464,8 +464,9 @@ func RefusedSpendParents(spends []*Spend) []chainhash.Hash {
 // validator, block validation and subtree validation. What it does follows the
 // utxostore_laneMigration step:
 //   - off (or an unknown value): nothing, and nothing is read;
-//   - shadow and rows: a check-only run, counted would_clear, which writes nothing, because the
-//     mined write still runs and clears a mined transaction's flags itself;
+//   - shadow and rows: a check-only run, which writes nothing and counts would_clear for a stuck
+//     flag the clear would take off, because the mined write still runs and clears a mined
+//     transaction's flags itself;
 //   - lanes: a check that clears, after which the caller retries the spend once.
 type RefusedSpendCheck struct {
 	// Recent, when set, limits each parent to one check a window.
