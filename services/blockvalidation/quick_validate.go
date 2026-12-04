@@ -2681,6 +2681,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		block.Hash().String(), batch.batchStart, batch.batchEnd, len(txs), len(unspendableTxs), existingCount, listDuration, time.Since(start), applyErr)
 
 	if applyErr != nil {
+		// Under strict lane input a parent without a lane position is a fault of this node's data,
+		// not of the block: the store refused the spend and wrote nothing of it. A ServiceError
+		// makes catch-up retry the block as a local fault and legacy park it to retry later.
+		if utxo.IsLaneParentMissing(applyErr) {
+			lane.CountStrictRefusal(laneQuickValidationService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] the store refused a spend of a parent without a lane position, which strict lane input requires", block.Hash().String(), applyErr)
+		}
+
 		if nets {
 			u.noteNetFailure(block, applyErr)
 		}
@@ -3187,6 +3196,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			u.logger.Warnf("[applyList][%s] the store refused the list of %d transactions, applying them one at a time: %v", block.Hash().String(), len(txs), err)
 
 			return u.applyOneByOne(ctx, block, txs, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+		case utxo.IsLaneParentMissing(err):
+			// A strict lane refusal of the whole list: a repeat meets the same refusal.
+			return err
 		case err != nil:
 			lastErr = err
 			continue
@@ -3227,6 +3239,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
+			case utxo.IsLaneParentMissing(r.Err):
+				// A strict lane refusal: the store wrote nothing of it, and a repeat meets it again.
+				return errors.NewProcessingError("[applyList][%s] transaction %s could not be applied (status %d)", block.Hash().String(), txids[i].String(), r.Status, r.Err)
 			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(passChecks, stuckChecked, stuckFree, txids[i], r.Spends):
 				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
 				// before the retryable case, since a storage error on another input puts a retryable

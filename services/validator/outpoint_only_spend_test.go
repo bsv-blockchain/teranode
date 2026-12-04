@@ -14,10 +14,16 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -891,4 +897,105 @@ func TestValidate_OutpointOnlySpend_LegacyCandidateBlockShape(t *testing.T) {
 				"the error must name the tip height the operator can act on")
 		})
 	}
+}
+
+// Under strict lane input an outpoint-only spend reads no parent, so the utxoset store checks each
+// spent coin's lane position: a parent with one goes out in the child's txmeta (ADDLane), and a
+// parent without one is refused as a fault, counted, with nothing spent, created or published.
+func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	ctx := context.Background()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	if err != nil {
+		test.SkipIfContainerUnavailable(t, err)
+		t.Fatalf("postgres container unavailable: %v", err)
+	}
+
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	first, err := utxoset.New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	require.NoError(t, first.PrepareLaneSchema(ctx))
+	require.NoError(t, first.Close(ctx))
+
+	store, err := utxoset.New(ctx, ulogger.TestLogger{}, tSettings, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+	require.NoError(t, store.SetBlockHeight(500))
+	require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+	script := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x62})
+	parentPosition, childPosition := lane.Pack(13, 1), lane.Pack(13, 2)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(parentPosition))
+	positioned := storedParent(t, store, 0x62, 0, script)
+	store.SetLanePositionSource(nil)
+	unpositioned := storedParent(t, store, 0x63, 0, script)
+	// The refused spend takes the first position and burns it.
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(13, 9), childPosition))
+
+	tSettings.UtxoStore.SetLaneConversionFinished(true)
+
+	producer := kafka.NewKafkaAsyncProducerMock()
+	v := &Validator{
+		logger:                    ulogger.NewErrorTestLogger(t),
+		utxoStore:                 store,
+		settings:                  tSettings,
+		txValidator:               NewTxValidator(ulogger.NewErrorTestLogger(t), tSettings),
+		stats:                     gocore.NewStat("validator"),
+		txmetaKafkaProducerClient: producer,
+	}
+
+	opts := &Options{SkipScriptValidation: true, SkipPolicyChecks: true, OutpointOnlySpend: true, IgnoreLocked: true}
+
+	t.Run("a parent without a position is refused", func(t *testing.T) {
+		before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+
+		child := parentOutputsChild(t, []chainhash.Hash{*unpositioned.TxIDChainHash()}, []uint32{0})
+
+		_, err := v.ValidateWithOptions(ctx, child, 500, opts)
+		require.True(t, utxostore.IsLaneParentMissing(err), "%v", err)
+		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0)
+		require.Empty(t, producer.PublishChannel())
+
+		_, err = store.Get(ctx, child.TxIDChainHash())
+		require.ErrorIs(t, err, errors.ErrTxNotFound)
+
+		utxoHash, err := util.UTXOHashFromOutput(unpositioned.TxIDChainHash(), unpositioned.Outputs[0], 0)
+		require.NoError(t, err)
+
+		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: unpositioned.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+		require.NoError(t, err)
+		require.Nil(t, resp.SpendingData, "the refused spend took nothing")
+	})
+
+	t.Run("a parent with a position goes out in the txmeta", func(t *testing.T) {
+		child := parentOutputsChild(t, []chainhash.Hash{*positioned.TxIDChainHash()}, []uint32{0})
+
+		_, err := v.ValidateWithOptions(ctx, child, 500, opts)
+		require.NoError(t, err)
+
+		require.Len(t, producer.PublishChannel(), 1)
+		msg := <-producer.PublishChannel()
+
+		// One item: a 4-byte count, then the hash, the action, a 4-byte length and the entry.
+		const head = 4 + chainhash.HashSize
+		require.Equal(t, txmetacache.WireActionADDLane, msg.Value[head])
+
+		var back meta.Data
+		parents, err := meta.NewDataFromLaneMetaBytes(msg.Value[head+1+4:], &back)
+		require.NoError(t, err)
+		require.Equal(t, childPosition, back.LanePosition)
+		require.Equal(t, []uint64{parentPosition}, parents)
+	})
 }

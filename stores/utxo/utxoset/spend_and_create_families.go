@@ -1102,7 +1102,7 @@ func (w *nettedWrite) spendOutsideInChunk(ctx context.Context, dbTx pgx.Tx, run 
 		run.spendFailed[k] = true
 		run.st[k] = chunkFailed
 		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed, Spends: it.spends,
-			Err: errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, len(it.spends), first)}
+			Err: spendsFailed(it.spends, failures, len(it.spends), first)}
 	}
 
 	return failed, nil
