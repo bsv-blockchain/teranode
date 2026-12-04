@@ -7563,7 +7563,7 @@
 <td>bool</td>
 <td>false</td>
 <td>utxostore_skipTxBodyBelowCheckpoint</td>
-<td>utxoset only - skip the tx_body write at or below the hardcoded checkpoint</td>
+<td>utxoset and aerospike - skip the transaction body at or below the hardcoded checkpoint; an aerospike record keeps only the outputs a spend can read</td>
 </tr>
 <tr>
 <td>SpendJournalRetentionBlocks</td>
