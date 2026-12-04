@@ -181,6 +181,27 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "page stays locked when only the master is unmined after judgement",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					_, err := f.store.SetMinedMulti(f.ctx, []*chainhash.Hash{&f.hash}, utxo.MinedBlockInfo{
+						BlockID: blockID, BlockHeight: createdAt, UnsetMined: true,
+					})
+					require.NoError(t, err)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+				require.Empty(t, res.Cleared)
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
+				require.ErrorIs(t, spend(t, f, 5, false), errors.ErrTxLocked)
+			},
+		},
+		{
 			name: "not mined on the main chain is left alone",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 1, fields.Locked.String(), true)

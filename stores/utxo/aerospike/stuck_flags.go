@@ -120,6 +120,12 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
 		}
 
+		if record.Index != 0 && !state.Records[0].Stuck() {
+			if err = s.checkStuckMasterFence(hash, fence); err != nil {
+				return state, cleared, err
+			}
+		}
+
 		var recordFence *aerospike.Expression
 		if record.Index == 0 {
 			recordFence = fence
@@ -133,6 +139,29 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	}
 
 	return state, cleared, nil
+}
+
+// checkStuckMasterFence revalidates the mined basis before a page-only clear, where no
+// master write would otherwise apply the decision fence.
+func (s *Store) checkStuckMasterFence(hash chainhash.Hash, fence *aerospike.Expression) error {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
+	if err != nil {
+		return errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), err)
+	}
+
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	policy.FilterExpression = fence
+
+	_, aErr := s.client.Get(policy, key, fields.BlockIDs.String(), fields.LanePosition.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
+			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: 0}
+		}
+
+		return errors.NewStorageError("[StuckFlags][%s] rechecking the master record", hash.String(), aErr)
+	}
+
+	return nil
 }
 
 // readStuckFlags reads the master, then each page it counts, the creation lock when checkLock is set
