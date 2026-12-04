@@ -3014,6 +3014,13 @@ func (b *Block) getAndValidateSubtrees(ctx context.Context, logger ulogger.Logge
 								logger.Debugf("[BLOCK][%s][ID %d] using FileTypeSubtreeToCheck for subtree %s", blockHash, blockID, subtreeHash)
 								return readCloser, nil
 							}
+
+							// A fault reading the to-check file is returned as it is, so a caller that
+							// fetches a missing subtree does not take it for one.
+							if !errors.Is(err, errors.ErrNotFound) {
+								return nil, err
+							}
+
 							// Still not found, return the original NOT_FOUND error
 							return nil, errors.ErrNotFound
 						}

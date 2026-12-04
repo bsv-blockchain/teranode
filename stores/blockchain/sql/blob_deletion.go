@@ -27,6 +27,9 @@ type ScheduleRequest struct {
 	FileType       string
 	StoreType      int32
 	DeleteAtHeight uint32
+	// KeepLater keeps an existing deletion that is due later than DeleteAtHeight, in the same
+	// statement, so no other writer can land between the read and the write.
+	KeepLater bool
 }
 
 // ListFilters represents filters for listing scheduled deletions.
@@ -46,13 +49,17 @@ func (s *SQL) ScheduleBlobDeletion(ctx context.Context, req *ScheduleRequest) (i
         VALUES ($1, $2, $3, $4)
         ON CONFLICT (blob_key, file_type, store_type)
         DO UPDATE SET
-            delete_at_height = EXCLUDED.delete_at_height,
+            delete_at_height = CASE
+                WHEN $5 AND scheduled_blob_deletions.delete_at_height > EXCLUDED.delete_at_height
+                THEN scheduled_blob_deletions.delete_at_height
+                ELSE EXCLUDED.delete_at_height
+            END,
             retry_count = 0,
             last_retry_at = NULL
     `
 
 	result, err := s.db.ExecContext(ctx, insertQuery,
-		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+		req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight, req.KeepLater)
 	if err != nil {
 		return 0, errors.NewStorageError("failed to schedule blob deletion", err)
 	}
@@ -89,6 +96,27 @@ func (s *SQL) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType s
 	}
 
 	return nil
+}
+
+// ExtendBlobDeletion moves the scheduled deletion of a blob to deleteAtHeight, or leaves it where it
+// is when it is already due later. It never inserts, so a blob with no scheduled deletion, such as
+// one made permanent, keeps none, and it reports false then.
+func (s *SQL) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `
+        UPDATE scheduled_blob_deletions
+        SET delete_at_height = CASE WHEN delete_at_height < $4 THEN $4 ELSE delete_at_height END
+        WHERE blob_key = $1 AND file_type = $2 AND store_type = $3
+    `, blobKey, fileType, storeType, deleteAtHeight)
+	if err != nil {
+		return false, errors.NewStorageError("failed to extend blob deletion", err)
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, errors.NewStorageError("failed to read the rows of an extended blob deletion", err)
+	}
+
+	return rows > 0, nil
 }
 
 func (s *SQL) GetPendingBlobDeletions(ctx context.Context, height uint32, limit int) ([]*ScheduledDeletion, error) {
