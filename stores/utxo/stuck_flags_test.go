@@ -203,7 +203,11 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 
 			if tc.wantRefusal == StuckFlagNotFound {
 				require.InDelta(t, 1, testutil.ToFloat64(notFound), 0, "a missing master counts once under flag none")
-				require.Equal(t, tc.store.vanishAfter > 0, res.State != nil, "a retry that finds the transaction gone keeps the earlier state")
+				if tc.store.vanishAfter > 0 {
+					require.Same(t, tc.store.state, res.State, "a retry that finds the transaction gone keeps the earlier attempt's state")
+				} else {
+					require.Nil(t, res.State)
+				}
 			}
 
 			if tc.wantWarnings != nil {

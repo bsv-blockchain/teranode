@@ -185,10 +185,14 @@ func cleanClearTakesNoRowLock(t *testing.T, ctx context.Context, store *Store) {
 	require.Empty(t, res.Refusal)
 }
 
-// hangingJudge answers only when its context ends.
-type hangingJudge struct{}
+// hangingJudge answers only when its context ends. It closes started, when set, as it begins.
+type hangingJudge struct{ started chan struct{} }
 
-func (hangingJudge) MinedOnMainChain(ctx context.Context, _ *utxo.StuckFlagState) (bool, string, error) {
+func (j hangingJudge) MinedOnMainChain(ctx context.Context, _ *utxo.StuckFlagState) (bool, string, error) {
+	if j.started != nil {
+		close(j.started)
+	}
+
 	<-ctx.Done()
 
 	return false, "", ctx.Err()
@@ -220,14 +224,21 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
 
-	// A node write that starts while the clear holds the lock waits for it, on a SQLite file, whose
-	// connections wait up to the busy timeout.
+	// A node write that starts while the clear holds the lock, during its judgement, waits for it, on a
+	// SQLite file, whose connections wait up to the busy timeout.
+	judging := make(chan struct{})
 	written := make(chan error, 1)
+
+	var waited time.Duration
 
 	if store.engine == "sqlite" {
 		go func() {
-			time.Sleep(50 * time.Millisecond)
-			written <- store.SetLocked(ctx, []chainhash.Hash{otherHash}, true)
+			<-judging
+
+			begin := time.Now()
+			err := store.SetLocked(ctx, []chainhash.Hash{otherHash}, true)
+			waited = time.Since(begin)
+			written <- err
 		}()
 	}
 
@@ -235,12 +246,13 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 	defer cancel()
 
 	start := time.Now()
-	_, err := utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	_, err := utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{started: judging}, hash, utxo.StuckFlagOptions{Caller: "test"})
 	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second, "the clear held the write lock past sqliteStuckFlagHold")
+	require.Less(t, time.Since(start), 600*time.Millisecond, "the clear held the write lock past sqliteStuckFlagHold")
 
 	if store.engine == "sqlite" {
 		require.NoError(t, <-written, "the node write waited for the clear and went through")
+		require.Greater(t, waited, 100*time.Millisecond, "the node write started while the clear held the lock")
 	}
 
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, false), "the write lock is free again")
