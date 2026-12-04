@@ -187,7 +187,7 @@ ON CONFLICT DO NOTHING`
 // mined transaction conflicting set the UTXO bit and not the bit Get reports -- the mirror
 // image of the failure setLockedSQL's own comment warns about.
 //
-// All three statements write ONLY ROWS WHOSE BIT CHANGES, as setLockedSQL and clearMarkerSQL do. A cascade
+// All three statements write ONLY ROWS WHOSE BIT CHANGES, as setLockedSQL's release and clearMarkerSQL do. A cascade
 // revisits shared descendants and a clear runs over rows that are already clear, and rewriting
 // those rows would lock them for nothing and widen the overlap with SetLocked and the mine that
 // withDeadlockRetry has to cure. Skipping them does not weaken the wait described above. A UTXO
