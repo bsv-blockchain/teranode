@@ -3240,13 +3240,13 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 	for name, store := range map[string]utxostore.Store{"read fails": &stallingGetStore{Store: base}, "read empty": &nilGetStore{Store: base}} {
 		t.Run("lenient, "+name, func(t *testing.T) {
 			v := laneShadowValidator(t, store)
-			captured := &capturingLogger{}
+			captured := &warnCapture{}
 			v.logger = captured
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
 
 			data, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
 			require.NoError(t, err)
-			require.Contains(t, captured.joined(), "without its lane position", "the fallback logs that it answered without the position")
+			require.Contains(t, strings.Join(captured.warnings, "\n"), "without its lane position", "the fallback warns")
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0, "and is no strict refusal")
 			require.Equal(t, lane.None, data.LanePosition)
 			require.Equal(t, plain.TxInpoints, data.TxInpoints)
@@ -3344,6 +3344,16 @@ type stallingGetStore struct {
 	stallMeta  bool
 	window     time.Duration
 	metaWindow time.Duration
+}
+
+// warnCapture records only the lines logged at warning level.
+type warnCapture struct {
+	ulogger.TestLogger
+	warnings []string
+}
+
+func (l *warnCapture) Warnf(format string, args ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
 }
 
 func (s *stallingGetStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
