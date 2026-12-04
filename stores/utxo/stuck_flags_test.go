@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,8 +20,10 @@ type fakeStuckStore struct {
 	state   *StuckFlagState
 	readErr error
 	changes []bool
-	clears  int
-	reads   int
+	// vanishAfter, when set, makes every clear call after that many find the transaction gone.
+	vanishAfter int
+	clears      int
+	reads       int
 	// afterRead, when set, runs after each read.
 	afterRead func()
 	// waitForDone makes a read wait until its context is done, as a read blocked on a lock does.
@@ -59,6 +62,10 @@ func (f *fakeStuckStore) ReadStuckFlags(ctx context.Context, _ chainhash.Hash) (
 func (f *fakeStuckStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error) {
 	if f.readErr != nil {
 		return nil, nil, f.readErr
+	}
+
+	if f.vanishAfter > 0 && f.clears >= f.vanishAfter {
+		return nil, nil, errors.NewTxNotFoundError("gone")
 	}
 
 	if f.beforeClear != nil {
@@ -183,21 +190,24 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 		wantWarnings []string
 		// wantPageLocked: a locked page is counted under record page.
 		wantPageLocked bool
+		// wantStillSet are the records a refusal reports still set.
+		wantStillSet []uint32
 	}{
 		{name: "page locked: counted as a page's", store: &fakeStuckStore{state: &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{{Index: 0}, {Index: 1, Locked: true}}}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{1}, wantClears: 1, wantPageLocked: true},
 		{name: "mined: cleared", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
-		{name: "not mined: refused", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
-		{name: "the judge's own reason is the refusal", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotReady}, wantRefusal: StuckFlagNotReady, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotReady},
+		{name: "not mined: refused", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantStillSet: []uint32{0, 1}},
+		{name: "the judge's own reason is the refusal", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{reason: StuckFlagNotReady}, wantRefusal: StuckFlagNotReady, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotReady, wantStillSet: []uint32{0, 1}},
 		{name: "raw data missing: cleared with a warning", store: &fakeStuckStore{state: noRawData()}, judge: fixedJudge{mined: true}, wantCleared: []uint32{0, 1}, wantClears: 1, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs, wantWarnings: []string{StuckFlagMissingRawData}},
-		{name: "raw data missing: refused with a warning", store: &fakeStuckStore{state: noRawData()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantWarnings: []string{StuckFlagMissingRawData}},
-		{name: "raw data missing: changed every time keeps the warning", store: &fakeStuckStore{state: noRawData(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged, wantWarnings: []string{StuckFlagMissingRawData}},
-		{name: "creation lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.CreationLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagCreationLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagCreationLockHeld},
-		{name: "conflict lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.ConflictLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagConflictLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagConflictLockHeld},
-		{name: "check only: would clear, nothing written", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, checkOnly: true, wantRefusal: StuckFlagCheckOnly, wantOutcome: stuckFlagOutcomeWouldClear, wantReason: StuckFlagCheckOnly},
+		{name: "raw data missing: refused with a warning", store: &fakeStuckStore{state: noRawData()}, judge: fixedJudge{reason: StuckFlagNotMined}, wantRefusal: StuckFlagNotMined, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantWarnings: []string{StuckFlagMissingRawData}, wantStillSet: []uint32{0, 1}},
+		{name: "raw data missing: changed every time keeps the warning", store: &fakeStuckStore{state: noRawData(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged, wantWarnings: []string{StuckFlagMissingRawData}, wantStillSet: []uint32{0}},
+		{name: "creation lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.CreationLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagCreationLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagCreationLockHeld, wantStillSet: []uint32{0, 1}},
+		{name: "conflict lock held: refused before judging", store: &fakeStuckStore{state: func() *StuckFlagState { s := stuck(); s.ConflictLockHeld = true; return s }()}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantRefusal: StuckFlagConflictLockHeld, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagConflictLockHeld, wantStillSet: []uint32{0, 1}},
+		{name: "check only: would clear, nothing written", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, checkOnly: true, wantRefusal: StuckFlagCheckOnly, wantOutcome: stuckFlagOutcomeWouldClear, wantReason: StuckFlagCheckOnly, wantStillSet: []uint32{0, 1}},
 		{name: "nothing stuck: no judgement, nothing cleared", store: &fakeStuckStore{state: &StuckFlagState{TxHash: hash, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{err: errors.NewProcessingError("must not judge")}, wantClears: 1},
 		{name: "changed once: judged again and cleared", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: fixedJudge{mined: true}, wantCleared: []uint32{1, 0, 1}, wantClears: 2, wantOutcome: stuckFlagOutcomeCleared, wantReason: StuckFlagBasisBlockIDs},
-		{name: "page cleared, then refused: the page stays reported", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: &turningJudge{}, wantRefusal: StuckFlagNotMined, wantCleared: []uint32{1}, wantClears: 1, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined},
-		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged},
+		{name: "page cleared, then refused: the page stays reported", store: &fakeStuckStore{state: stuck(), changes: []bool{true}}, judge: &turningJudge{}, wantRefusal: StuckFlagNotMined, wantCleared: []uint32{1}, wantClears: 1, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagNotMined, wantStillSet: []uint32{0, 1}},
+		{name: "changed every time: refused after the attempt limit", store: &fakeStuckStore{state: stuck(), changes: []bool{true, true, true}}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagChanged, wantCleared: []uint32{1, 1, 1}, wantClears: stuckFlagMaxAttempts, wantOutcome: stuckFlagOutcomeRefused, wantReason: StuckFlagChanged, wantStillSet: []uint32{0}},
+		{name: "changed, then gone: nothing reported still set", store: &fakeStuckStore{state: stuck(), changes: []bool{true}, vanishAfter: 1}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound, wantCleared: []uint32{1}, wantClears: 1},
 		{name: "not found", store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, wantRefusal: StuckFlagNotFound},
 		{name: "judge failure is an error", store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{err: errors.NewServiceError("chain down")}, wantErr: true},
 		{name: "read failure is an error", store: &fakeStuckStore{readErr: errors.NewStorageError("disk")}, judge: fixedJudge{mined: true}, wantErr: true},
@@ -235,6 +245,11 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 
 			if tc.wantRefusal == StuckFlagNotFound {
 				require.InDelta(t, 1, testutil.ToFloat64(notFound), 0, "a missing master counts once under flag none")
+				if tc.store.vanishAfter > 0 {
+					require.Same(t, tc.store.state, res.State, "a retry that finds the transaction gone keeps the earlier attempt's state")
+				} else {
+					require.Nil(t, res.State)
+				}
 			}
 
 			if tc.wantWarnings != nil {
@@ -248,6 +263,13 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 
 			require.Equal(t, tc.wantCleared, cleared)
 
+			var stillSet []uint32
+			for _, r := range res.StillSet {
+				stillSet = append(stillSet, r.Index)
+			}
+
+			require.Equal(t, tc.wantStillSet, stillSet, "a page the last attempt cleared is not reported still set")
+
 			if tc.checkOnly {
 				require.Zero(t, tc.store.clears, "check-only must not call the clear")
 				require.Equal(t, 1, tc.store.reads)
@@ -258,7 +280,11 @@ func TestCheckAndClearStuckFlags(t *testing.T) {
 			if tc.wantOutcome != "" {
 				after := testutil.ToFloat64(prometheusStuckFlags.WithLabelValues(tc.wantOutcome, StuckFlagLocked, "master", caller, tc.wantReason))
 				require.InDelta(t, 1, after-before, 0, "the master's locked flag is counted once")
-				require.Positive(t, testutil.ToFloat64(pageCreating), "page 1's creating flag is counted as a page's")
+				if tc.wantOutcome == stuckFlagOutcomeCleared || slices.Contains(tc.wantStillSet, 1) {
+					require.Positive(t, testutil.ToFloat64(pageCreating), "page 1's creating flag is counted as a page's")
+				} else {
+					require.Zero(t, testutil.ToFloat64(pageCreating), "page 1, cleared by the last attempt, is not counted refused too")
+				}
 			}
 		})
 	}

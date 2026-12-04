@@ -50,9 +50,39 @@ SELECT ARRAY(
     SELECT 1 FROM utxo WHERE leaf = $1::smallint AND ukey >= $4::uuid AND ukey <= $5::uuid AND txid = $2::bytea AND flags & $6::smallint <> 0
 )`
 
-// ReadStuckFlags implements utxo.StuckFlagClearer.
+// ReadStuckFlags implements utxo.StuckFlagClearer. The lock is read from every row SetLocked writes,
+// as the clear reads it, so a lock left on the UTXO rows alone is reported.
 func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
-	return s.readStuckFlags(ctx, hash)
+	_, anyLocked, err := s.readStuckFlagVersions(ctx, hash, s.lookupFloor())
+	if err != nil {
+		return nil, err
+	}
+
+	state, err := s.readStuckFlags(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+
+	state.Records[0].Locked = state.Records[0].Locked || anyLocked
+
+	return state, nil
+}
+
+// readStuckFlagVersions reads the versions of the transaction's rows and whether any of them is locked.
+func (s *Store) readStuckFlagVersions(ctx context.Context, hash chainhash.Hash, floor int32) ([]string, bool, error) {
+	leaf := LeafFor(hash[:])
+	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
+
+	var (
+		versions  []string
+		anyLocked bool
+	)
+
+	if err := s.pool.QueryRow(ctx, stuckFlagVersionsSQL, leaf, hash[:], floor, lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
+		return nil, false, errors.NewStorageError("[utxoset][StuckFlags][%s] reading the row versions", hash.String(), err)
+	}
+
+	return versions, anyLocked, nil
 }
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
@@ -79,16 +109,10 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 	// the chain or the lane index after them, so a block that left the main chain since this read is
 	// still seen as gone.
 	floor := s.lookupFloor()
-	leaf := LeafFor(hash[:])
-	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
 
-	var (
-		versions  []string
-		anyLocked bool
-	)
-
-	if err := s.pool.QueryRow(ctx, stuckFlagVersionsSQL, leaf, hash[:], floor, lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
-		return nil, nil, errors.NewStorageError("[utxoset][StuckFlags][%s] reading the row versions", hash.String(), err)
+	versions, anyLocked, err := s.readStuckFlagVersions(ctx, hash, floor)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	state, err := s.readStuckFlags(ctx, hash)

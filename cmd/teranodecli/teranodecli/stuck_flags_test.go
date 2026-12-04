@@ -7,8 +7,6 @@ import (
 	"flag"
 	"io"
 	"net/url"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -134,7 +132,7 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 	counted := stuckFlagsCounted(t, "cli")
 
 	var out bytes.Buffer
-	require.Error(t, clearStuckFlags(ctx, store, judge, txIDs, true, &out))
+	require.Error(t, clearStuckFlagsFrom(ctx, store, judge, txTargets(txIDs), true, &out))
 	require.Greater(t, stuckFlagsCounted(t, "cli"), counted, "the command counts under caller cli")
 	require.Contains(t, out.String(), "WOULD     "+mined.String()+": would clear locked on the master\n")
 	require.Contains(t, out.String(), "REFUSED   "+unmined.String()+": not_mined (still set: locked on the master)\n")
@@ -146,7 +144,7 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 	require.True(t, meta.Locked, "check-only clears nothing")
 
 	out.Reset()
-	require.Error(t, clearStuckFlags(ctx, store, judge, txIDs, false, &out))
+	require.Error(t, clearStuckFlagsFrom(ctx, store, judge, txTargets(txIDs), false, &out))
 	require.Contains(t, out.String(), "CLEARED   "+mined.String()+": locked on the master\n")
 	require.Contains(t, out.String(), "4 transaction(s): 1 cleared, 0 would clear, 2 refused, 0 failed, 1 with no flag")
 
@@ -159,30 +157,30 @@ func TestClearStuckFlagsCommand(t *testing.T) {
 	require.True(t, meta.Locked, "an unmined lock is left alone")
 
 	out.Reset()
-	require.NoError(t, clearStuckFlags(ctx, store, judge, []chainhash.Hash{mined, clean}, false, &out), "nothing refused is success")
+	require.NoError(t, clearStuckFlagsFrom(ctx, store, judge, txTargets([]chainhash.Hash{mined, clean}), false, &out), "nothing refused is success")
 
 	// A check that fails is printed and counted, and the run goes on to the next transaction.
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{mined}, true))
 
 	out.Reset()
-	err = clearStuckFlags(ctx, store, utxostore.BlockIDJudge{Chain: failingChecker{}}, []chainhash.Hash{mined, mined}, false, &out)
+	err = clearStuckFlagsFrom(ctx, store, utxostore.BlockIDJudge{Chain: failingChecker{}}, txTargets([]chainhash.Hash{mined, mined}), false, &out)
 	require.ErrorContains(t, err, "0 transaction(s) not cleared, 2 failed")
 	require.Equal(t, 2, bytes.Count(out.Bytes(), []byte("ERROR     "+mined.String())))
 	require.Contains(t, out.String(), "2 transaction(s): 0 cleared, 0 would clear, 0 refused, 2 failed, 0 with no flag")
 
-	// A cancelled run stops at the transaction it was on.
+	// A cancelled run stops before its first transaction.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 
-	err = clearStuckFlags(cancelled, store, judge, []chainhash.Hash{mined, unmined}, false, &out)
-	require.ErrorContains(t, err, "stopped at "+mined.String())
+	err = clearStuckFlagsFrom(cancelled, store, judge, txTargets([]chainhash.Hash{mined, unmined}), false, &out)
+	require.ErrorContains(t, err, "stopped before "+mined.String())
 }
 
 // A refused clear that had already written a page says so, and what is still set.
 func TestDescribeAPartlyClearedRefusal(t *testing.T) {
 	require.Empty(t, describePartlyCleared(nil))
 	require.Equal(t, " (already cleared: locked on page 2)", describePartlyCleared([]utxostore.StuckFlagRecord{{Index: 2, Locked: true}}))
-	require.Equal(t, " (still set: creating on the master)", describeStillStuck(&utxostore.StuckFlagState{Records: []utxostore.StuckFlagRecord{{Creating: true}}}))
+	require.Equal(t, " (still set: creating on the master)", describeStillStuck([]utxostore.StuckFlagRecord{{Creating: true}}))
 
 	require.Contains(t, describeStuckFlagWarning(utxostore.StuckFlagMissingPage), "stays missing")
 	require.Contains(t, describeStuckFlagWarning(utxostore.StuckFlagMissingRawData), "blob store")
@@ -219,7 +217,7 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	var out bytes.Buffer
 
 	hash := chainhash.Hash{0x51}
-	err := clearStuckFlags(context.Background(), partlyClearingStore{}, fixedMinedJudge{}, []chainhash.Hash{hash}, false, &out)
+	err := clearStuckFlagsFrom(context.Background(), partlyClearingStore{}, fixedMinedJudge{}, txTargets([]chainhash.Hash{hash}), false, &out)
 	require.ErrorContains(t, err, "1 failed")
 	require.Contains(t, out.String(), "ERROR     "+hash.String()+": ")
 	require.Contains(t, out.String(), "master write failed (already cleared: locked on page 1)\n")
@@ -227,7 +225,7 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	out.Reset()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	err = clearStuckFlags(ctx, partlyClearingStore{cancel: cancel}, fixedMinedJudge{}, []chainhash.Hash{hash, hash}, false, &out)
+	err = clearStuckFlagsFrom(ctx, partlyClearingStore{cancel: cancel}, fixedMinedJudge{}, txTargets([]chainhash.Hash{hash, hash}), false, &out)
 	require.ErrorContains(t, err, "stopped at")
 	require.Equal(t, 1, strings.Count(out.String(), "(already cleared: locked on page 1)\n"), "the stop is printed with its progress, and the run goes no further")
 	require.Contains(t, out.String(), "1 transaction(s): 0 cleared, 0 would clear, 0 refused, 1 failed, 0 with no flag", "the totals print after a stop, the stopped one failed")
@@ -247,6 +245,31 @@ func TestClearStuckFlagsErrorNamesWhatItAlreadyCleared(t *testing.T) {
 	require.Contains(t, out.String(), "1 transaction(s): 0 cleared, 0 would clear, 0 refused, 1 failed, 0 with no flag", "the totals print when reading the targets fails")
 }
 
+// cleanStore has no flag on any transaction and takes no context, as Aerospike's reads take none.
+type cleanStore struct{ utxostore.Store }
+
+func (cleanStore) ReadStuckFlags(_ context.Context, hash chainhash.Hash) (*utxostore.StuckFlagState, error) {
+	return &utxostore.StuckFlagState{TxHash: hash, Records: []utxostore.StuckFlagRecord{{Index: 0}}}, nil
+}
+
+func (s cleanStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxostore.StuckFlagDecision) (*utxostore.StuckFlagState, []utxostore.StuckFlagRecord, error) {
+	state, _ := s.ReadStuckFlags(ctx, hash)
+
+	return state, nil, decide(ctx, state)
+}
+
+// A stopped run stops before its next transaction, even on a store that takes no context.
+func TestClearStuckFlagsStopsBeforeTheNextTransaction(t *testing.T) {
+	var out bytes.Buffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := clearStuckFlagsFrom(ctx, cleanStore{}, fixedMinedJudge{}, txTargets([]chainhash.Hash{{0x51}, {0x52}}), false, &out)
+	require.ErrorContains(t, err, "stopped before")
+	require.Contains(t, out.String(), "0 transaction(s): 0 cleared")
+}
+
 // fixedMinedJudge judges every transaction mined on the main chain.
 type fixedMinedJudge struct{}
 
@@ -259,34 +282,33 @@ func (fixedMinedJudge) Basis() string { return utxostore.StuckFlagBasisBlockIDs 
 // Start reaches the command: --help prints the flags it registered, and a run without a target
 // reaches its Execute, which refuses it. The child is a copy of this test binary, since Start exits.
 func TestClearStuckFlagsIsDispatched(t *testing.T) {
-	if args := os.Getenv("TERANODE_CLI_DISPATCH_ARGS"); args != "" {
-		Start(strings.Fields(args), "test", "test")
-
+	if startCLIChild() {
 		return
 	}
 
-	run := func(args string) string {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestClearStuckFlagsIsDispatched$") //nolint:gosec // re-runs this test binary
-		cmd.Env = append(os.Environ(), "TERANODE_CLI_DISPATCH_ARGS="+args)
+	out, err := runCLIChild("TestClearStuckFlagsIsDispatched", clearStuckFlagsCommand, "--help")
+	require.NoError(t, err, out)
+	require.Regexp(t, "(?m)^  -check-only$", out, "the registered flag, not the help text's mention")
 
-		out, _ := cmd.CombinedOutput()
-
-		return string(out)
-	}
-
-	require.Regexp(t, "(?m)^  -check-only$", run(clearStuckFlagsCommand+" --help"), "the registered flag, not the help text's mention")
-	require.Contains(t, run(clearStuckFlagsCommand), "exactly one of --tx and --block")
+	out, err = runCLIChild("TestClearStuckFlagsIsDispatched", clearStuckFlagsCommand)
+	require.Error(t, err, "a run without a target exits non-zero")
+	require.Contains(t, out, "exactly one of --tx and --block")
 }
 
 // The command takes exactly one of --tx and --block, and says so before it connects to anything.
 func TestClearStuckFlagsCommandNeedsOneTarget(t *testing.T) {
-	for _, args := range [][]string{nil, {"-tx", "aa", "-block", "bb"}} {
+	for args, want := range map[string]string{
+		"":                 "exactly one of --tx and --block",
+		"-tx aa -block bb": "exactly one of --tx and --block",
+		"-tx zz":           "--tx is not a transaction id",
+		"-block zz":        "--block is not a block hash",
+	} {
 		fs := flag.NewFlagSet("clear-stuck-flags", flag.ContinueOnError)
 		f := registerClearStuckFlagsFlags(fs)
-		require.NoError(t, fs.Parse(args))
+		require.NoError(t, fs.Parse(strings.Fields(args)))
 
 		err := clearStuckFlagsExecute(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), f, &bytes.Buffer{})(nil)
-		require.ErrorContains(t, err, "exactly one of --tx and --block")
+		require.ErrorContains(t, err, want, args)
 	}
 
 	for _, args := range [][]string{{"-tx", "aa"}, {"-block", "bb"}} {
@@ -421,7 +443,7 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	}}, chain: chain, store: h.utxo}
 
 	var out bytes.Buffer
-	require.NoError(t, clearStuckFlags(h.ctx, h.utxo, judge, txIDs, false, &out))
+	require.NoError(t, clearStuckFlagsFrom(h.ctx, h.utxo, judge, txTargets(txIDs), false, &out))
 	require.Contains(t, out.String(), "3 transaction(s): 2 cleared, 0 would clear, 0 refused, 0 failed, 1 with no flag")
 	require.Equal(t, []uint32{tip, tip + 1}, heights, "each clear counts delete-at heights from the live tip")
 
@@ -459,7 +481,19 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, missing.Hash(), none), "is not in the subtree store")
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, h.subtrees, &chainhash.Hash{0x42}, none), "failed to read block")
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash(), none), "failed to open subtree")
-	require.ErrorContains(t, blockTxIDs(h.ctx, chain, fakeSubtrees{count: 1 << 32, nodes: 1_000}, block.Hash(), none), "is shorter than its node count 4294967296")
+
+	// A subtree file that ends early: the transactions before its end are checked, then the run fails.
+	var handed int
+
+	countHanded := func(txIDs []chainhash.Hash) error {
+		handed += len(txIDs)
+
+		return nil
+	}
+
+	require.ErrorContains(t, blockTxIDs(h.ctx, chain, fakeSubtrees{count: 1 << 32, nodes: 1_000}, block.Hash(), countHanded), "is shorter than its node count 4294967296")
+	require.Equal(t, 1+1_000, handed, "the coinbase, then the 1,000 nodes the file holds")
+
 	require.ErrorContains(t, blockTxIDs(h.ctx, chain, fakeSubtrees{}, block.Hash(), none), "its subtrees and coinbase hold 1 transactions, the block 3")
 
 	// Each subtree is read a batch at a time: with batches of 2, a subtree of three gives 2 then 1.
@@ -481,6 +515,11 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	// A batch's error stops the walk: the coinbase's here, so no subtree is read.
 	stop := errors.NewProcessingError("stop")
 	require.ErrorIs(t, blockTxIDs(h.ctx, chain, failingSubtrees{h.subtrees}, block.Hash(), func([]chainhash.Hash) error { return stop }), stop)
+}
+
+// txTargets hands out txIDs as one batch.
+func txTargets(txIDs []chainhash.Hash) stuckFlagTargets {
+	return func(each func([]chainhash.Hash) error) error { return each(txIDs) }
 }
 
 // collectTargets reads every batch targets hands out.
