@@ -1,0 +1,12 @@
+diff --git a/services/blockassembly/subtreeprocessor/store_queue.go b/services/blockassembly/subtreeprocessor/store_queue.go
+--- a/services/blockassembly/subtreeprocessor/store_queue.go
++++ b/services/blockassembly/subtreeprocessor/store_queue.go
+@@ -336,7 +336,7 @@
+ 		return nil, nil
+ 	}
+ 
+-	i := q.firstWantedLocked(q.ready)
++	i := 0 // mutant: the oldest request first, wanted or not
+ 	it = q.ready[i]
+ 
+ 	if it.stale {
