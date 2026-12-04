@@ -200,8 +200,9 @@ type StuckFlagClearer interface {
 	ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*StuckFlagState, error)
 	// ClearStuckFlags reads as ReadStuckFlags does, asks decide, and on nil clears both flags on every
 	// record that has one: pages first, then the master. A record is cleared only if it has not changed
-	// since the read decide judged, so a lock written in between is never undone; on Aerospike each
-	// write expects the record's generation unchanged, and returns *StuckFlagsChangedError when it is not.
+	// since the read decide judged, so a lock written in between is kept; on Aerospike each write
+	// expects the record's generation unchanged, and returns *StuckFlagsChangedError when it is not.
+	// Aerospike cannot tell a one-record transaction deleted and created again with the same bins.
 	// It returns the state decide judged and the records it cleared, with their flags as they were.
 	// decide's refusal is returned as it is.
 	ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide StuckFlagDecision) (*StuckFlagState, []StuckFlagRecord, error)
