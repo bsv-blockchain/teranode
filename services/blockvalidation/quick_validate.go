@@ -800,7 +800,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	// legacy park keeps the block for a retry rather than rejecting it (parkCommitFailure).
 	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
 
-	withoutRecord, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
+	_, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
 	if !filesComplete {
 		return errors.NewServiceError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
 	}
@@ -819,16 +819,6 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 		options.WithSubtreesSet(true),
 		options.WithMinedSet(!lanes),
 		options.WithID(uint64(block.ID)),
-	}
-
-	// The count of transactions stored without a record goes in with the block, so the setMined
-	// worker's retry of the mined step subtracts it too. Only an attempt that collected positions
-	// counted them; any other leaves the count unknown.
-	var storedWithoutRecord *uint64
-
-	if lanes && quickLanePositionsFrom(ctx) != nil {
-		storedWithoutRecord = &withoutRecord
-		addOpts = append(addOpts, options.WithTxsWithoutRecord(withoutRecord))
 	}
 
 	// storedHere is cleared when AddBlock found the block stored, by this attempt or by another
@@ -868,7 +858,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
 
 	if lanes {
-		u.commitMinedLaneRows(ctx, block, storedWithoutRecord, storedHere, caller)
+		u.commitMinedLaneRows(ctx, block, storedHere, caller)
 	}
 
 	start = time.Now()
@@ -2588,12 +2578,13 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	}
 
 	var (
-		txs            []*bt.Tx
-		txids          []chainhash.Hash
-		subtreeIdxs    []int
-		rangeOf        []int
-		unspendableTxs []*bt.Tx
-		unspendableIdx []int
+		txs             []*bt.Tx
+		txids           []chainhash.Hash
+		subtreeIdxs     []int
+		rangeOf         []int
+		unspendableTxs  []*bt.Tx
+		unspendableIdx  []int
+		unspendableNode []uint64
 	)
 
 	batchSize := batch.batchEnd - batch.batchStart
@@ -2619,8 +2610,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 			tx := batch.batchTxs[txIdx]
 
 			if !nets && !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
+				// The batch leaves out the coinbase, node 0 of subtree 0 (extendBatch).
+				node := txIdx - txRange[0]
+				if globalSubtreeIdx == 0 {
+					node++
+				}
+
 				unspendableTxs = append(unspendableTxs, tx)
 				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
+				unspendableNode = append(unspendableNode, uint64(node)) //nolint:gosec // a node index is never negative
 
 				continue
 			}
@@ -2731,7 +2729,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		}
 	}
 
-	u.readBatchLanePositions(ctx, existingTxHashes, unspendableTxs, unspendableIdx)
+	u.readBatchLanePositions(ctx, existingTxHashes, unspendableTxs, unspendableIdx, unspendableNode)
 
 	return nil
 }
@@ -2814,8 +2812,8 @@ func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []
 // store did not create on this attempt, under one deadline (quickLaneReadTimeout). The position
 // the store took for an existing transaction was burned, so its record's own is read; a
 // transaction skipped as unspendable has a record only if it was stored before
-// (readSkippedLanePositions).
-func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, skippedTxs []*bt.Tx, skippedIdx []int) {
+// (readSkippedLanePositions); skippedNode[i] is skippedTxs[i]'s node index in its subtree.
+func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, skippedTxs []*bt.Tx, skippedIdx []int, skippedNode []uint64) {
 	lanes := quickLanePositionsFrom(ctx)
 	if lanes == nil || (len(existing) == 0 && len(skippedTxs) == 0) {
 		return
@@ -2825,12 +2823,15 @@ func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing m
 	defer cancel()
 
 	skipped := make(map[int][]*chainhash.Hash)
+	skippedNodes := make(map[int][]uint64)
+
 	for i, tx := range skippedTxs {
 		skipped[skippedIdx[i]] = append(skipped[skippedIdx[i]], tx.TxIDChainHash())
+		skippedNodes[skippedIdx[i]] = append(skippedNodes[skippedIdx[i]], skippedNode[i])
 	}
 
 	for subtreeIdx, hashes := range skipped {
-		u.readSkippedLanePositions(laneCtx, lanes, subtreeIdx, hashes)
+		u.readSkippedLanePositions(laneCtx, lanes, subtreeIdx, hashes, skippedNodes[subtreeIdx])
 	}
 
 	for subtreeIdx, hashes := range existing {

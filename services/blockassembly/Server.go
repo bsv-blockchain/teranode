@@ -2869,9 +2869,7 @@ func (ba *BlockAssembly) submitMiningSolution(ctx context.Context, req *BlockSub
 	// At utxostore_laneMigration shadow the block's lane map rows are not sent with it: block
 	// validation's mined step, which SetBlockSubtreesSet below starts, builds them from the lane
 	// bitmaps files the storage worker wrote, as for any other block.
-	// Every transaction of our own block passed the validator, which writes its record, so none is
-	// stored without one: the lanes mined step expects every member in the rows.
-	addBlockOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithSubtreesSet(true), blockchainoptions.WithTxsWithoutRecord(0)}
+	addBlockOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithSubtreesSet(true)}
 
 	// A submission prepared while the halt began is refused here. One already past this check is
 	// still added: the halt does not wait on AddBlock, which has no deadline. The block extends its

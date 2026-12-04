@@ -16,13 +16,11 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
-	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -296,12 +294,6 @@ func TestClientAddBlock(t *testing.T) {
 
 		err := c.AddBlock(context.Background(), block, "peer1")
 		require.NoError(t, err)
-		require.Nil(t, c.client.(*mockBlockClient).lastAddBlockReq.OptionTxsWithoutRecord, "no count given is sent as absent: unknown")
-
-		require.NoError(t, c.AddBlock(context.Background(), block, "peer1", options.WithTxsWithoutRecord(0)))
-		req := c.client.(*mockBlockClient).lastAddBlockReq
-		require.NotNil(t, req.OptionTxsWithoutRecord, "a count of zero is sent as present")
-		require.Equal(t, uint64(0), *req.OptionTxsWithoutRecord)
 	})
 
 	t.Run("failure", func(t *testing.T) {
@@ -2102,8 +2094,6 @@ func TestClientGetBlockHeader(t *testing.T) {
 			MinedSet:    true,
 			SubtreesSet: false,
 			Invalid:     false,
-
-			TxsWithoutRecord: proto.Uint64(3),
 		}
 
 		mc := &mockBlockClient{
@@ -2136,8 +2126,6 @@ func TestClientGetBlockHeader(t *testing.T) {
 		assert.True(t, meta.MinedSet)
 		assert.False(t, meta.SubtreesSet)
 		assert.False(t, meta.Invalid)
-		require.NotNil(t, meta.TxsWithoutRecord)
-		assert.Equal(t, uint64(3), *meta.TxsWithoutRecord)
 
 		// Validate request was properly formed
 		require.NotNil(t, mc.lastGetBlockHeaderReq)

@@ -17,7 +17,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain/work"
@@ -967,8 +966,7 @@ INSERT INTO blocks (
 	,persisted_at
 	,coinbase_bump
 	,on_main_chain
-	,txs_without_record
-) VALUES ($1, $2, $3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+) VALUES ($1, $2, $3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
 RETURNING id
 			`
 		} else {
@@ -998,8 +996,7 @@ INSERT INTO blocks (
 	,persisted_at
 	,coinbase_bump
 	,on_main_chain
-	,txs_without_record
-) VALUES ($1, $2 ,$3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+) VALUES ($1, $2 ,$3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 RETURNING id
 			`
 		}
@@ -1032,8 +1029,7 @@ INSERT INTO blocks (
 	,persisted_at
 	,coinbase_bump
 	,on_main_chain
-	,txs_without_record
-) VALUES ($1, $2, $3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+) VALUES ($1, $2, $3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
 RETURNING id
 			`
 		} else {
@@ -1063,8 +1059,7 @@ INSERT INTO blocks (
 	,persisted_at
 	,coinbase_bump
 	,on_main_chain
-	,txs_without_record
-) VALUES ($1, $2 ,$3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+) VALUES ($1, $2 ,$3 ,$4 ,$5 ,$6 ,$7 ,$8 ,$9 ,$10 ,$11 ,$12 ,$13 ,$14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 RETURNING id
 			`
 		}
@@ -1113,17 +1108,6 @@ RETURNING id
 		coinbaseBump = block.CoinbaseBUMP
 	}
 
-	// txs_without_record is NULL when the caller did not say: unknown, not zero.
-	var txsWithoutRecord interface{}
-	if storeBlockOptions.TxsWithoutRecord != nil {
-		n, convErr := safeconversion.Uint64ToInt64(*storeBlockOptions.TxsWithoutRecord)
-		if convErr != nil {
-			return 0, 0, nil, false, 0, errors.NewInvalidArgumentError("transactions without a record out of range", convErr)
-		}
-
-		txsWithoutRecord = n
-	}
-
 	if useCustomID {
 		// When using custom ID, the ID is the first parameter
 		rows, err = exec.QueryContext(ctx, q,
@@ -1151,7 +1135,6 @@ RETURNING id
 			persistedAt,
 			coinbaseBump,
 			onMainChain,
-			txsWithoutRecord,
 		)
 	} else {
 		// When using auto-increment, no ID parameter is needed
@@ -1179,7 +1162,6 @@ RETURNING id
 			persistedAt,
 			coinbaseBump,
 			onMainChain,
-			txsWithoutRecord,
 		)
 	}
 

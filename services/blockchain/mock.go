@@ -1019,13 +1019,10 @@ type mockBlockClient struct {
 	responseLocateBlockHeaders                *blockchain_api.LocateBlockHeadersResponse
 	lastLocateBlockHeadersReq                 *blockchain_api.LocateBlockHeadersRequest
 	responseGetBestHeightAndTime              *blockchain_api.GetBestHeightAndTimeResponse
-	lastAddBlockReq                           *blockchain_api.AddBlockRequest
 	err                                       error
 }
 
 func (m *mockBlockClient) AddBlock(ctx context.Context, in *blockchain_api.AddBlockRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
-	m.lastAddBlockReq = in
-
 	if m.err != nil {
 		return nil, m.err
 	}

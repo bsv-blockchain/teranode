@@ -758,7 +758,7 @@ func TestMinedStepLanePartSkipsBlocksThatTakeNoRows(t *testing.T) {
 			var checked *membershipResult
 			f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { checked = &res }
 
-			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, members)
+			err = f.bv.storeMinedLaneRows(ctx, block, meta, c.unset, nil, members)
 			if c.wantErr {
 				require.Error(t, err)
 			} else {
@@ -1014,19 +1014,11 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		stores *strictGateStores
 	}
 
-	// store stores f's block under its reserved id with withoutRecord, nil storing no count.
-	store := func(t *testing.T, g gate, withoutRecord *uint64) {
+	// store stores f's block under its reserved id, not yet mined.
+	store := func(t *testing.T, g gate) {
 		full := &model.Block{Header: g.f.block.Header, CoinbaseTx: g.f.block.CoinbaseTx, Subtrees: g.f.block.Subtrees, TransactionCount: g.f.block.TransactionCount, Height: g.f.block.Height}
-		opts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithSubtreesSet(true), blockchainoptions.WithID(uint64(g.f.block.ID))}
-
-		if withoutRecord != nil {
-			opts = append(opts, blockchainoptions.WithTxsWithoutRecord(*withoutRecord))
-		}
-
-		require.NoError(t, g.f.client.AddBlock(ctx, full, "legacy", opts...))
+		require.NoError(t, g.f.client.AddBlock(ctx, full, "legacy", blockchainoptions.WithSubtreesSet(true), blockchainoptions.WithID(uint64(g.f.block.ID))))
 	}
-
-	var none uint64
 
 	// writeBitmaps writes subtree 1's lane bitmaps file as edit leaves the good one.
 	writeBitmaps := func(t *testing.T, g gate, edit func(bm *roaring64.Bitmap)) {
@@ -1054,19 +1046,19 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		fault func(t *testing.T, g gate) func(t *testing.T)
 	}{
 		{"bitmaps file absent", lane.StrictReasonBitmapsAbsent, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 			require.NoError(t, g.f.bv.subtreeStore.Del(ctx, g.f.block.Subtrees[1][:], fileformat.FileTypeSubtreeLaneBitmaps))
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
 		{"bitmaps file unreadable", lane.StrictReasonBitmapsUnreadable, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 			require.NoError(t, g.f.bv.subtreeStore.Set(ctx, g.f.block.Subtrees[1][:], fileformat.FileTypeSubtreeLaneBitmaps, []byte("not bitmaps"), withOverwrite()...))
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
 		{"bitmaps file of another subtree", lane.StrictReasonBitmapsForeign, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 
 			other, err := g.f.bv.subtreeStore.Get(ctx, g.f.block.Subtrees[0][:], fileformat.FileTypeSubtreeLaneBitmaps)
 			require.NoError(t, err)
@@ -1075,7 +1067,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			return func(t *testing.T) { restore(t, g) }
 		}},
 		{"bitmaps files not read in time", lane.StrictReasonBitmapsTimedOut, 2, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 
 			was := laneBitmapReadTimeout
 			laneBitmapReadTimeout = 50 * time.Millisecond
@@ -1087,7 +1079,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			}
 		}},
 		{"one member fewer than the block's transactions", lane.StrictReasonCountMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 
 			removed := false
 			writeBitmaps(t, g, func(bm *roaring64.Bitmap) {
@@ -1100,18 +1092,13 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			return func(t *testing.T) { restore(t, g) }
 		}},
 		{"one member more than the block's transactions", lane.StrictReasonCountMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 			writeBitmaps(t, g, func(bm *roaring64.Bitmap) { bm.Add(bm.Maximum() + 1000) })
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"stored without the count of transactions with no record", lane.StrictReasonCountUnknown, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, nil)
-
-			return nil
-		}},
 		{"rows the mined write disagrees with", lane.StrictReasonMembershipMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
-			store(t, g, &none)
+			store(t, g)
 
 			moved := false
 			writeBitmaps(t, g, func(bm *roaring64.Bitmap) {
@@ -1185,6 +1172,98 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			coinbase, others := splitCoinbaseRows(storedRows(t, f))
 			require.NotNil(t, coinbase)
 			require.NotEmpty(t, others)
+		})
+	}
+}
+
+// dataOnlyOf is a data-only transaction spending output 3 of root, which quickLaneBlock leaves
+// unspent: its create is skipped as unspendable when the skip is on.
+func dataOnlyOf(t *testing.T, root *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: 3, LockingScript: root.Outputs[3].LockingScript, Satoshis: root.Outputs[3].Satoshis}))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+	require.NoError(t, tx.AddOpReturnOutput([]byte("strict-gate-data-only")))
+
+	return tx
+}
+
+// A block quick validation stored with a data-only transaction it kept no record for, whose commit
+// stopped before mined_set, is marked by the setMined worker: the mined write passes over the
+// transaction its lane bitmaps file lists. A file that does not list it sends the worker to the
+// heal, which strict lane input refuses, keeping the files; before strict the heal writes the record.
+func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
+	ctx := context.Background()
+
+	for _, c := range []struct {
+		name   string
+		strict bool
+		// listed is whether the subtree's lane bitmaps file lists the data-only transaction.
+		listed bool
+		mined  bool
+		// record is whether the data-only transaction has a record at the end.
+		record bool
+	}{
+		{name: "listed, at strict", strict: true, listed: true, mined: true},
+		{name: "listed, before strict", listed: true, mined: true},
+		{name: "not listed, at strict", strict: true},
+		{name: "not listed, before strict", mined: true, record: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "STRICT_DATA_ONLY_"+c.name, dataOnlyOf)
+			f.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+			f.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+			withSubtreeFiles(t, f)
+
+			dataOnly := f.txs[len(f.txs)-1]
+			withRecord := f.txs[:len(f.txs)-1]
+
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+
+			_, err := f.store.Get(ctx, dataOnly.TxIDChainHash())
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "quick validation keeps no record of the data-only transaction")
+
+			if c.listed {
+				_, complete := f.bv.writeQuickLaneBitmaps(attempt, f.block)
+				require.True(t, complete)
+			} else {
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			}
+
+			// The commit stored the block and stopped before mined_set.
+			storeUnderReservedID(t, f)
+
+			f.bv.settings.UtxoStore.SetLaneConversionFinished(c.strict)
+			require.Equal(t, c.strict, f.bv.settings.UtxoStore.LaneStrict())
+
+			healRefused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonHeal)
+
+			err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			if err != nil {
+				err = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), err)
+			}
+
+			require.Equal(t, c.mined, err == nil, "%v", err)
+			require.Equal(t, c.mined, blockMined(t, f))
+
+			_, err = f.store.Get(ctx, dataOnly.TxIDChainHash())
+			require.Equal(t, c.record, err == nil, "%v", err)
+
+			if c.mined && !c.record {
+				require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, withRecord)), storedRows(t, f))
+			}
+
+			if c.strict && !c.mined {
+				require.Equal(t, healRefused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonHeal))
+				require.Empty(t, storedRows(t, f))
+
+				for _, hash := range f.block.Subtrees {
+					exists, existsErr := f.bv.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+					require.NoError(t, existsErr)
+					require.True(t, exists, "the refused heal keeps the lane bitmaps files")
+				}
+			}
 		})
 	}
 }

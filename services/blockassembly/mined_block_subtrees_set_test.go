@@ -141,8 +141,6 @@ func TestSubmitMiningSolution_AddsBlockWithSubtreesSetTrue(t *testing.T) {
 
 	require.NotNil(t, capturedOpts, "AddBlock must have been called")
 	require.True(t, capturedOpts.SubtreesSet, "AddBlock for a locally mined block must be called with WithSubtreesSet(true)")
-	require.NotNil(t, capturedOpts.TxsWithoutRecord, "our own block stores every transaction with a record, and says so")
-	require.Equal(t, uint64(0), *capturedOpts.TxsWithoutRecord)
 
 	// Cross-check against the store itself (sqlitememory-backed, not a mock):
 	// the option must actually have been persisted, not merely passed.

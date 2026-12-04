@@ -378,26 +378,31 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
 	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
 
-	// At strict lane input the mined step accepts the rows only with the count stored with the block.
+	// The subtree's file lists the transaction by its node index: 1, after the coinbase.
+	noRecord, total := quickLanePositionsFrom(ctx).noRecordOf(1)
+	require.Equal(t, uint64(1), total)
+	require.Equal(t, []uint64{1}, noRecord[0].ToArray())
+
+	// At strict lane input the mined step accepts the rows only when the files list it.
 	bv.subtreeStore = blobmemory.New()
 	block.Subtrees = []*chainhash.Hash{{1}}
-	require.NoError(t, bv.storeQuickLaneBitmaps(context.Background(), block, quickLanePositionsFrom(ctx).subtreeBitmaps(1)))
+	bitmaps := quickLanePositionsFrom(ctx).subtreeBitmaps(1)
 
 	bv.settings.UtxoStore.SetLaneConversionFinished(true)
 	require.True(t, bv.settings.UtxoStore.LaneStrict())
 
-	var none uint64
+	require.NoError(t, bv.storeQuickLaneFiles(context.Background(), block, bitmaps, noRecord))
 
-	_, err = bv.laneBlockRows(context.Background(), block, 0, &withoutRecord)
+	_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
 	require.NoError(t, err)
 
-	for reason, count := range map[string]*uint64{lane.StrictReasonCountMismatch: &none, lane.StrictReasonCountUnknown: nil} {
-		refused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, reason)
+	refused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch)
 
-		_, err = bv.laneBlockRows(context.Background(), block, 0, count)
-		require.Error(t, err, reason)
-		require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, reason))
-	}
+	require.NoError(t, bv.storeQuickLaneBitmaps(context.Background(), block, bitmaps))
+
+	_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
+	require.Error(t, err)
+	require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch))
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -806,11 +811,6 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		attempt := quickValidateAttempt(t, bv, block, layout, kind, 0, len(layout))
 		require.NoError(t, bv.commitBlock(attempt, block, "", "test"))
 
-		_, meta, err := client.GetBlockHeader(ctx, block.Hash())
-		require.NoError(t, err)
-		require.NotNil(t, meta.TxsWithoutRecord, "the attempt counted its transactions without a record and stored the count")
-		require.Equal(t, uint64(0), *meta.TxsWithoutRecord)
-
 		positions := storedLanePositions(t, store, txs)
 
 		stored, err := client.LaneMapRows(ctx, block.ID)
@@ -1008,8 +1008,9 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	return newQuickLaneCommitFixtureOn(t, quickLaneStores()[0], seed)
 }
 
-// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind.
-func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string) quickLaneCommitFixture {
+// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind. Each of extra builds a
+// transaction over the block's root, appended to its last subtree.
+func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string, extra ...func(t *testing.T, root *bt.Tx) *bt.Tx) quickLaneCommitFixture {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -1023,6 +1024,18 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	var fixture *model.Block
 
 	f.layout, f.txs, fixture = quickLaneBlock(t, key, root)
+
+	if len(extra) > 0 {
+		last := len(f.layout) - 1
+
+		for _, build := range extra {
+			tx := build(t, root)
+			f.layout[last] = append(f.layout[last], tx)
+			f.txs = append(f.txs, tx)
+		}
+
+		fixture = netBlockFor(f.layout)
+	}
 
 	// Block 1 on genesis, its header committing to its coinbase and transactions, with the ID
 	// quick validation reserves for it.

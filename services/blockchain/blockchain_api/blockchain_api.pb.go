@@ -243,24 +243,23 @@ func (x *HealthResponse) GetTimestamp() *timestamppb.Timestamp {
 
 // AddBlockRequest contains data for adding a new block to the blockchain.
 type AddBlockRequest struct {
-	state                  protoimpl.MessageState `protogen:"open.v1"`
-	Header                 []byte                 `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`                                                              // Block header
-	SubtreeHashes          [][]byte               `protobuf:"bytes,2,rep,name=subtree_hashes,json=subtreeHashes,proto3" json:"subtree_hashes,omitempty"`                           // Merkle tree hashes
-	CoinbaseTx             []byte                 `protobuf:"bytes,3,opt,name=coinbase_tx,json=coinbaseTx,proto3" json:"coinbase_tx,omitempty"`                                    // Coinbase transaction
-	TransactionCount       uint64                 `protobuf:"varint,4,opt,name=transaction_count,json=transactionCount,proto3" json:"transaction_count,omitempty"`                 // Number of transactions
-	SizeInBytes            uint64                 `protobuf:"varint,5,opt,name=size_in_bytes,json=sizeInBytes,proto3" json:"size_in_bytes,omitempty"`                              // Block size
-	External               bool                   `protobuf:"varint,6,opt,name=external,proto3" json:"external,omitempty"`                                                         // External block flag
-	PeerId                 string                 `protobuf:"bytes,7,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`                                                // Peer identifier
-	OptionMinedSet         bool                   `protobuf:"varint,8,opt,name=optionMinedSet,proto3" json:"optionMinedSet,omitempty"`                                             // Option to mark block as mined
-	OptionSubtreesSet      bool                   `protobuf:"varint,9,opt,name=optionSubtreesSet,proto3" json:"optionSubtreesSet,omitempty"`                                       // Option to mark subtrees as set
-	OptionInvalid          bool                   `protobuf:"varint,10,opt,name=optionInvalid,proto3" json:"optionInvalid,omitempty"`                                              // Option to invalidate block when adding
-	OptionID               uint64                 `protobuf:"varint,11,opt,name=optionID,proto3" json:"optionID,omitempty"`                                                        // Optional block ID
-	CoinbaseBump           []byte                 `protobuf:"bytes,12,opt,name=coinbase_bump,json=coinbaseBump,proto3" json:"coinbase_bump,omitempty"`                             // Coinbase BUMP (BRC-74 merkle proof)
-	LaneMapRows            []*LaneMapRow          `protobuf:"bytes,13,rep,name=lane_map_rows,json=laneMapRows,proto3" json:"lane_map_rows,omitempty"`                              // Deprecated: ignored by the server; block validation's mined step writes a block's lane map rows
-	LaneMapRowsOwnBlock    bool                   `protobuf:"varint,14,opt,name=lane_map_rows_own_block,json=laneMapRowsOwnBlock,proto3" json:"lane_map_rows_own_block,omitempty"` // Deprecated: ignored by the server, with lane_map_rows
-	OptionTxsWithoutRecord *uint64                `protobuf:"varint,15,opt,name=optionTxsWithoutRecord,proto3,oneof" json:"optionTxsWithoutRecord,omitempty"`                      // How many of the block's transactions are stored without a UTXO record; absent when unknown
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Header              []byte                 `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`                                                              // Block header
+	SubtreeHashes       [][]byte               `protobuf:"bytes,2,rep,name=subtree_hashes,json=subtreeHashes,proto3" json:"subtree_hashes,omitempty"`                           // Merkle tree hashes
+	CoinbaseTx          []byte                 `protobuf:"bytes,3,opt,name=coinbase_tx,json=coinbaseTx,proto3" json:"coinbase_tx,omitempty"`                                    // Coinbase transaction
+	TransactionCount    uint64                 `protobuf:"varint,4,opt,name=transaction_count,json=transactionCount,proto3" json:"transaction_count,omitempty"`                 // Number of transactions
+	SizeInBytes         uint64                 `protobuf:"varint,5,opt,name=size_in_bytes,json=sizeInBytes,proto3" json:"size_in_bytes,omitempty"`                              // Block size
+	External            bool                   `protobuf:"varint,6,opt,name=external,proto3" json:"external,omitempty"`                                                         // External block flag
+	PeerId              string                 `protobuf:"bytes,7,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`                                                // Peer identifier
+	OptionMinedSet      bool                   `protobuf:"varint,8,opt,name=optionMinedSet,proto3" json:"optionMinedSet,omitempty"`                                             // Option to mark block as mined
+	OptionSubtreesSet   bool                   `protobuf:"varint,9,opt,name=optionSubtreesSet,proto3" json:"optionSubtreesSet,omitempty"`                                       // Option to mark subtrees as set
+	OptionInvalid       bool                   `protobuf:"varint,10,opt,name=optionInvalid,proto3" json:"optionInvalid,omitempty"`                                              // Option to invalidate block when adding
+	OptionID            uint64                 `protobuf:"varint,11,opt,name=optionID,proto3" json:"optionID,omitempty"`                                                        // Optional block ID
+	CoinbaseBump        []byte                 `protobuf:"bytes,12,opt,name=coinbase_bump,json=coinbaseBump,proto3" json:"coinbase_bump,omitempty"`                             // Coinbase BUMP (BRC-74 merkle proof)
+	LaneMapRows         []*LaneMapRow          `protobuf:"bytes,13,rep,name=lane_map_rows,json=laneMapRows,proto3" json:"lane_map_rows,omitempty"`                              // Deprecated: ignored by the server; block validation's mined step writes a block's lane map rows
+	LaneMapRowsOwnBlock bool                   `protobuf:"varint,14,opt,name=lane_map_rows_own_block,json=laneMapRowsOwnBlock,proto3" json:"lane_map_rows_own_block,omitempty"` // Deprecated: ignored by the server, with lane_map_rows
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *AddBlockRequest) Reset() {
@@ -389,13 +388,6 @@ func (x *AddBlockRequest) GetLaneMapRowsOwnBlock() bool {
 		return x.LaneMapRowsOwnBlock
 	}
 	return false
-}
-
-func (x *AddBlockRequest) GetOptionTxsWithoutRecord() uint64 {
-	if x != nil && x.OptionTxsWithoutRecord != nil {
-		return *x.OptionTxsWithoutRecord
-	}
-	return 0
 }
 
 // LaneMapRow is one lane map row of a block: the positions the block took from one lane, or from
@@ -2715,7 +2707,6 @@ type GetBlockHeaderResponse struct {
 	ProcessedAt        *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=processed_at,json=processedAt,proto3" json:"processed_at,omitempty"`                         // Timestamp when block was processed
 	MedianTimePast     uint32                 `protobuf:"varint,15,opt,name=median_time_past,json=medianTimePast,proto3" json:"median_time_past,omitempty"`             // Median Time Past (MTP) - median of last 11 block timestamps (BIP113)
 	MinedSetGeneration uint64                 `protobuf:"varint,16,opt,name=mined_set_generation,json=minedSetGeneration,proto3" json:"mined_set_generation,omitempty"` // Bumped by every write that clears mined_set; SetBlockMinedSet compares against it
-	TxsWithoutRecord   *uint64                `protobuf:"varint,17,opt,name=txs_without_record,json=txsWithoutRecord,proto3,oneof" json:"txs_without_record,omitempty"` // How many of the block's transactions are stored without a UTXO record; absent when unknown
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -2858,13 +2849,6 @@ func (x *GetBlockHeaderResponse) GetMedianTimePast() uint32 {
 func (x *GetBlockHeaderResponse) GetMinedSetGeneration() uint64 {
 	if x != nil {
 		return x.MinedSetGeneration
-	}
-	return 0
-}
-
-func (x *GetBlockHeaderResponse) GetTxsWithoutRecord() uint64 {
-	if x != nil && x.TxsWithoutRecord != nil {
-		return *x.TxsWithoutRecord
 	}
 	return 0
 }
@@ -8390,7 +8374,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x0eHealthResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\adetails\x18\x02 \x01(\tR\adetails\x128\n" +
-	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\"\x82\x05\n" +
+	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\"\xaa\x04\n" +
 	"\x0fAddBlockRequest\x12\x16\n" +
 	"\x06header\x18\x01 \x01(\fR\x06header\x12%\n" +
 	"\x0esubtree_hashes\x18\x02 \x03(\fR\rsubtreeHashes\x12\x1f\n" +
@@ -8407,9 +8391,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\boptionID\x18\v \x01(\x04R\boptionID\x12#\n" +
 	"\rcoinbase_bump\x18\f \x01(\fR\fcoinbaseBump\x12>\n" +
 	"\rlane_map_rows\x18\r \x03(\v2\x1a.blockchain_api.LaneMapRowR\vlaneMapRows\x124\n" +
-	"\x17lane_map_rows_own_block\x18\x0e \x01(\bR\x13laneMapRowsOwnBlock\x12;\n" +
-	"\x16optionTxsWithoutRecord\x18\x0f \x01(\x04H\x00R\x16optionTxsWithoutRecord\x88\x01\x01B\x19\n" +
-	"\x17_optionTxsWithoutRecord\"\x98\x01\n" +
+	"\x17lane_map_rows_own_block\x18\x0e \x01(\bR\x13laneMapRowsOwnBlock\"\x98\x01\n" +
 	"\n" +
 	"LaneMapRow\x12\x12\n" +
 	"\x04lane\x18\x01 \x01(\rR\x04lane\x12\x14\n" +
@@ -8547,7 +8529,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x17InvalidateBlockResponse\x12,\n" +
 	"\x11invalidatedBlocks\x18\x01 \x03(\fR\x11invalidatedBlocks\"6\n" +
 	"\x16RevalidateBlockRequest\x12\x1c\n" +
-	"\tblockHash\x18\x01 \x01(\fR\tblockHash\"\xeb\x04\n" +
+	"\tblockHash\x18\x01 \x01(\fR\tblockHash\"\xa1\x04\n" +
 	"\x16GetBlockHeaderResponse\x12 \n" +
 	"\vblockHeader\x18\x01 \x01(\fR\vblockHeader\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\rR\x02id\x12\x16\n" +
@@ -8567,9 +8549,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\ainvalid\x18\r \x01(\bR\ainvalid\x12=\n" +
 	"\fprocessed_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\vprocessedAt\x12(\n" +
 	"\x10median_time_past\x18\x0f \x01(\rR\x0emedianTimePast\x120\n" +
-	"\x14mined_set_generation\x18\x10 \x01(\x04R\x12minedSetGeneration\x121\n" +
-	"\x12txs_without_record\x18\x11 \x01(\x04H\x00R\x10txsWithoutRecord\x88\x01\x01B\x15\n" +
-	"\x13_txs_without_record\"V\n" +
+	"\x14mined_set_generation\x18\x10 \x01(\x04R\x12minedSetGeneration\"V\n" +
 	" CheckBlockIsCurrentChainResponse\x122\n" +
 	"\x14isPartOfCurrentChain\x18\x01 \x01(\bR\x14isPartOfCurrentChain\"^\n" +
 	"\"CheckBlockIsAncestorOfBlockRequest\x12\x1a\n" +
@@ -9503,8 +9483,6 @@ func file_services_blockchain_blockchain_api_blockchain_api_proto_init() {
 	if File_services_blockchain_blockchain_api_blockchain_api_proto != nil {
 		return
 	}
-	file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[1].OneofWrappers = []any{}
-	file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[47].OneofWrappers = []any{}
 	file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[70].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

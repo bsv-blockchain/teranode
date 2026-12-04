@@ -2,8 +2,10 @@ package blockvalidation
 
 import (
 	"context"
+	"slices"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -45,37 +47,90 @@ var laneBitmapReadTimeout = 5 * time.Second
 // is an error, which leaves the block not yet mined for the retry. blockID is the stored block's ID:
 // the block's coinbase takes it in the coinbase lane (lane.CoinbasePosition), as block assembly
 // gives it when it creates the coinbase record, so the rows list the coinbase whether or not its
-// record exists yet. Block ID 0 has no coinbase position. withoutRecord is the number of the
-// block's transactions stored without a record, as catch-up stores one it skipped as unspendable,
-// which the member count leaves out.
-func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord uint64) ([]lane.MapRow, error) {
-	rows, err := u.laneBlockRows(ctx, block, blockID, &withoutRecord)
+// record exists yet. Block ID 0 has no coinbase position. The member count leaves out the
+// transactions the files list as stored without a record, as catch-up stores one it skipped as
+// unspendable.
+func (u *BlockValidation) laneRows(ctx context.Context, block *model.Block, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := u.laneBlockRows(ctx, block, blockID, nil)
 
 	return rows.Rows, err
 }
 
+// minedLaneFiles is what a block's subtrees' lane bitmaps files hold, in subtree order: the
+// positions each took, by lane, and the node indexes of its transactions stored without a record,
+// nil for a file that does not list them (version 1, or written again from the records).
+type minedLaneFiles struct {
+	bitmaps  []lane.LaneBitmaps
+	noRecord []*roaring64.Bitmap
+}
+
+// withoutRecord is how many of the block's transactions the files list as stored without a record.
+// A file that does not list them counts none: the setMined worker's mined write then reaches every
+// one of that subtree's transactions, and fails on one without a record.
+func (f *minedLaneFiles) withoutRecord() uint64 {
+	var n uint64
+
+	for _, bm := range f.noRecord {
+		if bm != nil {
+			n += bm.GetCardinality()
+		}
+	}
+
+	return n
+}
+
+// noRecordBySubtree is the files' no-record lists by subtree index, for the mined write.
+func (f *minedLaneFiles) noRecordBySubtree() map[int]*roaring64.Bitmap {
+	if f == nil {
+		return nil
+	}
+
+	out := make(map[int]*roaring64.Bitmap, len(f.noRecord))
+
+	for i, bm := range f.noRecord {
+		if bm != nil && !bm.IsEmpty() {
+			out[i] = bm
+		}
+	}
+
+	return out
+}
+
+// readMinedLaneFiles reads block's subtrees' lane bitmaps files for the mined step
+// (subtreeLaneBitmaps), or returns nil when lanes are off.
+func (u *BlockValidation) readMinedLaneFiles(ctx context.Context, block *model.Block) (*minedLaneFiles, error) {
+	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
+		return nil, nil
+	}
+
+	bitmaps, noRecord, err := u.subtreeLaneBitmaps(ctx, block, u.settings.UtxoStore.LaneStrict())
+	if err != nil {
+		return nil, err
+	}
+
+	return &minedLaneFiles{bitmaps: bitmaps, noRecord: noRecord}, nil
+}
+
 // laneBlockRows is laneRows returning the rows with what was measured building them, the positions
 // they hold per lane included, which the membership check compares with the block's members.
-// withoutRecord is nil when the block was stored without the count: before strict lane input it
-// counts as 0, and at strict the block is refused, since its member count cannot be checked.
-func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block, blockID uint32, withoutRecord *uint64) (lane.BlockRows, error) {
+// files are the block's lane bitmaps files read already, or nil to read them here.
+func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block, blockID uint32, files *minedLaneFiles) (lane.BlockRows, error) {
 	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() || u.subtreeStore == nil {
 		return lane.BlockRows{}, nil
 	}
 
 	strict := u.settings.UtxoStore.LaneStrict()
-
-	if strict && withoutRecord == nil {
-		return lane.BlockRows{}, refuseMinedStep(block, lane.StrictReasonCountUnknown, 1,
-			errors.NewProcessingError("the block was stored without the count of its transactions that have no record"))
-	}
-
 	start := time.Now()
 
-	bitmaps, err := u.subtreeLaneBitmaps(ctx, block, strict)
-	if err != nil {
-		return lane.BlockRows{}, err
+	if files == nil {
+		var err error
+
+		if files, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			return lane.BlockRows{}, err
+		}
 	}
+
+	bitmaps := slices.Clone(files.bitmaps)
 
 	var coinbaseMembers uint64
 
@@ -98,12 +153,7 @@ func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block,
 	// Before strict lane input a mismatch is counted and logged, and the rows still go in (plan P2
 	// and P2b): a transaction can lack a position, and every retry would find the same count. At
 	// strict every member has a position, so a mismatch is refused.
-	var knownWithoutRecord uint64
-	if withoutRecord != nil {
-		knownWithoutRecord = *withoutRecord
-	}
-
-	if err = u.checkLaneRowCount(block, rows.Members, knownWithoutRecord, coinbaseMembers); err != nil && strict {
+	if err = u.checkLaneRowCount(block, rows.Members, files.withoutRecord(), coinbaseMembers); err != nil && strict {
 		return lane.BlockRows{}, refuseMinedStep(block, lane.StrictReasonCountMismatch, 1, err)
 	}
 
@@ -121,13 +171,14 @@ func refuseMinedStep(block *model.Block, reason string, n int, cause error) erro
 
 // subtreeLaneBitmaps reads the lane bitmaps file of each of block's subtrees. Before strict lane
 // input it writes a missing, unreadable or foreign one again from its subtree's records; at strict
-// it refuses the block, with no rewrite and no store read. A block with no subtrees has none.
-func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.Block, strict bool) ([]lane.LaneBitmaps, error) {
+// it refuses the block, with no rewrite and no store read. It also returns each file's no-record
+// list (minedLaneFiles). A block with no subtrees has none.
+func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.Block, strict bool) ([]lane.LaneBitmaps, []*roaring64.Bitmap, error) {
 	if len(block.Subtrees) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	bitmaps, outcomes := u.readSubtreeLaneBitmaps(ctx, block)
+	bitmaps, noRecord, outcomes := u.readSubtreeLaneBitmaps(ctx, block)
 
 	var missing, unreadable, foreign, timedOut int
 
@@ -154,12 +205,12 @@ func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.B
 		lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonBitmapsForeign, foreign)
 		lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonBitmapsTimedOut, timedOut)
 
-		return nil, errors.NewProcessingError("[laneRows][%s] strict lanes leave the block not yet mined: of its %d subtrees' lane bitmaps files, %d absent, %d unreadable, %d naming another subtree, %d not read in time",
+		return nil, nil, errors.NewProcessingError("[laneRows][%s] strict lanes leave the block not yet mined: of its %d subtrees' lane bitmaps files, %d absent, %d unreadable, %d naming another subtree, %d not read in time",
 			block.Hash().String(), len(block.Subtrees), missing, unreadable, foreign, timedOut)
 	}
 
 	if timedOut > 0 {
-		return nil, errors.NewProcessingError("[laneRows][%s] %d of its %d subtrees' lane bitmaps were not read in time", block.Hash().String(), timedOut, len(block.Subtrees))
+		return nil, nil, errors.NewProcessingError("[laneRows][%s] %d of its %d subtrees' lane bitmaps were not read in time", block.Hash().String(), timedOut, len(block.Subtrees))
 	}
 
 	for i, o := range outcomes {
@@ -167,13 +218,16 @@ func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.B
 			continue
 		}
 
+		// Written again from the records, the file does not list the transactions without one.
+		noRecord[i] = nil
+
 		var err error
 		if bitmaps[i], err = u.rewriteSubtreeLaneBitmaps(ctx, block, i); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	return bitmaps, nil
+	return bitmaps, noRecord, nil
 }
 
 // checkLaneRowCount compares the members of a block's rows with its transactions less withoutRecord,
@@ -215,11 +269,12 @@ const (
 )
 
 // subtreeBitmapsRead is one subtree's read: its index in the block, its outcome and, when read,
-// its lanes.
+// its lanes and its no-record list.
 type subtreeBitmapsRead struct {
-	index   int
-	outcome int
-	lanes   lane.LaneBitmaps
+	index    int
+	outcome  int
+	lanes    lane.LaneBitmaps
+	noRecord *roaring64.Bitmap
 }
 
 // readSubtreeLaneBitmaps reads and decodes the lane bitmaps of every subtree of block, in subtree
@@ -232,7 +287,7 @@ type subtreeBitmapsRead struct {
 // block for as long as the disk does. Each read reports on a channel with room for every subtree,
 // so a read that finishes late never blocks, and one that never finishes keeps only its own
 // goroutine, its store's read permit and its slot of the shared pool until the disk answers.
-func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *model.Block) ([]lane.LaneBitmaps, []int) {
+func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *model.Block) ([]lane.LaneBitmaps, []*roaring64.Bitmap, []int) {
 	n := len(block.Subtrees)
 
 	readCtx, cancel := context.WithTimeout(ctx, laneBitmapReadTimeout)
@@ -243,6 +298,7 @@ func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *mod
 	go u.dispatchSubtreeLaneBitmapReads(readCtx, block, results)
 
 	bitmaps := make([]lane.LaneBitmaps, n)
+	noRecord := make([]*roaring64.Bitmap, n)
 	outcome := make([]int, n)
 	reported := make([]bool, n)
 
@@ -252,6 +308,7 @@ func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *mod
 			reported[r.index] = true
 			outcome[r.index] = r.outcome
 			bitmaps[r.index] = r.lanes
+			noRecord[r.index] = r.noRecord
 			got++
 		case <-readCtx.Done():
 			for i := range reported {
@@ -266,11 +323,11 @@ func (u *BlockValidation) readSubtreeLaneBitmaps(ctx context.Context, block *mod
 
 	for i, o := range outcome {
 		if o != bitmapsRead {
-			bitmaps[i] = nil
+			bitmaps[i], noRecord[i] = nil, nil
 		}
 	}
 
-	return bitmaps, outcome
+	return bitmaps, noRecord, outcome
 }
 
 // laneBitmapReadSlots is the slot pool every block's bitmap reads share; see
@@ -335,5 +392,5 @@ func (u *BlockValidation) readSubtreeLaneBitmapsFile(readCtx context.Context, i 
 		return subtreeBitmapsRead{index: i, outcome: bitmapsForeign}
 	}
 
-	return subtreeBitmapsRead{index: i, outcome: bitmapsRead, lanes: s.Lanes}
+	return subtreeBitmapsRead{index: i, outcome: bitmapsRead, lanes: s.Lanes, noRecord: s.NoRecord}
 }

@@ -25,9 +25,6 @@ type StoreBlockOptions struct {
 	Invalid bool
 	// ID is an optional identifier for the block, instead of incrementing the last known block ID
 	ID uint64
-	// TxsWithoutRecord is the number of the block's transactions stored without a UTXO record, as
-	// quick validation's catch-up stores one it skipped as unspendable. Nil leaves it unknown.
-	TxsWithoutRecord *uint64
 }
 
 // StoreBlockOption is a function type that modifies StoreBlockOptions.
@@ -104,16 +101,6 @@ func WithPersistedAt() StoreBlockOption {
 func WithInvalid(b bool) StoreBlockOption {
 	return func(opts *StoreBlockOptions) {
 		opts.Invalid = b
-	}
-}
-
-// WithTxsWithoutRecord records n as the number of the block's transactions stored without a UTXO
-// record. The lanes mined step leaves them out of the member count it expects. A block stored
-// without this option holds an unknown count, which is not zero: strict lanes refuse to mark it
-// mined (BlockHeaderMeta.TxsWithoutRecord).
-func WithTxsWithoutRecord(n uint64) StoreBlockOption {
-	return func(opts *StoreBlockOptions) {
-		opts.TxsWithoutRecord = &n
 	}
 }
 

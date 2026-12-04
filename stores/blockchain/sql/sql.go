@@ -671,7 +671,6 @@ var blockchainSchemaExpectedColumns = []string{
 	"coinbase_bump",
 	"on_main_chain",
 	"mined_set_gen",
-	"txs_without_record",
 }
 
 // blockchainSchemaExpectedIndexes is the list of indexes on blocks that the
@@ -899,7 +898,6 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 		,coinbase_bump  BYTEA NULL
 		,on_main_chain  BOOLEAN NOT NULL DEFAULT FALSE
 		,mined_set_gen  BIGINT NOT NULL DEFAULT 0
-		,txs_without_record BIGINT NULL
 	  );
 	`); err != nil {
 		_ = db.Close()
@@ -1000,11 +998,6 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 	// clears mined_set bumps it, so SetBlockMinedSet can refuse a tagging run that started
 	// before the clear (see SetBlockMinedSet.go).
 	if err := addMinedSetGenColumn(db, "SELECT column_name FROM information_schema.columns WHERE table_name='blocks' AND column_name='mined_set_gen'"); err != nil {
-		return err
-	}
-
-	// add the txs_without_record column, NULL on existing rows: their count is unknown, not zero.
-	if err := addTxsWithoutRecordColumn(db, "SELECT column_name FROM information_schema.columns WHERE table_name='blocks' AND column_name='txs_without_record'"); err != nil {
 		return err
 	}
 
@@ -1335,29 +1328,6 @@ func addMinedSetGenColumn(db *usql.DB, probeQuery string) error {
 	return nil
 }
 
-// addTxsWithoutRecordColumn adds the txs_without_record column to blocks when probeQuery, which
-// must select one row naming the column if it exists, finds nothing. The column is the number of a
-// block's transactions stored without a UTXO record (options.WithTxsWithoutRecord), NULL when
-// unknown. It closes db on failure, as the schema builders that call it do on every other error.
-func addTxsWithoutRecordColumn(db *usql.DB, probeQuery string) error {
-	err := db.QueryRow(probeQuery).Scan(new(string))
-	if err == nil {
-		return nil
-	}
-
-	if !errors.Is(err, sql.ErrNoRows) {
-		_ = db.Close()
-		return errors.NewStorageError("could not check for txs_without_record column in blocks table", err)
-	}
-
-	if _, err = db.Exec(`ALTER TABLE blocks ADD COLUMN txs_without_record BIGINT NULL;`); err != nil {
-		_ = db.Close()
-		return errors.NewStorageError("could not add txs_without_record column to blocks table", err)
-	}
-
-	return nil
-}
-
 // laneHandoutLeaseColumns are the columns the lease added to lane_handout.
 var laneHandoutLeaseColumns = []struct{ name, postgresType, sqliteType string }{
 	{"lease_id", "UUID", "BLOB"},
@@ -1407,7 +1377,6 @@ func createSqliteSchema(db *usql.DB) error {
 		,coinbase_bump  BLOB NULL
 		,on_main_chain  BOOLEAN NOT NULL DEFAULT FALSE
 		,mined_set_gen  BIGINT NOT NULL DEFAULT 0
-		,txs_without_record BIGINT NULL
 	  );
 	`); err != nil {
 		_ = db.Close()
@@ -1503,11 +1472,6 @@ func createSqliteSchema(db *usql.DB) error {
 	// clears mined_set bumps it, so SetBlockMinedSet can refuse a tagging run that started
 	// before the clear (see SetBlockMinedSet.go).
 	if err := addMinedSetGenColumn(db, "SELECT name FROM pragma_table_info('blocks') WHERE name='mined_set_gen'"); err != nil {
-		return err
-	}
-
-	// add the txs_without_record column, NULL on existing rows: their count is unknown, not zero.
-	if err := addTxsWithoutRecordColumn(db, "SELECT name FROM pragma_table_info('blocks') WHERE name='txs_without_record'"); err != nil {
 		return err
 	}
 

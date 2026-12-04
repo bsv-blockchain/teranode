@@ -33,7 +33,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/model/time"
@@ -136,7 +135,6 @@ func (s *SQL) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*m
 		,b.processed_at
 		,b.median_time_past
 		,b.mined_set_gen
-		,b.txs_without_record
 		FROM blocks b
 		WHERE b.hash = $1
 	`
@@ -151,7 +149,6 @@ func (s *SQL) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*m
 		coinbaseBytes  []byte
 		insertedAt     time.CustomTime
 		processedAt    *time.CustomTime
-		withoutRecord  sql.NullInt64
 		err            error
 	)
 
@@ -176,7 +173,6 @@ func (s *SQL) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*m
 		&processedAt,
 		&blockHeaderMeta.MedianTimePast,
 		&blockHeaderMeta.MinedSetGeneration,
-		&withoutRecord,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, errors.NewBlockNotFoundError("error in GetBlockHeader", errors.ErrNotFound)
@@ -204,15 +200,6 @@ func (s *SQL) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*m
 
 	if processedAt != nil {
 		blockHeaderMeta.ProcessedAt = &processedAt.Time
-	}
-
-	if withoutRecord.Valid {
-		n, convErr := safeconversion.Int64ToUint64(withoutRecord.Int64)
-		if convErr != nil {
-			return nil, nil, errors.NewStorageError("error in GetBlockHeader: transactions without a record out of range for block %s", blockHash.String(), convErr)
-		}
-
-		blockHeaderMeta.TxsWithoutRecord = &n
 	}
 
 	blockHeaderMeta.Timestamp = uint32(insertedAt.Unix())

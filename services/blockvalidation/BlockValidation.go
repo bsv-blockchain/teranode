@@ -2013,6 +2013,18 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	members := u.minedLanePositions(blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0])
 	minedCtx := model.ContextWithMinedLanePositions(ctx, members)
 
+	// The block's lane bitmaps files are read before the mined write, which passes over the
+	// transactions they list as stored without a record; the mined step's rows come from them too.
+	var laneFiles *minedLaneFiles
+
+	if members != nil {
+		if laneFiles, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			return err
+		}
+
+		minedCtx = model.ContextWithTxsWithoutRecord(minedCtx, laneFiles.noRecordBySubtree())
+	}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		minedCtx,
@@ -2068,7 +2080,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], members); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
 		return err
 	}
 
@@ -2429,11 +2441,10 @@ func (u *BlockValidation) dropValidationIfCurrent(hash chainhash.Hash, result *v
 // aerospike_enable_setmined_filter_expressions on: that path filters out a record already
 // holding the id and only unlocks it.
 //
-// A block with no id (block.ID == 0) gets no WithID, so the store assigns one. The block's lane
-// map rows go in at the mined step, not with the store (storeMinedLaneRows). Full validation
-// validates every transaction, which writes its record, so it stores none without one.
+// A block with no id (block.ID == 0) gets no WithID, so the store assigns one, and no options at
+// all. The block's lane map rows go in at the mined step, not with the store (storeMinedLaneRows).
 func (u *BlockValidation) buildAddBlockOpts(ctx context.Context, block *model.Block) []blockchainoptions.StoreBlockOption {
-	opts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithTxsWithoutRecord(0)}
+	var opts []blockchainoptions.StoreBlockOption
 
 	if block.ID != 0 {
 		opts = append(opts, blockchainoptions.WithID(uint64(block.ID)))
@@ -3719,9 +3730,7 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 	// over) may have transactions stamped with that id in the UTXO store, so the
 	// row must be written under it. Without WithID, a hash that still holds its
 	// reservation is refused; one with none gets a fresh id.
-	// The block comes back valid only through RevalidateBlock, which validates it fully first and
-	// so writes every transaction's record: none is stored without one.
-	storeOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithInvalid(true), blockchainoptions.WithTxsWithoutRecord(0)}
+	storeOpts := []blockchainoptions.StoreBlockOption{blockchainoptions.WithInvalid(true)}
 	if block.ID != 0 {
 		storeOpts = append(storeOpts, blockchainoptions.WithID(uint64(block.ID)))
 	}
