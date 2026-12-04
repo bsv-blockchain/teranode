@@ -2141,7 +2141,7 @@ func (v *Validator) laneShadow() bool {
 // that won, so the txmeta entry names it and never the position this attempt proposed and burnt.
 // Under strict lane input a record without a valid position is refused.
 func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
-	getMeta := func() (*meta.Data, error) {
+	getMeta := func(ctx context.Context) (*meta.Data, error) {
 		data := &meta.Data{}
 		if err := v.utxoStore.GetMeta(ctx, hash, data); err != nil {
 			return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
@@ -2151,7 +2151,7 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	}
 
 	if !v.laneShadow() {
-		return getMeta()
+		return getMeta(ctx)
 	}
 
 	// The caller may hold the transaction's lock on a context that is never cancelled, and this read
@@ -2170,7 +2170,11 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 			// read as it was before lane positions.
 			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read failed: %v", hash, err)
 
-			return getMeta()
+			// Bounded afresh, for the same lock as the read before it.
+			metaCtx, metaCancel := v.lockedReadContext(ctx)
+			defer metaCancel()
+
+			return getMeta(metaCtx)
 		}
 
 		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)

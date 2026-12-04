@@ -3244,6 +3244,19 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 		})
 	}
 
+	// The fallback read is bounded too: it runs under the same lock.
+	t.Run("lenient, the fallback read stalls", func(t *testing.T) {
+		stalling := &stallingGetStore{Store: base, stallMeta: true}
+		v := laneShadowValidator(t, stalling)
+		v.logger = ulogger.TestLogger{}
+		v.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+
+		_, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.LessOrEqual(t, stalling.metaWindow, v.settings.UtxoStore.DBTimeout)
+		require.Greater(t, stalling.metaWindow, v.settings.UtxoStore.DBTimeout/2)
+	})
+
 	// Under strict lane input a record without a position is refused as that, not as a failed read.
 	storeURL, err := url.Parse("sqlitememory:///" + t.Name() + "_unpositioned")
 	require.NoError(t, err)
@@ -3303,11 +3316,28 @@ func (nilGetStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*
 }
 
 // stallingGetStore records how long each Get's context had left when it was asked. With stall set
-// it then waits for that context to end; without, it fails at once.
+// it then waits for that context to end; without, it fails at once. With stallMeta set GetMeta
+// records its window too and waits for its context to end.
 type stallingGetStore struct {
 	utxostore.Store
-	stall  bool
-	window time.Duration
+	stall      bool
+	stallMeta  bool
+	window     time.Duration
+	metaWindow time.Duration
+}
+
+func (s *stallingGetStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	if !s.stallMeta {
+		return s.Store.GetMeta(ctx, hash, data)
+	}
+
+	if deadline, ok := ctx.Deadline(); ok {
+		s.metaWindow = time.Until(deadline)
+	}
+
+	<-ctx.Done()
+
+	return ctx.Err()
 }
 
 func (s *stallingGetStore) Get(ctx context.Context, _ *chainhash.Hash, _ ...fields.FieldName) (*meta.Data, error) {
