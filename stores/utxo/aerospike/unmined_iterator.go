@@ -239,6 +239,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.UnminedSince.String(),
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 	case it.conflictingMode:
 		// Conflicting mode: full scan, no server-side index filter. Client-side
@@ -281,6 +282,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			// blockassembly_storeTxInpointsForSubtreeMeta says
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 
 		// At utxostore_laneMigration shadow block assembly keeps each tx's own lane position in

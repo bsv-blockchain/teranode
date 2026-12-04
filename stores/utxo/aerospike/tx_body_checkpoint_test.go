@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
@@ -69,6 +70,18 @@ func bodyTestTx(t *testing.T) *bt.Tx {
 }
 
 func minedAt(heights ...uint32) utxo.CreateOption {
+	mined := minedAtUnproven(heights...)
+	proven := utxo.WithCheckpointProven()
+
+	return func(o *utxo.CreateOptions) {
+		mined(o)
+		proven(o)
+	}
+}
+
+// minedAtUnproven is minedAt without the caller's checkpoint proof, as block assembly's reorg
+// restore creates.
+func minedAtUnproven(heights ...uint32) utxo.CreateOption {
 	infos := make([]utxo.MinedBlockInfo, len(heights))
 	for i, h := range heights {
 		infos[i] = utxo.MinedBlockInfo{BlockID: h + 10_000, BlockHeight: h, OnLongestChain: true}
@@ -126,9 +139,14 @@ func requireBodyShape(t *testing.T, store *Store, tx *bt.Tx, skipped bool) {
 }
 
 // TestSkipTxBodyAtCreate pins which creates drop the body: only an inline, non-conflicting create the
-// setting covers, whose height and every block pass model.BelowCheckpoint.
+// setting covers, with the caller's checkpoint proof, whose height and every block pass
+// model.BelowCheckpoint.
 func TestSkipTxBodyAtCreate(t *testing.T) {
-	overridden := func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 500 }
+	overridden := func(s *settings.Settings) {
+		s.BlockValidation.CatchupCheckpointHash = "000000000000000000000000000000000000000000000000000000000000beef"
+		s.BlockValidation.CatchupCheckpointHeight = 500
+	}
+	heightOnly := func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 500 }
 
 	cases := []struct {
 		name    string
@@ -147,6 +165,8 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		{"a second block above the checkpoint", true, 500, []utxo.CreateOption{minedAt(500, bodyTestCheckpoint+1)}, nil, false},
 		{"conflicting", true, 500, []utxo.CreateOption{minedAt(500), utxo.WithConflicting(true)}, nil, false},
 		{"catch-up checkpoint configured", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){overridden}, false},
+		{"a catch-up height without its hash", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){heightOnly}, true},
+		{"no checkpoint proof from the caller", true, 500, []utxo.CreateOption{minedAtUnproven(500)}, nil, false},
 	}
 
 	for _, tc := range cases {
@@ -202,6 +222,26 @@ func TestBodylessRecordReaders(t *testing.T) {
 		data, err = store.Get(ctx, whole.TxIDChainHash(), fields.Tx)
 		require.NoError(t, err)
 		require.Equal(t, whole.TxIDChainHash(), data.Tx.TxIDChainHash())
+	})
+
+	t.Run("a missing inputs bin without the marker is an error", func(t *testing.T) {
+		damaged := bodyTestTx(t)
+		_, err := store.Create(ctx, damaged, bodyTestCheckpoint+1, minedAt(bodyTestCheckpoint+1))
+		require.NoError(t, err)
+
+		key, err := aerospike.NewKey(store.namespace, store.setName, damaged.TxIDChainHash()[:])
+		require.NoError(t, err)
+		require.NoError(t, store.client.PutBins(nil, key, aerospike.NewBin(fields.Inputs.String(), nil)))
+		require.Nil(t, rawBins(t, store, damaged.TxIDChainHash())[fields.Inputs.String()], "fixture: inputs bin removed")
+
+		// As before this change: the inpoints read fails, and fields.Tx decodes no inputs.
+		_, err = store.Get(ctx, damaged.TxIDChainHash(), fields.TxInpoints)
+		require.Error(t, err)
+
+		data, err := store.Get(ctx, damaged.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.NotNil(t, data.Tx)
+		require.Empty(t, data.Tx.Inputs)
 	})
 
 	t.Run("default fields", func(t *testing.T) {
@@ -349,6 +389,10 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 
 			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 			require.Error(t, err, "a body-less record names no parents to mark")
+
+			_, err = store.SpendsMadeBy(ctx, *parent.TxIDChainHash())
+			require.Error(t, err, "its spends are unknown")
+			require.False(t, errors.Is(err, errors.ErrTxNotFound), "the record is present")
 		})
 	}
 }
@@ -379,10 +423,9 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 10_500, BlockHeight: 500, UnsetMined: true})
 	require.NoError(t, err)
 
-	// The unmined_since index is built asynchronously: scan until the record shows up.
-	var skipped bool
-
-	require.Eventually(t, func() bool {
+	// The unmined_since index is built asynchronously: scan until the record shows up. A scan error
+	// fails at once rather than being retried.
+	scan := func() (found, skip bool) {
 		it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
 		require.NoError(t, err)
 
@@ -393,17 +436,24 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 			require.NoError(t, err)
 
 			if len(batch) == 0 {
-				return skipped
+				return found, skip
 			}
 
 			for _, unmined := range batch {
 				if unmined.Node != nil && unmined.Hash == *tx.TxIDChainHash() {
-					require.True(t, unmined.Skip, "left out of the load")
-					skipped = true
+					found, skip = true, unmined.Skip
 				}
 			}
 		}
-	}, 30*time.Second, 200*time.Millisecond)
+	}
+
+	found, skip := scan()
+	for deadline := time.Now().Add(30 * time.Second); !found && time.Now().Before(deadline); found, skip = scan() {
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	require.True(t, found, "the scan returns the un-mined record")
+	require.True(t, skip, "left out of the load")
 
 	plain, err := store.GetUnminedTxIterator()
 	require.NoError(t, err)

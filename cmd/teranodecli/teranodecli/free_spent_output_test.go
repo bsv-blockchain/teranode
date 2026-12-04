@@ -200,7 +200,7 @@ func TestFreeSpentOutput_Aerospike(t *testing.T) {
 		bodyless, err := utxoaerospike.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
 		require.NoError(t, err)
 
-		f := newFreeSpentOutputFixture(t, bodyless, 200, 500, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 500, BlockHeight: 500, OnLongestChain: true}))
+		f := newFreeSpentOutputFixture(t, bodyless, 200, 500, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 500, BlockHeight: 500, OnLongestChain: true}), utxostore.WithCheckpointProven())
 
 		parentMeta, err := bodyless.Get(context.Background(), f.parent.TxIDChainHash(), fields.Tx)
 		require.NoError(t, err)

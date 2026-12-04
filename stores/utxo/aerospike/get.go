@@ -776,7 +776,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 	}
 
 	sharedExpanded := s.addAbstractedBins(sharedBins)
-	sharedNames := fields.FieldNamesToStrings(sharedExpanded)
+	sharedNames := withBodySkippedBin(fields.FieldNamesToStrings(sharedExpanded))
 
 	for idx, item := range items {
 		key, err := aerospike.NewKey(s.namespace, s.setName, item.Hash[:])
@@ -790,7 +790,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 		if len(item.Fields) > 0 {
 			// Item-specific field set: expand and convert it on its own.
 			expanded = s.addAbstractedBins(item.Fields)
-			names = fields.FieldNamesToStrings(expanded)
+			names = withBodySkippedBin(fields.FieldNamesToStrings(expanded))
 		}
 
 		item.Fields = expanded
@@ -881,7 +881,8 @@ NEXT_BATCH_RECORD:
 		external, ok := bins[fields.External.String()].(bool)
 
 		// A record created below the checkpoint with utxostore_skipTxBodyBelowCheckpoint on holds no
-		// inputs. It answers like a utxoset record without a body: Tx nil and no inpoints, no error.
+		// inputs and carries the marker. It answers like a utxoset record without a body: Tx nil and
+		// no inpoints, no error. A missing inputs bin without the marker still fails.
 		bodyless := bodyNotRetained(bins)
 
 		if ok && external {

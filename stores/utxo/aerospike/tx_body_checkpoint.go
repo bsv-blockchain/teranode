@@ -1,6 +1,8 @@
 package aerospike
 
 import (
+	"slices"
+
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/model"
@@ -9,12 +11,14 @@ import (
 )
 
 // skipsTxBodyAtCreate reports whether an inline create stores no inputs and only the outputs it
-// gives a utxo hash: utxostore_skipTxBodyBelowCheckpoint is on, and the create's height and every
-// block it carries pass model.BelowCheckpoint, the test the outpoint-only route and the utxoset
-// store's body skip use. A conflicting create, a transaction passed without inputs, and a node
-// configured with a catch-up checkpoint keep the whole body.
-func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, conflicting bool) bool {
-	if !s.settings.UtxoStore.SkipTxBodyBelowCheckpoint || conflicting || len(tx.Inputs) == 0 ||
+// gives a utxo hash: utxostore_skipTxBodyBelowCheckpoint is on, the caller proved the block against a
+// hardcoded checkpoint (utxo.WithCheckpointProven), and the create's height and every block it
+// carries pass model.BelowCheckpoint. A height alone is no proof: block assembly's reorg restore
+// recreates transactions with mined-block information and then un-mines them. A conflicting create,
+// a transaction passed without inputs, and a node configured with a catch-up checkpoint keep the
+// whole body.
+func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, conflicting, checkpointProven bool) bool {
+	if !s.settings.UtxoStore.SkipTxBodyBelowCheckpoint || !checkpointProven || conflicting || len(tx.Inputs) == 0 ||
 		len(blockIDs) == 0 || len(blockHeights) == 0 || catchupCheckpointConfigured(s.settings) ||
 		s.settings.ChainCfgParams == nil {
 		return false
@@ -34,13 +38,28 @@ func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blo
 	return true
 }
 
-// bodyNotRetained reports whether the bins of an inline record, which must hold the inputs bin, are
-// those skipsTxBodyAtCreate wrote without the body: the inputs bin is missing. Every other inline
-// record has it, a seeded one as an empty list; an external record has none either, so the caller
-// handles external records first. The shape alone marks the record, so the answer does not change
-// when the setting is turned off or blocks are added to or removed from the record.
+// binBodySkipped marks a record skipsTxBodyAtCreate wrote without its inputs bin. A missing inputs
+// bin without it is a damaged record, read as an error as before.
+const binBodySkipped = "noBody"
+
+// bodyNotRetained reports whether the bins of an inline record, read with the inputs bin and
+// binBodySkipped, are those skipsTxBodyAtCreate wrote: no inputs bin, and the marker. An external
+// record has neither, so the caller handles external records first. The marker alone decides, so the
+// answer does not change when the setting is turned off or blocks are added to or removed from the
+// record.
 func bodyNotRetained(bins aerospike.BinMap) bool {
-	return bins[fields.Inputs.String()] == nil
+	skipped, _ := bins[binBodySkipped].(bool)
+
+	return skipped && bins[fields.Inputs.String()] == nil
+}
+
+// withBodySkippedBin adds binBodySkipped to a read of the inputs bin, which bodyNotRetained needs.
+func withBodySkippedBin(names []string) []string {
+	if !slices.Contains(names, fields.Inputs.String()) || slices.Contains(names, binBodySkipped) {
+		return names
+	}
+
+	return append(slices.Clip(names), binBodySkipped)
 }
 
 // keptOutputs is the outputs bin of a body-less record: each output that has a utxo hash, and an
@@ -61,5 +80,5 @@ func keptOutputs(outputs, utxos []interface{}) []interface{} {
 // checkpoint instead of the hardcoded ones. Then a height at or below the hardcoded checkpoint does
 // not prove the block is on the checkpointed chain, so every body is kept.
 func catchupCheckpointConfigured(tSettings *settings.Settings) bool {
-	return tSettings.BlockValidation.CatchupCheckpointHash != "" || tSettings.BlockValidation.CatchupCheckpointHeight != 0
+	return tSettings.BlockValidation.CatchupCheckpointHash != "" && tSettings.BlockValidation.CatchupCheckpointHeight != 0
 }
