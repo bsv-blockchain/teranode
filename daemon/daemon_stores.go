@@ -213,7 +213,8 @@ var laneConversionFinished = func(ctx context.Context, d *Stores, logger ulogger
 		client, err = blockchain.NewLocalClient(logger, appSettings, store, nil, nil)
 	} else {
 		// A client of its own, closed once it has answered rather than retained until shutdown.
-		// Its connect gives up after blockchain_maxRetries attempts, which can be before the wait.
+		// Its connect gives up after one attempt and blockchain_maxRetries retries, which can be
+		// before the wait.
 		client, err = newLaneStrictClient(readCtx, logger, appSettings)
 		if err == nil {
 			defer closeLaneStrictClient(logger, client)

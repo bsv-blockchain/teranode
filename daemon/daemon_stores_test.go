@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -29,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // laneSource answers for the blockchain service: a lease on lane 9, grants of 1,000 positions.
@@ -424,12 +426,12 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		// inProcessRecord runs the blockchain service in process over a real store whose one
 		// conversion segment is recorded complete, so the real "newest segment complete" read decides.
 		inProcessRecord bool
-		// remoteRecord asks a blockchain service in another process, through the one-shot client,
+		// remoteRecord asks a blockchain service over gRPC, through the real one-shot client factory,
 		// over a real store whose conversion is recorded complete.
 		remoteRecord bool
 	}{
 		{name: "shadow, in process, the store records the conversion complete", shadow: true, inProcessRecord: true, wantStrict: true},
-		{name: "shadow, remote, the store records the conversion complete", shadow: true, remoteRecord: true, wantStrict: true},
+		{name: "shadow, over gRPC, the store records the conversion complete", shadow: true, remoteRecord: true, wantStrict: true},
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
@@ -489,12 +491,16 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			if tt.remoteRecord {
 				laneConversionFinished = realLaneConversionFinished
 
-				local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, appSettings, conversionBlockchainStore(t, true), nil, nil)
-				require.NoError(t, err)
+				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings)
 
 				origClient := newLaneStrictClient
-				newLaneStrictClient = func(context.Context, ulogger.Logger, *settings.Settings) (blockchain.ClientI, error) {
-					return &closeCountingClient{ClientI: local, closes: &clientCloses}, nil
+				newLaneStrictClient = func(ctx context.Context, logger ulogger.Logger, s *settings.Settings) (blockchain.ClientI, error) {
+					client, err := origClient(ctx, logger, s)
+					if err != nil {
+						return nil, err
+					}
+
+					return &closeCountingClient{ClientI: client, closes: &clientCloses}, nil
 				}
 
 				t.Cleanup(func() { newLaneStrictClient = origClient })
@@ -891,7 +897,7 @@ func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Sto
 	return store
 }
 
-// closeCountingClient is a real blockchain client that counts its closes.
+// closeCountingClient wraps a real blockchain client, counts its closes and closes the client.
 type closeCountingClient struct {
 	blockchain.ClientI
 	closes *atomic.Int64
@@ -900,7 +906,36 @@ type closeCountingClient struct {
 func (c *closeCountingClient) Close() error {
 	c.closes.Add(1)
 
+	if closer, ok := c.ClientI.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+
 	return nil
+}
+
+// conversionBlockchainService serves a blockchain service over gRPC on a local port, over a real
+// store whose conversion is recorded complete, and returns its address.
+func conversionBlockchainService(t *testing.T, appSettings *settings.Settings) string {
+	t.Helper()
+
+	ctx := context.Background()
+
+	authority, err := blockchain.New(ctx, ulogger.TestLogger{}, appSettings, conversionBlockchainStore(t, true), nil, blockchain.FSMStateRUNNING.String())
+	require.NoError(t, err)
+	require.NoError(t, authority.Init(ctx))
+	authority.SetSubscriptionManagerReadyForTesting(true)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	server := grpc.NewServer()
+	blockchain_api.RegisterBlockchainAPIServer(server, authority)
+
+	go server.Serve(lis) //nolint:errcheck // ends with Stop
+
+	t.Cleanup(server.Stop)
+
+	return lis.Addr().String()
 }
 
 // silentConversionStore is a blockchain store that never answers the lane conversion question,

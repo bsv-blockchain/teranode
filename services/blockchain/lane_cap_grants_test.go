@@ -125,11 +125,13 @@ func TestLocalClientLaneCapGrants(t *testing.T) {
 }
 
 // conversionStore is a real blockchain store with the two conversion reads observed: it records the
-// segment each completion check asks about, and fails a read when the row asks for a fault.
+// segment each completion check asks about, fails a read when the row asks for a fault, and lists
+// the segments in listOrder (indexes into the store's own list) when the row gives one.
 type conversionStore struct {
 	blockchain_store.Store
 	segmentErr  error
 	completeErr error
+	listOrder   []int
 	checked     []uint32
 }
 
@@ -138,7 +140,17 @@ func (s *conversionStore) LaneConversionSegments(ctx context.Context) ([]lane.Co
 		return nil, s.segmentErr
 	}
 
-	return s.Store.LaneConversionSegments(ctx)
+	segments, err := s.Store.LaneConversionSegments(ctx)
+	if err != nil || s.listOrder == nil {
+		return segments, err
+	}
+
+	listed := make([]lane.ConversionSegment, 0, len(s.listOrder))
+	for _, i := range s.listOrder {
+		listed = append(listed, segments[i])
+	}
+
+	return listed, nil
 }
 
 func (s *conversionStore) LaneConversionComplete(ctx context.Context, segment uint32) (bool, error) {
@@ -211,6 +223,7 @@ func TestLaneConversionFinished(t *testing.T) {
 		complete    []uint32
 		segmentErr  error
 		completeErr error
+		listOrder   []int
 		want        bool
 		wantChecked []uint32
 	}{
@@ -219,13 +232,15 @@ func TestLaneConversionFinished(t *testing.T) {
 		{name: "newest complete", segments: 1, complete: []uint32{1}, want: true, wantChecked: []uint32{1}},
 		{name: "older complete, newer incomplete", segments: 2, complete: []uint32{1}, want: false, wantChecked: []uint32{2}},
 		{name: "older incomplete, newer complete", segments: 2, complete: []uint32{2}, want: true, wantChecked: []uint32{2}},
+		{name: "newest listed first", segments: 2, complete: []uint32{2}, listOrder: []int{1, 0}, want: true, wantChecked: []uint32{2}},
+		{name: "newest listed in the middle", segments: 3, complete: []uint32{1, 2}, listOrder: []int{0, 2, 1}, want: false, wantChecked: []uint32{3}},
 		{name: "store error", segmentErr: context.DeadlineExceeded, want: false},
 		{name: "completion record unreadable", segments: 1, completeErr: context.DeadlineExceeded, want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &conversionStore{Store: recordConversion(t, tt.name, tt.segments, tt.complete), segmentErr: tt.segmentErr, completeErr: tt.completeErr}
+			store := &conversionStore{Store: recordConversion(t, tt.name, tt.segments, tt.complete), segmentErr: tt.segmentErr, completeErr: tt.completeErr, listOrder: tt.listOrder}
 			tc.server.store = store
 
 			local := &LocalClient{store: store}
