@@ -163,7 +163,7 @@ func TestDefaultSSRFDialPolicy_PrivateNetworksFollowSetting(t *testing.T) {
 		"::ffff:10.0.0.1",
 	}
 	public := []string{"8.8.8.8", "100.63.255.255", "100.128.0.1", "172.32.0.1", "2606:4700::1"}
-	alwaysBlocked := []string{"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "0.0.0.0", "::"}
+	alwaysBlocked := []string{"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "0.0.0.0", "::", "0.0.0.1", "::ffff:0.0.0.1"}
 
 	for _, allowPrivate := range []bool{false, true} {
 		SetSSRFAllowPrivateNetworks(allowPrivate)
