@@ -286,15 +286,20 @@ func (h *preBindHarness) cutQuickValidation(f interruptedBlock, cut interruption
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
-	store := h.bv.utxoStore
-	h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
-
-	defer func() { h.bv.utxoStore = store }()
-
 	h.bv.settings.BlockValidation.SubtreeBatchPrefetchDepth = 0
 
-	_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
-	require.Error(h.t, err, "precondition: the cut must stop the run")
+	if cut == notCut {
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		require.NoError(h.t, err, "precondition: the run finishes")
+	} else {
+		store := h.bv.utxoStore
+		h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
+
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		h.bv.utxoStore = store
+
+		require.Error(h.t, err, "precondition: the cut must stop the run")
+	}
 
 	root := f.block.Subtrees[0]
 
@@ -311,11 +316,29 @@ type interruptionCut struct {
 	spends    int
 }
 
+// notCut is a run that finishes: quick validation writes every record it does not skip.
+var notCut = interruptionCut{name: "not cut", firstWave: -1}
+
 var interruptionCuts = []interruptionCut{
 	{name: "cut after zero creates", firstWave: 0},
 	{name: "cut after three creates", firstWave: 3},
 	{name: "cut after all creates", firstWave: 7},
 	{name: "cut during the spends", firstWave: 7, spends: 2},
+}
+
+// interruptionCutNamed returns the interruptionCut called name.
+func interruptionCutNamed(t *testing.T, name string) interruptionCut {
+	t.Helper()
+
+	for _, cut := range interruptionCuts {
+		if cut.name == name {
+			return cut
+		}
+	}
+
+	t.Fatalf("no interruption cut named %q", name)
+
+	return interruptionCut{}
 }
 
 // outputSpenders reads who spends each output f's transactions spend: the stored parents' and
@@ -751,6 +774,47 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
 		h.requireEveryRecordTagged(f)
 	})
+
+	// Quick validation writes no record for an unspendable transaction and spends its input after the
+	// batch's creates. Finished or cut before that spend, setMined fails on the missing record, and the
+	// heal writes it with its input spent by it.
+	for _, tc := range []struct {
+		name string
+		cut  interruptionCut
+		// inputSpent is whether the run spent the unspendable transaction's input before the heal.
+		inputSpent bool
+	}{
+		{name: "a finished run's skipped record is written by the heal", cut: notCut, inputSpent: true},
+		{name: "cut before the unspendable transaction's spend, the heal spends its input", cut: interruptionCutNamed(t, "cut after all creates")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+			h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+			h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+			f := h.interruptedBlockBuilt(-1, true)
+			h.storedWithoutItsRecords(f, tc.cut)
+
+			unspendable := f.txs[7]
+			in := unspendable.Inputs[0]
+			spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
+
+			spenderBefore := ""
+			if tc.inputSpent {
+				spenderBefore = unspendable.TxID()
+			}
+
+			require.Equal(t, spenderBefore, h.outputSpenders(f)[spent], "precondition: the input's spender before the heal")
+
+			err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+			require.Error(t, err, "precondition: setMined fails on the missing record")
+
+			require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
+			h.requireEveryRecordTagged(f)
+			require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the input is spent by the unspendable transaction")
+		})
+	}
 
 	// Each case leaves setMined's failure and then heals the block with a second call where it says.
 	for _, tc := range []struct {
