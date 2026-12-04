@@ -110,6 +110,19 @@ func largeTx(t *testing.T, outputs []trimOutput) *bt.Tx {
 	return tx
 }
 
+// largeCoinbase is largeTx with its one input replaced by a coinbase input.
+func largeCoinbase(t *testing.T, outputs []trimOutput) *bt.Tx {
+	t.Helper()
+
+	tx := largeTx(t, outputs)
+	input := &bt.Input{PreviousTxOutIndex: 0xffffffff, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x03, 0x01, 0x02, 0x03})}
+	require.NoError(t, input.PreviousTxIDAdd(&chainhash.Hash{}))
+	tx.Inputs = []*bt.Input{input}
+	require.True(t, tx.IsCoinbase())
+
+	return tx
+}
+
 func requireExternalFiles(t *testing.T, store *Store, hash *chainhash.Hash, wantTx, wantOutputs bool) {
 	t.Helper()
 
@@ -159,14 +172,14 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 		require.Equal(t, *tx.Outputs[i].LockingScript, *parent.Outputs[i].LockingScript)
 	}
 
-	// The file records the transaction's creation height and that it is not a coinbase.
+	// The file records the transaction's creation height and whether it is a coinbase.
 	blob, err := store.externalStore.Get(ctx, hash[:], fileformat.FileTypeOutputs)
 	require.NoError(t, err)
 
 	wrapper, err := utxopersister.NewUTXOWrapperFromBytes(blob)
 	require.NoError(t, err)
 	require.Equal(t, height, wrapper.Height)
-	require.False(t, wrapper.Coinbase)
+	require.Equal(t, tx.IsCoinbase(), wrapper.Coinbase)
 
 	// The spend path: a kept output answers as mined, any other index as no such output.
 	outpoints := make([]utxo.Outpoint, len(tx.Outputs)+1)
@@ -280,6 +293,16 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
 		})
 	}
+
+	t.Run("trims: a coinbase keeps its coinbase flag", func(t *testing.T) {
+		store := newTrimTestStore(t, true)
+		tx := largeCoinbase(t, []trimOutput{dataOutput, payOutput})
+		_, err := store.Create(context.Background(), tx, 500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 500}))
+		require.NoError(t, err)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
+		requireTrimmedShape(t, store, tx, 500, []int{1})
+	})
 
 	t.Run("keeps .tx: the spendable outputs are not smaller", func(t *testing.T) {
 		store := newTrimTestStore(t, true)
@@ -411,6 +434,18 @@ func TestTrimExternalTx(t *testing.T) {
 			requireExternalFiles(t, store, hash, true, false)
 		})
 	}
+
+	t.Run("converts a coinbase, keeping its coinbase flag", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := largeCoinbase(t, []trimOutput{dataOutput, payOutput})
+		_, err := store.Create(ctx, tx, 500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 500}))
+		require.NoError(t, err)
+
+		outcome, err := store.TrimExternalTx(ctx, tx.TxIDChainHash(), false)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalTrimmed, outcome)
+		requireTrimmedShape(t, store, tx, 500, []int{1})
+	})
 
 	t.Run("fails when .tx cannot be deleted", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
