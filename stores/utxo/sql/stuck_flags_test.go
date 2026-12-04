@@ -267,7 +267,7 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 
 // clearJudgesUnderTheRowLock: a conflict resolution that unlocks the row and takes it again while the
 // clear reads it waits for the clear, so its lock lands after the clear and stays. Postgres only: on
-// SQLite the clear holds the database's write lock and a second writer fails instead of waiting.
+// SQLite the clear holds the whole database's write lock (sqliteClearLetsGoOfTheWriteLock covers it).
 func clearJudgesUnderTheRowLock(t *testing.T, ctx context.Context, store *Store) {
 	t.Helper()
 
