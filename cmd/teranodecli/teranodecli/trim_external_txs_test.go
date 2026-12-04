@@ -3,6 +3,7 @@ package teranodecli
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"net/url"
 	"os"
@@ -13,7 +14,10 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,4 +193,45 @@ func TestTrimExternalTxs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTrimExternalTxsExecute pins that the command lists and syncs the directory the store's URL
+// names, and deletes a .tx only after that sync.
+func TestTrimExternalTxsExecute(t *testing.T) {
+	dir := t.TempDir()
+	hash := chainhash.HashH([]byte("execute"))
+	sub := filepath.Join(dir, hash.String()[:2])
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(sub, hash.String()+".tx"), make([]byte, 10), 0o600))
+
+	storeURL, err := url.Parse("aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://" + dir)
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoStore = storeURL
+
+	trimmer := &fakeTrimmer{outcomes: map[chainhash.Hash]aerospike.TrimExternalOutcome{hash: aerospike.TrimExternalTrimmed}}
+
+	var synced []string
+
+	openBefore, syncBefore := openExternalTxTrimmer, syncExternalStoreDir
+
+	t.Cleanup(func() { openExternalTxTrimmer, syncExternalStoreDir = openBefore, syncBefore })
+
+	openExternalTxTrimmer = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (externalTxTrimmer, error) {
+		return trimmer, nil
+	}
+	syncExternalStoreDir = func(path string) error {
+		synced = append(synced, path)
+		return trimmer.sync(nil)()
+	}
+
+	fs := flag.NewFlagSet("trim-external-txs", flag.ContinueOnError)
+
+	var out bytes.Buffer
+
+	require.NoError(t, trimExternalTxsExecute(ulogger.TestLogger{}, tSettings, registerTrimExternalTxsFlags(fs), &out)(nil))
+	require.Equal(t, []string{dir}, synced, "the store's own directory is synced")
+	require.Greater(t, trimmer.index(fmt.Sprintf("%d %s", aerospike.TrimExternalFinish, hash)), trimmer.index("sync"))
+	require.Contains(t, out.String(), "trimmed: 1")
 }

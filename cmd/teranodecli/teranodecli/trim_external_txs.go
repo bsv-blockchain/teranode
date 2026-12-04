@@ -43,12 +43,15 @@ seeded from a UTXO snapshot. Files are taken largest first, so a full disk gains
 Stop teranode first. The pruner could otherwise delete a record while its .outputs file is being
 written, which leaves the .outputs file behind.
 
+Do not run it on a node that ever synced with the catch-up checkpoint override
+(blockvalidation_catchup_checkpoint_hash or _height): its records below the checkpoint may not be on
+the checkpointed chain. While the override is set the command trims nothing.
+
 --dry-run writes no file and changes no transaction record. Opening the store still does its normal
 startup in Aerospike: it registers the Lua module and creates the indexes if they are missing, and
 writes and deletes one probe record.`
 
 type trimExternalTxsFlags struct {
-	dir     *string
 	dryRun  *bool
 	limit   *int
 	workers *int
@@ -56,7 +59,6 @@ type trimExternalTxsFlags struct {
 
 func registerTrimExternalTxsFlags(fs *flag.FlagSet) *trimExternalTxsFlags {
 	return &trimExternalTxsFlags{
-		dir:     fs.String("dir", "", "Directory of the external blob store (default: the file path in the utxostore URL's externalStore)"),
 		dryRun:  fs.Bool("dry-run", false, "Check every file and report what would be converted, writing nothing"),
 		limit:   fs.Int("limit", 0, "Stop after this many files (0 = all)"),
 		workers: fs.Int("workers", 8, "Files converted at once"),
@@ -74,6 +76,15 @@ type externalTxTrimmer interface {
 	TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode aerospike.TrimExternalMode) (aerospike.TrimExternalOutcome, error)
 }
 
+// openExternalTxTrimmer opens the store the command converts through, and syncExternalStoreDir
+// flushes the filesystem of the store's directory. Both are variables so a test can stand in.
+var (
+	openExternalTxTrimmer = func(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, storeURL *url.URL) (externalTxTrimmer, error) {
+		return aerospike.New(ctx, logger, tSettings, storeURL)
+	}
+	syncExternalStoreDir = seeder.SyncFilesystem
+)
+
 // trimExternalBatchFiles is how many files are written before each filesystem sync.
 const trimExternalBatchFiles = 1000
 
@@ -87,12 +98,10 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			return errors.NewConfigurationError("trim-external-txs needs an aerospike utxostore, got scheme %q", storeScheme(storeURL))
 		}
 
-		dir := *f.dir
-		if dir == "" {
-			var err error
-			if dir, err = externalStoreDir(storeURL); err != nil {
-				return err
-			}
+		// The directory listed and synced is the one the store writes to.
+		dir, err := externalStoreDir(storeURL)
+		if err != nil {
+			return err
 		}
 
 		files, err := listExternalTxFiles(dir)
@@ -102,12 +111,12 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 
 		_, _ = fmt.Fprintf(out, "found %d .tx files in %s\n", len(files), dir)
 
-		store, err := aerospike.New(ctx, logger, tSettings, storeURL)
+		store, err := openExternalTxTrimmer(ctx, logger, tSettings, storeURL)
 		if err != nil {
 			return errors.NewStorageError("could not open the aerospike utxo store", err)
 		}
 
-		syncDisk := func() error { return seeder.SyncFilesystem(dir) }
+		syncDisk := func() error { return syncExternalStoreDir(dir) }
 
 		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, syncDisk, out)
 	}
@@ -127,16 +136,16 @@ func storeScheme(storeURL *url.URL) string {
 func externalStoreDir(storeURL *url.URL) (string, error) {
 	raw := storeURL.Query().Get("externalStore")
 	if raw == "" {
-		return "", errors.NewConfigurationError("the utxostore URL has no externalStore; pass --dir")
+		return "", errors.NewConfigurationError("the utxostore URL has no externalStore")
 	}
 
 	ext, err := url.Parse(raw)
 	if err != nil {
-		return "", errors.NewConfigurationError("could not parse externalStore %q; pass --dir", urlutil.RedactString(raw), err)
+		return "", errors.NewConfigurationError("could not parse externalStore %q", urlutil.RedactString(raw), err)
 	}
 
 	if ext.Scheme != "file" {
-		return "", errors.NewConfigurationError("externalStore is %q, not a file store; pass --dir", ext.Scheme)
+		return "", errors.NewConfigurationError("externalStore is %q, not a file store", ext.Scheme)
 	}
 
 	return ext.Host + ext.Path, nil
