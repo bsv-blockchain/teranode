@@ -185,6 +185,7 @@ func TestRawRecordHandler(t *testing.T) {
 			rawTestRecord{digest: 3},
 		)
 		h.DiscardRecord()
+		require.Nil(t, h.(*rawRecordHandler).cur, "DiscardRecord drops the record it was building")
 
 		set.flushAll()
 		require.Len(t, *chunks, 1)

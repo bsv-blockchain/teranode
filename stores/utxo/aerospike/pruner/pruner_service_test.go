@@ -666,43 +666,6 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 		require.Equal(t, len(due), countExisting(t, client, due))
 	})
 
-	t.Run("cancelling returns at once while a delete batch is held", func(t *testing.T) {
-		entered := make(chan struct{})
-		release := make(chan struct{})
-
-		var once sync.Once
-
-		service.batchOperateFn = func(_ *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) error {
-			once.Do(func() { close(entered) })
-			<-release
-
-			return errors.NewProcessingError("held batch released")
-		}
-
-		t.Cleanup(func() { service.batchOperateFn = nil })
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-
-		go func() {
-			_, _, err := service.partitionWorker(ctx, 5, 0, 4096)
-			done <- err
-		}()
-
-		<-entered
-		cancel()
-
-		select {
-		case err := <-done:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(10 * time.Second):
-			t.Fatal("the worker waited for the held delete batch after cancellation")
-		}
-
-		close(release)
-		require.Equal(t, len(due), countExisting(t, client, due), "the held batch deleted nothing")
-	})
-
 	t.Run("prunes every due record and only those", func(t *testing.T) {
 		processed := int64(0)
 
@@ -718,6 +681,45 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 		require.Equal(t, int64(len(due)), processed)
 		require.Zero(t, countExisting(t, client, due))
 		require.Equal(t, len(later), countExisting(t, client, later))
+	})
+
+	t.Run("cancelling returns at once while a delete batch is held", func(t *testing.T) {
+		held := putPrunableRecords(t, client, "held", 1050, 9)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+
+		var once sync.Once
+
+		service.batchOperateFn = func(_ *aerospike.BatchPolicy, _ []aerospike.BatchRecordIfc) error {
+			once.Do(func() { close(entered) })
+			<-release
+
+			return errors.NewProcessingError("held batch released")
+		}
+
+		// The stub stays for the rest of the test: a chunk already waiting for a slot can still start
+		// after cancellation, and it must not delete anything either. No later subtest deletes.
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+
+		go func() {
+			_, _, err := service.partitionWorker(ctx, 9, 0, 4096)
+			done <- err
+		}()
+
+		<-entered
+		cancel()
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the worker waited for the held delete batch after cancellation")
+		}
+
+		close(release)
+		require.Equal(t, len(held), countExisting(t, client, held), "the held batch deleted nothing")
 	})
 
 	t.Run("an empty cluster fails the worker", func(t *testing.T) {

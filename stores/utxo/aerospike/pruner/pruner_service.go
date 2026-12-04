@@ -553,12 +553,15 @@ func (s *Service) partitionWorker(
 	case queryErr = <-queryDone:
 	case <-ctx.Done():
 		// The query sees the cancellation at its next record, or only at SocketTimeout when a node
-		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for,
-		// and the handlers submit nothing more.
+		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for.
+		// A handler starts no new submit once ctx is done, though one already waiting for a slot in
+		// the chunk group still hands its chunk over.
 		return 0, 0, ctx.Err()
 	}
 
 	// The records read before a query error are pruned, as they were when the record stream stopped.
+	// From here the worker waits for the chunks it has started, as it did once the record stream
+	// ended, and a cancellation does not cut that wait short.
 	handlers.flushAll()
 
 	if err := chunkGroup.Wait(); err != nil {
