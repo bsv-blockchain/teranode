@@ -3244,6 +3244,17 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 		})
 	}
 
+	// A first read that runs out of time leaves the fallback a fresh bound of its own.
+	t.Run("lenient, the first read times out", func(t *testing.T) {
+		v := laneShadowValidator(t, &stallingGetStore{Store: base, stall: true})
+		v.logger = ulogger.TestLogger{}
+		v.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+
+		data, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
+		require.NoError(t, err)
+		require.Equal(t, plain.TxInpoints, data.TxInpoints)
+	})
+
 	// The fallback read is bounded too: it runs under the same lock.
 	t.Run("lenient, the fallback read stalls", func(t *testing.T) {
 		stalling := &stallingGetStore{Store: base, stallMeta: true}
