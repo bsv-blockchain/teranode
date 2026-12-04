@@ -3246,7 +3246,7 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 
 			data, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
 			require.NoError(t, err)
-			require.Contains(t, captured.joined(), "without its lane position", "the fallback warns")
+			require.Contains(t, captured.joined(), "without its lane position", "the fallback logs that it answered without the position")
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0, "and is no strict refusal")
 			require.Equal(t, lane.None, data.LanePosition)
 			require.Equal(t, plain.TxInpoints, data.TxInpoints)
