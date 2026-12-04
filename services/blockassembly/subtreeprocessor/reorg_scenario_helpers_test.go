@@ -129,6 +129,16 @@ type reorgScenarioConfig struct {
 	// marks are measured on their own against Aerospike.
 	skipStoreMarks bool
 
+	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
+	reorgStoreDeadline time.Duration
+
+	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
+	mmapDir string
+
+	// storeConsumer, when set, answers every store request in place of the default listener,
+	// which answers ErrChan and Result as stored.
+	storeConsumer func(req NewSubtreeRequest)
+
 	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
 	// difference unless it is set, and a success as one when it is.
 	expectErr bool
@@ -986,6 +996,7 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
+	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
 
 	if sc.cfg.parallelThreshold > 0 {
 		tSettings.BlockAssembly.ParallelSetIfNotExistsThreshold = sc.cfg.parallelThreshold
@@ -996,6 +1007,10 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 		opts = append(opts, WithTxMapDirs([]string{t.TempDir()}))
 	}
 
+	if sc.cfg.mmapDir != "" {
+		opts = append(opts, WithMmapDir(sc.cfg.mmapDir))
+	}
+
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
 	listenerDone := make(chan struct{})
 
@@ -1004,10 +1019,13 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	go func() {
 		defer close(listenerDone)
 
+		consume := sc.cfg.storeConsumer
+		if consume == nil {
+			consume = answerStored
+		}
+
 		for req := range newSubtreeChan {
-			if req.ErrChan != nil {
-				req.ErrChan <- nil
-			}
+			consume(req)
 		}
 	}()
 
@@ -1094,6 +1112,17 @@ func (sc *reorgScenario) startIntake(tps int) (stop func() int) {
 	return func() int {
 		close(done)
 		return <-sent
+	}
+}
+
+// answerStored answers a store request as a store that stored it.
+func answerStored(req NewSubtreeRequest) {
+	if req.Result != nil {
+		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+	}
+
+	if req.ErrChan != nil {
+		req.ErrChan <- nil
 	}
 }
 
