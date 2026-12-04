@@ -541,10 +541,10 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 		name         string
 		missing      byte
 		laterDeleted bool
-		limitAtLeast int
+		limits       []int // one batch, then one batch plus the rows already tried
 	}{
-		{"a batch of missing files is passed over", 2, true, 4},
-		{"more than a batch of missing files ends the pass", 5, false, 4},
+		{"a batch of missing files is passed over", 2, true, []int{2, 4, 4}},
+		{"more than a batch of missing files ends the pass", 5, false, []int{2, 4}},
 	}
 
 	for _, tc := range tests {
@@ -588,9 +588,7 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, pending, int(tc.missing)+map[bool]int{true: 0, false: 1}[tc.laterDeleted], "the missing files' deletions stay queued")
 
-			limit := server.blockchainClient.(*blobDeletionServiceClient).maxLimit
-			require.GreaterOrEqual(t, limit, tc.limitAtLeast)
-			require.LessOrEqual(t, limit, 2*int(server.settings.Pruner.BlobDeletionBatchSize), "no acquisition asks for more than two batches")
+			require.Equal(t, tc.limits, server.blockchainClient.(*blobDeletionServiceClient).limits, "no acquisition asks for more than two batches")
 		})
 	}
 }
@@ -601,12 +599,12 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 type blobDeletionServiceClient struct {
 	*blockchain.Mock
 	service *blockchain.Blockchain
-	// maxLimit is the largest batch the pruner asked for.
-	maxLimit int
+	// limits are the batch sizes the pruner asked for, in order.
+	limits []int
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
-	c.maxLimit = max(c.maxLimit, limit)
+	c.limits = append(c.limits, limit)
 
 	excluded := make([]int32, len(excludeStoreTypes))
 	for i, storeType := range excludeStoreTypes {

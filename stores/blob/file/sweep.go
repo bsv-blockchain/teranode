@@ -16,9 +16,9 @@ import (
 // it. Several processes can share one store directory (the k8s operator mounts one volume into
 // every service pod), so a temp younger than this may be another process's live write. Most
 // writes finish in seconds, and a streamed body's file changes each time 1 MiB is written out.
-// A live write can still leave its temp untouched this long, if its source or disk stalls or a
-// peer sends under about 290 bytes a second. Removing that temp fails the write's publish; it
-// never publishes a wrong file.
+// The age is only an inactivity test: a live write that has not touched its temp for an hour,
+// because its source or disk stalled, is removed too. Removing that temp fails the write's
+// publish; it never publishes a wrong file.
 const staleTempAge = time.Hour
 
 // tempFileName matches the names createTempSibling gives in-progress writes:
