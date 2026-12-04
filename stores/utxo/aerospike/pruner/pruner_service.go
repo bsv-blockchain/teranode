@@ -2026,25 +2026,33 @@ func (s *Service) executeBatchExternalFileDeletions(ctx context.Context, files [
 		if fileInfo.fileType == fileformat.FileTypeTx {
 			otherType = fileformat.FileTypeOutputs
 		}
-		// Only the expected type is counted: the other is normally absent, and the file store
-		// reports deleting an absent file as success.
+		// The other type is deleted only when it exists: the file store reports deleting an absent
+		// file as success, which would count a file that was never there.
 		for _, fileType := range []fileformat.FileType{fileInfo.fileType, otherType} {
-			expected := fileType == fileInfo.fileType
+			if fileType == otherType {
+				exists, err := s.external.Exists(ctx, fileInfo.txHash.CloneBytes(), fileType)
+				if err != nil {
+					s.logger.Errorf("Failed to check for external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileType, err)
+					errorCount++
+
+					continue
+				}
+
+				if !exists {
+					continue
+				}
+			}
 
 			err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileType)
 
 			switch {
 			case err == nil:
-				if expected {
-					successCount++
-				}
+				successCount++
 			case errors.Is(err, errors.ErrNotFound):
 				// Idempotent: File already deleted by LocalDAH cleanup, concurrent pruning, or previous run
 				// This operation is safely re-runnable - treat as success
-				if expected {
-					alreadyDeletedCount++
-					s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileType)
-				}
+				alreadyDeletedCount++
+				s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileType)
 			default:
 				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileType, err)
 				errorCount++
