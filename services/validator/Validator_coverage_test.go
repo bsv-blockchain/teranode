@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -543,6 +544,56 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
 
 			mockStore.AssertExpectations(t)
+		})
+	}
+}
+
+// On a real store, a transaction already held is marked conflicting with its spending child, also
+// under strict lane input when its record has no lane position.
+func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+			ctx := context.Background()
+			store := parentOutputsStore(t)
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+
+			lockingScript, err := bscript.NewP2PKHFromPubKeyBytes(publicKey.Compressed())
+			require.NoError(t, err)
+
+			// The parent has a lane position, so strict input reads it; nothing created after it does.
+			store.SetLanePositionSource(utxotests.NewScriptedLanePositions(lane.Pack(6, 1)))
+			parent := storedParent(t, store, 0xc0, 150, lockingScript)
+			store.SetLanePositionSource(nil)
+
+			tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 10, publicKey))
+			winner := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 20, publicKey))
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0), transactions.WithP2PKHOutputs(1, 5, publicKey))
+
+			// tx is held but did not take the parent's output; winner did, and child spends tx.
+			_, err = store.Create(ctx, tx, 0)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, winner, 200)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, child, 200)
+			require.NoError(t, err)
+
+			tSettings := test.CreateBaseTestSettings(t)
+			if strict {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+			}
+
+			validator, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = validator.(*Validator).validateInternal(ctx, tx, 201, &Options{CreateConflicting: true, SkipPolicyChecks: true})
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+			for name, hash := range map[string]*chainhash.Hash{"tx": tx.TxIDChainHash(), "child": child.TxIDChainHash()} {
+				got, err := store.Get(ctx, hash, fields.Conflicting)
+				require.NoError(t, err, name)
+				require.True(t, got.Conflicting, "%s is marked conflicting in the store", name)
+			}
 		})
 	}
 }

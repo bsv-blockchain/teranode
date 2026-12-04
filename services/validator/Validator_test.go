@@ -3299,14 +3299,14 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	good := []uint64{lane.Pack(2, 1), lane.Pack(3, 1)}
 
 	t.Run("off", func(t *testing.T) {
-		b, action, err := parentOutputsValidator(t, nil).txMetaPayload(data(lane.Pack(1, 1)), good)
+		b, action, err := parentOutputsValidator(t, nil).txMetaPayload(data(lane.Pack(1, 1)), good, false)
 		require.NoError(t, err)
 		require.Equal(t, txmetacache.WireActionADD, action)
 		require.Equal(t, legacy, b)
 	})
 
 	t.Run("every position valid", func(t *testing.T) {
-		b, action, err := shadow.txMetaPayload(data(lane.Pack(1, 1)), good)
+		b, action, err := shadow.txMetaPayload(data(lane.Pack(1, 1)), good, false)
 		require.NoError(t, err)
 		require.Equal(t, txmetacache.WireActionADDLane, action)
 
@@ -3331,7 +3331,7 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			require.Equal(t, c.reason, laneTxMetaMiss(data(c.own), c.parents))
 
-			b, action, err := shadow.txMetaPayload(data(c.own), c.parents)
+			b, action, err := shadow.txMetaPayload(data(c.own), c.parents, false)
 			require.NoError(t, err, "a miss is counted, never an error")
 
 			if c.own == lane.None {
@@ -3371,24 +3371,26 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	require.True(t, strict.settings.UtxoStore.LaneStrict())
 
 	for _, c := range []struct {
-		name    string
-		own     uint64
-		parents []uint64
+		name     string
+		own      uint64
+		parents  []uint64
+		noRecord bool
 		// refused is the reason the refusal is counted under; empty when the entry goes out.
 		refused string
 		// skipped: refused without an error, as a caller that read no parents or made no record.
 		skipped bool
 	}{
-		{"strict, every position valid", lane.Pack(1, 1), good, "", false},
-		{"strict, own missing", lane.None, good, lane.StrictReasonOwnMissing, true},
-		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, lane.StrictReasonParentMissing, false},
-		{"strict, parents not read", lane.Pack(1, 1), nil, lane.StrictReasonParentsNotRead, true},
-		{"strict, one more position than parents", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.Pack(3, 1), lane.Pack(4, 1)}, lane.StrictReasonParentsNotRead, true},
+		{"strict, every position valid", lane.Pack(1, 1), good, false, "", false},
+		{"strict, no record created", lane.None, good, true, lane.StrictReasonOwnMissing, true},
+		{"strict, a created record without its own position", lane.None, good, false, lane.StrictReasonOwnMissing, false},
+		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, false, lane.StrictReasonParentMissing, false},
+		{"strict, parents not read", lane.Pack(1, 1), nil, false, lane.StrictReasonParentsNotRead, true},
+		{"strict, one more position than parents", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.Pack(3, 1), lane.Pack(4, 1)}, false, lane.StrictReasonParentMissing, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, c.refused)
 
-			b, action, err := strict.txMetaPayload(data(c.own), c.parents)
+			b, action, err := strict.txMetaPayload(data(c.own), c.parents, c.noRecord)
 			if c.skipped {
 				require.NoError(t, err)
 				require.Nil(t, b, "nothing is sent")
@@ -3419,7 +3421,7 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		broken := &meta.Data{LanePosition: lane.Pack(1, 1), TxInpoints: subtree.NewTxInpointsFromPacked(parents, []uint32{0})}
 		before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed)
 
-		_, _, err := strict.txMetaPayload(broken, good)
+		_, _, err := strict.txMetaPayload(broken, good, false)
 		require.ErrorIs(t, err, errors.ErrProcessing)
 		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed), 0, "counted as malformed, not as a parent missing")
 	})
@@ -3429,7 +3431,7 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		strict.txmetaKafkaProducerClient = producer
 
 		hash := tx.TxIDChainHash()
-		require.NoError(t, strict.sendTxMetaToKafka(data(lane.Pack(1, 1)), hash, nil))
+		require.NoError(t, strict.sendTxMetaToKafka(data(lane.Pack(1, 1)), hash, nil, false))
 		require.Empty(t, producer.PublishChannel(), "nothing goes on the topic")
 
 		// Subtree validation's block-list path hands every created transaction to PublishTxMeta. With
@@ -3520,7 +3522,7 @@ func TestLanePositionsFlowThroughAUtxosetStore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, childPosition, md.LanePosition, "the create returns the position it wrote")
 
-	b, action, err := v.txMetaPayload(md, parentLanes)
+	b, action, err := v.txMetaPayload(md, parentLanes, false)
 	require.NoError(t, err)
 	require.Equal(t, txmetacache.WireActionADDLane, action)
 
@@ -3698,7 +3700,7 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 	t.Run("lane", func(t *testing.T) {
 		lanes := laneSentCount(t, "lane")
 
-		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints, LanePosition: lane.Pack(1, 1)}, good)
+		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints, LanePosition: lane.Pack(1, 1)}, good, false)
 		require.NoError(t, err)
 		require.Equal(t, txmetacache.WireActionADDLane, action)
 		require.InDelta(t, lanes+1, laneSentCount(t, "lane"), 0)
@@ -3707,7 +3709,7 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 	t.Run("a parent miss", func(t *testing.T) {
 		own, legacy, misses := laneSentCount(t, "own"), laneSentCount(t, "legacy"), laneMissCount(t, txmetacache.LaneMissParent)
 
-		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints, LanePosition: lane.Pack(1, 1)}, []uint64{lane.Pack(2, 1), lane.None})
+		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints, LanePosition: lane.Pack(1, 1)}, []uint64{lane.Pack(2, 1), lane.None}, false)
 		require.NoError(t, err)
 		require.Equal(t, txmetacache.WireActionADDOwn, action)
 		require.InDelta(t, own+1, laneSentCount(t, "own"), 0)
@@ -3723,14 +3725,14 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 		_, wantErr := broken.MetaBytes()
 		require.Error(t, wantErr, "the fixture really fails to serialize")
 
-		_, _, err := shadow.txMetaPayload(broken, nil)
+		_, _, err := shadow.txMetaPayload(broken, nil, false)
 		require.Error(t, err)
 	})
 
 	t.Run("no own position", func(t *testing.T) {
 		own, legacy, misses := laneSentCount(t, "own"), laneSentCount(t, "legacy"), laneMissCount(t, txmetacache.LaneMissOwn)
 
-		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints}, good)
+		_, action, err := shadow.txMetaPayload(&meta.Data{TxInpoints: inpoints}, good, false)
 		require.NoError(t, err)
 		require.Equal(t, txmetacache.WireActionADD, action)
 		require.InDelta(t, own, laneSentCount(t, "own"), 0)
@@ -3745,7 +3747,7 @@ func TestTxMetaPayloadCountsWhatItSends(t *testing.T) {
 
 		own, misses := laneSentCount(t, "own"), laneMissCount(t, txmetacache.LaneMissEncode)
 
-		b, action, err := shadow.txMetaPayload(data, good)
+		b, action, err := shadow.txMetaPayload(data, good, false)
 		require.NoError(t, err, "a miss is counted, never an error")
 		require.Equal(t, txmetacache.WireActionADDOwn, action, "the own position still goes")
 

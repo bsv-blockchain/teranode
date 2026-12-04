@@ -1844,7 +1844,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
-		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes); txMetaErr != nil {
+		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
 	}
@@ -2166,8 +2166,9 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	return data, nil
 }
 
-// existingTxMetaFields is what existingTxMeta reads with lane positions on: GetMeta's fields and the
-// record's own lane position.
+// existingTxMetaFields is what existingTxMeta reads with lane positions on: utxo.MetaFields and the
+// record's own lane position. Unlike utxoset's GetMeta it leaves out ConflictingChildren, which no
+// reader of the validator's answer uses.
 var existingTxMetaFields = append(slices.Clone(utxo.MetaFields), fields.LanePosition)
 
 // existingLanePosition sets data.LanePosition from the record the store holds for hash, at shadow
@@ -2658,11 +2659,12 @@ func (v *Validator) CreateInUtxoStore(ctx context.Context, tx *bt.Tx, blockHeigh
 }
 
 // sendTxMetaToKafka publishes data on the txmeta topic. parentLanes is the lane position of each
-// distinct parent in TxInpoints parent order, nil when the caller read none.
-func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, parentLanes []uint64) error {
+// distinct parent in TxInpoints parent order, nil when the caller read none. noRecord is set when
+// the caller created no record for the transaction (SkipUtxoCreation), so data has no own position.
+func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, parentLanes []uint64, noRecord bool) error {
 	startKafka := time.Now()
 
-	metaBytes, action, err := v.txMetaPayload(data, parentLanes)
+	metaBytes, action, err := v.txMetaPayload(data, parentLanes, noRecord)
 	if err != nil {
 		return errors.NewProcessingError("error serializing tx meta data for tx %s", txHash.String(), err)
 	}
@@ -2719,8 +2721,9 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, p
 // lane positions off, it is MetaBytes (WireActionADD). At shadow before the historical conversion
 // finishes, an entry that goes without the parents' positions is counted with the reason and sent.
 // Under strict lane input it is not sent: skipped with no payload and no error when the caller read
-// no parent positions or created no record, refused with an error otherwise.
-func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte, byte, error) {
+// no parent positions (parentLanes nil) or created no record (noRecord), refused with an error
+// otherwise.
+func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecord bool) ([]byte, byte, error) {
 	if !v.laneShadow() {
 		b, err := data.MetaBytes()
 		return b, txmetacache.WireActionADD, err
@@ -2742,18 +2745,21 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte
 	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend,
 	// subtree validation's block-list path) or created no record (SkipUtxoCreation) cannot send
 	// one by design: that entry is skipped and counted, with no payload and no error. Any other
-	// refusal is a fault and returned.
+	// refusal, such as a created record with no own position or parent positions that do not
+	// match the parents, is a fault and returned.
 	if v.laneStrict() {
-		switch reason {
-		case txmetacache.LaneMissParentsNotRead:
+		switch {
+		case reason == txmetacache.LaneMissParentsNotRead && parentLanes == nil:
 			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead, 1)
 
 			return nil, 0, nil
-		case txmetacache.LaneMissOwn:
+		case reason == txmetacache.LaneMissOwn && noRecord:
 			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing, 1)
 
 			return nil, 0, nil
-		case txmetacache.LaneMissEncode:
+		case reason == txmetacache.LaneMissOwn:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing, 1)
+		case reason == txmetacache.LaneMissEncode:
 			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed, 1)
 		default:
 			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, 1)
