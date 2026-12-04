@@ -435,5 +435,5 @@ func missingForTooLong(safeHeight, deleteAtHeight uint32, maxRetries int) bool {
 		return true
 	}
 
-	return safeHeight >= deleteAtHeight && safeHeight-deleteAtHeight >= uint32(maxRetries) //nolint:gosec // maxRetries is positive here
+	return safeHeight >= deleteAtHeight && uint64(safeHeight-deleteAtHeight) >= uint64(maxRetries)
 }

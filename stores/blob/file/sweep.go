@@ -29,11 +29,11 @@ var tempFileName = regexp.MustCompile(`^\..+\.[0-9]+\.tmp$`)
 var (
 	prometheusBlobStoreStaleTempFilesRemoved = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: "teranode", Subsystem: "blob", Name: "file_stale_temp_files_removed_total",
-		Help: "Leftover temp files of interrupted writes removed by the file blob store's sweep at open",
+		Help: "Temp files older than an hour removed by the file blob store's sweep at open",
 	})
 	prometheusBlobStoreStaleTempBytesRemoved = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: "teranode", Subsystem: "blob", Name: "file_stale_temp_bytes_removed_total",
-		Help: "Bytes of leftover temp files removed by the file blob store's sweep at open",
+		Help: "Bytes of temp files older than an hour removed by the file blob store's sweep at open",
 	})
 )
 
@@ -118,7 +118,7 @@ func (s *File) sweepStaleTempFiles(cutoff time.Time) (files int, bytes int64) {
 		prometheusBlobStoreStaleTempFilesRemoved.Add(float64(files))
 		prometheusBlobStoreStaleTempBytesRemoved.Add(float64(bytes))
 
-		s.logger.Infof("[File] store %s: removed %d leftover temp files of interrupted writes (%d bytes), took %s",
+		s.logger.Infof("[File] store %s: removed %d temp files older than an hour (%d bytes), took %s",
 			s.path, files, bytes, time.Since(start).Round(time.Millisecond))
 	}
 
