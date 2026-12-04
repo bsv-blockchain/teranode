@@ -34,7 +34,10 @@ type unminedTxIterator struct {
 	conflictingMode bool   // when true, emits records where conflicting=true regardless of unminedSince
 	// skipMissingExternal leaves out an external record whose file is not found,
 	// rather than failing the scan. Only block assembly's load asks for it.
-	skipMissingExternal    bool
+	skipMissingExternal bool
+	// bodylessSkipped counts the records with no inputs bin that skipMissingExternal also
+	// leaves out (see utxostore_skipTxBodyBelowCheckpoint).
+	bodylessSkipped        atomic.Int64
 	missingExternalSkipped atomic.Int64
 	err                    error
 	done                   bool
@@ -751,6 +754,10 @@ func (it *unminedTxIterator) Next(ctx context.Context) ([]*utxo.UnminedTransacti
 				}
 				if skipped := it.missingExternalSkipped.Load(); skipped > 0 {
 					it.store.logger.Errorf("[unminedTxIterator] left out %d unmined transactions whose external file is missing; if that is every external transaction, check the external store is mounted and configured", skipped)
+				}
+
+				if skipped := it.bodylessSkipped.Load(); skipped > 0 {
+					it.store.logger.Warnf("[unminedTxIterator] left out %d unmined transactions stored without their inputs", skipped)
 				}
 
 				it.closeWithLogging()

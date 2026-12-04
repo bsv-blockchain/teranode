@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -123,8 +124,8 @@ func requireBodyShape(t *testing.T, store *Store, tx *bt.Tx, skipped bool) {
 	require.Equal(t, tx.Outputs[2].Bytes(), outputs[2])
 }
 
-// TestSkipTxBodyAtCreate pins which creates drop the body: only a create the setting covers whose
-// every block is at or below the checkpoint, so nothing that can be un-mined loses its inputs.
+// TestSkipTxBodyAtCreate pins which creates drop the body: only an inline, non-conflicting create the
+// setting covers, whose height and every block pass model.BelowCheckpoint.
 func TestSkipTxBodyAtCreate(t *testing.T) {
 	overridden := func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 500 }
 
@@ -349,6 +350,70 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 			require.Error(t, err, "a body-less record names no parents to mark")
 		})
 	}
+}
+
+// TestUnminedBodylessRecordIsLeftOutOfTheLoad un-mines a body-less record: block assembly's scan
+// leaves it out, as it leaves out a record with no parents on utxoset, and the plain scan still fails.
+func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
+	ctx := context.Background()
+	tSettings := bodyTestSettings(t, true)
+
+	// A server of its own: the scans read every unmined record in the set.
+	server := acquireOwnTestServerForInternalTests(t)
+	storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
+	require.NoError(t, err)
+
+	store, err := New(ctx, ulogger.NewErrorTestLogger(t), tSettings, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(store.StopConflictingIndexSelfTest)
+
+	tx := bodyTestTx(t)
+	_, err = store.Create(ctx, tx, 500, minedAt(500))
+	require.NoError(t, err)
+	requireBodyShape(t, store, tx, true)
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 10_500, BlockHeight: 500, UnsetMined: true})
+	require.NoError(t, err)
+
+	// The unmined_since index is built asynchronously: scan until the record shows up.
+	var skipped bool
+
+	require.Eventually(t, func() bool {
+		it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
+		require.NoError(t, err)
+
+		defer func() { require.NoError(t, it.Close()) }()
+
+		for {
+			batch, err := it.Next(ctx)
+			require.NoError(t, err)
+
+			if len(batch) == 0 {
+				return skipped
+			}
+
+			for _, unmined := range batch {
+				if unmined.Node != nil && unmined.Hash == *tx.TxIDChainHash() {
+					require.True(t, unmined.Skip, "left out of the load")
+					skipped = true
+				}
+			}
+		}
+	}, 30*time.Second, 200*time.Millisecond)
+
+	plain, err := store.GetUnminedTxIterator()
+	require.NoError(t, err)
+
+	var plainErr error
+	for plainErr == nil {
+		var batch []*utxo.UnminedTransaction
+		if batch, plainErr = plain.Next(ctx); plainErr == nil && len(batch) == 0 {
+			break
+		}
+	}
+
+	require.Error(t, plainErr, "outside block assembly's load the record still fails the scan")
+	require.NoError(t, plain.Close())
 }
 
 // TestBodylessRecordIsPruned prunes a spent body-less record the way it prunes a whole one: the

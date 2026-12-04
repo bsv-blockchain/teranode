@@ -311,6 +311,20 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 				BlockIDs:     blockIDs,
 			}, nil
 		}
+	case !r.fastInputs && r.inputs == nil && r.inputsErr == nil && h.it.skipMissingExternal:
+		// No inputs bin: a record created without its body below the checkpoint
+		// (utxostore_skipTxBodyBelowCheckpoint) that has since been un-mined. Its parents
+		// are unknown, so block assembly's load leaves it out, as it does such a record
+		// on the utxoset store, and drops its children as for a missing external file.
+		h.it.bodylessSkipped.Add(1)
+		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record holds no inputs, so its parents cannot be resolved", r.txid.String())
+
+		return &utxo.UnminedTransaction{
+			Node:         &subtree.Node{Hash: r.txid},
+			Skip:         true,
+			UnminedSince: r.unminedSince,
+			BlockIDs:     blockIDs,
+		}, nil
 	case r.fastInputs:
 		*txInpoints, err = h.txInpointsFromBuffer()
 	case r.inputsErr != nil:
