@@ -39,7 +39,8 @@ func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blo
 }
 
 // binBodySkipped marks a record skipsTxBodyAtCreate wrote without its inputs bin. A missing inputs
-// bin without it is a damaged record, read as an error as before.
+// bin without it reads as before: an inpoints read fails, and fields.Tx returns a transaction with
+// no inputs.
 const binBodySkipped = "noBody"
 
 // bodyNotRetained reports whether the bins of an inline record, read with the inputs bin and
