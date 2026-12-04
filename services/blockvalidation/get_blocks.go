@@ -1139,7 +1139,12 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 	// meanwhile. Validation then finds the block stored and never reads this body, and its delete
 	// height has usually passed already, so it is not written. A failed lookup writes it, as before.
 	if freshness.skipsStoredBlock() && u.blockValidation != nil {
-		if stored, storedErr := u.blockStoredSinceHeaders(ctx, block); storedErr == nil && stored {
+		stored, storedErr := u.blockStoredSinceHeaders(ctx, block)
+
+		switch {
+		case storedErr != nil:
+			u.logger.Warnf("[catchup:fetchAndStoreSubtreeData][%s] could not check whether the block was stored while subtree data %s was fetched, writing it: %v", block.Hash().String(), subtreeHash.String(), storedErr)
+		case stored:
 			u.logger.Infof("[catchup:fetchAndStoreSubtreeData][%s] block was stored while subtree data %s was fetched, not writing it", block.Hash().String(), subtreeHash.String())
 
 			return nil

@@ -534,15 +534,56 @@ func TestStoredLookupError_KeepsLocalLabels(t *testing.T) {
 }
 
 // Catch-up does not write a subtree data body whose block another path stored during the fetch:
-// nothing would read it, and only the pruner would remove it. Revalidation of a stored block does.
-func TestFetchAndStoreSubtreeData_BlockStoredDuringFetch(t *testing.T) {
+// nothing would read it, and only the pruner would remove it. A failed lookup still writes it, and
+// revalidation of a stored block writes it.
+func TestSubtreeDataWrite_BlockStoredDuringFetch(t *testing.T) {
 	tests := []struct {
 		name    string
-		catchup bool
+		exists  func(m *blockchain.Mock, hash *chainhash.Hash)
+		fetch   func(t *testing.T, server *Server, block *model.Block, baseURL string)
 		written bool
 	}{
-		{"catch-up does not write it", true, false},
-		{"revalidation writes it", false, true},
+		{
+			name: "catch-up worker, block stored during the fetch",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, nil).Once()
+				m.On("GetBlockExists", mock.Anything, hash).Return(true, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				workQueue := make(chan workItem, 1)
+				resultQueue := make(chan resultItem, 1)
+				workQueue <- workItem{block: block, index: 0}
+				close(workQueue)
+
+				require.NoError(t, server.blockWorker(context.Background(), 0, workQueue, resultQueue, "peer", baseURL, block))
+
+				result := <-resultQueue
+				require.NoError(t, result.err)
+				require.Empty(t, result.freshlyWritten, "only a body this attempt wrote is marked fresh")
+			},
+		},
+		{
+			name: "catch-up, the stored check fails",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, errors.NewServiceError("blockchain service unavailable"))
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				_, _, err := server.fetchSubtreeDataForCatchup(context.Background(), block, "peer", baseURL)
+				require.NoError(t, err)
+			},
+			written: true,
+		},
+		{
+			name: "revalidation of a stored block",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(true, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				_, _, err := server.fetchSubtreeDataForBlock(context.Background(), block, "peer", baseURL)
+				require.NoError(t, err)
+			},
+			written: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -553,12 +594,18 @@ func TestFetchAndStoreSubtreeData_BlockStoredDuringFetch(t *testing.T) {
 			store := memory.New()
 			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
 			server.subtreeStore = store
+			server.fetchSubtreeDataForBlockFn = nil
 
 			subtree, _, body := newStreamingSubtreeDataFixture(t)
 			subtreeHash := subtree.RootHash()
 
+			subtreeBytes, err := subtree.Serialize()
+			require.NoError(t, err)
+			require.NoError(t, store.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes))
+
 			block := testhelpers.CreateTestBlockChain(t, 2)[1]
-			mockBlockchainClient.On("GetBlockExists", mock.Anything, block.Header.Hash()).Return(true, nil)
+			block.Subtrees = []*chainhash.Hash{subtreeHash}
+			tc.exists(mockBlockchainClient, block.Header.Hash())
 
 			httpmock.ActivateNonDefault(util.HTTPClient())
 			defer httpmock.DeactivateAndReset()
@@ -567,17 +614,13 @@ func TestFetchAndStoreSubtreeData_BlockStoredDuringFetch(t *testing.T) {
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", baseURL, subtreeHash.String()),
 				httpmock.NewBytesResponder(200, body))
 
-			freshness := newSubtreeFreshness()
-			freshness.skipStoredBlock = tc.catchup
+			tc.fetch(t, server, block, baseURL)
 
-			require.NoError(t, server.fetchAndStoreSubtreeData(context.Background(), block, subtreeHash, subtree, "peer", baseURL, false, freshness))
+			require.Equal(t, 1, httpmock.GetTotalCallCount(), "the body is fetched in every case")
 
 			exists, err := store.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtreeData)
 			require.NoError(t, err)
 			require.Equal(t, tc.written, exists)
-
-			_, fresh := freshness.snapshot()[*subtreeHash]
-			require.Equal(t, tc.written, fresh, "only a body this attempt wrote is marked fresh")
 		})
 	}
 }
