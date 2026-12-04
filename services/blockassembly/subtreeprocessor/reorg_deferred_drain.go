@@ -78,5 +78,8 @@ func (stp *SubtreeProcessor) runDeferredReorgDrain(ctx context.Context) {
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_inplace_drain")
 
-	stp.phases.done("fast_drain")
+	// a failed drain is recorded by the deferred finish, as after_last_phase
+	if drainErr == nil {
+		stp.phases.done("fast_drain")
+	}
 }

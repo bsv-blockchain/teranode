@@ -176,7 +176,7 @@ func TestReorgScenario_FastPathMarksAreSettledBeforeTheDrain(t *testing.T) {
 // A failure of the drain after the reorg answered is not a failed reorg: the committed state stays, a
 // reset is requested, and the reset releases the filter.
 func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testing.T) {
-	sc, _ := newDeferredDrainScenario(t)
+	sc, logger := newDeferredDrainScenario(t)
 
 	onFirstFastBeat(sc, func() { queueIntake(t, sc, 0, 30) })
 
@@ -193,6 +193,7 @@ func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testi
 	sc.stp.runDeferredReorgDrain(ctx)
 
 	require.True(t, sc.stp.TakeDrainResetRequested(), "a failed drain requests a reset")
+	require.Equal(t, []string{"after_last_phase"}, logger.phases("reorgDrain"), "the failed drain is recorded as the phase that failed, not as fast_drain")
 	require.False(t, sc.stp.failedForkReorgNeedsReset.Load(), "the reorg itself succeeded")
 	require.Equal(t, committedTip, *sc.stp.GetCurrentBlockHeader().Hash())
 	require.Equal(t, committed, txHashes(assemblyNodes(sc.stp))[:len(committed)], "what the reorg committed is untouched")
