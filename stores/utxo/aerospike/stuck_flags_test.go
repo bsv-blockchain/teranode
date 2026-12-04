@@ -648,6 +648,17 @@ func TestClearStuckFlags(t *testing.T) {
 				require.ErrorContains(t, err, "creating but no extra record count")
 			},
 		},
+		{
+			name: "creating master with a negative page count fails",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.TotalExtraRecs.String(), -1)
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.ErrorContains(t, err, "negative extra record count")
+			},
+		},
 	}
 
 	for _, tc := range cases {

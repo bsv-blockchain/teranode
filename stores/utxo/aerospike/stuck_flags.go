@@ -206,6 +206,10 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 		return nil, nil, errors.NewStorageError("[StuckFlags][%s] the master has creating but no extra record count", hash.String())
 	}
 
+	if pages < 0 {
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] the master has a negative extra record count %d", hash.String(), pages)
+	}
+
 	if pages > 0 {
 		if err = s.readStuckPages(hash, pages, state); err != nil {
 			return nil, nil, err
