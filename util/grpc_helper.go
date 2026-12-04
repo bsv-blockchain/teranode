@@ -374,6 +374,25 @@ func RegisterPrometheusMetrics() {
 	})
 }
 
+// RetryTransient runs call as the retry interceptor GetGRPCClient installs runs a one-message call:
+// up to maxAttempts times (at least once) while it fails with codes.Unavailable or
+// codes.DeadlineExceeded, retryBackoff apart (100 ms when zero, as GetGRPCClient defaults it),
+// counted in grpc_client_retries_total under callerName. It is for a streaming call, which the
+// interceptor does not cover.
+func RetryTransient(ctx context.Context, maxAttempts int, retryBackoff time.Duration, callerName string, call func(context.Context) error) error {
+	maxAttempts = max(maxAttempts, 1)
+
+	if retryBackoff == 0 {
+		retryBackoff = defaultRetryBackoff
+	}
+
+	invoker := func(ctx context.Context, _ string, _, _ interface{}, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		return call(ctx)
+	}
+
+	return retryInterceptor(maxAttempts, retryBackoff, callerName)(ctx, "", nil, nil, nil, invoker)
+}
+
 // retryInterceptor creates a gRPC unary client interceptor that implements retry logic
 // for transient errors. It retries requests that fail with codes.Unavailable or
 // codes.DeadlineExceeded, with a fixed backoff delay between attempts.

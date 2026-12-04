@@ -944,6 +944,35 @@ func TestRetryInterceptorZeroRetries(t *testing.T) {
 	assert.Equal(t, 0, callCount, "Should not call invoker when maxRetries is 0")
 }
 
+// RetryTransient makes at least one attempt, and with no backoff given waits the 100 ms default
+// between attempts, as GetGRPCClient does, rather than retrying at once.
+func TestRetryTransient(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "unavailable")
+
+	t.Run("no attempts given still makes one", func(t *testing.T) {
+		calls := 0
+		err := RetryTransient(context.Background(), 0, time.Millisecond, "test", func(context.Context) error {
+			calls++
+			return unavailable
+		})
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("no backoff given waits the default", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultRetryBackoff/2)
+		defer cancel()
+
+		calls := 0
+		err := RetryTransient(ctx, 40, 0, "test", func(context.Context) error {
+			calls++
+			return unavailable
+		})
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		require.Equal(t, 1, calls)
+	})
+}
+
 func TestRetryInterceptorDifferentErrorCodes(t *testing.T) {
 	tests := []struct {
 		name        string

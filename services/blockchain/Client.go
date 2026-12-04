@@ -544,20 +544,20 @@ func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, er
 }
 
 // LaneMapRows returns one block's lane map rows. It reads them as parts on a stream, so a block's
-// rows can pass the message size limit. The connection retries only one-message calls, so it retries
-// the stream itself on Unavailable or DeadlineExceeded, up to grpc_max_retries attempts
-// grpc_retry_backoff apart, while ctx lasts. From a blockchain service that has no such stream yet
-// (an older release) it reads them in one message, as before.
+// rows can pass the message size limit. The connection's retry interceptor covers only one-message
+// calls, so the stream gets the same retries through util.RetryTransient, and each attempt starts
+// the rows afresh. From a blockchain service that has no such stream yet (an older release) it
+// reads them in one message, as before.
 func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	protoRows, err := c.laneMapRowsInParts(ctx, blockID)
+	var protoRows []*blockchain_api.LaneMapRow
 
-	for attempt := 1; attempt < c.settings.GRPCMaxRetries && ctx.Err() == nil && isTransientStreamError(err); attempt++ {
-		select {
-		case <-ctx.Done():
-		case <-time.After(c.settings.GRPCRetryBackoff):
-			protoRows, err = c.laneMapRowsInParts(ctx, blockID)
-		}
-	}
+	err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+		var attemptErr error
+
+		protoRows, attemptErr = c.laneMapRowsInParts(ctx, blockID)
+
+		return attemptErr
+	})
 
 	if status.Code(err) == codes.Unimplemented {
 		resp, unaryErr := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
@@ -573,14 +573,6 @@ func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow
 	}
 
 	return laneMapRowsFromProto(protoRows)
-}
-
-// isTransientStreamError says whether a stream's error is one the connection's retry interceptor
-// would retry for a one-message call.
-func isTransientStreamError(err error) bool {
-	code := status.Code(err)
-
-	return code == codes.Unavailable || code == codes.DeadlineExceeded
 }
 
 // laneMapRowsInParts reads one block's lane map rows from a GetLaneMapRowsInParts stream. Its

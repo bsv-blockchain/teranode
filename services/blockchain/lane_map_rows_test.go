@@ -170,16 +170,23 @@ func laneRowsClient(t *testing.T, tc *testContext, srv blockchain_api.Blockchain
 }
 
 // laneRowsFlakyServer fails its first failures GetLaneMapRowsInParts calls with Unavailable, as a
-// service restarting does, then serves them.
+// service restarting does, after sending one row first when partial is set, then serves them.
 type laneRowsFlakyServer struct {
 	*Blockchain
 	failures int
+	partial  bool
 	calls    int
 }
 
 func (s *laneRowsFlakyServer) GetLaneMapRowsInParts(req *blockchain_api.GetLaneMapRowsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsResponse]) error {
 	s.calls++
 	if s.calls <= s.failures {
+		if s.partial {
+			if err := stream.Send(&blockchain_api.GetLaneMapRowsResponse{Rows: []*blockchain_api.LaneMapRow{{Lane: 9, First: 1, Last: 1}}}); err != nil {
+				return err
+			}
+		}
+
 		return status.Error(codes.Unavailable, "restarting")
 	}
 
@@ -192,11 +199,13 @@ func TestLaneMapRowsRetriesTheStreamOnATransientError(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		failures int
+		partial  bool
 		calls    int
 		err      bool
 	}{
-		{"one failure, then the rows", 1, 2, false},
-		{"failing every attempt", 10, 3, true},
+		{"one failure, then the rows", 1, false, 2, false},
+		{"one failure after a row, then the rows once", 1, true, 2, false},
+		{"failing every attempt", 10, false, 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := setup(t)
@@ -208,7 +217,7 @@ func TestLaneMapRowsRetriesTheStreamOnATransientError(t *testing.T) {
 			rows := largeLaneRows(t, 1)
 			require.NoError(t, s.server.store.InsertLaneMapRows(ctx, blockID, rows))
 
-			srv := &laneRowsFlakyServer{Blockchain: s.server, failures: tc.failures}
+			srv := &laneRowsFlakyServer{Blockchain: s.server, failures: tc.failures, partial: tc.partial}
 			got, err := laneRowsClient(t, s, srv, 1<<20).LaneMapRows(ctx, blockID)
 			require.Equal(t, tc.calls, srv.calls)
 
