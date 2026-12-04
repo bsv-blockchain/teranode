@@ -120,11 +120,16 @@ func (t *TxMetaCache) admitStrict(values [][]byte) error {
 		return nil
 	}
 
-	bad, first := 0, -1
+	bad, missing, first := 0, 0, -1
 
 	for i, v := range values {
 		if _, _, err := meta.OwnCacheBytesView(v); err != nil {
 			bad++
+
+			// Plain MetaBytes lack only the position; anything else does not check out at all.
+			if meta.OwnCachePositionMissing(v) {
+				missing++
+			}
 
 			if first < 0 {
 				first = i
@@ -136,7 +141,8 @@ func (t *TxMetaCache) admitStrict(values [][]byte) error {
 		return nil
 	}
 
-	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, bad)
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing, missing)
+	lane.CountStrictRefusal("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed, bad-missing)
 
 	return errors.NewProcessingError("txmeta cache refused %d of %d values without a valid own lane position under strict lane input, the first at %d", bad, len(values), first)
 }
@@ -681,9 +687,9 @@ func (cv *intoCarver) advance(np, nv int) {
 // entries by it from hashing again (see GetMetaCachedMulti).
 //
 // Entries that fail to decode are evicted and count as misses. Under strict lane
-// input an entry that does not decode, or carries no valid own lane position, is
-// evicted instead and the call stops with an error, returning the hits counted
-// before it. Otherwise it returns the number of hits, or an error if out, found
+// input every entry that does not decode, or carries no valid own lane position, is
+// evicted and left unfound, and after the whole batch the call returns an error
+// naming how many, with the hits counted. Otherwise it returns the number of hits, or an error if out, found
 // or a non-nil keyHashes is shorter than hashes. Only a call that returns no
 // error updates the hit and miss metrics, once.
 func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Hash, keyHashes []uint64, out []CachedMeta, found []bool) (int, error) {
@@ -725,6 +731,23 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 
 	hits := 0
 
+	// Under strict lane input, how many present entries were refused and the first refusal. The
+	// whole batch is walked first, so every bad entry is evicted and counted and one retry of the
+	// batch reads them all from the store, rather than one retry per bad entry.
+	var (
+		refused      int
+		firstRefusal error
+	)
+
+	refuse := func(i int, err error) {
+		out[i], found[i] = CachedMeta{}, false
+		refused++
+
+		if firstRefusal == nil {
+			firstRefusal = err
+		}
+	}
+
 	for i, sp := range spans {
 		if sp[0] < 0 {
 			out[i], found[i] = CachedMeta{}, false
@@ -736,22 +759,25 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 
 		m, np, nv, err := decodeCachedMeta(entry, parents, vouts)
 		if err != nil {
+			t.cache.Del(hashes[i][:])
+
 			if t.laneStrict {
 				// A present entry that does not decode is an error, not a miss.
 				lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
-				t.cache.Del(hashes[i][:])
+				refuse(i, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err))
 
-				return hits, errors.NewProcessingError("txmeta cache entry for %s does not decode under strict lane input", hashes[i], err)
+				continue
 			}
 
 			out[i], found[i] = CachedMeta{}, false
-			t.cache.Del(hashes[i][:])
 
 			continue
 		}
 
 		if err = t.readStrict(&hashes[i], m.LanePosition); err != nil {
-			return hits, err
+			refuse(i, err)
+
+			continue
 		}
 
 		// The decoder above already walked the entry to an exact 8-byte own position, which
@@ -760,13 +786,18 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 		if t.laneStrict && entry[16]&^0b11111 != 0 {
 			lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
 			t.cache.Del(hashes[i][:])
+			refuse(i, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i]))
 
-			return hits, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i])
+			continue
 		}
 
 		carver.advance(np, nv)
 		out[i], found[i] = m, true
 		hits++
+	}
+
+	if refused > 0 {
+		return hits, errors.NewProcessingError("txmeta cache refused %d of %d present entries under strict lane input, each evicted; the first", refused, refused+hits, firstRefusal)
 	}
 
 	t.metrics.hits.Add(uint64(hits))       //nolint:gosec // non-negative count
