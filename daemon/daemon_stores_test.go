@@ -12,9 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -24,7 +28,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // laneSource answers for the blockchain service: a lease on lane 9, grants of 1,000 positions.
@@ -417,7 +423,15 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		silentService bool
 		// noChainStore runs the blockchain service in process with no blockchain store configured.
 		noChainStore bool
+		// inProcessRecord runs the blockchain service in process over a real store whose one
+		// conversion segment is recorded complete, so the real "newest segment complete" read decides.
+		inProcessRecord bool
+		// remoteRecord asks a blockchain service over gRPC, through the real one-shot client factory,
+		// over a real store whose conversion is recorded complete.
+		remoteRecord bool
 	}{
+		{name: "shadow, in process, the store records the conversion complete", shadow: true, inProcessRecord: true, wantStrict: true},
+		{name: "shadow, over gRPC, the store records the conversion complete", shadow: true, remoteRecord: true, wantStrict: true},
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
@@ -451,7 +465,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				// The real read, through the in-process client, against a store that never answers.
 				laneConversionFinished = realLaneConversionFinished
 				d.blockchainInProcess = true
-				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked, window: &window}
+				d.mainBlockchainStore = &silentConversionStore{Store: conversionBlockchainStore(t, false), asked: &asked, window: &window}
 			}
 
 			if tt.silentService {
@@ -464,6 +478,41 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				laneConversionFinished = realLaneConversionFinished
 				d.blockchainInProcess = true
 				appSettings.BlockChain.StoreURL = nil
+			}
+
+			if tt.inProcessRecord {
+				laneConversionFinished = realLaneConversionFinished
+				d.blockchainInProcess = true
+				d.mainBlockchainStore = conversionBlockchainStore(t, true)
+			}
+
+			var (
+				clientCloses atomic.Int64
+				afterClose   error
+				ctxAtClose   error
+			)
+
+			if tt.remoteRecord {
+				laneConversionFinished = realLaneConversionFinished
+
+				appSettings.BlockChain.GRPCAddress = conversionBlockchainService(t, appSettings)
+
+				// The full wait, so the read's context outlives the check made inside Close.
+				laneStrictReadWait = time.Minute
+
+				t.Cleanup(func() { laneStrictReadWait = 50 * time.Millisecond })
+
+				origClient := newLaneStrictClient
+				newLaneStrictClient = func(ctx context.Context, logger ulogger.Logger, s *settings.Settings) (blockchain.ClientI, error) {
+					client, err := origClient(ctx, logger, s)
+					if err != nil {
+						return nil, err
+					}
+
+					return &closeCountingClient{ClientI: client, closes: &clientCloses, ctx: ctx, afterClose: &afterClose, ctxAtClose: &ctxAtClose}, nil
+				}
+
+				t.Cleanup(func() { newLaneStrictClient = origClient })
 			}
 
 			started := time.Now()
@@ -495,6 +544,18 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
 
 			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
+
+			if tt.remoteRecord {
+				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
+
+				// Checked inside Close while the read's context is live, since its end also closes it.
+				require.NoError(t, ctxAtClose, "the read's context was live when the connection was checked")
+				require.Error(t, afterClose, "the close shuts the client's connection")
+				for _, retained := range d.constructedClients {
+					_, isLaneStrict := retained.(*closeCountingClient)
+					require.False(t, isLaneStrict, "and is not kept for shutdown")
+				}
+			}
 		})
 	}
 }
@@ -819,6 +880,89 @@ func TestGetUtxoStoreGivesTheAllocatorTheDaemonLogger(t *testing.T) {
 
 // realLaneConversionFinished is laneConversionFinished before any test replaces it.
 var realLaneConversionFinished = laneConversionFinished
+
+// conversionBlockchainStore opens a sqlitememory blockchain store, with one historical conversion
+// segment recorded complete when converted is set.
+func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Store {
+	t.Helper()
+
+	ctx := context.Background()
+
+	storeURL, err := url.Parse("sqlitememory:///conversion_" + strings.NewReplacer("/", "_", " ", "_", ",", "").Replace(t.Name()))
+	require.NoError(t, err)
+
+	store, err := blockchainsql.New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	if !converted {
+		return store
+	}
+
+	segment := lane.ConversionSegment{
+		ID: 1, First: 1_000_001, PrefixLast: 1_000_003, Last: 1_000_003,
+		SourceTipBlockID: 900_000, SourceTipHash: chainhash.Hash{0xEE}, ManifestDigest: chainhash.Hash{1},
+	}
+
+	require.NoError(t, store.InsertLaneConversionSegment(ctx, segment))
+	require.NoError(t, store.InsertLaneConversionBlocks(ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: 700_000, Height: 700_000, First: 1_000_001, Count: 3}}))
+	require.NoError(t, store.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}))
+
+	return store
+}
+
+// closeCountingClient wraps a real blockchain client, counts its closes and closes the client. Right
+// after it closes the client it calls it once more and keeps that call's error in afterClose, and
+// the error of ctx, the context the client was built on, in ctxAtClose.
+type closeCountingClient struct {
+	blockchain.ClientI
+	closes     *atomic.Int64
+	ctx        context.Context
+	afterClose *error
+	ctxAtClose *error
+}
+
+func (c *closeCountingClient) Close() error {
+	c.closes.Add(1)
+
+	closer, ok := c.ClientI.(interface{ Close() error })
+	if !ok {
+		return nil
+	}
+
+	err := closer.Close()
+
+	if c.afterClose != nil {
+		_, *c.afterClose = c.ClientI.LaneConversionFinished(context.Background())
+		*c.ctxAtClose = c.ctx.Err()
+	}
+
+	return err
+}
+
+// conversionBlockchainService serves a blockchain service over gRPC on a local port, over a real
+// store whose conversion is recorded complete, and returns its address.
+func conversionBlockchainService(t *testing.T, appSettings *settings.Settings) string {
+	t.Helper()
+
+	ctx := context.Background()
+
+	authority, err := blockchain.New(ctx, ulogger.TestLogger{}, appSettings, conversionBlockchainStore(t, true), nil, blockchain.FSMStateRUNNING.String())
+	require.NoError(t, err)
+	require.NoError(t, authority.Init(ctx))
+	authority.SetSubscriptionManagerReadyForTesting(true)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	server := grpc.NewServer()
+	blockchain_api.RegisterBlockchainAPIServer(server, authority)
+
+	go server.Serve(lis) //nolint:errcheck // ends with Stop
+
+	t.Cleanup(server.Stop)
+
+	return lis.Addr().String()
+}
 
 // silentConversionStore is a blockchain store that never answers the lane conversion question,
 // as a blockchain service that accepts the call and hangs.
