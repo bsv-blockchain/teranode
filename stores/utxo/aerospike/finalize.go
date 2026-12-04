@@ -160,15 +160,35 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 // masterLanePosition is the lane position of the master record of txHash, lane.None when the
 // record has none or cannot be read. The finalize of a paginated record writes it onto the pages it
 // clears, so a page holds the position of its master before it can be spent. A failed read gives
-// the pages none, as a clear by another attempt does.
-func (s *Store) masterLanePosition(txHash *chainhash.Hash) uint64 {
+// the pages none, as a clear by another attempt does, and is logged: the pages of that record keep
+// no position and no later clear writes one, because a clear of a record that is already final is
+// filtered out.
+//
+// It reads nothing while the store has no lane position source, where no record it writes carries
+// a position, so the finalize of a paginated record costs what it did before lane positions.
+func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) uint64 {
+	if !s.LanePositionsOn() {
+		return lane.None
+	}
+
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
 	if err != nil {
 		return lane.None
 	}
 
-	rec, err := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.LanePosition.String())
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	if deadline, ok := ctx.Deadline(); ok {
+		if left := time.Until(deadline); left > 0 {
+			p := *policy
+			p.TotalTimeout = min(p.TotalTimeout, left)
+			policy = &p
+		}
+	}
+
+	rec, err := s.client.Get(policy, key, fields.LanePosition.String())
 	if err != nil || rec == nil {
+		s.logger.Warnf("[FinalizeTransaction][%s] the lane position of the master could not be read, its pages are cleared without one: %v", txHash.String(), err)
+
 		return lane.None
 	}
 
@@ -240,7 +260,7 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 			// master last) so the master's creating flag stays the atomic completion
 			// indicator, exactly as at create time.
 			hash := item.tx.TxIDChainHash()
-			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, s.masterLanePosition(hash), item.attempt, item.lease))
+			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, s.masterLanePosition(item.ctx, hash), item.attempt, item.lease))
 			continue
 		}
 
