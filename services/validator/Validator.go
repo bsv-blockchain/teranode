@@ -2141,7 +2141,7 @@ func (v *Validator) laneShadow() bool {
 // that won, so the txmeta entry names it and never the position this attempt proposed and burnt.
 // Under strict lane input a record without a valid position is refused.
 func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
-	if !v.laneShadow() {
+	getMeta := func() (*meta.Data, error) {
 		data := &meta.Data{}
 		if err := v.utxoStore.GetMeta(ctx, hash, data); err != nil {
 			return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
@@ -2150,18 +2150,30 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 		return data, nil
 	}
 
+	if !v.laneShadow() {
+		return getMeta()
+	}
+
 	// The caller may hold the transaction's lock on a context that is never cancelled, and this read
 	// can wait in the store's batcher, so it is bounded like existingLanePosition's.
 	readCtx, cancel := v.lockedReadContext(ctx)
 	defer cancel()
 
 	data, err := v.utxoStore.Get(readCtx, hash, existingTxMetaFields...)
-	if err != nil {
-		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
+	if err == nil && data == nil {
+		err = errors.NewProcessingError("the store returned no record for existing transaction %s", hash)
 	}
 
-	if data == nil {
-		return nil, errors.NewProcessingError("the store returned no record for existing transaction %s", hash)
+	if err != nil {
+		if !v.laneStrict() {
+			// Before strict input the position is lane metadata only, so the answer stands without it,
+			// read as it was before lane positions.
+			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read failed: %v", hash, err)
+
+			return getMeta()
+		}
+
+		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
 	}
 
 	if err = v.strictExistingPosition(hash, data.LanePosition); err != nil {

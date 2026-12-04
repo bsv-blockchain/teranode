@@ -3199,7 +3199,10 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 		})
 	}
 
-	_, err = laneShadowValidator(t, base).existingTxMeta(ctx, &chainhash.Hash{0xff})
+	missing := laneShadowValidator(t, base)
+	missing.logger = ulogger.TestLogger{}
+
+	_, err = missing.existingTxMeta(ctx, &chainhash.Hash{0xff})
 	require.Error(t, err, "a record the store does not hold is an error, not empty metadata")
 
 	// The read is bounded by the store's per-operation timeout, 5 s when unset: the caller may hold
@@ -3209,6 +3212,7 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 			stalling := &stallingGetStore{Store: base, stall: timeout > 0}
 			v := laneShadowValidator(t, stalling)
 			v.settings.UtxoStore.DBTimeout = timeout
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
 			bound := timeout
 			if bound == 0 {
@@ -3223,6 +3227,20 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 			if stalling.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 			}
+		})
+	}
+
+	// Before strict input a failed or empty read is answered as before lane positions, by GetMeta and
+	// without the position.
+	for name, store := range map[string]utxostore.Store{"read fails": &stallingGetStore{Store: base}, "read empty": &nilGetStore{Store: base}} {
+		t.Run("lenient, "+name, func(t *testing.T) {
+			v := laneShadowValidator(t, store)
+			v.logger = ulogger.TestLogger{}
+
+			data, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
+			require.NoError(t, err)
+			require.Equal(t, lane.None, data.LanePosition)
+			require.Equal(t, plain.TxInpoints, data.TxInpoints)
 		})
 	}
 
