@@ -249,6 +249,7 @@ func TestTrimExternalAtCreate(t *testing.T) {
 	for _, layout := range trimLayouts {
 		t.Run("trims: "+layout.name, func(t *testing.T) {
 			store := newTrimTestStore(t, true)
+			store.trimInputLimitForTest = 1 // the transaction's one input is exactly at the limit
 			if layout.pageOf > 0 {
 				store.utxoBatchSize = layout.pageOf
 			}
@@ -353,6 +354,7 @@ func TestTrimExternalTx(t *testing.T) {
 	for _, layout := range trimLayouts {
 		t.Run("converts: "+layout.name, func(t *testing.T) {
 			store := newTrimTestStore(t, false)
+			store.trimInputLimitForTest = 1 // the transaction's one input is exactly at the limit
 			if layout.pageOf > 0 {
 				store.utxoBatchSize = layout.pageOf
 			}

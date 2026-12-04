@@ -78,7 +78,7 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 		answerRecord(records[2], types.TIMEOUT)
 	})
 	// Records 0 and 2 also have .outputs; record 1 has only .tx, as almost every record does.
-	// Record 0 is a trimmed record, so .outputs is the file it expects and .tx the stray one.
+	// Record 0 expects .outputs, so its .tx is the other type and must go too.
 	fixture.files[0].fileType = fileformat.FileTypeOutputs
 
 	for _, i := range []int{0, 2} {
