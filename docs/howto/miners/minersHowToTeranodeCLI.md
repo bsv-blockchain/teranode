@@ -22,6 +22,7 @@ Usage: teranode-cli <command> [options]
     checkblock           Check block - fetches a block and validates it using the block validation service
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
+    clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader
@@ -112,6 +113,9 @@ Usage: teranode-cli <command> [options]
 | `audit-mined-set`    | List blocks stored with mined_set true whose   | `--start-height` - First height to audit (default: 0)           |
 |                      | sampled transactions lack the block ID or are  | `--end-height` - Last height to audit (required)                |
 |                      | still locked (read-only; remedy is a resync)   | `--max-blocks` - Refuse a wider range (default: 10000)          |
+| `clear-stuck-flags`  | Clear the locked and creating flags left on a  | `--tx` - Transaction id                                          |
+|                      | mined transaction's records (TX_LOCKED or      | `--block` - Block hash: every transaction of the block          |
+|                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
