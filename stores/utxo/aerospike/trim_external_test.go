@@ -143,6 +143,26 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 		require.Equal(t, *tx.Outputs[i].LockingScript, *parent.Outputs[i].LockingScript)
 	}
 
+	// The spend path: a kept output answers as mined, any other index as no such output.
+	outpoints := make([]utxo.Outpoint, len(tx.Outputs)+1)
+	for i := range outpoints {
+		outpoints[i] = utxo.Outpoint{TxID: *hash, Vout: uint32(i)} // nolint:gosec
+	}
+
+	answers, err := store.ParentOutputsForValidation(ctx, outpoints)
+	require.NoError(t, err)
+
+	for i, answer := range answers {
+		if !keptSet[i] {
+			require.Equal(t, utxo.ParentOutputNoSuchIndex, answer.Status, "output %d", i)
+			continue
+		}
+
+		require.Equal(t, utxo.ParentOutputMined, answer.Status, "output %d", i)
+		require.Equal(t, tx.Outputs[i].Satoshis, answer.Satoshis)
+		require.Equal(t, *tx.Outputs[i].LockingScript, *answer.LockingScript)
+	}
+
 	data, err := store.Get(ctx, hash, fields.Tx)
 	require.NoError(t, err)
 	require.NotNil(t, data.Tx)
@@ -276,6 +296,38 @@ func TestTrimExternalTx(t *testing.T) {
 		_, err := store.TrimExternalTx(ctx, hash, false)
 		require.Error(t, err)
 		requireExternalFiles(t, store, hash, true, false)
+	})
+
+	t.Run("finishes a conversion stopped before .tx was deleted", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		outcome, err := store.TrimExternalTx(ctx, hash, false)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalTrimmed, outcome)
+
+		// Both files, as after a crash between writing .outputs and deleting .tx.
+		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeTx, tx.ExtendedBytes()))
+		requireExternalFiles(t, store, hash, true, true)
+
+		outcome, err = store.TrimExternalTx(ctx, hash, false)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalTrimmed, outcome)
+		requireExternalFiles(t, store, hash, false, true)
+		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
+	})
+
+	t.Run("keeps .tx when an .outputs file with other bytes is already there", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeOutputs, []byte("not these outputs")))
+
+		_, err := store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+		requireExternalFiles(t, store, hash, true, true)
 	})
 
 	skips := []struct {
