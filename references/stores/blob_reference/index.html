@@ -7415,7 +7415,7 @@ An empty <code>authToken</code> leaves the server read-only: every mutating requ
 <li><code>HEAD /blob/{key}.{fileType}</code>: Check if a blob exists.</li>
 <li><code>GET /blob/{key}.{fileType}</code>: Retrieve a blob (supports Range headers for partial content).</li>
 <li><code>POST /blob/{key}.{fileType}</code>: Store a blob; replaces an existing one only for an authenticated request that sets <code>allowOverwrite=true</code>.</li>
-<li><code>PATCH /blob/{key}.{fileType}</code>: Set the delete-at-height (DAH) value for a blob via <code>dah</code> query parameter.</li>
+<li><code>PATCH /blob/{key}.{fileType}</code>: Set the delete-at-height (DAH) value for a blob via <code>dah</code> query parameter. With <code>extendDah</code> instead, the request only moves a scheduled deletion later and never schedules one; it wins over <code>dah</code> if both are sent.</li>
 <li><code>DELETE /blob/{key}.{fileType}</code>: Delete a blob.</li>
 </ul>
 <p>Note: <code>{key}</code> is a base64-encoded blob identifier and <code>{fileType}</code> is the file extension corresponding to the blob type.</p>

@@ -7677,7 +7677,7 @@
 <li><strong>HEAD /blob/{key}.{fileType}</strong>: Check if a blob exists without retrieving content</li>
 <li><strong>GET /blob/{key}.{fileType}</strong>: Retrieve blob by key with optional Range header support for partial content</li>
 <li><strong>POST /blob/{key}.{fileType}</strong>: Store blob data with streaming support; replaces an existing blob only for an authenticated request that sets <code>allowOverwrite=true</code></li>
-<li><strong>PATCH /blob/{key}.{fileType}</strong>: Update blob's Delete-At-Height value via <code>dah</code> query parameter</li>
+<li><strong>PATCH /blob/{key}.{fileType}</strong>: Update blob's Delete-At-Height value via <code>dah</code> query parameter. With <code>extendDah</code> instead, it only moves a scheduled deletion later and never schedules one; <code>extendDah</code> wins over <code>dah</code> if both are sent</li>
 <li><strong>DELETE /blob/{key}.{fileType}</strong>: Delete blob by key</li>
 </ul>
 <p>POST, PATCH and DELETE require an <code>Authorization: Bearer &lt;token&gt;</code> header matching the shared
