@@ -14,6 +14,13 @@ import (
 // counts and every phase. A phase that repeats, such as each forward step of a reorg, is logged and
 // observed each time.
 //
+// The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
+// (only when the request carries when the announcement pass started), pending, tx_map, queue;
+// then for each forward step: remainder, hits, last_hit_position (-1 when none of the nodes the
+// block mined is among them) and drain_queue (unless the step skips the drain), then d2; then
+// mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
+// last_hit_position, so every d2 has a preceding count group in the same order.
+//
 // While such an operation runs, the processor holds its timer in stp.phases, so the steps it calls
 // (moveForwardBlock, the remainder pass) report their sub-phases without new parameters. Outside one
 // stp.phases is nil, and every method of a nil timer does nothing. Only the processor goroutine
@@ -53,6 +60,13 @@ func (p *phaseTimer) count(name string, value int) {
 	}
 
 	p.counts = append(p.counts, phaseCount{name, value})
+}
+
+// skipRemainderCounts keeps forward-step count groups aligned when there is no remainder pass.
+func (p *phaseTimer) skipRemainderCounts() {
+	p.count("remainder", -1)
+	p.count("hits", -1)
+	p.count("last_hit_position", -1)
 }
 
 // done ends the phase that started when the previous phase ended (or the timer started).
@@ -124,4 +138,19 @@ func (stp *SubtreeProcessor) startPhases(op string, errp *error) (finish func())
 			panic(r)
 		}
 	}
+}
+
+// reportTipToStart records how long the request that started this reorg waited, from block
+// assembly starting the announcement pass behind it (the processor's queue wait included, and any
+// earlier move in the same pass) to now: the tip_to_start_ms count and an observation of
+// reorg_tip_to_start_seconds. A request that did not say when the pass started reports nothing.
+func (stp *SubtreeProcessor) reportTipToStart() {
+	if stp.reorgTipSeenAt.IsZero() {
+		return
+	}
+
+	d := max(stp.clock.Now().Sub(stp.reorgTipSeenAt), 0)
+
+	stp.phases.count("tip_to_start_ms", int(d.Milliseconds()))
+	prometheusSubtreeProcessorReorgTipToStart.Observe(d.Seconds())
 }
