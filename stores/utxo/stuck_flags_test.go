@@ -107,13 +107,16 @@ func (j fixedJudge) MinedOnMainChain(context.Context, *StuckFlagState) (bool, st
 func (j fixedJudge) Basis() string { return StuckFlagBasisBlockIDs }
 
 // turningJudge answers mined on its first call and not mined after: the block left the main chain
-// between two attempts.
-type turningJudge struct{ calls int }
+// between two attempts. With minedLater it answers the reverse: the parent was mined in between.
+type turningJudge struct {
+	calls      int
+	minedLater bool
+}
 
 func (j *turningJudge) MinedOnMainChain(context.Context, *StuckFlagState) (bool, string, error) {
 	j.calls++
 
-	if j.calls == 1 {
+	if (j.calls == 1) != j.minedLater {
 		return true, "", nil
 	}
 
@@ -417,6 +420,8 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
+		// A refusal holds the window too: a parent mined after its check refused waits out the window.
+		{name: "lanes, a parent refused then mined within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: &turningJudge{minedLater: true}, parents: []chainhash.Hash{parent, parent}},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}
 
