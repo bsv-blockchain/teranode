@@ -527,25 +527,34 @@ func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
 	body, err := subtree.Serialize()
 	require.NoError(t, err)
 
+	// only workers the verifying goroutine starts count: CI runs other tests' goroutines alongside
 	baseline := runtime.NumGoroutine()
-	peak := baseline
+	verifier := make(chan []byte, 1)
+	merkleWorkers := 0
 	done := make(chan error, 1)
 	go func() {
+		self := make([]byte, 64)
+		verifier <- bytes.Fields(self[:runtime.Stack(self, false)])[1]
 		reader, verifyErr := verifyToCheckSubtree(io.NopCloser(bytes.NewReader(body)), key, int64(len(body)))
 		if verifyErr == nil {
 			verifyErr = reader.Close()
 		}
 		done <- verifyErr
 	}()
+	createdByVerifier := append([]byte("go-subtree.BuildMerkleTreeStoreFromBytes in goroutine "), <-verifier...)
 
 	for {
 		select {
 		case err = <-done:
 			require.NoError(t, err)
-			require.LessOrEqual(t, peak-baseline, 32, "Merkle verification spawned workers outside the fork budget")
+			require.Zero(t, merkleWorkers, "Merkle verification spawned workers outside the fork budget")
 			return
 		default:
-			peak = max(peak, runtime.NumGoroutine())
+			if runtime.NumGoroutine() > baseline+16 {
+				stacks := make([]byte, 2<<20)
+				n := runtime.Stack(stacks, true)
+				merkleWorkers = max(merkleWorkers, bytes.Count(stacks[:n], append(createdByVerifier, '\n')))
+			}
 			runtime.Gosched()
 		}
 	}
