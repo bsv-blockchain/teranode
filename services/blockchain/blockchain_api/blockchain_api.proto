@@ -242,6 +242,9 @@ service BlockchainAPI {
   // CancelBlobDeletion cancels a previously scheduled blob deletion.
   rpc CancelBlobDeletion(CancelBlobDeletionRequest) returns (CancelBlobDeletionResponse) {}
 
+  // ExtendBlobDeletion moves a blob's scheduled deletion later, keeping a later one already set. It never schedules one.
+  rpc ExtendBlobDeletion(ExtendBlobDeletionRequest) returns (ExtendBlobDeletionResponse) {}
+
   // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
   rpc ListScheduledDeletions(ListScheduledDeletionsRequest) returns (ListScheduledDeletionsResponse) {}
 
@@ -1143,6 +1146,9 @@ message ScheduleBlobDeletionRequest {
   string file_type = 2;
   int32 store_type = 3;
   uint32 delete_at_height = 4;
+  // keep_later keeps an existing deletion that is due later than delete_at_height. A service that
+  // predates it ignores it and replaces the height.
+  bool keep_later = 5;
 }
 
 message ScheduleBlobDeletionResponse {
@@ -1161,6 +1167,17 @@ message CancelBlobDeletionRequest {
 message CancelBlobDeletionResponse {
   bool cancelled = 1;
   string message = 2;
+}
+
+message ExtendBlobDeletionRequest {
+  bytes blob_key = 1;
+  string file_type = 2;
+  int32 store_type = 3;
+  uint32 delete_at_height = 4;
+}
+
+message ExtendBlobDeletionResponse {
+  bool extended = 1;
 }
 
 message ListScheduledDeletionsRequest {

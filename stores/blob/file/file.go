@@ -1116,8 +1116,9 @@ func (s *File) constructFilename(key []byte, fileType fileformat.FileType, opts 
 	}
 
 	// Use background context since SetFromReader might be cancelled but we still want the
-	// deletion to be scheduled. No lock is held here.
-	if err := s.scheduleDAH(context.Background(), key, fileType, merged); err != nil {
+	// deletion to be scheduled. No lock is held here. A subtree file keeps a deletion already due
+	// later, such as a failed setMined attempt's extension, in the same scheduler call.
+	if err := s.scheduleDAH(context.Background(), key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return "", err
 	}
 
@@ -1137,8 +1138,9 @@ func (s *File) filenameFor(key []byte, fileType fileformat.FileType, merged *opt
 }
 
 // scheduleDAH schedules the blob's deletion at its delete-at-height, when merged gives one, with
-// ctx on the scheduler call.
-func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.FileType, merged *options.Options) error {
+// ctx on the scheduler call. With preserveLater, a scheduler that can keeps a deletion already due
+// later, in the same call; one that cannot replaces it, as before.
+func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.FileType, merged *options.Options, preserveLater bool) error {
 	// Skip DAH functionality entirely if disabled for this store
 	// Lifecycle is managed externally (e.g., by Aerospike pruner)
 	if merged.DisableDAH {
@@ -1158,6 +1160,15 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 		if s.blobDeletionScheduler == nil {
 			return errors.NewConfigurationError("cannot schedule blob deletion: blob deletion scheduler not configured")
 		}
+		if preserveLater {
+			if keeper, ok := s.blobDeletionScheduler.(options.BlobDeletionLaterKeeper); ok {
+				if _, _, err := keeper.ScheduleBlobDeletionKeepingLater(ctx, key, string(fileType), s.storeType, dah); err != nil {
+					return errors.NewStorageError("failed to schedule blob deletion", err)
+				}
+
+				return nil
+			}
+		}
 
 		if _, _, err := s.blobDeletionScheduler.ScheduleBlobDeletion(ctx, key, string(fileType), s.storeType, dah); err != nil {
 			return errors.NewStorageError("failed to schedule blob deletion", err)
@@ -1165,6 +1176,21 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 	}
 
 	return nil
+}
+
+// preserveSubtreeDAH reports whether a write of this subtree file with a finite delete-at-height
+// must keep a deletion already due later: the files a failed setMined attempt extends.
+func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) bool {
+	if merged.DAH == 0 && merged.BlockHeightRetention == 0 {
+		return false
+	}
+
+	switch fileType {
+	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps:
+		return true
+	default:
+		return false
+	}
 }
 
 // publishFilename is the name a streamed write publishes under. A plain write schedules its
@@ -1225,7 +1251,7 @@ func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.File
 	scheduleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLockedSchedulerTimeout)
 	defer cancel()
 
-	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged); err != nil {
+	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return err
 	}
 
@@ -1265,6 +1291,11 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 	s.debugf("[File] SetDAH start key=%s type=%s newDAH=%d", keyHex, fileType, newDAH)
 
 	merged := options.MergeOptions(s.options, opts)
+
+	// An extension to height 0 would make the blob permanent, which extending never does.
+	if merged.ExtendOnly && newDAH == 0 {
+		return nil
+	}
 
 	fileName, err := merged.ConstructFilename(s.path, key, fileType)
 	if err != nil {
@@ -1307,6 +1338,21 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 		}
 
 		return errors.NewStorageError("[File][%s] failed to get file info", fileName, err)
+	}
+
+	// Under the key lock, so a SetDAH(0) that made the blob permanent has already cancelled its
+	// deletion, and the extension finds none to move.
+	if merged.ExtendOnly {
+		extender, ok := s.blobDeletionScheduler.(options.BlobDeletionExtender)
+		if !ok {
+			return errors.NewConfigurationError("cannot extend DAH: the blob deletion scheduler cannot extend a deletion")
+		}
+
+		if _, err := extender.ExtendBlobDeletion(ctx, key, string(fileType), s.storeType, newDAH); err != nil {
+			return errors.NewStorageError("failed to extend blob deletion", err)
+		}
+
+		return nil
 	}
 
 	// Schedule deletion via blockchain service
