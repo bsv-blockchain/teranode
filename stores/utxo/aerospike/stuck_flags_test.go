@@ -493,6 +493,30 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// A master recheck that returns after the margin has begun leaves the page locked.
+			name: "a page stays locked when its master recheck ends inside the margin",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				margin, ttl := stuckFlagLockMargin, stuckFlagLockTTL
+				stuckFlagLockMargin, stuckFlagLockTTL = time.Second, func(int) uint32 { return 3 }
+
+				defer func() { stuckFlagLockMargin, stuckFlagLockTTL = margin, ttl }()
+
+				f.store.stuckFlagRecheckFn = func(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+					time.Sleep(2500 * time.Millisecond)
+
+					return f.client.Get(nil, key, bins...)
+				}
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorContains(t, err, "the creation lock expires before record 1")
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
+			},
+		},
+		{
 			// The clear's write uses the capped policy: with a one-second lock and no margin, its total
 			// timeout is at most a second, below the default write timeout.
 			name: "the clear's write is bounded by the creation lock",

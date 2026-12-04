@@ -157,7 +157,12 @@ func (s *Store) checkStuckMasterFence(ctx context.Context, hash chainhash.Hash, 
 		return policyErr
 	}
 
-	_, aErr := s.client.Get(policy, key, fields.BlockIDs.String(), fields.LanePosition.String())
+	get := s.client.Get
+	if s.stuckFlagRecheckFn != nil {
+		get = s.stuckFlagRecheckFn
+	}
+
+	_, aErr := get(policy, key, fields.BlockIDs.String(), fields.LanePosition.String())
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
 			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: 0}
