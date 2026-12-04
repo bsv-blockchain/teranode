@@ -754,6 +754,11 @@ func countCancels(stp *SubtreeProcessor, e *forkPrepared) *atomic.Int32 {
 // prepared against a tip that moved, or in the slot when a reorg asks for other blocks.
 func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 	t.Run("replaced by another competitor", func(t *testing.T) {
+		gcCycle := uint64(1)
+		oldCycles := reorgGCCycles
+		reorgGCCycles = func() uint64 { return gcCycle }
+		defer func() { reorgGCCycles = oldCycles }()
+
 		f := newForkFixture(t)
 
 		f.stp.PrepareBlock(f.block)
@@ -762,6 +767,14 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
 		require.Equal(t, int32(1), cancels.Load())
+		waitForkDone(t, f.stp, 1)
+
+		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
+		waitForkDone(t, f.stp, 1)
+		require.Equal(t, uint64(16*fastPathSetBytesPerHash), f.stp.retiredForkBytes(gcCycle),
+			"both replaced competitors remain charged")
+		gcCycle++
+		require.Zero(t, f.stp.retiredForkBytes(gcCycle), "a later GC sample includes the retired sets")
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {

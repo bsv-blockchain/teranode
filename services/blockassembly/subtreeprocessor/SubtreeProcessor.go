@@ -442,6 +442,9 @@ type SubtreeProcessor struct {
 	// competitor of the tip, and the competitor with its child), guarded by preparedMu
 	preparedFork []*forkPrepared
 
+	// retiredFork holds discarded sets until a later GC sample includes their allocation.
+	retiredFork []*retiredForkSet
+
 	// subtreeStore provides persistent storage for subtrees
 	subtreeStore blob.Store
 

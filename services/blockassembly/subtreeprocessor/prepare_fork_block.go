@@ -32,6 +32,13 @@ type forkPrepared struct {
 	err         error
 }
 
+// retiredForkSet keeps a discarded set charged until a GC after its build has ended.
+type retiredForkSet struct {
+	entry    *forkPrepared
+	gcCycle  uint64
+	recorded bool
+}
+
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,
 // so intake keeps the rest while a set of up to a billion hashes is built. Go has no priorities, so
 // this bounds the width and nothing else.
@@ -44,6 +51,7 @@ func forkPrepareWorkers() int {
 // The set and pending bytes must fit within three quarters of the memory limit. The pending
 // count is the processor's atomic one.
 func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
+	gcCycle := reorgGCCycles()
 	live, limit := reorgMemoryStats()
 	if parent != nil {
 		live = max(live, parent.gateLive) + parent.txCount*fastPathSetBytesPerHash
@@ -53,7 +61,51 @@ func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) 
 		return true, live
 	}
 
-	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
+	retiredBytes := stp.retiredForkBytes(gcCycle)
+
+	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
+}
+
+// retiredForkBytes waits for discarded builders, then charges their allocations until a later GC.
+// The sample cycle is read before the live-heap sample, so a GC between them can only overcharge.
+func (stp *SubtreeProcessor) retiredForkBytes(sampleCycle uint64) uint64 {
+	for {
+		stp.preparedMu.Lock()
+		var unfinished *forkPrepared
+		for _, retired := range stp.retiredFork {
+			select {
+			case <-retired.entry.done:
+			default:
+				unfinished = retired.entry
+			}
+			if unfinished != nil {
+				break
+			}
+		}
+		if unfinished != nil {
+			stp.preparedMu.Unlock()
+			<-unfinished.done
+			continue
+		}
+
+		gcCycle := reorgGCCycles()
+		kept := stp.retiredFork[:0]
+		var bytes uint64
+		for _, retired := range stp.retiredFork {
+			if !retired.recorded {
+				retired.gcCycle = gcCycle
+				retired.recorded = true
+			}
+			if sampleCycle <= retired.gcCycle {
+				bytes += retired.entry.txCount * fastPathSetBytesPerHash
+				kept = append(kept, retired)
+			}
+		}
+		clear(stp.retiredFork[len(kept):])
+		stp.retiredFork = kept
+		stp.preparedMu.Unlock()
+		return bytes
+	}
 }
 
 // prepareForkBlock starts building the set of a block that is not a child of the tip: a competitor
@@ -127,6 +179,7 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 		// another competitor: its fork replaces the one prepared
 		for _, existing := range stp.preparedFork {
 			existing.cancel()
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: existing})
 		}
 
 		stp.preparedFork = nil
@@ -270,6 +323,7 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 		}
 
 		e.cancel()
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
 	}
 
 	clear(stp.preparedFork[len(kept):])
@@ -283,6 +337,7 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 	for i, existing := range stp.preparedFork {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
 			break
 		}
 	}
@@ -295,6 +350,9 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
+	for _, e := range entries {
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+	}
 	stp.preparedMu.Unlock()
 
 	for _, e := range entries {
@@ -311,11 +369,20 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
 // reorg can also wait on the build of a set it does not need. The final return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
+func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (_ *SortedHashSet, _ []chainhash.Hash, _ bool, discardedBytes uint64) {
+	gcCycle := reorgGCCycles()
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	stp.preparedMu.Unlock()
+	defer func() {
+		discardedBytes += stp.retiredForkBytes(gcCycle)
+		stp.preparedMu.Lock()
+		for _, e := range entries {
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+		}
+		stp.preparedMu.Unlock()
+	}()
 
 	var (
 		taken     *forkPrepared

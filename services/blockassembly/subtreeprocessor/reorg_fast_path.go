@@ -40,6 +40,14 @@ var reorgMemoryStats = func() (liveHeap uint64, limit int64) {
 	return liveHeap, debug.SetMemoryLimit(-1)
 }
 
+// reorgGCCycles identifies a later completed GC sample that includes a retired fork set.
+var reorgGCCycles = func() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
+	metrics.Read(sample)
+
+	return sample[0].Value.Uint64()
+}
+
 const (
 	// per hash of the frozen winners set, and per pending transaction (design section 4.3)
 	fastPathSetBytesPerHash = 33
