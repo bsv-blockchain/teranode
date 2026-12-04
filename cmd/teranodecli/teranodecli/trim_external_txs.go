@@ -17,6 +17,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -31,7 +32,8 @@ For each file the command reads the transaction's record and skips it unless the
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
 re-hashes the .tx file against its txid and checks every kept output against the utxo hash the
 record holds for it. Only then does it write the .outputs file, read it back and delete the .tx
-file. A file that fails a check is left as it is and counted as an error.
+file. A file that fails a check is left as it is and counted as an error. A file whose spendable
+outputs are not smaller than the transaction is left as it is and counted as no-saving.
 
 Afterwards a request for the full transaction answers that it is not retained, as for a record
 seeded from a UTXO snapshot. Files are taken largest first, so a full disk gains space quickly.
@@ -77,7 +79,7 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 
 		storeURL := tSettings.UtxoStore.UtxoStore
 		if storeURL == nil || storeURL.Scheme != "aerospike" {
-			return errors.NewConfigurationError("trim-external-txs needs an aerospike utxostore, got %v", storeURL)
+			return errors.NewConfigurationError("trim-external-txs needs an aerospike utxostore, got scheme %q", storeScheme(storeURL))
 		}
 
 		dir := *f.dir
@@ -104,6 +106,15 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 	}
 }
 
+// storeScheme is the scheme of the utxostore URL, or empty when there is none.
+func storeScheme(storeURL *url.URL) string {
+	if storeURL == nil {
+		return ""
+	}
+
+	return storeURL.Scheme
+}
+
 // externalStoreDir returns the directory of the file blob store the utxostore URL names in its
 // externalStore parameter.
 func externalStoreDir(storeURL *url.URL) (string, error) {
@@ -114,7 +125,7 @@ func externalStoreDir(storeURL *url.URL) (string, error) {
 
 	ext, err := url.Parse(raw)
 	if err != nil {
-		return "", errors.NewConfigurationError("could not parse externalStore %q; pass --dir", raw, err)
+		return "", errors.NewConfigurationError("could not parse externalStore %q; pass --dir", urlutil.RedactString(raw), err)
 	}
 
 	if ext.Scheme != "file" {

@@ -51,6 +51,7 @@ const (
 	dataOutput   trimOutput = iota // 40 KB OP_FALSE OP_RETURN: never spendable
 	payOutput                      // pay to address: always spendable
 	bareOPReturn                   // OP_RETURN: spendable only from Genesis on
+	bigSpendable                   // 40 KB push, OP_DROP, OP_TRUE: spendable and as large as a data output
 )
 
 // trimLayout is a transaction shape and the outputs a trimmed file keeps at a height.
@@ -88,6 +89,11 @@ func largeTx(t *testing.T, outputs []trimOutput) *bt.Tx {
 			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", uint64(1000+i)))
 		case bareOPReturn:
 			tx.AddOutput(&bt.Output{Satoshis: 0, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 0x01, 0x07})})
+		case bigSpendable:
+			script := &bscript.Script{}
+			require.NoError(t, script.AppendPushData(make([]byte, 40*1024)))
+			require.NoError(t, script.AppendOpcodes(bscript.OpDROP, bscript.OpTRUE))
+			tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: script})
 		}
 	}
 
@@ -227,6 +233,13 @@ func TestTrimExternalAtCreate(t *testing.T) {
 		})
 	}
 
+	t.Run("keeps .tx: the spendable outputs are not smaller", func(t *testing.T) {
+		store := newTrimTestStore(t, true)
+		tx := createMined(t, store, []trimOutput{bigSpendable, payOutput}, 500)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+	})
+
 	t.Run("keeps .tx: at the checkpoint, but also on a block above it", func(t *testing.T) {
 		store := newTrimTestStore(t, true)
 		tx := largeTx(t, trimLayouts[0].outputs)
@@ -345,6 +358,9 @@ func TestTrimExternalTx(t *testing.T) {
 
 			return tx.TxIDChainHash()
 		}, TrimExternalNotMined},
+		{"when the spendable outputs are not smaller", func(t *testing.T, store *Store) *chainhash.Hash {
+			return createMined(t, store, []trimOutput{bigSpendable, payOutput}, 500).TxIDChainHash()
+		}, TrimExternalNoSaving},
 		{"no record", func(t *testing.T, _ *Store) *chainhash.Hash {
 			return largeTx(t, trimLayouts[0].outputs).TxIDChainHash()
 		}, TrimExternalNoRecord},

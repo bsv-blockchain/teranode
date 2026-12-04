@@ -43,7 +43,8 @@ func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 
 // externalTxBlob returns the bytes and file type the external store keeps for a large
 // transaction with inputs. A trimmed one keeps exactly the outputs GetBinsToStore gives a utxo
-// hash, judged at the same height, so the outputs file and the record agree slot for slot.
+// hash, judged at the same height, so the outputs file and the record agree slot for slot. A
+// transaction whose spendable outputs are not smaller than the transaction keeps .tx.
 func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
 	if !s.trimsExternalAtCreate(bItem) {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
@@ -63,7 +64,12 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 		}
 	}
 
-	return wrapper.Bytes(), fileformat.FileTypeOutputs
+	blob := wrapper.Bytes()
+	if len(blob) >= bItem.tx.Size() {
+		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
+	}
+
+	return blob, fileformat.FileTypeOutputs
 }
 
 // TrimExternalOutcome says what TrimExternalTx did with one transaction.
@@ -73,6 +79,7 @@ const (
 	TrimExternalTrimmed         TrimExternalOutcome = "trimmed"
 	TrimExternalWouldTrim       TrimExternalOutcome = "would-trim"
 	TrimExternalAlreadyTrimmed  TrimExternalOutcome = "already-trimmed"
+	TrimExternalNoSaving        TrimExternalOutcome = "no-saving"
 	TrimExternalNoRecord        TrimExternalOutcome = "no-record"
 	TrimExternalNotExternal     TrimExternalOutcome = "not-external"
 	TrimExternalNotMined        TrimExternalOutcome = "not-mined"
@@ -154,11 +161,15 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return "", err
 	}
 
+	// As at create: a transaction whose spendable outputs are not smaller keeps .tx.
+	blob := wrapper.Bytes()
+	if len(blob) >= tx.Size() {
+		return TrimExternalNoSaving, nil
+	}
+
 	if dryRun {
 		return TrimExternalWouldTrim, nil
 	}
-
-	blob := wrapper.Bytes()
 
 	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not write the .outputs file", txHash.String(), err)
