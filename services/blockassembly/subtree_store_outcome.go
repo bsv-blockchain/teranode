@@ -82,6 +82,7 @@ func (o *subtreeStoreOutcome) settle(apply func(r *subtreeprocessor.StoreResult)
 		if o.set != nil {
 			o.set.Finish(o.root, o.res, o.retrying)
 		}
+		o.res.CompletedAt = time.Now()
 
 		if o.result != nil {
 			select {

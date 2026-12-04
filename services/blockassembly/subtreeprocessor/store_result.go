@@ -1,5 +1,7 @@
 package subtreeprocessor
 
+import "time"
+
 // StoreResult is the final outcome of storing one subtree and its meta, delivered once on
 // NewSubtreeRequest.Result. ErrChan carries an error only when the store fails before it starts
 // the writes, such as when the subtree cannot be serialized or an existing subtree's DAH update
@@ -38,6 +40,9 @@ type StoreResult struct {
 
 	// Err is why the store failed, when it did.
 	Err error
+
+	// CompletedAt is when the final outcome was settled, not when a waiter read it.
+	CompletedAt time.Time
 }
 
 // OK reports whether everything the store has to write is in the store.

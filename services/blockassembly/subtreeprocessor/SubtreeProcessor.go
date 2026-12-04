@@ -4894,22 +4894,27 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 // wait: a write in progress keeps running.
 func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration, storeDeadline time.Time) error {
 	for i, result := range results {
+		var r StoreResult
 		select {
-		case r := <-result:
-			switch {
-			case r.Err != nil:
-				return errors.NewStorageError("[%s] subtree %d was not stored", caller, i, r.Err)
-			case r.Cancelled || !r.SubtreeStored:
-				return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
-			}
-			// The result and timer can both be ready after expiry, and select may pick the result.
-			if !time.Now().Before(storeDeadline) {
+		case r = <-result:
+		case <-expired:
+			// The timer may win even when the store finished before the deadline.
+			select {
+			case r = <-result:
+			default:
 				return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 			}
-		case <-expired:
-			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		case <-ctx.Done():
 			return errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
+		}
+		switch {
+		case r.Err != nil:
+			return errors.NewStorageError("[%s] subtree %d was not stored", caller, i, r.Err)
+		case r.Cancelled || !r.SubtreeStored:
+			return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
+		}
+		if r.CompletedAt.IsZero() || !r.CompletedAt.Before(storeDeadline) {
+			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		}
 	}
 
