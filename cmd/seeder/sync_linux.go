@@ -7,6 +7,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// SyncAllFilesystems flushes every filesystem with sync(2), which waits for writeback on Linux but
+// reports no errors, after flushing the one containing path with SyncFilesystem, which does.
+func SyncAllFilesystems(path string) error {
+	if err := SyncFilesystem(path); err != nil {
+		return err
+	}
+
+	unix.Sync()
+
+	return nil
+}
+
 // SyncFilesystem flushes the filesystem containing path to stable storage with
 // syncfs(2), which (unlike sync(2)) reports writeback errors (Linux 5.8+).
 func SyncFilesystem(path string) error {

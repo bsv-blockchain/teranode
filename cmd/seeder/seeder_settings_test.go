@@ -13,6 +13,8 @@ import (
 func TestSyncFilesystem(t *testing.T) {
 	require.NoError(t, SyncFilesystem(t.TempDir()))
 	require.Error(t, SyncFilesystem(filepath.Join(t.TempDir(), "does-not-exist")))
+	require.NoError(t, SyncAllFilesystems(t.TempDir()))
+	require.Error(t, SyncAllFilesystems(filepath.Join(t.TempDir(), "does-not-exist")))
 }
 
 func TestSeedingExternalStoreURL(t *testing.T) {

@@ -7,6 +7,11 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 )
 
+// SyncAllFilesystems is SyncFilesystem: on macOS that already syncs every filesystem.
+func SyncAllFilesystems(path string) error {
+	return SyncFilesystem(path)
+}
+
 // SyncFilesystem flushes filesystem buffers. macOS has no syncfs, so this is
 // sync(2), which may return before writeback completes; macOS is a dev
 // platform for the seeder, not a production one.
