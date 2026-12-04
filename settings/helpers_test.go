@@ -421,6 +421,7 @@ func TestGetBoolRenamed(t *testing.T) {
 				require.Contains(t, warnings.String(), "WARN: setting "+removedKey+" was removed and is ignored")
 				require.Contains(t, warnings.String(), newKey+" now decides")
 				require.Contains(t, warnings.String(), "it defaults to true, and setting it to false keeps full validation of those blocks")
+				require.Contains(t, warnings.String(), "except one that nets below the checkpoint")
 			} else {
 				require.NotContains(t, warnings.String(), removedKey)
 			}

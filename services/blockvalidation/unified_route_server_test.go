@@ -473,11 +473,9 @@ func TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockPro
 	}
 }
 
-// TestProcessBlockFound_AnUnminedParentOnTheLegacyFullRouteIsRetryLater pins what Block Validation
-// does when its copy of blockvalidation_quick_validate_below_checkpoint is off and Legacy's is on
-// (BV-QUICK-028): Legacy skips the parent-mined wait, so a block can arrive before its parent is
-// mined, and if the parent is still not mined when full validation gives up, the block comes back
-// unjudged and retry-later.
+// With Block Validation's route setting off and Legacy's on, Legacy skips the parent-mined wait
+// (BV-QUICK-028). A parent still not mined when full validation gives up must leave the block
+// unjudged and retry-later, not invalid.
 func TestProcessBlockFound_AnUnminedParentOnTheLegacyFullRouteIsRetryLater(t *testing.T) {
 	us := newUnifiedRouteServer(t, "unified_route_parent_not_mined")
 

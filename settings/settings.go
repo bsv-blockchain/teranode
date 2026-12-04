@@ -50,7 +50,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
 	warnRemovedKey("blockvalidation_legacy_unified_below_checkpoint",
-		"blockvalidation_quick_validate_below_checkpoint now decides whether legacy blocks below the checkpoint are quick-validated; it defaults to true, and setting it to false keeps full validation of those blocks", alternativeContext...)
+		"blockvalidation_quick_validate_below_checkpoint now decides whether legacy blocks below the checkpoint are quick-validated; it defaults to true, and setting it to false keeps full validation of those blocks, apart from finishing an interrupted quick validation, on every UTXO store except one that nets below the checkpoint (utxoset)", alternativeContext...)
 
 	return &Settings{
 		Commit:              gocore.GetCommit(),

@@ -73,21 +73,11 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 
 	f := &seamFixture{spentBy: make(map[seamOutpoint]*bt.Tx), feeOf: make(map[chainhash.Hash]uint64)}
 
-	// Four non-coinbase parents with a fabricated input each. Not coinbases on
-	// purpose: the full route enforces coinbase maturity, and a parent stored
-	// at height 0 would be a hundred blocks too young to spend.
+	// Four non-coinbase parents. Not coinbases on purpose: the full route enforces
+	// coinbase maturity, and a parent stored at height 0 would be a hundred blocks
+	// too young to spend.
 	for seed := byte(1); seed <= 4; seed++ {
-		parent := bt.NewTx()
-		// Extended with the value it spends, so a store that computes the parent's fee on
-		// create (Aerospike) can; the txid does not cover these fields.
-		in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
-		require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
-		parent.Inputs = append(parent.Inputs, in)
-		parent.Outputs = append(parent.Outputs,
-			&bt.Output{Satoshis: 10_000, LockingScript: payTo},
-			&bt.Output{Satoshis: 10_000, LockingScript: payTo},
-		)
-		f.parents = append(f.parents, parent)
+		f.parents = append(f.parents, newSeamParent(t, seed, payTo, 2))
 	}
 
 	spend := func(parent *bt.Tx, vout uint32, sats uint64) *bt.Tx {
@@ -121,32 +111,53 @@ func newSeamFixture(t *testing.T, s *settingsForSeam) *seamFixture {
 		transactions.WithP2PKHOutputs(1, seamSubsidy+f.fees, pub),
 	)
 
-	msgBlock := &wire.MsgBlock{
-		Header: wire.BlockHeader{
-			Version:   1,
-			PrevBlock: *s.params.GenesisHash,
-			Timestamp: time.Now().Truncate(time.Second),
-			Bits:      s.params.PowLimitBits,
-		},
+	f.block = newSeamBlock(t, s, *s.params.GenesisHash, 1, time.Now().Truncate(time.Second), append([]*bt.Tx{coinbase}, f.spends...))
+	f.hash = *f.block.Hash()
+
+	return f
+}
+
+// newSeamParent is a non-coinbase transaction with a fabricated input and outputs of 10,000
+// satoshis to payTo. Its input is extended with the value it spends, so a store that computes the
+// parent's fee on create (Aerospike) can; the txid does not cover those fields.
+func newSeamParent(t *testing.T, seed byte, payTo *bscript.Script, outputs int) *bt.Tx {
+	t.Helper()
+
+	parent := bt.NewTx()
+	in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
+	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{seed}))
+	parent.Inputs = append(parent.Inputs, in)
+
+	for range outputs {
+		parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 10_000, LockingScript: payTo})
 	}
 
-	for _, tx := range append([]*bt.Tx{coinbase}, f.spends...) {
+	return parent
+}
+
+// newSeamBlock builds a regtest block at height on prev from txs, coinbase first, with its merkle
+// root computed by the builder the sink drives and its proof of work met.
+func newSeamBlock(t *testing.T, s *settingsForSeam, prev chainhash.Hash, height uint32, timestamp time.Time, txs []*bt.Tx) *bsvutil.Block {
+	t.Helper()
+
+	msgBlock := &wire.MsgBlock{Header: wire.BlockHeader{Version: 1, Timestamp: timestamp, Bits: s.params.PowLimitBits}}
+
+	for _, tx := range txs {
 		msgTx := wire.NewMsgTx(1)
 		require.NoError(t, msgTx.Deserialize(bytes.NewReader(tx.Bytes())))
 		msgBlock.Transactions = append(msgBlock.Transactions, msgTx)
 	}
 
-	f.block = bsvutil.NewBlock(msgBlock)
-	f.block.SetHeight(1)
+	block := bsvutil.NewBlock(msgBlock)
+	block.SetHeight(int32(height)) //nolint:gosec // small test height
 
-	// The merkle root is computed by the same builder the sink drives, over a
-	// throwaway manager that carries only what pipelineHeaderFixture reads.
-	pipelineHeaderFixture(t, &SyncManager{logger: ulogger.TestLogger{}, settings: s.settings, chainParams: s.params}, f.block)
-	mineRegtestPoW(t, f.block)
+	// pipelineHeaderFixture runs over a throwaway manager carrying only what it reads, and points
+	// the block at genesis, so prev is set after it.
+	pipelineHeaderFixture(t, &SyncManager{logger: ulogger.TestLogger{}, settings: s.settings, chainParams: s.params}, block)
+	block.MsgBlock().Header.PrevBlock = prev
+	mineRegtestPoW(t, block)
 
-	f.hash = *f.block.Hash()
-
-	return f
+	return block
 }
 
 // settingsForSeam is the settings and chain-params pair every seam subtest
@@ -380,15 +391,8 @@ func newSeamChain(t *testing.T, s *settingsForSeam, length int) *seamChain {
 	payTo, err := bscript.NewP2PKHFromPubKeyBytes(pub.Compressed())
 	require.NoError(t, err)
 
-	// Extended, as in newSeamFixture, so Aerospike can compute its fee on create.
-	parent := bt.NewTx()
-	in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), PreviousTxSatoshis: 20_000, PreviousTxScript: payTo}
-	require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{0x51}))
-	parent.Inputs = append(parent.Inputs, in)
-	parent.Outputs = append(parent.Outputs, &bt.Output{Satoshis: 10_000, LockingScript: payTo})
-
+	parent := newSeamParent(t, 0x51, payTo, 1)
 	c := &seamChain{parent: parent}
-	builder := &SyncManager{logger: ulogger.TestLogger{}, settings: s.settings, chainParams: s.params}
 	start := time.Now().Truncate(time.Second)
 
 	prevTx, prevHash, sats := parent, *s.params.GenesisHash, uint64(10_000)
@@ -406,25 +410,7 @@ func newSeamChain(t *testing.T, s *settingsForSeam, length int) *seamChain {
 			transactions.WithP2PKHOutputs(1, seamSubsidy+1_000, pub),
 		)
 
-		msgBlock := &wire.MsgBlock{Header: wire.BlockHeader{
-			Version:   1,
-			Timestamp: start.Add(time.Duration(height) * time.Second),
-			Bits:      s.params.PowLimitBits,
-		}}
-
-		for _, tx := range []*bt.Tx{coinbase, spend} {
-			msgTx := wire.NewMsgTx(1)
-			require.NoError(t, msgTx.Deserialize(bytes.NewReader(tx.Bytes())))
-			msgBlock.Transactions = append(msgBlock.Transactions, msgTx)
-		}
-
-		block := bsvutil.NewBlock(msgBlock)
-		block.SetHeight(int32(height)) //nolint:gosec // small test height
-
-		// pipelineHeaderFixture computes the merkle root and points the block at genesis.
-		pipelineHeaderFixture(t, builder, block)
-		block.MsgBlock().Header.PrevBlock = prevHash
-		mineRegtestPoW(t, block)
+		block := newSeamBlock(t, s, prevHash, height, start.Add(time.Duration(height)*time.Second), []*bt.Tx{coinbase, spend})
 
 		c.blocks = append(c.blocks, block)
 		c.hashes = append(c.hashes, *block.Hash())
@@ -449,10 +435,9 @@ func (c *isMinedCountingChain) GetBlockIsMined(ctx context.Context, hash *chainh
 	return c.ClientI.GetBlockIsMined(ctx, hash)
 }
 
-// TestSeam_DependentBlocksCommitThroughRealBlockValidation commits three blocks that each spend
-// the one before through netsync and the real block validation server. Each case sets Legacy's
-// and Block Validation's copies of blockvalidation_quick_validate_below_checkpoint; the last two
-// set them differently, which BV-QUICK-028 forbids, to pin what that costs.
+// Three blocks that each spend the one before commit through netsync and the real block validation
+// server. The last two cases split Legacy's and Block Validation's route setting, which BV-QUICK-028
+// forbids, to pin what that costs.
 func TestSeam_DependentBlocksCommitThroughRealBlockValidation(t *testing.T) {
 	tests := []struct {
 		name                         string
