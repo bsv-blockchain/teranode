@@ -1,14 +1,27 @@
 package blockchain
 
 import (
+	"bytes"
 	"context"
+	"io"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+// laneMapRowsPartBytes bounds the encoded rows of one part of a block's lane map rows on the
+// InsertLaneMapRowsInParts and GetLaneMapRowsInParts streams. A block's rows together can pass
+// gRPC's 1 GB message limit (util/grpc_helper.go): the design's worst blocks come to 1.3 to 1.8 GB
+// of hole data. One row's hole data is at most lane.MaxRowHoleDataBytes (64 MB), so every row fits
+// in a part. A variable so a test can make it small.
+var laneMapRowsPartBytes = 256 << 20
 
 // laneMapRowsToProto encodes lane map rows for an InsertLaneMapRows request or a GetLaneMapRows
 // response. The bytes are shared, not copied.
@@ -77,4 +90,90 @@ func insertStoredBlockLaneMapRows(ctx context.Context, store blockchain_store.St
 	}
 
 	return store.InsertLaneMapRows(ctx, meta.ID, rows)
+}
+
+// splitLaneMapRows cuts rows, in order, into parts whose encoded rows come to at most maxBytes. A
+// row larger than maxBytes on its own takes a part of its own. No rows make no parts.
+func splitLaneMapRows(rows []*blockchain_api.LaneMapRow, maxBytes int) [][]*blockchain_api.LaneMapRow {
+	var (
+		parts [][]*blockchain_api.LaneMapRow
+		start int
+		size  int
+	)
+
+	for i, r := range rows {
+		// A repeated message field: its tag, a length and the row.
+		rowSize := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(r))
+
+		if i > start && size+rowSize > maxBytes {
+			parts = append(parts, rows[start:i])
+			start, size = i, 0
+		}
+
+		size += rowSize
+	}
+
+	if start < len(rows) {
+		parts = append(parts, rows[start:])
+	}
+
+	return parts
+}
+
+// receiveLaneMapRowsParts reads an InsertLaneMapRowsInParts stream to its end and returns the block
+// it names and its rows. It returns rows only when the client ended the stream after its last part:
+// a stream that breaks first, a part that names another block or another row count, and parts
+// holding more or fewer rows than the count they give are errors, so nothing is inserted.
+func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) (*chainhash.Hash, []lane.MapRow, error) {
+	var (
+		blockHash []byte
+		rowCount  uint32
+		protoRows []*blockchain_api.LaneMapRow
+		parts     int
+	)
+
+	for {
+		part, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, nil, errors.NewServiceError("lane map rows stream ended before its last part", err)
+		}
+
+		if parts == 0 {
+			blockHash, rowCount = part.GetBlockHash(), part.GetRowCount()
+		} else if !bytes.Equal(part.GetBlockHash(), blockHash) || part.GetRowCount() != rowCount {
+			return nil, nil, errors.NewInvalidArgumentError("lane map rows part %d names another block or row count than the first part", parts)
+		}
+
+		parts++
+
+		if uint64(len(protoRows))+uint64(len(part.GetRows())) > uint64(rowCount) {
+			return nil, nil, errors.NewInvalidArgumentError("lane map rows parts hold more than the %d rows they give", rowCount)
+		}
+
+		protoRows = append(protoRows, part.GetRows()...)
+	}
+
+	if parts == 0 {
+		return nil, nil, errors.NewInvalidArgumentError("lane map rows stream holds no part")
+	}
+
+	if uint64(len(protoRows)) != uint64(rowCount) {
+		return nil, nil, errors.NewInvalidArgumentError("lane map rows parts hold %d rows, not the %d they give", len(protoRows), rowCount)
+	}
+
+	hash, err := chainhash.NewHash(blockHash)
+	if err != nil {
+		return nil, nil, errors.NewInvalidArgumentError("lane map rows block hash", err)
+	}
+
+	rows, err := laneMapRowsFromProto(protoRows)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return hash, rows, nil
 }

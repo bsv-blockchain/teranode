@@ -3,15 +3,25 @@ package blockchain
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -134,18 +144,43 @@ func laneSeries(t *testing.T, metric, block, stage string) float64 {
 	return sum
 }
 
-// laneRowsServer answers a Client's GetLaneMapRows from a server, as gRPC would.
-type laneRowsServer struct {
-	blockchain_api.BlockchainAPIClient
+// laneRowsClient serves srv over an in-memory gRPC connection whose messages are limited to
+// maxMessage bytes both ways, and returns a Client on it.
+func laneRowsClient(t *testing.T, tc *testContext, srv blockchain_api.BlockchainAPIServer, maxMessage int) *Client {
+	t.Helper()
+
+	lis := bufconn.Listen(1 << 20)
+	s := grpc.NewServer(grpc.MaxRecvMsgSize(maxMessage), grpc.MaxSendMsgSize(maxMessage))
+	blockchain_api.RegisterBlockchainAPIServer(s, srv)
+
+	go func() { _ = s.Serve(lis) }()
+
+	t.Cleanup(s.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///lanerows",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessage), grpc.MaxCallSendMsgSize(maxMessage)))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: tc.logger}
+}
+
+// laneRowsOldServer is a blockchain service from before the parts streams: it answers the
+// one-message lane map rows calls only.
+type laneRowsOldServer struct {
+	blockchain_api.UnimplementedBlockchainAPIServer
 	server *Blockchain
 }
 
-func (c *laneRowsServer) GetLaneMapRows(ctx context.Context, in *blockchain_api.GetLaneMapRowsRequest, _ ...grpc.CallOption) (*blockchain_api.GetLaneMapRowsResponse, error) {
-	return c.server.GetLaneMapRows(ctx, in)
+func (s *laneRowsOldServer) GetLaneMapRows(ctx context.Context, in *blockchain_api.GetLaneMapRowsRequest) (*blockchain_api.GetLaneMapRowsResponse, error) {
+	return s.server.GetLaneMapRows(ctx, in)
 }
 
-func (c *laneRowsServer) InsertLaneMapRows(ctx context.Context, in *blockchain_api.InsertLaneMapRowsRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-	return c.server.InsertLaneMapRows(ctx, in)
+func (s *laneRowsOldServer) InsertLaneMapRows(ctx context.Context, in *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	return s.server.InsertLaneMapRows(ctx, in)
 }
 
 // A reader reads back a block's stored rows, through the server and a client, and nothing for a
@@ -166,7 +201,7 @@ func TestGetLaneMapRowsReturnsTheRowsStoredWithTheBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tc.server.store.InsertLaneMapRows(context.Background(), meta.ID, rows))
 
-	c := &Client{client: &laneRowsServer{server: tc.server}, logger: tc.logger}
+	c := laneRowsClient(t, tc, tc.server, 1<<20)
 
 	got, err := c.LaneMapRows(context.Background(), meta.ID)
 	require.NoError(t, err)
@@ -190,7 +225,7 @@ func TestInsertLaneMapRowsStoresTheRowsOfAStoredBlock(t *testing.T) {
 			blk := mockBlock(tc, t)
 			ctx := context.Background()
 
-			var c ClientI = &Client{client: &laneRowsServer{server: tc.server}, logger: tc.logger}
+			var c ClientI = laneRowsClient(t, tc, tc.server, 1<<20)
 
 			if local {
 				lc, err := NewLocalClient(tc.logger, tc.server.settings, tc.server.store, nil, nil)
@@ -263,4 +298,250 @@ func TestInsertLaneMapRowsStoresTheRowsOfAStoredBlock(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, got)
 	})
+}
+
+// largeLaneRows is one row per lane for lanes 1 to lanes, each holding every other position of the
+// lane's first 131,072, so each row's hole data is two plain Roaring containers, about 16 KB.
+func largeLaneRows(t *testing.T, lanes int) []lane.MapRow {
+	t.Helper()
+
+	var rows []lane.MapRow
+
+	for l := 1; l <= lanes; l++ {
+		taken := roaring64.New()
+		for p := uint64(1); p <= 2*65_536; p += 2 {
+			taken.Add(p)
+		}
+
+		laneRows, err := lane.BuildMapRows(uint8(l), taken) //nolint:gosec // l is at most lanes
+		require.NoError(t, err)
+
+		rows = append(rows, laneRows...)
+	}
+
+	return rows
+}
+
+// setLaneMapRowsPartBytes sets the part budget for the test and restores it after.
+func setLaneMapRowsPartBytes(t *testing.T, n int) {
+	t.Helper()
+
+	before := laneMapRowsPartBytes
+	laneMapRowsPartBytes = n
+
+	t.Cleanup(func() { laneMapRowsPartBytes = before })
+}
+
+// storedLaneRowsBlock stores a block with no rows and returns it with its ID.
+func storedLaneRowsBlock(t *testing.T, tc *testContext) (*model.Block, uint32) {
+	t.Helper()
+
+	blk := mockBlock(tc, t)
+
+	_, _, err := tc.server.store.StoreBlock(context.Background(), blk, "peer")
+	require.NoError(t, err)
+
+	_, meta, err := tc.server.store.GetBlockHeader(context.Background(), blk.Hash())
+	require.NoError(t, err)
+
+	return blk, meta.ID
+}
+
+// A block's rows larger than one gRPC message go in parts and come back in parts: one message
+// holding them all is refused both ways, and the parts insert and read the same rows.
+func TestLaneMapRowsTravelInPartsPastTheMessageLimit(t *testing.T) {
+	const maxMessage = 64 << 10
+
+	setLaneMapRowsPartBytes(t, 32<<10)
+
+	tc := setup(t)
+	blk, id := storedLaneRowsBlock(t, tc)
+	ctx := context.Background()
+	rows := largeLaneRows(t, 6)
+
+	require.GreaterOrEqual(t, len(splitLaneMapRows(laneMapRowsToProto(rows), laneMapRowsPartBytes)), 3)
+
+	c := laneRowsClient(t, tc, tc.server, maxMessage)
+
+	_, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blk.Hash()[:], Rows: laneMapRowsToProto(rows)})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "one message cannot carry the rows")
+
+	require.NoError(t, c.InsertLaneMapRows(ctx, blk.Hash(), rows))
+	require.NoError(t, c.InsertLaneMapRows(ctx, blk.Hash(), rows), "the same rows again write nothing")
+
+	stored, err := tc.server.store.LaneMapRows(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, rows, stored)
+
+	_, err = c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: id})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "one message cannot carry the rows back")
+
+	got, err := c.LaneMapRows(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, rows, got)
+}
+
+// Against a blockchain service from before the parts streams, rows go and come back in one message,
+// as before, including rows that a newer service would take in parts.
+func TestLaneMapRowsAgainstAServiceWithoutParts(t *testing.T) {
+	setLaneMapRowsPartBytes(t, 32<<10)
+
+	tc := setup(t)
+	small, smallID := storedLaneRowsBlock(t, tc)
+	ctx := context.Background()
+	c := laneRowsClient(t, tc, &laneRowsOldServer{server: tc.server}, 1<<20)
+
+	rows := []lane.MapRow{{Lane: 7, First: 1, Last: 9, Tag: lane.RowTagRange}}
+	require.NoError(t, c.InsertLaneMapRows(ctx, small.Hash(), rows))
+
+	got, err := c.LaneMapRows(ctx, smallID)
+	require.NoError(t, err)
+	require.Equal(t, rows, got)
+
+	tc2 := setup(t)
+	large, largeID := storedLaneRowsBlock(t, tc2)
+	c2 := laneRowsClient(t, tc2, &laneRowsOldServer{server: tc2.server}, 1<<20)
+
+	largeRows := largeLaneRows(t, 6)
+	require.Greater(t, len(splitLaneMapRows(laneMapRowsToProto(largeRows), laneMapRowsPartBytes)), 1)
+	require.NoError(t, c2.InsertLaneMapRows(ctx, large.Hash(), largeRows))
+
+	stored, err := tc2.server.store.LaneMapRows(ctx, largeID)
+	require.NoError(t, err)
+	require.Equal(t, largeRows, stored)
+
+	got, err = c2.LaneMapRows(ctx, largeID)
+	require.NoError(t, err)
+	require.Equal(t, largeRows, got)
+}
+
+// lanePartsStream is the server's end of an InsertLaneMapRowsInParts stream: it hands out parts,
+// then end, which is io.EOF for a client that ended the stream after its last part.
+type lanePartsStream struct {
+	grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]
+	parts  []*blockchain_api.InsertLaneMapRowsPart
+	end    error
+	closed bool
+}
+
+func (s *lanePartsStream) Recv() (*blockchain_api.InsertLaneMapRowsPart, error) {
+	if len(s.parts) == 0 {
+		return nil, s.end
+	}
+
+	p := s.parts[0]
+	s.parts = s.parts[1:]
+
+	return p, nil
+}
+
+func (s *lanePartsStream) Context() context.Context { return context.Background() }
+
+func (s *lanePartsStream) SendAndClose(*emptypb.Empty) error {
+	s.closed = true
+	return nil
+}
+
+// The service inserts a block's rows from parts only when the client ended the stream after its last
+// part and the parts agree on the block and hold exactly the rows they count; anything else inserts
+// nothing.
+func TestInsertLaneMapRowsInPartsInsertsOnlyAWholeStream(t *testing.T) {
+	rows := laneMapRowsToProto([]lane.MapRow{
+		{Lane: 1, First: 1, Last: 9, Tag: lane.RowTagRange},
+		{Lane: 2, First: 1, Last: 9, Tag: lane.RowTagRange},
+		{Lane: 3, First: 1, Last: 9, Tag: lane.RowTagRange},
+	})
+
+	other := chainhash.HashH([]byte("another block"))
+
+	part := func(hash []byte, count uint32, r ...*blockchain_api.LaneMapRow) *blockchain_api.InsertLaneMapRowsPart {
+		return &blockchain_api.InsertLaneMapRowsPart{BlockHash: hash, RowCount: count, Rows: r}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		parts   func(hash []byte) []*blockchain_api.InsertLaneMapRowsPart
+		end     error
+		invalid bool
+	}{
+		{"the whole stream", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 3, rows[2])}
+		}, io.EOF, false},
+		{"a stream that breaks after every row but before its end", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 3, rows[2])}
+		}, status.Error(codes.Canceled, "client gone"), false},
+		{"a part naming another block", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(other[:], 3, rows[2])}
+		}, io.EOF, true},
+		{"a part with another row count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 4, rows[2])}
+		}, io.EOF, true},
+		{"more rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 2, rows[0], rows[1]), part(h, 2, rows[2])}
+		}, io.EOF, true},
+		{"fewer rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 4, rows[0], rows[1]), part(h, 4, rows[2])}
+		}, io.EOF, true},
+		{"no part", func([]byte) []*blockchain_api.InsertLaneMapRowsPart { return nil }, io.EOF, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := setup(t)
+			blk, id := storedLaneRowsBlock(t, s)
+
+			stream := &lanePartsStream{parts: tc.parts(blk.Hash()[:]), end: tc.end}
+			err := s.server.InsertLaneMapRowsInParts(stream)
+
+			stored, readErr := s.server.store.LaneMapRows(ctx, id)
+			require.NoError(t, readErr)
+
+			if tc.name == "the whole stream" {
+				require.NoError(t, err)
+				require.True(t, stream.closed)
+
+				want, convErr := laneMapRowsFromProto(rows)
+				require.NoError(t, convErr)
+				require.Equal(t, want, stored)
+
+				return
+			}
+
+			require.Error(t, err)
+			require.False(t, stream.closed)
+			require.Empty(t, stored)
+
+			if tc.invalid {
+				require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
+			}
+		})
+	}
+}
+
+// Parts keep the rows' order, stay within the budget, and put a row larger than the budget in a
+// part of its own; no rows make no parts.
+func TestSplitLaneMapRows(t *testing.T) {
+	require.Nil(t, splitLaneMapRows(nil, 100))
+
+	row := func(holeBytes int) *blockchain_api.LaneMapRow {
+		return &blockchain_api.LaneMapRow{Lane: 1, First: 1, Last: 2, HoleData: make([]byte, holeBytes)}
+	}
+
+	rows := []*blockchain_api.LaneMapRow{row(10), row(10), row(500), row(10), row(40), row(40)}
+	parts := splitLaneMapRows(rows, 100)
+
+	var joined []*blockchain_api.LaneMapRow
+
+	for _, p := range parts {
+		require.NotEmpty(t, p)
+
+		if len(p) > 1 {
+			require.LessOrEqual(t, proto.Size(&blockchain_api.GetLaneMapRowsResponse{Rows: p}), 100, "a part of several rows stays within the budget")
+		}
+
+		joined = append(joined, p...)
+	}
+
+	require.Equal(t, rows, joined)
+	require.Len(t, parts, 4, "10+10 | 500 | 10+40 | 40")
+	require.Equal(t, []*blockchain_api.LaneMapRow{rows[2]}, parts[1], "the oversized row goes alone")
 }
