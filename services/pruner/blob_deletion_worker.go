@@ -95,8 +95,8 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	// acquisition in this pass, so they cannot fill the batches that deletions for other stores need.
 	misconfigured := make(map[storetypes.BlobStoreType]struct{})
 
-	// Deletions this pass tried that are still queued: files not on disk yet, and failures waiting for
-	// their next attempt. The query hands out the oldest due rows first, so they come straight back in
+	// Deletions this pass tried that are still queued: files not on disk yet, within maxRetries blocks of
+	// their delete height, and failures waiting for their next attempt. The query hands out the oldest due rows first, so they come straight back in
 	// the next acquisition. Each is tried once per pass, and each acquisition asks for that many more
 	// rows, so the pass still reaches the deletions behind them.
 	triedThisPass := make(map[int64]struct{})
@@ -196,14 +196,22 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				}
 			} else if result == deletionNotFound {
 				// The file may not be published yet: a plain write schedules its deletion before it
-				// writes the body, and a body due at once can be found missing in between. Leave the
-				// deletion as it is, neither completed nor failed, so the next pass tries it again
-				// and deletes the file if it has appeared.
+				// writes the body, and a body due at once can be found missing in between. The
+				// deletion stays queued for maxRetries passes, counted in blocks from its delete
+				// height, so a later pass deletes the file once it has appeared. After that the file
+				// is taken as never coming, and the deletion is dropped.
 				notFoundCount++
 				blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
-				triedThisPass[deletion.Id] = struct{}{}
-				s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s is not on disk yet, leaving its deletion for the next pass",
-					blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType)
+
+				if missingForTooLong(safeHeight, deletion.DeleteAtHeight, maxRetries) {
+					completedIDs = append(completedIDs, deletion.Id)
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk, dropping its deletion",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+				} else {
+					triedThisPass[deletion.Id] = struct{}{}
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet, leaving its deletion for the next pass",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
+				}
 			} else {
 				completedIDs = append(completedIDs, deletion.Id)
 				deletedCount++
@@ -408,4 +416,15 @@ func (s *Server) updateBlobDeletionMetrics() {
 			}
 		}
 	}
+}
+
+// missingForTooLong reports whether a deletion whose file is missing has waited maxRetries passes
+// already: one pass a block from its delete height up to the pass at safeHeight. With maxRetries 0
+// the deletion is dropped the first time its file is found missing.
+func missingForTooLong(safeHeight, deleteAtHeight uint32, maxRetries int) bool {
+	if maxRetries <= 0 {
+		return true
+	}
+
+	return safeHeight >= deleteAtHeight && safeHeight-deleteAtHeight >= uint32(maxRetries) //nolint:gosec // maxRetries is positive here
 }
