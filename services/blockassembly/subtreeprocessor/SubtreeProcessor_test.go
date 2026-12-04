@@ -5177,9 +5177,21 @@ func TestAwaitStoreResults_RejectsSuccessAfterDeadline(t *testing.T) {
 		expired := make(chan time.Time, 1)
 		storeDeadline := time.Now().Add(-time.Second)
 		expired <- storeDeadline
-		result <- StoreResult{SubtreeStored: true}
+		result <- StoreResult{SubtreeStored: true, CompletedAt: time.Now()}
 
 		err := awaitStoreResults(t.Context(), "test", []chan StoreResult{result}, expired, time.Second, storeDeadline)
 		require.ErrorContains(t, err, "did not finish storing within")
 	}
+
+	t.Run("completed before deadline but read afterward", func(t *testing.T) {
+		result := make(chan StoreResult, 1)
+		expired := make(chan time.Time, 1)
+		result <- StoreResult{SubtreeStored: true, CompletedAt: time.Now()}
+		storeDeadline := time.Now().Add(50 * time.Millisecond)
+		time.Sleep(time.Until(storeDeadline) + 10*time.Millisecond)
+		expired <- storeDeadline
+
+		err := awaitStoreResults(t.Context(), "test", []chan StoreResult{result}, expired, 50*time.Millisecond, storeDeadline)
+		require.NoError(t, err)
+	})
 }

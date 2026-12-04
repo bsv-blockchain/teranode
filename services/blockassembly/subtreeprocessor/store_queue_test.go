@@ -1937,4 +1937,18 @@ func TestStoreQueue_AwaitOneRejectsASuccessAfterTheDeadline(t *testing.T) {
 		_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Second, expired, past)
 		require.ErrorContains(t, err, "did not finish storing within")
 	}
+
+	t.Run("completed before deadline but read afterward", func(t *testing.T) {
+		it := q.Push(chainRequest(t, 1))
+		taken, _, ok := q.Take(t.Context())
+		require.True(t, ok)
+		taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true})
+		deadline := time.Now().Add(50 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+		expired := make(chan time.Time, 1)
+		expired <- deadline
+
+		_, err := stp.awaitOne(t.Context(), "test", 0, it, 50*time.Millisecond, expired, deadline)
+		require.NoError(t, err)
+	})
 }
