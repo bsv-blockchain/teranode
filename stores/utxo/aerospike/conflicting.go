@@ -74,6 +74,16 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		return nil, nil, err
 	}
 
+	// A trimmed record's transaction has no inputs: its txid cannot be recomputed and the parent
+	// spends to release are not known, so it is refused before anything is written.
+	for idx, tx := range txs {
+		if tx != nil {
+			if err := utxo.RequireRecordedInputs(tx, &txHashes[idx]); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
 	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
 

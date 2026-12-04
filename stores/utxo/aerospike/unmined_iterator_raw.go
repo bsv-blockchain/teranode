@@ -283,6 +283,9 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 	var err error
 
 	switch {
+	case r.external && r.inputs != nil:
+		// A record trimmed below the checkpoint keeps its parents in the inputs bin; .outputs has none.
+		*txInpoints, err = trimmedTxInpoints(as.BinMap{rawBinInputs: r.inputs})
 	case r.external:
 		h.busy.Store(true)
 		*txInpoints, err = h.it.processExternalTransactionInpoints(h.ctx, &r.txid)

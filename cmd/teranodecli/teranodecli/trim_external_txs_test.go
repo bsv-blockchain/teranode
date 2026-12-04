@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -21,8 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeTrimmer answers TrimExternalTx from a table keyed by txid and records each call. A file whose
-// table outcome is trimmed answers would-trim on a dry run.
+// fakeTrimmer answers TrimExternalTx from a table keyed by txid and records each call with the
+// dry-run flag and the highest proven checkpoint. A file whose table outcome is trimmed answers
+// would-trim on a dry run.
 type fakeTrimmer struct {
 	mu       sync.Mutex
 	outcomes map[chainhash.Hash]aerospike.TrimExternalOutcome
@@ -30,11 +33,11 @@ type fakeTrimmer struct {
 	calls    []string
 }
 
-func (f *fakeTrimmer) TrimExternalTx(_ context.Context, txHash *chainhash.Hash, dryRun bool) (aerospike.TrimExternalOutcome, error) {
+func (f *fakeTrimmer) TrimExternalTx(_ context.Context, txHash *chainhash.Hash, proven []chaincfg.Checkpoint, dryRun bool) (aerospike.TrimExternalOutcome, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.calls = append(f.calls, fmt.Sprintf("%t %s", dryRun, txHash))
+	f.calls = append(f.calls, fmt.Sprintf("%t %d %s", dryRun, model.HighestCheckpointHeight(proven), txHash))
 
 	if f.failing[*txHash] {
 		return "", errors.NewStorageError("output does not match")
@@ -98,6 +101,53 @@ func TestListExternalTxFiles(t *testing.T) {
 	files, err := listExternalTxFiles(dir)
 	require.NoError(t, err)
 	require.Equal(t, []externalTxFile{{hash: large, size: 100}, {hash: small, size: 10}}, files, "only <txid>.tx files, largest first")
+
+	link := filepath.Join(t.TempDir(), "external")
+	require.NoError(t, os.Symlink(dir, link))
+
+	files, err = listExternalTxFiles(link)
+	require.NoError(t, err)
+	require.Len(t, files, 2, "a symlinked store directory is followed")
+}
+
+// TestProvenCheckpoints pins which checkpoints the command trusts: those up to the highest one the
+// stored best chain has reached with the pinned hash.
+func TestProvenCheckpoints(t *testing.T) {
+	h := newMinedSetAuditHarness(t)
+
+	hashes := make([]*chainhash.Hash, 5)
+	for height := 1; height <= 4; height++ {
+		block, _ := h.storeBlock(false, true)
+		hashes[height] = block.Hash()
+	}
+
+	at := func(height int32, hash *chainhash.Hash) chaincfg.Checkpoint {
+		return chaincfg.Checkpoint{Height: height, Hash: hash}
+	}
+
+	other := &chainhash.Hash{0x01}
+
+	cases := []struct {
+		name        string
+		checkpoints []chaincfg.Checkpoint
+		wantHighest uint32
+		wantCount   int
+	}{
+		{"the highest stored match and everything below it", []chaincfg.Checkpoint{at(1, hashes[1]), at(3, hashes[3]), at(4, other), at(6, other)}, 3, 2},
+		{"a checkpoint the tip has not reached proves nothing", []chaincfg.Checkpoint{at(6, other)}, 0, 0},
+		{"a checkpoint whose stored block has another hash proves nothing", []chaincfg.Checkpoint{at(4, other)}, 0, 0},
+		{"the tip itself", []chaincfg.Checkpoint{at(4, hashes[4])}, 4, 1},
+		{"no checkpoints", nil, 0, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proven, err := provenCheckpoints(h.ctx, h.chain, tc.checkpoints)
+			require.NoError(t, err)
+			require.Len(t, proven, tc.wantCount)
+			require.Equal(t, tc.wantHighest, model.HighestCheckpointHeight(proven))
+		})
+	}
 }
 
 // TestTrimExternalTxs pins the run over many files: each file is passed once with the dry-run flag,
@@ -134,7 +184,7 @@ func TestTrimExternalTxs(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			err := trimExternalTxs(ctx, trimmer, files, tc.dryRun, tc.limit, tc.workers, &out)
+			err := trimExternalTxs(ctx, trimmer, files, []chaincfg.Checkpoint{{Height: 5, Hash: &chainhash.Hash{}}}, tc.dryRun, tc.limit, tc.workers, &out)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -148,7 +198,7 @@ func TestTrimExternalTxs(t *testing.T) {
 
 			want := make([]string, 0, len(seen))
 			for _, file := range seen {
-				want = append(want, fmt.Sprintf("%t %s", tc.dryRun, file.hash))
+				want = append(want, fmt.Sprintf("%t 5 %s", tc.dryRun, file.hash))
 			}
 
 			require.ElementsMatch(t, want, trimmer.calls, "each file once, with the dry-run flag")
@@ -172,23 +222,42 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 	require.Contains(t, commandHelp, "trim-external-txs")
 	require.Equal(t, trimExternalTxsLongHelp, commandLongHelp["trim-external-txs"])
 
+	// The stored chain is genesis and one block, the network's only checkpoint.
+	chain := newMinedSetAuditHarness(t)
+	block, _ := chain.storeBlock(false, true)
+
+	chainBefore := openCheckpointChain
+	t.Cleanup(func() { openCheckpointChain = chainBefore })
+
+	openCheckpointChain = func(ulogger.Logger, *settings.Settings) (checkpointChain, error) {
+		return chain.chain, nil
+	}
+
+	storeURL := "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://" + dir
+
 	cases := []struct {
-		name      string
-		storeURL  string
-		wantCalls []string
-		wantErr   bool
+		name       string
+		storeURL   string
+		checkpoint *chainhash.Hash
+		wantCalls  []string
+		wantErr    bool
 	}{
-		{"converts the files in the store's directory", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://" + dir, []string{"false " + hash.String()}, false},
-		{"no utxo store", "", nil, true},
-		{"not an aerospike store", "postgres://localhost:5432/utxo", nil, true},
-		{"no external store", "aerospike://localhost:3000/utxo-store?set=utxo", nil, true},
-		{"missing directory", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://" + filepath.Join(dir, "missing"), nil, true},
+		{"converts the files in the store's directory", storeURL, block.Hash(), []string{"false 1 " + hash.String()}, false},
+		{"no checkpoint on the stored chain", storeURL, &chainhash.Hash{0x01}, nil, true},
+		{"no utxo store", "", block.Hash(), nil, true},
+		{"not an aerospike store", "postgres://localhost:5432/utxo", block.Hash(), nil, true},
+		{"no external store", "aerospike://localhost:3000/utxo-store?set=utxo", block.Hash(), nil, true},
+		{"missing directory", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://" + filepath.Join(dir, "missing"), block.Hash(), nil, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.UtxoStore.UtxoStore = nil
+
+			params := *tSettings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: tc.checkpoint}}
+			tSettings.ChainCfgParams = &params
 
 			if tc.storeURL != "" {
 				storeURL, err := url.Parse(tc.storeURL)

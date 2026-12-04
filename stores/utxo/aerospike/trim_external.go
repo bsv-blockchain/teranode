@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -22,22 +23,23 @@ import (
 )
 
 // trimsExternalAtCreate reports whether a large transaction is stored as the outputs that can be spent
-// (.outputs) rather than in full (.tx): utxostore_trimExternalBelowCheckpoint is on and the create
-// carries a block at or below the highest hardcoded checkpoint, where nothing can be un-mined.
+// (.outputs) rather than in full (.tx): utxostore_trimExternalBelowCheckpoint is on, the caller
+// proved the block is on the checkpointed chain (utxo.WithCheckpointProven, which quick validation
+// passes), and every block the create carries is at or below the highest hardcoded checkpoint.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
-	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || len(bItem.blockIDs) == 0 || bItem.conflicting || catchupCheckpointOverridden(s.settings) {
+	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || !bItem.checkpointProven || len(bItem.blockIDs) == 0 ||
+		bItem.conflicting || catchupCheckpointOverridden(s.settings) {
 		return false
 	}
 
-	// A network with no checkpoints has a highest checkpoint of 0, which proves nothing.
-	highestCheckpoint := model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)
-	if highestCheckpoint == 0 || bItem.blockHeight > highestCheckpoint {
+	checkpoints := s.settings.ChainCfgParams.Checkpoints
+	if !model.BelowCheckpoint(checkpoints, bItem.blockHeight) {
 		return false
 	}
 
 	// Every block the create carries, as TrimExternalTx requires of the record.
 	for _, height := range bItem.blockHeights {
-		if height > highestCheckpoint {
+		if !model.BelowCheckpoint(checkpoints, height) {
 			return false
 		}
 	}
@@ -162,16 +164,18 @@ var trimExternalBins = []string{
 }
 
 // TrimExternalTx replaces the full transaction file (.tx) of a large transaction mined at or below
-// the highest hardcoded checkpoint with the outputs file (.outputs) holding only the outputs its
-// record counts as spendable, as utxostore_trimExternalBelowCheckpoint does at create. It is for
-// files written before that setting was on, and it is meant to run with the node stopped.
+// the highest of provenCheckpoints with the outputs file (.outputs) holding only the outputs its
+// record counts as spendable, as utxostore_trimExternalBelowCheckpoint does at create.
+// provenCheckpoints are the hardcoded checkpoints the caller found on the node's stored best
+// chain; a block above the last of them can still be un-mined. It is for files written before
+// that setting was on, and it is meant to run with the node stopped.
 //
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
 // that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
 // .outputs file is written durably (the file and its directory synced, or the write fails) and
-// read back, and the parent of each input is added to the record, before .tx is deleted. With
+// read back, and the parent of each input is added to the record and read back, before .tx is deleted. With
 // dryRun it checks everything and writes nothing.
-func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
+func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, provenCheckpoints []chaincfg.Checkpoint, dryRun bool) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
 		return "", errors.NewProcessingError("[TrimExternalTx][%s] could not build the record key", txHash.String(), keyErr)
@@ -186,7 +190,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the record", txHash.String(), aErr)
 	}
 
-	if outcome, skip := trimExternalSkip(rec.Bins, model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)); skip {
+	if outcome, skip := trimExternalSkip(rec.Bins, provenCheckpoints); skip {
 		return outcome, nil
 	}
 
@@ -271,8 +275,19 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 	writePolicy := util.GetAerospikeWritePolicy(s.settings, 0)
 	writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	writePolicy.Expiration = aerospike.TTLDontUpdate
-	if err = s.client.Put(writePolicy, key, aerospike.BinMap{fields.Inputs.String(): trimmedInputReferences(tx.Inputs)}); err != nil {
+	references := trimmedInputReferences(tx.Inputs)
+	if err = s.client.Put(writePolicy, key, aerospike.BinMap{fields.Inputs.String(): references}); err != nil {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not store input references; .tx kept", txHash.String(), err)
+	}
+
+	// Read the references back, as the .outputs file is, before .tx goes.
+	stored, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Inputs.String())
+	if aErr != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the input references back; .tx kept", txHash.String(), aErr)
+	}
+
+	if !sameInputReferences(stored.Bins[fields.Inputs.String()], references) {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] the record holds other input references than .tx; .tx kept", txHash.String())
 	}
 
 	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {
@@ -304,9 +319,28 @@ func outputsFileReadable(wrapper *utxopersister.UTXOWrapper, bound uint64) bool 
 	return true
 }
 
+// sameInputReferences reports whether value, an inputs bin read from the record, holds exactly want.
+func sameInputReferences(value interface{}, want []interface{}) bool {
+	got, ok := value.([]interface{})
+	if !ok || len(got) != len(want) {
+		return false
+	}
+
+	for i := range got {
+		gotRef, _ := got[i].([]byte)
+		wantRef, _ := want[i].([]byte)
+
+		if !bytes.Equal(gotRef, wantRef) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // trimExternalSkip reports why a record is not trimmed, if it is not: it must be external, mined
-// on blocks all at or below highestCheckpoint, not conflicting and not mid-create.
-func trimExternalSkip(bins aerospike.BinMap, highestCheckpoint uint32) (TrimExternalOutcome, bool) {
+// on blocks all at or below the highest of provenCheckpoints, not conflicting and not mid-create.
+func trimExternalSkip(bins aerospike.BinMap, provenCheckpoints []chaincfg.Checkpoint) (TrimExternalOutcome, bool) {
 	if external, _ := bins[fields.External.String()].(bool); !external {
 		return TrimExternalNotExternal, true
 	}
@@ -325,7 +359,7 @@ func trimExternalSkip(bins aerospike.BinMap, highestCheckpoint uint32) (TrimExte
 	}
 
 	for _, h := range heights {
-		if highestCheckpoint == 0 || h > highestCheckpoint {
+		if !model.BelowCheckpoint(provenCheckpoints, h) {
 			return TrimExternalAboveCheckpoint, true
 		}
 	}

@@ -136,6 +136,10 @@ type BatchStoreItem struct {
 	// Locked indicates if this transaction is locked for spending
 	locked bool
 
+	// checkpointProven is utxo.CreateOptions.CheckpointProven: the caller proved the block is on
+	// the checkpointed chain, so a large transaction may be stored trimmed.
+	checkpointProven bool
+
 	// lanes is the record's lane positions (util/lane), written to the master record, or nil for
 	// none, which writes no lane bin. It is a pointer, in the word the bare position took, so the
 	// item stays the size it was and a create with lane positions off allocates nothing for it;
@@ -267,18 +271,19 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 	}
 
 	item := &BatchStoreItem{
-		txHash:       txHash,
-		isCoinbase:   isCoinbase,
-		tx:           tx,
-		blockHeight:  blockHeight,
-		lockTime:     tx.LockTime,
-		blockIDs:     blockIds,
-		blockHeights: blockHeights,
-		subtreeIdxs:  subtreeIdxs,
-		conflicting:  createOptions.Conflicting,
-		locked:       createOptions.Locked,
-		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions),
-		group:        group,
+		txHash:           txHash,
+		isCoinbase:       isCoinbase,
+		tx:               tx,
+		blockHeight:      blockHeight,
+		lockTime:         tx.LockTime,
+		blockIDs:         blockIds,
+		blockHeights:     blockHeights,
+		subtreeIdxs:      subtreeIdxs,
+		conflicting:      createOptions.Conflicting,
+		locked:           createOptions.Locked,
+		checkpointProven: createOptions.CheckpointProven,
+		lanes:            newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions),
+		group:            group,
 	}
 
 	// Guard the enqueue: Store.Close closes the store batcher first, so a Create

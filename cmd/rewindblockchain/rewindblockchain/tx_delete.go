@@ -108,6 +108,10 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return false, errors.NewProcessingError("tx %s: Get returned nil Tx — cannot unspend inputs", txHash.String())
 	}
 
+	if err = utxo.RequireRecordedInputs(meta.Tx, txHash); err != nil {
+		return false, err
+	}
+
 	if err = e.utxoStore.PreviousOutputsDecorate(ctx, meta.Tx); err != nil {
 		return false, errors.NewStorageError("PreviousOutputsDecorate %s", txHash.String(), err)
 	}

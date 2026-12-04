@@ -16,16 +16,20 @@ import (
 	"syscall"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 )
 
 const trimExternalTxsLongHelp = `Converts the full transaction files (.tx) in the Aerospike UTXO store's external blob store
 into outputs-only files (.outputs), for transactions mined at or below the highest hardcoded
-checkpoint. It is the backfill for utxostore_trimExternalBelowCheckpoint, which only affects new
+checkpoint that the node's stored best chain holds with its pinned hash. A block above that
+checkpoint can still be reorged out, so its transactions keep .tx. It is the backfill for utxostore_trimExternalBelowCheckpoint, which only affects new
 creates. On mainnet most of a .tx file is OP_FALSE OP_RETURN data that no spend reads.
 
 For each file the command reads the transaction's record and skips it unless the record is
@@ -73,7 +77,50 @@ type externalTxFile struct {
 
 // externalTxTrimmer is the store call the command makes for each file.
 type externalTxTrimmer interface {
-	TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (aerospike.TrimExternalOutcome, error)
+	TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, provenCheckpoints []chaincfg.Checkpoint, dryRun bool) (aerospike.TrimExternalOutcome, error)
+}
+
+// checkpointChain is what the command reads of the blockchain store to find the checkpoints on
+// the stored best chain.
+type checkpointChain interface {
+	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
+	GetHashOfAncestorBlock(ctx context.Context, blockHash *chainhash.Hash, depth int) (*chainhash.Hash, error)
+}
+
+// openCheckpointChain opens the node's blockchain store; a test stands in for it.
+var openCheckpointChain = func(logger ulogger.Logger, tSettings *settings.Settings) (checkpointChain, error) {
+	return blockchainstore.NewStore(logger, tSettings.BlockChain.StoreURL, tSettings)
+}
+
+// provenCheckpoints returns the hardcoded checkpoints up to the highest one whose height the stored
+// best chain has reached with the pinned hash. A block above the last of them can still be reorged
+// out, so the command leaves its transactions as .tx. It checks from the highest checkpoint down
+// and stops at the first match, so the ancestor walk is short on a node near its tip.
+func provenCheckpoints(ctx context.Context, chain checkpointChain, checkpoints []chaincfg.Checkpoint) ([]chaincfg.Checkpoint, error) {
+	best, bestMeta, err := chain.GetBestBlockHeader(ctx)
+	if err != nil {
+		return nil, errors.NewStorageError("could not read the best block from the blockchain store", err)
+	}
+
+	byHeight := append([]chaincfg.Checkpoint(nil), checkpoints...)
+	sort.Slice(byHeight, func(i, j int) bool { return byHeight[i].Height > byHeight[j].Height })
+
+	for i, checkpoint := range byHeight {
+		if checkpoint.Hash == nil || checkpoint.Height <= 0 || uint32(checkpoint.Height) > bestMeta.Height {
+			continue
+		}
+
+		ancestor, err := chain.GetHashOfAncestorBlock(ctx, best.Hash(), int(bestMeta.Height-uint32(checkpoint.Height)))
+		if err != nil {
+			return nil, errors.NewStorageError("could not read the best chain's block at checkpoint height %d", checkpoint.Height, err)
+		}
+
+		if ancestor != nil && ancestor.IsEqual(checkpoint.Hash) {
+			return byHeight[i:], nil
+		}
+	}
+
+	return nil, nil
 }
 
 // openExternalTxTrimmer opens the store the command converts through; a test stands in for it.
@@ -104,12 +151,28 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 
 		_, _ = fmt.Fprintf(out, "found %d .tx files in %s\n", len(files), dir)
 
+		chain, err := openCheckpointChain(logger, tSettings)
+		if err != nil {
+			return errors.NewStorageError("could not open the blockchain store", err)
+		}
+
+		proven, err := provenCheckpoints(ctx, chain, tSettings.ChainCfgParams.Checkpoints)
+		if err != nil {
+			return err
+		}
+
+		if len(proven) == 0 {
+			return errors.NewProcessingError("the stored best chain holds none of the hardcoded checkpoints yet, so no record can be trimmed")
+		}
+
+		_, _ = fmt.Fprintf(out, "converting records mined at or below height %d, the highest checkpoint on the stored best chain\n", model.HighestCheckpointHeight(proven))
+
 		store, err := openExternalTxTrimmer(ctx, logger, tSettings, storeURL)
 		if err != nil {
 			return errors.NewStorageError("could not open the aerospike utxo store", err)
 		}
 
-		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, out)
+		return trimExternalTxs(ctx, store, files, proven, *f.dryRun, *f.limit, *f.workers, out)
 	}
 }
 
@@ -151,7 +214,13 @@ func externalStoreDir(storeURL *url.URL) (string, error) {
 func listExternalTxFiles(dir string) ([]externalTxFile, error) {
 	var files []externalTxFile
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+	// WalkDir does not follow a symlinked root, and a store moved to a bigger disk is often one.
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, errors.NewStorageError("could not resolve %s", dir, err)
+	}
+
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -185,7 +254,7 @@ func listExternalTxFiles(dir string) ([]externalTxFile, error) {
 
 // trimExternalTxs runs TrimExternalTx over files with the given number of workers, prints a line
 // per error and a summary, and fails if any file failed.
-func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, dryRun bool, limit, workers int, out io.Writer) error {
+func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, proven []chaincfg.Checkpoint, dryRun bool, limit, workers int, out io.Writer) error {
 	if limit > 0 && limit < len(files) {
 		files = files[:limit]
 	}
@@ -202,7 +271,7 @@ func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []ext
 			defer wg.Done()
 
 			for file := range jobs {
-				outcome, err := trimmer.TrimExternalTx(ctx, &file.hash, dryRun)
+				outcome, err := trimmer.TrimExternalTx(ctx, &file.hash, proven, dryRun)
 				run.record(file, outcome, err)
 			}
 		}()

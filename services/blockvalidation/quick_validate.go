@@ -3087,6 +3087,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			utxo.WithSubtreeIdxs(subtreeIdxs),
 			utxo.WithTXIDs(txids),
 			utxo.WithBelowCheckpoint(),
+			utxo.WithCheckpointProven(),
 			utxo.WithLocked(lockUTXOs),
 			utxo.WithIgnoreLocked(true),
 			utxo.WithSkipExtendedInputs(outpointOnly),
