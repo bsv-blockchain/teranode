@@ -456,16 +456,16 @@ func TestBlobDeletionSafetyWindowBoundary(t *testing.T) {
 	t.Log("Correctly deleted blob after safety window satisfied")
 }
 
-// A deletion whose file is not on disk yet stays queued: a plain write schedules its deletion
-// before it writes the body, so a pass can run in between. Each pass tries it once; it is deleted
-// when the file appears, and dropped only after maxRetries passes without it.
+// A deletion whose file is not on disk yet stays queued, untouched: a plain write schedules its
+// deletion before it writes the body, so a pass can run in between. The next pass tries it again
+// and deletes the file once it has appeared.
 func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 	tests := []struct {
 		name          string
 		appearsBefore int // the pass before which the file is written; 0 means never
 	}{
 		{"file published after the first pass is deleted by the second", 2},
-		{"file that never appears is dropped after maxRetries passes", 0},
+		{"file that has not appeared stays queued", 0},
 	}
 
 	for _, tc := range tests {
@@ -491,9 +491,9 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			maxRetries := server.settings.Pruner.BlobDeletionMaxRetries
+			const passes = 3
 
-			for pass := 1; pass <= maxRetries; pass++ {
+			for pass := 1; pass <= passes; pass++ {
 				if pass == tc.appearsBefore {
 					require.NoError(t, fileStore.Set(ctx, key, fileformat.FileTypeTesting, []byte("published late"), bloboptions.WithDeleteAt(0)))
 				}
@@ -518,18 +518,56 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 				}
 
 				require.Zero(t, event.successCount, "pass %d: a missing file is not a success", pass)
-
-				if pass < maxRetries {
-					require.Len(t, pending, 1, "pass %d keeps the deletion", pass)
-					require.Equal(t, pass, pending[0].RetryCount, "one attempt per pass, not the whole budget in one")
-				} else {
-					require.Empty(t, pending, "dropped after %d passes without the file", maxRetries)
-				}
+				require.Len(t, pending, 1, "pass %d keeps the deletion", pass)
+				require.Zero(t, pending[0].RetryCount, "a missing file is not a failed attempt")
 			}
 
 			require.Zero(t, tc.appearsBefore, "the file appeared but was never deleted")
 		})
 	}
+}
+
+// A batch's worth of deletions whose files are missing must not stop the pass before the
+// deletions queued behind them.
+func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
+	ctx := context.Background()
+
+	fileStore, err := blob.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "file", Path: filepath.Join(t.TempDir(), "blobs")})
+	require.NoError(t, err)
+
+	server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+		storetypes.SUBTREESTORE: fileStore,
+	})
+	server.settings.Pruner.BlobDeletionBatchSize = 2
+
+	for i := byte(0); i < 2; i++ {
+		_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+			BlobKey: []byte{'m', i}, FileType: string(fileformat.FileTypeTesting), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 5,
+		})
+		require.NoError(t, err)
+	}
+
+	present := []byte("present")
+	require.NoError(t, fileStore.Set(ctx, present, fileformat.FileTypeTesting, []byte("body")))
+
+	_, err = sqlStore.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{
+		BlobKey: present, FileType: string(fileformat.FileTypeTesting), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 6,
+	})
+	require.NoError(t, err)
+
+	server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+
+	event, err := observer.waitFor(5 * time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), event.successCount, "the file behind the missing ones is deleted in the same pass")
+
+	exists, err := fileStore.Exists(ctx, present, fileformat.FileTypeTesting)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	pending, err := sqlStore.GetPendingBlobDeletions(ctx, 10, 10)
+	require.NoError(t, err)
+	require.Len(t, pending, 2, "the missing files' deletions stay queued")
 }
 
 // blobDeletionServiceClient hands the pruner's two batch calls to a real blockchain service
