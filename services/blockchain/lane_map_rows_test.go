@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -165,7 +166,61 @@ func laneRowsClient(t *testing.T, tc *testContext, srv blockchain_api.Blockchain
 
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: tc.logger}
+	return &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: tc.logger, settings: tc.server.settings}
+}
+
+// laneRowsFlakyServer fails its first failures GetLaneMapRowsInParts calls with Unavailable, as a
+// service restarting does, then serves them.
+type laneRowsFlakyServer struct {
+	*Blockchain
+	failures int
+	calls    int
+}
+
+func (s *laneRowsFlakyServer) GetLaneMapRowsInParts(req *blockchain_api.GetLaneMapRowsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsResponse]) error {
+	s.calls++
+	if s.calls <= s.failures {
+		return status.Error(codes.Unavailable, "restarting")
+	}
+
+	return s.Blockchain.GetLaneMapRowsInParts(req, stream)
+}
+
+// A read retries the parts stream on a transient error, as the connection retries a one-message
+// call, and gives up after grpc_max_retries attempts.
+func TestLaneMapRowsRetriesTheStreamOnATransientError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		calls    int
+		err      bool
+	}{
+		{"one failure, then the rows", 1, 2, false},
+		{"failing every attempt", 10, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup(t)
+			s.server.settings.GRPCMaxRetries = 3
+			s.server.settings.GRPCRetryBackoff = time.Millisecond
+
+			ctx := context.Background()
+			_, blockID := storedLaneRowsBlock(t, s)
+			rows := largeLaneRows(t, 1)
+			require.NoError(t, s.server.store.InsertLaneMapRows(ctx, blockID, rows))
+
+			srv := &laneRowsFlakyServer{Blockchain: s.server, failures: tc.failures}
+			got, err := laneRowsClient(t, s, srv, 1<<20).LaneMapRows(ctx, blockID)
+			require.Equal(t, tc.calls, srv.calls)
+
+			if tc.err {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, rows, got)
+		})
+	}
 }
 
 // laneRowsOldServer is a blockchain service from before the parts streams: it answers the
