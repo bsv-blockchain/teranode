@@ -23,10 +23,11 @@ import (
 // in a part. A variable so a test can make it small.
 var laneMapRowsPartBytes = 256 << 20
 
-// laneMapRowsStreamMaxBytes bounds the encoded parts one InsertLaneMapRowsInParts stream may send,
-// counted as they arrive, so one stream cannot make the service hold more than this before it
-// refuses it. 4 GiB is more than twice the design's widest block. A variable so a test can make it
-// small.
+// laneMapRowsStreamMaxBytes bounds the total encoded size of the parts one InsertLaneMapRowsInParts
+// stream may send, counted as each part arrives. The service holds the decoded rows, which take more
+// memory than their encoding, and gRPC decodes a part in full before it is counted, so what a stream
+// holds when it is refused can pass this by one part and the decoding overhead. 4 GiB is more than
+// twice the design's widest block. A variable so a test can make it small.
 var laneMapRowsStreamMaxBytes uint64 = 4 << 30
 
 // laneMapRowsStreamMaxRows bounds the row count one InsertLaneMapRowsInParts stream may give, so the

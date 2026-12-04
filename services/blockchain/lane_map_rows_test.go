@@ -575,5 +575,23 @@ func TestLaneMapRowsPartFitsOneMessage(t *testing.T) {
 
 	largestRow := proto.Size(&blockchain_api.LaneMapRow{Lane: 255, First: lane.MaxPosition, Last: lane.MaxPosition, FirstHole: lane.MaxPosition, Tag: 255, HoleData: make([]byte, lane.MaxRowHoleDataBytes)})
 
+	require.Equal(t, 256<<20, laneMapRowsPartBytes)
 	require.Less(t, max(laneMapRowsPartBytes, largestRow)+1<<10, grpcMessageLimit)
+}
+
+// A stream that gives exactly the most rows a stream may give is taken whole.
+func TestReceiveLaneMapRowsPartsTakesTheMostRows(t *testing.T) {
+	hash := chainhash.HashH([]byte("block"))
+
+	rows := make([]*blockchain_api.LaneMapRow, laneMapRowsStreamMaxRows)
+	for i := range rows {
+		rows[i] = &blockchain_api.LaneMapRow{}
+	}
+
+	stream := &lanePartsStream{parts: []*blockchain_api.InsertLaneMapRowsPart{{BlockHash: hash[:], RowCount: laneMapRowsStreamMaxRows, Rows: rows}}, end: io.EOF}
+
+	got, gotRows, err := receiveLaneMapRowsParts(stream)
+	require.NoError(t, err)
+	require.Equal(t, hash, *got)
+	require.Len(t, gotRows, laneMapRowsStreamMaxRows)
 }
