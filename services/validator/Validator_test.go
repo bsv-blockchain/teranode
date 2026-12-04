@@ -3123,18 +3123,24 @@ func TestStrictLaneRefusalNeverHidesAVerdict(t *testing.T) {
 		})
 	}
 
-	// With no verdict the refusal is returned, counted once however many parents lack a position.
-	for _, prefetched := range []bool{false, true} {
-		t.Run(fmt.Sprintf("no verdict, prefetched %t", prefetched), func(t *testing.T) {
+	// With no verdict the refusal is returned, counted once however many parents lack a position,
+	// including when every parent was prefetched and the store is not read at all.
+	for _, c := range []struct {
+		name       string
+		prefetched map[chainhash.Hash]*meta.Data
+		parents    []chainhash.Hash
+		vouts      []uint32
+	}{
+		{"store answers", nil, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1}},
+		{"one parent prefetched", map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1}},
+		{"every parent prefetched", map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}, []chainhash.Hash{refused.parent, refused.parent}, []uint32{0, 1}},
+	} {
+		t.Run("no verdict, "+c.name, func(t *testing.T) {
 			v := laneShadowValidator(t, store)
 			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
-			opts := &Options{}
-			if prefetched {
-				opts.PrefetchedParents = map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}
-			}
-
-			tx := parentOutputsChild(t, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1})
+			opts := &Options{PrefetchedParents: c.prefetched}
+			tx := parentOutputsChild(t, c.parents, c.vouts)
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)

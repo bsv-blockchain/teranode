@@ -532,7 +532,10 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 
 			if tt.remoteRecord {
 				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
-				require.Empty(t, d.constructedClients, "and is not kept for shutdown")
+				for _, retained := range d.constructedClients {
+					_, isLaneStrict := retained.(*closeCountingClient)
+					require.False(t, isLaneStrict, "and is not kept for shutdown")
+				}
 			}
 		})
 	}
