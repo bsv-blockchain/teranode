@@ -8599,6 +8599,12 @@ The primary language used for implementing the service's logic.</p>
 <td><code>SetBlockHeight</code>, <code>Delete</code>, <code>Unspend</code>, <code>RemoveBlockIDs</code>, <code>RemoveFromConflictingChildren</code></td>
 <td>Rewinds a node's chain state to an earlier block height for recovery/operational purposes: unwinds block-height/state, deletes transactions that no longer exist at the target height, un-spends UTXOs consumed by rewound transactions, and trims block-ID/conflicting-children bookkeeping that referenced rewound blocks.</td>
 </tr>
+<tr>
+<td><strong><code>teranode-cli clear-stuck-flags</code></strong></td>
+<td><code>cmd/teranodecli/teranodecli/stuck_flags.go</code>, <code>stores/utxo/stuck_flags.go</code></td>
+<td>The <code>locked</code> and <code>creating</code> flags only, through each store's <code>ClearStuckFlags</code> (on the SQL store, its unlock, which also recomputes the delete-at height)</td>
+<td>Clears the flags a failed create or unlock left on a transaction mined on the main chain, for one transaction or every transaction of a block. It never finishes a create.</td>
+</tr>
 </tbody>
 </table>
 <p><strong>Note on <code>teranodecli loadunminedbench</code>:</strong> <code>cmd/teranodecli/teranodecli/loadunminedbench.go</code> also calls <code>SpendAndCreate</code>, but it is a benchmarking subcommand that by default spins up its own ephemeral Aerospike TestContainer; it only writes to a real, shared UTXO store if explicitly pointed at one via its <code>-aerospike-url</code> flag. It is listed here for completeness but is not part of the normal production write path.</p>

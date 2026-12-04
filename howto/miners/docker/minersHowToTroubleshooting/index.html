@@ -1988,6 +1988,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#a-spend-is-refused-tx_locked-or-tx_creating" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A Spend Is Refused TX_LOCKED or TX_CREATING
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#grafana-shows-no-data" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6964,6 +6975,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#a-spend-is-refused-tx_locked-or-tx_creating" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A Spend Is Refused TX_LOCKED or TX_CREATING
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#grafana-shows-no-data" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7237,17 +7259,36 @@ UTXO store. If Aerospike reports device-full or stop-writes errors:</p>
 <li>For larger mainnet capacity, plan a custom Aerospike layout outside the basic
   quickstart defaults.</li>
 </ul>
+<h2 id="a-spend-is-refused-tx_locked-or-tx_creating">A Spend Is Refused TX_LOCKED or TX_CREATING<a class="headerlink" href="#a-spend-is-refused-tx_locked-or-tx_creating" title="Permanent link">&para;</a></h2>
+<p>A transaction mined on the main chain whose outputs are refused with
+<code>TX_CREATING</code> (error 41) or <code>TX_LOCKED</code> (error 37) has a flag its create or its
+unlock failed to clear. Check, then clear it:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--tx<span class="w"> </span>&lt;txid&gt;<span class="w"> </span>--check-only
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--tx<span class="w"> </span>&lt;txid&gt;
+</span></code></pre></div>
+<p>Use <code>--block &lt;hash&gt;</code> for every transaction of a block. At
+<code>utxostore_laneMigration</code> <code>off</code> and <code>shadow</code>, a refusal of <code>not_mined</code> is correct: an
+unmined transaction keeps its flags. See
+"Clear Stuck Flags" in the developer's CLI guide for the other reasons. At
+<code>utxostore_laneMigration</code> <code>shadow</code>, the node checks the parent of a refused
+spend itself. A check that finds a flag the command would clear counts
+<code>outcome="would_clear"</code> in <code>teranode_utxo_stuck_flags_total</code>. A check can
+also fail or stop at its deadline, and the validator skips one
+(<code>outcome="skipped"</code>) when the same parent is being checked or was checked in
+the last 30 seconds. A check that panics is counted in
+<code>teranode_utxo_stuck_flag_check_panics_total</code> and logged at Error level with its
+stack.</p>
 <h2 id="grafana-shows-no-data">Grafana Shows No Data<a class="headerlink" href="#grafana-shows-no-data" title="Permanent link">&para;</a></h2>
 <p>Prometheus needs time to scrape initial metrics. If dashboards remain empty:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>ps<span class="w"> </span>prometheus
-</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>./logs.sh<span class="w"> </span>prometheus
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>ps<span class="w"> </span>prometheus
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>./logs.sh<span class="w"> </span>prometheus
 </span></code></pre></div>
 <p>Open Prometheus locally at <a href="http://localhost:9090">http://localhost:9090</a> and check target health.</p>
 <h2 id="reset-bad-local-state">Reset Bad Local State<a class="headerlink" href="#reset-bad-local-state" title="Permanent link">&para;</a></h2>
 <p>If containers are healthy but local data is inconsistent, reset Docker volumes:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>./stop.sh
-</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>./clean.sh<span class="w"> </span>--data-only
-</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a>./start.sh
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>./stop.sh
+</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>./clean.sh<span class="w"> </span>--data-only
+</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>./start.sh
 </span></code></pre></div>
 <p>For seeded recovery, run <code>./seed.sh</code> before <code>./start.sh</code>. See
 <a href="../minersHowToSyncTheNode/">Sync Docker Teranode</a>.</p>
