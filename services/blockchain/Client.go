@@ -543,25 +543,25 @@ func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, er
 	return resp.GetAlreadyClosed(), nil
 }
 
-// LaneMapRows returns one block's lane map rows. It reads them as parts on a stream, so a block's
-// rows can pass the message size limit, and from a blockchain service that has no such stream yet
-// (an older release) in one message, as before.
+// LaneMapRows returns one block's lane map rows. It reads them in one message, as before, where the
+// connection's retries on a transient error apply. Only when the rows pass the message size limit
+// (ResourceExhausted) does it read them again as parts on a stream, which has no such retries.
 func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	protoRows, err := c.laneMapRowsInParts(ctx, blockID)
-	if status.Code(err) == codes.Unimplemented {
-		resp, unaryErr := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
-		if unaryErr != nil {
-			return nil, errors.UnwrapGRPC(unaryErr)
+	resp, err := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	if status.Code(err) == codes.ResourceExhausted {
+		protoRows, streamErr := c.laneMapRowsInParts(ctx, blockID)
+		if streamErr != nil {
+			return nil, errors.UnwrapGRPC(streamErr)
 		}
 
-		protoRows, err = resp.GetRows(), nil
+		return laneMapRowsFromProto(protoRows)
 	}
 
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)
 	}
 
-	return laneMapRowsFromProto(protoRows)
+	return laneMapRowsFromProto(resp.GetRows())
 }
 
 // laneMapRowsInParts reads one block's lane map rows from a GetLaneMapRowsInParts stream. Its
