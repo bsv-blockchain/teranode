@@ -77,7 +77,19 @@ func (s *File) sweepStaleTempFiles(cutoff time.Time) (files int, bytes int64) {
 		}
 
 		info, err := entry.Info()
-		if err != nil || !info.ModTime().Before(cutoff) {
+		if err != nil {
+			// Gone since the directory was read: nothing to do. Anything else is reported below.
+			if !os.IsNotExist(err) {
+				walkErrors++
+				if firstWalkErr == nil {
+					firstWalkErr = err
+				}
+			}
+
+			return nil
+		}
+
+		if !info.ModTime().Before(cutoff) {
 			return nil
 		}
 

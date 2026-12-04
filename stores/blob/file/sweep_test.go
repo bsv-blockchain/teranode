@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The sweep at open removes only the temp files of interrupted writes, and only once they are old
-// enough that no live write in another process sharing the directory can own them.
+// The sweep at open removes only the temp files of interrupted writes, and only once they are an
+// hour old, which makes it unlikely that a live write in another process sharing the directory owns them.
 func TestSweepStaleTempFiles(t *testing.T) {
 	old := time.Now().Add(-2 * staleTempAge)
 	fresh := time.Now().Add(-time.Minute)
