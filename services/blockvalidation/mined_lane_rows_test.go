@@ -329,6 +329,28 @@ func blockMined(t *testing.T, f quickLaneCommitFixture) bool {
 
 // withSubtreeFiles gives f's block the subtrees of its layout, written to a subtree store as the
 // validation that first saw them writes them.
+// cachedWithSubtrees puts f's block, as stored and with its subtrees loaded, in the cache of blocks
+// validation just finished, and returns it.
+func cachedWithSubtrees(t *testing.T, f quickLaneCommitFixture) *model.Block {
+	t.Helper()
+
+	block, err := f.client.GetBlock(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	_, err = block.GetSubtrees(context.Background(), ulogger.TestLogger{}, f.bv.subtreeStore, 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, block.SubtreeSlices)
+	require.NotNil(t, block.SubtreeSlices[0])
+
+	if f.bv.lastValidatedBlocks == nil {
+		f.bv.lastValidatedBlocks = expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute)
+	}
+
+	f.bv.lastValidatedBlocks.Set(*block.Hash(), block)
+
+	return block
+}
+
 func withSubtreeFiles(t *testing.T, f quickLaneCommitFixture) {
 	t.Helper()
 
@@ -951,6 +973,8 @@ func merkleRootOf(hashes []chainhash.Hash) *chainhash.Hash {
 type strictGateStores struct {
 	inserts, bitmapsWrites, positionReads atomic.Int64
 	blockReads                            chan struct{}
+	// unread, when set, makes the mined write's route unable to say any member's position.
+	unread atomic.Bool
 }
 
 type strictGateChain struct {
@@ -993,6 +1017,25 @@ type strictGateUtxoStore struct {
 func (u strictGateUtxoStore) Unwrap() utxo.Store { return u.Store }
 
 func (u strictGateUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(u.Store) }
+
+func (u strictGateUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	if !u.s.unread.Load() || info.LanePositions == nil {
+		return u.Store.SetMinedMulti(ctx, hashes, info)
+	}
+
+	batch := info.LanePositions.Batch(utxo.MinedLaneRouteUtxoset)
+	info.LanePositions = nil
+
+	blockIDs, err := u.Store.SetMinedMulti(ctx, hashes, info)
+
+	for range hashes {
+		batch.Unanswered()
+	}
+
+	batch.Flush()
+
+	return blockIDs, err
+}
 
 func (u strictGateUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
 	if slices.Contains(fieldNames, fields.LanePosition) {
@@ -1113,6 +1156,18 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		}},
 	}
 
+	cases = append(cases, struct {
+		name   string
+		reason string
+		n      float64
+		fault  func(t *testing.T, g gate) func(t *testing.T)
+	}{"a member whose position the mined write could not say", lane.StrictReasonMembershipUnread, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		store(t, g)
+		g.stores.unread.Store(true)
+
+		return func(t *testing.T) { g.stores.unread.Store(false) }
+	}})
+
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newQuickLaneCommitFixture(t, "STRICT_GATE_"+c.name)
@@ -1136,7 +1191,11 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
 			stores.bitmapsWrites.Store(0)
 
+			// The block validation just cached, its subtrees loaded: the step takes it from the cache.
+			cached := cachedWithSubtrees(t, f)
+
 			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
 
 			if c.reason == "" {
 				require.NoError(t, err)

@@ -2019,6 +2019,11 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 
 	if members != nil {
 		if laneFiles, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			// A block refused at strict lane input is tried again, loading its subtrees each time.
+			if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+				u.logger.Warnf("[setTxMined][%s] failed closing subtrees after the lane bitmaps read failed: %v", blockHash.String(), releaseErr)
+			}
+
 			return err
 		}
 

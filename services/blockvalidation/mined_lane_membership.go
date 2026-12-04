@@ -82,6 +82,8 @@ type membershipResult struct {
 	// partial is set when a member's route could not say its position, so over-claims were not
 	// judged.
 	partial bool
+	// unread is how many members a route answered for without a position it could say.
+	unread uint64
 }
 
 // outcome is the block's outcome label.
@@ -172,6 +174,8 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 	default:
 		overRoute = "mixed"
 	}
+
+	res.unread = unanswered
 
 	// A member no route answered for has no record, as quick validation's skipped data-only
 	// transactions; with no route answering at all, the store does not report positions, so the
