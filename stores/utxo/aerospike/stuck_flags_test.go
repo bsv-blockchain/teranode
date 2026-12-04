@@ -2,6 +2,8 @@ package aerospike
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -614,10 +616,18 @@ func TestClearStuckFlags(t *testing.T) {
 				setFlag(t, f, 1, fields.Locked.String(), true)
 				f.store.externalStore = failingExistsBlobStore{Store: f.store.externalStore}
 
+				logs := &warnCapture{}
+				logger := f.store.logger
+				f.store.logger = logs
+				t.Cleanup(func() { f.store.logger = logger })
+
 				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
 				require.Empty(t, res.Refusal)
 				require.Equal(t, []uint32{1}, indexes(res.Cleared))
 				require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData)
+				require.True(t, slices.ContainsFunc(logs.Lines(), func(line string) bool {
+					return strings.Contains(line, "raw data diagnostic failed")
+				}), "the failed probe is logged")
 				require.NoError(t, spend(t, f, 5, false))
 			},
 		},
