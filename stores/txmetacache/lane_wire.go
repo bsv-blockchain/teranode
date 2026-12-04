@@ -111,7 +111,7 @@ func LaneMetaContent(content []byte) ([]byte, error) {
 	return legacy, nil
 }
 
-// StrictLaneMetaContent is LaneMetaContent with the checks of meta.CheckLaneMetaBytes, that no
+// StrictLaneMetaContent is LaneMetaContent with the checks of meta.StrictLaneMetaBytesView, that no
 // parent is listed twice, in one walk of the entry. Legacy relay decodes a lane entry with it under
 // strict lane input.
 func StrictLaneMetaContent(content []byte) ([]byte, error) {
