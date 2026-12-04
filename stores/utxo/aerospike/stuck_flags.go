@@ -21,8 +21,9 @@ import (
 // A multi-record transaction has a master record (index 0) and pages (1 to totalExtraRecs). A spend
 // checks the flags of the record it addresses, so a page can refuse a spend while its master does
 // not. The clear writes each flagged record on its own, pages first and the master last, as
-// clearCreatingFlag does, and each write expects the generation the decision was read at, so a lock
-// written after the read makes the write fail and the check run again rather than undo it.
+// clearCreatingFlag does, and each write expects the generation the decision was read at: a flagged
+// record changed since that read fails its write, and the check runs again. A record read clean is
+// not written. The master's write also checks the bins judged (masterDecisionFence).
 //
 // A create of more than one record holds the transaction's creation lock record while it writes; a
 // single-record create takes none. The clear takes the same lock before it reads and judges and keeps
