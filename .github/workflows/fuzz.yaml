@@ -58,7 +58,10 @@ env:
 jobs:
   fuzz:
     name: ${{ matrix.target }}
-    runs-on: teranode-runner-8-core
+    # arm64: pure Go, no containers. On main (schedule, dispatch) the on-demand
+    # label, which only main's runs of this workflow can use; the PR smoke run
+    # gets the spot label.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     timeout-minutes: ${{ fromJSON(github.event.inputs.timeout_minutes || '45') }}
     strategy:
       # One target finding a crasher must not cancel the others — each is an
