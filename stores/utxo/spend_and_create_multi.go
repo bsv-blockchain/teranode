@@ -377,7 +377,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	// Under strict lane input every parent's lane position is read in one read before anything is
 	// written, so a transaction spending a parent without one, and its descendants in the list, are
 	// refused before the first wave creates their records.
-	refused, laneChecked, err := checkListParentLanes(ctx, s, list, txs)
+	refused, parentLanes, err := checkListParentLanes(ctx, s, list, txs)
 	if err != nil {
 		return results, err
 	}
@@ -388,6 +388,8 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	if err != nil {
 		return results, err
 	}
+
+	lanes.completeCopies(parentLanes)
 
 	all := make([]int, 0, len(txs))
 
@@ -402,15 +404,6 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		}
 	}
 
-	// The list has checked every parent, so no call reads them again.
-	checked := func(opts []CreateOption) []CreateOption {
-		if laneChecked {
-			return append(opts, withLaneParentsChecked())
-		}
-
-		return opts
-	}
-
 	notStarted := runDetachedWave(ctx, bound, widths.Create, all, func(callCtx context.Context, i int) {
 		var (
 			md     *meta.Data
@@ -419,9 +412,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		)
 
 		if len(parentsInList[i]) == 0 {
-			md, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked(lanes.options(i, items.option(i)))...)
+			md, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 		} else {
-			md, _, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked(lanes.options(i, items.option(i), createOnly))...)
+			md, _, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), createOnly)...)
 		}
 
 		lanes.created(i, err == nil)
@@ -507,9 +500,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		}
 
 		if position != lane.None {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked([]CreateOption{items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position)})...)
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))...)
 		} else {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, checked([]CreateOption{items.option(i), spendOnly, requireParentOutputs})...)
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, items.option(i), spendOnly, requireParentOutputs)...)
 		}
 
 		if err != nil {
@@ -661,6 +654,60 @@ func distinctParentCount(tx *bt.Tx) int {
 	}
 
 	return len(seen)
+}
+
+// completeCopies gives each transaction the list has no copy for one built from positions, the
+// list's read of its parents (checkListParentLanes), with the list's own positions for parents in
+// the list, when together they name a valid position for every parent. A call given a full copy
+// neither reads its parents again (checkParentLanes) nor needs its spends to answer them, which an
+// output on an Aerospike page record without its master's position cannot. With no read, nothing
+// changes.
+func (l *listLanes) completeCopies(positions map[chainhash.Hash]uint64) {
+	if l == nil || len(positions) == 0 {
+		return
+	}
+
+	for i, tx := range l.txs {
+		if l.copies[i] != nil || len(tx.Inputs) == 0 {
+			continue
+		}
+
+		inputLanes := make([]uint64, len(tx.Inputs))
+
+		for k, in := range tx.Inputs {
+			parent := *in.PreviousTxIDChainHash()
+
+			position, found := positions[parent]
+
+			for _, p := range l.list.ParentsInList[i] {
+				if l.list.TxIDs[p] == parent {
+					position, found = l.positions[p], true
+
+					break
+				}
+			}
+
+			if !found || !lane.Valid(position) {
+				inputLanes = nil
+
+				break
+			}
+
+			inputLanes[k] = position
+		}
+
+		l.copies[i] = ParentLanePositions(tx, inputLanes)
+	}
+}
+
+// copyOption returns opts with transaction i's copy of its parents' positions, if the list has one,
+// for a spend-only call: the copy shows the call its parents were checked.
+func (l *listLanes) copyOption(i int, opts ...CreateOption) []CreateOption {
+	if l == nil || l.copies[i] == nil {
+		return opts
+	}
+
+	return append(opts, WithParentLanePositions(l.copies[i]))
 }
 
 // options returns opts with transaction i's position and, for a chained child, its copy. Without

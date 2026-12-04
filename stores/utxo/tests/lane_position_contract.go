@@ -1305,8 +1305,12 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		utxoHash, err := util.UTXOHashFromOutput(root0.TxIDChainHash(), root0.Outputs[1], 1)
 		require.NoError(t, err)
 
+		// A rollback puts back the spends conflict processing recorded, so the restore is not refused.
 		restored := []*utxostore.Spend{{TxID: root0.TxIDChainHash(), Vout: 1, UTXOHash: utxoHash, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0)}}
-		requireLaneRefusal(t, db.RestoreConflictSpends(ctx, restored, 901))
+		require.NoError(t, db.RestoreConflictSpends(ctx, restored, 901))
+		requireSpentBy(t, db, root0, 1, child, 0)
+
+		require.NoError(t, db.Unspend(ctx, restored))
 		requireUnspent(t, db, root0, 1)
 	})
 
@@ -1321,5 +1325,27 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		require.NoError(t, err)
 		require.Len(t, spends, 1)
 		require.Equal(t, positioned, spends[0].ParentLanePosition)
+	})
+
+	// Last: it leaves root0's output 0 spent.
+	t.Run("conflict processing whose winner spends a parent without a position", func(t *testing.T) {
+		setStrict(false)
+
+		loser, winner := crashSpendTx(t, root0, 80_000), crashSpendTx(t, root0, 70_000)
+		_, _, err := db.SpendAndCreate(ctx, loser, 901, utxostore.WithLanePosition(lane.Pack(5, 61_010)))
+		require.NoError(t, err)
+		_, _, err = db.SpendAndCreate(ctx, winner, 901, utxostore.WithCreateOnly(), utxostore.WithConflicting(true), utxostore.WithLanePosition(lane.Pack(5, 61_011)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
+		// Refused before the loser is unspent, so the loser keeps the output and the winner stays
+		// conflicting.
+		for attempt := 0; attempt < 2; attempt++ {
+			_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxostore.NoAncestryGuard)
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
+			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
+		}
 	})
 }

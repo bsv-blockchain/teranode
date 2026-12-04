@@ -515,8 +515,10 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		}
 
 		// Under strict lane input a parent without a lane position is a fault, so the spend is
-		// refused like any other failed input, and its caller rolls the transaction back.
-		if strict && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
+		// refused like any other failed input, and its caller rolls the transaction back. A
+		// conflict resolution's own records (recorded) are not: utxo.ProcessConflicting refused
+		// its winners before unspending anything, and a rollback must put the owners back.
+		if strict && !p.recorded && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
 			sp := p.perItem[item][vin]
 			sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 		}
@@ -774,7 +776,7 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
 			}
 
-			if sp.Err == nil && s.laneStrict() && !validLanePosition(lanePosition) {
+			if sp.Err == nil && s.laneStrict() && !p.recorded && !validLanePosition(lanePosition) {
 				sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 			}
 

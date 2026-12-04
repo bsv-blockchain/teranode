@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -31,7 +32,7 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 	t.Run("an output on a page record without the master's position", func(t *testing.T) {
 		batch := tSettings.UtxoStore.UtxoBatchSize
-		parent := laneParent(t, 31, batch+2)
+		parent := laneParent(t, 31, batch+3)
 		_, err := store.Create(ctx, parent, 100)
 		require.NoError(t, err)
 
@@ -57,5 +58,30 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 		require.True(t, ok, "the child holds its copy of the parent's position")
 		require.Equal(t, []interface{}{int(lane.ToSigned(position))}, copied)
+
+		// The same in a below-checkpoint list, which reads the parents once for every call: a child
+		// of the list's parent and of the page record gets its copy from that read.
+		listChild := laneChild(t, parent, uint32(batch)) //nolint:gosec // a small test batch size
+		grandchild := laneChild(t, listChild, 0)
+		grandchild.Inputs = append(grandchild.Inputs, laneChild(t, parent, uint32(batch+2)).Inputs[0]) //nolint:gosec // a small test batch size
+
+		listPositions := []uint64{lane.Pack(6, 7_102), lane.Pack(6, 7_103)}
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(listPositions...))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{listChild, grandchild}, 101, utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.NoError(t, r.Err, "transaction %d", i)
+		}
+
+		listCopy, ok := recordBin(t, client, store, listChild, 0, fields.ParentLanePositions)
+		require.True(t, ok, "the list's child holds its copy")
+		require.Equal(t, []interface{}{int(lane.ToSigned(position))}, listCopy)
+
+		grandCopy, ok := recordBin(t, client, store, grandchild, 0, fields.ParentLanePositions)
+		require.True(t, ok, "a child of the list's own transaction and of the page record holds its copy")
+		require.Equal(t, []interface{}{int(lane.ToSigned(listPositions[0])), int(lane.ToSigned(position))}, grandCopy)
 	})
 }

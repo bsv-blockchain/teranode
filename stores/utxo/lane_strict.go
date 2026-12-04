@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -95,7 +96,7 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 	}
 
 	reader, ok := findIn[LanePositionReader](s)
-	if !ok || tx == nil || len(tx.Inputs) == 0 || options.laneParentsChecked {
+	if !ok || tx == nil || len(tx.Inputs) == 0 {
 		return nil, nil
 	}
 
@@ -122,17 +123,18 @@ func checkParentLanes(ctx context.Context, s any, tx *bt.Tx, options *CreateOpti
 // checkListParentLanes is checkParentLanes for a whole below-checkpoint list, in one read before the
 // list writes anything (writeCreateThenSpend): refused[i] is the refusal of transaction i, for a
 // parent without a lane position, or of a parent in the list that is refused, and nil otherwise.
-// checked is false, and refused nil, when lane input is not strict or the store does not read
+// positions is what the read found, from which the list gives each call its parents' positions
+// (listLanes.completeCopies). Both are nil when lane input is not strict or the store does not read
 // positions, so each call checks for itself as before.
-func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiList, txs []*bt.Tx) (refused []error, checked bool, err error) {
+func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiList, txs []*bt.Tx) (refused []error, positions map[chainhash.Hash]uint64, err error) {
 	strict, ok := findIn[LaneStrictStore](s)
 	if !ok || !strict.LaneStrict() {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 
 	reader, ok := findIn[LanePositionReader](s)
 	if !ok {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 
 	var parents []chainhash.Hash
@@ -148,9 +150,9 @@ func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiL
 		}
 	}
 
-	positions, err := reader.ReadLanePositions(ctx, parents)
+	positions, err = reader.ReadLanePositions(ctx, parents)
 	if err != nil {
-		return nil, false, errors.NewStorageError("[SpendAndCreateMulti] reading the lane positions of the list's parents", err)
+		return nil, nil, errors.NewStorageError("[SpendAndCreateMulti] reading the lane positions of the list's parents", err)
 	}
 
 	refused = make([]error, len(txs))
@@ -179,7 +181,86 @@ func checkListParentLanes(ctx context.Context, s any, list *SpendAndCreateMultiL
 		}
 	}
 
-	return refused, true, nil
+	return refused, positions, nil
+}
+
+// checkConflictLanes is the strict refusal of conflict processing (ProcessConflicting): under strict
+// lane input it refuses a winner's spend of a parent without a lane position before anything is
+// saved or unspent. The restore that follows, and a rollback's restore of the original owners, then
+// never meet a refusal halfway, which would leave an output with no owner. It reads the store that
+// is strict, not a cache in front of it.
+func checkConflictLanes(ctx context.Context, s Store, spends []*Spend) error {
+	strict, ok := findIn[LaneStrictStore](s)
+	if !ok || !strict.LaneStrict() || len(spends) == 0 {
+		return nil
+	}
+
+	store, ok := strict.(Store)
+	if !ok {
+		return nil
+	}
+
+	parents := make([]chainhash.Hash, 0, len(spends))
+	seen := make(map[chainhash.Hash]struct{}, len(spends))
+
+	for _, sp := range spends {
+		if sp == nil || sp.TxID == nil {
+			continue
+		}
+
+		if _, dup := seen[*sp.TxID]; !dup {
+			seen[*sp.TxID] = struct{}{}
+			parents = append(parents, *sp.TxID)
+		}
+	}
+
+	positions, err := ReadLanePositions(ctx, store, parents)
+	if err != nil {
+		return errors.NewStorageError("[ProcessConflicting] reading the lane positions of the winners' parents", err)
+	}
+
+	for _, sp := range spends {
+		if sp == nil || sp.TxID == nil {
+			continue
+		}
+
+		if position, found := positions[*sp.TxID]; found && !lane.Valid(position) {
+			return NewLaneParentMissingError(sp.TxID, sp.Vout)
+		}
+	}
+
+	return nil
+}
+
+// ReadLanePositions reads each transaction's own lane position through s.BatchDecorate: lane.None
+// for one that holds none. A transaction not found is left out. Any other failed read fails the call.
+func ReadLanePositions(ctx context.Context, s Store, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	items := make([]*UnresolvedMetaData, len(txids))
+	for i := range txids {
+		items[i] = &UnresolvedMetaData{Hash: txids[i], Idx: i}
+	}
+
+	if err := s.BatchDecorate(ctx, items, fields.LanePosition); err != nil {
+		return nil, err
+	}
+
+	positions := make(map[chainhash.Hash]uint64, len(txids))
+
+	for i, it := range items {
+		switch {
+		case it.Err == nil:
+			positions[txids[i]] = lane.None
+			if it.Data != nil {
+				positions[txids[i]] = it.Data.LanePosition
+			}
+		case errors.Is(it.Err, errors.ErrTxNotFound):
+			continue
+		default:
+			return nil, errors.NewStorageError("[ReadLanePositions] reading the lane position of %s", txids[i].String(), it.Err)
+		}
+	}
+
+	return positions, nil
 }
 
 // distinctParents is the distinct transactions tx's inputs spend from, in the order the inputs
