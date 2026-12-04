@@ -29,8 +29,13 @@ import (
 const trimExternalTxsLongHelp = `Converts the full transaction files (.tx) in the Aerospike UTXO store's external blob store
 into outputs-only files (.outputs), for transactions mined at or below the highest hardcoded
 checkpoint that the node's stored best chain holds with its pinned hash. A block above that
-checkpoint can still be reorged out, so its transactions keep .tx. It is the backfill for utxostore_trimExternalBelowCheckpoint, which only affects new
-creates. On mainnet most of a .tx file is OP_FALSE OP_RETURN data that no spend reads.
+checkpoint can still be reorged out, so its transactions keep .tx. It is the backfill for
+utxostore_trimExternalBelowCheckpoint, which only affects new creates. On mainnet most of a .tx
+file is OP_FALSE OP_RETURN data that no spend reads.
+
+The command opens the node's blockchain store (blockchain_store) to find that checkpoint, so it
+needs the blockchain store's settings as well as the UTXO store's. It stops with an error when the
+stored chain has not reached any of the hardcoded checkpoints yet.
 
 For each file the command reads the transaction's record and skips it unless the record is
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
