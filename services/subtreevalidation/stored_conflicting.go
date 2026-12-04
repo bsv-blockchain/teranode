@@ -163,10 +163,10 @@ func (u *Server) checkStoredTxsAtHeight(ctx context.Context, txHashes []chainhas
 
 	cleared := 0
 
-	var maturity []maturityCandidate
-
-	g, gCtx := errgroup.WithContext(ctx)
-	util.SafeSetLimit(u.logger, g, u.settings.SubtreeValidation.SpendBatcherSize*2)
+	var (
+		maturity     []maturityCandidate
+		heightChecks []heightCheck
+	)
 
 	for k, i := range stored {
 		if gone[k] {
@@ -176,47 +176,67 @@ func (u *Server) checkStoredTxsAtHeight(ctx context.Context, txHashes []chainhas
 			continue
 		}
 
-		if checks[k] == storedMaturity {
-			candidate := maturityCandidate{hash: txHashes[i]}
-			if txs != nil {
-				candidate.tx = txs[i]
-			}
-
-			maturity = append(maturity, candidate)
-
-			continue
-		}
-
-		// the record's current conflicting flag, read with the rest, decides, as on the
-		// cached path
-		check := checks[k]
-		if check == storedTake {
-			continue
-		}
-
 		var tx *bt.Tx
 		if txs != nil {
 			tx = txs[i]
 		}
 
-		txHash := txHashes[i]
-
-		g.Go(func() error {
-			return u.checkStoredTxAtHeight(gCtx, txHash, tx, blockHeight, check == storedFull, opts)
-		})
+		// the record's current conflicting flag, read with the rest, decides, as on the
+		// cached path
+		switch checks[k] {
+		case storedMaturity:
+			maturity = append(maturity, maturityCandidate{hash: txHashes[i], tx: tx})
+		case storedAtHeight, storedFull:
+			heightChecks = append(heightChecks, heightCheck{hash: txHashes[i], tx: tx, full: checks[k] == storedFull})
+		}
 	}
+
+	var maturityErr error
+
+	g, gCtx := errgroup.WithContext(ctx)
 
 	if len(maturity) > 0 {
 		g.Go(func() error {
-			return u.checkCoinbaseMaturity(gCtx, maturity, blockHeight)
+			maturityErr = u.checkCoinbaseMaturity(gCtx, maturity, blockHeight)
+			return nil
 		})
 	}
 
-	if err = g.Wait(); err != nil {
+	heightErrs, err := u.checkStoredAtHeight(ctx, heightChecks, blockHeight, opts)
+
+	_ = g.Wait()
+
+	if err != nil {
+		return 0, err
+	}
+
+	if err = firstVerdict(append(heightErrs, maturityErr)); err != nil {
 		return 0, err
 	}
 
 	return cleared, nil
+}
+
+// firstVerdict returns the first error of errs that is TX_INVALID, a verdict on the block,
+// otherwise the first error, so which one a caller gets does not depend on scheduling.
+func firstVerdict(errs []error) error {
+	var first error
+
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+
+		if errors.Is(err, errors.ErrTxInvalid) {
+			return err
+		}
+
+		if first == nil {
+			first = err
+		}
+	}
+
+	return first
 }
 
 // maturityCandidate is a stored tx whose coinbase parents checkCoinbaseMaturity checks; tx is
@@ -284,21 +304,8 @@ func (u *Server) checkCoinbaseMaturity(ctx context.Context, candidates []maturit
 		parentsOf[item.Idx] = inputParentHashes(item.Data.Tx)
 	}
 
-	unique := make(map[chainhash.Hash]*utxo.UnresolvedMetaData)
-
-	var parents []*utxo.UnresolvedMetaData
-
-	for _, hashes := range parentsOf {
-		for _, hash := range hashes {
-			if _, ok := unique[hash]; !ok {
-				item := &utxo.UnresolvedMetaData{Hash: hash}
-				unique[hash] = item
-				parents = append(parents, item)
-			}
-		}
-	}
-
-	if err := u.readRecords(ctx, parents, fields.IsCoinbase, fields.BlockHeights); err != nil {
+	unique, err := u.readParents(ctx, parentsOf)
+	if err != nil {
 		return err
 	}
 
@@ -319,16 +326,12 @@ func (u *Server) checkCoinbaseMaturity(ctx context.Context, candidates []maturit
 				continue
 			}
 
-			if !parent.Data.IsCoinbase {
-				continue
+			inputParent, err := inputParentOf(parent)
+			if err != nil {
+				return errors.NewProcessingError("[checkCoinbaseMaturity][%s] parent %s", c.hash.String(), hash.String(), err)
 			}
 
-			if len(parent.Data.BlockHeights) == 0 {
-				return errors.NewProcessingError("[checkCoinbaseMaturity][%s] coinbase parent %s has no block height", c.hash.String(), hash.String())
-			}
-
-			inputParent := validator.InputParent{IsCoinbase: true, Height: slices.Min(parent.Data.BlockHeights)}
-			if err := validator.ImmatureCoinbase(inputParent, blockHeight, u.settings); err != nil {
+			if err = validator.ImmatureCoinbase(inputParent, blockHeight, u.settings); err != nil {
 				return errors.NewTxInvalidError("[checkCoinbaseMaturity][%s] spends coinbase %s, not yet mature at height %d", c.hash.String(), hash.String(), blockHeight, err)
 			}
 		}
@@ -505,38 +508,194 @@ func (u *Server) readStoredChecks(ctx context.Context, store utxo.Store, items [
 	})
 }
 
-// checkStoredTxAtHeight checks one stored tx at blockHeight, reading it from the store when tx
-// is nil: in full (validator.RecheckStoredTxAtHeight) when full is set, otherwise only the
-// checks that depend on the height (validator.CheckStoredTxAtHeight).
-func (u *Server) checkStoredTxAtHeight(ctx context.Context, txHash chainhash.Hash, tx *bt.Tx, blockHeight uint32, full bool, opts *validator.Options) error {
-	if tx == nil {
-		stored, err := u.utxoStore.Get(ctx, &txHash, fields.Tx)
-		if err != nil {
-			return errors.NewProcessingError("[checkStoredTxAtHeight][%s] failed to read the stored tx", txHash.String(), err)
-		}
+// heightCheck is a stored tx a block checks at its height (checkStoredAtHeight): in full when
+// full is set, otherwise only the checks that depend on the height. tx is nil when the caller
+// has no body for it.
+type heightCheck struct {
+	hash chainhash.Hash
+	tx   *bt.Tx
+	full bool
+}
 
-		if stored.Tx == nil {
-			return errors.NewProcessingError("[checkStoredTxAtHeight][%s] the stored tx has no body", txHash.String())
-		}
+// checkStoredAtHeight checks stored txs at blockHeight: in full
+// (validator.RecheckStoredTxWithParents) or only the checks that depend on the height
+// (validator.CheckStoredTxAtHeight). It works through checks in chunks of the store's batch
+// size, so only one chunk of bodies is held at a time; for each chunk it reads the bodies the
+// caller does not hold in one batched read and the parents in another. A tx checked in full
+// still reads its parents' outputs for its scripts. It returns the verdict on each tx, by index
+// in checks: a tx or parent missing from the store is an error carrying ErrTxNotFound, which is
+// no verdict. Once a tx is TX_INVALID, the verdict on the block, the txs not yet checked are
+// left unchecked, with no error. The returned error is a read that failed for a whole chunk.
+func (u *Server) checkStoredAtHeight(ctx context.Context, checks []heightCheck, blockHeight uint32, opts *validator.Options) ([]error, error) {
+	errs := make([]error, len(checks))
 
-		tx = stored.Tx
+	chunkSize := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize
+	if chunkSize <= 0 {
+		chunkSize = len(checks)
 	}
 
-	if full {
-		prometheusSubtreeValidationStoredVerdictRechecks.Inc()
+	for start := 0; start < len(checks); start += chunkSize {
+		end := min(start+chunkSize, len(checks))
 
-		return validator.RecheckStoredTxAtHeight(ctx, u.utxoStore, u.storedTxValidator(), tx, blockHeight, u.settings, opts)
+		if err := u.checkStoredAtHeightChunk(ctx, checks[start:end], errs[start:end], blockHeight, opts); err != nil {
+			return nil, err
+		}
+
+		for _, err := range errs[start:end] {
+			if err != nil && errors.Is(err, errors.ErrTxInvalid) {
+				return errs, nil
+			}
+		}
 	}
 
-	parents, err := validator.InputParents(ctx, u.utxoStore, tx)
+	return errs, nil
+}
+
+// checkStoredAtHeightChunk is checkStoredAtHeight over one chunk, writing each verdict to errs.
+// A full recheck that finds the tx invalid stops the ones not yet started.
+func (u *Server) checkStoredAtHeightChunk(ctx context.Context, checks []heightCheck, errs []error, blockHeight uint32, opts *validator.Options) error {
+
+	txs := make([]*bt.Tx, len(checks))
+	bodies := make(map[chainhash.Hash]*utxo.UnresolvedMetaData)
+
+	var withoutBody []*utxo.UnresolvedMetaData
+
+	for i, c := range checks {
+		txs[i] = c.tx
+		if c.tx == nil {
+			if _, ok := bodies[c.hash]; !ok {
+				item := &utxo.UnresolvedMetaData{Hash: c.hash}
+				bodies[c.hash] = item
+				withoutBody = append(withoutBody, item)
+			}
+		}
+	}
+
+	if err := u.readRecords(ctx, withoutBody, fields.Tx); err != nil {
+		return err
+	}
+
+	parentsOf := make([][]chainhash.Hash, len(checks))
+
+	for i, c := range checks {
+		if txs[i] == nil {
+			item := bodies[c.hash]
+
+			switch {
+			case item.Err != nil:
+				errs[i] = errors.NewProcessingError("[checkStoredAtHeight][%s] failed to read the stored tx", c.hash.String(), item.Err)
+				continue
+			case item.Data.Tx == nil:
+				errs[i] = errors.NewProcessingError("[checkStoredAtHeight][%s] the stored tx has no body", c.hash.String())
+				continue
+			}
+
+			txs[i] = item.Data.Tx
+		}
+
+		parentsOf[i] = inputParentHashes(txs[i])
+	}
+
+	unique, err := u.readParents(ctx, parentsOf)
 	if err != nil {
 		return err
 	}
 
-	return validator.CheckStoredTxAtHeight(tx, parents, blockHeight, u.settings, opts)
+	g, gCtx := errgroup.WithContext(ctx)
+	util.SafeSetLimit(u.logger, g, u.settings.SubtreeValidation.SpendBatcherSize*2)
+
+	for i, c := range checks {
+		if errs[i] != nil {
+			continue
+		}
+
+		parents := make([]validator.InputParent, len(parentsOf[i]))
+
+		for k, hash := range parentsOf[i] {
+			parent := unique[hash]
+			if parent.Err != nil {
+				errs[i] = errors.NewProcessingError("[checkStoredAtHeight][%s] failed to read parent %s", c.hash.String(), hash.String(), parent.Err)
+				break
+			}
+
+			if parents[k], errs[i] = inputParentOf(parent); errs[i] != nil {
+				errs[i] = errors.NewProcessingError("[checkStoredAtHeight][%s] parent %s", c.hash.String(), hash.String(), errs[i])
+				break
+			}
+		}
+
+		if errs[i] != nil {
+			continue
+		}
+
+		if !c.full {
+			errs[i] = validator.CheckStoredTxAtHeight(txs[i], parents, blockHeight, u.settings, opts)
+			continue
+		}
+
+		g.Go(func() error {
+			// another tx of the block is invalid: the block's verdict is decided
+			if gCtx.Err() != nil {
+				return nil
+			}
+
+			prometheusSubtreeValidationStoredVerdictRechecks.Inc()
+
+			errs[i] = validator.RecheckStoredTxWithParents(gCtx, u.utxoStore, u.storedTxValidator(), txs[i], parents, blockHeight, u.settings, opts)
+			if errs[i] != nil && errors.Is(errs[i], errors.ErrTxInvalid) {
+				return errs[i]
+			}
+
+			return nil
+		})
+	}
+
+	_ = g.Wait()
+
+	return nil
 }
 
-// storedTxValidator returns the transaction validator checkStoredTxAtHeight checks a stored tx
+// readParents reads, in batches, whether each distinct tx in parentsOf is a coinbase and the
+// heights it was mined at. A parent missing from the store is left on its item with
+// ErrTxNotFound.
+func (u *Server) readParents(ctx context.Context, parentsOf [][]chainhash.Hash) (map[chainhash.Hash]*utxo.UnresolvedMetaData, error) {
+	unique := make(map[chainhash.Hash]*utxo.UnresolvedMetaData)
+
+	var parents []*utxo.UnresolvedMetaData
+
+	for _, hashes := range parentsOf {
+		for _, hash := range hashes {
+			if _, ok := unique[hash]; !ok {
+				item := &utxo.UnresolvedMetaData{Hash: hash}
+				unique[hash] = item
+				parents = append(parents, item)
+			}
+		}
+	}
+
+	if err := u.readRecords(ctx, parents, fields.IsCoinbase, fields.BlockHeights); err != nil {
+		return nil, err
+	}
+
+	return unique, nil
+}
+
+// inputParentOf is the validator.InputParent of a parent readParents read: the lowest height it
+// was mined at, 0 for an unmined tx. A coinbase is always mined, so one without a height is an
+// error.
+func inputParentOf(parent *utxo.UnresolvedMetaData) (validator.InputParent, error) {
+	inputParent := validator.InputParent{IsCoinbase: parent.Data.IsCoinbase}
+
+	if len(parent.Data.BlockHeights) > 0 {
+		inputParent.Height = slices.Min(parent.Data.BlockHeights)
+	} else if inputParent.IsCoinbase {
+		return inputParent, errors.NewProcessingError("coinbase has no block height")
+	}
+
+	return inputParent, nil
+}
+
+// storedTxValidator returns the transaction validator checkStoredAtHeight checks a stored tx
 // with, created on first use. It runs in this service whether or not the validator does: a
 // check of a stored tx writes nothing, so it needs no validator service.
 func (u *Server) storedTxValidator() *validator.TxValidator {

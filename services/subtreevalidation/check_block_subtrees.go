@@ -985,7 +985,7 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	}
 
 	// the block's candidate times, as CheckBlockSubtrees derives them for the validator, for
-	// checkStoredTxAtHeight below
+	// checkStoredAtHeight below
 	var candidateBlockTime, candidateParentMedianTime uint32
 	if block.Height < uint32(u.settings.ChainCfgParams.CSVHeight) {
 		candidateBlockTime = block.Header.Timestamp
@@ -1011,22 +1011,7 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// probe fails open, as below.
 	checked := make(map[chainhash.Hash]struct{}, len(storedChecks))
 
-	g, gCtx := errgroup.WithContext(ctx)
-	util.SafeSetLimit(u.logger, g, u.settings.SubtreeValidation.SpendBatcherSize*2)
-
-	checkAtHeight := func(txHash chainhash.Hash, full bool) {
-		g.Go(func() error {
-			err := u.checkStoredTxAtHeight(gCtx, txHash, nil, block.Height, full, atHeightOptions)
-			if err == nil || full || !errors.Is(err, errors.ErrTxNotFound) {
-				return err
-			}
-
-			u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree tx at the block's height: it or a parent is no longer in the store, skipping",
-				block.Hash().String(), txHash.String())
-
-			return nil
-		})
-	}
+	var heightChecks []heightCheck
 
 	for _, c := range storedChecks {
 		if c.check == storedMinedOnChain {
@@ -1045,18 +1030,22 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 			continue
 		}
 
-		checkAtHeight(c.hash, c.check == storedFull)
+		heightChecks = append(heightChecks, heightCheck{hash: c.hash, full: c.check == storedFull})
 	}
+
+	var maturityErr error
+
+	g, gCtx := errgroup.WithContext(ctx)
 
 	if len(maturity) > 0 {
 		g.Go(func() error {
-			err := u.checkCoinbaseMaturity(gCtx, maturity, block.Height)
-			if err == nil || !errors.Is(err, errors.ErrTxNotFound) {
-				return err
-			}
+			maturityErr = u.checkCoinbaseMaturity(gCtx, maturity, block.Height)
+			if maturityErr != nil && errors.Is(maturityErr, errors.ErrTxNotFound) && !errors.Is(maturityErr, errors.ErrTxInvalid) {
+				u.logger.Warnf("[CheckBlockSubtrees][%s] cannot check the coinbase maturity of %d cached-subtree tx(s): a record is no longer in the store, skipping",
+					block.Hash().String(), len(maturity))
 
-			u.logger.Warnf("[CheckBlockSubtrees][%s] cannot check the coinbase maturity of %d cached-subtree tx(s): a record is no longer in the store, skipping",
-				block.Hash().String(), len(maturity))
+				maturityErr = nil
+			}
 
 			return nil
 		})
@@ -1064,11 +1053,30 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 
 	for _, txHash := range conflictingTxHashes {
 		if _, ok := checked[txHash]; !ok {
-			checkAtHeight(txHash, false)
+			heightChecks = append(heightChecks, heightCheck{hash: txHash})
 		}
 	}
 
-	if err = g.Wait(); err != nil {
+	heightErrs, err := u.checkStoredAtHeight(ctx, heightChecks, block.Height, atHeightOptions)
+
+	_ = g.Wait()
+
+	if err != nil {
+		return err
+	}
+
+	for i, c := range heightChecks {
+		if heightErrs[i] == nil || c.full || !errors.Is(heightErrs[i], errors.ErrTxNotFound) {
+			continue
+		}
+
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree tx at the block's height: it or a parent is no longer in the store, skipping",
+			block.Hash().String(), c.hash.String())
+
+		heightErrs[i] = nil
+	}
+
+	if err = firstVerdict(append(heightErrs, maturityErr)); err != nil {
 		return err
 	}
 

@@ -22,8 +22,8 @@ import (
 
 // faultyGetStore fails the batch's reads of one hash with a storage error: its
 // phase-1 read, the one asking for its inpoints, and its read as a member of the
-// walk. The cached path reads the tx's body first (checkStoredTxAtHeight), and
-// that read is left alone, so the fault reaches the batch.
+// walk. A read of the tx's body is left alone, so the fault reaches the batch
+// rather than the check at the block's height.
 type faultyGetStore struct {
 	utxo.Store
 	fail chainhash.Hash

@@ -130,7 +130,15 @@ func RecheckStoredTxAtHeight(ctx context.Context, utxoStore utxo.Store, txValida
 		return err
 	}
 
-	if err = CheckStoredTxAtHeight(tx, parents, blockHeight, tSettings, opts); err != nil {
+	return RecheckStoredTxWithParents(ctx, utxoStore, txValidator, tx, parents, blockHeight, tSettings, opts)
+}
+
+// RecheckStoredTxWithParents is RecheckStoredTxAtHeight with each input's parent already read,
+// in input order, for a caller that reads the parents of many txs at once. The parent outputs
+// the scripts need are still read here, one batched read for the tx.
+func RecheckStoredTxWithParents(ctx context.Context, utxoStore utxo.Store, txValidator *TxValidator, tx *bt.Tx, parents []InputParent,
+	blockHeight uint32, tSettings *settings.Settings, opts *Options) error {
+	if err := CheckStoredTxAtHeight(tx, parents, blockHeight, tSettings, opts); err != nil {
 		return err
 	}
 

@@ -2,8 +2,11 @@ package subtreevalidation
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -304,6 +307,111 @@ func TestBlockPathReportsDeferredTxs(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, deferred)
 	})
+}
+
+// readCountingStore is the fixture's store, counting the single-record reads and the batched
+// reads made through it.
+type readCountingStore struct {
+	utxostore.Store
+	gets, batches atomic.Int64
+}
+
+func (s *readCountingStore) Get(ctx context.Context, hash *chainhash.Hash, readFields ...fields.FieldName) (*meta.Data, error) {
+	s.gets.Add(1)
+
+	return s.Store.Get(ctx, hash, readFields...)
+}
+
+func (s *readCountingStore) BatchDecorate(ctx context.Context, items []*utxostore.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	s.batches.Add(1)
+
+	return s.Store.BatchDecorate(ctx, items, readFields...)
+}
+
+// TestStoredTxsAtHeightReadInBatches pins that the stored txs a block checks at its height, a
+// tx locked to a time and one checked again in full, are read in batches: their bodies in one
+// read and their parents in another, however many there are. One read per tx and per parent
+// scaled with the block.
+func TestStoredTxsAtHeightReadInBatches(t *testing.T) {
+	reads := func(t *testing.T, n int) (gets, batches int64) {
+		f := newConflictingFixture(t)
+		opTrue := bscript.NewFromBytes([]byte{bscript.OpTRUE})
+
+		txHashes := make([]chainhash.Hash, 0, 2*n)
+
+		for i := range 2 * n {
+			parent := transactions.Create(t,
+				transactions.WithCoinbaseData(50, fmt.Sprintf("/batched stored check parent %d/", i)),
+				transactions.WithOutput(100_000, opTrue),
+			)
+			_, err := f.store.Create(t.Context(), parent, 50, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 50, BlockHeight: 50, SubtreeIdx: 0}))
+			require.NoError(t, err)
+
+			tx := bt.NewTx()
+			input := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{bscript.Op1})}
+
+			// half are locked to a time long past, the other half moved back by a reorg
+			if i%2 == 0 {
+				tx.LockTime = 500_000_001
+				input.SequenceNumber = 0
+			}
+
+			require.NoError(t, input.PreviousTxIDAdd(parent.TxIDChainHash()))
+			tx.Inputs = append(tx.Inputs, input)
+			tx.AddOutput(&bt.Output{Satoshis: 90_000, LockingScript: opTrue})
+
+			storedAt(t, f, tx, 101)
+
+			if i%2 == 1 {
+				_, err = f.store.RawDB().ExecContext(t.Context(), "UPDATE transactions SET unmined_since = 1 WHERE hash = $1", tx.TxIDChainHash()[:])
+				require.NoError(t, err)
+			}
+
+			txHashes = append(txHashes, *tx.TxIDChainHash())
+		}
+
+		txMetaSlice := make([]metaSliceItem, len(txHashes))
+		for i := range txMetaSlice {
+			txMetaSlice[i].isSet = true
+		}
+
+		counting := &readCountingStore{Store: f.store}
+		server := &Server{logger: ulogger.TestLogger{}, settings: f.settings, utxoStore: counting}
+
+		opts := validator.ProcessOptions(validator.WithSkipPolicyChecks(true), validator.WithCandidateParentMedianTime(uint32(time.Now().Unix()))) //nolint:gosec
+
+		cleared, err := server.checkStoredTxsAtHeight(t.Context(), txHashes, txMetaSlice, nil, 101, map[uint32]bool{}, false, opts)
+		require.NoError(t, err)
+		require.Zero(t, cleared)
+
+		return counting.gets.Load(), counting.batches.Load()
+	}
+
+	// with a batch size of 1 every tx is its own chunk: the verdict on a later one still decides
+	t.Run("checks over several chunks", func(t *testing.T) {
+		f := newConflictingFixture(t)
+		f.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize = 1
+
+		invalid := storedBelowGenesis(t, f)
+
+		_, err := f.store.RawDB().ExecContext(t.Context(), "UPDATE transactions SET unmined_since = 1 WHERE hash = $1", f.winner.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		txHashes := []chainhash.Hash{*f.winner.TxIDChainHash(), *invalid.TxIDChainHash()}
+		txMetaSlice := []metaSliceItem{{isSet: true}, {isSet: true}}
+
+		opts := validator.ProcessOptions(validator.WithSkipPolicyChecks(true), validator.WithCandidateParentMedianTime(uint32(time.Now().Unix()))) //nolint:gosec
+
+		_, err = f.server.checkStoredTxsAtHeight(t.Context(), txHashes, txMetaSlice, nil, 101, map[uint32]bool{}, false, opts)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+	})
+
+	gets, batches := reads(t, 1)
+	require.Zero(t, gets, "no tx or parent is read on its own")
+
+	getsMany, batchesMany := reads(t, 5)
+	require.Zero(t, getsMany)
+	require.Equal(t, batches, batchesMany, "the batched reads do not grow with the number of txs")
 }
 
 // TestBlockPathValidatesACachedTxWhoseRecordIsGone pins that a tx the txmeta cache holds but

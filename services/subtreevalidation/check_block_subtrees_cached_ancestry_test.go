@@ -2,6 +2,7 @@ package subtreevalidation
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	bt "github.com/bsv-blockchain/go-bt/v2"
@@ -67,7 +68,17 @@ func (c *conflictingFlagStore) ConflictingTxHashes(_ context.Context) ([]chainha
 	return hashes, true, nil
 }
 
-func (c *conflictingFlagStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+func (c *conflictingFlagStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	// the batched reads of the bodies and parents a check at the block's height needs are
+	// answered by the wrapped store's Get, which the tests mock per tx
+	if slices.Contains(readFields, fields.Tx) || slices.Contains(readFields, fields.IsCoinbase) {
+		for _, item := range items {
+			item.Data, item.Err = c.Store.Get(ctx, &item.Hash, readFields...)
+		}
+
+		return nil
+	}
+
 	for _, item := range items {
 		if c.notFound[item.Hash] {
 			item.Data = nil
