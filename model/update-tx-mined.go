@@ -365,7 +365,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					hashes = append(hashes, &subtree.Nodes[idx].Hash)
 				}
 
-				if idx > 0 && idx%maxMinedBatchSize == 0 {
+				if idx > 0 && idx%maxMinedBatchSize == 0 && len(hashes) > 0 {
 					batchNr := idx / maxMinedBatchSize
 					batchTotal := len(subtree.Nodes) / maxMinedBatchSize
 

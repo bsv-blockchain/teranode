@@ -1189,10 +1189,9 @@ func dataOnlyOf(t *testing.T, root *bt.Tx) *bt.Tx {
 	return tx
 }
 
-// A block quick validation stored with a data-only transaction it kept no record for, whose commit
-// stopped before mined_set, is marked by the setMined worker: the mined write passes over the
-// transaction its lane bitmaps file lists. A file that does not list it sends the worker to the
-// heal, which strict lane input refuses, keeping the files; before strict the heal writes the record.
+// The setMined worker marks a block whose commit stopped before mined_set, passing over the data-only
+// transaction its lane bitmaps file lists as stored without a record. Unlisted, the transaction
+// sends it to the heal, which strict lane input refuses and which otherwise writes the record.
 func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 	ctx := context.Background()
 
