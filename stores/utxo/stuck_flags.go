@@ -48,7 +48,7 @@ const (
 	StuckFlagNotReady = "not_ready"
 	// StuckFlagNotFound: the transaction's master record does not exist.
 	StuckFlagNotFound = "not_found"
-	// StuckFlagChanged: a record changed between every read and its clear, up to the attempt limit.
+	// StuckFlagChanged: every attempt's store reported a record changed since its read (StuckFlagsChangedError).
 	StuckFlagChanged = "changed"
 	// StuckFlagCheckOnly: the check would clear, but the caller asked to clear nothing.
 	StuckFlagCheckOnly = "check_only"
@@ -73,8 +73,8 @@ const (
 	StuckFlagBasisRows = "rows"
 )
 
-// stuckFlagMaxAttempts bounds how often a clear is tried again after a record changed between the
-// read the decision used and the clear.
+// stuckFlagMaxAttempts bounds how often a clear is tried again after the store reports a record
+// changed since the read the decision used.
 const stuckFlagMaxAttempts = 3
 
 // StuckFlagsChangedError is returned by StuckFlagClearer.ClearStuckFlags when record Index changed
@@ -199,8 +199,8 @@ type StuckFlagClearer interface {
 	// transaction with no master record returns ErrTxNotFound.
 	ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*StuckFlagState, error)
 	// ClearStuckFlags reads as ReadStuckFlags does, asks decide, and on nil clears both flags on every
-	// record that has one: pages first, then the master. On SQL and utxoset the read decide judges and
-	// the writes run under the rows' write locks. On Aerospike each write expects the generation decide's
+	// record that has one: pages first, then the master. On SQL and utxoset a transaction the first read
+	// finds stuck is read again, judged and written under the rows' write locks. On Aerospike each write expects the generation decide's
 	// read saw, and returns *StuckFlagsChangedError when it finds another; the caller then reads again.
 	// It returns the state decide judged and the records it cleared, with their flags as they were.
 	// decide's refusal is returned as it is.
@@ -318,8 +318,8 @@ type StuckFlagResult struct {
 // CheckAndClearStuckFlags clears the stuck locked and creating flags of one transaction when it is
 // mined on the main chain, judged by judge, and no process holds its creation lock. It returns a
 // result naming what it cleared or why it refused, and an error only when the check itself failed. A
-// record that changed between the read and its clear makes it read and judge again, up to
-// stuckFlagMaxAttempts times. Each flag of each record it clears, refuses or would clear is counted in
+// StuckFlagsChangedError from the store makes it read and judge again, up to stuckFlagMaxAttempts
+// times. Each flag of each record it clears, refuses or would clear is counted in
 // teranode_utxo_stuck_flags_total.
 func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJudge, hash chainhash.Hash, opts StuckFlagOptions) (*StuckFlagResult, error) {
 	initStuckFlagMetrics()

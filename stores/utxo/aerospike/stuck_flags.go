@@ -354,8 +354,8 @@ func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, 
 
 // clearStuckRecord clears the flags record had when read: locked is set false, as SetLocked(false)
 // leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
-// that read and, when fence is set, a record it matches; a record changed or deleted since returns
-// *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
+// that read and, when fence is set, a record it matches; a write that finds another generation, a
+// record the fence rejects or no record returns *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
 func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time, fence *aerospike.Expression) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
 	if err != nil {
