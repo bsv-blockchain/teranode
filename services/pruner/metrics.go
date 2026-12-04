@@ -170,8 +170,8 @@ func _initPrometheusMetrics() {
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "pruner",
-			Name:      "blob_deletion_not_found_total",
-			Help:      "Total blob deletions the pruner dropped because their file was not on disk. A sustained high rate may indicate a volume mount misconfiguration.",
+			Name:      "blob_deletion_not_found_best_effort_total",
+			Help:      "Best-effort count of missing-file deletions whose batch completion response reached the pruner. A committed deletion may be missed if its response is lost. A sustained high rate may indicate a volume mount misconfiguration.",
 		},
 		[]string{"store_id"},
 	)

@@ -163,7 +163,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		var deletedCount, notFoundCount, failCount, heldCount int64
 
 		// Deletions dropped because their file is still missing, by store type: counted once the
-		// batch completes, since a failed completion leaves them queued.
+		// completion response arrives. A lost response after commit can leave this count short.
 		droppedMissing := make(map[storetypes.BlobStoreType]int)
 
 		// Process all deletions in the batch

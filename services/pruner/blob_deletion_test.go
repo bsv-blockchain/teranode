@@ -468,10 +468,12 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 		name          string
 		appearsBefore uint32 // the safe height of the pass before which the file is written; 0 means never
 		completeFails bool   // the pass that would drop the deletion fails to complete its batch
+		postCommitErr bool   // the completion commits but its response is lost
 	}{
-		{"file published after the first pass is deleted by the next", deleteAt + 1, false},
-		{"file that never appears is dropped maxRetries blocks after it was due", 0, false},
-		{"a failed completion keeps the deletion and does not count it", 0, true},
+		{"file published after the first pass is deleted by the next", deleteAt + 1, false, false},
+		{"file that never appears is dropped maxRetries blocks after it was due", 0, false, false},
+		{"a failed completion keeps the deletion and does not count it", 0, true, false},
+		{"a lost completion response leaves the count best effort", 0, true, true},
 	}
 
 	for _, tc := range tests {
@@ -508,7 +510,9 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 				}
 
 				if tc.completeFails && height == deleteAt+maxRetries {
-					server.blockchainClient.(*blobDeletionServiceClient).completeErr = errors.NewServiceError("blockchain service unavailable")
+					client := server.blockchainClient.(*blobDeletionServiceClient)
+					client.completeErr = errors.NewServiceError("blockchain service unavailable")
+					client.postCommitErr = tc.postCommitErr
 				}
 
 				server.processBlobDeletionsAtHeight(height+safetyWindow, chainhash.Hash{})
@@ -536,6 +540,11 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 				if height < deleteAt+maxRetries {
 					require.Len(t, pending, 1, "the pass at %d keeps the deletion", height)
 					require.Zero(t, pending[0].RetryCount, "a missing file is not a failed attempt")
+				} else if tc.postCommitErr {
+					require.Empty(t, pending, "the service committed the deletion before its response was lost")
+					require.Zero(t, testutil.ToFloat64(notFoundTotal)-notFoundBefore, "the pruner cannot count an unacknowledged completion")
+					require.Contains(t, notFoundTotal.Desc().String(), "teranode_pruner_blob_deletion_not_found_best_effort_total")
+					require.Contains(t, notFoundTotal.Desc().String(), "A committed deletion may be missed if its response is lost")
 				} else if tc.completeFails {
 					require.Len(t, pending, 1, "a failed completion leaves the deletion queued")
 					require.Zero(t, testutil.ToFloat64(notFoundTotal)-notFoundBefore, "a deletion still queued is not counted")
@@ -760,6 +769,8 @@ type blobDeletionServiceClient struct {
 	limits []int
 	// completeErr, when set, fails every batch completion.
 	completeErr error
+	// postCommitErr returns completeErr after the service commits.
+	postCommitErr bool
 }
 
 func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context, height uint32, limit int, lockTimeoutSeconds int, excludeStoreTypes []storetypes.BlobStoreType) (string, []*blockchain_api.ScheduledDeletion, error) {
@@ -784,7 +795,7 @@ func (c *blobDeletionServiceClient) AcquireBlobDeletionBatch(ctx context.Context
 }
 
 func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Context, batchToken string, completedIDs []int64, failedIDs []int64, maxRetries int) error {
-	if c.completeErr != nil {
+	if c.completeErr != nil && !c.postCommitErr {
 		return c.completeErr
 	}
 
@@ -795,7 +806,10 @@ func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Contex
 		MaxRetries:   int32(maxRetries),
 	})
 
-	return err
+	if err != nil {
+		return err
+	}
+	return c.completeErr
 }
 
 // newBlobDeletionServiceHarness builds a pruner Server whose batch calls go to a real
