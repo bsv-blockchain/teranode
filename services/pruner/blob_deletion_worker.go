@@ -103,6 +103,14 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 	// Loop through batches until no more deletions available
 	for {
+		// Each acquisition hands back the rows this pass already tried before any new ones. Once more
+		// than a batch of them are held, the rest wait for the next pass, so no acquisition asks for
+		// more than two batches. Held rows leave the queue within maxRetries passes.
+		if len(triedThisPass) > int(batchSize) {
+			s.logger.Infof("[pruner][%s:%d] blob deletion: %d deletions this pass could not complete are still queued, leaving the rest for the next pass", blockHashStr, blockHeight, len(triedThisPass))
+			break
+		}
+
 		batchNum++
 
 		// Snapshot of the store types held so far, as sent with this acquisition
