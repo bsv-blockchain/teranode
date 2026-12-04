@@ -458,6 +458,23 @@ func TestClearStuckFlags(t *testing.T) {
 				_, err = f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(-time.Second))
 				require.ErrorContains(t, err, "the creation lock expired")
 
+				// The master's recheck before a page write keeps to the lock's expiry and the caller's deadline.
+				read, err := f.store.stuckMasterRecheckPolicy(f.ctx, f.hash, nil, time.Now().Add(50*time.Millisecond))
+				require.NoError(t, err)
+				require.Positive(t, read.TotalTimeout)
+				require.LessOrEqual(t, read.TotalTimeout, 50*time.Millisecond)
+
+				shortCtx, cancelShort := context.WithTimeout(f.ctx, 30*time.Millisecond)
+				defer cancelShort()
+
+				read, err = f.store.stuckMasterRecheckPolicy(shortCtx, f.hash, nil, time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				require.Positive(t, read.TotalTimeout)
+				require.LessOrEqual(t, read.TotalTimeout, 30*time.Millisecond)
+
+				_, err = f.store.stuckMasterRecheckPolicy(f.ctx, f.hash, nil, time.Now().Add(-time.Second))
+				require.ErrorContains(t, err, "no time left to recheck the master")
+
 				// A configured timeout of zero or less means none, so it becomes the time left too.
 				require.Equal(t, 5*time.Second, boundedWriteTimeout(0, 5*time.Second))
 				require.Equal(t, 5*time.Second, boundedWriteTimeout(-time.Second, 5*time.Second))

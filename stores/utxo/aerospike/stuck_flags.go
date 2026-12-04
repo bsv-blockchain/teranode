@@ -122,7 +122,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		}
 
 		if record.Index != 0 {
-			if err = s.checkStuckMasterFence(hash, fence); err != nil {
+			if err = s.checkStuckMasterFence(ctx, hash, fence, lockExpiry); err != nil {
 				return state, cleared, err
 			}
 		}
@@ -144,14 +144,16 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 
 // checkStuckMasterFence revalidates the mined basis before each page write: only the master's own
 // write applies the decision fence, and it comes after the pages.
-func (s *Store) checkStuckMasterFence(hash chainhash.Hash, fence *aerospike.Expression) error {
+func (s *Store) checkStuckMasterFence(ctx context.Context, hash chainhash.Hash, fence *aerospike.Expression, lockExpiry time.Time) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
 	if err != nil {
 		return errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), err)
 	}
 
-	policy := util.GetAerospikeReadPolicy(s.settings)
-	policy.FilterExpression = fence
+	policy, policyErr := s.stuckMasterRecheckPolicy(ctx, hash, fence, lockExpiry)
+	if policyErr != nil {
+		return policyErr
+	}
 
 	_, aErr := s.client.Get(policy, key, fields.BlockIDs.String(), fields.LanePosition.String())
 	if aErr != nil {
@@ -163,6 +165,26 @@ func (s *Store) checkStuckMasterFence(hash chainhash.Hash, fence *aerospike.Expr
 	}
 
 	return nil
+}
+
+// stuckMasterRecheckPolicy is checkStuckMasterFence's read policy: the fence as its filter, and a total
+// timeout that ends by lockExpiry or the caller's deadline, whichever comes first. A read with no time
+// left is refused, since a zero timeout would turn the client's deadline off.
+func (s *Store) stuckMasterRecheckPolicy(ctx context.Context, hash chainhash.Hash, fence *aerospike.Expression, lockExpiry time.Time) (*aerospike.BasePolicy, error) {
+	remaining := time.Until(lockExpiry)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < remaining {
+		remaining = time.Until(deadline)
+	}
+
+	if remaining <= 0 {
+		return nil, errors.NewProcessingError("[StuckFlags][%s] no time left to recheck the master before a page write", hash.String())
+	}
+
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	policy.FilterExpression = fence
+	policy.TotalTimeout = boundedWriteTimeout(policy.TotalTimeout, remaining)
+
+	return policy, nil
 }
 
 // readStuckFlags reads the master, then each page it counts, the creation lock when checkLock is set
