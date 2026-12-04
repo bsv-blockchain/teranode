@@ -355,12 +355,13 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 // only the block persister promotes blobs to S3 with DAH=0 (permanent). Blobs in S3
 // are never scheduled for automatic deletion by block height.
 // A non-zero DAH is logged as a warning to surface accidental attempts to apply finite
-// retention to S3, which would otherwise be silently ignored.
+// retention to S3, which would otherwise be silently ignored. An extension is not: it asks
+// only to keep the blob, which S3 does anyway.
 func (g *S3) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
 	_, _, endSpan := tracing.Tracer("s3").Start(ctx, "s3:SetDAH")
 	defer endSpan()
 
-	if dah != 0 {
+	if dah != 0 && !options.NewFileOptions(opts...).ExtendOnly {
 		g.logger.Warnf("[S3][SetDAH] non-zero DAH (%d) requested for key=%x — S3 is permanent storage, DAH is not applied", dah, key)
 	}
 

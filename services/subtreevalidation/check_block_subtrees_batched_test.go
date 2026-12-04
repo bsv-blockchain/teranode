@@ -20,15 +20,19 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -374,32 +378,90 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 	}
 }
 
-// The batch path: catch-up above the checkpoint writes the block through
-// SpendAndCreateMulti, creates every record unmined, publishes txmeta for each
-// and hands nothing to block assembly (the validator has no block assembly
-// client here, so a hand-off would fail the block).
+// Catch-up above the checkpoint writes the block through SpendAndCreateMulti, records unmined, with
+// no block assembly hand-off. Under strict input, parents without positions send the block to the
+// per-transaction path, which refuses it, and parents with positions publish no txmeta.
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
-	f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+	for _, tc := range []struct {
+		name   string
+		strict bool
+		// positioned stores the roots with lane positions and gives the store a position source,
+		// so under strict input the batch path runs, creates every record and publishes nothing.
+		positioned bool
+	}{
+		{name: "lane positions off"},
+		{name: "strict, parents without positions", strict: true},
+		{name: "strict, parents with positions", strict: true, positioned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
 
-	roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue), storedRoot(t, f, 3, opTrue), storedRoot(t, f, 4, opTrue)}
-	txs := chainedTxs(t, roots, 6)
+			var roots []*bt.Tx
 
-	require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
-	require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint must take the batch path")
+			if tc.positioned {
+				positions := make([]uint64, 64)
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
 
-	f.store.mu.Lock()
-	for i, c := range f.store.callers {
-		require.Equal(t, utxo.CallerSubtreeValidation, c, "list %d names subtree validation for the burned lane position counter", i)
-	}
-	f.store.mu.Unlock()
+				f.store.Store.(*sql.Store).SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
 
-	requireCreatedUnmined(t, f, txs)
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
 
-	spy := f.server.validatorClient.(*publishSpy)
-	for i, tx := range txs {
-		inBlock, ok := spy.published[*tx.TxIDChainHash()]
-		require.True(t, ok, "txmeta must be published for created tx %d", i)
-		require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
+			for seed := uint32(1); seed <= 4; seed++ {
+				roots = append(roots, storedRoot(t, f, seed, opTrue))
+			}
+
+			txs := chainedTxs(t, roots, 6)
+
+			if tc.strict {
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+			}
+
+			if tc.positioned {
+				refusedBefore := strictTxMetaSentRefusals(t)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
+				requireCreatedUnmined(t, f, txs)
+				require.Empty(t, f.server.validatorClient.(*publishSpy).published, "no txmeta goes out without its parents' positions")
+				require.InDelta(t, refusedBefore+float64(len(txs)), strictTxMetaSentRefusals(t), 0, "each skipped entry is counted")
+
+				return
+			}
+
+			if tc.strict {
+
+				refusedBefore := strictParentRefusals(t)
+
+				require.Error(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Greater(t, strictParentRefusals(t), refusedBefore, "the per-transaction path's parent read refuses the positionless parent")
+				require.Zero(t, f.store.multiCalls.Load(), "no transaction with a positionless parent is written by the batch path")
+				requireAbsent(t, f, txs)
+
+				return
+			}
+
+			require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+			require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint must take the batch path")
+
+			f.store.mu.Lock()
+			for i, c := range f.store.callers {
+				require.Equal(t, utxo.CallerSubtreeValidation, c, "list %d names subtree validation for the burned lane position counter", i)
+			}
+			f.store.mu.Unlock()
+
+			requireCreatedUnmined(t, f, txs)
+
+			spy := f.server.validatorClient.(*publishSpy)
+			for i, tx := range txs {
+				inBlock, ok := spy.published[*tx.TxIDChainHash()]
+				require.True(t, ok, "txmeta must be published for created tx %d", i)
+				require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
+			}
+		})
 	}
 }
 
@@ -1132,4 +1194,45 @@ func TestForkCandidateWalkErrorFailsTheBlock(t *testing.T) {
 			require.Empty(t, f.recorder.seen, "no transaction may be checked without the branch's coin times")
 		})
 	}
+}
+
+// strictParentRefusals reads teranode_lane_strict_refusals_total for the validator's parent reads.
+func strictParentRefusals(t *testing.T) float64 {
+	t.Helper()
+
+	return strictRefusals(t, "validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+}
+
+// strictTxMetaSentRefusals reads it for the txmeta entries the batch path skipped.
+func strictTxMetaSentRefusals(t *testing.T) float64 {
+	t.Helper()
+
+	return strictRefusals(t, "subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+}
+
+// strictRefusals reads teranode_lane_strict_refusals_total{service, boundary, reason}.
+func strictRefusals(t *testing.T, service, boundary, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_strict_refusals_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["service"] == service && labels["boundary"] == boundary && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }
