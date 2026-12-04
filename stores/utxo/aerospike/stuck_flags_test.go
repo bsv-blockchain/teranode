@@ -2,6 +2,8 @@ package aerospike
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,9 +14,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +72,12 @@ func (j *hookJudge) MinedOnMainChain(ctx context.Context, state *utxo.StuckFlagS
 }
 
 func (j *hookJudge) Basis() string { return j.inner.Basis() }
+
+type failingExistsBlobStore struct{ blob.Store }
+
+func (s failingExistsBlobStore) Exists(context.Context, []byte, fileformat.FileType, ...options.FileOption) (bool, error) {
+	return false, context.DeadlineExceeded
+}
 
 // stuckChild spends one output of parent.
 func stuckChild(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
@@ -142,9 +155,14 @@ func TestClearStuckFlags(t *testing.T) {
 		return out
 	}
 
+	// probeLogs is the store logger of the row whose raw-data probe fails, set before the store starts.
+	probeLogs := &warnCapture{}
+
 	cases := []struct {
 		name string
 		run  func(t *testing.T, f *fixture)
+		// logs, when set, is the store's logger from its creation.
+		logs *warnCapture
 	}{
 		{
 			// A create killed after clearCreatingFlag cleared page 1, then mined: page 2 and the master
@@ -164,6 +182,33 @@ func TestClearStuckFlags(t *testing.T) {
 
 				require.NoError(t, spend(t, f, 9, false), "the mempool spends page 2")
 				require.NoError(t, spend(t, f, 0, true), "a block spends the master")
+			},
+		},
+		{
+			// The callers' path on the same create: a spend refused CREATING names its parent, a check
+			// at shadow writes nothing, and at lanes the check clears and the spend goes through.
+			name: "a refused spend's parent checked by its caller",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 2, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.Creating.String(), true)
+
+				spends, err := f.store.Spend(f.ctx, stuckChild(t, f.parent, 9), spendHeight, utxo.IgnoreFlags{IgnoreLocked: true})
+				require.ErrorIs(t, err, errors.ErrTxCreating, "a block spend of page 2")
+
+				parents := utxo.RefusedSpendParents(spends)
+				require.Equal(t, []chainhash.Hash{f.hash}, parents)
+
+				check := utxo.RefusedSpendCheck{Store: f.store, Step: settings.LaneMigrationShadow, Judge: utxo.BlockIDJudge{Chain: f.chain}, Caller: "test"}
+				require.False(t, check.Check(f.ctx, ulogger.TestLogger{}, parents), "shadow never retries")
+
+				_, creating := flags(t, f, 2)
+				require.True(t, creating, "shadow writes nothing")
+
+				check.Step = settings.LaneMigrationLanes
+				require.True(t, check.Check(f.ctx, ulogger.TestLogger{}, parents))
+
+				require.NoError(t, spend(t, f, 9, true), "the block spends page 2 again")
+				require.NoError(t, spend(t, f, 0, false), "the mempool spends the master")
 			},
 		},
 		{
@@ -614,6 +659,23 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "a failed raw data probe does not prevent clearing a mined parent",
+			logs: probeLogs,
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+				f.store.externalStore = failingExistsBlobStore{Store: f.store.externalStore}
+
+				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				require.Empty(t, res.Refusal)
+				require.Equal(t, []uint32{1}, indexes(res.Cleared))
+				require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData)
+				require.True(t, slices.ContainsFunc(probeLogs.Lines(), func(line string) bool {
+					return strings.Contains(line, "raw data diagnostic failed")
+				}), "the failed probe is logged")
+				require.NoError(t, spend(t, f, 5, false))
+			},
+		},
+		{
 			// At rows, the judgement reads the lane position. Deleted and created again at another
 			// position, unmined there, the record keeps its lock though its generation is the same.
 			name: "a transaction re-created at another lane position keeps its lock",
@@ -685,7 +747,16 @@ func TestClearStuckFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store, client := setupStoreForLockTest(t)
+			var (
+				store  *Store
+				client *uaerospike.Client
+			)
+			if tc.logs != nil {
+				// As setupStoreForLockTest, with the row's logger in place before the store starts.
+				store, client = newSharedTestStore(t, tc.logs, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
+			} else {
+				store, client = setupStoreForLockTest(t)
+			}
 			store.utxoBatchSize = 4
 
 			parent := txWithOutputs(t, 10)

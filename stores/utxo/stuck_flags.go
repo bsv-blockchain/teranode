@@ -3,8 +3,10 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -18,7 +20,8 @@ import (
 // transaction, and is the backstop when the path that normally clears one fails: the unlock after
 // block assembly takes a transaction, the end of a multi-record create, quick validation's unlock.
 // The lanes design drops the mined write at utxostore_laneMigration lanes, which this build refuses.
-// teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags; no spend path calls it yet.
+// teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags, and so does RefusedSpendCheck, which
+// the validator and block validation run on a spend the store refused for a stuck flag.
 //
 // The rule: clear only when the transaction is mined on the main chain and no process holds its
 // creation lock. Nothing is cleared before the transaction is mined, which is today's behaviour.
@@ -432,6 +435,407 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 	}
 }
 
+// RefusedSpendParents returns the parents of the spends the store refused for a stuck flag
+// (TX_LOCKED or TX_CREATING), each once, in the order of the spends. It reads each spend's own
+// top-level code, as the validator's spendConflicts does, because the stores join the failed spends'
+// errors into the first one's chain, so errors.Is on one spend's error also matches the inputs after it.
+func RefusedSpendParents(spends []*Spend) []chainhash.Hash {
+	var (
+		parents []chainhash.Hash
+		seen    map[chainhash.Hash]struct{}
+	)
+
+	for _, s := range spends {
+		if s == nil || s.TxID == nil || s.Err == nil {
+			continue
+		}
+
+		var spendErr *errors.Error
+		if !errors.As(s.Err, &spendErr) {
+			continue
+		}
+
+		if code := spendErr.Code(); code != errors.ERR_TX_LOCKED && code != errors.ERR_TX_CREATING {
+			continue
+		}
+
+		if _, ok := seen[*s.TxID]; ok {
+			continue
+		}
+
+		if seen == nil {
+			seen = make(map[chainhash.Hash]struct{})
+		}
+
+		seen[*s.TxID] = struct{}{}
+		parents = append(parents, *s.TxID)
+	}
+
+	return parents
+}
+
+// RefusedSpendCheck runs the check-and-clear on the parents of a spend the store refused, for the
+// validator and block validation. Subtree validation has no check of its own: the transactions it
+// sends the validator are checked there. What it does follows the utxostore_laneMigration step:
+//   - off (or an unknown value): nothing, and nothing is read;
+//   - shadow and rows: a check-only run, which writes nothing and counts would_clear for a stuck
+//     flag the clear would take off, because the mined write still runs and clears a mined
+//     transaction's flags itself;
+//   - lanes: a check that clears, after which the caller retries the spend once.
+type RefusedSpendCheck struct {
+	// Recent, when set, limits each parent to one check a window.
+	Recent *RecentStuckFlagChecks
+	// Timeout bounds Check; zero means RefusedSpendCheckTimeout.
+	Timeout time.Duration
+	Store   Store
+	Step    settings.LaneMigration
+	// Judge decides whether a parent is mined on the main chain; NewStuckFlagJudge gives the one for
+	// Step. A nil judge checks nothing.
+	Judge StuckFlagJudge
+	// Caller is the metric's caller label.
+	Caller string
+}
+
+// NewRefusedSpendCheck builds the check for step. At off (or an unknown value) it has no judge and
+// checks nothing. At shadow it judges from the block IDs through chain, and checks nothing when chain
+// is nil. At rows and lanes it judges from rows, the process's lane index.
+func NewRefusedSpendCheck(store Store, step settings.LaneMigration, chain ChainChecker, rows LaneRowLookup, caller string) RefusedSpendCheck {
+	check := RefusedSpendCheck{Store: store, Caller: caller}
+
+	if !step.Stamps() {
+		return check
+	}
+
+	check.Step = step
+
+	if step == settings.LaneMigrationShadow && chain == nil {
+		return check
+	}
+
+	check.Judge = NewStuckFlagJudge(step, chain, rows)
+
+	return check
+}
+
+// Clears reports whether the step clears flags (lanes), so a caller retries the spend after Check.
+func (c RefusedSpendCheck) Clears() bool { return c.Step == settings.LaneMigrationLanes }
+
+// Active reports whether the step runs a check at all: shadow, rows or lanes.
+func (c RefusedSpendCheck) Active() bool { return c.Step.Stamps() }
+
+// Check runs the check on each parent and reports whether the caller should retry the spend: only at
+// lanes, and only when every parent's check finished with nothing left stuck (cleared, or found
+// clear). A refusal, a failed check or a store with no clear makes it return false, and the caller
+// keeps the spend's own error. It logs what it could not do and never returns an error, so a check
+// never changes the verdict the spend already has.
+func (c RefusedSpendCheck) Check(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) bool {
+	retry, _ := c.CheckParents(ctx, logger, parents)
+
+	return retry
+}
+
+// CheckParents is Check, and also reports how many of parents, from the first, it reached: a check
+// that runs out of time stops before the rest, and one that cannot run reaches none.
+func (c RefusedSpendCheck) CheckParents(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (retry bool, reached int) {
+	free, reached := c.CheckEach(ctx, logger, parents)
+	if !c.Clears() || len(free) == 0 || reached < len(parents) {
+		return false, reached
+	}
+
+	for _, ok := range free {
+		if !ok {
+			return false, reached
+		}
+	}
+
+	return true, reached
+}
+
+// CheckEach checks parents in order and reports, for each parent it reached, whether its check
+// ended with nothing left stuck. It reaches none when the step is inactive, there is no judge, or
+// the store cannot clear. When ctx is done before a parent, it stops there, and the parents it
+// finished keep their answers; when its bound passes during the last parent, every parent it
+// reached is left not free.
+func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warnf(string, ...interface{}) }, parents []chainhash.Hash) (free []bool, reached int) {
+	if !c.Active() || len(parents) == 0 {
+		return nil, 0
+	}
+
+	if c.Judge == nil {
+		logger.Warnf("[StuckFlags] no way to tell whether a parent is mined, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
+
+		return nil, 0
+	}
+
+	if _, ok := As[StuckFlagClearer](c.Store); !ok {
+		logger.Warnf("[StuckFlags] the store cannot clear stuck flags, so the %d parents a spend was refused on are not checked (%s)", len(parents), c.Caller)
+
+		return nil, 0
+	}
+
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = RefusedSpendCheckTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	free = make([]bool, len(parents))
+
+	for i, parent := range parents {
+		if ctx.Err() != nil {
+			logger.Warnf("[StuckFlags] stopped before checking %d of the parents a spend was refused on (%s): %v", len(parents)-i, c.Caller, ctx.Err())
+
+			return free[:i], i
+		}
+
+		if skipped := c.Recent.claim(parent); skipped != "" {
+			// Checked within the window, or being checked now: its answer is not known here.
+			initStuckFlagMetrics()
+			prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", c.Caller, skipped).Inc()
+
+			continue
+		}
+
+		// Only a claim needs releasing, and a window allows one claim of a parent at a time, so each
+		// window joined to a shared check adds one release, and all of them run when the check ends.
+		var release func()
+		if c.Recent != nil {
+			release = func() { c.Recent.release(parent) }
+		}
+
+		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), timeout, func(checkCtx context.Context) (res *StuckFlagResult, err error) {
+			defer recoverStuckFlagCheck(logger, parent, c.Caller, &res, &err)
+
+			return CheckAndClearStuckFlags(checkCtx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
+		}, release)
+
+		if err != nil {
+			logger.Warnf("[StuckFlags][%s] checking the stuck flags of a parent a spend was refused on (%s): %v", parent.String(), c.Caller, err)
+
+			continue
+		}
+
+		if res.Refusal == StuckFlagNotFound {
+			logger.Warnf("[StuckFlags][%s] a parent a spend was refused on no longer exists (%s)", parent.String(), c.Caller)
+		}
+
+		for _, warning := range res.Warnings {
+			logger.Warnf("[StuckFlags][%s] checking a parent a spend was refused on found %s (%s)", parent.String(), warning, c.Caller)
+		}
+
+		free[i] = res.Refusal == ""
+	}
+
+	// A check that ran past its bound frees nothing, even if its last clear went through.
+	if ctx.Err() != nil {
+		logger.Warnf("[StuckFlags] the check of the parents a spend was refused on ran past its bound (%s): %v", c.Caller, ctx.Err())
+
+		return make([]bool, len(parents)), len(parents)
+	}
+
+	return free, len(parents)
+}
+
+// RefusedSpendCheckTimeout bounds how long a refused spend waits on its check. The check of each
+// parent runs under its own context with this deadline: a PostgreSQL call (waiting on a row lock
+// another process holds, say) stops at it, while an Aerospike call, or a SQLite one waiting on
+// another connection's lock, runs on until it ends after the spend has stopped waiting.
+const RefusedSpendCheckTimeout = 10 * time.Second
+
+// RecentStuckFlagChecks remembers the parents refused spends' checks ran on, so each parent is
+// checked at most once a window, however many of its children are refused, one after another or at
+// once. A check reads every record of the parent, which a child refused again and again must not
+// make the node repeat. A parent stays claimed while its check runs, however long that takes.
+type RecentStuckFlagChecks struct {
+	mu        sync.Mutex
+	window    time.Duration
+	checked   map[chainhash.Hash]*recentStuckFlagCheck
+	lastSweep time.Time
+	now       func() time.Time
+}
+
+// recentStuckFlagCheck is when a parent's check started, and whether it is still running.
+type recentStuckFlagCheck struct {
+	at      time.Time
+	running bool
+}
+
+// NewRecentStuckFlagChecks returns a RecentStuckFlagChecks with the given window.
+func NewRecentStuckFlagChecks(window time.Duration) *RecentStuckFlagChecks {
+	return &RecentStuckFlagChecks{window: window, checked: make(map[chainhash.Hash]*recentStuckFlagCheck), now: time.Now}
+}
+
+// Window is the shortest time from the start of a parent's check to the next one; a check still
+// running after it keeps the parent claimed until it ends.
+func (r *RecentStuckFlagChecks) Window() time.Duration {
+	return r.window
+}
+
+// Reasons a refused spend's check was skipped.
+const (
+	stuckFlagSkipRunning = "check_running"
+	stuckFlagSkipRecent  = "checked_recently"
+)
+
+// claim returns "" when parent may be checked now, and marks its check started; otherwise it
+// returns why not. release marks the check finished. A nil receiver allows every check.
+func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) string {
+	if r == nil {
+		return ""
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+
+	if now.Sub(r.lastSweep) >= r.window {
+		for hash, check := range r.checked {
+			if !check.running && now.Sub(check.at) >= r.window {
+				delete(r.checked, hash)
+			}
+		}
+
+		r.lastSweep = now
+	}
+
+	if check, ok := r.checked[parent]; ok {
+		switch {
+		case check.running:
+			return stuckFlagSkipRunning
+		case now.Sub(check.at) < r.window:
+			return stuckFlagSkipRecent
+		}
+	}
+
+	r.checked[parent] = &recentStuckFlagCheck{at: now, running: true}
+
+	return ""
+}
+
+// stuckFlagChecksInFlight shares one check of a parent among the refused spends in this process
+// that ask for it at once. On Aerospike a second clear would meet the first's creation lock and
+// refuse, failing a block whose parent the first clear frees. A caller with a window (Recent) skips a
+// parent its window has claimed, so it joins only a check started outside its window: by block
+// validation, or by a validator with a window of its own. The
+// shared check's metrics carry the caller label of the caller that started it.
+var stuckFlagChecksInFlight = &inFlightStuckFlagChecks{calls: make(map[inFlightStuckFlagKey]*inFlightStuckFlagCall)}
+
+type inFlightStuckFlagChecks struct {
+	mu    sync.Mutex
+	calls map[inFlightStuckFlagKey]*inFlightStuckFlagCall
+}
+
+type inFlightStuckFlagKey struct {
+	parent    chainhash.Hash
+	checkOnly bool
+}
+
+type inFlightStuckFlagCall struct {
+	done chan struct{}
+	res  *StuckFlagResult
+	err  error
+	// waiters counts the callers that joined the check. Only tests read it, to know a second caller
+	// is waiting.
+	waiters int
+	// finished runs when the check ends, however long after its callers stopped waiting.
+	finished []func()
+}
+
+// do runs check for parent, or joins the check of parent already running, and waits for its
+// answer until ctx ends. The check runs under a context of its own, bounded by timeout from its
+// start, so a caller that gives up or runs out of time does not end it for the others. finished,
+// when not nil, runs when the check ends, even after every caller has stopped waiting.
+func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash, checkOnly bool, timeout time.Duration, check func(context.Context) (*StuckFlagResult, error), finished func()) (*StuckFlagResult, error) {
+	key := inFlightStuckFlagKey{parent: parent, checkOnly: checkOnly}
+
+	g.mu.Lock()
+
+	call, ok := g.calls[key]
+	if ok {
+		call.waiters++
+	} else {
+		call = &inFlightStuckFlagCall{done: make(chan struct{})}
+		g.calls[key] = call
+
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+
+		go func() {
+			defer cancel()
+
+			res, err := check(checkCtx)
+
+			g.mu.Lock()
+			delete(g.calls, key)
+			call.res, call.err = res, err
+			finish := call.finished
+			g.mu.Unlock()
+			close(call.done)
+
+			for _, f := range finish {
+				f()
+			}
+		}()
+	}
+
+	if finished != nil {
+		call.finished = append(call.finished, finished)
+	}
+
+	g.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.res, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// recoverStuckFlagCheck recovers a panic in a refused spend's check, which runs on a goroutine of
+// its own (inFlightStuckFlagChecks.do), so the panic does not end the process. Defer it as the
+// check's first statement: recover works only when the deferred function calls it. It counts the
+// panic, logs the panic value and the stack on one line, at Error level when the logger has one,
+// and makes the check's answer an error, so the check still ends and its claim is released.
+func recoverStuckFlagCheck(logger interface{ Warnf(string, ...interface{}) }, parent chainhash.Hash, caller string, res **StuckFlagResult, err *error) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+
+	initStuckFlagMetrics()
+	prometheusStuckFlagPanics.WithLabelValues(caller).Inc()
+
+	// The panic value goes only into the log line, where fmt guards an Error or String method that
+	// panics; the error text stays fixed.
+	format := "[StuckFlags][%s] PANIC in the check of a parent a spend was refused on (%s): %s stack=%q"
+	args := []interface{}{parent.String(), caller, fmt.Sprint(recovered), debug.Stack()}
+
+	if errorLogger, ok := logger.(interface{ Errorf(string, ...interface{}) }); ok {
+		errorLogger.Errorf(format, args...)
+	} else {
+		logger.Warnf(format, args...)
+	}
+
+	*res, *err = nil, errors.NewProcessingError("[StuckFlags][%s] the check panicked, see the PANIC log line", parent.String())
+}
+
+// release marks parent's check finished; its window still runs from when the check started.
+func (r *RecentStuckFlagChecks) release(parent chainhash.Hash) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if check, ok := r.checked[parent]; ok {
+		check.running = false
+	}
+}
+
 // withoutRecords is records without those whose index is in drop.
 func withoutRecords(records, drop []StuckFlagRecord) []StuckFlagRecord {
 	var kept []StuckFlagRecord
@@ -450,12 +854,16 @@ const (
 	stuckFlagOutcomeCleared    = "cleared"
 	stuckFlagOutcomeRefused    = "refused"
 	stuckFlagOutcomeWouldClear = "would_clear"
+	// stuckFlagOutcomeSkipped is a refused spend's check not run, because the parent's check is
+	// running (stuckFlagSkipRunning) or ran within the window (stuckFlagSkipRecent).
+	stuckFlagOutcomeSkipped = "skipped"
 )
 
 var (
-	stuckFlagMetricsOnce   sync.Once
-	prometheusStuckFlags   *prometheus.CounterVec
-	prometheusStuckWarning *prometheus.CounterVec
+	stuckFlagMetricsOnce      sync.Once
+	prometheusStuckFlags      *prometheus.CounterVec
+	prometheusStuckWarning    *prometheus.CounterVec
+	prometheusStuckFlagPanics *prometheus.CounterVec
 )
 
 func initStuckFlagMetrics() {
@@ -465,7 +873,7 @@ func initStuckFlagMetrics() {
 				Namespace: "teranode",
 				Subsystem: "utxo",
 				Name:      "stuck_flags_total",
-				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found",
+				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
 			},
 			[]string{"outcome", "flag", "record", "caller", "reason"},
 		)
@@ -477,6 +885,15 @@ func initStuckFlagMetrics() {
 				Help:      "What the stuck-flag check reported without refusing the clear, by reason (missing_page, missing_raw_data) and caller",
 			},
 			[]string{"reason", "caller"},
+		)
+		prometheusStuckFlagPanics = promauto.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: "teranode",
+				Subsystem: "utxo",
+				Name:      "stuck_flag_check_panics_total",
+				Help:      "Refused spends' stuck-flag checks that panicked, were recovered and ended with an error, by caller",
+			},
+			[]string{"caller"},
 		)
 	})
 }

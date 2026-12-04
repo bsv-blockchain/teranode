@@ -1,0 +1,21 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index 3942b3db1..e8ec7361a 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6764,14 +6764,14 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
+ 					position = positions[i]
+ 				}
+ 
+ 				_, wasSet[i] = stp.currentTxMap.SetIfNotExistsAt(hash, flatInpoints[i], position)
+ 			}
+ 		}
+-		for i, set := range wasSet {
+-			if set {
++		for i := range wasSet {
++			{ // mutant: keep every lost-block node, also the ones already pending
+ 				allNodes = append(allNodes, flatNodes[i])
+ 			}
+ 		}
+ 	}
+ 
+ 	// Step 4: Collect previous mempool nodes (already in currentTxMap). One that spends a

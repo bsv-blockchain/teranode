@@ -70,6 +70,7 @@ func TestConformance(t *testing.T) {
 	t.Run("SetMined", func(t *testing.T) {
 		db, _ := newUncheckpointedStore(t)
 		tests.SetMined(t, db)
+		tests.SetMinedMissingRecord(t, db)
 	})
 
 	t.Run("Conflicting", func(t *testing.T) {

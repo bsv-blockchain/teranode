@@ -154,7 +154,15 @@ teranode-cli clear-stuck-flags --tx <txid>
 Use `--block <hash>` for every transaction of a block. At
 `utxostore_laneMigration` `off` and `shadow`, a refusal of `not_mined` is correct: an
 unmined transaction keeps its flags. See
-"Clear Stuck Flags" in the developer's CLI guide for the other reasons.
+"Clear Stuck Flags" in the developer's CLI guide for the other reasons. At
+`utxostore_laneMigration` `shadow`, the node checks the parent of a refused
+spend itself. A check that finds a flag the command would clear counts
+`outcome="would_clear"` in `teranode_utxo_stuck_flags_total`. A check can
+also fail or stop at its deadline, and the validator skips one
+(`outcome="skipped"`) when the same parent is being checked or was checked in
+the last 30 seconds. A check that panics is counted in
+`teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its
+stack.
 
 ## Grafana Shows No Data
 

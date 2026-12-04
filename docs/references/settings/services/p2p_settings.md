@@ -236,23 +236,35 @@ p2p_enable_mdns=false     # mDNS peer discovery
 p2p_allow_private_ips=false  # RFC1918 private networks
 ```
 
-`p2p_allow_private_ips` also governs the static SSRF check on peer-supplied DataHub URLs:
-with `true` the address checks are skipped, so an announced URL naming a private, loopback or
-link-local address is accepted into the peer registry. The URL must still be a clean base URL
-(http or https, no credentials, query or fragment) either way, because fetch paths are joined
-onto it.
+`p2p_allow_private_ips` also governs the static SSRF check on peer-supplied DataHub URLs.
+With `false` (the default) a literal-IP URL is rejected if it is not a global unicast address,
+or if it falls in one of an enumerated list of special-purpose blocks: loopback, RFC1918
+private, RFC6598 shared address space (100.64.0.0/10, carrier NAT and Tailscale-style
+overlays), link-local, multicast, broadcast, unspecified, benchmarking, documentation and
+reserved ranges, the IPv6 transition ranges that embed an IPv4 address, and the IPv6
+site-local (fec0::/10), ORCHID and SRv6 SID ranges. The list is a denylist, not a rule: a
+special-purpose block it does not name is accepted. A rejected URL is not merely ignored: the
+announcing peer is charged a protocol violation, so a node that keeps advertising such an
+address is banned by its peers after a few announcements. With `true` the address checks are
+skipped, so an announced URL naming any such address is accepted into the peer registry. The
+URL must still be a clean base URL (http or https, no credentials, query or fragment) either
+way, because fetch paths are joined onto it.
 
 At connection time, every outbound request to a peer-supplied URL - availability probes and
 block/subtree fetches alike - resolves the hostname and checks each address:
 
-- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10) and unspecified
-  addresses are refused regardless of this setting. Accepting such a URL therefore does not
+- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10), unspecified and
+  this-network (0.0.0.0/8) addresses are refused regardless of this setting. Accepting such a URL therefore does not
   make it reachable.
 - Private-network addresses (RFC1918, IPv6 ULA fc00::/7 and shared address space
   100.64.0.0/10) are refused unless this setting is `true`. With the default `false`, a
   hostname that resolves to a private address is treated exactly like a private IP literal.
   Nodes that peer over a private network, such as Kubernetes clusters using
   `svc.cluster.local` DataHub URLs or multi-node compose stacks, must set it to `true`.
+- The other special-purpose ranges the static check rejects (benchmarking, documentation,
+  reserved, multicast, the IPv6 transition, site-local, ORCHID and SRv6 SID ranges) are not
+  refused at connection time. They are blocked for literal-IP URLs only: a hostname that
+  resolves into one of them is dialled.
 - With the setting `true`, a hostname that resolved to a public address within the last ten
   minutes may not resolve to a private one, and an answer mixing public and private addresses
   is refused. This stops a peer's DNS rebinding a public name onto an internal service

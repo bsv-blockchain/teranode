@@ -136,11 +136,12 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 
 	// The CTE form works on both Postgres and SQLite (see PreviousOutputsDecorate).
 	// The height subquery is served by block_ids' (transaction_id, block_id) key.
-	// lane_position is the parent's own lane position, NULL for a record created without one.
+	// lane_position is the parent's own lane position, NULL for a record created without one;
+	// coinbase marks a coinbase parent for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 	q := `WITH v(h, i) AS (` + valuesClause + `)
 		SELECT t.hash, v.i, o.transaction_id IS NOT NULL, o.satoshis, o.locking_script,
 		       (SELECT MIN(b.block_height) FROM block_ids b WHERE b.transaction_id = t.id),
-		       t.lane_position
+		       t.lane_position, t.coinbase
 		FROM v
 		JOIN transactions t ON t.hash = v.h
 		LEFT JOIN outputs o ON o.transaction_id = t.id AND o.idx = v.i`
@@ -162,9 +163,10 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 			lockingScript []byte
 			height        *uint32
 			lanePosition  sql.NullInt64
+			isCoinbase    bool
 		)
 
-		if err := rows.Scan(&hashBytes, &idx, &hasOutput, &satoshis, &lockingScript, &height, &lanePosition); err != nil {
+		if err := rows.Scan(&hashBytes, &idx, &hasOutput, &satoshis, &lockingScript, &height, &lanePosition, &isCoinbase); err != nil {
 			return nil, err
 		}
 
@@ -180,6 +182,7 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []outpointPair) (m
 		answer := utxo.ParentOutput{
 			Status:        utxo.ParentOutputNotMined,
 			LockingScript: bscript.NewFromBytes(lockingScript),
+			IsCoinbase:    isCoinbase,
 		}
 
 		if satoshis != nil {

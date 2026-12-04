@@ -1,11 +1,14 @@
 package netsync
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
@@ -17,16 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault proves that when the
-// block-assembly gate fails for a block on the unified below-checkpoint route, the error
-// HandleConvertedBlock returns is a local fault (errors.IsTransientLocalError), not
-// a bare passthrough of WaitForBlockAssemblyReady's error — so a parked gate
-// throttles re-delivery through the local-fault path instead of churning the
-// sync peer as if the block itself were bad.
-//
-// Ported from the deleted HandleBlockDirect route: HandleConvertedBlock carries
-// the identical unifiedRoute wrap (handle_block.go), so the same gate-failure
-// classification is exercised here through the converted-record route instead.
+// TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault proves that a parked
+// block-assembly gate on the unified route comes back as a ServiceError, which the park
+// reads as retry-later; the gate's bare error would make it delete its only copy.
 func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -57,19 +53,32 @@ func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.
 		utxoStore:        &outpointOnlySpyStore{NullStore: &nullstore.NullStore{}},
 	}
 
+	wireHeader := wire.BlockHeader{PrevBlock: chainhash.Hash{0x02}, MerkleRoot: chainhash.Hash{0x03}}
+
+	var headerBytes bytes.Buffer
+	require.NoError(t, wireHeader.Serialize(&headerBytes))
+
+	header, err := model.NewBlockHeaderFromBytes(headerBytes.Bytes())
+	require.NoError(t, err)
+
+	// Proven, so the record passes the unproven-record refusal, which is also a ServiceError,
+	// and reaches the gate.
+	hash := *header.Hash()
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: int32(blockHeight), Hash: &hash}}
+	sm.headerCache = newHeaderCache().WithCheckpoints(params.Checkpoints)
+	require.True(t, sm.headerCache.Fill(wireHeader.PrevBlock, int32(blockHeight), []*wire.BlockHeader{&wireHeader}))
+	require.True(t, sm.blockOrigin(hash).headerProven, "precondition: the block must be proven")
 	require.True(t, sm.unifiedRoute(blockHeight), "precondition: this block must take the unified route")
 
-	header := &model.BlockHeader{
-		HashPrevBlock:  &chainhash.Hash{0x02},
-		HashMerkleRoot: &chainhash.Hash{0x03},
-	}
 	blk, err := model.NewBlock(header, coinbaseTx(t), nil, 1, 0, 0, 0)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 
-	err = sm.HandleConvertedBlock(ctx, nil, *header.Hash(), blk)
+	err = sm.HandleConvertedBlock(ctx, nil, hash, blk)
 	require.Error(t, err)
 	require.True(t, errors.IsTransientLocalError(err), "a parked gate on the unified route must be a local fault, got: %v", err)
+	require.Contains(t, err.Error(), "block assembly not ready")
+	blockAssembly.AssertCalled(t, "GetBlockAssemblyState", mock.Anything)
 }
