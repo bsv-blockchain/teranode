@@ -1,0 +1,27 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index c4ce66603..d5424a7bc 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6306,10 +6306,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	// them: that result covers the subtree file only, and their meta can still be in flight (PR 4b
+ 	// sends once). A send that writes the subtree is settled when its meta part is too, so a meta
+ 	// failure or its write time counts against the deadline there.
+-	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
+-		return err
+-	}
+-
+ 	stp.phases.done("store_wait")
+ 
+ 	// Run mark(true) and mark(false) concurrently — they operate on disjoint tx hash sets
+@@ -6335,6 +6331,11 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 		return err
+ 	}
+ 
++	// mutant: the stores run after the marks
++	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
++		return err
++	}
++
+ 	stp.phases.done("marks")
+ 
+ 	// Announce the subtrees stored above. They are in the store, so the store's Exists path

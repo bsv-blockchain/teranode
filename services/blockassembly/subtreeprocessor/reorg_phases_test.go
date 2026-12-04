@@ -200,7 +200,7 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 		want = append(want, forwardStepPhases...)
 	}
 
-	want = append(want, "mark_sets", "marks", "store_wait", "processed_at", "finalize")
+	want = append(want, "mark_sets", "store_wait", "marks", "announce", "processed_at", "finalize")
 
 	require.Equal(t, want, logger.phases("reorgBlocks"))
 }
@@ -666,7 +666,7 @@ func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
 			inject: func(sc *reorgScenario) {
 				sc.stp.utxoStore = markFailingStore{Store: sc.stp.utxoStore}
 			},
-			completed: []string{"move_back_finish", "forward_snapshot", "mark_sets"},
+			completed: []string{"move_back_finish", "forward_snapshot", "mark_sets", "store_wait"}, // the stores come before the marks
 			absent:    "marks",
 		},
 	}
