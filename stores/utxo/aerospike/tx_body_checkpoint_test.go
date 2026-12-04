@@ -2,6 +2,8 @@ package aerospike
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -10,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -19,12 +22,11 @@ import (
 // bodyTestCheckpoint is the highest checkpoint the body-skip tests give the store.
 const bodyTestCheckpoint = 1000
 
-// newBodyTestStore is a store on the shared server whose network has one checkpoint at
-// bodyTestCheckpoint, with utxostore_skipTxBodyBelowCheckpoint set to skip.
-func newBodyTestStore(t *testing.T, skip bool, adjust ...func(*settings.Settings)) *Store {
+// bodyTestSettings are settings whose network has one checkpoint at bodyTestCheckpoint, with
+// utxostore_skipTxBodyBelowCheckpoint set to skip.
+func bodyTestSettings(t *testing.T, skip bool, adjust ...func(*settings.Settings)) *settings.Settings {
 	t.Helper()
 
-	// Set before New: the store starts goroutines that read its settings.
 	tSettings := test.CreateBaseTestSettings(t)
 	params := *tSettings.ChainCfgParams
 	params.Checkpoints = []chaincfg.Checkpoint{{Height: bodyTestCheckpoint, Hash: &chainhash.Hash{}}}
@@ -35,7 +37,15 @@ func newBodyTestStore(t *testing.T, skip bool, adjust ...func(*settings.Settings
 		apply(tSettings)
 	}
 
-	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir())
+	return tSettings
+}
+
+// newBodyTestStore is a store on the shared server with bodyTestSettings.
+func newBodyTestStore(t *testing.T, skip bool, adjust ...func(*settings.Settings)) *Store {
+	t.Helper()
+
+	// Set before New: the store starts goroutines that read its settings.
+	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), bodyTestSettings(t, skip, adjust...), "&externalStore=file://"+t.TempDir())
 
 	return store
 }
@@ -59,7 +69,7 @@ func bodyTestTx(t *testing.T) *bt.Tx {
 func minedAt(heights ...uint32) utxo.CreateOption {
 	infos := make([]utxo.MinedBlockInfo, len(heights))
 	for i, h := range heights {
-		infos[i] = utxo.MinedBlockInfo{BlockID: h + 10_000, BlockHeight: h}
+		infos[i] = utxo.MinedBlockInfo{BlockID: h + 10_000, BlockHeight: h, OnLongestChain: true}
 	}
 
 	return utxo.WithMinedBlockInfo(infos...)
@@ -131,6 +141,7 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		{"setting off", false, 500, []utxo.CreateOption{minedAt(500)}, nil, false},
 		{"above the checkpoint", true, bodyTestCheckpoint + 1, []utxo.CreateOption{minedAt(bodyTestCheckpoint + 1)}, nil, false},
 		{"unmined", true, 500, nil, nil, false},
+		{"created above the checkpoint into a block below it", true, bodyTestCheckpoint + 1, []utxo.CreateOption{minedAt(500)}, nil, false},
 		{"a second block above the checkpoint", true, 500, []utxo.CreateOption{minedAt(500, bodyTestCheckpoint+1)}, nil, false},
 		{"conflicting", true, 500, []utxo.CreateOption{minedAt(500), utxo.WithConflicting(true)}, nil, false},
 		{"catch-up checkpoint configured", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){overridden}, false},
@@ -302,5 +313,73 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 			require.Error(t, err, "a body-less record names no parents to mark")
 		})
+	}
+}
+
+// TestBodylessRecordIsPruned prunes a spent body-less record the way it prunes a whole one: the
+// pruner reads no inputs from an inline record, so the missing bin must not hold it back.
+func TestBodylessRecordIsPruned(t *testing.T) {
+	ctx := context.Background()
+	tSettings := bodyTestSettings(t, true, func(s *settings.Settings) {
+		s.UtxoStore.DisableDAHCleaner = false
+		s.Pruner.UTXODefensiveEnabled = false
+	})
+
+	// A server of its own: a prune pass deletes every due record in the set.
+	server := acquireOwnTestServerForInternalTests(t)
+	storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
+	require.NoError(t, err)
+
+	store, err := New(ctx, ulogger.NewErrorTestLogger(t), tSettings, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(store.StopConflictingIndexSelfTest)
+	require.NoError(t, store.SetBlockHeight(bodyTestCheckpoint+1))
+
+	parents := map[string]*bt.Tx{}
+
+	for _, tc := range []struct {
+		name     string
+		height   uint32
+		bodyless bool
+	}{
+		{"body-less", 500, true},
+		{"whole", bodyTestCheckpoint + 1, false},
+	} {
+		parent := bodyTestTx(t)
+		_, err := store.Create(ctx, parent, tc.height, minedAt(tc.height))
+		require.NoError(t, err)
+		requireBodyShape(t, store, parent, tc.bodyless)
+
+		child := bt.NewTx()
+		for _, vout := range []uint32{0, 2} {
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: vout, Satoshis: parent.Outputs[vout].Satoshis, LockingScript: parent.Outputs[vout].LockingScript}))
+		}
+
+		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2500))
+
+		_, err = store.Spend(ctx, child, bodyTestCheckpoint+2)
+		require.NoError(t, err)
+		require.NotNil(t, rawBins(t, store, parent.TxIDChainHash())[fields.DeleteAtHeight.String()], "%s: fully spent, so due for deletion", tc.name)
+
+		parents[tc.name] = parent
+	}
+
+	UsePrunerServiceForTest(t)
+	require.NoError(t, store.CreateIndexIfNotExists(ctx, pruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
+	require.NoError(t, store.WaitForIndexReady(ctx, pruner.IndexName))
+
+	svc, err := store.GetPrunerService()
+	require.NoError(t, err)
+
+	_, err = svc.(*pruner.Service).PruneWithPartitions(ctx, 5000, "bodyless-prune", 1)
+	require.NoError(t, err)
+
+	for name, parent := range parents {
+		key, err := aerospike.NewKey(store.namespace, store.setName, parent.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		exists, err := store.client.Exists(nil, key)
+		require.NoError(t, err)
+		require.False(t, exists, "%s record is pruned", name)
 	}
 }
