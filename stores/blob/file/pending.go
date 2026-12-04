@@ -153,7 +153,7 @@ func (p *PendingFile) commit(ctx context.Context, key []byte, opts ...options.Fi
 
 	merged := options.MergeOptions(p.s.options, opts)
 
-	filename, err := p.s.publishFilename(key, p.fileType, merged)
+	filename, err := p.s.publishFilename(key, p.fileType, merged, opts)
 	if err != nil {
 		p.Abort()
 

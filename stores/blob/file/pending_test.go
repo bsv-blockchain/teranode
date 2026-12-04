@@ -77,7 +77,7 @@ func TestAPendingFileIsReadableUnderItsKeyOnceCommitted(t *testing.T) {
 func mustName(t *testing.T, f *File, key []byte) string {
 	t.Helper()
 
-	name, err := f.filenameFor(key, fileformat.FileTypeTesting, f.options)
+	name, err := f.constructFilename(key, fileformat.FileTypeTesting, nil)
 	require.NoError(t, err)
 
 	return name
