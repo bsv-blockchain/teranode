@@ -254,8 +254,8 @@ func testName(c deltaCase) string {
 }
 
 // TestReorgDelta_UnreadableSubtreeFails pins that no partial result is returned when a
-// lost subtree is missing or cannot be parsed, and that a missing winner subtree fails
-// the union build.
+// lost subtree is missing or cannot be parsed, or the context is cancelled, and that a
+// missing winner subtree fails the union build.
 func TestReorgDelta_UnreadableSubtreeFails(t *testing.T) {
 	stp, store := newTxMapTestProcessor(t)
 	ctx := context.Background()
@@ -283,6 +283,15 @@ func TestReorgDelta_UnreadableSubtreeFails(t *testing.T) {
 			require.Nil(t, set)
 		})
 	}
+
+	t.Run("cancelled context", func(t *testing.T) {
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		got, err := stp.computeReorgDelta(cancelled, d.lost, winners, 4)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got)
+	})
 }
 
 // TestReorgDelta_FallsBackToSubtreeToCheck pins the read order of CreateTransactionMap: a
