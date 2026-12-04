@@ -158,6 +158,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		// Track completed and failed deletions for this batch
 		completedIDs := make([]int64, 0, len(deletions))
 		failedIDs := make([]int64, 0, len(deletions))
+		terminalIDs := make([]int64, 0)
 
 		var deletedCount, notFoundCount, failCount, heldCount int64
 
@@ -202,6 +203,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 				// Check if this will be removed due to max retries
 				if int(deletion.RetryCount)+1 >= maxRetries {
+					terminalIDs = append(terminalIDs, deletion.Id)
 					s.logger.Errorf("[pruner][%s:%d] blob deletion: blob %x will be removed after %d failed attempts",
 						blockHashStr, blockHeight, deletion.BlobKey, maxRetries)
 					blobDeletionErrorsTotal.WithLabelValues(storeType.String()).Inc()
@@ -262,6 +264,9 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			blobDeletionErrorsTotal.WithLabelValues("completion").Inc()
 			// Batch will be released when token expires - deletions will be retried
 			break
+		}
+		for _, id := range terminalIDs {
+			delete(triedThisPass, id)
 		}
 
 		for storeType, dropped := range droppedMissing {

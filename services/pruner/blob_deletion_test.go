@@ -717,6 +717,37 @@ func TestBlobDeletion_FailedDeletionIsTriedOncePerPass(t *testing.T) {
 			require.Empty(t, pending, "the last attempt drops the deletion")
 		}
 	}
+
+	t.Run("terminal failures do not hold later deletions", func(t *testing.T) {
+		failing, err := blob.NewStore(ulogger.TestLogger{}, memoryURL)
+		require.NoError(t, err)
+		healthy, err := blob.NewStore(ulogger.TestLogger{}, memoryURL)
+		require.NoError(t, err)
+
+		server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+			storetypes.SUBTREESTORE: failingDelStore{Store: failing},
+			storetypes.TXSTORE:      healthy,
+		})
+		server.settings.Pruner.BlobDeletionBatchSize = 2
+		server.settings.Pruner.BlobDeletionMaxRetries = 1
+
+		seedBlobDeletions(t, sqlStore, failing, storetypes.SUBTREESTORE, 9, 7)
+		healthyKeys := seedBlobDeletions(t, sqlStore, healthy, storetypes.TXSTORE, 10, 1)
+
+		server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+		event, err := observer.waitFor(5 * time.Second)
+		require.NoError(t, err)
+		require.Equal(t, int64(7), event.failCount)
+		require.Equal(t, int64(1), event.successCount, "terminal failures must not stop the pass before the healthy deletion")
+
+		pending, err := sqlStore.GetPendingBlobDeletions(ctx, 10, 10)
+		require.NoError(t, err)
+		require.Empty(t, pending)
+
+		exists, err := healthy.Exists(ctx, healthyKeys[0], fileformat.FileTypeTesting)
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
 }
 
 // blobDeletionServiceClient hands the pruner's two batch calls to a real blockchain service
