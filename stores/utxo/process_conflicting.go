@@ -360,7 +360,7 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		affected = affected.without(confirmed)
 	}
 	// Under strict lane input a winner spending a parent without a lane position is refused here,
-	// before the recovery checklist is saved or any owner unspent.
+	// before the forward step below unspends the original owners.
 	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
 		return nil, nil, err
 	}

@@ -192,9 +192,9 @@ type SpendLaneChecker interface {
 }
 
 // checkConflictLanes is the strict refusal of conflict processing (ProcessConflicting): under strict
-// lane input it refuses a winner's spend of a parent without a lane position before the recovery
-// checklist is saved or any owner unspent. The restore that follows, and a rollback's restore of
-// the original owners, then never meet a refusal halfway, which would leave an output with no
+// lane input it refuses a winner's spend of a parent without a lane position before the forward step
+// unspends the original owners. The restore of the winners that follows, and a rollback's restore
+// of the original owners, then never meet a refusal halfway, which would leave an output with no
 // owner. A store that checks coins (SpendLaneChecker) checks the winners' coins; otherwise the
 // parents' own positions are read, from the store that is strict, not a cache in front of it.
 func checkConflictLanes(ctx context.Context, s Store, spends []*Spend) error {

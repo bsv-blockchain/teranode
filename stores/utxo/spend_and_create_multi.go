@@ -503,9 +503,9 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		}
 
 		if position != lane.None {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))...)
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))...)
 		} else {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, items.option(i), spendOnly, requireParentOutputs)...)
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs)...)
 		}
 
 		fillSpendLanes(spends, parentLanes)
@@ -729,10 +729,11 @@ func (l *listLanes) completeCopies(positions map[chainhash.Hash]uint64) {
 	}
 }
 
-// copyOption returns opts with transaction i's copy of its parents' positions, if the list has one,
-// for a spend-only call: the copy shows the call its parents were checked.
-func (l *listLanes) copyOption(i int, opts ...CreateOption) []CreateOption {
-	if l == nil || l.copies[i] == nil {
+// copyOption returns opts with transaction i's copy of its parents' positions for a spend-only
+// call, when the list checked its parents under strict lane input and has a copy: the copy shows
+// the call its parents were checked, so it does not read them again.
+func (l *listLanes) copyOption(i int, checked bool, opts ...CreateOption) []CreateOption {
+	if l == nil || !checked || l.copies[i] == nil {
 		return opts
 	}
 
