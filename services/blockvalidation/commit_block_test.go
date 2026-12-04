@@ -20,16 +20,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newCommitBlockHarness builds the minimal in-memory harness for TestCommitBlock_AddsBlockAndSetsExists.
+// newCommitBlockHarness builds the minimal in-memory harness for the commitBlock tests.
 //
 // It creates:
 //   - a sqlitememory blockchain store (genesis auto-inserted)
 //   - a LocalClient wrapping that store (provides real GetBlockExists/GetBlockIsMined)
-//   - a BlockValidation wired to the LocalClient
+//   - a BlockValidation wired to the LocalClient, or to wrap(LocalClient) when wrap is given
 //   - a mined block chained from genesis with a valid proof-of-work and block.ID pre-assigned
 //
-// The block has no subtrees so unlockSubtreeTransactionsIfNeeded is a no-op.
-func newCommitBlockHarness(t *testing.T) (*BlockValidation, *model.Block, context.Context) {
+// NewBlockValidation starts loops that read blockchainClient, so a wrapper goes in here, never
+// by assigning the field afterwards. The block has no subtrees so unlockSubtreeTransactionsIfNeeded
+// is a no-op.
+func newCommitBlockHarness(t *testing.T, wrap ...func(blockchain.ClientI) blockchain.ClientI) (*BlockValidation, *model.Block, context.Context) {
 	t.Helper()
 	initPrometheusMetrics()
 
@@ -50,7 +52,12 @@ func newCommitBlockHarness(t *testing.T) (*BlockValidation, *model.Block, contex
 	subtreeStore := blobmemory.New()
 	mockUTXO := &utxo.MockUtxostore{}
 
-	bv := NewBlockValidation(ctx, logger, tSettings, blockchainClient, subtreeStore, nil, mockUTXO, nil, nil)
+	var bvClient blockchain.ClientI = blockchainClient
+	for _, w := range wrap {
+		bvClient = w(bvClient)
+	}
+
+	bv := NewBlockValidation(ctx, logger, tSettings, bvClient, subtreeStore, nil, mockUTXO, nil, nil)
 
 	// Build a coinbase paying block-1 subsidy; the private key / address are
 	// throwaway since we never validate scripts here.
@@ -144,12 +151,12 @@ func TestCommitBlock_AddsBlockAndSetsExists(t *testing.T) {
 // response cache and notify every subscriber, all inside the one stage every block passes
 // through in order: 2.6 ms a block measured on a mainnet sync.
 func TestCommitBlock_WritesSubtreesSetOnceAtInsert(t *testing.T) {
-	u, block, ctx := newCommitBlockHarness(t)
-
 	// The real local client with every call logged. Every call goes straight to the sqlitememory
 	// store, so the block row read back below is the store's own answer, not a mock's.
 	calls := fault.NewPlan()
-	u.blockchainClient = fault.NewBlockchainClient(u.blockchainClient, calls)
+	u, block, ctx := newCommitBlockHarness(t, func(c blockchain.ClientI) blockchain.ClientI {
+		return fault.NewBlockchainClient(c, calls)
+	})
 
 	require.NoError(t, u.commitBlock(ctx, block, "test-peer", "commitBlock"))
 
