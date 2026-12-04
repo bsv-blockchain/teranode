@@ -1,0 +1,306 @@
+package aerospike
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/require"
+)
+
+// bodyTestCheckpoint is the highest checkpoint the body-skip tests give the store.
+const bodyTestCheckpoint = 1000
+
+// newBodyTestStore is a store on the shared server whose network has one checkpoint at
+// bodyTestCheckpoint, with utxostore_skipTxBodyBelowCheckpoint set to skip.
+func newBodyTestStore(t *testing.T, skip bool, adjust ...func(*settings.Settings)) *Store {
+	t.Helper()
+
+	// Set before New: the store starts goroutines that read its settings.
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: bodyTestCheckpoint, Hash: &chainhash.Hash{}}}
+	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.SkipTxBodyBelowCheckpoint = skip
+
+	for _, apply := range adjust {
+		apply(tSettings)
+	}
+
+	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir())
+
+	return store
+}
+
+// bodyTestTx is a small transaction with a spendable output, a data output no spend can read, and
+// a second spendable output.
+func bodyTestTx(t *testing.T) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	tx.LockTime = NextUniqueLockTime()
+
+	require.NoError(t, tx.From("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, "76a914000000000000000000000000000000000000000088ac", 100000))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+	require.NoError(t, tx.AddOpReturnOutput([]byte("data no spend can read")))
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2000))
+
+	return tx
+}
+
+func minedAt(heights ...uint32) utxo.CreateOption {
+	infos := make([]utxo.MinedBlockInfo, len(heights))
+	for i, h := range heights {
+		infos[i] = utxo.MinedBlockInfo{BlockID: h + 10_000, BlockHeight: h}
+	}
+
+	return utxo.WithMinedBlockInfo(infos...)
+}
+
+// rawBins reads a record's bins straight from the server.
+func rawBins(t *testing.T, store *Store, hash *chainhash.Hash) aerospike.BinMap {
+	t.Helper()
+
+	key, err := aerospike.NewKey(store.namespace, store.setName, hash[:])
+	require.NoError(t, err)
+
+	rec, err := store.client.Get(nil, key)
+	require.NoError(t, err)
+
+	return rec.Bins
+}
+
+// requireBodyShape checks the stored record: no inputs bin and an empty outputs slot where utxos
+// has one when the body was skipped, the whole body otherwise.
+func requireBodyShape(t *testing.T, store *Store, tx *bt.Tx, skipped bool) {
+	t.Helper()
+
+	bins := rawBins(t, store, tx.TxIDChainHash())
+
+	outputs, ok := bins[fields.Outputs.String()].([]interface{})
+	require.True(t, ok, "outputs bin")
+	require.Len(t, outputs, len(tx.Outputs))
+
+	utxos, ok := bins[fields.Utxos.String()].([]interface{})
+	require.True(t, ok, "utxos bin")
+
+	if !skipped {
+		require.NotNil(t, bins[fields.Inputs.String()], "inputs bin")
+
+		for i := range tx.Outputs {
+			require.NotNil(t, outputs[i], "output %d", i)
+		}
+
+		return
+	}
+
+	require.Nil(t, bins[fields.Inputs.String()], "inputs bin")
+
+	for i := range tx.Outputs {
+		require.Equal(t, utxos[i] == nil, outputs[i] == nil, "output %d and its utxo slot", i)
+	}
+
+	require.Nil(t, outputs[1], "the data output")
+	require.Equal(t, tx.Outputs[0].Bytes(), outputs[0])
+	require.Equal(t, tx.Outputs[2].Bytes(), outputs[2])
+}
+
+// TestSkipTxBodyAtCreate pins which creates drop the body: only a create the setting covers whose
+// every block is at or below the checkpoint, so nothing that can be un-mined loses its inputs.
+func TestSkipTxBodyAtCreate(t *testing.T) {
+	overridden := func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 500 }
+
+	cases := []struct {
+		name    string
+		skip    bool
+		height  uint32
+		opts    []utxo.CreateOption
+		adjust  []func(*settings.Settings)
+		skipped bool
+	}{
+		{"below the checkpoint", true, 500, []utxo.CreateOption{minedAt(500)}, nil, true},
+		{"at the checkpoint", true, bodyTestCheckpoint, []utxo.CreateOption{minedAt(bodyTestCheckpoint)}, nil, true},
+		{"setting off", false, 500, []utxo.CreateOption{minedAt(500)}, nil, false},
+		{"above the checkpoint", true, bodyTestCheckpoint + 1, []utxo.CreateOption{minedAt(bodyTestCheckpoint + 1)}, nil, false},
+		{"unmined", true, 500, nil, nil, false},
+		{"a second block above the checkpoint", true, 500, []utxo.CreateOption{minedAt(500, bodyTestCheckpoint+1)}, nil, false},
+		{"conflicting", true, 500, []utxo.CreateOption{minedAt(500), utxo.WithConflicting(true)}, nil, false},
+		{"catch-up checkpoint configured", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){overridden}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newBodyTestStore(t, tc.skip, tc.adjust...)
+			tx := bodyTestTx(t)
+
+			_, err := store.Create(context.Background(), tx, tc.height, tc.opts...)
+			require.NoError(t, err)
+
+			requireBodyShape(t, store, tx, tc.skipped)
+		})
+	}
+}
+
+// TestBodylessRecordReaders pins what a body-less record answers: Tx nil and no inpoints without an
+// error, as utxoset answers, while every spendable output stays readable for a spend above the
+// checkpoint. A record written with its body reads as before in the same batch.
+func TestBodylessRecordReaders(t *testing.T) {
+	ctx := context.Background()
+	store := newBodyTestStore(t, true)
+
+	bodyless := bodyTestTx(t)
+	_, err := store.Create(ctx, bodyless, 500, minedAt(500))
+	require.NoError(t, err)
+
+	whole := bodyTestTx(t)
+	_, err = store.Create(ctx, whole, bodyTestCheckpoint+1, minedAt(bodyTestCheckpoint+1))
+	require.NoError(t, err)
+
+	t.Run("fields.Tx", func(t *testing.T) {
+		data, err := store.Get(ctx, bodyless.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Nil(t, data.Tx)
+
+		data, err = store.Get(ctx, whole.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Equal(t, whole.TxIDChainHash(), data.Tx.TxIDChainHash())
+	})
+
+	t.Run("default fields", func(t *testing.T) {
+		data, err := store.Get(ctx, bodyless.TxIDChainHash())
+		require.NoError(t, err)
+		require.Nil(t, data.Tx)
+		require.Empty(t, data.TxInpoints.ParentTxHashes)
+		require.Equal(t, []uint32{500}, data.BlockHeights)
+		require.Equal(t, uint64(bodyless.Size()), data.SizeInBytes)
+	})
+
+	t.Run("fields.TxInpoints", func(t *testing.T) {
+		data, err := store.Get(ctx, bodyless.TxIDChainHash(), fields.TxInpoints)
+		require.NoError(t, err)
+		require.Empty(t, data.TxInpoints.ParentTxHashes)
+
+		data, err = store.Get(ctx, whole.TxIDChainHash(), fields.TxInpoints)
+		require.NoError(t, err)
+		require.Len(t, data.TxInpoints.ParentTxHashes, 1)
+	})
+
+	t.Run("one batch holding both shapes", func(t *testing.T) {
+		items := []*utxo.UnresolvedMetaData{{Hash: *bodyless.TxIDChainHash()}, {Hash: *whole.TxIDChainHash(), Idx: 1}}
+		require.NoError(t, store.BatchDecorate(ctx, items, fields.Tx, fields.TxInpoints))
+
+		require.NoError(t, items[0].Err)
+		require.Nil(t, items[0].Data.Tx)
+		require.NoError(t, items[1].Err)
+		require.NotNil(t, items[1].Data.Tx)
+		require.Len(t, items[1].Data.TxInpoints.ParentTxHashes, 1)
+	})
+
+	t.Run("fields.Outputs", func(t *testing.T) {
+		items := []*utxo.UnresolvedMetaData{{Hash: *bodyless.TxIDChainHash()}}
+		require.NoError(t, store.BatchDecorate(ctx, items, fields.Outputs))
+		require.NoError(t, items[0].Err)
+
+		outputs := items[0].Data.Tx.Outputs
+		require.Len(t, outputs, 3)
+		require.Equal(t, bodyless.Outputs[0].Bytes(), outputs[0].Bytes())
+		require.Nil(t, outputs[1])
+		require.Equal(t, bodyless.Outputs[2].Bytes(), outputs[2].Bytes())
+	})
+
+	t.Run("parent outputs for a spend", func(t *testing.T) {
+		hash := *bodyless.TxIDChainHash()
+		answers, err := store.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: hash, Vout: 0}, {TxID: hash, Vout: 1}, {TxID: hash, Vout: 2}, {TxID: hash, Vout: 3}})
+		require.NoError(t, err)
+
+		require.Equal(t, utxo.ParentOutputMined, answers[0].Status)
+		require.Equal(t, bodyless.Outputs[0].Satoshis, answers[0].Satoshis)
+		require.Equal(t, *bodyless.Outputs[0].LockingScript, *answers[0].LockingScript)
+		require.Equal(t, uint32(500), answers[0].Height)
+		require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[1].Status)
+		require.Equal(t, utxo.ParentOutputMined, answers[2].Status)
+		require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[3].Status)
+
+		child := bt.NewTx()
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: &hash, Vout: 2}))
+		child.Inputs[0].PreviousTxScript = nil
+		require.NoError(t, store.PreviousOutputsDecorate(ctx, child))
+		require.Equal(t, bodyless.Outputs[2].Satoshis, child.Inputs[0].PreviousTxSatoshis)
+		require.Equal(t, *bodyless.Outputs[2].LockingScript, *child.Inputs[0].PreviousTxScript)
+	})
+
+	t.Run("a seeded record without inputs keeps its outputs-only transaction", func(t *testing.T) {
+		seeded := bt.NewTx()
+		seeded.LockTime = NextUniqueLockTime()
+		require.NoError(t, seeded.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
+
+		_, err := store.Create(ctx, seeded, 500, minedAt(500))
+		require.NoError(t, err)
+
+		data, err := store.Get(ctx, seeded.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.NotNil(t, data.Tx)
+		require.Empty(t, data.Tx.Inputs)
+		require.Len(t, data.Tx.Outputs, 1)
+	})
+
+	t.Run("a missing inputs bin above the checkpoint is still an error", func(t *testing.T) {
+		key, err := aerospike.NewKey(store.namespace, store.setName, whole.TxIDChainHash()[:])
+		require.NoError(t, err)
+		require.NoError(t, store.client.PutBins(nil, key, aerospike.NewBin(fields.Inputs.String(), nil)))
+
+		_, getErr := store.Get(ctx, whole.TxIDChainHash(), fields.TxInpoints)
+		require.Error(t, getErr)
+	})
+}
+
+// TestBodylessRecordSpendAndMine runs the record writes on a body-less record through the Lua
+// package and, where the server is the BSV fork, the native module: neither reads the body bins.
+func TestBodylessRecordSpendAndMine(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		name := "lua"
+		if native {
+			name = "native"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newBodyTestStore(t, true, func(s *settings.Settings) { s.Aerospike.UseNativeTeranodeOps = native })
+
+			parent := bodyTestTx(t)
+			_, err := store.Create(ctx, parent, 500, minedAt(500))
+			require.NoError(t, err)
+
+			blockIDs, err := store.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 20_500, BlockHeight: 501, OnLongestChain: true})
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{10_500, 20_500}, blockIDs[*parent.TxIDChainHash()])
+
+			child := bt.NewTx()
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: 2, Satoshis: parent.Outputs[2].Satoshis, LockingScript: parent.Outputs[2].LockingScript}))
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1500))
+
+			spends, err := store.Spend(ctx, child, 502)
+			require.NoError(t, err)
+			require.Len(t, spends, 1)
+
+			spend, err := store.GetSpend(ctx, spends[0])
+			require.NoError(t, err)
+			require.NotNil(t, spend.SpendingData)
+			require.Equal(t, child.TxIDChainHash(), spend.SpendingData.TxID)
+
+			bins := rawBins(t, store, parent.TxIDChainHash())
+			require.Nil(t, bins[fields.Inputs.String()], "a spend does not bring the inputs back")
+
+			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+			require.Error(t, err, "a body-less record names no parents to mark")
+		})
+	}
+}

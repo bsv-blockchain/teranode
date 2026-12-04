@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -112,16 +113,24 @@ func freeSpentOutput(ctx context.Context, store utxostore.Store, parent *chainha
 		return errors.NewStorageError("failed to look up spender %s", spender, err)
 	}
 
-	parentMeta, err := store.Get(ctx, parent, fields.Tx)
+	// The parent's output, not its body: a store can hold a live output without the body, as
+	// utxostore_skipTxBodyBelowCheckpoint does below the checkpoint.
+	answers, err := store.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *parent, Vout: vout}})
 	if err != nil {
 		return errors.NewStorageError("failed to read parent %s", parent, err)
 	}
 
-	if parentMeta.Tx == nil || int(vout) >= len(parentMeta.Tx.Outputs) {
+	if answers[0].Err != nil {
+		return errors.NewStorageError("failed to read parent %s", parent, answers[0].Err)
+	}
+
+	if answers[0].Status != utxostore.ParentOutputMined && answers[0].Status != utxostore.ParentOutputNotMined {
 		return errors.NewInvalidArgumentError("parent %s has no output %d", parent, vout)
 	}
 
-	utxoHash, err := util.UTXOHashFromOutput(parent, parentMeta.Tx.Outputs[vout], vout)
+	output := &bt.Output{Satoshis: answers[0].Satoshis, LockingScript: answers[0].LockingScript}
+
+	utxoHash, err := util.UTXOHashFromOutput(parent, output, vout)
 	if err != nil {
 		return errors.NewProcessingError("failed to hash %s:%d", parent, vout, err)
 	}

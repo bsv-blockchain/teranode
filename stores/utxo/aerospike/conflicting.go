@@ -64,6 +64,12 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 				return err
 			}
 
+			// A record without its body (below the checkpoint with utxostore_skipTxBodyBelowCheckpoint
+			// on) names no parents to update; nothing below the checkpoint can become conflicting.
+			if txMeta.Tx == nil {
+				return errors.NewProcessingError("[SetConflicting][%s] the store holds no body for this transaction, so its parents cannot be updated", txHash.String())
+			}
+
 			txs[idx] = txMeta.Tx
 
 			return nil
