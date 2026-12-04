@@ -272,11 +272,15 @@ func (s *Store) recordUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap) 
 
 	slots := make([][]byte, totalUtxos)
 
-	if err := fillUtxoHashes(txHash, bins, 0, slots); err != nil {
+	if err := fillUtxoHashes(txHash, bins, 0, slots, s.recordSlots(totalUtxos, 0)); err != nil {
 		return nil, err
 	}
 
+	// A missing or wrong page count would leave outputs on unread pages looking unspendable.
 	totalExtraRecs, _ := bins[fields.TotalExtraRecs.String()].(int)
+	if wantPages := (max(totalUtxos, 1) - 1) / s.utxoBatchSize; totalExtraRecs != wantPages {
+		return nil, errors.NewStorageError("[TrimExternalTx][%s] the record has totalExtraRecs %d, but %d outputs need %d page records", txHash.String(), totalExtraRecs, totalUtxos, wantPages)
+	}
 
 	for recordNum := 1; recordNum <= totalExtraRecs; recordNum++ {
 		pageKey, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, uint32(recordNum))) // nolint:gosec
@@ -289,7 +293,7 @@ func (s *Store) recordUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap) 
 			return nil, errors.NewStorageError("[TrimExternalTx][%s] could not read page record %d", txHash.String(), recordNum, aErr)
 		}
 
-		if err := fillUtxoHashes(txHash, page.Bins, recordNum*s.utxoBatchSize, slots); err != nil {
+		if err := fillUtxoHashes(txHash, page.Bins, recordNum*s.utxoBatchSize, slots, s.recordSlots(totalUtxos, recordNum)); err != nil {
 			return nil, err
 		}
 	}
@@ -297,12 +301,23 @@ func (s *Store) recordUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap) 
 	return slots, nil
 }
 
+// recordSlots is how many output slots record recordNum of a transaction with totalUtxos outputs
+// holds: utxoBatchSize, or fewer in the last record.
+func (s *Store) recordSlots(totalUtxos, recordNum int) int {
+	return max(0, min(s.utxoBatchSize, totalUtxos-recordNum*s.utxoBatchSize))
+}
+
 // fillUtxoHashes copies the utxo hash of each slot in one record's utxos bin into slots from
-// offset on. A slot is nil, a 32-byte hash, or the hash followed by spending data.
-func fillUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap, offset int, slots [][]byte) error {
+// offset on. A slot is nil, a 32-byte hash, or the hash followed by spending data. The bin must
+// hold exactly want slots.
+func fillUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap, offset int, slots [][]byte, want int) error {
 	list, ok := bins[fields.Utxos.String()].([]interface{})
 	if !ok {
 		return errors.NewStorageError("[TrimExternalTx][%s] missing or malformed utxos bin (%T) at offset %d", txHash.String(), bins[fields.Utxos.String()], offset)
+	}
+
+	if len(list) != want {
+		return errors.NewStorageError("[TrimExternalTx][%s] the record at offset %d holds %d output slots, not %d", txHash.String(), offset, len(list), want)
 	}
 
 	for i, entry := range list {

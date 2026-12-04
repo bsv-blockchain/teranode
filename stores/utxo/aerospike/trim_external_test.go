@@ -227,14 +227,16 @@ func TestTrimExternalAtCreate(t *testing.T) {
 	}
 
 	keeps := []struct {
-		name    string
-		setting bool
-		mined   bool
-		height  uint32
+		name        string
+		setting     bool
+		mined       bool
+		conflicting bool
+		height      uint32
 	}{
-		{"setting on, mined above the checkpoint", true, true, trimTestCheckpoint + 1},
-		{"setting on, unmined", true, false, 500},
-		{"setting off, mined below the checkpoint", false, true, 500},
+		{"setting on, mined above the checkpoint", true, true, false, trimTestCheckpoint + 1},
+		{"setting on, unmined", true, false, false, 500},
+		{"setting off, mined below the checkpoint", false, true, false, 500},
+		{"setting on, conflicting, mined below the checkpoint", true, true, true, 500},
 	}
 
 	for _, tc := range keeps {
@@ -245,6 +247,10 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			var opts []utxo.CreateOption
 			if tc.mined {
 				opts = append(opts, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: tc.height}))
+			}
+
+			if tc.conflicting {
+				opts = append(opts, utxo.WithConflicting(true))
 			}
 
 			_, err := store.Create(context.Background(), tx, tc.height, opts...)
@@ -356,6 +362,21 @@ func TestTrimExternalTx(t *testing.T) {
 		wrong[0] = 1
 		slots[1] = wrong
 		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.Utxos.String(): slots}))
+
+		_, err := store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+		requireExternalFiles(t, store, hash, true, false)
+	})
+
+	t.Run("keeps .tx when a paged record has lost its page count", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		store.utxoBatchSize = 2
+		tx := createMined(t, store, []trimOutput{dataOutput, payOutput, payOutput}, 500)
+		hash := tx.TxIDChainHash()
+
+		key, keyErr := aerospike.NewKey(store.namespace, store.setName, hash[:])
+		require.NoError(t, keyErr)
+		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.TotalExtraRecs.String(): nil}))
 
 		_, err := store.TrimExternalTx(ctx, hash, false)
 		require.Error(t, err)
@@ -487,7 +508,7 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 		spent := append(append([]byte{}, hashBytes...), make([]byte, 36)...)
 
 		slots := make([][]byte, 3)
-		require.NoError(t, fillUtxoHashes(&hash, aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, hashBytes, spent}}, 0, slots))
+		require.NoError(t, fillUtxoHashes(&hash, aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, hashBytes, spent}}, 0, slots, 3))
 		require.Nil(t, slots[0])
 		require.Equal(t, hashBytes, slots[1])
 		require.Equal(t, hashBytes, slots[2], "a spent slot keeps only its utxo hash")
@@ -497,12 +518,13 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 			bins aerospike.BinMap
 		}{
 			{"no utxos bin", aerospike.BinMap{}},
-			{"more slots than totalUtxos", aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, nil, nil, nil}}},
+			{"more slots than the record should hold", aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, nil, nil, nil}}},
+			{"fewer slots than the record should hold", aerospike.BinMap{fields.Utxos.String(): []interface{}{nil, nil}}},
 			{"a slot shorter than a hash", aerospike.BinMap{fields.Utxos.String(): []interface{}{[]byte{1, 2, 3}}}},
 		}
 
 		for _, tc := range bad {
-			require.Error(t, fillUtxoHashes(&hash, tc.bins, 0, make([][]byte, 3)), tc.name)
+			require.Error(t, fillUtxoHashes(&hash, tc.bins, 0, make([][]byte, 3), 3), tc.name)
 		}
 	})
 
