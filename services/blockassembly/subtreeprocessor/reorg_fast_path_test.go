@@ -463,61 +463,67 @@ func TestReorgScenario_FastPathDeclinesASavedReorgDeletedTxsFile(t *testing.T) {
 	}
 }
 
-// A tx map with an entry no subtree has cannot be told from the real thing: the length check declines.
-func TestReorgScenario_FastPathDeclinesATxMapLongerThanTheAssembly(t *testing.T) {
-	requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
-		orphan := voutZeroInpoints(chainhash.Hash{9})
-		sc.stp.currentTxMap.Set(chainhash.Hash{0xaa}, &orphan)
-	}, "tx_map_length")
-}
+// Each row leaves state the fast path cannot prove right, so it declines with the reason and ends like
+// the slow path. An orphan map entry hidden by a missing one, or a foreign file under a lost subtree's key,
+// would otherwise drop transactions without a trace.
+func TestReorgScenario_FastPathDeclinesWhatTheStateCannotBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(t *testing.T, sc *reorgScenario)
+		reason string
+	}{
+		"tx map longer than the assembly": {
+			mutate: func(t *testing.T, sc *reorgScenario) {
+				orphan := voutZeroInpoints(chainhash.Hash{9})
+				sc.stp.currentTxMap.Set(chainhash.Hash{0xaa}, &orphan)
+			},
+			reason: "tx_map_length",
+		},
+		"suppressing map entry no subtree holds": {
+			mutate: func(t *testing.T, sc *reorgScenario) {
+				var d1 chainhash.Hash
 
-// One orphan entry plus one missing entry leaves the count right. An orphan equal to a raw D1 hash
-// would silently drop that transaction in the move-back's dedup, so the fast path checks that every raw
-// D1 hash the map suppresses sits at a pending position.
-func TestReorgScenario_FastPathDeclinesASuppressingMapEntryNoSubtreeHolds(t *testing.T) {
-	requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
-		var d1 chainhash.Hash
+				for _, h := range sc.rawD1() {
+					if !sc.inPending(h) {
+						d1 = h
 
-		for _, h := range sc.rawD1() {
-			if !sc.inPending(h) {
-				d1 = h
+						break
+					}
+				}
 
-				break
-			}
-		}
+				pending := sc.pendingOrder()
+				require.True(t, sc.stp.currentTxMap.Delete(pending[len(pending)-1]), "one pending entry gone, so the lengths agree")
 
-		pending := sc.pendingOrder()
-		require.True(t, sc.stp.currentTxMap.Delete(pending[len(pending)-1]), "one pending entry gone, so the lengths agree")
+				orphan := voutZeroInpoints(chainhash.Hash{9})
+				sc.stp.currentTxMap.Set(d1, &orphan)
+			},
+			reason: "suppressed_not_pending",
+		},
+		"unreadable lost subtree": {
+			mutate: func(t *testing.T, sc *reorgScenario) {
+				for _, st := range sc.lost.Subtrees {
+					require.NoError(t, sc.blobStore.Del(t.Context(), st[:], fileformat.FileTypeSubtreeMeta))
+				}
+			},
+			reason: "read_failed",
+		},
+		"foreign file under a lost subtree key": {
+			mutate: func(t *testing.T, sc *reorgScenario) {
+				require.Greater(t, len(sc.lost.Subtrees), 1)
 
-		orphan := voutZeroInpoints(chainhash.Hash{9})
-		sc.stp.currentTxMap.Set(d1, &orphan)
-	}, "suppressed_not_pending")
-}
+				foreign, err := sc.blobStore.Get(t.Context(), sc.forward[0].Subtrees[0][:], fileformat.FileTypeSubtree)
+				require.NoError(t, err)
 
-// A lost block whose subtree holds effective D1 but has no meta file cannot be read: the fast path
-// declines, and the slow path then fails on the same file.
-func TestReorgScenario_FastPathDeclinesAnUnreadableLostSubtree(t *testing.T) {
-	requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
-		for _, st := range sc.lost.Subtrees {
-			require.NoError(t, sc.blobStore.Del(t.Context(), st[:], fileformat.FileTypeSubtreeMeta))
-		}
-	}, "read_failed")
-}
-
-// A file stored under a lost subtree's key that is another subtree (here a winning block's) has leaves the
-// delta cannot tell from the real ones: the lost block's own transactions in that subtree would be dropped
-// without a trace. The stored root in the file header must match the key.
-func TestReorgScenario_FastPathDeclinesAForeignFileUnderALostSubtreeKey(t *testing.T) {
-	requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
-		require.Greater(t, len(sc.lost.Subtrees), 1)
-
-		foreign, err := sc.blobStore.Get(t.Context(), sc.forward[0].Subtrees[0][:], fileformat.FileTypeSubtree)
-		require.NoError(t, err)
-
-		key := sc.lost.Subtrees[1][:]
-		require.NoError(t, sc.blobStore.Del(t.Context(), key, fileformat.FileTypeSubtree))
-		require.NoError(t, sc.blobStore.Set(t.Context(), key, fileformat.FileTypeSubtree, foreign))
-	}, "read_failed")
+				key := sc.lost.Subtrees[1][:]
+				require.NoError(t, sc.blobStore.Del(t.Context(), key, fileformat.FileTypeSubtree))
+				require.NoError(t, sc.blobStore.Set(t.Context(), key, fileformat.FileTypeSubtree, foreign))
+			},
+			reason: "read_failed",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) { tc.mutate(t, sc) }, tc.reason)
+		})
+	}
 }
 
 // The disk tx map keeps a hint of the chained subtree each transaction is in, and a removal reads it. The
