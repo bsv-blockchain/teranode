@@ -52,9 +52,11 @@ one (pages first, the master last), or names what blocked the clear:
 block list at off and shadow, and from the lane rows at rows and lanes, which this build refuses
 at start, for the node and for this command alike. At rows and lanes the command's lane index
 loads the last 288 blocks and no older history, so a transaction mined before them is refused
-not_mined. Each clear expects the record unchanged since the check, so a lock written in between
-is kept. The one exception is an Aerospike transaction of one record, deleted and created again
-locked with the same block list and lane position.
+not_mined. Each clear expects the record unchanged since the check. On SQL and utxoset a lock
+written in between waits for the clear and stays. On Aerospike it makes the clear read and judge
+the transaction again, and the new lock is cleared only if the transaction is still mined. An
+Aerospike transaction of one record, deleted and created again locked with the same block list
+and lane position, looks unchanged and is cleared.
 
 It also warns, without refusing the clear, about a page record the master counts that does not exist
 and about an externally stored transaction whose raw data is missing from the blob store. It never
