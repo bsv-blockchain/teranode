@@ -395,7 +395,23 @@ type BlockAssemblerOption func(*blockAssemblerOptions)
 type blockAssemblerOptions struct {
 	txMetaEvictor    *subtreeprocessor.TxMetaEvictor
 	laneBitmapsKeep  subtreeprocessor.LaneBitmapsKeeper
+	storedSet        *subtreeprocessor.StoredSet
+	storeQueue       *subtreeprocessor.StoreQueue
 	retainedSubtrees func() []*subtree.Subtree
+}
+
+// WithStoreQueue gives the assembler's subtree processor the queue that takes its store requests
+// without ever blocking it (blockassembly_storedPrefixTemplate). Nil, the default, keeps the
+// blocking send on newSubtreeChan.
+func WithStoreQueue(q *subtreeprocessor.StoreQueue) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storeQueue = q }
+}
+
+// WithStoredSet gives the assembler's subtree processor the set of stored subtree roots it cuts
+// mining templates at (blockassembly_storedPrefixTemplate). Nil, the default, builds templates from
+// every completed subtree.
+func WithStoredSet(set *subtreeprocessor.StoredSet) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storedSet = set }
 }
 
 // WithRetainedSubtrees keeps the subtrees fn returns mapped when the subtree processor
@@ -469,11 +485,19 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		stpOpts = append(stpOpts, subtreeprocessor.WithTxMetaEvictor(options.txMetaEvictor))
 	}
 
+	if options.storedSet != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoredSet(options.storedSet))
+	}
+
 	if options.retainedSubtrees != nil {
 		stpOpts = append(stpOpts, subtreeprocessor.WithRetainedSubtrees(options.retainedSubtrees))
 	}
 	if options.laneBitmapsKeep != nil {
 		stpOpts = append(stpOpts, subtreeprocessor.WithLaneBitmapsKeeper(options.laneBitmapsKeep))
+	}
+
+	if options.storeQueue != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoreQueue(options.storeQueue))
 	}
 
 	subtreeProcessor, err := subtreeprocessor.NewSubtreeProcessor(ctx, logger, tSettings, subtreeStore, blockchainClient, utxoStore, newSubtreeChan, stpOpts...)
