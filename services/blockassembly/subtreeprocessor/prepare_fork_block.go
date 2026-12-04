@@ -30,11 +30,19 @@ type forkPrepared struct {
 	txMap       *SortedHashSet
 	conflicting []chainhash.Hash
 	err         error
+	charge      *forkCharge
+}
+
+// forkCharge is what the memory gate needs of a discarded set. It is kept apart from the entry, so a
+// retired set can be collected once its build ends while its charge stays.
+type forkCharge struct {
+	done    chan struct{}
+	txCount uint64 // set before done is closed
 }
 
 // retiredForkSet keeps a discarded set charged until a GC after its build has ended.
 type retiredForkSet struct {
-	entry    *forkPrepared
+	charge   *forkCharge
 	gcCycle  uint64
 	recorded bool
 }
@@ -76,12 +84,12 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle uint64) (uint64, error) {
 	for {
 		stp.preparedMu.Lock()
-		var unfinished *forkPrepared
+		var unfinished *forkCharge
 		for _, retired := range stp.retiredFork {
 			select {
-			case <-retired.entry.done:
+			case <-retired.charge.done:
 			default:
-				unfinished = retired.entry
+				unfinished = retired.charge
 			}
 			if unfinished != nil {
 				break
@@ -106,7 +114,7 @@ func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle u
 				retired.recorded = true
 			}
 			if sampleCycle <= retired.gcCycle {
-				bytes += retired.entry.txCount * fastPathSetBytesPerHash
+				bytes += retired.charge.txCount * fastPathSetBytesPerHash
 				kept = append(kept, retired)
 			}
 		}
@@ -159,6 +167,7 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 	}
 
 	e := &forkPrepared{tip: tipHash, done: make(chan struct{})}
+	e.charge = &forkCharge{done: e.done}
 
 	if parent != nil {
 		e.blocks = append(append(e.blocks, parent.blocks...), hash)
@@ -188,7 +197,7 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 		// another competitor: its fork replaces the one prepared
 		for _, existing := range stp.preparedFork {
 			existing.cancel()
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: existing})
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
 		}
 
 		stp.preparedFork = nil
@@ -206,7 +215,10 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 // runForkPrepare binds the block, checks the memory gate and builds the set of e, over the blocks of
 // the competitor too when parent is set. A failure takes e out of the slot.
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
-	defer close(e.done)
+	defer func() {
+		e.charge.txCount = e.txCount
+		close(e.done)
+	}()
 
 	e.err = stp.buildForkSet(ctx, e, parent, block)
 	if e.err != nil {
@@ -335,7 +347,7 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 		}
 
 		e.cancel()
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 	}
 
 	clear(stp.preparedFork[len(kept):])
@@ -349,7 +361,7 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 	for i, existing := range stp.preparedFork {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 			break
 		}
 	}
@@ -363,7 +375,7 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	for _, e := range entries {
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 	}
 	stp.preparedMu.Unlock()
 
@@ -393,7 +405,7 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (_ *Sort
 		discardedBytes += retiredBytes
 		stp.preparedMu.Lock()
 		for _, e := range entries {
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 		}
 		stp.preparedMu.Unlock()
 	}()

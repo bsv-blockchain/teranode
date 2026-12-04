@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -802,7 +803,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		var release sync.Once
 		defer release.Do(func() { close(other.done) })
 		f.stp.preparedMu.Lock()
-		f.stp.retiredFork = append(f.stp.retiredFork, &retiredForkSet{entry: other})
+		f.stp.retiredFork = append(f.stp.retiredFork, &retiredForkSet{charge: &forkCharge{done: other.done}})
 		f.stp.preparedMu.Unlock()
 
 		f.stp.PrepareBlock(f.block)
@@ -822,6 +823,29 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		// the replacement waits on the same build: end it before the sampler is restored
 		release.Do(func() { close(other.done) })
 		waitForkDone(t, f.stp, 1)
+	})
+
+	// the charge outlives the set: a retired set is collectable once its build ends, with no later
+	// fork hint or reorg to prune it
+	t.Run("released, a built set is held only for its charge", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		f.stp.PrepareBlock(f.block)
+		set, txCount := func() (weak.Pointer[SortedHashSet], uint64) {
+			e := waitForkDone(t, f.stp, 1)[0]
+
+			return weak.Make(e.txMap), e.txCount
+		}()
+		require.NotZero(t, txCount)
+
+		f.stp.releaseForkPrepared()
+
+		require.Eventually(t, func() bool { runtime.GC(); return set.Value() == nil }, 5*time.Second, 10*time.Millisecond,
+			"a retired set stays reachable")
+
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0)
+		require.NoError(t, err)
+		require.Equal(t, txCount*fastPathSetBytesPerHash, retiredBytes, "its charge stays until a later GC sample")
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {

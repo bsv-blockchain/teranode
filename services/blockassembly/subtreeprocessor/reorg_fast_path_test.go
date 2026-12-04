@@ -822,6 +822,7 @@ func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
 
 	blocks := sc.forward[:n]
 	e := &forkPrepared{tip: *sc.lost.Hash(), done: make(chan struct{}), cancel: func() {}}
+	e.charge = &forkCharge{done: e.done}
 
 	for _, block := range blocks {
 		list := make([]chainhash.Hash, len(block.Subtrees))
@@ -839,6 +840,7 @@ func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
 
 	// built as PrepareBlock builds it: on the bounded workers, verifying what is still to be checked
 	require.NoError(t, sc.stp.buildForkTxMap(context.Background(), e))
+	e.charge.txCount = e.txCount
 	close(e.done)
 
 	sc.stp.preparedMu.Lock()
