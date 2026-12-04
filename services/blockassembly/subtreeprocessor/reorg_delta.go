@@ -180,6 +180,11 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 
 	delta.D2 = unsetPositions(winners, bitmap, workers)
 
+	// the walk does not check ctx, and with no lost subtree no read did either
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	return delta, nil
 }
 
