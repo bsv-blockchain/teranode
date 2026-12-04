@@ -210,10 +210,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 				// a pass finds it still missing maxRetries blocks or more past its delete height.
 				// Then the file is taken as never coming, and the deletion is dropped.
 				notFoundCount++
-				blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
 
 				if missingForTooLong(safeHeight, deletion.DeleteAtHeight, maxRetries) {
 					completedIDs = append(completedIDs, deletion.Id)
+					blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Inc()
 					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk, dropping its deletion",
 						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight)
 				} else {

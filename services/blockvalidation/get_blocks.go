@@ -1122,19 +1122,6 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 		return newMismatchedSubtreeDataError(peerID, baseURL, subtreeHash, idx, expected, got)
 	}
 
-	// Stream the transactions straight into the store instead of building a second complete
-	// in-memory copy with Serialize() and handing that to Set: the parsed []*bt.Tx is already
-	// resident, and one more full serialized copy per in-flight subtree_data is exactly the
-	// amplifier #1139 is about. WriteTransactionsToWriter(w, 0, subtree.Length()) emits the
-	// same byte stream Serialize() would — both skip index 0 when Nodes[0] is the coinbase
-	// placeholder and both write SerializeBytes/SerializeTo, which branch identically on
-	// IsExtended() — and it is stricter: it returns ErrTransactionNil where Serialize would
-	// dereference a nil tx at index 0.
-	//
-	// The second full copy is avoided on the FILE store only. The memory and batcher stores
-	// io.ReadAll the body and S3 copies it into a bytes.Buffer before upload
-	// (stores/blob/s3/s3.go:253-264), so on those the streamed reader is materialised anyway.
-	// The subtree store is file-backed in production, which is the deployment this is for.
 	// Catch-up's fetch of a large body can take minutes, and legacy sync may store the same block
 	// meanwhile. Validation then finds the block stored and never reads this body, and its delete
 	// height has usually passed already, so it is not written. A failed lookup writes it, as before.
@@ -1151,6 +1138,19 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 		}
 	}
 
+	// Stream the transactions straight into the store instead of building a second complete
+	// in-memory copy with Serialize() and handing that to Set: the parsed []*bt.Tx is already
+	// resident, and one more full serialized copy per in-flight subtree_data is exactly the
+	// amplifier #1139 is about. WriteTransactionsToWriter(w, 0, subtree.Length()) emits the
+	// same byte stream Serialize() would — both skip index 0 when Nodes[0] is the coinbase
+	// placeholder and both write SerializeBytes/SerializeTo, which branch identically on
+	// IsExtended() — and it is stricter: it returns ErrTransactionNil where Serialize would
+	// dereference a nil tx at index 0.
+	//
+	// The second full copy is avoided on the FILE store only. The memory and batcher stores
+	// io.ReadAll the body and S3 copies it into a bytes.Buffer before upload
+	// (stores/blob/s3/s3.go:253-264), so on those the streamed reader is materialised anyway.
+	// The subtree store is file-backed in production, which is the deployment this is for.
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 
