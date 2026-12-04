@@ -226,3 +226,46 @@ func TestCreateFirstLane_TheFinalizeGivesEachPageThePositionOfItsMaster(t *testi
 		require.Equalf(t, int(lane.ToSigned(position)), got, "page %d holds the position of its master", page)
 	}
 }
+
+// Without a lane position source no record carries a position, so the finalize of a paginated
+// record reads no master: the pages are cleared as they were before lane positions. The pages are
+// still cleared, so the record is final either way.
+func TestCreateFirstLane_TheFinalizeReadsNoMasterWithoutAPositionSource(t *testing.T) {
+	ctx := context.Background()
+
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UseCreateFirstOrder = true
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	parent := laneParent(t, 34, 1)
+	_, err := store.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	child := laneChild(t, parent, 0)
+	for range 9 {
+		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 10))
+	}
+
+	require.False(t, store.LanePositionsOn(), "precondition: no source, so nothing takes a position")
+
+	md, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+	require.Equal(t, lane.None, md.LanePosition, "no source names no position")
+
+	hash := child.TxIDChainHash()
+
+	for page := uint32(0); page <= 2; page++ {
+		_, ok := recordBins(t, client, store, hash, page, fields.Creating)[fields.Creating.String()]
+		require.Falsef(t, ok, "record %d is final", page)
+	}
+
+	for page := uint32(1); page <= 2; page++ {
+		_, ok := recordBins(t, client, store, hash, page, fields.LanePosition)[fields.LanePosition.String()]
+		require.Falsef(t, ok, "page %d carries no position", page)
+	}
+}

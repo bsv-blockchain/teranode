@@ -177,18 +177,25 @@ func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) 
 	}
 
 	policy := util.GetAerospikeReadPolicy(s.settings)
+
+	// A read that outlasts the item it is for is of no use to anyone. TotalTimeout 0 is no timeout
+	// at all in the client, so it is replaced rather than compared, and a context with no time left
+	// gets the smallest bound the clock can express rather than the policy's full timeout.
 	if deadline, ok := ctx.Deadline(); ok {
-		if left := time.Until(deadline); left > 0 {
-			p := *policy
-			p.TotalTimeout = min(p.TotalTimeout, left)
-			policy = &p
+		left := max(time.Until(deadline), time.Millisecond)
+		if policy.TotalTimeout <= 0 || left < policy.TotalTimeout {
+			policy.TotalTimeout = left
 		}
 	}
 
 	rec, err := s.client.Get(policy, key, fields.LanePosition.String())
-	if err != nil || rec == nil {
+	if err != nil {
 		s.logger.Warnf("[FinalizeTransaction][%s] the lane position of the master could not be read, its pages are cleared without one: %v", txHash.String(), err)
 
+		return lane.None
+	}
+
+	if rec == nil {
 		return lane.None
 	}
 

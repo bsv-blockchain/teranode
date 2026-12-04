@@ -810,7 +810,19 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
 	defer cancel()
 
-	_ = l.store.RepairParentLanePositions(repairCtx, txids, own, parents, held)
+	// In chunks, as existingLanePositions reads them: under create-first every transaction with no
+	// parent in the list is repaired, which is most of a list, and one batch of a whole list would
+	// overrun the client's connection pool. A chunk that fails is counted by the store and the
+	// rest are still sent.
+	for start := 0; start < len(txids); start += existingLaneReadChunk {
+		end := min(start+existingLaneReadChunk, len(txids))
+
+		if repairCtx.Err() != nil {
+			break
+		}
+
+		_ = l.store.RepairParentLanePositions(repairCtx, txids[start:end], own[start:end], parents[start:end], held[start:end])
+	}
 }
 
 // listItems gives each transaction of a list the options it is written with: ItemOptions(i), with
