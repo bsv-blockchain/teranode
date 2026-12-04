@@ -25,7 +25,8 @@ import (
 // meta.TxsWithoutRecord is the number of the block's transactions stored without a record
 // (laneRows), which the block's row in the blockchain store keeps, nil when unknown. members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
-// commit); once the rows are in, the membership check compares the two (checkLaneMembership).
+// commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
+// at strict lane input it compares them before the insert and refuses a mismatch.
 func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool,
 	members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
@@ -35,6 +36,18 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	rows, err := u.laneBlockRows(ctx, block, meta.ID, meta.TxsWithoutRecord)
 	if err != nil {
 		return err
+	}
+
+	// At strict lane input the membership check runs before the insert, and a mismatch refuses the
+	// block, so it keeps no rows and stays not yet mined. A run with no mined write has no answers
+	// to compare, so its rows rest on the member count alone.
+	if members != nil && u.settings.UtxoStore.LaneStrict() {
+		if res := u.checkLaneMembership(block, meta.ID, rows.Taken, members); len(res.mismatches) > 0 {
+			return refuseMinedStep(block, lane.StrictReasonMembershipMismatch, 1,
+				errors.NewProcessingError("the block's lane rows and its mined write disagree on %d lane positions", res.mismatchedPositions()))
+		}
+
+		members = nil
 	}
 
 	taken := rows.Taken

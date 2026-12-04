@@ -27,6 +27,9 @@ const (
 	StrictCacheRead = "cache_read"
 	// StrictStoreRead: an authoritative read of a record, a parent or a create's result.
 	StrictStoreRead = "store_read"
+	// StrictMinedStep: block validation's mined step, which leaves a block not yet mined when its
+	// lane rows cannot be proven complete.
+	StrictMinedStep = "mined_step"
 )
 
 // Why strict input was refused: the reason label.
@@ -45,6 +48,23 @@ const (
 	// StrictReasonParentsNotRead: a txmeta entry whose sender read no parent positions, as a
 	// below-checkpoint outpoint-only spend and subtree validation's block-list path do not.
 	StrictReasonParentsNotRead = "parents_not_read"
+	// StrictReasonBitmapsAbsent: a subtree of the block has no lane bitmaps file.
+	StrictReasonBitmapsAbsent = "bitmaps_absent"
+	// StrictReasonBitmapsUnreadable: a subtree's lane bitmaps file could not be read or decoded.
+	StrictReasonBitmapsUnreadable = "bitmaps_unreadable"
+	// StrictReasonBitmapsForeign: a subtree's lane bitmaps file names another subtree.
+	StrictReasonBitmapsForeign = "bitmaps_foreign"
+	// StrictReasonBitmapsTimedOut: a subtree's lane bitmaps file was not read in time.
+	StrictReasonBitmapsTimedOut = "bitmaps_timed_out"
+	// StrictReasonCountUnknown: the block was stored without the count of its transactions that
+	// have no record, so the member count cannot be checked.
+	StrictReasonCountUnknown = "count_unknown"
+	// StrictReasonCountMismatch: the rows hold more or fewer members than the block has
+	// transactions with a record.
+	StrictReasonCountMismatch = "count_mismatch"
+	// StrictReasonMembershipMismatch: the rows and the positions the block's mined write returned
+	// disagree.
+	StrictReasonMembershipMismatch = "membership_mismatch"
 )
 
 // TxMetaRefusals counts one Kafka message's txmeta entries refused under strict lane input, by
@@ -118,7 +138,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read). The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend, subtree validation's block-list path) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read, mined_step) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read; at mined_step bitmaps_absent, bitmaps_unreadable, bitmaps_foreign and bitmaps_timed_out per subtree, and count_unknown, count_mismatch and membership_mismatch per block). A mined_step refusal leaves the block not yet mined, and the setMined retry runs the step again. The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend, subtree validation's block-list path) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored",
 		}, []string{"service", "boundary", "reason"})
 	})
 

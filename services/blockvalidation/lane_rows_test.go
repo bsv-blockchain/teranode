@@ -212,7 +212,7 @@ func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 	require.Equal(t, matched, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
 	require.NoError(t, u.checkLaneRowCount(block, 7, 0, 1))
 	require.Error(t, u.checkLaneRowCount(block, 6, 0, 1), "the coinbase's row is missing")
-	require.NoError(t, u.checkLaneRowCount(block, 1, 0, 1), "rows of only the coinbase, as for subtrees with no positions")
+	require.Error(t, u.checkLaneRowCount(block, 1, 0, 1), "rows of only the coinbase, as for subtrees with no positions, are a mismatch too")
 
 	// Block ID 0 has no coinbase position: the rows leave the coinbase out, and that is counted.
 	noID := coinbasesWithoutBlockID(t)

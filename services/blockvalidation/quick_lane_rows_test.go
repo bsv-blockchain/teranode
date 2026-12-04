@@ -377,6 +377,27 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
 	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
+
+	// At strict lane input the mined step accepts the rows only with the count stored with the block.
+	bv.subtreeStore = blobmemory.New()
+	block.Subtrees = []*chainhash.Hash{{1}}
+	require.NoError(t, bv.storeQuickLaneBitmaps(context.Background(), block, quickLanePositionsFrom(ctx).subtreeBitmaps(1)))
+
+	bv.settings.UtxoStore.SetLaneConversionFinished(true)
+	require.True(t, bv.settings.UtxoStore.LaneStrict())
+
+	var none uint64
+
+	_, err = bv.laneBlockRows(context.Background(), block, 0, &withoutRecord)
+	require.NoError(t, err)
+
+	for reason, count := range map[string]*uint64{lane.StrictReasonCountMismatch: &none, lane.StrictReasonCountUnknown: nil} {
+		refused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, reason)
+
+		_, err = bv.laneBlockRows(context.Background(), block, 0, count)
+		require.Error(t, err, reason)
+		require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, reason))
+	}
 }
 
 // At off an attempt collects nothing and the block gets no rows.
