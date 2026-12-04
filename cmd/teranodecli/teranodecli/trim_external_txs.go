@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,7 +34,7 @@ For each file the command reads the transaction's record and skips it unless the
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
 re-hashes the .tx file against its txid and checks every kept output against the utxo hash the
 record holds for it. Only then does it write the .outputs file and read it back. After each batch of
-files it syncs the filesystem to disk, then checks each file again and deletes its .tx file. A file
+files it syncs to disk the filesystem of every directory it wrote in, then checks each file again and deletes its .tx file. A file
 that fails a check is left as it is and counted as an error. A file whose .outputs file would not
 be smaller than the transaction is left as it is and counted as no-saving.
 
@@ -69,6 +70,7 @@ func registerTrimExternalTxsFlags(fs *flag.FlagSet) *trimExternalTxsFlags {
 type externalTxFile struct {
 	hash chainhash.Hash
 	size int64
+	dir  string // the directory holding the .tx file, where the store writes its .outputs file too
 }
 
 // externalTxTrimmer is the store call the command makes for each file.
@@ -77,7 +79,7 @@ type externalTxTrimmer interface {
 }
 
 // openExternalTxTrimmer opens the store the command converts through, and syncExternalStoreDir
-// flushes the filesystem of the store's directory. Both are variables so a test can stand in.
+// flushes the filesystem holding a directory. Both are variables so a test can stand in.
 var (
 	openExternalTxTrimmer = func(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, storeURL *url.URL) (externalTxTrimmer, error) {
 		return aerospike.New(ctx, logger, tSettings, storeURL)
@@ -116,9 +118,7 @@ func trimExternalTxsExecute(logger ulogger.Logger, tSettings *settings.Settings,
 			return errors.NewStorageError("could not open the aerospike utxo store", err)
 		}
 
-		syncDisk := func() error { return syncExternalStoreDir(dir) }
-
-		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, syncDisk, out)
+		return trimExternalTxs(ctx, store, files, *f.dryRun, *f.limit, *f.workers, syncExternalStoreDir, out)
 	}
 }
 
@@ -174,7 +174,7 @@ func listExternalTxFiles(dir string) ([]externalTxFile, error) {
 			return err
 		}
 
-		files = append(files, externalTxFile{hash: *hash, size: info.Size()})
+		files = append(files, externalTxFile{hash: *hash, size: info.Size(), dir: filepath.Dir(path)})
 
 		return nil
 	})
@@ -189,8 +189,10 @@ func listExternalTxFiles(dir string) ([]externalTxFile, error) {
 
 // trimExternalTxs runs TrimExternalTx over files with the given number of workers, prints a line
 // per error and a summary, and fails if any file failed. Files go in batches: each batch is
-// written with .tx kept, the filesystem is synced, and only then are the .tx files deleted.
-func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, dryRun bool, limit, workers int, syncDisk func() error, out io.Writer) error {
+// written with .tx kept, the filesystem of every directory a file was written in is synced, and
+// only then are the .tx files deleted. Syncing each directory covers a filesystem mounted below
+// the store's root.
+func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []externalTxFile, dryRun bool, limit, workers int, syncDir func(string) error, out io.Writer) error {
 	if limit > 0 && limit < len(files) {
 		files = files[:limit]
 	}
@@ -210,7 +212,7 @@ func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []ext
 			continue
 		}
 
-		if err := syncDisk(); err != nil {
+		if err := syncDirs(written, syncDir); err != nil {
 			run.summary()
 			return errors.NewStorageError("could not sync the external store to disk; %d written .outputs files keep their .tx", len(written), err)
 		}
@@ -226,6 +228,24 @@ func trimExternalTxs(ctx context.Context, trimmer externalTxTrimmer, files []ext
 
 	if run.failures > 0 {
 		return errors.NewProcessingError("%d of %d files failed and were left as .tx", run.failures, len(files))
+	}
+
+	return nil
+}
+
+// syncDirs syncs the filesystem of each distinct directory the files are in.
+func syncDirs(files []externalTxFile, syncDir func(string) error) error {
+	dirs := make([]string, 0, len(files))
+	for _, file := range files {
+		dirs = append(dirs, file.dir)
+	}
+
+	slices.Sort(dirs)
+
+	for _, dir := range slices.Compact(dirs) {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
 	}
 
 	return nil

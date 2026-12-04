@@ -8,11 +8,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/cmd/seeder"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
@@ -54,12 +56,12 @@ func (f *fakeTrimmer) TrimExternalTx(_ context.Context, txHash *chainhash.Hash, 
 	}
 }
 
-func (f *fakeTrimmer) sync(err error) func() error {
-	return func() error {
+func (f *fakeTrimmer) sync(err error) func(string) error {
+	return func(dir string) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		f.events = append(f.events, "sync")
+		f.events = append(f.events, "sync "+dir)
 
 		return err
 	}
@@ -115,7 +117,10 @@ func TestListExternalTxFiles(t *testing.T) {
 
 	files, err := listExternalTxFiles(dir)
 	require.NoError(t, err)
-	require.Equal(t, []externalTxFile{{hash: large, size: 100}, {hash: small, size: 10}}, files, "only .tx files, largest first")
+	require.Equal(t, []externalTxFile{
+		{hash: large, size: 100, dir: filepath.Join(dir, large.String()[:2])},
+		{hash: small, size: 10, dir: filepath.Join(dir, small.String()[:2])},
+	}, files, "only .tx files, largest first")
 }
 
 // TestTrimExternalTxs pins the run over many files: no .tx is deleted before a filesystem sync that
@@ -123,7 +128,8 @@ func TestListExternalTxFiles(t *testing.T) {
 // deletes nothing, and the limit cuts the list.
 func TestTrimExternalTxs(t *testing.T) {
 	a, b, c := chainhash.HashH([]byte("a")), chainhash.HashH([]byte("b")), chainhash.HashH([]byte("c"))
-	files := []externalTxFile{{hash: a, size: 300}, {hash: b, size: 200}, {hash: c, size: 100}}
+	files := []externalTxFile{{hash: a, size: 300, dir: "d1"}, {hash: b, size: 200, dir: "d2"}, {hash: c, size: 100, dir: "d1"}}
+	dirOf := map[chainhash.Hash]string{a: "d1", b: "d2", c: "d1"}
 
 	write, finish, check := int(aerospike.TrimExternalWrite), int(aerospike.TrimExternalFinish), int(aerospike.TrimExternalCheck)
 
@@ -160,8 +166,6 @@ func TestTrimExternalTxs(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			syncAt := trimmer.index("sync")
-
 			seen := files
 			if tc.limit > 0 {
 				seen = files[:tc.limit]
@@ -184,8 +188,9 @@ func TestTrimExternalTxs(t *testing.T) {
 					continue
 				}
 
-				require.Greater(t, syncAt, trimmer.index(fmt.Sprintf("%d %s", write, hash)), "the sync follows the write")
-				require.Greater(t, finishedAt, syncAt, "the .tx is deleted only after the sync")
+				syncAt := trimmer.index("sync " + dirOf[hash])
+				require.Greater(t, syncAt, trimmer.index(fmt.Sprintf("%d %s", write, hash)), "its directory's sync follows the write")
+				require.Greater(t, finishedAt, syncAt, "the .tx is deleted only after its directory's sync")
 			}
 
 			for _, want := range tc.wantOut {
@@ -215,6 +220,7 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 	var synced []string
 
 	openBefore, syncBefore := openExternalTxTrimmer, syncExternalStoreDir
+	require.Equal(t, reflect.ValueOf(seeder.SyncFilesystem).Pointer(), reflect.ValueOf(syncBefore).Pointer(), "the command syncs with the seeder's filesystem sync")
 
 	t.Cleanup(func() { openExternalTxTrimmer, syncExternalStoreDir = openBefore, syncBefore })
 
@@ -223,7 +229,7 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 	}
 	syncExternalStoreDir = func(path string) error {
 		synced = append(synced, path)
-		return trimmer.sync(nil)()
+		return trimmer.sync(nil)(path)
 	}
 
 	fs := flag.NewFlagSet("trim-external-txs", flag.ContinueOnError)
@@ -231,7 +237,7 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 	var out bytes.Buffer
 
 	require.NoError(t, trimExternalTxsExecute(ulogger.TestLogger{}, tSettings, registerTrimExternalTxsFlags(fs), &out)(nil))
-	require.Equal(t, []string{dir}, synced, "the store's own directory is synced")
-	require.Greater(t, trimmer.index(fmt.Sprintf("%d %s", aerospike.TrimExternalFinish, hash)), trimmer.index("sync"))
+	require.Equal(t, []string{sub}, synced, "the directory the file was written in is synced")
+	require.Greater(t, trimmer.index(fmt.Sprintf("%d %s", aerospike.TrimExternalFinish, hash)), trimmer.index("sync "+sub))
 	require.Contains(t, out.String(), "trimmed: 1")
 }

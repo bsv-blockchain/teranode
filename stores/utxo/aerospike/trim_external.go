@@ -128,6 +128,10 @@ var trimExternalBins = []string{
 // .outputs file is on disk: a successful write is not proof of that, because the file store
 // only logs a failed directory sync. trim-external-txs syncs the filesystem between the two.
 func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode TrimExternalMode) (TrimExternalOutcome, error) {
+	if mode != TrimExternalCheck && mode != TrimExternalWrite && mode != TrimExternalFinish {
+		return "", errors.NewInvalidArgumentError("[TrimExternalTx][%s] unknown mode %d", txHash.String(), mode)
+	}
+
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
 		return "", errors.NewProcessingError("[TrimExternalTx][%s] could not build the record key", txHash.String(), keyErr)

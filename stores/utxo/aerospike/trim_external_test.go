@@ -379,6 +379,16 @@ func TestTrimExternalTx(t *testing.T) {
 		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
 	})
 
+	t.Run("refuses an unknown mode", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish+1)
+		require.Error(t, err)
+		requireExternalFiles(t, store, hash, true, false)
+	})
+
 	t.Run("fails when the record is external but neither file exists", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
