@@ -3151,7 +3151,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.False(t, errors.Is(err, errors.ErrTxInvalid))
 			require.ErrorContains(t, err, "no valid lane position")
-			require.ErrorContains(t, err, refused.parent.String(), "the first refusal met is named; prefetched parents are checked before the store's answers")
+			require.ErrorContains(t, err, refused.parent.String(), "the first refusal met is the one named")
 			require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0)
 		})
 	}
