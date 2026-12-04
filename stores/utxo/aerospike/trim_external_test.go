@@ -362,6 +362,21 @@ func TestTrimExternalTx(t *testing.T) {
 		requireExternalFiles(t, store, hash, true, false)
 	})
 
+	t.Run("keeps .tx when .outputs reads back other bytes", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		fileStore := store.externalStore
+		store.externalStore = &optionsRecordingStore{Store: fileStore, outputsRead: []byte("not these outputs")}
+
+		_, err := store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+
+		store.externalStore = fileStore
+		requireExternalFiles(t, store, hash, true, true)
+	})
+
 	t.Run("finishes a conversion stopped before .tx was deleted", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
@@ -510,10 +525,20 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 	})
 }
 
-// optionsRecordingStore records the options of each .outputs write it passes on.
+// optionsRecordingStore records the options of each .outputs write it passes on and, when
+// outputsRead is set, answers a read of .outputs with it.
 type optionsRecordingStore struct {
 	blob.Store
-	sets []*options.Options
+	sets        []*options.Options
+	outputsRead []byte
+}
+
+func (s *optionsRecordingStore) Get(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) ([]byte, error) {
+	if fileType == fileformat.FileTypeOutputs && s.outputsRead != nil {
+		return s.outputsRead, nil
+	}
+
+	return s.Store.Get(ctx, key, fileType, opts...)
 }
 
 func (s *optionsRecordingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {

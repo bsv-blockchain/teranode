@@ -811,8 +811,8 @@ func TestNewWithFsyncMode(t *testing.T) {
 
 		})
 
-		// A durable write syncs the file and its directory whatever the mode, and fails if either
-		// sync fails; a plain write treats the directory sync as best effort.
+		// A durable write, by Set or by a pending file's Commit, syncs the file and every directory up
+		// to the store root whatever the mode, and fails if any of those syncs fails.
 		t.Run(mode+" durable", func(t *testing.T) {
 			u, err := url.Parse("file://" + t.TempDir() + "?fsyncMode=" + mode)
 			require.NoError(t, err)
@@ -820,32 +820,52 @@ func TestNewWithFsyncMode(t *testing.T) {
 			f, err := New(ulogger.TestLogger{}, u)
 			require.NoError(t, err)
 
-			var synced []bool // true for a directory
+			var files, dirs int
 
-			failDir := false
-			syncBefore := syncDurably
-			syncDurably = func(file *os.File) error {
+			failFile, failDir := false, false
+			syncBefore := syncToDisk
+			syncToDisk = func(file *os.File) error {
 				info, err := file.Stat()
 				require.NoError(t, err)
 
-				synced = append(synced, info.IsDir())
-				if failDir && info.IsDir() {
-					return errors.NewStorageError("injected directory sync failure")
+				if info.IsDir() {
+					dirs++
+					if failDir {
+						return errors.NewStorageError("injected directory sync failure")
+					}
+				} else {
+					files++
+					if failFile {
+						return errors.NewStorageError("injected file sync failure")
+					}
 				}
 
 				return syncBefore(file)
 			}
-			t.Cleanup(func() { syncDurably = syncBefore })
+			t.Cleanup(func() { syncToDisk = syncBefore })
 
-			require.NoError(t, f.Set(context.Background(), []byte("durable-"+mode), fileformat.FileTypeTesting, []byte("value"), options.WithRequireDurable()))
-			require.Contains(t, synced, true, "the directory is synced")
-			if mode == "none" {
-				require.Contains(t, synced, false, "the file is synced although the mode syncs nothing")
-			}
+			ctx := context.Background()
+			durable := []options.FileOption{options.WithSubDirectory("a/b"), options.WithRequireDurable()}
 
-			failDir = true
-			require.Error(t, f.Set(context.Background(), []byte("durable-fail-"+mode), fileformat.FileTypeTesting, []byte("value"), options.WithRequireDurable()))
-			require.NoError(t, f.Set(context.Background(), []byte("plain-"+mode), fileformat.FileTypeTesting, []byte("value")))
+			require.NoError(t, f.Set(ctx, []byte("durable-"+mode), fileformat.FileTypeTesting, []byte("value"), durable...))
+			require.GreaterOrEqual(t, files, 1, "the file is synced")
+			require.GreaterOrEqual(t, dirs, 3, "a/b, a and the store root are synced")
+
+			filesAfterSet := files
+
+			pending, err := f.NewPendingFile(ctx, fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			_, err = pending.Write([]byte("value"))
+			require.NoError(t, err)
+			require.NoError(t, pending.Commit(ctx, []byte("pending-"+mode), durable...))
+			require.Greater(t, files, filesAfterSet, "a pending file is synced on a durable commit")
+
+			failFile = true
+			require.Error(t, f.Set(ctx, []byte("file-fail-"+mode), fileformat.FileTypeTesting, []byte("value"), durable...))
+
+			failFile, failDir = false, true
+			require.Error(t, f.Set(ctx, []byte("dir-fail-"+mode), fileformat.FileTypeTesting, []byte("value"), durable...))
+			require.NoError(t, f.Set(ctx, []byte("plain-"+mode), fileformat.FileTypeTesting, []byte("value")), "a plain write's directory sync is best effort")
 		})
 	}
 
