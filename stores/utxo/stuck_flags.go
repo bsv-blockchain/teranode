@@ -297,8 +297,8 @@ type StuckFlagOptions struct {
 
 // StuckFlagResult is what a check found and did.
 type StuckFlagResult struct {
-	// State is the last state read: nil when the first read found no transaction, and kept from an
-	// earlier attempt when a retry finds the transaction gone.
+	// State is the last non-nil state a store attempt returned: nil when none returned one, as when the
+	// first read finds no transaction, and kept from an earlier attempt when a retry finds it gone.
 	State *StuckFlagState
 	// Cleared is the records whose flags were cleared, with their flags as they were.
 	Cleared []StuckFlagRecord

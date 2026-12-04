@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -209,18 +210,38 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 
 	parent := newTwoOutputParent(t, 0x5f)
 	hash := *parent.TxIDChainHash()
+	other := newTwoOutputParent(t, 0x60)
+	otherHash := *other.TxIDChainHash()
 
-	_, err := store.Create(ctx, parent, 1000)
-	require.NoError(t, err)
+	for _, tx := range []*bt.Tx{parent, other} {
+		_, err := store.Create(ctx, tx, 1000)
+		require.NoError(t, err)
+	}
+
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	// A node write that starts while the clear holds the lock waits for it, on a SQLite file, whose
+	// connections wait up to the busy timeout.
+	written := make(chan error, 1)
+
+	if store.engine == "sqlite" {
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			written <- store.SetLocked(ctx, []chainhash.Hash{otherHash}, true)
+		}()
+	}
 
 	clearCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	start := time.Now()
-	_, err = utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	_, err := utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
 	require.Error(t, err)
-	require.Less(t, time.Since(start), 2*time.Second, "the clear held the write lock past sqliteStuckFlagHold")
+	require.Less(t, time.Since(start), time.Second, "the clear held the write lock past sqliteStuckFlagHold")
+
+	if store.engine == "sqlite" {
+		require.NoError(t, <-written, "the node write waited for the clear and went through")
+	}
 
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, false), "the write lock is free again")
 }
