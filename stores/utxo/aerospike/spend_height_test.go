@@ -425,6 +425,16 @@ func TestSpenderOwnsSpend(t *testing.T) {
 		{name: "a tentative record that carries no height owns none", state: teranode_aerospike.SpenderState{Creating: true}, recorded: 1000, hasRec: true, want: false},
 		{name: "a tentative record whose height is 0 owns every spend that has a height", state: teranode_aerospike.SpenderState{Creating: true, HasUnminedSince: true, UnminedSince: 0}, recorded: 5, hasRec: true, want: true},
 		{name: "a tentative record with a negative height owns none", state: teranode_aerospike.SpenderState{Creating: true, HasUnminedSince: true, UnminedSince: -1}, recorded: 5, hasRec: true, want: false},
+		// The stamp says a block of the longest chain holds the transaction, so the spend is not a
+		// replay of a pruned record and the age rule does not apply. The arms that own nothing are
+		// read before it: a hold and a rollback are not a record the stamp can speak for, and the
+		// order of the switch is what keeps that true.
+		{name: "a stamped tentative record owns a spend recorded before it", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, HasUnminedSince: true, UnminedSince: 900}, recorded: 500, hasRec: true, want: true},
+		{name: "a stamped tentative record owns a spend whose height is not known", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, HasUnminedSince: true, UnminedSince: 900}, want: true},
+		{name: "a stamped tentative record that carries no height owns every spend", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true}, recorded: 1000, hasRec: true, want: true},
+		{name: "a stamped hold owns nothing", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, Hold: true}, recorded: 1000, hasRec: true, want: false},
+		{name: "a stamped rollback owns nothing", state: teranode_aerospike.SpenderState{Creating: true, MarkOwed: true, RollingBack: true}, recorded: 1000, hasRec: true, want: false},
+		{name: "a stamped absent record owns nothing", state: teranode_aerospike.SpenderState{Absent: true, MarkOwed: true}, recorded: 1000, hasRec: true, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, teranode_aerospike.SpenderOwnsSpend(tc.state, tc.recorded, tc.hasRec))

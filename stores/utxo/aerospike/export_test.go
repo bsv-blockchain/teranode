@@ -193,12 +193,13 @@ type SpenderState struct {
 	Hold            bool
 	HasUnminedSince bool
 	UnminedSince    int
+	MarkOwed        bool
 }
 
 // SpenderOwnsSpend runs spenderOwnsSpend for a match recorded at recordedHeight.
 func SpenderOwnsSpend(st SpenderState, recordedHeight uint32, hasRecordedHeight bool) bool {
 	return spenderOwnsSpend(
-		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince},
+		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince, markOwed: st.MarkOwed},
 		&batchSpend{recordedHeight: recordedHeight, hasRecordedHeight: hasRecordedHeight},
 	)
 }
