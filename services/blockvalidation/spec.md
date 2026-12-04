@@ -488,6 +488,10 @@ The unfinished case: with the setting `false`, catchup still matches the checkpo
 - INCOMPLETE: SHALL abort the catchup and keep the files.
 
 **BV-QUICK-028.** `blockvalidation_quick_validate_below_checkpoint` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Block Validation SHALL decide the route from its own copy of the setting, so a proven legacy block MAY be quick-validated when only Block Validation has it on. Whatever the copies say, a block without `header_proven` MUST NOT be quick-validated. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+When the copies differ on a store that does not net, a proven legacy block below the checkpoint is still committed, and the parent-mined check costs retries only:
+
+- *Legacy on, Block Validation off.* Legacy skips its wait for the parent's `mined_set`, and Block Validation fully validates the block. If the parent is not mined yet, Block Validation asks its own setMined worker for the parent and waits again. If the parent is still not mined, it returns `ERR_SERVICE_ERROR`, which Legacy reads as retry-later; it never returns an invalid verdict. Block Validation's give-up on the block-assembly wait is not wrapped in this direction, so Legacy deletes its copy of the block and downloads it again (GAP-BV-065). That is not new to the mismatch: the same happens with the setting off on both services and above the checkpoint.
+- *Legacy off, Block Validation on.* Legacy waits for the parent's `mined_set`, one `GetBlockIsMined` call per block, and Legacy no longer holds an unproven record for the header walk. Block Validation still quick-validates a proven block and fully validates an unproven one.
 
 **BV-QUICK-029.** Every below-checkpoint decision in this service SHALL derive its boundary from the single shared definition of the highest hardcoded checkpoint.
 
@@ -1539,6 +1543,11 @@ A limit between 1 and 999,999 bytes is accepted and applied: nothing checks it a
 *Affects:* BV-INGRESS-017.
 `processBlockFound` hands the block to catchup and returns nil (`Server.go` `processBlockFound`, the missing-parent branch); only `base_url = legacy` gets `ERR_SERVICE_ERROR`. A synchronous `ProcessBlock` caller with an http(s) `base_url` therefore sees success for a block that was not stored. `BlockFound` with `wait_to_complete` is not affected, because its answer is read from the store. No in-tree caller sends a non-legacy URL, but the gRPC API accepts one. Verified against main.
 *Work required:* return the not-committed catchup error for every synchronous caller.
+
+**GAP-BV-065.** A give-up on the block-assembly wait drops a legacy block that is not on the quick route.
+*Affects:* BV-QUICK-028.
+Legacy and Block Validation each wait for block assembly before validating (`WaitForBlockAssemblyReady`, 100 tries over about 6.6 minutes). Each wraps the give-up as `ERR_SERVICE_ERROR` only for a legacy block below the checkpoint with its own copy of `blockvalidation_quick_validate_below_checkpoint` on (`HandleConvertedBlock`, `processBlockFound`). Otherwise the bare `ERR_PROCESSING` reaches Legacy's park, which reads it as a rejected block: it deletes its only copy, blames the peer and refuses the block for ten minutes. This hits every legacy block above the checkpoint, every one below it with the setting off, and Block Validation's wait when only Legacy has the setting on. Verified by passing those error shapes to `parkCommitFailure`. Tracked as bsv-blockchain/teranode#2445.
+*Work required:* wrap the give-up as `ERR_SERVICE_ERROR` for every legacy block on both services.
 
 ---
 
