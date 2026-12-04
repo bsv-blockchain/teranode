@@ -44,6 +44,7 @@ var (
 	rawBinExternal     = fields.External.String()
 	rawBinInputs       = fields.Inputs.String()
 	rawBinLanePosition = fields.LanePosition.String()
+	rawBinBodySkipped  = binBodySkipped
 )
 
 // rawUnminedRecord holds the decoded bins of the record being delivered.
@@ -62,6 +63,9 @@ type rawUnminedRecord struct {
 	hasTxID, hasFee, hasSize, hasCreatedAt bool
 
 	conflicting, locked, coinbase, external bool
+
+	// bodySkipped is the marker of a record stored without its inputs (binBodySkipped).
+	bodySkipped bool
 
 	// fastInputs is set when the inputs bin was read straight into the
 	// handler's inpoints buffer. Otherwise inputs holds it decoded by the
@@ -164,6 +168,8 @@ func (h *rawUnminedHandler) Bin(name []byte, particleType int, value []byte) err
 		r.coinbase = rawBool(particleType, value)
 	case rawBinExternal:
 		r.external = rawBool(particleType, value)
+	case rawBinBodySkipped:
+		r.bodySkipped = rawBool(particleType, value)
 	case rawBinLanePosition:
 		// A position that does not decode is none: at shadow a lane read never fails the reload,
 		// and the tx is counted as without position when its subtree is sealed.
@@ -314,6 +320,20 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 				BlockIDs:     blockIDs,
 			}, nil
 		}
+	case r.bodySkipped && !r.fastInputs && r.inputs == nil && r.inputsErr == nil && h.it.skipMissingExternal:
+		// No inputs bin, and the marker: a record created without its body below the checkpoint
+		// (utxostore_skipTxBodyBelowCheckpoint) that has since been un-mined. Its parents
+		// are unknown, so block assembly's load leaves it out, as it does such a record
+		// on the utxoset store, and drops its children as for a missing external file.
+		h.it.bodylessSkipped.Add(1)
+		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record holds no inputs, so its parents cannot be resolved", r.txid.String())
+
+		return &utxo.UnminedTransaction{
+			Node:         &subtree.Node{Hash: r.txid},
+			Skip:         true,
+			UnminedSince: r.unminedSince,
+			BlockIDs:     blockIDs,
+		}, nil
 	case r.fastInputs:
 		*txInpoints, err = h.txInpointsFromBuffer()
 	case r.inputsErr != nil:

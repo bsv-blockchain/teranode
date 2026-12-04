@@ -3371,6 +3371,7 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 
 			created, spends, err = u.utxoStore.SpendAndCreate(callCtx, tx, block.Height,
 				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height, SubtreeIdx: subtreeIdxs[i]}),
+				utxo.WithCheckpointProven(),
 				utxo.WithLocked(lockUTXOs),
 				utxo.WithIgnoreLocked(true),
 				utxo.WithSkipExtendedInputs(outpointOnly),

@@ -27,7 +27,7 @@ import (
 // proved the block is on the checkpointed chain (utxo.WithCheckpointProven, which quick validation
 // passes), and every block the create carries is at or below the highest hardcoded checkpoint.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
-	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || !bItem.checkpointProven || len(bItem.blockIDs) == 0 ||
+	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || !bItem.proven || len(bItem.blockIDs) == 0 ||
 		bItem.conflicting || catchupCheckpointOverridden(s.settings) {
 		return false
 	}

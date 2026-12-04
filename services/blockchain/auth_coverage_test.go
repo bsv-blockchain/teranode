@@ -24,6 +24,8 @@ func TestBlockchainAuthMethodCoverage(t *testing.T) {
 		"/blockchain_api.BlockchainAPI/ReleaseLaneLease":                    true,
 		"/blockchain_api.BlockchainAPI/GetLaneMapRows":                      true,
 		"/blockchain_api.BlockchainAPI/InsertLaneMapRows":                   true,
+		"/blockchain_api.BlockchainAPI/InsertLaneMapRowsInParts":            true,
+		"/blockchain_api.BlockchainAPI/GetLaneMapRowsInParts":               true,
 		"/blockchain_api.BlockchainAPI/GetLaneCapGrants":                    true,
 		"/blockchain_api.BlockchainAPI/GetLaneConversionFinished":           true,
 		"/blockchain_api.BlockchainAPI/GetBlockStats":                       true,

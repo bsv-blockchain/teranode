@@ -418,7 +418,7 @@ func Test_processPrunerRecord(t *testing.T) {
 	t.Run("valid record", func(t *testing.T) {
 		validHash := chainhash.HashH([]byte("test"))
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -436,7 +436,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("missing txid", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -450,7 +450,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("invalid txid type", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -465,7 +465,7 @@ func Test_processPrunerRecord(t *testing.T) {
 
 	t.Run("invalid txid length", func(t *testing.T) {
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{
@@ -480,7 +480,7 @@ func Test_processPrunerRecord(t *testing.T) {
 	t.Run("missing unmined since defaults to zero", func(t *testing.T) {
 		validHash := chainhash.HashH([]byte("test"))
 		it := &unminedTxIterator{
-			store: &Store{},
+			store: &Store{logger: ulogger.TestLogger{}},
 		}
 
 		bins := map[string]interface{}{

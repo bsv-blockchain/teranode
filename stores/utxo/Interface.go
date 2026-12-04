@@ -320,7 +320,7 @@ type CreateOptions struct {
 	SubtreeIdxs        []int            // SpendAndCreateMulti only: one subtree index per transaction of the list
 	IsCoinbase         *bool
 	BelowCheckpoint    bool // SpendAndCreateMulti only: the list is from a block the caller already knows is valid
-	CheckpointProven   bool // the block is on the chain the hardcoded checkpoints pin; see WithCheckpointProven
+	CheckpointProven   bool // per transaction: block validation's checkpoint quick path created it; see WithCheckpointProven
 	Frozen             bool
 	Conflicting        bool
 	Locked             bool
@@ -397,11 +397,14 @@ func WithBelowCheckpoint() CreateOption {
 	}
 }
 
-// WithCheckpointProven tells the store that the block the create carries is on the chain the
-// hardcoded checkpoints pin, proven by the caller from a header run that reaches a pinned checkpoint
-// hash. Quick validation passes it with WithBelowCheckpoint. Unlike that option it reaches each
-// transaction's create in a list. The Aerospike store trims a large transaction's external file
-// only on a create that carries it (utxostore_trimExternalBelowCheckpoint).
+// WithCheckpointProven tells the store that block validation's quick path supplied the mined-block
+// information. Quick validation runs only for a block whose header run reaches a pinned checkpoint
+// hash, so the block is on the chain the hardcoded checkpoints pin. Unlike WithBelowCheckpoint it is
+// kept per transaction, on SpendAndCreate and on every transaction of a SpendAndCreateMulti list.
+// Only at or below the highest hardcoded checkpoint, and never while a catch-up checkpoint is
+// configured, the aerospike store then skips an inline transaction's body
+// (utxostore_skipTxBodyBelowCheckpoint) and trims a large transaction's external file to its
+// spendable outputs (utxostore_trimExternalBelowCheckpoint).
 func WithCheckpointProven() CreateOption {
 	return func(o *CreateOptions) {
 		o.CheckpointProven = true

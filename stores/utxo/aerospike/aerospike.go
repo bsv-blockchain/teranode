@@ -335,6 +335,10 @@ type Store struct {
 	// use the real client.
 	stuckFlagOperateFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Operation) (*aerospike.Record, aerospike.Error)
 
+	// stuckFlagRecheckFn is a test-only override for the stuck-flag clear's master recheck read
+	// (s.client.Get); nil means use the real client.
+	stuckFlagRecheckFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
+
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
 	// for the life of the process. Computed once from the batch policy.
