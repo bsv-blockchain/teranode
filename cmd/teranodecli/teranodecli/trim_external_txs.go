@@ -32,9 +32,10 @@ For each file the command reads the transaction's record and skips it unless the
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
 re-hashes the .tx file against its txid and checks every kept output against the utxo hash the
 record holds for it. Only then does it write the .outputs file, syncing it and its directory to
-disk whatever the store's fsyncMode, read it back and delete the .tx file. A file
-that fails a check is left as it is and counted as an error. A file whose .outputs file would not
-be smaller than the transaction is left as it is and counted as no-saving.
+disk whatever the store's fsyncMode, read it back, add the parent of each input to the record and
+delete the .tx file. A file that fails a check is left as it is and counted as an error. A file
+whose .outputs file would not be smaller than the transaction is left as it is and counted as
+no-saving, and one whose transaction has more than 1,024 inputs as too-many-inputs.
 
 Afterwards a request for the full transaction gets the kept outputs with no inputs, as for a
 record seeded from a UTXO snapshot. Files are taken largest first, so a full disk gains space quickly.
@@ -129,9 +130,10 @@ func externalStoreDir(storeURL *url.URL) (string, error) {
 		return "", errors.NewConfigurationError("the utxostore URL has no externalStore")
 	}
 
+	// url.Parse's error repeats the URL, user info included, so only the redacted form is reported.
 	ext, err := url.Parse(raw)
 	if err != nil {
-		return "", errors.NewConfigurationError("could not parse externalStore %q", urlutil.RedactString(raw), err)
+		return "", errors.NewConfigurationError("could not parse externalStore %q", urlutil.RedactString(raw))
 	}
 
 	if ext.Scheme != "file" {

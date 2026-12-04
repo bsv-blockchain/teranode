@@ -57,6 +57,7 @@ func TestExternalStoreDir(t *testing.T) {
 		{"relative file path", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://./data/external", "data/external", false},
 		{"no external store", "aerospike://localhost:3000/utxo-store?set=utxo", "", true},
 		{"not a file store", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=s3://bucket/external", "", true},
+		{"malformed, with a password", "aerospike://localhost:3000/utxo-store?set=utxo&externalStore=file://user:secret@host/%25zz", "", true},
 	}
 
 	for _, tc := range cases {
@@ -67,6 +68,8 @@ func TestExternalStoreDir(t *testing.T) {
 			dir, err := externalStoreDir(u)
 			if tc.wantErr {
 				require.Error(t, err)
+				require.NotContains(t, err.Error(), "secret", "the error never repeats a password")
+
 				return
 			}
 

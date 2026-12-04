@@ -240,7 +240,10 @@ type Store struct {
 	// trimOutputBoundForTest, when set, replaces the reader bound TrimExternalTx and the trim at
 	// create check kept output indexes against (trimOutputBound).
 	trimOutputBoundForTest uint64
-	utxoBatchSize          int
+	// trimInputLimitForTest, when set, replaces the input count above which nothing is trimmed
+	// (trimInputLimit).
+	trimInputLimitForTest int
+	utxoBatchSize         int
 
 	// externalTxCache caches whatever GetTxFromExternalStore returned for a txid:
 	// the full externally-stored transaction when a .tx blob exists, otherwise the

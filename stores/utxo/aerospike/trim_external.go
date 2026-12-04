@@ -29,8 +29,9 @@ func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 		return false
 	}
 
+	// A network with no checkpoints has a highest checkpoint of 0, which proves nothing.
 	highestCheckpoint := model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)
-	if bItem.blockHeight > highestCheckpoint {
+	if highestCheckpoint == 0 || bItem.blockHeight > highestCheckpoint {
 		return false
 	}
 
@@ -56,7 +57,7 @@ func catchupCheckpointOverridden(tSettings *settings.Settings) bool {
 // hash, judged at the same height, so the outputs file and the record agree slot for slot. A
 // transaction whose .outputs file would not be smaller than the transaction keeps .tx.
 func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
-	if !s.trimsExternalAtCreate(bItem) || len(bItem.tx.Inputs) > maxTrimmedInputReferences {
+	if !s.trimsExternalAtCreate(bItem) || len(bItem.tx.Inputs) > s.trimInputLimit() {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
 	}
 
@@ -85,6 +86,16 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 // Keep the reference bin small enough to fit alongside the master record's other bins.
 // Transactions with more inputs retain their full .tx file.
 const maxTrimmedInputReferences = 1024
+
+// trimInputLimit is the most inputs a trimmed transaction may have: maxTrimmedInputReferences,
+// or trimInputLimitForTest when set, a negative value meaning none.
+func (s *Store) trimInputLimit() int {
+	if s.trimInputLimitForTest != 0 {
+		return max(s.trimInputLimitForTest, 0)
+	}
+
+	return maxTrimmedInputReferences
+}
 
 func trimmedInputReferences(inputs []*bt.Input) []interface{} {
 	references := make([]interface{}, len(inputs))
@@ -141,6 +152,7 @@ const (
 	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
 	TrimExternalBeyondReadBound TrimExternalOutcome = "beyond-read-bound"
 	TrimExternalOverridden      TrimExternalOutcome = "checkpoint-override"
+	TrimExternalTooManyInputs   TrimExternalOutcome = "too-many-inputs"
 )
 
 var trimExternalBins = []string{
@@ -157,7 +169,8 @@ var trimExternalBins = []string{
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
 // that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
 // .outputs file is written durably (the file and its directory synced, or the write fails) and
-// read back before .tx is deleted. With dryRun it checks everything and writes nothing.
+// read back, and the parent of each input is added to the record, before .tx is deleted. With
+// dryRun it checks everything and writes nothing.
 func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
@@ -220,9 +233,14 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return "", err
 	}
 
-	// As at create: a transaction whose .outputs file would not be smaller keeps .tx.
+	// As at create: a transaction with more inputs than the record keeps references for, or
+	// whose .outputs file would not be smaller, keeps .tx.
+	if len(tx.Inputs) > s.trimInputLimit() {
+		return TrimExternalTooManyInputs, nil
+	}
+
 	blob := wrapper.Bytes()
-	if len(blob) >= tx.Size() || len(tx.Inputs) > maxTrimmedInputReferences {
+	if len(blob) >= tx.Size() {
 		return TrimExternalNoSaving, nil
 	}
 
@@ -307,7 +325,7 @@ func trimExternalSkip(bins aerospike.BinMap, highestCheckpoint uint32) (TrimExte
 	}
 
 	for _, h := range heights {
-		if h > highestCheckpoint {
+		if highestCheckpoint == 0 || h > highestCheckpoint {
 			return TrimExternalAboveCheckpoint, true
 		}
 	}

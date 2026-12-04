@@ -234,11 +234,13 @@ var trimGuardCases = []struct {
 	name    string
 	adjust  []func(*settings.Settings)
 	bound   uint64
+	inputs  int
 	outcome TrimExternalOutcome
 }{
-	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHash = "00" }}, 0, TrimExternalOverridden},
-	{"catch-up checkpoint override height set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 5 }}, 0, TrimExternalOverridden},
-	{"a kept output index at the reader bound", nil, 1, TrimExternalBeyondReadBound},
+	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHash = "00" }}, 0, 0, TrimExternalOverridden},
+	{"catch-up checkpoint override height set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 5 }}, 0, 0, TrimExternalOverridden},
+	{"a kept output index at the reader bound", nil, 1, 0, TrimExternalBeyondReadBound},
+	{"more inputs than the record keeps references for", nil, 0, -1, TrimExternalTooManyInputs},
 }
 
 func TestTrimExternalAtCreate(t *testing.T) {
@@ -296,11 +298,19 @@ func TestTrimExternalAtCreate(t *testing.T) {
 		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
 			store := newTrimTestStore(t, true, tc.adjust...)
 			store.trimOutputBoundForTest = tc.bound
+			store.trimInputLimitForTest = tc.inputs
 			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
 
 			requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
 		})
 	}
+
+	t.Run("keeps .tx: no checkpoints, mined at height 0", func(t *testing.T) {
+		store := newTrimTestStore(t, true, func(s *settings.Settings) { s.ChainCfgParams.Checkpoints = nil })
+		tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 0)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+	})
 
 	t.Run("trims: a coinbase keeps its coinbase flag", func(t *testing.T) {
 		store := newTrimTestStore(t, true)
@@ -379,6 +389,7 @@ func TestTrimExternalTx(t *testing.T) {
 		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
 			store := newTrimTestStore(t, false, tc.adjust...)
 			store.trimOutputBoundForTest = tc.bound
+			store.trimInputLimitForTest = tc.inputs
 			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
 			hash := tx.TxIDChainHash()
 
@@ -501,6 +512,27 @@ func TestTrimExternalTx(t *testing.T) {
 		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
 	})
 
+	// A record converted before trimmed records kept their input references has only .outputs,
+	// like a seeded record: its metadata reads with no parents, not an error.
+	t.Run("metadata of a record trimmed without input references", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		outcome, err := store.TrimExternalTx(ctx, hash, false)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalTrimmed, outcome)
+
+		key, keyErr := aerospike.NewKey(store.namespace, store.setName, hash[:])
+		require.NoError(t, keyErr)
+		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.Inputs.String(): nil}))
+
+		metadata := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, metadata))
+		require.Empty(t, metadata.TxInpoints.GetTxInpoints(), "no parents are known")
+		require.NotEmpty(t, metadata.BlockIDs, "the rest of the metadata still reads")
+	})
+
 	t.Run("fails when the record is external but neither file exists", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
@@ -584,6 +616,11 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 			require.True(t, skip, tc.name)
 			require.Equal(t, tc.outcome, outcome, tc.name)
 		}
+
+		// With no checkpoints the highest is 0, which proves nothing even for a block at height 0.
+		outcome, skip := trimExternalSkip(aerospike.BinMap{fields.External.String(): true, fields.BlockHeights.String(): []interface{}{0}}, 0)
+		require.True(t, skip, "no checkpoints")
+		require.Equal(t, TrimExternalAboveCheckpoint, outcome, "no checkpoints")
 	})
 
 	t.Run("utxo slots", func(t *testing.T) {
