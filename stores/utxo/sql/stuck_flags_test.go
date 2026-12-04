@@ -255,6 +255,13 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 		require.Greater(t, waited, 100*time.Millisecond, "the node write started while the clear held the lock")
 	}
 
+	// A longer hold is waited out in full, so the deadline is the configured one, not a fixed one.
+	sqliteStuckFlagHold = 600 * time.Millisecond
+	start = time.Now()
+	_, err = utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.Error(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 600*time.Millisecond, "the clear kept to sqliteStuckFlagHold")
+
 	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, false), "the write lock is free again")
 }
 
