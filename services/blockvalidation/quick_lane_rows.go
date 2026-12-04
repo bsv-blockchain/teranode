@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -324,9 +325,15 @@ func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 
 // dispatchLaneReads starts one read per chunk of hashes, each once it holds a slot, and stops when
 // readCtx ends. Each read checks readCtx before the store call; a read that passed that check just
-// before the deadline can still reach the store, at most one per slot.
+// before the deadline can still reach the store, at most one per slot. A read that fails sets failed
+// before it frees its slot, and each read checks failed before the store call, so the read that
+// takes a failed read's slot never reaches the store, whether or not the collector has received the
+// failure yet. Once failed is set, only reads that had already passed that check can still reach the
+// store, at most one per other slot.
 func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, notFoundIsNoRecord bool, results chan<- laneChunkRead) {
 	slots := u.quickLaneReadSlots()
+
+	var failed atomic.Bool
 
 	for start := 0; start < len(hashes); start += quickLaneReadChunk {
 		chunk := hashes[start:min(start+quickLaneReadChunk, len(hashes))]
@@ -346,7 +353,17 @@ func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*c
 				return
 			}
 
-			results <- u.readLaneChunk(readCtx, chunk, notFoundIsNoRecord)
+			// A read that failed has sent its failure already, so this chunk is not read.
+			if failed.Load() {
+				return
+			}
+
+			r := u.readLaneChunk(readCtx, chunk, notFoundIsNoRecord)
+			results <- r
+
+			if r.err != nil {
+				failed.Store(true)
+			}
 		}()
 	}
 }
@@ -431,7 +448,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 	}
 
 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
-	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord)
+	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, withoutRecord, nil)
 	if err == nil {
 		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
 	}

@@ -186,7 +186,8 @@ func BenchmarkReorgStoreStage(b *testing.B) {
 			var total time.Duration
 
 			// setupServerWithSettings wants a *testing.T; the cleanups of this one never run, as in
-			// BenchmarkAddTxBatchColumnar_Validation, so the server is made once per sub-benchmark
+			// BenchmarkAddTxBatchColumnar_Validation. b.Run calls this function once per b.N it tries,
+			// and each call builds a server
 			run := fx.runner(&testing.T{}, c.path)
 
 			for range b.N {

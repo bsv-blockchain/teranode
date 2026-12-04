@@ -14,13 +14,17 @@ env:
 permissions:
   contents: read
   pull-requests: read
+  packages: read # the CI image mirror on ghcr.io
 
+# Runners: on main, the on-demand (-od) labels, which only main's runs of this
+# workflow can use; the caller also runs on staging, release/* and tags, which
+# get the spot label of the same shape.
 jobs:
   go-test:
     name: Go test ${{ matrix.shard }}
     # ARM runner (see teranode_pr_tests.yaml): more headroom for the heavy
     # `make test` -race+coverage compile; runs natively on arm64.
-    runs-on: teranode-runner-16-core-arm
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-16-od' || 'bsva-aws-arm64-16' }}
     # make test is split across runners. The slowest packages (200-340 s each under
     # -race and coverage) take about as long alone as beside the rest, so they are
     # bound by the clock, not by cores, and all run together in the slow shard. That
@@ -59,11 +63,9 @@ jobs:
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -106,6 +108,10 @@ jobs:
       - name: Trim Go build cache
         if: always()
         run: find ~/.cache/go-build -type f -mmin +90 -delete 2>/dev/null || true
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload coverage profile
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -159,17 +165,15 @@ jobs:
 
   smoketest:
     name: smoketest
-    runs-on: teranode-runner-8-core
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-x64-8-od' || 'bsva-aws-x64-8' }}
     continue-on-error: true
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -191,6 +195,10 @@ jobs:
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
       - name: Upload smoketest results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -202,17 +210,15 @@ jobs:
   prunertest:
     name: prunertest
     # arm64: aerospike (8.1, arm64), no SV-node (see teranode_pr_smoketests.yaml).
-    runs-on: teranode-runner-8-core-arm
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     continue-on-error: true
     steps:
-      - name: Login to Docker Hub
-        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
-        with:
-          username: ${{ vars.DOCKER_ORG }}
-          password: ${{ secrets.DOCKER_ORG_TOKEN }}
-
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
 
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -233,6 +239,10 @@ jobs:
         continue-on-error: false
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
 
       - name: Upload prunertest results
         if: always()
@@ -261,7 +271,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [teranode-runner-8-core, teranode-runner-8-core-arm]
+        runner: [bsva-aws-x64-8-od, bsva-aws-arm64-8-od]
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
@@ -307,7 +317,8 @@ jobs:
 
   sonarqube:
     name: Sonarqube
-    runs-on: teranode-runner-8-core
+    # arm64: merges coverage, runs golangci-lint and the scanner; no containers.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
     needs: go-test
     timeout-minutes: 15
     steps:

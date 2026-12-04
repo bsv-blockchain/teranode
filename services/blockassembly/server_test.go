@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -3331,6 +3332,49 @@ func TestStoreStages_TheDAHUpdateOfAnExistingSubtreeTakesAWriterSlot(t *testing.
 	res := <-result
 	require.True(t, res.Cancelled, "a wait that ended with its context is cancelled, not failed")
 	require.Equal(t, failedBefore, promtestutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed), "a shutdown is no store failure")
+
+	// with the slot free, both DAH updates, the subtree's and the meta's, run holding it and give the
+	// stored files the retention DAH
+	<-server.writeSem
+	require.NoError(t, server.subtreeStore.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, []byte("x")))
+
+	dah := server.blockAssembler.utxoStore.GetBlockHeight() + server.settings.GlobalBlockHeightRetention
+	require.NotZero(t, dah)
+
+	slots := &slotCheckStore{Store: server.subtreeStore, slots: server.writeSem, held: map[fileformat.FileType]uint32{}}
+	server.subtreeStore = slots
+
+	_, _, err = server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: make(chan subtreeprocessor.StoreResult, 1)}, make(chan *subtreeRetrySend, 1))
+	require.ErrorIs(t, err, errors.ErrBlobAlreadyExists, "the subtree was already stored")
+	require.Equal(t, map[fileformat.FileType]uint32{fileformat.FileTypeSubtree: dah, fileformat.FileTypeSubtreeMeta: dah}, slots.dahs())
+}
+
+// slotCheckStore records the DAH given to each file type while a writer slot was held; an update made
+// without one records 0.
+type slotCheckStore struct {
+	blob.Store
+	slots chan struct{}
+
+	mu   sync.Mutex
+	held map[fileformat.FileType]uint32
+}
+
+func (s *slotCheckStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	s.mu.Lock()
+	s.held[fileType] = 0
+	if len(s.slots) == cap(s.slots) {
+		s.held[fileType] = dah
+	}
+	s.mu.Unlock()
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+func (s *slotCheckStore) dahs() map[fileformat.FileType]uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return maps.Clone(s.held)
 }
 
 // store requests from the store queue, which enforces its byte limit, takes the bytes of a write that

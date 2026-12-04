@@ -1272,8 +1272,9 @@ func (ba *BlockAssembly) stagesFor(req subtreeprocessor.NewSubtreeRequest) (meta
 	return ba.metaSem, ba.writeSem
 }
 
-// setDAHStaged is SetDAH holding a slot of the writer stage, so the permits the store hands out stay
-// bounded by the writers.
+// setDAHStaged is SetDAH holding a slot of the writer stage, so a DAH update of a stored subtree or
+// meta counts against the writers like a first write. Lane bitmap writes, retries and snapshots
+// take no slot.
 func (ba *BlockAssembly) setDAHStaged(ctx context.Context, stage chan struct{}, key []byte, fileType fileformat.FileType, dah uint32) error {
 	release, err := acquireStage(ctx, stage)
 	if err != nil {
