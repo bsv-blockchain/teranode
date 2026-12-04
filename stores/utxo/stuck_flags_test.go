@@ -668,7 +668,18 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	skippedRecent := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", "recent", stuckFlagSkipRecent)
 	before := testutil.ToFloat64(skippedRecent)
 
+	// A caller can return before its check releases the claim, so wait for the release.
+	waitReleased := func(parent chainhash.Hash) {
+		require.Eventually(t, func() bool {
+			recent.mu.Lock()
+			defer recent.mu.Unlock()
+
+			return !recent.checked[parent].running
+		}, 5*time.Second, time.Millisecond, "the check finishes")
+	}
+
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
+	waitReleased(f)
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
 	require.Equal(t, 1, store.reads, "f is not checked again within its window")
 	require.InDelta(t, 1, testutil.ToFloat64(skippedRecent)-before, 0, "the skipped check is counted")
@@ -683,12 +694,7 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	refusing := &fakeStuckStore{state: &StuckFlagState{TxHash: h, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
 	refusedCheck := RefusedSpendCheck{Store: refusing, Step: settings.LaneMigrationLanes, Judge: judge, Caller: "recent", Recent: recent}
 	require.False(t, refusedCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{h}), "h is not mined yet")
-	require.Eventually(t, func() bool {
-		recent.mu.Lock()
-		defer recent.mu.Unlock()
-
-		return !recent.checked[h].running
-	}, 5*time.Second, time.Millisecond, "h's check finishes")
+	waitReleased(h)
 
 	before = testutil.ToFloat64(skippedRecent)
 	require.False(t, refusedCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{h}), "h, mined since, keeps its refusal within the window")
