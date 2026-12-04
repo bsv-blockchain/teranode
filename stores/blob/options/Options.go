@@ -52,6 +52,10 @@ type Options struct {
 	// RequireDurable makes a file store write fail unless the file and its directory entry were
 	// synced to disk, whatever the store's fsyncMode (FileOption). Ignored by every other store.
 	RequireDurable bool
+	// ExtendOnly makes SetDAH only move a blob's scheduled deletion later (FileOption). It never
+	// schedules one, so a blob with none, such as one made permanent with SetDAH 0, keeps none, and
+	// it never moves one earlier.
+	ExtendOnly bool
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
 	// PersistSubDir is a subdirectory for persistent storage in tiered storage models
@@ -215,6 +219,14 @@ func WithRequireDurable() FileOption {
 	}
 }
 
+// WithExtendOnly makes a SetDAH only move the blob's scheduled deletion later, and never schedule
+// one. See Options.ExtendOnly.
+func WithExtendOnly() FileOption {
+	return func(s *Options) {
+		s.ExtendOnly = true
+	}
+}
+
 // WithNoDAH turns Delete-At-Height off for one operation, whatever retention the
 // store itself was built with. It is the file-level counterpart of the
 // WithDisableDAH store option, and the counterpart of WithNoHashPrefix below:
@@ -362,6 +374,11 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 
 	return query
 }
+
+// ExtendDAHQueryParam is the query key an HTTP blob client sends, in place of "dah", for an
+// extend-only SetDAH. A blob server that predates extend-only knows only "dah" and answers 400 to
+// a PATCH without it, so it refuses an extension it cannot honour instead of scheduling a deletion.
+const ExtendDAHQueryParam = "extendDah"
 
 // QueryToFileOptions converts URL query parameters to FileOptions.
 // Used on the receiving end of an HTTP request to reconstruct file options from query parameters.
