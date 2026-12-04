@@ -556,7 +556,7 @@ func TestServiceSimple(t *testing.T) {
 
 // startPrunerService runs an Aerospike container and a started Service on it whose delete-at-height
 // index is ready.
-func startPrunerService(tb testing.TB, tSettings *settings.Settings) (*Service, *uaerospike.Client) {
+func startPrunerService(tb testing.TB, tSettings *settings.Settings) (*Service, *uaerospike.Client, *aeroTest.Container) {
 	tb.Helper()
 
 	ctx := context.Background()
@@ -590,7 +590,7 @@ func startPrunerService(tb testing.TB, tSettings *settings.Settings) (*Service, 
 	service.Start(ctx)
 	require.Eventually(tb, service.indexReady.Load, 30*time.Second, 50*time.Millisecond)
 
-	return service, client
+	return service, client, container
 }
 
 // putPrunableRecords writes count master records due for deletion at deleteAtHeight, keyed from
@@ -652,7 +652,7 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 	tSettings.Pruner.UTXOChunkSize = 100
 	tSettings.Pruner.UTXOChunkGroupLimit = 1
 
-	service, client := startPrunerService(t, tSettings)
+	service, client, container := startPrunerService(t, tSettings)
 
 	due := putPrunableRecords(t, client, "due", 1050, 5)
 	later := putPrunableRecords(t, client, "later", 30, 9)
@@ -719,11 +719,19 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 		require.Zero(t, countExisting(t, client, due))
 		require.Equal(t, len(later), countExisting(t, client, later))
 	})
+
+	t.Run("an empty cluster fails the worker", func(t *testing.T) {
+		require.NoError(t, container.Stop(context.Background(), nil))
+		require.Eventually(t, func() bool { return len(client.GetNodes()) == 0 }, time.Minute, 100*time.Millisecond)
+
+		_, _, err := service.partitionWorker(context.Background(), 9, 0, 4096)
+		require.ErrorIs(t, err, aerospike.ErrClusterIsEmpty)
+	})
 }
 
 // The raw query's error decides a partition range's outcome as the record stream's did: the timeout
-// family retries the range, an empty cluster fails the prune, and any other error is counted as a
-// record error and the range is not retried.
+// family retries the range, and any other error is counted as a record error and the range is not
+// retried.
 func TestQueryErrorOutcome(t *testing.T) {
 	svc := newTestService(t)
 
@@ -731,14 +739,13 @@ func TestQueryErrorOutcome(t *testing.T) {
 		name        string
 		err         error
 		wantTimeout bool
-		wantErr     bool
 		wantCounted bool
 	}{
 		{name: "no error"},
 		{name: "client timeout", err: aerospike.ErrTimeout, wantTimeout: true},
 		{name: "network timeout", err: aerospike.ErrNetTimeout, wantTimeout: true},
 		{name: "network error", err: aerospike.ErrNetwork, wantTimeout: true},
-		{name: "empty cluster", err: aerospike.ErrClusterIsEmpty, wantErr: true},
+		{name: "a partition with no node", err: aerospike.ErrClusterIsEmpty, wantCounted: true},
 		{name: "retries exhausted", err: aerospike.ErrMaxRetriesExceeded, wantCounted: true},
 		{name: "not an aerospike error", err: errors.NewProcessingError("bad bin"), wantCounted: true},
 	}
@@ -752,7 +759,7 @@ func TestQueryErrorOutcome(t *testing.T) {
 			var timeoutErr *TimeoutError
 
 			require.Equal(t, tc.wantTimeout, errors.As(err, &timeoutErr), "timeout: %v", err)
-			require.Equal(t, tc.wantErr || tc.wantTimeout, err != nil, "error: %v", err)
+			require.Equal(t, tc.wantTimeout, err != nil, "error: %v", err)
 
 			counted := testutil.ToFloat64(prometheusUtxoRecordErrors) - before
 			if tc.wantCounted {
@@ -783,7 +790,7 @@ func BenchmarkPruneWithPartitions(b *testing.B) {
 			tSettings.Pruner.UTXOChunkGroupLimit = 1
 			tSettings.Pruner.SkipDeletions = !deletes
 
-			service, client := startPrunerService(b, tSettings)
+			service, client, _ := startPrunerService(b, tSettings)
 			putPrunableRecords(b, client, "bench", records, 5)
 
 			var (

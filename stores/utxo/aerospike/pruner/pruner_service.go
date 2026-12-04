@@ -495,6 +495,15 @@ func (s *Service) partitionWorker(
 	// Create partition filter for this worker's range
 	partitionFilter := aerospike.NewPartitionFilterByRange(partitionStart, partitionCount)
 
+	// An empty cluster fails the prune, as QueryPartitions' own check did. The raw query returns the
+	// same error for a partition that has no node during the query, which is counted instead.
+	if len(s.client.GetNodes()) == 0 {
+		s.logger.Errorf("[partitionWorker] Aerospike partition query failed (partitions %d-%d): %v",
+			partitionStart, partitionStart+partitionCount-1, aerospike.ErrClusterIsEmpty)
+
+		return 0, 0, aerospike.ErrClusterIsEmpty
+	}
+
 	var totalProcessed, totalSkipped int64
 	var mu sync.Mutex
 
@@ -569,9 +578,9 @@ func (s *Service) partitionWorker(
 
 // queryErrorOutcome is what a partition worker returns for the error its query returned. A timeout or
 // network error becomes a TimeoutError, so PruneWithPartitions retries the range. The client has
-// already retried it itself, so it means the client's own retries ran out. An empty cluster fails the
-// prune. Any other error counts as a record error and the range is not retried, as when the record
-// stream delivered it; the records it missed keep their deleteAtHeight for the next pass.
+// already retried it itself, so it means the client's own retries ran out. Any other error counts as
+// a record error and the range is not retried, as when the record stream delivered it; the records it
+// missed keep their deleteAtHeight for the next pass.
 func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCount int) error {
 	if queryErr == nil {
 		return nil
@@ -584,13 +593,6 @@ func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCou
 				partitionStart, partitionStart+partitionCount-1, queryErr)
 
 			return &TimeoutError{cause: queryErr}
-		}
-
-		if asErr.Matches(types.INVALID_NODE_ERROR) {
-			s.logger.Errorf("[partitionWorker] Aerospike partition query failed (partitions %d-%d): %v",
-				partitionStart, partitionStart+partitionCount-1, queryErr)
-
-			return queryErr
 		}
 	}
 
