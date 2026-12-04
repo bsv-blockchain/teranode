@@ -341,7 +341,10 @@ jobs:
             fs.writeFileSync(path.join(dir, 'bundle.zip'), Buffer.from(zip.data));
             core.setOutput('dir', dir);
 
-      # Only the four named report files are read out of the zip.
+      # Only the four named report files are read out of the zip, and together
+      # they may hold at most 4 GiB uncompressed: about 4x today's bundle
+      # (coverage.out is around 1.03 GB). Each file is read through head -c, so
+      # the limit holds whatever sizes the zip declares.
       - name: Extract Sonar input bundle
         id: inputs
         if: github.event.workflow_run.conclusion == 'success'
@@ -349,15 +352,42 @@ jobs:
           BUNDLE_DIR: ${{ steps.bundle.outputs.dir }}
         run: |
           set -euo pipefail
+          if ! command -v unzip >/dev/null 2>&1; then
+            echo "::error::unzip is not installed on this runner; cannot read the Sonar input bundle."
+            exit 1
+          fi
+          zip="${BUNDLE_DIR}/bundle.zip"
+          max_total=$((4 * 1024 * 1024 * 1024))
           expected="$(printf '%s\n' coverage.out golangci-lint-report.xml lcov.info sonar_filename_report.json)"
-          actual="$(unzip -Z1 "${BUNDLE_DIR}/bundle.zip" | LC_ALL=C sort)"
+          actual="$(unzip -Z1 "${zip}" | LC_ALL=C sort)"
           if [ "${actual}" != "${expected}" ]; then
             echo "::error::The Sonar input bundle must hold exactly coverage.out, golangci-lint-report.xml, lcov.info and sonar_filename_report.json."
             exit 1
           fi
+          declared="$(unzip -Zt "${zip}" | awk '{ print $3 }')"
+          case "${declared}" in
+            ''|*[!0-9]*) echo "::error::Could not read the declared size of the Sonar input bundle."; exit 1 ;;
+          esac
+          if [ "${declared}" -gt "${max_total}" ]; then
+            echo "::error::The Sonar input bundle declares ${declared} bytes uncompressed; the limit is ${max_total}."
+            exit 1
+          fi
           mkdir "${BUNDLE_DIR}/inputs"
+          remaining="${max_total}"
           for f in ${expected}; do
-            unzip -p "${BUNDLE_DIR}/bundle.zip" "${f}" > "${BUNDLE_DIR}/inputs/${f}"
+            out="${BUNDLE_DIR}/inputs/${f}"
+            rc=0
+            unzip -p "${zip}" "${f}" | head -c "$((remaining + 1))" > "${out}" || rc=$?
+            size="$(wc -c < "${out}" | tr -d ' ')"
+            if [ "${size}" -gt "${remaining}" ]; then
+              echo "::error::The Sonar input bundle holds more than ${max_total} bytes uncompressed (limit reached in ${f})."
+              exit 1
+            fi
+            if [ "${rc}" -ne 0 ]; then
+              echo "::error::Could not read ${f} from the Sonar input bundle."
+              exit 1
+            fi
+            remaining=$((remaining - size))
           done
           echo "dir=${BUNDLE_DIR}/inputs" >> "${GITHUB_OUTPUT}"
 
