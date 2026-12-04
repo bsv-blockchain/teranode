@@ -420,8 +420,6 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a parent gone: no retry, a warning", step: settings.LaneMigrationLanes, store: &fakeStuckStore{readErr: errors.NewTxNotFoundError("gone")}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "lanes, a parent named twice: cleared and retried", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantRetry: true, wantClears: 2},
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
-		// A refusal holds the window too: a parent mined after its check refused waits out the window.
-		{name: "lanes, a parent refused then mined within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: &turningJudge{minedLater: true}, parents: []chainhash.Hash{parent, parent}},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 	}
 
@@ -678,6 +676,28 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	now = now.Add(time.Minute)
 	check.Check(context.Background(), &warnCounter{}, []chainhash.Hash{f})
 	require.Equal(t, 2, store.reads, "f is checked again after its window")
+
+	// A refusal holds the window too: a parent mined after its check found it unmined waits it out.
+	h := chainhash.Hash{0x11}
+	judge := &turningJudge{minedLater: true}
+	refusing := &fakeStuckStore{state: &StuckFlagState{TxHash: h, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}}
+	refusedCheck := RefusedSpendCheck{Store: refusing, Step: settings.LaneMigrationLanes, Judge: judge, Caller: "recent", Recent: recent}
+	require.False(t, refusedCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{h}), "h is not mined yet")
+	require.Eventually(t, func() bool {
+		recent.mu.Lock()
+		defer recent.mu.Unlock()
+
+		return !recent.checked[h].running
+	}, 5*time.Second, time.Millisecond, "h's check finishes")
+
+	before = testutil.ToFloat64(skippedRecent)
+	require.False(t, refusedCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{h}), "h, mined since, keeps its refusal within the window")
+	require.Equal(t, 1, judge.calls, "h is judged once within its window")
+	require.InDelta(t, 1, testutil.ToFloat64(skippedRecent)-before, 0, "skipped as checked recently")
+
+	now = now.Add(time.Minute)
+	require.True(t, refusedCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{h}), "h is cleared once its window has passed")
+	require.Equal(t, 2, judge.calls, "h is judged again after its window")
 
 	// A parent stays claimed while its store call runs on past the caller's deadline and the window.
 	g := chainhash.Hash{0x10}
