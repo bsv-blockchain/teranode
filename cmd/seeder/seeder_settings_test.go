@@ -8,13 +8,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// SyncFilesystem must succeed on a real directory and report a missing one:
+// syncFilesystem must succeed on a real directory and report a missing one:
 // on Linux it is syncfs(2), which surfaces writeback errors.
 func TestSyncFilesystem(t *testing.T) {
-	require.NoError(t, SyncFilesystem(t.TempDir()))
-	require.Error(t, SyncFilesystem(filepath.Join(t.TempDir(), "does-not-exist")))
-	require.NoError(t, SyncAllFilesystems(t.TempDir()))
-	require.Error(t, SyncAllFilesystems(filepath.Join(t.TempDir(), "does-not-exist")))
+	require.NoError(t, syncFilesystem(t.TempDir()))
+	require.Error(t, syncFilesystem(filepath.Join(t.TempDir(), "does-not-exist")))
 }
 
 func TestSeedingExternalStoreURL(t *testing.T) {

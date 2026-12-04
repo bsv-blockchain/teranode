@@ -808,6 +808,44 @@ func TestNewWithFsyncMode(t *testing.T) {
 			got, err := f.Get(context.Background(), key, fileformat.FileTypeTesting)
 			require.NoError(t, err)
 			require.Equal(t, []byte("value"), got)
+
+		})
+
+		// A durable write syncs the file and its directory whatever the mode, and fails if either
+		// sync fails; a plain write treats the directory sync as best effort.
+		t.Run(mode+" durable", func(t *testing.T) {
+			u, err := url.Parse("file://" + t.TempDir() + "?fsyncMode=" + mode)
+			require.NoError(t, err)
+
+			f, err := New(ulogger.TestLogger{}, u)
+			require.NoError(t, err)
+
+			var synced []bool // true for a directory
+
+			failDir := false
+			syncBefore := syncDurably
+			syncDurably = func(file *os.File) error {
+				info, err := file.Stat()
+				require.NoError(t, err)
+
+				synced = append(synced, info.IsDir())
+				if failDir && info.IsDir() {
+					return errors.NewStorageError("injected directory sync failure")
+				}
+
+				return syncBefore(file)
+			}
+			t.Cleanup(func() { syncDurably = syncBefore })
+
+			require.NoError(t, f.Set(context.Background(), []byte("durable-"+mode), fileformat.FileTypeTesting, []byte("value"), options.WithRequireDurable()))
+			require.Contains(t, synced, true, "the directory is synced")
+			if mode == "none" {
+				require.Contains(t, synced, false, "the file is synced although the mode syncs nothing")
+			}
+
+			failDir = true
+			require.Error(t, f.Set(context.Background(), []byte("durable-fail-"+mode), fileformat.FileTypeTesting, []byte("value"), options.WithRequireDurable()))
+			require.NoError(t, f.Set(context.Background(), []byte("plain-"+mode), fileformat.FileTypeTesting, []byte("value")))
 		})
 	}
 

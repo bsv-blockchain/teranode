@@ -12,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -301,23 +303,24 @@ func TestTrimExternalTx(t *testing.T) {
 			hash := tx.TxIDChainHash()
 			requireExternalFiles(t, store, hash, true, false)
 
-			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalCheck)
+			outcome, err := store.TrimExternalTx(ctx, hash, true)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalWouldTrim, outcome)
 			requireExternalFiles(t, store, hash, true, false)
 
-			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalWrite)
-			require.NoError(t, err)
-			require.Equal(t, TrimExternalWritten, outcome)
-			requireExternalFiles(t, store, hash, true, true)
+			writes := &optionsRecordingStore{Store: store.externalStore}
+			store.externalStore = writes
 
-			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+			outcome, err = store.TrimExternalTx(ctx, hash, false)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalTrimmed, outcome)
 			requireExternalFiles(t, store, hash, false, true)
 			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+			require.Len(t, writes.sets, 1)
+			require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
+			require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
 
-			outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+			outcome, err = store.TrimExternalTx(ctx, hash, false)
 			require.NoError(t, err)
 			require.Equal(t, TrimExternalAlreadyTrimmed, outcome)
 		})
@@ -330,7 +333,7 @@ func TestTrimExternalTx(t *testing.T) {
 			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
 			hash := tx.TxIDChainHash()
 
-			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+			outcome, err := store.TrimExternalTx(ctx, hash, false)
 			require.NoError(t, err)
 			require.Equal(t, tc.outcome, outcome)
 			requireExternalFiles(t, store, hash, true, false)
@@ -354,7 +357,7 @@ func TestTrimExternalTx(t *testing.T) {
 		slots[1] = wrong
 		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.Utxos.String(): slots}))
 
-		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+		_, err := store.TrimExternalTx(ctx, hash, false)
 		require.Error(t, err)
 		requireExternalFiles(t, store, hash, true, false)
 	})
@@ -364,7 +367,7 @@ func TestTrimExternalTx(t *testing.T) {
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
 		hash := tx.TxIDChainHash()
 
-		outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+		outcome, err := store.TrimExternalTx(ctx, hash, false)
 		require.NoError(t, err)
 		require.Equal(t, TrimExternalTrimmed, outcome)
 
@@ -372,21 +375,11 @@ func TestTrimExternalTx(t *testing.T) {
 		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeTx, tx.ExtendedBytes()))
 		requireExternalFiles(t, store, hash, true, true)
 
-		outcome, err = store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+		outcome, err = store.TrimExternalTx(ctx, hash, false)
 		require.NoError(t, err)
 		require.Equal(t, TrimExternalTrimmed, outcome)
 		requireExternalFiles(t, store, hash, false, true)
 		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
-	})
-
-	t.Run("refuses an unknown mode", func(t *testing.T) {
-		store := newTrimTestStore(t, false)
-		tx := createMined(t, store, trimLayouts[0].outputs, 500)
-		hash := tx.TxIDChainHash()
-
-		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish+1)
-		require.Error(t, err)
-		requireExternalFiles(t, store, hash, true, false)
 	})
 
 	t.Run("fails when the record is external but neither file exists", func(t *testing.T) {
@@ -396,20 +389,22 @@ func TestTrimExternalTx(t *testing.T) {
 
 		require.NoError(t, store.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx))
 
-		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+		_, err := store.TrimExternalTx(ctx, hash, false)
 		require.Error(t, err)
 	})
 
-	t.Run("keeps .tx when an .outputs file with other bytes is already there", func(t *testing.T) {
+	t.Run("replaces an .outputs file with other bytes", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
 		hash := tx.TxIDChainHash()
 
 		require.NoError(t, store.externalStore.Set(ctx, hash[:], fileformat.FileTypeOutputs, []byte("not these outputs")))
 
-		_, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
-		require.Error(t, err)
-		requireExternalFiles(t, store, hash, true, true)
+		outcome, err := store.TrimExternalTx(ctx, hash, false)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalTrimmed, outcome)
+		requireExternalFiles(t, store, hash, false, true)
+		requireTrimmedShape(t, store, tx, 500, trimLayouts[0].kept)
 	})
 
 	skips := []struct {
@@ -440,7 +435,7 @@ func TestTrimExternalTx(t *testing.T) {
 			store := newTrimTestStore(t, false)
 			hash := tc.create(t, store)
 
-			outcome, err := store.TrimExternalTx(ctx, hash, TrimExternalFinish)
+			outcome, err := store.TrimExternalTx(ctx, hash, false)
 			require.NoError(t, err)
 			require.Equal(t, tc.outcome, outcome)
 		})
@@ -513,4 +508,18 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 		_, err = spendableOutputsFromRecord(&hash, tx, [][]byte{make([]byte, chainhash.HashSize)}, 500, false)
 		require.Error(t, err, "a hash for an output the transaction lacks")
 	})
+}
+
+// optionsRecordingStore records the options of each .outputs write it passes on.
+type optionsRecordingStore struct {
+	blob.Store
+	sets []*options.Options
+}
+
+func (s *optionsRecordingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeOutputs {
+		s.sets = append(s.sets, options.NewFileOptions(opts...))
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }

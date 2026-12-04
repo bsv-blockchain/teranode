@@ -8,13 +8,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
 	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	"github.com/bsv-blockchain/teranode/cmd/seeder"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
@@ -23,53 +20,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeTrimmer answers TrimExternalTx from a table keyed by txid and records each call and each
-// filesystem sync, in order. A file whose table outcome is trimmed answers written on the write pass.
+// fakeTrimmer answers TrimExternalTx from a table keyed by txid and records each call. A file whose
+// table outcome is trimmed answers would-trim on a dry run.
 type fakeTrimmer struct {
 	mu       sync.Mutex
 	outcomes map[chainhash.Hash]aerospike.TrimExternalOutcome
 	failing  map[chainhash.Hash]bool
-	events   []string
+	calls    []string
 }
 
-func (f *fakeTrimmer) TrimExternalTx(_ context.Context, txHash *chainhash.Hash, mode aerospike.TrimExternalMode) (aerospike.TrimExternalOutcome, error) {
+func (f *fakeTrimmer) TrimExternalTx(_ context.Context, txHash *chainhash.Hash, dryRun bool) (aerospike.TrimExternalOutcome, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.events = append(f.events, fmt.Sprintf("%d %s", mode, txHash))
+	f.calls = append(f.calls, fmt.Sprintf("%t %s", dryRun, txHash))
 
 	if f.failing[*txHash] {
 		return "", errors.NewStorageError("output does not match")
 	}
 
-	outcome := f.outcomes[*txHash]
-
-	switch {
-	case outcome != aerospike.TrimExternalTrimmed:
+	if outcome := f.outcomes[*txHash]; outcome != aerospike.TrimExternalTrimmed || !dryRun {
 		return outcome, nil
-	case mode == aerospike.TrimExternalCheck:
-		return aerospike.TrimExternalWouldTrim, nil
-	case mode == aerospike.TrimExternalWrite:
-		return aerospike.TrimExternalWritten, nil
-	default:
-		return aerospike.TrimExternalTrimmed, nil
 	}
-}
 
-func (f *fakeTrimmer) sync(err error) func() error {
-	return func() error {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-
-		f.events = append(f.events, "sync")
-
-		return err
-	}
-}
-
-// index is the position of an event, or -1.
-func (f *fakeTrimmer) index(event string) int {
-	return slices.Index(f.events, event)
+	return aerospike.TrimExternalWouldTrim, nil
 }
 
 func TestExternalStoreDir(t *testing.T) {
@@ -120,30 +94,24 @@ func TestListExternalTxFiles(t *testing.T) {
 	require.Equal(t, []externalTxFile{{hash: large, size: 100}, {hash: small, size: 10}}, files, "only .tx files, largest first")
 }
 
-// TestTrimExternalTxs pins the run over many files: no .tx is deleted before a filesystem sync that
-// follows its .outputs write, a failure is reported and does not stop the others, a failed sync
-// deletes nothing, and the limit cuts the list.
+// TestTrimExternalTxs pins the run over many files: each file is passed once with the dry-run flag,
+// a failure is reported and does not stop the others, and the limit cuts the list.
 func TestTrimExternalTxs(t *testing.T) {
 	a, b, c := chainhash.HashH([]byte("a")), chainhash.HashH([]byte("b")), chainhash.HashH([]byte("c"))
 	files := []externalTxFile{{hash: a, size: 300}, {hash: b, size: 200}, {hash: c, size: 100}}
 
-	write, finish, check := int(aerospike.TrimExternalWrite), int(aerospike.TrimExternalFinish), int(aerospike.TrimExternalCheck)
-
 	cases := []struct {
-		name         string
-		dryRun       bool
-		limit        int
-		failing      map[chainhash.Hash]bool
-		syncErr      error
-		wantErr      bool
-		wantFinished []chainhash.Hash
-		wantOut      []string
+		name    string
+		dryRun  bool
+		limit   int
+		failing map[chainhash.Hash]bool
+		wantErr bool
+		wantOut []string
 	}{
-		{"converts every file", false, 0, nil, nil, false, []chainhash.Hash{a, b}, []string{"trimmed: 2", "not-mined: 1", ".tx bytes converted: 500, errors: 0"}},
-		{"dry run", true, 0, nil, nil, false, nil, []string{"would-trim: 2", ".tx bytes converted: 500"}},
-		{"a failure is reported and the rest still run", false, 0, map[chainhash.Hash]bool{b: true}, nil, true, []chainhash.Hash{a}, []string{"error " + b.String(), "trimmed: 1", "errors: 1"}},
-		{"a failed sync deletes nothing", false, 0, nil, errors.NewStorageError("disk"), true, nil, []string{"not-mined: 1"}},
-		{"limit", false, 1, nil, nil, false, []chainhash.Hash{a}, []string{"trimmed: 1"}},
+		{"converts every file", false, 0, nil, false, []string{"trimmed: 2", "not-mined: 1", ".tx bytes converted: 500, errors: 0"}},
+		{"dry run", true, 0, nil, false, []string{"would-trim: 2", ".tx bytes converted: 500"}},
+		{"a failure is reported and the rest still run", false, 0, map[chainhash.Hash]bool{b: true}, true, []string{"error " + b.String(), "trimmed: 1", "errors: 1"}},
+		{"limit", false, 1, nil, false, []string{"trimmed: 1"}},
 	}
 
 	for _, tc := range cases {
@@ -155,7 +123,7 @@ func TestTrimExternalTxs(t *testing.T) {
 
 			var out bytes.Buffer
 
-			err := trimExternalTxs(context.Background(), trimmer, files, tc.dryRun, tc.limit, 2, trimmer.sync(tc.syncErr), &out)
+			err := trimExternalTxs(context.Background(), trimmer, files, tc.dryRun, tc.limit, 2, &out)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -167,37 +135,21 @@ func TestTrimExternalTxs(t *testing.T) {
 				seen = files[:tc.limit]
 			}
 
+			want := make([]string, 0, len(seen))
 			for _, file := range seen {
-				first := write
-				if tc.dryRun {
-					first = check
-				}
-
-				require.GreaterOrEqual(t, trimmer.index(fmt.Sprintf("%d %s", first, file.hash)), 0, "every file gets its first pass")
+				want = append(want, fmt.Sprintf("%t %s", tc.dryRun, file.hash))
 			}
 
-			for _, hash := range []chainhash.Hash{a, b, c} {
-				finishedAt := trimmer.index(fmt.Sprintf("%d %s", finish, hash))
+			require.ElementsMatch(t, want, trimmer.calls, "each file once, with the dry-run flag")
 
-				if !slices.Contains(tc.wantFinished, hash) {
-					require.Equal(t, -1, finishedAt, "%s must keep its .tx", hash)
-					continue
-				}
-
-				syncAt := trimmer.index("sync")
-				require.Greater(t, syncAt, trimmer.index(fmt.Sprintf("%d %s", write, hash)), "the sync follows the write")
-				require.Greater(t, finishedAt, syncAt, "the .tx is deleted only after the sync")
-			}
-
-			for _, want := range tc.wantOut {
-				require.Contains(t, out.String(), want)
+			for _, line := range tc.wantOut {
+				require.Contains(t, out.String(), line)
 			}
 		})
 	}
 }
 
-// TestTrimExternalTxsExecute pins that the command lists and syncs the directory the store's URL
-// names, and deletes a .tx only after that sync.
+// TestTrimExternalTxsExecute pins that the command lists the directory the store's URL names.
 func TestTrimExternalTxsExecute(t *testing.T) {
 	dir := t.TempDir()
 	hash := chainhash.HashH([]byte("execute"))
@@ -213,19 +165,11 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 
 	trimmer := &fakeTrimmer{outcomes: map[chainhash.Hash]aerospike.TrimExternalOutcome{hash: aerospike.TrimExternalTrimmed}}
 
-	var synced []string
-
-	openBefore, syncBefore := openExternalTxTrimmer, syncExternalStore
-	require.Equal(t, reflect.ValueOf(seeder.SyncAllFilesystems).Pointer(), reflect.ValueOf(syncBefore).Pointer(), "the command syncs every filesystem")
-
-	t.Cleanup(func() { openExternalTxTrimmer, syncExternalStore = openBefore, syncBefore })
+	openBefore := openExternalTxTrimmer
+	t.Cleanup(func() { openExternalTxTrimmer = openBefore })
 
 	openExternalTxTrimmer = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (externalTxTrimmer, error) {
 		return trimmer, nil
-	}
-	syncExternalStore = func(path string) error {
-		synced = append(synced, path)
-		return trimmer.sync(nil)()
 	}
 
 	fs := flag.NewFlagSet("trim-external-txs", flag.ContinueOnError)
@@ -233,7 +177,6 @@ func TestTrimExternalTxsExecute(t *testing.T) {
 	var out bytes.Buffer
 
 	require.NoError(t, trimExternalTxsExecute(ulogger.TestLogger{}, tSettings, registerTrimExternalTxsFlags(fs), &out)(nil))
-	require.Equal(t, []string{dir}, synced, "the store's own directory is the one whose sync errors are reported")
-	require.Greater(t, trimmer.index(fmt.Sprintf("%d %s", aerospike.TrimExternalFinish, hash)), trimmer.index("sync"))
+	require.Equal(t, []string{"false " + hash.String()}, trimmer.calls)
 	require.Contains(t, out.String(), "trimmed: 1")
 }

@@ -95,20 +95,7 @@ const (
 	TrimExternalCreating        TrimExternalOutcome = "creating"
 	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
 	TrimExternalBeyondReadBound TrimExternalOutcome = "beyond-read-bound"
-	TrimExternalWritten         TrimExternalOutcome = "written"
 	TrimExternalOverridden      TrimExternalOutcome = "checkpoint-override"
-)
-
-// TrimExternalMode says how far TrimExternalTx goes.
-type TrimExternalMode int
-
-const (
-	// TrimExternalCheck checks the record and the files and writes nothing.
-	TrimExternalCheck TrimExternalMode = iota
-	// TrimExternalWrite writes .outputs and reads it back, and keeps .tx.
-	TrimExternalWrite
-	// TrimExternalFinish does what TrimExternalWrite does, then deletes .tx.
-	TrimExternalFinish
 )
 
 var trimExternalBins = []string{
@@ -123,15 +110,10 @@ var trimExternalBins = []string{
 // files written before that setting was on, and it is meant to run with the node stopped.
 //
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
-// that hash must equal the one computed from the re-hashed .tx, or nothing is written. Write
-// leaves both files. Finish deletes .tx after reading .outputs back, so call it only once the
-// .outputs file is on disk: a successful write is not proof of that, because the file store
-// only logs a failed directory sync. trim-external-txs syncs the filesystem between the two.
-func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode TrimExternalMode) (TrimExternalOutcome, error) {
-	if mode != TrimExternalCheck && mode != TrimExternalWrite && mode != TrimExternalFinish {
-		return "", errors.NewInvalidArgumentError("[TrimExternalTx][%s] unknown mode %d", txHash.String(), mode)
-	}
-
+// that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
+// .outputs file is written durably (the file and its directory synced, or the write fails) and
+// read back before .tx is deleted. With dryRun it checks everything and writes nothing.
+func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
 		return "", errors.NewProcessingError("[TrimExternalTx][%s] could not build the record key", txHash.String(), keyErr)
@@ -203,16 +185,16 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode
 		return TrimExternalBeyondReadBound, nil
 	}
 
-	if mode == TrimExternalCheck {
+	if dryRun {
 		return TrimExternalWouldTrim, nil
 	}
 
-	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	// Overwrite rather than trust an .outputs file left by an earlier run, which may not be on disk.
+	durable := []options.FileOption{options.WithDeleteAt(0), options.WithAllowOverwrite(true), options.WithRequireDurable()}
+	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, durable...); err != nil {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not write the .outputs file", txHash.String(), err)
 	}
 
-	// Read it back before the full file goes: an .outputs file that was already there may hold
-	// other bytes than the ones just built.
 	written, err := s.externalStore.Get(ctx, txHash[:], fileformat.FileTypeOutputs)
 	if err != nil {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the .outputs file back", txHash.String(), err)
@@ -220,10 +202,6 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode
 
 	if !bytes.Equal(written, blob) {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
-	}
-
-	if mode == TrimExternalWrite {
-		return TrimExternalWritten, nil
 	}
 
 	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {

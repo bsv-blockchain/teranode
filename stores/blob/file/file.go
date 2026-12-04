@@ -949,6 +949,13 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 		return errors.NewStorageError("[File][SetFromReader] [%s] reader provided zero bytes of data", filename)
 	}
 
+	// syncAndCloseTempFile skips the sync with fsyncMode none; a durable write still needs it.
+	if merged.RequireDurable && s.fsyncMode == fsyncModeNone {
+		if err = syncDurably(file); err != nil {
+			return errors.NewStorageError("[File][SetFromReader] [%s] failed to sync temporary file", filename, err)
+		}
+	}
+
 	if err = s.syncAndCloseTempFile(file, tmpFilename); err != nil {
 		file = nil
 		return err
@@ -972,6 +979,13 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 func (s *File) publishTempFile(tmpFilename, filename string, merged *options.Options, hasher hash.Hash) error {
 	if err := s.renameTempFile(tmpFilename, filename, merged.AllowOverwrite, merged.ExclusivePublish); err != nil {
 		return err
+	}
+
+	// The blob is published; a durable write still fails if its directory entry cannot be synced.
+	if merged.RequireDurable {
+		if err := s.syncParentDir(filename); err != nil {
+			return errors.NewStorageError("[File][%s] published, but its directory could not be synced", filename, err)
+		}
 	}
 
 	if !s.checksum {
@@ -1744,29 +1758,40 @@ func (s *File) syncParentDirBestEffort(filename string) {
 		return
 	}
 
+	if err := s.syncParentDir(filename); err != nil {
+		s.debugf("[File][%s] %v", filename, err)
+	}
+}
+
+// syncParentDir syncs the directory holding filename and returns any failure. A write with
+// options.WithRequireDurable calls it whatever the fsyncMode and fails on its error.
+// syncDurably syncs a file or directory for a write with options.WithRequireDurable. A test
+// replaces it to see the syncs and make one fail.
+var syncDurably = func(f *os.File) error { return f.Sync() }
+
+func (s *File) syncParentDir(filename string) error {
 	rel, err := s.storeRelPath(filename)
 	if err != nil {
-		s.debugf("[File][%s] failed to calculate parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to calculate parent directory for sync", err)
 	}
 
 	root, err := s.openStoreRoot()
 	if err != nil {
-		s.debugf("[File][%s] failed to open store root for parent sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open store root for parent sync", err)
 	}
 	defer root.Close()
 
 	dir, err := root.Open(filepath.Dir(rel))
 	if err != nil {
-		s.debugf("[File][%s] failed to open parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open parent directory for sync", err)
 	}
 	defer dir.Close()
 
-	if err := dir.Sync(); err != nil {
-		s.debugf("[File][%s] failed to sync parent directory: %v", filename, err)
+	if err := syncDurably(dir); err != nil {
+		return errors.NewStorageError("failed to sync parent directory", err)
 	}
+
+	return nil
 }
 
 // renameTempFile publishes a completed temp file at its final filename.

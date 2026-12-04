@@ -1321,9 +1321,9 @@ func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Ha
 	return s, hash, height, nil
 }
 
-// syncExternalStore is SyncFilesystem, held in a variable so a test can make the
+// syncExternalStore is syncFilesystem, held in a variable so a test can make the
 // final sync fail after a good import.
-var syncExternalStore = SyncFilesystem
+var syncExternalStore = syncFilesystem
 
 // runUTXOImport is importUTXOSet, held in a variable so a test can make the
 // import fail with or without storing records.
