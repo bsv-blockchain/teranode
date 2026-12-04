@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -771,10 +772,56 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
 		waitForkDone(t, f.stp, 1)
-		require.Equal(t, uint64(16*fastPathSetBytesPerHash), f.stp.retiredForkBytes(gcCycle),
-			"both replaced competitors remain charged")
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle)
+		require.NoError(t, err)
+		require.Equal(t, uint64(16*fastPathSetBytesPerHash), retiredBytes, "both replaced competitors remain charged")
 		gcCycle++
-		require.Zero(t, f.stp.retiredForkBytes(gcCycle), "a later GC sample includes the retired sets")
+		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle)
+		require.NoError(t, err)
+		require.Zero(t, retiredBytes, "a later GC sample includes the retired sets")
+	})
+
+	// a builder retired while its memory gate waits on another retired build must end with its
+	// cancellation, not wait on a done channel that may close only after its own
+	t.Run("retired at its gate, the builder ends with its cancellation", func(t *testing.T) {
+		atGate := make(chan struct{}, 1)
+		oldStats := reorgMemoryStats
+		reorgMemoryStats = func() (uint64, int64) {
+			select {
+			case atGate <- struct{}{}:
+			default:
+			}
+
+			return 1 << 20, 1 << 40
+		}
+		defer func() { reorgMemoryStats = oldStats }()
+
+		f := newForkFixture(t)
+
+		other := &forkPrepared{cancel: func() {}, done: make(chan struct{})}
+		var release sync.Once
+		defer release.Do(func() { close(other.done) })
+		f.stp.preparedMu.Lock()
+		f.stp.retiredFork = append(f.stp.retiredFork, &retiredForkSet{entry: other})
+		f.stp.preparedMu.Unlock()
+
+		f.stp.PrepareBlock(f.block)
+		require.Len(t, forkEntries(f.stp), 1)
+		first := forkEntries(f.stp)[0]
+		<-atGate
+
+		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash())) // another competitor retires it
+
+		select {
+		case <-first.done:
+			require.ErrorIs(t, first.err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the retired builder still waits at its gate")
+		}
+
+		// the replacement waits on the same build: end it before the sampler is restored
+		release.Do(func() { close(other.done) })
+		waitForkDone(t, f.stp, 1)
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {

@@ -50,7 +50,7 @@ func forkPrepareWorkers() int {
 // been taken by a GC before the set was allocated. This can double-count the set after a GC.
 // The set and pending bytes must fit within three quarters of the memory limit. The pending
 // count is the processor's atomic one.
-func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
+func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, parent *forkPrepared) (bool, uint64, error) {
 	gcCycle := reorgGCCycles()
 	live, limit := reorgMemoryStats()
 	if parent != nil {
@@ -58,17 +58,22 @@ func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) 
 	}
 
 	if limit <= 0 || limit >= 1<<62 {
-		return true, live
+		return true, live, nil
 	}
 
-	retiredBytes := stp.retiredForkBytes(gcCycle)
+	retiredBytes, err := stp.retiredForkBytes(ctx, gcCycle)
+	if err != nil {
+		return false, live, err
+	}
 
-	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
+	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live, nil //nolint:gosec // limit is positive
 }
 
 // retiredForkBytes waits for discarded builders, then charges their allocations until a later GC.
 // The sample cycle is read before the live-heap sample, so a GC between them can only overcharge.
-func (stp *SubtreeProcessor) retiredForkBytes(sampleCycle uint64) uint64 {
+// The wait ends with ctx: a builder that is itself retired, or that waits on another retired
+// builder at its own gate, has its context cancelled and must not wait for a done that only it closes.
+func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle uint64) (uint64, error) {
 	for {
 		stp.preparedMu.Lock()
 		var unfinished *forkPrepared
@@ -84,7 +89,11 @@ func (stp *SubtreeProcessor) retiredForkBytes(sampleCycle uint64) uint64 {
 		}
 		if unfinished != nil {
 			stp.preparedMu.Unlock()
-			<-unfinished.done
+			select {
+			case <-unfinished.done:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
 			continue
 		}
 
@@ -104,7 +113,7 @@ func (stp *SubtreeProcessor) retiredForkBytes(sampleCycle uint64) uint64 {
 		clear(stp.retiredFork[len(kept):])
 		stp.retiredFork = kept
 		stp.preparedMu.Unlock()
-		return bytes
+		return bytes, nil
 	}
 }
 
@@ -261,7 +270,10 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		setBytes = e.txCount * fastPathSetBytesPerHash
 	}
 
-	fits, live := stp.forkSetFits(setBytes, parent)
+	fits, live, err := stp.forkSetFits(ctx, setBytes, parent)
+	if err != nil {
+		return err
+	}
 	if !fits {
 		return errors.NewProcessingError("not enough memory to prepare the block")
 	}
@@ -376,7 +388,9 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (_ *Sort
 	stp.preparedFork = nil
 	stp.preparedMu.Unlock()
 	defer func() {
-		discardedBytes += stp.retiredForkBytes(gcCycle)
+		// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
+		retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
+		discardedBytes += retiredBytes
 		stp.preparedMu.Lock()
 		for _, e := range entries {
 			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{entry: e})
