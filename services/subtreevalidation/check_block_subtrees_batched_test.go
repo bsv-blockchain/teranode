@@ -57,10 +57,18 @@ type countingStore struct {
 	// callers are the callers the lists named, in order.
 	mu      sync.Mutex
 	callers []utxo.Caller
+
+	// beforeFirstMulti, when set, runs once before the first list is written: another writer.
+	beforeFirstMulti func()
+	firstMulti       sync.Once
 }
 
 func (c *countingStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
 	c.multiCalls.Add(1)
+
+	if c.beforeFirstMulti != nil {
+		c.firstMulti.Do(c.beforeFirstMulti)
+	}
 
 	if options, err := utxo.ParseCreateOptions(opts...); err == nil {
 		c.mu.Lock()
@@ -401,9 +409,8 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 }
 
 // Catch-up above the checkpoint writes the block through SpendAndCreateMulti, records unmined, with
-// no block assembly hand-off. Under strict input, parents without positions send the block to the
-// per-transaction path, which refuses it (TestCheckBlockSubtreesBatched_PublishesParentLanePositions
-// covers parents with positions).
+// no block assembly hand-off. With lane positions on, a parent without one costs its children's
+// txmeta entries their parent positions, or, under strict input, the block's batch path.
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -500,6 +507,91 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 				require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
 			}
 		})
+	}
+}
+
+// Under strict input a same-list parent another writer created after the pre-check has no position
+// the batch path knows, and on SQLite its child's spend answers none: the child is written, its
+// txmeta entry is refused, counted and not published.
+func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t *testing.T) {
+	f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+
+	positions := make([]uint64, 64)
+	for i := range positions {
+		positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	source := f.store.Store.(interface {
+		SetLanePositionSource(utxo.LanePositionSource)
+	})
+	source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+	f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	var roots []*bt.Tx
+	for seed := uint32(1); seed <= 4; seed++ {
+		roots = append(roots, storedRoot(t, f, seed, opTrue))
+	}
+
+	txs := chainedTxs(t, roots, 2)
+	parent := txs[0]
+
+	var children []*bt.Tx
+
+	for _, tx := range txs {
+		for _, in := range tx.Inputs {
+			if in.PreviousTxIDChainHash().IsEqual(parent.TxIDChainHash()) {
+				children = append(children, tx)
+				break
+			}
+		}
+	}
+
+	require.NotEmpty(t, children)
+
+	byHash := map[chainhash.Hash]*bt.Tx{}
+	for _, tx := range append(slices.Clone(roots), txs...) {
+		byHash[*tx.TxIDChainHash()] = tx
+	}
+
+	extended := parent.Clone()
+	for _, in := range extended.Inputs {
+		out := byHash[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+		in.PreviousTxSatoshis = out.Satoshis
+		in.PreviousTxScript = out.LockingScript
+	}
+
+	f.store.beforeFirstMulti = func() {
+		_, _, err := f.store.Store.SpendAndCreate(context.Background(), extended, batchedTestHeight, utxo.WithCreateOnly())
+		require.NoError(t, err)
+	}
+
+	refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+	require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+	require.Positive(t, f.store.multiCalls.Load(), "the block takes the batch path")
+	requireCreatedUnmined(t, f, children)
+	require.InDelta(t, refusedBefore+float64(len(children)), strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0, "each child's entry is refused once")
+
+	var others []*bt.Tx
+
+	for _, tx := range txs[1:] {
+		if !slices.Contains(children, tx) {
+			others = append(others, tx)
+		}
+	}
+
+	published := publishedTxMeta(t, f, others)
+
+	for len(f.txmeta.PublishChannel()) > 0 {
+		<-f.txmeta.PublishChannel()
+	}
+
+	for _, child := range children {
+		_, ok := published[*child.TxIDChainHash()]
+		require.False(t, ok, "a refused entry is not published")
 	}
 }
 
