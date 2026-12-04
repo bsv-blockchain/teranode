@@ -3027,10 +3027,10 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 	}
 }
 
-// Under strict lane input a parent without a lane position never hides a verdict on the transaction:
-// an input spending an output its parent lacks, or a missing parent, wins in either input order,
-// whether the store answered each parent or the caller prefetched it.
-func TestStrictLaneRefusalNeverHidesAVerdict(t *testing.T) {
+// Under strict lane input a parent without a lane position never hides a verdict that parent
+// resolution reaches: an input spending an output its parent lacks, or a missing parent, wins in
+// either input order, whether the store answered each parent or the caller prefetched it.
+func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 	ctx := context.Background()
 	base := parentOutputsStore(t)
 
@@ -3202,6 +3202,13 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 	_, err = laneShadowValidator(t, base).existingTxMeta(ctx, &chainhash.Hash{0xff})
 	require.Error(t, err, "a record the store does not hold is an error, not empty metadata")
 
+	// The read is bounded by the store's per-operation timeout: the caller may hold the lock forever.
+	stalled := laneShadowValidator(t, &stallingGetStore{Store: base})
+	stalled.settings.UtxoStore.DBTimeout = 50 * time.Millisecond
+
+	_, err = stalled.existingTxMeta(ctx, stored.TxIDChainHash())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
 	// Under strict lane input a record without a position is refused as that, not as a failed read.
 	storeURL, err := url.Parse("sqlitememory:///" + t.Name() + "_unpositioned")
 	require.NoError(t, err)
@@ -3258,6 +3265,17 @@ type nilGetStore struct {
 
 func (nilGetStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*meta.Data, error) {
 	return nil, nil
+}
+
+// stallingGetStore never answers a Get until its context ends.
+type stallingGetStore struct {
+	utxostore.Store
+}
+
+func (stallingGetStore) Get(ctx context.Context, _ *chainhash.Hash, _ ...fields.FieldName) (*meta.Data, error) {
+	<-ctx.Done()
+
+	return nil, ctx.Err()
 }
 
 // countingGetStore counts Get and GetMeta calls.

@@ -1633,6 +1633,25 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 			}
 		}
 	}
+
+	// Plain MetaBytes are counted as a missing own position, and a value that does not check out at
+	// all as malformed.
+	t.Run("refusals counted by reason", func(t *testing.T) {
+		c := newLaneInputCache(t, Unallocated, settings.LaneMigrationShadow, true)
+
+		plainHash, plain := laneInputMeta(1, lane.None)
+		plainBytes, err := plain.MetaBytes()
+		require.NoError(t, err)
+
+		badHash := mixedKey(2)
+
+		ownMissing := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing)
+		malformed := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed)
+
+		require.Error(t, c.SetCacheMulti([][]byte{plainHash[:], badHash[:]}, [][]byte{plainBytes, {1, 2, 3}}))
+		require.InDelta(t, ownMissing+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing), 0)
+		require.InDelta(t, malformed+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed), 0)
+	})
 }
 
 // Under strict lane input a present entry without an own position, or one that does not decode, is
@@ -1845,25 +1864,6 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoWalksTheWholeBatch(t *test
 			require.Equal(t, []bool{false, true, false, true}, found)
 		})
 	}
-}
-
-// Under strict lane input admission counts plain MetaBytes as a missing own position and a value
-// that does not check out at all as malformed.
-func TestTxMetaCache_StrictLaneInput_AdmitCountsWhyAValueWasRefused(t *testing.T) {
-	c := newLaneInputCache(t, Unallocated, settings.LaneMigrationShadow, true)
-
-	plainHash, plain := laneInputMeta(1, lane.None)
-	plainBytes, err := plain.MetaBytes()
-	require.NoError(t, err)
-
-	badHash := mixedKey(2)
-
-	ownMissing := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing)
-	malformed := lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed)
-
-	require.Error(t, c.SetCacheMulti([][]byte{plainHash[:], badHash[:]}, [][]byte{plainBytes, {1, 2, 3}}))
-	require.InDelta(t, ownMissing+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonOwnMissing), 0)
-	require.InDelta(t, malformed+1, lane.StrictRefusals("txmetacache", lane.StrictCacheAdmit, lane.StrictReasonMalformed), 0)
 }
 
 // Under strict lane input BatchDecorate writes back only entries that carry their own position.

@@ -2150,7 +2150,12 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 		return data, nil
 	}
 
-	data, err := v.utxoStore.Get(ctx, hash, existingTxMetaFields...)
+	// The caller may hold the transaction's lock on a context that is never cancelled, and this read
+	// can wait in the store's batcher, so it is bounded like existingLanePosition's.
+	readCtx, cancel := v.lockedReadContext(ctx)
+	defer cancel()
+
+	data, err := v.utxoStore.Get(readCtx, hash, existingTxMetaFields...)
 	if err != nil {
 		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
 	}
@@ -2164,6 +2169,16 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 	}
 
 	return data, nil
+}
+
+// lockedReadContext bounds a store read by the store's per-operation timeout, or 5 s when it is unset.
+func (v *Validator) lockedReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	readTimeout := v.settings.UtxoStore.DBTimeout
+	if readTimeout <= 0 {
+		readTimeout = 5 * time.Second
+	}
+
+	return context.WithTimeout(ctx, readTimeout)
 }
 
 // existingTxMetaFields is what existingTxMeta reads with lane positions on: utxo.MetaFields and the
@@ -2183,12 +2198,7 @@ func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Ha
 	// The resubmission caller holds the transaction's lock on a context that is never cancelled;
 	// the DAH grace check runs before that lock, on the caller's context. Either way the read is
 	// bounded by the store's per-operation timeout.
-	readTimeout := v.settings.UtxoStore.DBTimeout
-	if readTimeout <= 0 {
-		readTimeout = 5 * time.Second
-	}
-
-	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	readCtx, cancel := v.lockedReadContext(ctx)
 	defer cancel()
 
 	withLane, err := v.utxoStore.Get(readCtx, hash, fields.LanePosition)
@@ -2447,7 +2457,8 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		shadow parentShadow
 		// laneRefusal is the first parent read without a valid lane position under strict lane
 		// input. It is returned only once every input has resolved without a verdict, so a
-		// transaction with an invalid input gets that verdict whatever its input order.
+		// transaction with an input this resolution finds invalid gets that verdict whatever its
+		// input order.
 		laneRefusal error
 	)
 
