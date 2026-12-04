@@ -209,7 +209,7 @@ func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *S
 		return
 	}
 
-	require.Less(t, sqliteStuckFlagHold, 5*time.Second, "the hold stays under util/sql.go's busy timeout")
+	require.LessOrEqual(t, sqliteStuckFlagHold, 4*time.Second, "the hold leaves at least 1 s of util/sql.go's 5 s busy timeout for the rollback")
 
 	defer func(hold time.Duration) { sqliteStuckFlagHold = hold }(sqliteStuckFlagHold)
 	sqliteStuckFlagHold = 200 * time.Millisecond
