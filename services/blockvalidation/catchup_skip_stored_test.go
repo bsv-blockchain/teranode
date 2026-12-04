@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/jarcoal/httpmock"
@@ -528,6 +529,55 @@ func TestStoredLookupError_KeepsLocalLabels(t *testing.T) {
 			if tc.not != nil {
 				require.False(t, errors.Is(err, tc.not), "got %v", err)
 			}
+		})
+	}
+}
+
+// Catch-up does not write a subtree data body whose block another path stored during the fetch:
+// nothing would read it, and only the pruner would remove it. Revalidation of a stored block does.
+func TestFetchAndStoreSubtreeData_BlockStoredDuringFetch(t *testing.T) {
+	tests := []struct {
+		name    string
+		catchup bool
+		written bool
+	}{
+		{"catch-up does not write it", true, false},
+		{"revalidation writes it", false, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, mockBlockchainClient, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			store := memory.New()
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+			server.subtreeStore = store
+
+			subtree, _, body := newStreamingSubtreeDataFixture(t)
+			subtreeHash := subtree.RootHash()
+
+			block := testhelpers.CreateTestBlockChain(t, 2)[1]
+			mockBlockchainClient.On("GetBlockExists", mock.Anything, block.Header.Hash()).Return(true, nil)
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			baseURL := "http://peer:8080"
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", baseURL, subtreeHash.String()),
+				httpmock.NewBytesResponder(200, body))
+
+			freshness := newSubtreeFreshness()
+			freshness.skipStoredBlock = tc.catchup
+
+			require.NoError(t, server.fetchAndStoreSubtreeData(context.Background(), block, subtreeHash, subtree, "peer", baseURL, false, freshness))
+
+			exists, err := store.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtreeData)
+			require.NoError(t, err)
+			require.Equal(t, tc.written, exists)
+
+			_, fresh := freshness.snapshot()[*subtreeHash]
+			require.Equal(t, tc.written, fresh, "only a body this attempt wrote is marked fresh")
 		})
 	}
 }

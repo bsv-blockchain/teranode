@@ -574,7 +574,7 @@ func New(
 		p2pClient:           p2pClient,
 	}
 
-	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
+	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForCatchup
 	bVal.catchupFunc = bVal.catchup
 
 	// Seed the cache-bust token randomly so a restarted node does not request
