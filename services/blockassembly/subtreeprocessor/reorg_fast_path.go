@@ -182,6 +182,9 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	}
 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
 	setBytes += cancelledSetBytes
+	// The prepared fork's probe result stays alive through the reorg, and one made since the last GC is
+	// not in the live figure. With one winner it is the delta the lost block's charge stands for.
+	setBytes += prepared.keptLostBytes()
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install.

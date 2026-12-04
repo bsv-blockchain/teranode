@@ -278,6 +278,16 @@ func deriveForkDelta(pre *reorgDelta, mask []atomic.Uint64, union *SortedHashSet
 	return delta
 }
 
+// keptLostBytes is what e keeps of the lost block's probe: its delta at capacity and the first-winner mask.
+func (e *forkPrepared) keptLostBytes() uint64 {
+	if e == nil || !e.lost.ready() {
+		return 0
+	}
+
+	return uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
+		uint64(len(e.firstMask))*8
+}
+
 // lostDelta is the delta of the lost block against winners, the set of the blocks e was prepared for,
 // from the probe made while the lost block was the tip. It returns nil when it cannot be sure it equals
 // what computeReorgDelta finds: no entry, no finished probe, another lost block or another first winner,

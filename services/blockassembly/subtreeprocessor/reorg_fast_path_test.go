@@ -1035,6 +1035,54 @@ func TestReorgFastPath_MemoryGateChargesCancelledPrepare(t *testing.T) {
 	}
 }
 
+// The gate charges the probe result a prepared fork keeps, the lost block's delta and the first-winner
+// mask: it is alive through the reorg, and need not be in the live figure. Three quarters of the limit
+// rounds down to a multiple of 3, so one row's gate sits 1 to 3 bytes under the full charge, the other at it.
+func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		target   func(need uint64) uint64 // what three quarters of the limit is rounded down from
+		admitted bool
+	}{
+		{"just under the delta and the mask", func(need uint64) uint64 { return need - 1 }, false},
+		{"room for the delta and the mask", func(need uint64) uint64 { return need + 2 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newReorgScenario(t, smallScenarioConfig())
+			sc.prepareForwardSetWithLostDelta(t, len(sc.forward))
+
+			// each part is more than the slack, so leaving one out admits the reorg
+			e := forkEntries(sc.stp)[0]
+			require.NotZero(t, cap(e.lost.delta.D1))
+			require.NotZero(t, cap(e.lost.delta.D2))
+			require.NotEmpty(t, e.firstMask)
+
+			kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
+				uint64(len(e.firstMask))*8
+
+			live := uint64(1 << 20)
+			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+			need := live + sc.lost.TransactionCount*fastPathSetBytesPerHash + 2*nodeCount*fastPathBytesPerPending + kept
+
+			for _, block := range sc.forward {
+				need += block.TransactionCount * fastPathSetBytesPerHash
+			}
+
+			limit := int64(tc.target(need) / 3 * 4) //nolint:gosec // a test figure
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return live, limit }
+
+			defer func() { reorgMemoryStats = old }()
+
+			var rec fastPathRun
+
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, tc.admitted, !slices.Contains(rec.reasons, "memory"), "reasons: %v", rec.reasons)
+		})
+	}
+}
+
 // The differential harness still matches the slow path on prepared sets, over what the fast path's own
 // differential cases run.
 func TestReorgDifferential_FastPathWithPreparedSetsMatchesSlow(t *testing.T) {
