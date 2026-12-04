@@ -486,7 +486,10 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				d.mainBlockchainStore = conversionBlockchainStore(t, true)
 			}
 
-			var clientCloses atomic.Int64
+			var (
+				clientCloses atomic.Int64
+				oneShot      blockchain.ClientI
+			)
 
 			if tt.remoteRecord {
 				laneConversionFinished = realLaneConversionFinished
@@ -499,6 +502,8 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 					if err != nil {
 						return nil, err
 					}
+
+					oneShot = client
 
 					return &closeCountingClient{ClientI: client, closes: &clientCloses}, nil
 				}
@@ -538,6 +543,9 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 
 			if tt.remoteRecord {
 				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
+
+				_, err = oneShot.LaneConversionFinished(ctx)
+				require.Error(t, err, "its connection is closed")
 				for _, retained := range d.constructedClients {
 					_, isLaneStrict := retained.(*closeCountingClient)
 					require.False(t, isLaneStrict, "and is not kept for shutdown")
