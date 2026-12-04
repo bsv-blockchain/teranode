@@ -1402,6 +1402,12 @@ func (m *Mock) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType 
 	return args.Bool(0), args.Error(1)
 }
 
+// ExtendBlobDeletion mocks the ExtendBlobDeletion method
+func (m *Mock) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	args := m.Called(ctx, blobKey, fileType, storeType, deleteAtHeight)
+	return args.Bool(0), args.Error(1)
+}
+
 // ListScheduledDeletions mocks the ListScheduledDeletions method
 func (m *Mock) ListScheduledDeletions(ctx context.Context, minHeight, maxHeight uint32, storeType storetypes.BlobStoreType, filterByStore bool, limit, offset int) ([]*blockchain_api.ScheduledDeletion, int, error) {
 	args := m.Called(ctx, minHeight, maxHeight, storeType, filterByStore, limit, offset)

@@ -203,6 +203,21 @@ func TestMemory_TTLOperations(t *testing.T) {
 	}
 
 	// DAH verification now done via pruner service in e2e tests
+
+	// An extend-only SetDAH moves the height only later, and leaves a permanent blob permanent.
+	storedDAH := func() uint32 {
+		return store.blobs[hashKey(key, fileformat.FileTypeTesting, options.MergeOptions(store.options, nil))].dah
+	}
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 8, options.WithExtendOnly()))
+	require.Equal(t, uint32(10), storedDAH(), "an earlier height is not taken")
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 20, options.WithExtendOnly()))
+	require.Equal(t, uint32(20), storedDAH(), "a later height is taken")
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 0))
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 30, options.WithExtendOnly()))
+	require.Zero(t, storedDAH(), "a permanent blob stays permanent")
 }
 
 func TestMemory_Exists(t *testing.T) {
