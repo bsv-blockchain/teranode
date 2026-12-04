@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -133,6 +134,8 @@ type fixtureWraps struct {
 	validator func(*publishSpy) validator.Interface
 	// store builds the UTXO store in place of the sqlitememory one.
 	store func(t *testing.T) utxo.Store
+	// logger is every service's logger in place of a TestLogger.
+	logger ulogger.Logger
 }
 
 // newBatchedFixtureWithParams is newBatchedFixture with the regtest chain params adjusted by
@@ -142,7 +145,11 @@ func newBatchedFixtureWithParams(t *testing.T, state blockchain.FSMStateType, ad
 	InitPrometheusMetrics()
 
 	ctx := newCancelCtx(t)
-	logger := ulogger.TestLogger{}
+
+	var logger ulogger.Logger = ulogger.TestLogger{}
+	if wraps.logger != nil {
+		logger = wraps.logger
+	}
 
 	tSettings := test.CreateBaseTestSettings(t)
 	params := *tSettings.ChainCfgParams
@@ -514,7 +521,9 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 // the batch path knows, and on SQLite its child's spend answers none: the child is written, its
 // txmeta entry is refused, counted and not published.
 func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t *testing.T) {
-	f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+	logger := &errorCaptureLogger{Logger: ulogger.TestLogger{}}
+	f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS,
+		func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{logger: logger})
 
 	positions := make([]uint64, 64)
 	for i := range positions {
@@ -585,14 +594,32 @@ func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t 
 
 	published := publishedTxMeta(t, f, others)
 
-	for len(f.txmeta.PublishChannel()) > 0 {
-		<-f.txmeta.PublishChannel()
+	// Then everything else that reaches the topic before it has been quiet for a second.
+	for quiet := false; !quiet; {
+		select {
+		case msg := <-f.txmeta.PublishChannel():
+			decodeTxMetaMessage(t, msg.Value, published)
+		case <-time.After(time.Second):
+			quiet = true
+		}
 	}
 
 	for _, child := range children {
 		_, ok := published[*child.TxIDChainHash()]
 		require.False(t, ok, "a refused entry is not published")
 	}
+
+	refusedLogs := 0
+
+	for _, line := range logger.errorLines() {
+		for _, child := range children {
+			if strings.Contains(line, "failed to serialize/enqueue txmeta") && strings.Contains(line, child.TxIDChainHash().String()) {
+				refusedLogs++
+			}
+		}
+	}
+
+	require.Equal(t, len(children), refusedLogs, "each refused entry is logged once at error")
 }
 
 // At shadow and under strict lane input the batch path publishes each created transaction's txmeta
@@ -783,27 +810,32 @@ func publishedTxMeta(t *testing.T, f *batchedFixture, txs []*bt.Tx) map[chainhas
 
 		select {
 		case msg := <-f.txmeta.PublishChannel():
-			b := msg.Value
-			require.GreaterOrEqual(t, len(b), 4)
-
-			count := binary.LittleEndian.Uint32(b)
-			b = b[4:]
-
-			for range count {
-				require.GreaterOrEqual(t, len(b), 37)
-
-				hash := chainhash.Hash(b[:32])
-				action := b[32]
-				size := binary.LittleEndian.Uint32(b[33:37])
-				b = b[37:]
-
-				require.GreaterOrEqual(t, len(b), int(size))
-				entries[hash] = txmetaEntry{hash: hash, action: action, content: b[:size]}
-				b = b[size:]
-			}
+			decodeTxMetaMessage(t, msg.Value, entries)
 		case <-deadline:
 			t.Fatalf("txmeta for %d of %d transactions was never published", missing, len(txs))
 		}
+	}
+}
+
+// decodeTxMetaMessage adds every entry of one v1 txmeta Kafka message to entries.
+func decodeTxMetaMessage(t *testing.T, b []byte, entries map[chainhash.Hash]txmetaEntry) {
+	t.Helper()
+	require.GreaterOrEqual(t, len(b), 4)
+
+	count := binary.LittleEndian.Uint32(b)
+	b = b[4:]
+
+	for range count {
+		require.GreaterOrEqual(t, len(b), 37)
+
+		hash := chainhash.Hash(b[:32])
+		action := b[32]
+		size := binary.LittleEndian.Uint32(b[33:37])
+		b = b[37:]
+
+		require.GreaterOrEqual(t, len(b), int(size))
+		entries[hash] = txmetaEntry{hash: hash, action: action, content: b[:size]}
+		b = b[size:]
 	}
 }
 
