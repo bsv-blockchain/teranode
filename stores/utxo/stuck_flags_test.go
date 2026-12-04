@@ -421,6 +421,8 @@ func TestRefusedSpendCheck(t *testing.T) {
 		wantClears     int
 		wantWarnings   int
 		wantWouldClear float64
+		// wantPanics counts the checks that panicked and were recovered.
+		wantPanics float64
 		// wantReached is how many parents the check reached, when not all of them.
 		wantReached int
 		// wantDeadline, when set, is the deadline the store's read must see, from the check's start.
@@ -448,7 +450,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 		{name: "lanes, a parent named twice within a window: checked once, no retry", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck()}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent, parent}, wantClears: 1},
 		{name: "lanes, a store that cannot clear: nothing read, a warning", step: settings.LaneMigrationLanes, noClearer: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
 		{name: "shadow, a parent with nothing stuck: read, no retry", step: settings.LaneMigrationShadow, store: &fakeStuckStore{state: &StuckFlagState{TxHash: parent, Records: []StuckFlagRecord{{Index: 0}}}}, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantReads: 1},
-		{name: "lanes, a clear that panics: no retry, a warning, the claim released", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), beforeClear: func() { panic("store fault") }}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 1},
+		{name: "lanes, a clear that panics: no retry, the panic logged and counted, the claim released", step: settings.LaneMigrationLanes, store: &fakeStuckStore{state: stuck(), beforeClear: func() { panic("store fault") }}, recent: true, judge: fixedJudge{mined: true}, parents: []chainhash.Hash{parent}, wantWarnings: 2, wantPanics: 1},
 	}
 
 	for _, tc := range cases {
@@ -458,6 +460,8 @@ func TestRefusedSpendCheck(t *testing.T) {
 			caller := "refused_" + tc.name
 			wouldClear := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeWouldClear, StuckFlagCreating, "master", caller, StuckFlagCheckOnly)
 			wouldClearBefore := testutil.ToFloat64(wouldClear)
+			panics := prometheusStuckFlagPanics.WithLabelValues(caller)
+			panicsBefore := testutil.ToFloat64(panics)
 
 			check := RefusedSpendCheck{Store: tc.store, Step: tc.step, Judge: tc.judge, Caller: caller, Timeout: tc.timeout}
 			if tc.recent {
@@ -521,6 +525,7 @@ func TestRefusedSpendCheck(t *testing.T) {
 			}
 			require.Equal(t, tc.wantWarnings, logger.warnings)
 			require.InDelta(t, tc.wantWouldClear, testutil.ToFloat64(wouldClear)-wouldClearBefore, 0)
+			require.InDelta(t, tc.wantPanics, testutil.ToFloat64(panics)-panicsBefore, 0, "panics counted")
 
 			if tc.store != nil {
 				require.Equal(t, tc.wantReads, tc.store.reads, "check-only reads")

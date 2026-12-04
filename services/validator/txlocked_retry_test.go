@@ -428,12 +428,14 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 		chain      blockchain.ClientI
 		override   utxo.StuckFlagJudge
 		wantJudge  string
+		// blockWindow: a block's transactions get the window too, where a check clears nothing.
+		blockWindow bool
 	}{
 		{name: "no settings", noSettings: true, chain: chain},
-		{name: "off", step: settings.LaneMigrationOff, chain: chain, override: minedJudge(true)},
-		{name: "shadow", step: settings.LaneMigrationShadow, chain: chain, wantJudge: "block_ids"},
-		{name: "shadow without a blockchain client", step: settings.LaneMigrationShadow},
-		{name: "rows", step: settings.LaneMigrationRows, wantJudge: "rows"},
+		{name: "off", step: settings.LaneMigrationOff, chain: chain, override: minedJudge(true), blockWindow: true},
+		{name: "shadow", step: settings.LaneMigrationShadow, chain: chain, wantJudge: "block_ids", blockWindow: true},
+		{name: "shadow without a blockchain client", step: settings.LaneMigrationShadow, blockWindow: true},
+		{name: "rows", step: settings.LaneMigrationRows, wantJudge: "rows", blockWindow: true},
 		{name: "lanes, the test's judge", step: settings.LaneMigrationLanes, override: minedJudge(true), wantJudge: "override"},
 	}
 
@@ -463,10 +465,10 @@ func TestRefusedSpendCheckJudge(t *testing.T) {
 
 			if !tc.noSettings {
 				require.Equal(t, utxo.CallerSubtreeValidation.String(), check.Caller)
-				if tc.step == settings.LaneMigrationLanes {
-					require.Nil(t, check.Recent, "at lanes a block's transactions are checked every time")
-				} else {
+				if tc.blockWindow {
 					require.Same(t, v.stuckFlagChecks, check.Recent, "where a check clears nothing, a block's transactions are checked once a window")
+				} else {
+					require.Nil(t, check.Recent, "at lanes a block's transactions are checked every time")
 				}
 				require.Same(t, v.stuckFlagChecks, v.refusedSpendCheck(&Options{}).Recent, "other parents are checked once a window")
 			}

@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -600,7 +601,9 @@ func (c RefusedSpendCheck) CheckEach(ctx context.Context, logger interface{ Warn
 			release = func() { c.Recent.release(parent) }
 		}
 
-		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), timeout, func(checkCtx context.Context) (*StuckFlagResult, error) {
+		res, err := stuckFlagChecksInFlight.do(ctx, parent, !c.Clears(), timeout, func(checkCtx context.Context) (res *StuckFlagResult, err error) {
+			defer recoverStuckFlagCheck(logger, parent, c.Caller, &res, &err)
+
 			return CheckAndClearStuckFlags(checkCtx, c.Store, c.Judge, parent, StuckFlagOptions{Caller: c.Caller, CheckOnly: !c.Clears()})
 		}, release)
 
@@ -711,7 +714,8 @@ func (r *RecentStuckFlagChecks) claim(parent chainhash.Hash) string {
 // stuckFlagChecksInFlight shares one check of a parent among the refused spends in this process
 // that ask for it at once. On Aerospike a second clear would meet the first's creation lock and
 // refuse, failing a block whose parent the first clear frees. A caller with a window (Recent) skips a
-// parent its window has claimed, so it joins only a check that a caller without one started. The
+// parent its window has claimed, so it joins only a check started outside its window: by block
+// validation, or by a validator with a window of its own. The
 // shared check's metrics carry the caller label of the caller that started it.
 var stuckFlagChecksInFlight = &inFlightStuckFlagChecks{calls: make(map[inFlightStuckFlagKey]*inFlightStuckFlagCall)}
 
@@ -757,7 +761,7 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 		go func() {
 			defer cancel()
 
-			res, err := runStuckFlagCheck(checkCtx, check)
+			res, err := check(checkCtx)
 
 			g.mu.Lock()
 			delete(g.calls, key)
@@ -786,16 +790,31 @@ func (g *inFlightStuckFlagChecks) do(ctx context.Context, parent chainhash.Hash,
 	}
 }
 
-// runStuckFlagCheck runs check and turns a panic in it into the check's error, so the check still
-// ends: its callers get the error and what waits on its end still runs.
-func runStuckFlagCheck(ctx context.Context, check func(context.Context) (*StuckFlagResult, error)) (res *StuckFlagResult, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			res, err = nil, errors.NewProcessingError("the stuck-flag check panicked: %v", recovered)
-		}
-	}()
+// recoverStuckFlagCheck recovers a panic in a refused spend's check, which runs on a goroutine of
+// its own (inFlightStuckFlagChecks.do), so the panic does not end the process. Defer it as the
+// check's first statement: recover works only when the deferred function calls it. It counts the
+// panic, logs the panic value and the stack on one line, at Error level when the logger has one,
+// and makes the check's answer an error, so the check still ends and its claim is released.
+func recoverStuckFlagCheck(logger interface{ Warnf(string, ...interface{}) }, parent chainhash.Hash, caller string, res **StuckFlagResult, err *error) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
 
-	return check(ctx)
+	initStuckFlagMetrics()
+	prometheusStuckFlagPanics.WithLabelValues(caller).Inc()
+
+	// fmt.Sprint guards against a panic value whose Error or String method panics itself.
+	format := "[StuckFlags][%s] PANIC in the check of a parent a spend was refused on (%s): %s stack=%q"
+	args := []interface{}{parent.String(), caller, fmt.Sprint(recovered), debug.Stack()}
+
+	if errorLogger, ok := logger.(interface{ Errorf(string, ...interface{}) }); ok {
+		errorLogger.Errorf(format, args...)
+	} else {
+		logger.Warnf(format, args...)
+	}
+
+	*res, *err = nil, errors.NewProcessingError("[StuckFlags][%s] the check panicked, see the PANIC log line", parent.String())
 }
 
 // release marks parent's check finished; its window still runs from when the check started.
@@ -836,9 +855,10 @@ const (
 )
 
 var (
-	stuckFlagMetricsOnce   sync.Once
-	prometheusStuckFlags   *prometheus.CounterVec
-	prometheusStuckWarning *prometheus.CounterVec
+	stuckFlagMetricsOnce      sync.Once
+	prometheusStuckFlags      *prometheus.CounterVec
+	prometheusStuckWarning    *prometheus.CounterVec
+	prometheusStuckFlagPanics *prometheus.CounterVec
 )
 
 func initStuckFlagMetrics() {
@@ -860,6 +880,15 @@ func initStuckFlagMetrics() {
 				Help:      "What the stuck-flag check reported without refusing the clear, by reason (missing_page, missing_raw_data) and caller",
 			},
 			[]string{"reason", "caller"},
+		)
+		prometheusStuckFlagPanics = promauto.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: "teranode",
+				Subsystem: "utxo",
+				Name:      "stuck_flag_check_panics_total",
+				Help:      "Refused spends' stuck-flag checks that panicked, were recovered and ended with an error, by caller",
+			},
+			[]string{"caller"},
 		)
 	})
 }
