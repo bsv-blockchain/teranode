@@ -224,7 +224,7 @@ func TestBodylessRecordReaders(t *testing.T) {
 		require.Equal(t, whole.TxIDChainHash(), data.Tx.TxIDChainHash())
 	})
 
-	t.Run("a missing inputs bin without the marker is an error", func(t *testing.T) {
+	t.Run("a missing inputs bin without the marker fails an inpoints read", func(t *testing.T) {
 		damaged := bodyTestTx(t)
 		_, err := store.Create(ctx, damaged, bodyTestCheckpoint+1, minedAt(bodyTestCheckpoint+1))
 		require.NoError(t, err)
