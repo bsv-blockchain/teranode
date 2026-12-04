@@ -1,0 +1,310 @@
+package aerospike
+
+import (
+	"bytes"
+	"context"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+)
+
+// trimsExternalAtCreate reports whether a large transaction is stored as its spendable outputs
+// (.outputs) rather than in full (.tx): utxostore_trimExternalBelowCheckpoint is on and the create
+// carries a block at or below the highest hardcoded checkpoint, where nothing can be un-mined.
+func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
+	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || len(bItem.blockIDs) == 0 || bItem.conflicting {
+		return false
+	}
+
+	highestCheckpoint := model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)
+	if bItem.blockHeight > highestCheckpoint {
+		return false
+	}
+
+	// Every block the create carries, as TrimExternalTx requires of the record.
+	for _, height := range bItem.blockHeights {
+		if height > highestCheckpoint {
+			return false
+		}
+	}
+
+	return true
+}
+
+// externalTxBlob returns the bytes and file type the external store keeps for a large
+// transaction with inputs. A trimmed one keeps exactly the outputs GetBinsToStore gives a utxo
+// hash, judged at the same height, so the outputs file and the record agree slot for slot.
+func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
+	if !s.trimsExternalAtCreate(bItem) {
+		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
+	}
+
+	genesis := s.settings.ChainCfgParams.GenesisActivationHeight
+
+	wrapper := utxopersister.UTXOWrapper{TxID: *bItem.txHash, Height: bItem.blockHeight, Coinbase: bItem.isCoinbase}
+
+	for i, output := range bItem.tx.Outputs {
+		if output == nil || output.LockingScript == nil {
+			continue
+		}
+
+		if utxo.ShouldStoreOutputAsUTXO(output, bItem.blockHeight, genesis) {
+			wrapper.UTXOs = append(wrapper.UTXOs, &utxopersister.UTXO{Index: uint32(i), Value: output.Satoshis, Script: *output.LockingScript}) // nolint:gosec
+		}
+	}
+
+	return wrapper.Bytes(), fileformat.FileTypeOutputs
+}
+
+// TrimExternalOutcome says what TrimExternalTx did with one transaction.
+type TrimExternalOutcome string
+
+const (
+	TrimExternalTrimmed         TrimExternalOutcome = "trimmed"
+	TrimExternalWouldTrim       TrimExternalOutcome = "would-trim"
+	TrimExternalAlreadyTrimmed  TrimExternalOutcome = "already-trimmed"
+	TrimExternalNoRecord        TrimExternalOutcome = "no-record"
+	TrimExternalNotExternal     TrimExternalOutcome = "not-external"
+	TrimExternalNotMined        TrimExternalOutcome = "not-mined"
+	TrimExternalConflicting     TrimExternalOutcome = "conflicting"
+	TrimExternalCreating        TrimExternalOutcome = "creating"
+	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
+)
+
+var trimExternalBins = []string{
+	fields.External.String(), fields.BlockIDs.String(), fields.BlockHeights.String(), fields.UnminedSince.String(),
+	fields.Conflicting.String(), fields.Creating.String(), fields.IsCoinbase.String(), fields.TotalUtxos.String(),
+	fields.TotalExtraRecs.String(), fields.Utxos.String(),
+}
+
+// TrimExternalTx replaces the full transaction file (.tx) of a large transaction mined at or below
+// the highest hardcoded checkpoint with the outputs file (.outputs) holding only the outputs its
+// record counts as spendable, as utxostore_trimExternalBelowCheckpoint does at create. It is for
+// files written before that setting was on, and it is meant to run with the node stopped.
+//
+// The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
+// that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
+// outputs file is written and read back before .tx is deleted, so a crash at any step leaves a
+// file every reader takes. With dryRun it checks everything and writes nothing.
+func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
+	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
+	if keyErr != nil {
+		return "", errors.NewProcessingError("[TrimExternalTx][%s] could not build the record key", txHash.String(), keyErr)
+	}
+
+	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, trimExternalBins...)
+	if aErr != nil {
+		if errors.Is(aErr, aerospike.ErrKeyNotFound) {
+			return TrimExternalNoRecord, nil
+		}
+
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the record", txHash.String(), aErr)
+	}
+
+	if outcome, skip := trimExternalSkip(rec.Bins, model.HighestCheckpointHeight(s.settings.ChainCfgParams.Checkpoints)); skip {
+		return outcome, nil
+	}
+
+	txExists, err := s.externalStore.Exists(ctx, txHash[:], fileformat.FileTypeTx)
+	if err != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not check for the .tx file", txHash.String(), err)
+	}
+
+	if !txExists {
+		outputsExist, err := s.externalStore.Exists(ctx, txHash[:], fileformat.FileTypeOutputs)
+		if err != nil {
+			return "", errors.NewStorageError("[TrimExternalTx][%s] could not check for the .outputs file", txHash.String(), err)
+		}
+
+		if outputsExist {
+			return TrimExternalAlreadyTrimmed, nil
+		}
+
+		return "", errors.NewStorageError("[TrimExternalTx][%s] the record is external but neither .tx nor .outputs exists", txHash.String())
+	}
+
+	// Re-hashes the parsed transaction against txHash (see readExternalTransaction).
+	tx, _, err := s.readExternalTransaction(ctx, *txHash, false)
+	if err != nil {
+		return "", err
+	}
+
+	slots, err := s.recordUtxoHashes(txHash, rec.Bins)
+	if err != nil {
+		return "", err
+	}
+
+	isCoinbase, _ := rec.Bins[fields.IsCoinbase.String()].(bool)
+
+	heights, _ := processBlockHeights(rec.Bins)
+	creationHeight := creationHeightFromBlockHeights(heights, s.settings.ChainCfgParams.GenesisActivationHeight)
+
+	wrapper, err := spendableOutputsFromRecord(txHash, tx, slots, creationHeight, isCoinbase)
+	if err != nil {
+		return "", err
+	}
+
+	if dryRun {
+		return TrimExternalWouldTrim, nil
+	}
+
+	blob := wrapper.Bytes()
+
+	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not write the .outputs file", txHash.String(), err)
+	}
+
+	// Read it back before the full file goes: an .outputs file that was already there may hold
+	// other bytes than the ones just built.
+	written, err := s.externalStore.Get(ctx, txHash[:], fileformat.FileTypeOutputs)
+	if err != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the .outputs file back", txHash.String(), err)
+	}
+
+	if !bytes.Equal(written, blob) {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
+	}
+
+	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not delete the .tx file", txHash.String(), err)
+	}
+
+	return TrimExternalTrimmed, nil
+}
+
+// trimExternalSkip reports why a record is not trimmed, if it is not: it must be external, mined
+// on blocks all at or below highestCheckpoint, not conflicting and not mid-create.
+func trimExternalSkip(bins aerospike.BinMap, highestCheckpoint uint32) (TrimExternalOutcome, bool) {
+	if external, _ := bins[fields.External.String()].(bool); !external {
+		return TrimExternalNotExternal, true
+	}
+
+	if creating, _ := bins[fields.Creating.String()].(bool); creating {
+		return TrimExternalCreating, true
+	}
+
+	if conflicting, _ := bins[fields.Conflicting.String()].(bool); conflicting {
+		return TrimExternalConflicting, true
+	}
+
+	heights, _ := processBlockHeights(bins)
+	if bins[fields.UnminedSince.String()] != nil || len(heights) == 0 {
+		return TrimExternalNotMined, true
+	}
+
+	for _, h := range heights {
+		if h > highestCheckpoint {
+			return TrimExternalAboveCheckpoint, true
+		}
+	}
+
+	return "", false
+}
+
+// recordUtxoHashes returns the utxo hash of every output slot of the record, master and page
+// records together, nil for an output the record never counted as spendable.
+func (s *Store) recordUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap) ([][]byte, error) {
+	totalUtxos, ok := bins[fields.TotalUtxos.String()].(int)
+	if !ok || totalUtxos < 0 {
+		return nil, errors.NewStorageError("[TrimExternalTx][%s] the record has no totalUtxos", txHash.String())
+	}
+
+	slots := make([][]byte, totalUtxos)
+
+	if err := fillUtxoHashes(txHash, bins, 0, slots); err != nil {
+		return nil, err
+	}
+
+	totalExtraRecs, _ := bins[fields.TotalExtraRecs.String()].(int)
+
+	for recordNum := 1; recordNum <= totalExtraRecs; recordNum++ {
+		pageKey, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, uint32(recordNum))) // nolint:gosec
+		if keyErr != nil {
+			return nil, errors.NewProcessingError("[TrimExternalTx][%s] could not build the key of page record %d", txHash.String(), recordNum, keyErr)
+		}
+
+		page, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), pageKey, fields.Utxos.String())
+		if aErr != nil {
+			return nil, errors.NewStorageError("[TrimExternalTx][%s] could not read page record %d", txHash.String(), recordNum, aErr)
+		}
+
+		if err := fillUtxoHashes(txHash, page.Bins, recordNum*s.utxoBatchSize, slots); err != nil {
+			return nil, err
+		}
+	}
+
+	return slots, nil
+}
+
+// fillUtxoHashes copies the utxo hash of each slot in one record's utxos bin into slots from
+// offset on. A slot is nil, a 32-byte hash, or the hash followed by spending data.
+func fillUtxoHashes(txHash *chainhash.Hash, bins aerospike.BinMap, offset int, slots [][]byte) error {
+	list, ok := bins[fields.Utxos.String()].([]interface{})
+	if !ok {
+		return errors.NewStorageError("[TrimExternalTx][%s] missing or malformed utxos bin (%T) at offset %d", txHash.String(), bins[fields.Utxos.String()], offset)
+	}
+
+	for i, entry := range list {
+		if offset+i >= len(slots) {
+			return errors.NewStorageError("[TrimExternalTx][%s] the record holds more output slots than totalUtxos (%d)", txHash.String(), len(slots))
+		}
+
+		if entry == nil {
+			continue
+		}
+
+		raw, ok := entry.([]byte)
+		if !ok || len(raw) < chainhash.HashSize {
+			return errors.NewStorageError("[TrimExternalTx][%s] malformed utxos slot %d", txHash.String(), offset+i)
+		}
+
+		slots[offset+i] = raw[:chainhash.HashSize]
+	}
+
+	return nil
+}
+
+// spendableOutputsFromRecord builds the outputs file for tx from the outputs whose record slot
+// holds a hash, checking each hash against the output. The slot count must equal the output
+// count.
+func spendableOutputsFromRecord(txHash *chainhash.Hash, tx *bt.Tx, slots [][]byte, height uint32, isCoinbase bool) (*utxopersister.UTXOWrapper, error) {
+	if len(slots) != len(tx.Outputs) {
+		return nil, errors.NewStorageError("[TrimExternalTx][%s] the record has %d output slots and .tx has %d outputs", txHash.String(), len(slots), len(tx.Outputs))
+	}
+
+	wrapper := &utxopersister.UTXOWrapper{TxID: *txHash, Height: height, Coinbase: isCoinbase}
+
+	for i, slot := range slots {
+		if slot == nil {
+			continue
+		}
+
+		output := tx.Outputs[i]
+		if output == nil || output.LockingScript == nil {
+			return nil, errors.NewStorageError("[TrimExternalTx][%s] the record holds a hash for output %d, which .tx does not have", txHash.String(), i)
+		}
+
+		hash, err := util.UTXOHash(txHash, uint32(i), output.LockingScript, output.Satoshis) // nolint:gosec
+		if err != nil {
+			return nil, errors.NewProcessingError("[TrimExternalTx][%s] could not hash output %d", txHash.String(), i, err)
+		}
+
+		if !bytes.Equal(hash[:], slot) {
+			return nil, errors.NewStorageError("[TrimExternalTx][%s] output %d does not match the record's utxo hash; .tx kept", txHash.String(), i)
+		}
+
+		wrapper.UTXOs = append(wrapper.UTXOs, &utxopersister.UTXO{Index: uint32(i), Value: output.Satoshis, Script: *output.LockingScript}) // nolint:gosec
+	}
+
+	return wrapper, nil
+}

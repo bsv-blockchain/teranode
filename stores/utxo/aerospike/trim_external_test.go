@@ -1,0 +1,311 @@
+package aerospike
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/require"
+)
+
+// trimTestCheckpoint is the highest checkpoint the trim tests give the store, and
+// trimTestGenesis its Genesis activation height.
+const (
+	trimTestCheckpoint = 1000
+	trimTestGenesis    = 300
+)
+
+// newTrimTestStore is a store on the shared server whose network has one checkpoint at
+// trimTestCheckpoint, with utxostore_trimExternalBelowCheckpoint set to trimAtCreate.
+func newTrimTestStore(t *testing.T, trimAtCreate bool) *Store {
+	t.Helper()
+
+	// Set before New: the store starts goroutines that read its settings.
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: trimTestCheckpoint, Hash: &chainhash.Hash{}}}
+	params.GenesisActivationHeight = trimTestGenesis
+	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.TrimExternalBelowCheckpoint = trimAtCreate
+
+	// A directory of its own: lock times restart with each test process, so txids repeat across runs.
+	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+"&block_retention=100")
+
+	return store
+}
+
+// trimOutput is one output of a test transaction.
+type trimOutput int
+
+const (
+	dataOutput   trimOutput = iota // 40 KB OP_FALSE OP_RETURN: never spendable
+	payOutput                      // pay to address: always spendable
+	bareOPReturn                   // OP_RETURN: spendable only from Genesis on
+)
+
+// trimLayout is a transaction shape and the outputs a trimmed file keeps at a height.
+type trimLayout struct {
+	name    string
+	outputs []trimOutput
+	height  uint32
+	kept    []int
+	pageOf  int // utxoBatchSize to force page records; 0 keeps the default
+}
+
+var trimLayouts = []trimLayout{
+	{"data first, then spendable outputs", []trimOutput{dataOutput, payOutput, payOutput, bareOPReturn}, 500, []int{1, 2, 3}, 0},
+	{"data output last", []trimOutput{payOutput, dataOutput}, 500, []int{0}, 0},
+	{"no spendable output", []trimOutput{dataOutput}, 500, nil, 0},
+	{"before Genesis a bare OP_RETURN is not kept", []trimOutput{dataOutput, payOutput, bareOPReturn}, 200, []int{1}, 0},
+	{"paged record", []trimOutput{dataOutput, payOutput, payOutput, bareOPReturn}, 500, []int{1, 2, 3}, 2},
+}
+
+// largeTx builds a transaction with the given outputs. Each layout has a data output, so the
+// transaction is over MaxTxSizeInStoreInBytes and stored externally.
+func largeTx(t *testing.T, outputs []trimOutput) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	tx.LockTime = NextUniqueLockTime()
+
+	require.NoError(t, tx.From("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, "76a914000000000000000000000000000000000000000088ac", 100000))
+
+	for i, kind := range outputs {
+		switch kind {
+		case dataOutput:
+			require.NoError(t, tx.AddOpReturnOutput(make([]byte, 40*1024)))
+		case payOutput:
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", uint64(1000+i)))
+		case bareOPReturn:
+			tx.AddOutput(&bt.Output{Satoshis: 0, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 0x01, 0x07})})
+		}
+	}
+
+	return tx
+}
+
+func requireExternalFiles(t *testing.T, store *Store, hash *chainhash.Hash, wantTx, wantOutputs bool) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	txExists, err := store.externalStore.Exists(ctx, hash[:], fileformat.FileTypeTx)
+	require.NoError(t, err)
+	require.Equal(t, wantTx, txExists, ".tx present")
+
+	outputsExist, err := store.externalStore.Exists(ctx, hash[:], fileformat.FileTypeOutputs)
+	require.NoError(t, err)
+	require.Equal(t, wantOutputs, outputsExist, ".outputs present")
+}
+
+// requireTrimmedShape checks what readers get from a trimmed transaction: the spend path's parent
+// outputs hold exactly the kept outputs, sized to the highest kept index as for a seeded record,
+// and fields.Tx has no inputs.
+func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, kept []int) {
+	t.Helper()
+
+	ctx := context.Background()
+	hash := tx.TxIDChainHash()
+
+	parent, err := store.GetOutpointsFromExternalStore(ctx, *hash, height)
+	require.NoError(t, err)
+
+	wantLen := 1 // an outputs file with nothing in it still reads as one empty slot
+	if len(kept) > 0 {
+		wantLen = kept[len(kept)-1] + 1
+	}
+
+	require.Len(t, parent.Outputs, wantLen)
+
+	keptSet := make(map[int]bool, len(kept))
+	for _, i := range kept {
+		keptSet[i] = true
+	}
+
+	for i := range tx.Outputs {
+		if !keptSet[i] {
+			require.True(t, i >= len(parent.Outputs) || parent.Outputs[i] == nil, "output %d is not kept", i)
+			continue
+		}
+
+		require.NotNil(t, parent.Outputs[i], "output %d", i)
+		require.Equal(t, tx.Outputs[i].Satoshis, parent.Outputs[i].Satoshis)
+		require.Equal(t, *tx.Outputs[i].LockingScript, *parent.Outputs[i].LockingScript)
+	}
+
+	data, err := store.Get(ctx, hash, fields.Tx)
+	require.NoError(t, err)
+	require.NotNil(t, data.Tx)
+	require.Empty(t, data.Tx.Inputs, "a trimmed transaction keeps no inputs")
+	require.False(t, data.TxIsSerializable())
+}
+
+func createMined(t *testing.T, store *Store, outputs []trimOutput, height uint32) *bt.Tx {
+	t.Helper()
+
+	tx := largeTx(t, outputs)
+	_, err := store.Create(context.Background(), tx, height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height}))
+	require.NoError(t, err)
+
+	return tx
+}
+
+// TestTrimExternalAtCreate pins which large creates keep only spendable outputs (the setting on,
+// a block attached, at or below the highest checkpoint) and what they keep.
+func TestTrimExternalAtCreate(t *testing.T) {
+	t.Parallel()
+
+	for _, layout := range trimLayouts {
+		t.Run("trims: "+layout.name, func(t *testing.T) {
+			store := newTrimTestStore(t, true)
+			if layout.pageOf > 0 {
+				store.utxoBatchSize = layout.pageOf
+			}
+
+			tx := createMined(t, store, layout.outputs, layout.height)
+
+			requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
+			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+		})
+	}
+
+	keeps := []struct {
+		name    string
+		setting bool
+		mined   bool
+		height  uint32
+	}{
+		{"setting on, mined above the checkpoint", true, true, trimTestCheckpoint + 1},
+		{"setting on, unmined", true, false, 500},
+		{"setting off, mined below the checkpoint", false, true, 500},
+	}
+
+	for _, tc := range keeps {
+		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
+			store := newTrimTestStore(t, tc.setting)
+			tx := largeTx(t, trimLayouts[0].outputs)
+
+			var opts []utxo.CreateOption
+			if tc.mined {
+				opts = append(opts, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: tc.height}))
+			}
+
+			_, err := store.Create(context.Background(), tx, tc.height, opts...)
+			require.NoError(t, err)
+
+			requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+		})
+	}
+
+	t.Run("keeps .tx: at the checkpoint, but also on a block above it", func(t *testing.T) {
+		store := newTrimTestStore(t, true)
+		tx := largeTx(t, trimLayouts[0].outputs)
+
+		_, err := store.Create(context.Background(), tx, trimTestCheckpoint, utxo.WithMinedBlockInfo(
+			utxo.MinedBlockInfo{BlockID: 7, BlockHeight: trimTestCheckpoint},
+			utxo.MinedBlockInfo{BlockID: 8, BlockHeight: trimTestCheckpoint + 1},
+		))
+		require.NoError(t, err)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+	})
+}
+
+// TestTrimExternalTx converts a .tx written before the setting was on to what the setting writes,
+// and refuses the records it must leave alone.
+func TestTrimExternalTx(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	for _, layout := range trimLayouts {
+		t.Run("converts: "+layout.name, func(t *testing.T) {
+			store := newTrimTestStore(t, false)
+			if layout.pageOf > 0 {
+				store.utxoBatchSize = layout.pageOf
+			}
+
+			tx := createMined(t, store, layout.outputs, layout.height)
+			hash := tx.TxIDChainHash()
+			requireExternalFiles(t, store, hash, true, false)
+
+			outcome, err := store.TrimExternalTx(ctx, hash, true)
+			require.NoError(t, err)
+			require.Equal(t, TrimExternalWouldTrim, outcome)
+			requireExternalFiles(t, store, hash, true, false)
+
+			outcome, err = store.TrimExternalTx(ctx, hash, false)
+			require.NoError(t, err)
+			require.Equal(t, TrimExternalTrimmed, outcome)
+			requireExternalFiles(t, store, hash, false, true)
+			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+
+			outcome, err = store.TrimExternalTx(ctx, hash, false)
+			require.NoError(t, err)
+			require.Equal(t, TrimExternalAlreadyTrimmed, outcome)
+		})
+	}
+
+	t.Run("keeps .tx when an output does not match the record", func(t *testing.T) {
+		store := newTrimTestStore(t, false)
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		key, keyErr := aerospike.NewKey(store.namespace, store.setName, hash[:])
+		require.NoError(t, keyErr)
+
+		rec, aErr := store.client.Get(util.GetAerospikeReadPolicy(store.settings), key, fields.Utxos.String())
+		require.NoError(t, aErr)
+
+		slots := rec.Bins[fields.Utxos.String()].([]interface{})
+		wrong := make([]byte, chainhash.HashSize)
+		wrong[0] = 1
+		slots[1] = wrong
+		require.NoError(t, store.client.Put(nil, key, aerospike.BinMap{fields.Utxos.String(): slots}))
+
+		_, err := store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+		requireExternalFiles(t, store, hash, true, false)
+	})
+
+	skips := []struct {
+		name    string
+		create  func(t *testing.T, store *Store) *chainhash.Hash
+		outcome TrimExternalOutcome
+	}{
+		{"above the checkpoint", func(t *testing.T, store *Store) *chainhash.Hash {
+			return createMined(t, store, trimLayouts[0].outputs, trimTestCheckpoint+1).TxIDChainHash()
+		}, TrimExternalAboveCheckpoint},
+		{"unmined", func(t *testing.T, store *Store) *chainhash.Hash {
+			tx := largeTx(t, trimLayouts[0].outputs)
+			_, err := store.Create(ctx, tx, 500)
+			require.NoError(t, err)
+
+			return tx.TxIDChainHash()
+		}, TrimExternalNotMined},
+		{"no record", func(t *testing.T, _ *Store) *chainhash.Hash {
+			return largeTx(t, trimLayouts[0].outputs).TxIDChainHash()
+		}, TrimExternalNoRecord},
+	}
+
+	for _, tc := range skips {
+		t.Run("skips "+tc.name, func(t *testing.T) {
+			store := newTrimTestStore(t, false)
+			hash := tc.create(t, store)
+
+			outcome, err := store.TrimExternalTx(ctx, hash, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, outcome)
+		})
+	}
+}
