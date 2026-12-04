@@ -345,7 +345,28 @@ func TestS3_TTL(t *testing.T) {
 
 		// DAH verification now done via pruner service in e2e tests
 	})
+
+	// An extension asks only to keep the blob, which S3 does anyway, so it is not warned about.
+	t.Run("an extension is not warned about", func(t *testing.T) {
+		logger := &warnCountingLogger{}
+		s3Store.logger = logger
+
+		require.NoError(t, s3Store.SetDAH(ctx, key, fileformat.FileTypeTesting, 600, options.WithExtendOnly()))
+		require.Zero(t, logger.warnings)
+
+		require.NoError(t, s3Store.SetDAH(ctx, key, fileformat.FileTypeTesting, 600))
+		require.Equal(t, 1, logger.warnings, "a plain non-zero DAH is still warned about")
+	})
 }
+
+// warnCountingLogger counts the warnings logged through it.
+type warnCountingLogger struct {
+	ulogger.TestLogger
+
+	warnings int
+}
+
+func (l *warnCountingLogger) Warnf(string, ...interface{}) { l.warnings++ }
 
 func TestS3_GetCacheMiss(t *testing.T) {
 	s3Store, mock := setupTestS3(t)

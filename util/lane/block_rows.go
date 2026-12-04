@@ -67,6 +67,9 @@ type BlockRows struct {
 	// Lanes is, per lane the block took from, the bytes its rows store and the holes in each of
 	// its rows, in rising lane order.
 	Lanes []LaneRowStats
+	// Taken is, per lane, the positions within the lane the rows hold: the union the lane's rows
+	// were cut from. The caller must not modify it.
+	Taken map[uint8]*roaring64.Bitmap
 }
 
 // LaneRowStats is what one lane's rows of one block cost.
@@ -123,6 +126,11 @@ func BuildBlockRows(subtrees []LaneBitmaps) (BlockRows, error) {
 			stats.Holes[i] = rowHoles(union, r)
 		}
 
+		if out.Taken == nil {
+			out.Taken = make(map[uint8]*roaring64.Bitmap, len(lanes))
+		}
+
+		out.Taken[l] = union
 		out.Members += union.GetCardinality()
 		out.Rows = append(out.Rows, rows...)
 		out.Lanes = append(out.Lanes, stats)

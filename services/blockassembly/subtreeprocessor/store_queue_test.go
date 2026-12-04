@@ -456,7 +456,7 @@ func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			go func() {
+			serve := func() {
 				req, _, ok := q.Take(ctx)
 				if !ok {
 					return
@@ -469,27 +469,16 @@ func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
 				req.ErrChan <- nil
 				req.Answered(nil)
 				req.Settled()
-			}()
+			}
+
+			go serve()
 
 			st := testQueueSubtree(t, 7)
 			require.Equal(t, tc.stored, stp.storeIncompleteSnapshot(ctx, st, nil))
 
 			snapshot := &afterBlockSnapshot{data: &PrecomputedMiningData{Subtrees: []*subtreepkg.Subtree{st}}}
 
-			go func() {
-				req, _, ok := q.Take(ctx)
-				if !ok {
-					return
-				}
-
-				if tc.res != nil {
-					req.Result <- *tc.res
-				}
-
-				req.ErrChan <- nil
-				req.Answered(nil)
-				req.Settled()
-			}()
+			go serve()
 
 			// a result that is not posted yet is waited for until the caller's deadline
 			waitCtx, waitCancel := context.WithTimeout(ctx, 300*time.Millisecond)
@@ -497,6 +486,22 @@ func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
 
 			require.Equal(t, tc.stored, snapshot.storeOnce(waitCtx, stp))
 			require.Equal(t, tc.stored, snapshot.stored)
+
+			// a write that failed or is retrying gives no candidate, and is no cancellation: the
+			// processor stops on a cancellation
+			addStoredPrefixTxs(t, stp, 3)
+
+			go serve()
+
+			data, cancelled := stp.incompleteSubtreeMiningData(ctx)
+			require.False(t, cancelled)
+			require.Equal(t, tc.stored, data != nil)
+
+			endedCtx, end := context.WithCancel(ctx)
+			end()
+
+			_, cancelled = stp.incompleteSubtreeMiningData(endedCtx)
+			require.True(t, cancelled, "a context that ended is a cancellation")
 		})
 	}
 }

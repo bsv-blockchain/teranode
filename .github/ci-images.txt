@@ -1,0 +1,22 @@
+# Docker Hub images that CI test jobs start through testcontainers. The CI image mirror
+# workflow (.github/workflows/ci-image-mirror.yaml) copies each one, every architecture and
+# the same digest, to ghcr.io/bsv-blockchain/teranode-ci-mirror/<name>, and the test jobs pull
+# those copies (.github/actions/ci-image-mirror), so a burst of runs no longer trips Docker
+# Hub's pull limit. Only jobs that use that action pull the copies; the rest, and local runs,
+# still pull from Docker Hub.
+#
+# Write each name exactly as the code does, without a docker.io/ prefix: testcontainers leaves
+# a name that spells out docker.io on Docker Hub. A test that starts an image missing here fails
+# in CI with "manifest unknown" on ghcr.io. Add the line, and before that PR's tests can pass
+# have someone with write access run the mirror workflow with the image in its "images" input.
+postgres:16
+postgres:16-alpine
+postgres:latest
+aerospike/aerospike-server:8.1
+redpandadata/redpanda:v24.3.1
+redpandadata/redpanda:latest
+bitcoinsv/bitcoin-sv:1.2.0
+# The reaper testcontainers starts unless TESTCONTAINERS_RYUK_DISABLED is set. Its tag follows
+# the testcontainers-go version in go.mod (ReaperDefaultImage), so a bump of that module
+# needs a new line here.
+testcontainers/ryuk:0.13.0
