@@ -15,8 +15,10 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -587,8 +589,9 @@ func TestSubtreeDataWrite_BlockStoredDuringFetch(t *testing.T) {
 				m.On("GetBlockExists", mock.Anything, hash).Return(false, errors.NewServiceError("blockchain service unavailable"))
 			},
 			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
-				_, _, err := server.fetchSubtreeDataForCatchup(context.Background(), block, "peer", baseURL)
+				_, freshlyWritten, err := server.fetchSubtreeDataForCatchup(context.Background(), block, "peer", baseURL)
 				require.NoError(t, err)
+				require.NotEmpty(t, freshlyWritten)
 			},
 			written: true,
 		},
@@ -598,12 +601,17 @@ func TestSubtreeDataWrite_BlockStoredDuringFetch(t *testing.T) {
 				m.On("GetBlockExists", mock.Anything, hash).Return(true, nil)
 			},
 			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
-				_, _, err := server.fetchSubtreeDataForBlock(context.Background(), block, "peer", baseURL)
+				_, freshlyWritten, err := server.fetchSubtreeDataForBlock(context.Background(), block, "peer", baseURL)
 				require.NoError(t, err)
+				require.NotEmpty(t, freshlyWritten, "revalidation records what it wrote, as before")
 			},
 			written: true,
 		},
 	}
+
+	// The catch-up worker cases run as production does: New leaves the fetch override unset.
+	tSettings := test.CreateBaseTestSettings(t)
+	require.Nil(t, New(ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil, nil, nil, nil).fetchSubtreeDataForBlockFn)
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

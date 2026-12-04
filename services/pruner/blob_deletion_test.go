@@ -24,6 +24,7 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -459,13 +460,14 @@ func TestBlobDeletionSafetyWindowBoundary(t *testing.T) {
 
 // A deletion whose file is not on disk yet stays queued: a plain write schedules its deletion before
 // it writes the body, so a pass can run in between. A later pass deletes the file once it appears;
-// after maxRetries blocks past its delete height the deletion is dropped.
+// after maxRetries blocks past its delete height the deletion is dropped. Blocks count from the
+// safe height, the block height less the safety window.
 func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
-	const deleteAt, maxRetries = 10, 3
+	const deleteAt, maxRetries, safetyWindow = 10, 3, 2
 
 	tests := []struct {
 		name          string
-		appearsBefore uint32 // the height of the pass before which the file is written; 0 means never
+		appearsBefore uint32 // the safe height of the pass before which the file is written; 0 means never
 	}{
 		{"file published after the first pass is deleted by the next", deleteAt + 1},
 		{"file that never appears is dropped maxRetries blocks after it was due", 0},
@@ -482,6 +484,7 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 				storetypes.SUBTREESTORE: fileStore,
 			})
 			server.settings.Pruner.BlobDeletionMaxRetries = maxRetries
+			server.settings.Pruner.BlobDeletionSafetyWindow = safetyWindow
 
 			key := make([]byte, 32)
 			_, err = rand.Read(key)
@@ -500,7 +503,7 @@ func TestBlobDeletion_MissingFileIsRetriedNextPass(t *testing.T) {
 					require.NoError(t, fileStore.Set(ctx, key, fileformat.FileTypeTesting, []byte("published late"), bloboptions.WithDeleteAt(0)))
 				}
 
-				server.processBlobDeletionsAtHeight(height, chainhash.Hash{})
+				server.processBlobDeletionsAtHeight(height+safetyWindow, chainhash.Hash{})
 
 				event, err := observer.waitFor(5 * time.Second)
 				require.NoError(t, err)
@@ -548,6 +551,7 @@ func TestMissingForTooLong(t *testing.T) {
 		{"three blocks late", 103, 3, true},
 		{"not due yet", 99, 3, false},
 		{"zero drops at once", 100, 0, true},
+		{"a negative setting drops at once", 100, -1, true},
 		{"a setting past uint32 is not cut short", 103, math.MaxUint32 + 1, false},
 	}
 
@@ -567,9 +571,10 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 		missing      byte
 		laterDeleted bool
 		limits       []int // one batch, then one batch plus the rows already tried
+		notFound     int   // each missing file is looked for once in the pass
 	}{
-		{"a batch of missing files is passed over", 2, true, []int{2, 4, 4}},
-		{"more than a batch of missing files ends the pass", 5, false, []int{2, 4}},
+		{"a batch of missing files is passed over", 2, true, []int{2, 4, 4}, 2},
+		{"more than a batch of missing files ends the pass", 5, false, []int{2, 4}, 4},
 	}
 
 	for _, tc := range tests {
@@ -600,10 +605,19 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 			})
 			require.NoError(t, err)
 
+			notFoundTotal := blobDeletionNotFoundTotal.WithLabelValues(storetypes.SUBTREESTORE.String())
+			notFoundBefore := testutil.ToFloat64(notFoundTotal)
+			deletedBefore := testutil.ToFloat64(blobDeletionProcessedTotal)
+
 			server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
 
-			_, err = observer.waitFor(5 * time.Second)
+			event, err := observer.waitFor(5 * time.Second)
 			require.NoError(t, err)
+
+			wantDeleted := map[bool]int{true: 1, false: 0}[tc.laterDeleted]
+			require.Equal(t, int64(wantDeleted), event.successCount)
+			require.Equal(t, float64(wantDeleted), testutil.ToFloat64(blobDeletionProcessedTotal)-deletedBefore)
+			require.Equal(t, float64(tc.notFound), testutil.ToFloat64(notFoundTotal)-notFoundBefore)
 
 			exists, err := fileStore.Exists(ctx, present, fileformat.FileTypeTesting)
 			require.NoError(t, err)
@@ -615,6 +629,68 @@ func TestBlobDeletion_MissingFilesDoNotBlockLaterDeletions(t *testing.T) {
 
 			require.Equal(t, tc.limits, server.blockchainClient.(*blobDeletionServiceClient).limits, "no acquisition asks for more than two batches")
 		})
+	}
+}
+
+// failingDelStore is a blob store whose deletions fail with a storage error.
+type failingDelStore struct {
+	blob.Store
+}
+
+func (failingDelStore) Del(context.Context, []byte, fileformat.FileType, ...bloboptions.FileOption) error {
+	return errors.NewStorageError("disk failed")
+}
+
+// A failed deletion uses one of its maxRetries attempts per pass, however many batches the pass
+// acquires, and does not stop the pass reaching the deletions behind it. Its last attempt drops it.
+func TestBlobDeletion_FailedDeletionIsTriedOncePerPass(t *testing.T) {
+	ctx := context.Background()
+
+	memoryURL, err := url.Parse("memory://")
+	require.NoError(t, err)
+
+	failing, err := blob.NewStore(ulogger.TestLogger{}, memoryURL)
+	require.NoError(t, err)
+
+	healthy, err := blob.NewStore(ulogger.TestLogger{}, memoryURL)
+	require.NoError(t, err)
+
+	server, sqlStore, observer := newBlobDeletionServiceHarness(t, map[storetypes.BlobStoreType]blob.Store{
+		storetypes.SUBTREESTORE: failingDelStore{Store: failing},
+		storetypes.TXSTORE:      healthy,
+	})
+	server.settings.Pruner.BlobDeletionBatchSize = 1
+
+	seedBlobDeletions(t, sqlStore, failing, storetypes.SUBTREESTORE, 9, 1)
+	healthyKeys := seedBlobDeletions(t, sqlStore, healthy, storetypes.TXSTORE, 10, 1)
+
+	maxRetries := server.settings.Pruner.BlobDeletionMaxRetries
+
+	for pass := 1; pass <= maxRetries; pass++ {
+		server.processBlobDeletionsAtHeight(10, chainhash.Hash{})
+
+		event, err := observer.waitFor(5 * time.Second)
+		require.NoError(t, err)
+
+		pending, err := sqlStore.GetPendingBlobDeletions(ctx, 10, 10)
+		require.NoError(t, err)
+
+		if pass == 1 {
+			require.Equal(t, int64(1), event.successCount, "the deletion behind the failed one goes through")
+
+			exists, err := healthy.Exists(ctx, healthyKeys[0], fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			require.False(t, exists)
+		}
+
+		if pass < maxRetries {
+			require.Zero(t, event.failCount, "pass %d", pass)
+			require.Len(t, pending, 1, "pass %d keeps the failed deletion", pass)
+			require.EqualValues(t, pass, pending[0].RetryCount, "pass %d uses one attempt", pass)
+		} else {
+			require.Equal(t, int64(1), event.failCount, "the last attempt counts the failure")
+			require.Empty(t, pending, "the last attempt drops the deletion")
+		}
 	}
 }
 

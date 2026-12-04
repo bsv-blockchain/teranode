@@ -487,8 +487,8 @@ func (u *Server) fetchSubtreeDataForBlockWith(gCtx context.Context, block *model
 		return nil, nil, nil
 	}
 
-	// freshness is scoped to this single fetch attempt for this block — never reused across
-	// blocks or across attempts (bitcoin-sv/teranode#4692).
+	// freshness is scoped to this single fetch attempt for this block, never reused across
+	// blocks or across attempts.
 
 	// Track which peers contributed subtree data for this block
 	var peersMu sync.Mutex
@@ -1138,7 +1138,7 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 	// Catch-up's fetch of a large body can take minutes, and legacy sync may store the same block
 	// meanwhile. Validation then finds the block stored and never reads this body, and its delete
 	// height has usually passed already, so it is not written. A failed lookup writes it, as before.
-	if freshness.skipsStoredBlock() && u.blockValidation != nil {
+	if freshness.skipsStoredBlock() {
 		stored, storedErr := u.blockStoredSinceHeaders(ctx, block)
 
 		switch {
