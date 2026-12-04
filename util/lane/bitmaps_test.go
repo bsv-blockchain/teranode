@@ -3,6 +3,7 @@ package lane
 import (
 	"encoding/hex"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -68,13 +69,42 @@ func TestSubtreeBitmapsGolden(t *testing.T) {
 		require.Error(t, err, "a version 1 file has nothing after its lanes")
 	})
 
-	t.Run("version 2 without its list", func(t *testing.T) {
-		raw, err := hex.DecodeString("4c4e534202" + body)
-		require.NoError(t, err)
+	listOf := func(size int, data []byte) string {
+		return hex.EncodeToString([]byte{byte(size), 0, 0, 0}) + hex.EncodeToString(data)
+	}
 
-		_, err = DecodeSubtreeBitmaps(raw)
-		require.Error(t, err)
-	})
+	notRunOptimized := roaring64.New()
+	for position := uint64(1); position <= 100; position++ {
+		notRunOptimized.Add(position)
+	}
+
+	unoptimized, err := notRunOptimized.ToBytes()
+	require.NoError(t, err)
+
+	// The writer stores the list run-optimized, so the reader takes back what it wrote.
+	written, err := EncodeSubtreeBitmaps(SubtreeBitmaps{Lanes: LaneBitmaps{7: bitmapOf(1)}, NoRecord: notRunOptimized})
+	require.NoError(t, err)
+
+	read, err := DecodeSubtreeBitmaps(written)
+	require.NoError(t, err)
+	require.True(t, read.NoRecord.Equals(notRunOptimized))
+
+	for name, list := range map[string]string{
+		"version 2 without its list":         "",
+		"a list longer than the file":        listOf(len(noRecord)+1, noRecord),
+		"a list shorter than a bitmap":       listOf(4, noRecord[:4]),
+		"a list with bytes after its bitmap": listOf(len(noRecord)+2, append(slices.Clone(noRecord), 0, 0)),
+		"a list not run-optimized":           listOf(len(unoptimized), unoptimized),
+		"bytes after the list":               listOf(len(noRecord), noRecord) + "00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := hex.DecodeString("4c4e534202" + body + list)
+			require.NoError(t, err)
+
+			_, err = DecodeSubtreeBitmaps(raw)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestProofFileRoundTrip(t *testing.T) {
