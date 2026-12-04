@@ -2020,20 +2020,27 @@ func (s *Service) executeBatchExternalFileDeletions(ctx context.Context, files [
 		default:
 		}
 
-		// Delete the external file
-		err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileInfo.fileType)
-		if err != nil {
-			if errors.Is(err, errors.ErrNotFound) {
-				// Idempotent: File already deleted by LocalDAH cleanup, concurrent pruning, or previous run
-				// This operation is safely re-runnable - treat as success
-				alreadyDeletedCount++
-				s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileInfo.fileType)
+		// A repeated create can leave both types under one record. Once the record is
+		// gone, neither blob has another cleanup path.
+		otherType := fileformat.FileTypeTx
+		if fileInfo.fileType == fileformat.FileTypeTx {
+			otherType = fileformat.FileTypeOutputs
+		}
+		for _, fileType := range []fileformat.FileType{fileInfo.fileType, otherType} {
+			err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileType)
+			if err != nil {
+				if errors.Is(err, errors.ErrNotFound) {
+					// Idempotent: File already deleted by LocalDAH cleanup, concurrent pruning, or previous run
+					// This operation is safely re-runnable - treat as success
+					alreadyDeletedCount++
+					s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileType)
+				} else {
+					s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileType, err)
+					errorCount++
+				}
 			} else {
-				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileInfo.fileType, err)
-				errorCount++
+				successCount++
 			}
-		} else {
-			successCount++
 		}
 	}
 

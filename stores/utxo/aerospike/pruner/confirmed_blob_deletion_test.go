@@ -76,6 +76,9 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 		answerRecord(records[1], types.KEY_NOT_FOUND_ERROR)
 		answerRecord(records[2], types.TIMEOUT)
 	})
+	for _, file := range fixture.files {
+		require.NoError(t, fixture.store.Set(context.Background(), file.txHash[:], fileformat.FileTypeOutputs, []byte("outputs")))
+	}
 
 	err := fixture.service.flushCleanupBatches(context.Background(), fixture.keys, fixture.files)
 	require.Error(t, err, "a failed record delete is still reported")
@@ -83,6 +86,11 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 	require.False(t, fixture.blobExists(t, 0), "a deleted record's blob goes")
 	require.False(t, fixture.blobExists(t, 1), "an already-gone record's blob goes")
 	require.True(t, fixture.blobExists(t, 2), "the blob of a record whose delete failed stays")
+	for i, file := range fixture.files {
+		exists, existsErr := fixture.store.Exists(context.Background(), file.txHash[:], fileformat.FileTypeOutputs)
+		require.NoError(t, existsErr)
+		require.Equal(t, i == 2, exists, "a second .outputs blob follows its record's deletion result")
+	}
 }
 
 // answerRecord sets a record's answer the way the client does: OK clears the error, any other
