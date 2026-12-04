@@ -45,7 +45,7 @@
 | BlockHeightRetentionAdjustment | int32 | 0 | utxostore_blockHeightRetentionAdjustment | **CRITICAL** - Retention adjustment |
 | DisableDAHCleaner | bool | false | utxostore_disableDAHCleaner | **CRITICAL** - DAH cleaner process control |
 | SkipTxBodyBelowCheckpoint | bool | false | utxostore_skipTxBodyBelowCheckpoint | utxoset only - skip the tx_body write at or below the hardcoded checkpoint |
-| TrimExternalBelowCheckpoint | bool | false | utxostore_trimExternalBelowCheckpoint | aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only its spendable outputs (.outputs) instead of the full transaction (.tx) |
+| TrimExternalBelowCheckpoint | bool | false | utxostore_trimExternalBelowCheckpoint | aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only the outputs that can ever be spent, spent or not (.outputs), instead of the full transaction (.tx) |
 | SpendJournalRetentionBlocks | uint32 | 288 | utxostore_spendJournalRetentionBlocks | utxoset only - blocks of spends the undo journal keeps for reorgs and the replay of an interrupted block; 0 is the default, values are held to 100 through 1440 |
 | RetainWindowsIndefinitely | bool | false | utxostore_retainWindowsIndefinitely | utxoset only - keep every tx_mined and undo partition instead of dropping them past retention; the stamp still runs, and the disk grows without bound |
 | NettedBelowWorkers | int | 16 | utxostore_nettedBelowWorkers | utxoset only - chunks of a list that the below-checkpoint netted write runs at once, each one database transaction; at most half of the pool's connections are used, whatever the value |

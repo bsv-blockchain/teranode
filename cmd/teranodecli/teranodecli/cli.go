@@ -72,7 +72,7 @@ var commandHelp = map[string]string{
 	"audit-mined-set":         "List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)",
 	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
-	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to spendable outputs only (node must be stopped; see --help)",
+	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to outputs-only files, dropping data outputs nothing can spend (node must be stopped; see --help)",
 }
 
 // commandLongHelp is printed by <command> --help above the flags, for a command whose

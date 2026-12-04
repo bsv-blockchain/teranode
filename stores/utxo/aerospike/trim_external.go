@@ -19,7 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
-// trimsExternalAtCreate reports whether a large transaction is stored as its spendable outputs
+// trimsExternalAtCreate reports whether a large transaction is stored as the outputs that can be spent
 // (.outputs) rather than in full (.tx): utxostore_trimExternalBelowCheckpoint is on and the create
 // carries a block at or below the highest hardcoded checkpoint, where nothing can be un-mined.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
@@ -52,7 +52,7 @@ func catchupCheckpointOverridden(tSettings *settings.Settings) bool {
 // externalTxBlob returns the bytes and file type the external store keeps for a large
 // transaction with inputs. A trimmed one keeps exactly the outputs GetBinsToStore gives a utxo
 // hash, judged at the same height, so the outputs file and the record agree slot for slot. A
-// transaction whose spendable outputs are not smaller than the transaction keeps .tx.
+// transaction whose .outputs file would not be smaller than the transaction keeps .tx.
 func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
 	if !s.trimsExternalAtCreate(bItem) {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
@@ -189,7 +189,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, mode
 		return "", err
 	}
 
-	// As at create: a transaction whose spendable outputs are not smaller keeps .tx.
+	// As at create: a transaction whose .outputs file would not be smaller keeps .tx.
 	blob := wrapper.Bytes()
 	if len(blob) >= tx.Size() {
 		return TrimExternalNoSaving, nil
