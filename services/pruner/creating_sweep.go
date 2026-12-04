@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // defaultCreatingSweepMaxPerPass is the per-pass cap used when
@@ -259,7 +260,15 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		// bypassed. The rule takes a spend lease first, which the store refuses for a record
 		// that is rolling back, and a rollback that begins later waits for the lease and then
 		// reverses the spends this pass made.
-		rfSpends, completed, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight)
+		// The record's own lane position, which the get above read, so the re-spend records it in
+		// each parent's slot. A slot is written once, so a re-spend that carried none would leave
+		// the slots of the inputs the attempt already spent empty for good.
+		rfOpts := []utxo.CreateOption{}
+		if md.LanePosition != lane.None {
+			rfOpts = append(rfOpts, utxo.WithLanePosition(md.LanePosition))
+		}
+
+		rfSpends, completed, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight, rfOpts...)
 		if rfErr != nil {
 			// The finalize of the record had begun, so no rollback could claim it, and its transaction
 			// can no longer be mined: it lost an input, or it is conflicting. The roll-forward

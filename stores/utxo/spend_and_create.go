@@ -2066,6 +2066,16 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 			return spends, false, nil
 		}
 
+		// A finalize that reached its own bound ends in a context error, which the retry predicate
+		// refuses, matched by its text too. It is replaced so the pass is repeated, as the same
+		// failure is in endConflicting; its text goes to the log. Every other failure is passed on
+		// as it is, because callers read what it says about the record.
+		if errors.IsContextError(err) {
+			logger.Errorf("RollForwardCreating: the record of %s could not be completed within the bound of the finalize: %v", hash.String(), err)
+
+			return spends, false, errors.NewStorageError("RollForwardCreating: the record of %s could not be completed, it is left creating for a later pass", hash.String())
+		}
+
 		return spends, false, err
 	}
 

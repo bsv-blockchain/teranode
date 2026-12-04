@@ -4356,3 +4356,36 @@ func TestCompleteCreatingBySpendCarriesTheRecordsLanePosition(t *testing.T) {
 	require.Equal(t, position, f.laneSpendPos, "and it is the position of the record it completes")
 	require.Zero(t, f.spendCalls, "the plain spend records no slot")
 }
+
+// RollForwardCreating replaces a finalize failure that reached its own bound for the reason
+// endConflicting does: the retry predicate reads a context error in the text and would refuse to
+// repeat the pass. Every other failure is passed on, because callers read what it says.
+func TestRollForwardCreatingKeepsAFinalizeDeadlineOutOfItsError(t *testing.T) {
+	tx := scriptedTwoInputTx(t)
+	attempt := []byte{1}
+
+	t.Run("a finalize that reached its own bound is retryable", func(t *testing.T) {
+		f := &fakeRollForwarder{
+			spends:      []*Spend{{}, {}},
+			existing:    meta.Data{Creating: true, Attempt: attempt},
+			finalizeErr: errors.NewStorageError("finalize: %v", context.DeadlineExceeded),
+		}
+
+		_, completed, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, attempt, 100)
+		require.Error(t, err)
+		require.False(t, completed)
+		require.True(t, errors.IsRetryableError(err), "the pass is repeated; got %v", err)
+		require.NotContains(t, err.Error(), context.DeadlineExceeded.Error())
+	})
+
+	t.Run("another failure is passed on as it is", func(t *testing.T) {
+		f := &fakeRollForwarder{
+			spends:      []*Spend{{}, {}},
+			existing:    meta.Data{Creating: true, Attempt: attempt},
+			finalizeErr: errors.NewTxNotFoundError("gone"),
+		}
+
+		_, _, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, attempt, 100)
+		require.ErrorIs(t, err, errors.ErrTxNotFound, "callers read what it says about the record")
+	})
+}
