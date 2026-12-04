@@ -3,6 +3,7 @@ package subtreevalidation
 import (
 	"context"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -280,25 +281,80 @@ func (b *batchState) parentLanes(i int, spends []*utxo.Spend) []uint64 {
 	}
 
 	tx := b.txs[i]
-	inputLanes := make([]uint64, len(tx.Inputs))
+	if len(tx.Inputs) == 0 {
+		return nil
+	}
+
+	// One entry per distinct parent, in TxInpoints order, as utxo.ParentLanePositions builds it. A
+	// parent spent by several inputs takes a spend's answer from any of them, then any fallback.
+	positions := make([]uint64, 0, len(tx.Inputs))
+	fromSpend := make([]bool, 0, len(tx.Inputs))
+	wide := len(tx.Inputs) > parentLanesLinearMax
+
+	var (
+		parents []chainhash.Hash
+		index   map[chainhash.Hash]int
+	)
+
+	if wide {
+		index = make(map[chainhash.Hash]int, len(tx.Inputs))
+	} else {
+		parents = make([]chainhash.Hash, 0, len(tx.Inputs))
+	}
 
 	for k, in := range tx.Inputs {
-		if k < len(spends) && spends[k] != nil && lane.Valid(spends[k].ParentLanePosition) {
-			inputLanes[k] = spends[k].ParentLanePosition
+		parent := *in.PreviousTxIDChainHash()
+		position, spent := b.inputLane(i, k, parent, spends)
+
+		at := -1
+		if wide {
+			if j, seen := index[parent]; seen {
+				at = j
+			} else {
+				index[parent] = len(positions)
+			}
+		} else if j := slices.Index(parents, parent); j >= 0 {
+			at = j
+		} else {
+			parents = append(parents, parent)
+		}
+
+		if at < 0 {
+			positions = append(positions, position)
+			fromSpend = append(fromSpend, spent)
+
 			continue
 		}
 
-		if p, inBatch := b.position[*in.PreviousTxIDChainHash()]; inBatch {
-			inputLanes[k] = b.own[p]
-			continue
-		}
-
-		if b.storeLanes[i] != nil {
-			inputLanes[k] = b.storeLanes[i][k]
+		if lane.Valid(position) && (!lane.Valid(positions[at]) || (spent && !fromSpend[at])) {
+			positions[at] = position
+			fromSpend[at] = spent
 		}
 	}
 
-	return utxo.ParentLanePositions(tx, inputLanes)
+	return positions
+}
+
+// parentLanesLinearMax is the input count up to which parentLanes finds repeated parents by a
+// linear scan rather than a map.
+const parentLanesLinearMax = 16
+
+// inputLane is the position this path holds for input k of transaction i's parent, and whether it
+// came from that input's spend.
+func (b *batchState) inputLane(i, k int, parent chainhash.Hash, spends []*utxo.Spend) (uint64, bool) {
+	if k < len(spends) && spends[k] != nil && lane.Valid(spends[k].ParentLanePosition) {
+		return spends[k].ParentLanePosition, true
+	}
+
+	if p, inBatch := b.position[parent]; inBatch {
+		return b.own[p], false
+	}
+
+	if b.storeLanes[i] != nil {
+		return b.storeLanes[i][k], false
+	}
+
+	return lane.None, false
 }
 
 // markDescendantsFallback sends every missing transaction with a parent in the

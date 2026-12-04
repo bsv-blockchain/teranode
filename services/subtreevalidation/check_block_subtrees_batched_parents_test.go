@@ -300,6 +300,19 @@ func TestBatchState_ParentLanes(t *testing.T) {
 			want:   []uint64{lane.Pack(9, 1), lane.Pack(9, 2), lane.Pack(1, 3)},
 		},
 		{
+			name:   "a parent spent twice takes a later input's spend answer",
+			spends: []*utxo.Spend{nil, {}, nil, nil, {ParentLanePosition: lane.Pack(1, 2)}},
+			read:   []uint64{lane.Pack(9, 1), 0, lane.Pack(9, 1), lane.Pack(9, 3), 0},
+			want:   []uint64{lane.Pack(9, 1), lane.Pack(1, 2), lane.Pack(9, 3)},
+		},
+		{
+			name:   "a later input's spend answer beats an earlier input's fallback",
+			spends: []*utxo.Spend{nil, nil, nil, nil, {ParentLanePosition: lane.Pack(1, 2)}},
+			read:   []uint64{lane.Pack(9, 1), 0, lane.Pack(9, 1), lane.Pack(9, 3), 0},
+			own:    lane.Pack(9, 2),
+			want:   []uint64{lane.Pack(9, 1), lane.Pack(1, 2), lane.Pack(9, 3)},
+		},
+		{
 			name: "nothing known for a parent leaves it at none",
 			read: []uint64{lane.Pack(9, 1), 0, lane.Pack(9, 1), 0, 0},
 			want: []uint64{lane.Pack(9, 1), lane.None, lane.None},
@@ -316,5 +329,28 @@ func TestBatchState_ParentLanes(t *testing.T) {
 
 	t.Run("lane positions off", func(t *testing.T) {
 		require.Nil(t, parentsBatch([]*bt.Tx{parent, child}).parentLanes(1, answered(lane.Pack(1, 1))))
+	})
+
+	t.Run("a wide transaction takes a later input's spend answer too", func(t *testing.T) {
+		wide := outsideTx(t, 5, parentLanesLinearMax+2)
+		fromWide := parentLanesLinearMax + 2
+		ins := make([]*bt.Tx, 0, fromWide+1)
+		vouts := make([]uint32, 0, fromWide+1)
+
+		for k := range fromWide {
+			ins = append(ins, wide)
+			vouts = append(vouts, uint32(k)) //nolint:gosec // k is small
+		}
+
+		consolidation := spendOf(t, 6, append(ins, other), append(vouts, 0))
+		spends := make([]*utxo.Spend, len(consolidation.Inputs))
+		spends[fromWide-1] = &utxo.Spend{ParentLanePosition: lane.Pack(1, 5)}
+		spends[fromWide] = &utxo.Spend{ParentLanePosition: lane.Pack(1, 3)}
+
+		b := parentsBatch([]*bt.Tx{consolidation})
+		b.own = []uint64{0}
+		b.storeLanes = [][]uint64{make([]uint64, len(consolidation.Inputs))}
+
+		require.Equal(t, []uint64{lane.Pack(1, 5), lane.Pack(1, 3)}, b.parentLanes(0, spends))
 	})
 }
