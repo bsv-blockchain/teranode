@@ -556,7 +556,11 @@ func (s *Service) partitionWorker(
 		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for.
 		// A handler starts no new submit once ctx is done, though one already waiting for a slot in
 		// the chunk group still hands its chunk over.
-		return 0, 0, ctx.Err()
+	}
+
+	// A query the cancellation stopped can return before the select sees ctx done, so ctx decides.
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
 	}
 
 	// The records read before a query error are pruned, as they were when the record stream stopped.
@@ -565,10 +569,6 @@ func (s *Service) partitionWorker(
 	handlers.flushAll()
 
 	if err := chunkGroup.Wait(); err != nil {
-		return 0, 0, err
-	}
-
-	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 

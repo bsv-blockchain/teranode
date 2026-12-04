@@ -118,8 +118,8 @@ func (h *rawRecordHandler) Bin(name []byte, particleType int, value []byte) erro
 	return nil
 }
 
-// EndRecord adds the record to the chunk and submits the chunk once it holds chunkSize records. Once
-// ctx is done it returns ctx's error, which aborts the query.
+// EndRecord adds the record to the chunk and submits the chunk once it holds chunkSize records. If
+// ctx is done when the chunk is full, it returns ctx's error instead, which aborts the query.
 func (h *rawRecordHandler) EndRecord() error {
 	h.chunk = append(h.chunk, &aerospike.Result{Record: h.cur})
 	h.cur = nil
