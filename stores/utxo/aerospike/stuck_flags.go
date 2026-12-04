@@ -69,6 +69,12 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		return state, nil, decide(ctx, state)
 	}
 
+	// Judged once before the lock, so a transaction the check refuses never takes it: a create of more
+	// than one record that finds the lock held fails. The judgement is made again under the lock.
+	if err = decide(ctx, state); err != nil {
+		return state, nil, err
+	}
+
 	// Taken before the lock is sent, so the lock expires no earlier than this plus its TTL.
 	lockExpiry := time.Now().Add(time.Duration(stuckFlagLockTTL(len(state.Records))) * time.Second)
 
@@ -355,7 +361,8 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 }
 
 // stuckRecordWritePolicy is the policy of clearStuckRecord's write: the generation read, an existing
-// record only, its TTL kept, and a total timeout that ends by lockExpiry. A lock already expired is
+// record only, its TTL kept, no retry, and a total timeout that ends by lockExpiry. A retry of a write
+// that landed but whose reply was lost would find the generation moved and report the record changed. A lock already expired is
 // refused, since a zero or negative timeout would turn the client's deadline off.
 func (s *Store) stuckRecordWritePolicy(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time) (*aerospike.WritePolicy, error) {
 	remaining := time.Until(lockExpiry)
@@ -367,6 +374,7 @@ func (s *Store) stuckRecordWritePolicy(hash chainhash.Hash, record utxo.StuckFla
 	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 	policy.Expiration = aerospike.TTLDontUpdate
+	policy.MaxRetries = 0
 
 	policy.TotalTimeout = boundedWriteTimeout(policy.TotalTimeout, remaining)
 

@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -17,6 +18,10 @@ import (
 // row as SetLocked(false) does, all in one database transaction, so a lock
 // written by another writer either committed before the read, and is judged, or waits for the clear
 // and lands after it.
+
+// sqliteStuckFlagHold bounds how long a clear holds SQLite's write lock. A variable so a test can
+// shorten it.
+var sqliteStuckFlagHold = 4 * time.Second
 
 // stuckFlagBlockListErr is the message of every failure reading a transaction's block list.
 const stuckFlagBlockListErr = "[StuckFlags][%s] reading the block list"
@@ -37,7 +42,8 @@ func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.
 // ClearStuckFlags implements utxo.StuckFlagClearer.
 func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	// A first read without the row lock, so a transaction with nothing stuck takes no lock, and on
-	// SQLite not the database's write lock. A lock written after this read is new and is left alone.
+	// SQLite not the database's write lock. A lock written after this read is left for a later check;
+	// a stuck transaction is read and judged again under the lock below.
 	first, _, err := s.readStuckFlags(ctx, s.db, hash)
 	if err != nil {
 		return nil, nil, err
@@ -45,6 +51,16 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 
 	if !first.Stuck() {
 		return first, nil, decide(ctx, first)
+	}
+
+	// On SQLite the transaction below holds the database's write lock while decide asks the chain, so
+	// it is cut off before the busy timeout util/sql.go gives every connection (5 s): a node write
+	// waiting for it then waits instead of failing with SQLITE_BUSY.
+	if s.engine == "sqlite" || s.engine == "sqlitememory" {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, sqliteStuckFlagHold)
+		defer cancel()
 	}
 
 	txn, err := s.db.BeginTx(ctx, nil)

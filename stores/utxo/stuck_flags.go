@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -302,6 +303,9 @@ type StuckFlagResult struct {
 	Cleared []StuckFlagRecord
 	// Refusal names why nothing (more) was cleared, "" when the check cleared every flag or found none.
 	Refusal string
+	// StillSet is the records whose flags a refusal left set, without those the last attempt cleared;
+	// nil when nothing was refused or the transaction was not found.
+	StillSet []StuckFlagRecord
 	// Warnings is what the check reports without refusing the clear.
 	Warnings []string
 }
@@ -397,7 +401,8 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 				outcome = stuckFlagOutcomeWouldClear
 			}
 
-			countStuckFlags(outcome, result.State.StuckRecords(), opts.Caller, refusal.Reason)
+			result.StillSet = result.State.StuckRecords()
+			countStuckFlags(outcome, result.StillSet, opts.Caller, refusal.Reason)
 
 			return result, nil
 		case errors.As(err, new(*StuckFlagsChangedError)):
@@ -409,7 +414,10 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 			if result.State != nil {
 				result.Warnings = result.State.Warnings()
 				countStuckFlagWarnings(result.Warnings, opts.Caller)
-				countStuckFlags(stuckFlagOutcomeRefused, result.State.StuckRecords(), opts.Caller, StuckFlagChanged)
+				// The state is this attempt's read, from before its writes: the records it cleared are
+				// counted cleared above, not refused here too.
+				result.StillSet = withoutRecords(result.State.StuckRecords(), cleared)
+				countStuckFlags(stuckFlagOutcomeRefused, result.StillSet, opts.Caller, StuckFlagChanged)
 			}
 
 			return result, nil
@@ -417,6 +425,19 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 			return result, err
 		}
 	}
+}
+
+// withoutRecords is records without those whose index is in drop.
+func withoutRecords(records, drop []StuckFlagRecord) []StuckFlagRecord {
+	var kept []StuckFlagRecord
+
+	for _, r := range records {
+		if !slices.ContainsFunc(drop, func(d StuckFlagRecord) bool { return d.Index == r.Index }) {
+			kept = append(kept, r)
+		}
+	}
+
+	return kept
 }
 
 // Outcomes of teranode_utxo_stuck_flags_total.

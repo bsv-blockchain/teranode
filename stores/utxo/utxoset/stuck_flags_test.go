@@ -294,7 +294,11 @@ func TestStuckLockClearOnALockInOneRow(t *testing.T) {
 			_, err := s.pool.Exec(ctx, "UPDATE "+table+" SET flags = flags | $1 WHERE txid = $2", FlagLocked, hash[:])
 			require.NoError(t, err)
 
-			res, err := utxo.CheckAndClearStuckFlags(ctx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+			res, err := utxo.CheckAndClearStuckFlags(ctx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test", CheckOnly: true})
+			require.NoError(t, err)
+			require.Equal(t, utxo.StuckFlagCheckOnly, res.Refusal, "--check-only sees the lock the clear would remove")
+
+			res, err = utxo.CheckAndClearStuckFlags(ctx, s, minedJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
 			require.NoError(t, err)
 			require.Len(t, res.Cleared, 1)
 

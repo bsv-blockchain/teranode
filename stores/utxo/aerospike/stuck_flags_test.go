@@ -39,18 +39,25 @@ func (r stuckRows) MinedOnMainChain(pos uint64) (bool, string) {
 	return r[pos], utxo.StuckFlagNotMined
 }
 
-// hookJudge judges with inner and runs once after the first judgement, between it and the clear.
+// hookJudge judges with inner and runs after once, after judgement number at: by default the second,
+// the one the clear makes under the creation lock, so after runs between it and the writes.
 type hookJudge struct {
 	inner utxo.StuckFlagJudge
 	after func()
+	at    int
 	calls int
 }
 
 func (j *hookJudge) MinedOnMainChain(ctx context.Context, state *utxo.StuckFlagState) (bool, string, error) {
 	mined, reason, err := j.inner.MinedOnMainChain(ctx, state)
 
+	at := j.at
+	if at == 0 {
+		at = 2
+	}
+
 	j.calls++
-	if j.calls == 1 && j.after != nil {
+	if j.calls == at && j.after != nil {
 		j.after()
 	}
 
@@ -180,7 +187,13 @@ func TestClearStuckFlags(t *testing.T) {
 				setFlag(t, f, 0, fields.Creating.String(), true)
 				f.chain[blockID] = false
 
-				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, at: 1, after: func() {
+					held, err := f.store.creationLockHeld(f.hash)
+					require.NoError(t, err)
+					require.False(t, held, "a transaction the check refuses never takes the creation lock")
+				}}
+
+				res := check(t, f, judge)
 				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
 				require.Empty(t, res.Cleared)
 
@@ -245,7 +258,7 @@ func TestClearStuckFlags(t *testing.T) {
 				}}
 
 				res := check(t, f, judge)
-				require.Equal(t, 2, judge.calls, "the changed record is judged again")
+				require.Equal(t, 4, judge.calls, "each attempt judges before and under the lock, and the changed record is judged again")
 				require.Equal(t, []uint32{1}, indexes(res.Cleared))
 			},
 		},
@@ -346,6 +359,7 @@ func TestClearStuckFlags(t *testing.T) {
 
 				policy, err := f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(time.Hour))
 				require.NoError(t, err)
+				require.Zero(t, policy.MaxRetries, "a retry of a write that landed would read as changed")
 				require.Positive(t, policy.TotalTimeout)
 				require.LessOrEqual(t, policy.TotalTimeout, time.Hour)
 

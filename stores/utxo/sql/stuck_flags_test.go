@@ -37,6 +37,7 @@ func TestStuckLockedFlag(t *testing.T) {
 			clearIsTheStoresUnlock(t, ctx, store)
 			clearJudgesUnderTheRowLock(t, ctx, store)
 			cleanClearTakesNoRowLock(t, ctx, store)
+			sqliteClearLetsGoOfTheWriteLock(t, ctx, store)
 		})
 	}
 }
@@ -145,21 +146,26 @@ func clearIsTheStoresUnlock(t *testing.T, ctx context.Context, store *Store) {
 	require.Equal(t, utxo.StuckFlagNotFound, res.Refusal)
 }
 
-// cleanClearTakesNoRowLock checks, on Postgres, that a transaction with no flag is answered without
-// the row lock, so its clear does not wait for a writer holding that lock. SQLite's shared cache can
-// block the read itself, so it is not run there.
+// cleanClearTakesNoRowLock: a transaction with no flag is answered without the locked read, and on
+// Postgres its clear does not wait for a writer holding the row. SQLite's shared cache can block the
+// unlocked read itself, so the wait is checked on Postgres only.
 func cleanClearTakesNoRowLock(t *testing.T, ctx context.Context, store *Store) {
 	t.Helper()
-
-	if store.engine != "postgres" {
-		return
-	}
 
 	parent := newTwoOutputParent(t, 0x5e)
 	hash := *parent.TxIDChainHash()
 
 	_, err := store.Create(ctx, parent, 1000)
 	require.NoError(t, err)
+
+	store.stuckFlagReadHook = func() { t.Error("a clear of a row with no flag reached the locked read") }
+	_, err = utxo.CheckAndClearStuckFlags(ctx, store, utxo.BlockIDJudge{Chain: onChain{}}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	store.stuckFlagReadHook = nil
+	require.NoError(t, err)
+
+	if store.engine != "postgres" {
+		return
+	}
 
 	holder, err := store.db.BeginTx(ctx, nil)
 	require.NoError(t, err)
@@ -176,6 +182,47 @@ func cleanClearTakesNoRowLock(t *testing.T, ctx context.Context, store *Store) {
 	require.NoError(t, err, "a clear of a row with no flag must not wait for its lock")
 	require.Empty(t, res.Cleared)
 	require.Empty(t, res.Refusal)
+}
+
+// hangingJudge answers only when its context ends.
+type hangingJudge struct{}
+
+func (hangingJudge) MinedOnMainChain(ctx context.Context, _ *utxo.StuckFlagState) (bool, string, error) {
+	<-ctx.Done()
+
+	return false, "", ctx.Err()
+}
+
+func (hangingJudge) Basis() string { return utxo.StuckFlagBasisBlockIDs }
+
+// sqliteClearLetsGoOfTheWriteLock: on SQLite a clear whose judgement hangs gives up the database's
+// write lock within sqliteStuckFlagHold, so a node write waiting on it does not reach its busy timeout.
+func sqliteClearLetsGoOfTheWriteLock(t *testing.T, ctx context.Context, store *Store) {
+	t.Helper()
+
+	if store.engine == "postgres" {
+		return
+	}
+
+	defer func(hold time.Duration) { sqliteStuckFlagHold = hold }(sqliteStuckFlagHold)
+	sqliteStuckFlagHold = 200 * time.Millisecond
+
+	parent := newTwoOutputParent(t, 0x5f)
+	hash := *parent.TxIDChainHash()
+
+	_, err := store.Create(ctx, parent, 1000)
+	require.NoError(t, err)
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, true))
+
+	clearCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err = utxo.CheckAndClearStuckFlags(clearCtx, store, hangingJudge{}, hash, utxo.StuckFlagOptions{Caller: "test"})
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 5*time.Second, "the clear held the write lock past SQLite's busy timeout")
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{hash}, false), "the write lock is free again")
 }
 
 // clearJudgesUnderTheRowLock: a conflict resolution that unlocks the row and takes it again while the

@@ -151,8 +151,9 @@ teranode-cli clear-stuck-flags --tx <txid> --check-only
 teranode-cli clear-stuck-flags --tx <txid>
 ```
 
-Use `--block <hash>` for every transaction of a block. A refusal of
-`not_mined` is correct: an unmined transaction keeps its flags. See
+Use `--block <hash>` for every transaction of a block. At
+`utxostore_laneMigration` `off` and `shadow`, a refusal of `not_mined` is correct: an
+unmined transaction keeps its flags. See
 "Clear Stuck Flags" in the developer's CLI guide for the other reasons.
 
 ## Grafana Shows No Data

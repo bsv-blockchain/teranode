@@ -36,8 +36,8 @@ Give one transaction with --tx, or every transaction of a block, its coinbase in
 --block. For each transaction the command checks, then clears both flags on every record that has
 one (pages first, the master last), or names what blocked the clear:
 
-  not_mined           the transaction is not mined on the main chain; nothing is ever cleared
-                      before it is, which is the node's normal rule
+  not_mined           the transaction is not mined on the main chain as the command judges it
+                      (below); nothing is cleared before it is, which is the node's normal rule
   creation_lock_held  a process holds the transaction's creation lock, so its create may still
                       be running; try again once the lock's TTL (at most 300 s) has passed. With
                       aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
@@ -48,9 +48,11 @@ one (pages first, the master last), or names what blocked the clear:
                       position, or the lane index did not load
   changed             a record kept changing between the check and the clear
 
-"Mined on the main chain" is judged as the node judges it at its utxostore_laneMigration step: from
-the record's mined block list at off and shadow, and from the lane rows at rows and lanes. Each
-clear expects the record unchanged since the check, so a lock written in between is never undone.
+"Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined
+block list at off and shadow, and from the lane rows at rows and lanes, which this build's node
+refuses at start. At rows and lanes the command's lane index loads the last 288 blocks and no older
+history, so a transaction mined before them is refused not_mined. Each clear expects the record
+unchanged since the check, so a lock written in between is never undone.
 
 It also warns, without refusing the clear, about a page record the master counts that does not exist
 and about an externally stored transaction whose raw data is missing from the blob store. It never
@@ -73,13 +75,33 @@ type clearStuckFlagsFlags struct {
 	checkOnly *bool
 }
 
-// validate refuses a command line without exactly one of --tx and --block.
+// validate refuses a command line without exactly one of --tx and --block, or whose hash does not
+// parse, before the command connects to anything.
 func (f *clearStuckFlagsFlags) validate() error {
 	if (*f.tx == "") == (*f.block == "") {
 		return errors.NewInvalidArgumentError("give exactly one of --tx and --block")
 	}
 
-	return nil
+	_, _, err := f.hashes()
+
+	return err
+}
+
+// hashes parses --tx or --block, whichever is given; the other is nil.
+func (f *clearStuckFlagsFlags) hashes() (tx, block *chainhash.Hash, err error) {
+	if *f.tx != "" {
+		if tx, err = chainhash.NewHashFromStr(*f.tx); err != nil {
+			return nil, nil, errors.NewInvalidArgumentError("--tx is not a transaction id", err)
+		}
+
+		return tx, nil, nil
+	}
+
+	if block, err = chainhash.NewHashFromStr(*f.block); err != nil {
+		return nil, nil, errors.NewInvalidArgumentError("--block is not a block hash", err)
+	}
+
+	return nil, block, nil
 }
 
 func registerClearStuckFlagsFlags(fs *flag.FlagSet) *clearStuckFlagsFlags {
@@ -183,18 +205,13 @@ type stuckFlagTargets func(each func(txIDs []chainhash.Hash) error) error
 // clearStuckFlagsTargets returns the transactions to check: the one --tx names, or every transaction
 // of the --block, one subtree at a time. The subtree store is opened only for --block.
 func clearStuckFlagsTargets(ctx context.Context, f *clearStuckFlagsFlags, chain blockchain.ClientI, openSubtrees func() (blob.Store, error)) (stuckFlagTargets, error) {
-	if *f.tx != "" {
-		hash, err := chainhash.NewHashFromStr(*f.tx)
-		if err != nil {
-			return nil, errors.NewInvalidArgumentError("--tx is not a transaction id", err)
-		}
-
-		return func(each func([]chainhash.Hash) error) error { return each([]chainhash.Hash{*hash}) }, nil
+	txHash, blockHash, err := f.hashes()
+	if err != nil {
+		return nil, err
 	}
 
-	blockHash, err := chainhash.NewHashFromStr(*f.block)
-	if err != nil {
-		return nil, errors.NewInvalidArgumentError("--block is not a block hash", err)
+	if txHash != nil {
+		return func(each func([]chainhash.Hash) error) error { return each([]chainhash.Hash{*txHash}) }, nil
 	}
 
 	subtrees, err := openSubtrees()
@@ -302,7 +319,18 @@ func subtreeTxIDs(ctx context.Context, subtrees blob.Store, subtreeHash *chainha
 
 	for i := uint64(0); i < count; i++ {
 		if _, err = io.ReadFull(reader, node[:]); err != nil {
-			return handed, errors.NewProcessingError("subtree %s is shorter than its node count %d", subtreeHash.String(), count, err)
+			short := errors.NewProcessingError("subtree %s is shorter than its node count %d", subtreeHash.String(), count, err)
+
+			// The transactions read before the end are checked first.
+			if len(batch) > 0 {
+				if eachErr := each(batch); eachErr != nil {
+					return handed, eachErr
+				}
+
+				handed += uint64(len(batch))
+			}
+
+			return handed, short
 		}
 
 		if hash := chainhash.Hash(node[:chainhash.HashSize]); !hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
@@ -322,19 +350,20 @@ func subtreeTxIDs(ctx context.Context, subtrees blob.Store, subtreeHash *chainha
 	return handed, nil
 }
 
-// clearStuckFlags checks and clears each transaction, prints one line for each that had a flag, a
-// warning or an error, then a summary, and returns an error when any was refused, not found or failed.
-func clearStuckFlags(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, txIDs []chainhash.Hash, checkOnly bool, out io.Writer) error {
-	return clearStuckFlagsFrom(ctx, store, judge, func(each func([]chainhash.Hash) error) error { return each(txIDs) }, checkOnly, out)
-}
-
-// clearStuckFlagsFrom is clearStuckFlags over targets, batch by batch. An error reading the targets stops
-// the run after the batches before it.
+// clearStuckFlagsFrom checks and clears each transaction targets hands out, batch by batch, prints one
+// line for each that had a flag, a warning or an error, then a summary, and returns an error when any
+// was refused, not found or failed. An error reading the targets, or the run's context ending, stops
+// the run after the transactions before it.
 func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxostore.StuckFlagJudge, targets stuckFlagTargets, checkOnly bool, out io.Writer) error {
 	var total, cleared, wouldClear, refused, failed, clean int
 
 	err := targets(func(txIDs []chainhash.Hash) error {
 		for _, txID := range txIDs {
+			// A store whose reads take no context, such as Aerospike's, would otherwise run on.
+			if ctx.Err() != nil {
+				return errors.NewProcessingError("stopped before %s", txID.String(), ctx.Err())
+			}
+
 			total++
 
 			txCtx, cancel := context.WithTimeout(ctx, clearStuckFlagsTimeout)
@@ -370,7 +399,7 @@ func clearStuckFlagsFrom(ctx context.Context, store utxostore.Store, judge utxos
 			case result.Refusal != "":
 				refused++
 
-				_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s%s\n", txID.String(), result.Refusal, describePartlyCleared(result.Cleared), describeStillStuck(result.State))
+				_, _ = fmt.Fprintf(out, "REFUSED   %s: %s%s%s\n", txID.String(), result.Refusal, describePartlyCleared(result.Cleared), describeStillStuck(result.StillSet))
 			case len(result.Cleared) > 0:
 				cleared++
 
@@ -434,8 +463,8 @@ func describePartlyCleared(cleared []utxostore.StuckFlagRecord) string {
 	return " (already cleared: " + describeStuckRecords(cleared) + ")"
 }
 
-func describeStillStuck(state *utxostore.StuckFlagState) string {
-	records := state.StuckRecords()
+// describeStillStuck names the records a refusal left set.
+func describeStillStuck(records []utxostore.StuckFlagRecord) string {
 	if len(records) == 0 {
 		return ""
 	}
