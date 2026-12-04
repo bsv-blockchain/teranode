@@ -65,7 +65,7 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 	}
 
 	blob := wrapper.Bytes()
-	if len(blob) >= bItem.tx.Size() {
+	if len(blob) >= bItem.tx.Size() || !outputsFileReadable(&wrapper, maxExternalOutputCount(s.settings)) {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
 	}
 
@@ -86,6 +86,7 @@ const (
 	TrimExternalConflicting     TrimExternalOutcome = "conflicting"
 	TrimExternalCreating        TrimExternalOutcome = "creating"
 	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
+	TrimExternalBeyondReadBound TrimExternalOutcome = "beyond-read-bound"
 )
 
 var trimExternalBins = []string{
@@ -102,7 +103,8 @@ var trimExternalBins = []string{
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
 // that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
 // outputs file is written and read back before .tx is deleted, so a crash at any step leaves a
-// file every reader takes. With dryRun it checks everything and writes nothing.
+// file every reader takes. It refuses to delete .tx when the external store does not sync a
+// written file to disk (fsyncMode data or none). With dryRun it checks everything and writes nothing.
 func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryRun bool) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if keyErr != nil {
@@ -167,8 +169,16 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 		return TrimExternalNoSaving, nil
 	}
 
+	if !outputsFileReadable(wrapper, maxExternalOutputCount(s.settings)) {
+		return TrimExternalBeyondReadBound, nil
+	}
+
 	if dryRun {
 		return TrimExternalWouldTrim, nil
+	}
+
+	if !s.externalPublishDurable {
+		return "", errors.NewConfigurationError("[TrimExternalTx][%s] the external store does not sync written files (fsyncMode data or none), so a crash could lose .outputs after .tx is deleted; .tx kept", txHash.String())
 	}
 
 	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
@@ -191,6 +201,18 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, dryR
 	}
 
 	return TrimExternalTrimmed, nil
+}
+
+// outputsFileReadable reports whether readExternalTransaction will rebuild an outputs file
+// holding wrapper: it refuses one whose highest output index reaches bound.
+func outputsFileReadable(wrapper *utxopersister.UTXOWrapper, bound uint64) bool {
+	for _, kept := range wrapper.UTXOs {
+		if uint64(kept.Index) >= bound {
+			return false
+		}
+	}
+
+	return true
 }
 
 // trimExternalSkip reports why a record is not trimmed, if it is not: it must be external, mined

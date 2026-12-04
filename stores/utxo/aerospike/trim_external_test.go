@@ -2,6 +2,7 @@ package aerospike
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -10,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -27,7 +29,7 @@ const (
 
 // newTrimTestStore is a store on the shared server whose network has one checkpoint at
 // trimTestCheckpoint, with utxostore_trimExternalBelowCheckpoint set to trimAtCreate.
-func newTrimTestStore(t *testing.T, trimAtCreate bool) *Store {
+func newTrimTestStore(t *testing.T, trimAtCreate bool, externalQuery ...string) *Store {
 	t.Helper()
 
 	// Set before New: the store starts goroutines that read its settings.
@@ -39,7 +41,7 @@ func newTrimTestStore(t *testing.T, trimAtCreate bool) *Store {
 	tSettings.UtxoStore.TrimExternalBelowCheckpoint = trimAtCreate
 
 	// A directory of its own: lock times restart with each test process, so txids repeat across runs.
-	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+"&block_retention=100")
+	store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+strings.Join(externalQuery, "")+"&block_retention=100")
 
 	return store
 }
@@ -65,7 +67,7 @@ type trimLayout struct {
 
 var trimLayouts = []trimLayout{
 	{"data first, then spendable outputs", []trimOutput{dataOutput, payOutput, payOutput, bareOPReturn}, 500, []int{1, 2, 3}, 0},
-	{"data output last", []trimOutput{payOutput, dataOutput}, 500, []int{0}, 0},
+	{"data output last, mined at the checkpoint", []trimOutput{payOutput, dataOutput}, trimTestCheckpoint, []int{0}, 0},
 	{"no spendable output", []trimOutput{dataOutput}, 500, nil, 0},
 	{"before Genesis a bare OP_RETURN is not kept", []trimOutput{dataOutput, payOutput, bareOPReturn}, 200, []int{1}, 0},
 	{"paged record", []trimOutput{dataOutput, payOutput, payOutput, bareOPReturn}, 500, []int{1, 2, 3}, 2},
@@ -289,6 +291,20 @@ func TestTrimExternalTx(t *testing.T) {
 		})
 	}
 
+	t.Run("keeps .tx when the external store does not sync written files", func(t *testing.T) {
+		store := newTrimTestStore(t, false, "%3FfsyncMode%3Ddata")
+		tx := createMined(t, store, trimLayouts[0].outputs, 500)
+		hash := tx.TxIDChainHash()
+
+		outcome, err := store.TrimExternalTx(ctx, hash, true)
+		require.NoError(t, err)
+		require.Equal(t, TrimExternalWouldTrim, outcome)
+
+		_, err = store.TrimExternalTx(ctx, hash, false)
+		require.Error(t, err)
+		requireExternalFiles(t, store, hash, true, false)
+	})
+
 	t.Run("keeps .tx when an output does not match the record", func(t *testing.T) {
 		store := newTrimTestStore(t, false)
 		tx := createMined(t, store, trimLayouts[0].outputs, 500)
@@ -436,6 +452,13 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 		for _, tc := range bad {
 			require.Error(t, fillUtxoHashes(&hash, tc.bins, 0, make([][]byte, 3)), tc.name)
 		}
+	})
+
+	t.Run("reader bound", func(t *testing.T) {
+		wrapper := &utxopersister.UTXOWrapper{UTXOs: []*utxopersister.UTXO{{Index: 3}, {Index: 9}}}
+		require.True(t, outputsFileReadable(&utxopersister.UTXOWrapper{}, 10), "no kept output")
+		require.True(t, outputsFileReadable(wrapper, 10), "highest index below the bound")
+		require.False(t, outputsFileReadable(wrapper, 9), "highest index at the bound")
 	})
 
 	t.Run("record and transaction disagree", func(t *testing.T) {

@@ -1,6 +1,7 @@
 package aerospike
 
 import (
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,4 +34,27 @@ func TestParseExternalStoreURLNeverEchoesPassword(t *testing.T) {
 	pw, ok := u.User.Password()
 	require.True(t, ok)
 	require.Equal(t, "secret", pw, "a valid URL must keep its credential for the blob store to use")
+}
+
+// TestExternalPublishIsDurable pins which external stores TrimExternalTx may delete a .tx file on:
+// every one except the file store with fsyncMode data or none.
+func TestExternalPublishIsDurable(t *testing.T) {
+	cases := []struct {
+		url     string
+		durable bool
+	}{
+		{"file:///data/external", true},
+		{"file:///data/external?hashPrefix=2&fsyncMode=full", true},
+		{"file:///data/external?fsyncMode=data", false},
+		{"file:///data/external?fsyncMode=NONE", false},
+		{"memory://", true},
+	}
+
+	for _, tc := range cases {
+		u, err := url.Parse(tc.url)
+		require.NoError(t, err)
+		require.Equal(t, tc.durable, externalPublishIsDurable(u), tc.url)
+	}
+
+	require.True(t, externalPublishIsDurable(nil))
 }

@@ -237,7 +237,10 @@ type Store struct {
 
 	lockedBatcher batcherIfc[batchLocked]
 	externalStore blob.Store
-	utxoBatchSize int
+	// externalPublishDurable is false for a file external store with fsyncMode data or none, where a
+	// written file can be lost in a crash; TrimExternalTx then refuses to delete a .tx file.
+	externalPublishDurable bool
+	utxoBatchSize          int
 
 	// externalTxCache caches whatever GetTxFromExternalStore returned for a txid:
 	// the full externally-stored transaction when a .tx blob exists, otherwise the
@@ -446,6 +449,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 		settings:               tSettings,
 		externalStore:          externalStore,
+		externalPublishDurable: externalPublishIsDurable(externalStoreURL),
 		utxoBatchSize:          utxoBatchSize,
 		externalTxCache:        externalTxCache,
 		externalOutpointsCache: externalOutpointsCache,
