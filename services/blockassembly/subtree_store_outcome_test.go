@@ -1007,32 +1007,36 @@ func storedSetServer(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoredSet)
 	return server, server.storedSet
 }
 
-func TestStoredSet_AStoredSubtreeAndItsMetaAddTheRoot(t *testing.T) {
-	server, set := storedSetServer(t)
-	subtree, txMap := makeSubtree(t, 101)
+// A stored subtree and its meta add the root to the set when the result is posted, whether the
+// first write or a retry stored it, or the prefix stalls; a settled retry is no longer in flight.
+func TestStoredSet_AStoredSubtreeAddsTheRoot(t *testing.T) {
+	tests := []struct {
+		name      string
+		failFirst bool
+	}{
+		{name: "first write"},
+		{name: "stored by a retry", failFirst: true},
+	}
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, true))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, set := storedSetServer(t)
+			subtree, txMap := makeSubtree(t, 101)
 
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, set.Has(*subtree.RootHash()), "the root is in the set when the result is posted")
-	require.False(t, set.Retrying(*subtree.RootHash()))
-}
+			if tc.failFirst {
+				fault := blobfault.New(server.subtreeStore)
+				fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
+				server.subtreeStore = fault
+			}
 
-func TestStoredSet_ASubtreeStoredByARetryAddsTheRootAndTheRetryIsNoLongerInFlight(t *testing.T) {
-	server, set := storedSetServer(t)
-	subtree, txMap := makeSubtree(t, 102)
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, true))
 
-	fault := blobfault.New(server.subtreeStore)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
-	server.subtreeStore = fault
-
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, txMap, true))
-
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, set.Has(*subtree.RootHash()))
-	require.False(t, set.Retrying(*subtree.RootHash()), "the retry settled")
+			require.True(t, result.OK(), "%+v", result)
+			require.True(t, set.Has(*subtree.RootHash()), "the root is in the set when the result is posted")
+			require.False(t, set.Retrying(*subtree.RootHash()), "nothing is left in flight")
+		})
+	}
 }
 
 func TestStoredSet_ARetryThatIsExhaustedLeavesTheRootOutAndNotesTheFailure(t *testing.T) {
