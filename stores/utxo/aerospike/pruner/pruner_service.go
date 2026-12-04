@@ -2026,15 +2026,11 @@ func (s *Service) executeBatchExternalFileDeletions(ctx context.Context, files [
 		if fileInfo.fileType == fileformat.FileTypeTx {
 			otherType = fileformat.FileTypeOutputs
 		}
-		// Only a node that trims can hold both, so only it pays for the second delete. Only the
-		// expected type is counted: the other is normally absent, and the file store reports
-		// deleting an absent file as success, so a record that really had both counts as one.
-		fileTypes := []fileformat.FileType{fileInfo.fileType}
-		if s.settings.UtxoStore.TrimExternalBelowCheckpoint {
-			fileTypes = append(fileTypes, otherType)
-		}
-
-		for _, fileType := range fileTypes {
+		// Only the expected type is counted: the other is normally absent, and the file store
+		// reports deleting an absent file as success. A record that really had both files (a
+		// repeated create after trimming was turned on) is counted as one; an exact count would need
+		// an existence check per record, another round trip on a remote store.
+		for _, fileType := range []fileformat.FileType{fileInfo.fileType, otherType} {
 			expected := fileType == fileInfo.fileType
 
 			err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileType)

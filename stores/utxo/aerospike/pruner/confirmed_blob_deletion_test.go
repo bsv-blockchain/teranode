@@ -2,7 +2,6 @@ package pruner
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -72,42 +71,32 @@ func (f *blobDeletionFixture) blobExists(t *testing.T, i int) bool {
 // batch failed. A record that is gone is never found again by the deleteAtHeight scan, so a blob
 // kept back because a neighbour failed would stay for good.
 func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing.T) {
-	for _, trimming := range []bool{true, false} {
-		t.Run(fmt.Sprintf("trimming %t", trimming), func(t *testing.T) {
-			fixture := newBlobDeletionFixture(t, false, func(records []aerospike.BatchRecordIfc) {
-				// record 0: deleted. record 1: already gone. record 2: the delete failed.
-				answerRecord(records[0], types.OK)
-				answerRecord(records[1], types.KEY_NOT_FOUND_ERROR)
-				answerRecord(records[2], types.TIMEOUT)
-			})
-			fixture.service.settings.UtxoStore.TrimExternalBelowCheckpoint = trimming
-
-			// Records 0 and 2 also have .outputs; record 1 has only .tx, as almost every record does.
-			for _, i := range []int{0, 2} {
-				require.NoError(t, fixture.store.Set(context.Background(), fixture.files[i].txHash[:], fileformat.FileTypeOutputs, []byte("outputs")))
-			}
-
-			deletedBefore := testutil.ToFloat64(prometheusUtxoExternalFilesDeleted)
-
-			err := fixture.service.flushCleanupBatches(context.Background(), fixture.keys, fixture.files)
-			require.Error(t, err, "a failed record delete is still reported")
-
-			require.False(t, fixture.blobExists(t, 0), "a deleted record's blob goes")
-			require.False(t, fixture.blobExists(t, 1), "an already-gone record's blob goes")
-			require.True(t, fixture.blobExists(t, 2), "the blob of a record whose delete failed stays")
-
-			// Only a node that trims deletes the second type: only it can have one.
-			exists, existsErr := fixture.store.Exists(context.Background(), fixture.files[0].txHash[:], fileformat.FileTypeOutputs)
-			require.NoError(t, existsErr)
-			require.Equal(t, !trimming, exists, "a deleted record's second .outputs blob")
-
-			exists, existsErr = fixture.store.Exists(context.Background(), fixture.files[2].txHash[:], fileformat.FileTypeOutputs)
-			require.NoError(t, existsErr)
-			require.True(t, exists, "the second blob of a record whose delete failed stays")
-
-			require.Equal(t, deletedBefore+2, testutil.ToFloat64(prometheusUtxoExternalFilesDeleted), "one file counted per deleted record, whatever the other type")
-		})
+	fixture := newBlobDeletionFixture(t, false, func(records []aerospike.BatchRecordIfc) {
+		// record 0: deleted. record 1: already gone. record 2: the delete failed.
+		answerRecord(records[0], types.OK)
+		answerRecord(records[1], types.KEY_NOT_FOUND_ERROR)
+		answerRecord(records[2], types.TIMEOUT)
+	})
+	// Records 0 and 2 also have .outputs; record 1 has only .tx, as almost every record does.
+	for _, i := range []int{0, 2} {
+		require.NoError(t, fixture.store.Set(context.Background(), fixture.files[i].txHash[:], fileformat.FileTypeOutputs, []byte("outputs")))
 	}
+
+	deletedBefore := testutil.ToFloat64(prometheusUtxoExternalFilesDeleted)
+
+	err := fixture.service.flushCleanupBatches(context.Background(), fixture.keys, fixture.files)
+	require.Error(t, err, "a failed record delete is still reported")
+
+	require.False(t, fixture.blobExists(t, 0), "a deleted record's blob goes")
+	require.False(t, fixture.blobExists(t, 1), "an already-gone record's blob goes")
+	require.True(t, fixture.blobExists(t, 2), "the blob of a record whose delete failed stays")
+	for i, file := range fixture.files {
+		exists, existsErr := fixture.store.Exists(context.Background(), file.txHash[:], fileformat.FileTypeOutputs)
+		require.NoError(t, existsErr)
+		require.Equal(t, i == 2, exists, "a second .outputs blob follows its record's deletion result")
+	}
+
+	require.Equal(t, deletedBefore+2, testutil.ToFloat64(prometheusUtxoExternalFilesDeleted), "one file counted per deleted record, whatever the other type")
 }
 
 // answerRecord sets a record's answer the way the client does: OK clears the error, any other
