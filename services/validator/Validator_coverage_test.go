@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -464,17 +465,15 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 }
 
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
-	// Under strict lane input the existing record is answered only with its stored lane position,
-	// and refused before it is marked conflicting when it has none.
+	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
+	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
+	// this path reads none.
 	for _, tc := range []struct {
-		name           string
-		strict         bool
-		storedPosition uint64
-		refused        bool
+		name   string
+		strict bool
 	}{
 		{name: "lane positions off"},
-		{name: "strict lane input, stored with a position", strict: true, storedPosition: lane.Pack(4, 9)},
-		{name: "strict lane input, stored without a position", strict: true, refused: true},
+		{name: "strict lane input", strict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -533,32 +532,68 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
 			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-			if tc.strict {
-				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.storedPosition}, nil)
-			}
-
-			if !tc.refused {
-				// SetConflicting is called to mark the existing tx as conflicting
-				mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
-			}
+			// SetConflicting is called to mark the existing tx as conflicting
+			mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
 
 			options := &Options{CreateConflicting: true}
 			_, err = v.validateInternal(ctx, tx, 100, options)
 
-			if tc.refused {
-				require.ErrorIs(t, err, errors.ErrProcessing)
-				require.False(t, errors.Is(err, errors.ErrTxConflicting))
-				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
-				mockStore.AssertExpectations(t)
-
-				return
-			}
-
 			// Should return ErrTxConflicting, not a ProcessingError
-			assert.Error(t, err)
-			assert.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
 
 			mockStore.AssertExpectations(t)
+		})
+	}
+}
+
+// On a real store, a transaction already held is marked conflicting with its spending child, also
+// under strict lane input when its record has no lane position.
+func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+			ctx := context.Background()
+			store := parentOutputsStore(t)
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+
+			lockingScript, err := bscript.NewP2PKHFromPubKeyBytes(publicKey.Compressed())
+			require.NoError(t, err)
+
+			// The parent has a lane position, so strict input reads it; nothing created after it does.
+			store.SetLanePositionSource(utxotests.NewScriptedLanePositions(lane.Pack(6, 1)))
+			parent := storedParent(t, store, 0xc0, 150, lockingScript)
+			store.SetLanePositionSource(nil)
+
+			tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 10, publicKey))
+			winner := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 20, publicKey))
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0), transactions.WithP2PKHOutputs(1, 5, publicKey))
+
+			// tx is held but did not take the parent's output; winner did, and child spends tx.
+			_, err = store.Create(ctx, tx, 0)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, winner, 200)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, child, 200)
+			require.NoError(t, err)
+
+			tSettings := test.CreateBaseTestSettings(t)
+			if strict {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+			}
+
+			validator, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = validator.(*Validator).validateInternal(ctx, tx, 201, &Options{CreateConflicting: true, SkipPolicyChecks: true})
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+			for name, hash := range map[string]*chainhash.Hash{"tx": tx.TxIDChainHash(), "child": child.TxIDChainHash()} {
+				got, err := store.Get(ctx, hash, fields.Conflicting)
+				require.NoError(t, err, name)
+				require.True(t, got.Conflicting, "%s is marked conflicting in the store", name)
+			}
 		})
 	}
 }
