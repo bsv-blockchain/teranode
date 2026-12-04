@@ -351,6 +351,232 @@ func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 	}
 }
 
+// A forward step reports its counts in a fixed order: remainder, hits, last_hit_position, then
+// drain_queue, and d2 once the step's block is committed. The reorg's own counts come first and
+// mark_true and mark_false after the last step.
+func TestReorgBlocks_SummaryCountsHaveAStableOrder(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+
+	var names []string
+	for _, c := range summaryCounts(logger.summary("reorgBlocks")) {
+		names = append(names, c.name)
+	}
+
+	want := []string{"pending", "tx_map", "queue"}
+	for range sc.forward {
+		want = append(want, "remainder", "hits", "last_hit_position", "drain_queue", "d2")
+	}
+
+	want = append(want, "mark_true", "mark_false")
+
+	require.Equal(t, want, names)
+}
+
+// A forward step without a remainder pass still needs a count group before d2.
+func TestMoveForwardBlock_SkippedRemainderStepReportsCountGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		own  bool
+	}{
+		{name: "own subtree", own: true},
+		{name: "empty block"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stp, block := newMoveForwardCommitBoundaryProcessor(t)
+
+			if tc.own {
+				for i := 0; i < 40; i++ {
+					n := subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 7}), Fee: 1, SizeInBytes: 100}
+					require.NoError(t, stp.AddDirectly(&n, &subtreepkg.TxInpoints{}, true))
+				}
+
+				require.NotEmpty(t, stp.chainedSubtrees)
+				block.Subtrees = []*chainhash.Hash{stp.chainedSubtrees[0].RootHash()}
+			} else {
+				block.Subtrees = nil
+			}
+
+			logger := &phaseLogger{}
+			stp.logger = logger
+			stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+			_, _, err := stp.moveForwardBlock(t.Context(), block, true, map[chainhash.Hash]struct{}{}, false, true)
+			require.NoError(t, err)
+			stp.phases.count("d2", 0)
+			stp.phases.finish(false)
+
+			require.Equal(t, []countValue{
+				{"remainder", -1}, {"hits", -1}, {"last_hit_position", -1}, {"d2", 0},
+			}, summaryCounts(logger.summary("reorgBlocks")))
+		})
+	}
+}
+
+// hits counts the nodes a step's block mined that block assembly held, the nodes the lost block
+// moved back included: a transaction both blocks mined is flagged as in the block like a pending
+// one. Each transaction is in one block of the chain, so no step counts a transaction twice and
+// the steps sum to the pending hits plus the lost transactions the winners also mined.
+func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.hitsAtFront = true
+	sc := newReorgScenario(t, cfg)
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+
+	hits := countsNamed(logger.summary("reorgBlocks"), "hits")
+	require.Len(t, hits, len(sc.forward))
+
+	lostInWinners := len(sc.lostOrder()) - len(sc.rawD1())
+	require.NotZero(t, lostInWinners)
+	require.Equal(t, len(sc.hits())+lostInWinners, sum(hits))
+}
+
+// last_hit_position is the largest index, in the order block assembly holds the nodes (the
+// coinbase placeholder is index 0), of a node the step's block mined. With the winners taking the
+// oldest transactions every hit sits before the pending transactions it left, so the last one is
+// well before the end; with hits spread through the pending set it is near the end.
+func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
+	// positions returns each step's last hit position and the nodes it held (kept plus flagged).
+	positions := func(front bool) (last, held []int) {
+		cfg := smallScenarioConfig()
+		cfg.hitsAtFront = front
+		sc := newReorgScenario(t, cfg)
+
+		logger := &phaseLogger{}
+		sc.stp.logger = logger
+
+		require.NoError(t, sc.run(t))
+
+		summary := logger.summary("reorgBlocks")
+
+		held = countsNamed(summary, "remainder")
+		for i, h := range countsNamed(summary, "hits") {
+			held[i] += h
+		}
+
+		return countsNamed(summary, "last_hit_position"), held
+	}
+
+	frontLast, frontHeld := positions(true)
+	scatteredLast, scatteredHeld := positions(false)
+
+	for i := range scatteredLast {
+		require.Greater(t, scatteredLast[i], scatteredHeld[i]*9/10, "step %d, scattered hits", i)
+	}
+
+	for i := range frontLast {
+		require.GreaterOrEqual(t, frontLast[i], 0, "step %d, hits at the front", i)
+		require.Less(t, frontLast[i], frontHeld[i]*3/4, "step %d, hits at the front", i)
+	}
+}
+
+// The remainder pass reports the exact index of the last node the block mined, counted across the
+// subtrees in order and across the lookup chunks of a large subtree.
+func TestProcessRemainderTxHashes_ReportsTheExactLastHitPosition(t *testing.T) {
+	tests := []struct {
+		name     string
+		sizes    []int
+		hits     [][2]int // subtree, index in the subtree
+		wantLast int
+	}{
+		{"no hit", []int{64, 64}, nil, -1},
+		{"first subtree", []int{64, 64}, [][2]int{{0, 5}}, 5},
+		{"later subtree adds the nodes before it", []int{64, 64}, [][2]int{{0, 5}, {1, 10}}, 64 + 10},
+		{"later lookup chunk of a large subtree", []int{64, 32768}, [][2]int{{1, 3}, {1, 20_000}}, 64 + 20_000},
+		{"last hit is not the last subtree", []int{64, 64, 64}, [][2]int{{0, 1}, {1, 60}}, 64 + 60},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp := newRemainderFanOutProcessor(t)
+			logger := &phaseLogger{}
+			stp.phases = newPhaseTimer("reorgBlocks", logger, stp.clock)
+
+			chained := make([]*subtreepkg.Subtree, len(tt.sizes))
+			mined := NewSortedHashSet(len(tt.hits))
+			source := NewSplitTxInpointsMap(16)
+
+			for s, size := range tt.sizes {
+				st, err := subtreepkg.NewTreeByLeafCount(size)
+				require.NoError(t, err)
+
+				for i := 0; i < size; i++ {
+					h := chainhash.HashH([]byte(fmt.Sprintf("last-hit-%d-%d", s, i)))
+					require.NoError(t, st.AddNode(h, 1, 1))
+					source.Set(h, &subtreepkg.TxInpoints{ParentTxHashes: []chainhash.Hash{{1}}})
+
+					for _, hit := range tt.hits {
+						if hit == [2]int{s, i} {
+							require.NoError(t, mined.Put(h))
+						}
+					}
+				}
+
+				chained[s] = st
+			}
+
+			require.NoError(t, mined.Freeze(1))
+			require.NoError(t, stp.processRemainderTxHashes(t.Context(), chained, mined, nil, nil, source, true))
+
+			stp.phases.finish(false)
+
+			summary := logger.summary("reorgBlocks")
+			require.Equal(t, []int{tt.wantLast}, countsNamed(summary, "last_hit_position"))
+			require.Equal(t, []int{len(tt.hits)}, countsNamed(summary, "hits"))
+		})
+	}
+}
+
+// A step that flags nothing reports -1.
+func TestReorgBlocks_LastHitPositionIsMinusOneWithoutHits(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.pendingInWinners = 0
+	cfg.lostInWinners = 0
+	sc := newReorgScenario(t, cfg)
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+
+	summary := logger.summary("reorgBlocks")
+	require.Equal(t, []int{0, 0}, countsNamed(summary, "hits"))
+	require.Equal(t, []int{-1, -1}, countsNamed(summary, "last_hit_position"))
+}
+
+// d2 is what a forward step adds to the longest-chain marks: its block's transactions the lost
+// block did not have. The steps sum to D2.
+func TestReorgBlocks_D2PerStepSumsToWinnerNotLost(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+
+	require.NoError(t, sc.run(t))
+
+	d2 := countsNamed(logger.summary("reorgBlocks"), "d2")
+	require.Len(t, d2, len(sc.forward))
+	require.Equal(t, len(sc.winnerNotLost()), sum(d2))
+	require.NotZero(t, d2[0])
+	require.NotZero(t, d2[1])
+}
+
+func sum(values []int) int {
+	total := 0
+	for _, v := range values {
+		total += v
+	}
+
+	return total
+}
+
 func TestReset_LogsEachPhaseOnceInOrder(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 
@@ -494,6 +720,125 @@ func countOf(s []string, v string) int {
 	}
 
 	return n
+}
+
+// Issue 2269, plan PR 0b: the time from block assembly seeing the new tip to the processor starting
+// the fork reorg is reported, queue wait included, when the request carries when the tip was seen.
+
+var summaryCount = regexp.MustCompile(`^(\w+)=(-?\d+)$`)
+
+type countValue struct {
+	name  string
+	value int
+}
+
+// summaryCounts returns the counts of a summary line, in the order they were recorded. A phase
+// time ends in a unit, so it never matches.
+func summaryCounts(summary string) []countValue {
+	var out []countValue
+
+	for _, field := range strings.Fields(summary) {
+		if m := summaryCount.FindStringSubmatch(field); m != nil {
+			v, _ := strconv.Atoi(m[2])
+			out = append(out, countValue{m[1], v})
+		}
+	}
+
+	return out
+}
+
+// countsNamed returns every value recorded under name, in order.
+func countsNamed(summary, name string) []int {
+	var out []int
+
+	for _, c := range summaryCounts(summary) {
+		if c.name == name {
+			out = append(out, c.value)
+		}
+	}
+
+	return out
+}
+
+func tipToStartSampleCount(t *testing.T) uint64 {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	m := &dto.Metric{}
+	require.NoError(t, prometheusSubtreeProcessorReorgTipToStart.(prometheus.Histogram).Write(m))
+
+	return m.GetHistogram().GetSampleCount()
+}
+
+func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+	sc.stp.Start(t.Context())
+	before := tipToStartSampleCount(t)
+
+	require.NoError(t, sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(time.Now().Add(-5*time.Second))))
+
+	got := countsNamed(logger.summary("reorgBlocks"), "tip_to_start_ms")
+	require.Len(t, got, 1)
+	require.GreaterOrEqual(t, got[0], 5000)
+	require.Less(t, got[0], 15000)
+	require.Equal(t, "tip_to_start_ms", summaryCounts(logger.summary("reorgBlocks"))[0].name, "the first count of the summary")
+	require.Equal(t, before+1, tipToStartSampleCount(t))
+}
+
+// The processor is busy with an earlier request while the reorg waits: that wait is part of the time.
+func TestReorgBlocks_TipToStartIncludesTheProcessorQueueWait(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+	sc.stp.Start(t.Context())
+
+	// The loop answers this request on an unbuffered channel nobody reads, so it stays busy
+	// until the test reads it.
+	busy := make(chan []chainhash.Hash)
+	sc.stp.getTransactionHashesChan <- busy
+
+	seen := time.Now()
+	done := make(chan error, 1)
+
+	go func() { done <- sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(seen)) }()
+
+	time.Sleep(400 * time.Millisecond)
+	<-busy
+	require.NoError(t, <-done)
+
+	got := countsNamed(logger.summary("reorgBlocks"), "tip_to_start_ms")
+	require.Len(t, got, 1)
+	require.GreaterOrEqual(t, got[0], 400)
+}
+
+func TestReorgBlocks_ReportsNoTipToStartWithoutATipTime(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	logger := &phaseLogger{}
+	sc.stp.logger = logger
+	before := tipToStartSampleCount(t)
+
+	require.NoError(t, sc.run(t))
+
+	require.NotEmpty(t, logger.summary("reorgBlocks"))
+	require.Empty(t, countsNamed(logger.summary("reorgBlocks"), "tip_to_start_ms"))
+	require.Equal(t, before, tipToStartSampleCount(t))
+}
+
+// A request's tip time belongs to that request only: the processor drops it when the request is
+// done, so the next one cannot report it.
+func TestReorgBlocks_TipToStartIsDroppedWhenTheRequestIsDone(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.stp.Start(t.Context())
+
+	require.NoError(t, sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(time.Now())))
+
+	require.True(t, sc.stp.reorgTipSeenAt.IsZero())
 }
 
 // A reset that fails records the phase it failed in, as a failed fork reorg does.

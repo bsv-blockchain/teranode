@@ -33,6 +33,11 @@ var (
 	// (op="reorgBlocks") and of a reset (op="reset"); see phaseTimer.
 	prometheusSubtreeProcessorReorgPhase *prometheus.HistogramVec
 
+	// prometheusSubtreeProcessorReorgTipToStart is the time from the start of the block-announcement
+	// pass behind a fork reorg to the processor starting it, the processor's queue wait included. It is not a phase of reorg_phase_seconds: those add up to the reorg's total, and
+	// this wait comes before it.
+	prometheusSubtreeProcessorReorgTipToStart prometheus.Histogram
+
 	prometheusSubtreeProcessorDynamicSubtreeSize prometheus.Gauge
 
 	// prometheusSubtreeProcessorBlockMaxSizeResizes counts re-chunks of the queue because
@@ -232,6 +237,16 @@ func _initPrometheusMetrics() {
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 25),
 		},
 		[]string{"op", "phase"},
+	)
+
+	prometheusSubtreeProcessorReorgTipToStart = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_tip_to_start_seconds",
+			Help:      "Time from the start of the block-announcement pass that leads to a fork reorg (a tip change or a best-tip replay) to the processor starting that reorg",
+			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 19),
+		},
 	)
 
 	prometheusSubtreeProcessorDynamicSubtreeSize = promauto.NewGauge(
