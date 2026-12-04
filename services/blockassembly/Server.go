@@ -163,6 +163,10 @@ type BlockAssembly struct {
 	// subtree validation evicts them from its txmeta cache. Nil when the txmeta
 	// topic is not configured. Started in Start, stopped in Stop.
 	txMetaProducer kafka.KafkaAsyncProducerI
+
+	// txRechecker rechecks transactions kept out for the height they were validated at; nil
+	// leaves them out. See WithTxRechecker.
+	txRechecker TxRechecker
 }
 
 // Option configures optional dependencies of the BlockAssembly service.
@@ -367,7 +371,7 @@ func (ba *BlockAssembly) Init(ctx context.Context) (err error) {
 	// nil when no txmeta producer is configured, which disables eviction publishing
 	txMetaEvictor := subtreeprocessor.NewTxMetaEvictor(ba.logger, ba.txMetaProducer)
 
-	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees)}
+	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees), withTxRechecker(ba.txRechecker)}
 
 	// at utxostore_laneMigration shadow the subtree processor keeps each chained subtree's lane
 	// bitmaps here, for the rows of the blocks this node mines (lane_rows.go)
