@@ -776,6 +776,11 @@ func TestRecentStuckFlagChecks(t *testing.T) {
 	slow := &fakeStuckStore{state: &StuckFlagState{TxHash: g, Records: []StuckFlagRecord{{Index: 0, Creating: true}}}, beforeClear: func() { <-gate }}
 	slowCheck := RefusedSpendCheck{Store: slow, Step: settings.LaneMigrationLanes, Judge: fixedJudge{mined: true}, Caller: "recent", Recent: recent, Timeout: 20 * time.Millisecond}
 	require.False(t, slowCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{g}), "the caller stops waiting at its deadline")
+
+	skippedRunning := prometheusStuckFlags.WithLabelValues(stuckFlagOutcomeSkipped, "none", "master", "recent", stuckFlagSkipRunning)
+	runningBefore := testutil.ToFloat64(skippedRunning)
+	require.False(t, slowCheck.Check(context.Background(), &warnCounter{}, []chainhash.Hash{g}), "a child refused while g's check runs is skipped")
+	require.InDelta(t, 1, testutil.ToFloat64(skippedRunning)-runningBefore, 0, "skipped as check_running")
 	require.Equal(t, stuckFlagSkipRunning, recent.claim(g), "g while its store call runs on")
 	now = now.Add(time.Minute)
 	require.Equal(t, stuckFlagSkipRunning, recent.claim(g), "g a window later, its store call still running")

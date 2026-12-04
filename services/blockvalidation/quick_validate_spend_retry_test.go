@@ -710,6 +710,32 @@ func TestQuickValidateStuckFlagRetry(t *testing.T) {
 	}
 }
 
+// TestRetryAfterStuckFlagsOnceSpentBudget pins that at lanes a list transaction whose check never
+// reached its parent, because the pass's budget was already spent, gets no retry.
+func TestRetryAfterStuckFlagsOnceSpentBudget(t *testing.T) {
+	spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}, failSpends: map[chainhash.Hash][]*utxo.Spend{}, failFirst: map[chainhash.Hash][]spyFailure{}, callsByTx: map[chainhash.Hash]int{}}
+	store := &stuckSpyStore{spendRetrySpyStore: spy}
+
+	u, _, _ := newSpendRetryHarness(t, spy)
+	u.utxoStore = store
+	u.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	u.stuckFlagJudge = blockJudge(true)
+
+	parent := chainhash.Hash{0x7c}
+	store.state = &utxo.StuckFlagState{TxHash: parent, Records: []utxo.StuckFlagRecord{{Index: 0, Creating: true}}}
+
+	spent, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	checks := u.refusedSpendChecksBudget(spent)
+	t.Cleanup(checks.stop)
+
+	checked := map[stuckCheck]bool{}
+	spends := []*utxo.Spend{{TxID: &parent, Err: errors.NewTxCreatingError("creating")}}
+	require.False(t, u.retryAfterStuckFlagsOnce(checks, checked, map[chainhash.Hash]bool{}, chainhash.Hash{0x7d}, spends), "no retry without an answer")
+	require.Empty(t, checked, "the parent is left for the next pass")
+}
+
 // TestBlockRefusedSpendCheckJudge pins the judge block validation's check gets at each step: none at
 // off, the block-ID judge at shadow (none without a blockchain client), the rows judge at lanes.
 func TestBlockRefusedSpendCheckJudge(t *testing.T) {
