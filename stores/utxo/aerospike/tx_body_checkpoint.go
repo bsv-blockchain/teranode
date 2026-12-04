@@ -11,9 +11,9 @@ import (
 )
 
 // skipsTxBodyAtCreate reports whether an inline create stores no inputs and only the outputs it
-// gives a utxo hash: utxostore_skipTxBodyBelowCheckpoint is on, the caller proved the block against a
-// hardcoded checkpoint (utxo.WithCheckpointProven), and the create's height and every block it
-// carries pass model.BelowCheckpoint. A height alone is no proof: block assembly's reorg restore
+// gives a utxo hash: utxostore_skipTxBodyBelowCheckpoint is on, block validation's quick path created
+// it (utxo.WithCheckpointProven), and the create's height and every block it carries pass
+// model.BelowCheckpoint. A height alone is not enough: block assembly's reorg restore
 // recreates transactions with mined-block information and then un-mines them. A conflicting create,
 // a transaction passed without inputs, and a node configured with a catch-up checkpoint keep the
 // whole body.

@@ -133,7 +133,7 @@ type BatchStoreItem struct {
 	// Conflicting indicates if this transaction is conflicting with another transaction
 	conflicting bool
 
-	// proven is utxo.WithCheckpointProven: the caller proved the block against a hardcoded checkpoint
+	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction
 	proven bool
 
 	// Locked indicates if this transaction is locked for spending
