@@ -422,12 +422,14 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 
 			if tc.positioned {
 				refusedBefore := strictTxMetaSentRefusals(t)
+				onTopic := len(f.txmeta.PublishChannel())
 
 				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
 				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
 				requireCreatedUnmined(t, f, txs)
-				require.Empty(t, f.server.validatorClient.(*publishSpy).published, "no txmeta goes out without its parents' positions")
-				require.InDelta(t, refusedBefore+float64(len(txs)), strictTxMetaSentRefusals(t), 0, "each skipped entry is counted")
+				require.Len(t, f.server.validatorClient.(*publishSpy).published, len(txs), "every created transaction is offered to the validator")
+				require.Len(t, f.txmeta.PublishChannel(), onTopic, "no txmeta goes out without its parents' positions")
+				require.InDelta(t, refusedBefore+float64(len(txs)), strictTxMetaSentRefusals(t), 0, "each skipped entry is counted once, by the validator")
 
 				return
 			}
@@ -1203,11 +1205,12 @@ func strictParentRefusals(t *testing.T) float64 {
 	return strictRefusals(t, "validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 }
 
-// strictTxMetaSentRefusals reads it for the txmeta entries the batch path skipped.
+// strictTxMetaSentRefusals reads it for the txmeta entries the validator skipped for the batch
+// path, which sends no parent positions.
 func strictTxMetaSentRefusals(t *testing.T) float64 {
 	t.Helper()
 
-	return strictRefusals(t, "subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+	return strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead)
 }
 
 // strictRefusals reads teranode_lane_strict_refusals_total{service, boundary, reason}.

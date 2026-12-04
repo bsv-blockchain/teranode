@@ -464,17 +464,15 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 }
 
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
-	// Under strict lane input the existing record is answered only with its stored lane position,
-	// and refused before it is marked conflicting when it has none.
+	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
+	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
+	// this path reads none.
 	for _, tc := range []struct {
-		name           string
-		strict         bool
-		storedPosition uint64
-		refused        bool
+		name   string
+		strict bool
 	}{
 		{name: "lane positions off"},
-		{name: "strict lane input, stored with a position", strict: true, storedPosition: lane.Pack(4, 9)},
-		{name: "strict lane input, stored without a position", strict: true, refused: true},
+		{name: "strict lane input", strict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -533,30 +531,16 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
 			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-			if tc.strict {
-				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.storedPosition}, nil)
-			}
-
-			if !tc.refused {
-				// SetConflicting is called to mark the existing tx as conflicting
-				mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
-			}
+			// SetConflicting is called to mark the existing tx as conflicting
+			mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
 
 			options := &Options{CreateConflicting: true}
 			_, err = v.validateInternal(ctx, tx, 100, options)
 
-			if tc.refused {
-				require.ErrorIs(t, err, errors.ErrProcessing)
-				require.False(t, errors.Is(err, errors.ErrTxConflicting))
-				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
-				mockStore.AssertExpectations(t)
-
-				return
-			}
-
 			// Should return ErrTxConflicting, not a ProcessingError
-			assert.Error(t, err)
-			assert.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
 
 			mockStore.AssertExpectations(t)
 		})

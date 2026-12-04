@@ -3,13 +3,18 @@ package blockchain
 import (
 	"context"
 	"net"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -119,29 +124,65 @@ func TestLocalClientLaneCapGrants(t *testing.T) {
 	require.Equal(t, uint32(7), store.height)
 }
 
-// conversionStore answers the two conversion reads from fixed data and counts the completion
-// checks, recording the segment each asked about.
+// conversionStore is a real blockchain store with the two conversion reads observed: it records the
+// segment each completion check asks about, and fails a read when the row asks for a fault.
 type conversionStore struct {
 	blockchain_store.Store
-	segments    []lane.ConversionSegment
-	complete    map[uint32]bool
 	segmentErr  error
 	completeErr error
 	checked     []uint32
 }
 
-func (s *conversionStore) LaneConversionSegments(context.Context) ([]lane.ConversionSegment, error) {
-	return s.segments, s.segmentErr
+func (s *conversionStore) LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error) {
+	if s.segmentErr != nil {
+		return nil, s.segmentErr
+	}
+
+	return s.Store.LaneConversionSegments(ctx)
 }
 
-func (s *conversionStore) LaneConversionComplete(_ context.Context, segment uint32) (bool, error) {
+func (s *conversionStore) LaneConversionComplete(ctx context.Context, segment uint32) (bool, error) {
 	s.checked = append(s.checked, segment)
 
-	return s.complete[segment], s.completeErr
+	if s.completeErr != nil {
+		return false, s.completeErr
+	}
+
+	return s.Store.LaneConversionComplete(ctx, segment)
 }
 
-// Strict lane input at shadow turns on only when the newest conversion segment is complete, however
-// the store lists them, whether the answer comes from the store, the local client or the gRPC client.
+// recordConversion records segments 1 to segments in a fresh sqlitememory blockchain store, each
+// with its block list, and completes those listed in complete.
+func recordConversion(t *testing.T, name string, segments uint32, complete []uint32) blockchain_store.Store {
+	t.Helper()
+
+	ctx := context.Background()
+
+	storeURL, err := url.Parse("sqlitememory:///lane_conversion_" + strings.ReplaceAll(name, " ", "_"))
+	require.NoError(t, err)
+
+	store, err := blockchainsql.New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	for id := uint32(1); id <= segments; id++ {
+		first := uint64(id)*1_000_000 + 1
+
+		require.NoError(t, store.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
+			ID: id, First: first, PrefixLast: first + 2, Last: first + 2,
+			SourceTipBlockID: 900_000, SourceTipHash: chainhash.Hash{0xEE}, ManifestDigest: chainhash.Hash{byte(id)},
+		}))
+		require.NoError(t, store.InsertLaneConversionBlocks(ctx, id, []lane.ConversionBlock{{Seq: 0, BlockID: 700_000 + id, Height: 700_000 + id, First: first, Count: 3}}))
+	}
+
+	for _, id := range complete {
+		require.NoError(t, store.CompleteLaneConversionSegment(ctx, id, chainhash.Hash{byte(id)}))
+	}
+
+	return store
+}
+
+// Strict lane input at shadow turns on only when the newest conversion segment is complete, whether
+// the answer comes from the store, the local client or the gRPC client.
 func TestLaneConversionFinished(t *testing.T) {
 	tc := setup(t)
 
@@ -166,26 +207,25 @@ func TestLaneConversionFinished(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		segments    []lane.ConversionSegment
-		complete    map[uint32]bool
+		segments    uint32
+		complete    []uint32
 		segmentErr  error
 		completeErr error
 		want        bool
 		wantChecked []uint32
 	}{
 		{name: "no segment", want: false},
-		{name: "newest incomplete", segments: []lane.ConversionSegment{{ID: 1}}, complete: map[uint32]bool{}, want: false, wantChecked: []uint32{1}},
-		{name: "newest complete", segments: []lane.ConversionSegment{{ID: 1}}, complete: map[uint32]bool{1: true}, want: true, wantChecked: []uint32{1}},
-		{name: "older complete, newer incomplete", segments: []lane.ConversionSegment{{ID: 1}, {ID: 2}}, complete: map[uint32]bool{1: true}, want: false, wantChecked: []uint32{2}},
-		{name: "newest listed last or first", segments: []lane.ConversionSegment{{ID: 3}, {ID: 1}, {ID: 2}}, complete: map[uint32]bool{1: true, 2: true}, want: false, wantChecked: []uint32{3}},
-		{name: "older incomplete, newer complete", segments: []lane.ConversionSegment{{ID: 2}, {ID: 1}}, complete: map[uint32]bool{2: true}, want: true, wantChecked: []uint32{2}},
+		{name: "newest incomplete", segments: 1, want: false, wantChecked: []uint32{1}},
+		{name: "newest complete", segments: 1, complete: []uint32{1}, want: true, wantChecked: []uint32{1}},
+		{name: "older complete, newer incomplete", segments: 2, complete: []uint32{1}, want: false, wantChecked: []uint32{2}},
+		{name: "older incomplete, newer complete", segments: 2, complete: []uint32{2}, want: true, wantChecked: []uint32{2}},
 		{name: "store error", segmentErr: context.DeadlineExceeded, want: false},
-		{name: "completion record unreadable", segments: []lane.ConversionSegment{{ID: 1}}, completeErr: context.DeadlineExceeded, want: false},
+		{name: "completion record unreadable", segments: 1, completeErr: context.DeadlineExceeded, want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &conversionStore{Store: tc.server.store, segments: tt.segments, complete: tt.complete, segmentErr: tt.segmentErr, completeErr: tt.completeErr}
+			store := &conversionStore{Store: recordConversion(t, tt.name, tt.segments, tt.complete), segmentErr: tt.segmentErr, completeErr: tt.completeErr}
 			tc.server.store = store
 
 			local := &LocalClient{store: store}

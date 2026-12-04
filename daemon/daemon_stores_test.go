@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -24,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -417,7 +421,15 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		silentService bool
 		// noChainStore runs the blockchain service in process with no blockchain store configured.
 		noChainStore bool
+		// inProcessRecord runs the blockchain service in process over a real store whose one
+		// conversion segment is recorded complete, so the real "newest segment complete" read decides.
+		inProcessRecord bool
+		// remoteRecord asks a blockchain service in another process, through the one-shot client,
+		// over a real store whose conversion is recorded complete.
+		remoteRecord bool
 	}{
+		{name: "shadow, in process, the store records the conversion complete", shadow: true, inProcessRecord: true, wantStrict: true},
+		{name: "shadow, remote, the store records the conversion complete", shadow: true, remoteRecord: true, wantStrict: true},
 		{name: "shadow, conversion finished", shadow: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, conversion not finished", shadow: true, wantAsked: 1},
 		{name: "shadow, record unreadable", shadow: true, finishErr: errors.NewServiceError("no blockchain"), wantAsked: 1, wantErr: true},
@@ -451,7 +463,7 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				// The real read, through the in-process client, against a store that never answers.
 				laneConversionFinished = realLaneConversionFinished
 				d.blockchainInProcess = true
-				d.mainBlockchainStore = &silentConversionStore{Store: &blockchainstore.MockStore{}, asked: &asked, window: &window}
+				d.mainBlockchainStore = &silentConversionStore{Store: conversionBlockchainStore(t, false), asked: &asked, window: &window}
 			}
 
 			if tt.silentService {
@@ -464,6 +476,28 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 				laneConversionFinished = realLaneConversionFinished
 				d.blockchainInProcess = true
 				appSettings.BlockChain.StoreURL = nil
+			}
+
+			if tt.inProcessRecord {
+				laneConversionFinished = realLaneConversionFinished
+				d.blockchainInProcess = true
+				d.mainBlockchainStore = conversionBlockchainStore(t, true)
+			}
+
+			var clientCloses atomic.Int64
+
+			if tt.remoteRecord {
+				laneConversionFinished = realLaneConversionFinished
+
+				local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, appSettings, conversionBlockchainStore(t, true), nil, nil)
+				require.NoError(t, err)
+
+				origClient := newLaneStrictClient
+				newLaneStrictClient = func(context.Context, ulogger.Logger, *settings.Settings) (blockchain.ClientI, error) {
+					return &closeCountingClient{ClientI: local, closes: &clientCloses}, nil
+				}
+
+				t.Cleanup(func() { newLaneStrictClient = origClient })
 			}
 
 			started := time.Now()
@@ -495,6 +529,11 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
 
 			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
+
+			if tt.remoteRecord {
+				require.Equal(t, int64(1), clientCloses.Load(), "the one-shot client is closed once it has answered")
+				require.Empty(t, d.constructedClients, "and is not kept for shutdown")
+			}
 		})
 	}
 }
@@ -819,6 +858,47 @@ func TestGetUtxoStoreGivesTheAllocatorTheDaemonLogger(t *testing.T) {
 
 // realLaneConversionFinished is laneConversionFinished before any test replaces it.
 var realLaneConversionFinished = laneConversionFinished
+
+// conversionBlockchainStore opens a sqlitememory blockchain store, with one historical conversion
+// segment recorded complete when converted is set.
+func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Store {
+	t.Helper()
+
+	ctx := context.Background()
+
+	storeURL, err := url.Parse("sqlitememory:///conversion_" + strings.NewReplacer("/", "_", " ", "_", ",", "").Replace(t.Name()))
+	require.NoError(t, err)
+
+	store, err := blockchainsql.New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	if !converted {
+		return store
+	}
+
+	segment := lane.ConversionSegment{
+		ID: 1, First: 1_000_001, PrefixLast: 1_000_003, Last: 1_000_003,
+		SourceTipBlockID: 900_000, SourceTipHash: chainhash.Hash{0xEE}, ManifestDigest: chainhash.Hash{1},
+	}
+
+	require.NoError(t, store.InsertLaneConversionSegment(ctx, segment))
+	require.NoError(t, store.InsertLaneConversionBlocks(ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: 700_000, Height: 700_000, First: 1_000_001, Count: 3}}))
+	require.NoError(t, store.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}))
+
+	return store
+}
+
+// closeCountingClient is a real blockchain client that counts its closes.
+type closeCountingClient struct {
+	blockchain.ClientI
+	closes *atomic.Int64
+}
+
+func (c *closeCountingClient) Close() error {
+	c.closes.Add(1)
+
+	return nil
+}
 
 // silentConversionStore is a blockchain store that never answers the lane conversion question,
 // as a blockchain service that accepts the call and hangs.

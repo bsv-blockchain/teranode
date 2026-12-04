@@ -3027,6 +3027,125 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 	}
 }
 
+// Under strict lane input a parent without a lane position never hides a verdict on the transaction:
+// an input spending an output its parent lacks, or a missing parent, wins in either input order,
+// whether the store answered each parent or the caller prefetched it.
+func TestStrictLaneRefusalNeverHidesAVerdict(t *testing.T) {
+	ctx := context.Background()
+	base := parentOutputsStore(t)
+
+	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
+	noPosition := storedParent(t, base, 21, 120, s0, s0)
+	withPosition := storedParent(t, base, 22, 120, s0)
+
+	store := &countingParentStore{Store: base}
+	store.override = func(answers []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
+		for i := range answers {
+			if store.outpoints[len(store.outpoints)-len(answers)+i].TxID == *withPosition.TxIDChainHash() {
+				answers[i].LanePosition = lane.Pack(3, 3)
+			}
+		}
+
+		return answers, nil
+	}
+
+	type input struct {
+		parent chainhash.Hash
+		vout   uint32
+	}
+
+	refused := input{*noPosition.TxIDChainHash(), 0}
+	invalid := input{*withPosition.TxIDChainHash(), 5}
+	absent := input{chainhash.Hash{0xde, 0xad}, 0}
+
+	prefetchedEntry := map[chainhash.Hash]*meta.Data{
+		refused.parent: {Tx: noPosition, BlockHeights: []uint32{120}},
+		invalid.parent: {Tx: withPosition, BlockHeights: []uint32{120}, LanePosition: lane.Pack(3, 3)},
+	}
+
+	type verdictCase struct {
+		name       string
+		inputs     []input
+		prefetched []chainhash.Hash
+		want       error
+	}
+
+	cases := make([]verdictCase, 0, 11)
+
+	for _, refusedPrefetched := range []bool{false, true} {
+		for _, invalidPrefetched := range []bool{false, true} {
+			var prefetched []chainhash.Hash
+			if refusedPrefetched {
+				prefetched = append(prefetched, refused.parent)
+			}
+
+			if invalidPrefetched {
+				prefetched = append(prefetched, invalid.parent)
+			}
+
+			name := fmt.Sprintf("refusal prefetched %t, invalid prefetched %t", refusedPrefetched, invalidPrefetched)
+			cases = append(cases,
+				verdictCase{name + ", refusal first", []input{refused, invalid}, prefetched, errors.ErrTxInvalid},
+				verdictCase{name + ", invalid first", []input{invalid, refused}, prefetched, errors.ErrTxInvalid},
+			)
+		}
+	}
+
+	cases = append(cases,
+		verdictCase{"refusal first, then a missing parent", []input{refused, absent}, nil, errors.ErrTxMissingParent},
+		verdictCase{"missing parent first, then the refusal", []input{absent, refused}, nil, errors.ErrTxMissingParent},
+		verdictCase{"prefetched refusal, then a missing parent", []input{refused, absent}, []chainhash.Hash{refused.parent}, errors.ErrTxMissingParent},
+	)
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := laneShadowValidator(t, store)
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
+
+			opts := &Options{PrefetchedParents: map[chainhash.Hash]*meta.Data{}}
+			for _, p := range c.prefetched {
+				opts.PrefetchedParents[p] = prefetchedEntry[p]
+			}
+
+			parents := make([]chainhash.Hash, len(c.inputs))
+			vouts := make([]uint32, len(c.inputs))
+
+			for i, in := range c.inputs {
+				parents[i], vouts[i] = in.parent, in.vout
+			}
+
+			tx := parentOutputsChild(t, parents, vouts)
+			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+
+			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			require.ErrorIs(t, err, c.want)
+			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0, "a refusal the verdict outranks is not counted")
+		})
+	}
+
+	// With no verdict the refusal is returned, counted once however many parents lack a position.
+	for _, prefetched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("no verdict, prefetched %t", prefetched), func(t *testing.T) {
+			v := laneShadowValidator(t, store)
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
+
+			opts := &Options{}
+			if prefetched {
+				opts.PrefetchedParents = map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}
+			}
+
+			tx := parentOutputsChild(t, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1})
+			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+
+			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.False(t, errors.Is(err, errors.ErrTxInvalid))
+			require.ErrorContains(t, err, "no valid lane position")
+			require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0)
+		})
+	}
+}
+
 // existingTxMeta reads the position the stored record holds, the one that won, only at shadow; off
 // it makes no second read and the position stays 0.
 func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
@@ -3041,14 +3160,18 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, lane.Pack(6, 1), got.LanePosition, "the fixture stored a position")
 
+	var plain meta.Data
+	require.NoError(t, base.GetMeta(ctx, stored.TxIDChainHash(), &plain))
+
 	cases := []struct {
-		name      string
-		validator func(utxostore.Store) *Validator
-		wantGets  int
-		want      uint64
+		name         string
+		validator    func(utxostore.Store) *Validator
+		wantGets     int
+		wantGetMetas int
+		want         uint64
 	}{
-		{"shadow", func(s utxostore.Store) *Validator { return laneShadowValidator(t, s) }, 1, lane.Pack(6, 1)},
-		{"off", func(s utxostore.Store) *Validator { return parentOutputsValidator(t, s) }, 0, lane.None},
+		{"shadow", func(s utxostore.Store) *Validator { return laneShadowValidator(t, s) }, 1, 0, lane.Pack(6, 1)},
+		{"off", func(s utxostore.Store) *Validator { return parentOutputsValidator(t, s) }, 0, 1, lane.None},
 	}
 
 	for _, c := range cases {
@@ -3058,25 +3181,96 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 			data, err := c.validator(store).existingTxMeta(ctx, stored.TxIDChainHash())
 			require.NoError(t, err)
 			require.Equal(t, c.want, data.LanePosition)
-			require.Equal(t, c.wantGets, store.gets, "the second read happens at shadow only")
+			require.Equal(t, c.wantGets, store.gets, "at shadow the position comes in the one read")
+			require.Equal(t, c.wantGetMetas, store.getMetas, "off reads as GetMeta, as before lane positions")
+
+			// The fields the resubmission answer reads are those GetMeta gives.
+			require.Equal(t, plain.Locked, data.Locked)
+			require.Equal(t, plain.Conflicting, data.Conflicting)
+			require.Equal(t, plain.BlockIDs, data.BlockIDs)
+			require.Equal(t, plain.Fee, data.Fee)
+			require.Equal(t, plain.TxInpoints, data.TxInpoints)
 		})
 	}
 
 	_, err = laneShadowValidator(t, base).existingTxMeta(ctx, &chainhash.Hash{0xff})
 	require.Error(t, err, "a record the store does not hold is an error, not empty metadata")
+
+	// Under strict lane input a record without a position is refused as that, not as a failed read.
+	storeURL, err := url.Parse("sqlitememory:///" + t.Name() + "_unpositioned")
+	require.NoError(t, err)
+
+	strictStore, err := sql.New(ctx, ulogger.NewErrorTestLogger(t), test.CreateBaseTestSettings(t), storeURL)
+	require.NoError(t, err)
+
+	unpositioned := storedParent(t, strictStore, 7, 0, s0)
+
+	strict := laneShadowValidator(t, strictStore)
+	strict.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	_, err = strict.existingTxMeta(ctx, unpositioned.TxIDChainHash())
+	require.ErrorContains(t, err, "has no valid lane position")
+	require.NotContains(t, err.Error(), "failed to get tx meta data")
 }
 
-// countingGetStore counts Get calls.
+// A read that comes back with no record and no error confirms no position: under strict lane input
+// it is refused even when the caller's metadata already carries one, and lenient shadow answers on.
+func TestExistingLanePositionRefusesAnEmptyReadUnderStrict(t *testing.T) {
+	ctx := context.Background()
+	store := &nilGetStore{Store: parentOutputsStore(t)}
+	hash := &chainhash.Hash{0x51}
+
+	for _, strict := range []bool{true, false} {
+		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+			v := laneShadowValidator(t, store)
+			v.logger = ulogger.TestLogger{}
+			v.settings.UtxoStore.SetLaneConversionFinished(strict)
+
+			stale := lane.Pack(2, 7)
+			data := &meta.Data{LanePosition: stale}
+			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+
+			err := v.existingLanePosition(ctx, hash, data)
+			if !strict {
+				require.NoError(t, err)
+				require.Equal(t, stale, data.LanePosition)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.ErrorContains(t, err, "no record")
+			require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0)
+		})
+	}
+}
+
+// nilGetStore answers every Get with no record and no error.
+type nilGetStore struct {
+	utxostore.Store
+}
+
+func (nilGetStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*meta.Data, error) {
+	return nil, nil
+}
+
+// countingGetStore counts Get and GetMeta calls.
 type countingGetStore struct {
 	utxostore.Store
 
-	gets int
+	gets, getMetas int
 }
 
 func (c *countingGetStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
 	c.gets++
 
 	return c.Store.Get(ctx, hash, f...)
+}
+
+func (c *countingGetStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	c.getMetas++
+
+	return c.Store.GetMeta(ctx, hash, data)
 }
 
 // At shadow the txmeta entry carries the lane positions when every one is valid, and is the legacy
@@ -3164,7 +3358,8 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	})
 
 	// Under strict lane input an entry short of any position is not sent at all, and only the full
-	// lane encoding goes out.
+	// lane encoding goes out. An entry this caller cannot carry positions for by design (parents not
+	// read, no record) is skipped without an error; any other is refused with one.
 	strict := laneShadowValidator(t, nil)
 	strict.settings.UtxoStore.SetLaneConversionFinished(true)
 	require.True(t, strict.settings.UtxoStore.LaneStrict())
@@ -3175,16 +3370,28 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		parents []uint64
 		// refused is the reason the refusal is counted under; empty when the entry goes out.
 		refused string
+		// skipped: refused without an error, as a caller that read no parents or made no record.
+		skipped bool
 	}{
-		{"strict, every position valid", lane.Pack(1, 1), good, ""},
-		{"strict, own missing", lane.None, good, lane.StrictReasonOwnMissing},
-		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, lane.StrictReasonParentMissing},
-		{"strict, parents not read", lane.Pack(1, 1), nil, lane.StrictReasonParentMissing},
+		{"strict, every position valid", lane.Pack(1, 1), good, "", false},
+		{"strict, own missing", lane.None, good, lane.StrictReasonOwnMissing, true},
+		{"strict, a parent missing", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.None}, lane.StrictReasonParentMissing, false},
+		{"strict, parents not read", lane.Pack(1, 1), nil, lane.StrictReasonParentsNotRead, true},
+		{"strict, one more position than parents", lane.Pack(1, 1), []uint64{lane.Pack(2, 1), lane.Pack(3, 1), lane.Pack(4, 1)}, lane.StrictReasonParentsNotRead, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, c.refused)
 
 			b, action, err := strict.txMetaPayload(data(c.own), c.parents)
+			if c.skipped {
+				require.NoError(t, err)
+				require.Nil(t, b, "nothing is sent")
+				require.Zero(t, action)
+				require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, c.refused), 0)
+
+				return
+			}
+
 			if c.refused != "" {
 				require.Error(t, err)
 				require.ErrorIs(t, err, errors.ErrProcessing)
@@ -3200,6 +3407,38 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 			require.NotEmpty(t, b)
 		})
 	}
+
+	t.Run("strict, the lane encoding fails", func(t *testing.T) {
+		// Two parents and a single vout word: the inpoints cannot serialize.
+		broken := &meta.Data{LanePosition: lane.Pack(1, 1), TxInpoints: subtree.NewTxInpointsFromPacked(parents, []uint32{0})}
+		before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed)
+
+		_, _, err := strict.txMetaPayload(broken, good)
+		require.ErrorIs(t, err, errors.ErrProcessing)
+		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed), 0, "counted as malformed, not as a parent missing")
+	})
+
+	t.Run("strict, a skipped entry is not published and is no error", func(t *testing.T) {
+		producer := kafka.NewKafkaAsyncProducerMock()
+		strict.txmetaKafkaProducerClient = producer
+
+		hash := tx.TxIDChainHash()
+		require.NoError(t, strict.sendTxMetaToKafka(data(lane.Pack(1, 1)), hash, nil))
+		require.Empty(t, producer.PublishChannel(), "nothing goes on the topic")
+
+		// Subtree validation's block-list path hands every created transaction to PublishTxMeta. With
+		// no txmeta producer nothing would be sent anyway, so nothing is counted.
+		before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead)
+
+		strict.txmetaKafkaProducerClient = nil
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true)
+		require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
+
+		strict.txmetaKafkaProducerClient = producer
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true)
+		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
+		require.Empty(t, producer.PublishChannel())
+	})
 }
 
 // A lane entry goes on the wire with the ADDLane action, in both wire formats.
