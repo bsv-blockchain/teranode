@@ -2606,8 +2606,10 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 
 		// Check persistent (addnode) peers: a ban covers them too. The connection
 		// manager redials a permanent request after its retry delay; the first
-		// redial that connects is refused by outboundPeerConnected, which retires
-		// the request, so a banned addnode peer does not reconnect in a loop.
+		// redial that connects is refused by outboundPeerConnected, which removes
+		// the request. The peer is not redialled when the ban expires or is
+		// lifted: permanent requests come only from config at startup, so a
+		// banned addnode peer stays dropped until the node restarts.
 		found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
 		if found {
 			for found {

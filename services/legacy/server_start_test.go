@@ -71,6 +71,9 @@ func TestServerBanPeer_RecordsAnIPOrSubnetWithoutAConnectedPeer(t *testing.T) {
 
 	require.NoError(t, s.banPeer(t.Context(), "9.9.9.9:8333", until), "an IP:port is accepted as before")
 	require.True(t, s.server.banList.IsBanned("9.9.9.9"))
+	require.Contains(t, s.server.banList.ListBanned(), "9.9.9.9", "an IP:port is stored as its IP")
+	require.NotContains(t, s.server.banList.ListBanned(), "9.9.9.9:8333")
+	require.Contains(t, s.server.banList.ListBanned(), "10.1.0.0/16", "a subnet is stored as given")
 
 	require.Error(t, s.banPeer(t.Context(), "not-an-address", until))
 

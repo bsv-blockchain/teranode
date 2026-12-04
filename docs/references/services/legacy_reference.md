@@ -227,7 +227,7 @@ Removes all entries from the ban list, allowing previously banned addresses to r
 func (s *Server) BanPeer(ctx context.Context, peer *peer_api.BanPeerRequest) (*peer_api.BanPeerResponse, error)
 ```
 
-Bans an IP, an IP:port or a subnet (CIDR) until the given time, whether or not a matching peer is connected. Every connected peer the ban covers (inbound, outbound and addnode) is disconnected, and a reconnecting one is refused until the ban expires or is lifted.
+Bans an IP, an IP:port or a subnet (CIDR) until the given time, whether or not a matching peer is connected. Every connected peer the ban covers (inbound, outbound and addnode) is disconnected, and a reconnecting one is refused until the ban expires or is lifted. A configured addnode peer is the exception: its connection request is dropped, so it is not redialled when the ban expires or is lifted, only after a restart. An IP:port is stored as its IP.
 
 ```go
 func (s *Server) UnbanPeer(ctx context.Context, peer *peer_api.UnbanPeerRequest) (*peer_api.UnbanPeerResponse, error)

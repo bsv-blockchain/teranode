@@ -656,7 +656,8 @@ func (s *Server) UnbanPeer(ctx context.Context, peer *peer_api.UnbanPeerRequest)
 // The ban goes into the ban list the legacy server consults when it admits a peer, whether or not a
 // matching peer is connected right now: bitcoin-sv's setban records a ban for an address it has no
 // peer for. The list publishes an "add" event, and handleBanEvent disconnects the connected peers
-// the ban covers.
+// the ban covers. An IP:port is stored as its IP, so listbanned shows the IP; UnbanPeer lifts it
+// by the IP with or without a port.
 //
 // Parameters:
 //   - ctx: Context for the ban list write
@@ -665,6 +666,10 @@ func (s *Server) UnbanPeer(ctx context.Context, peer *peer_api.UnbanPeerRequest)
 //
 // Returns an error if peerAddr is neither an IP nor a subnet, or the ban list cannot store it.
 func (s *Server) banPeer(ctx context.Context, peerAddr string, until int64) error {
+	if host, _, err := net.SplitHostPort(peerAddr); err == nil {
+		peerAddr = host
+	}
+
 	if err := s.server.banList.Add(ctx, peerAddr, time.Unix(until, 0)); err != nil {
 		s.logger.Warnf("Could not ban legacy peer or subnet %s: %v", peerAddr, err)
 
