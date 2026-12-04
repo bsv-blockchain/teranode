@@ -407,9 +407,11 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		shadow bool
 		strict bool
 	}{
 		{name: "lane positions off"},
+		{name: "shadow, parents without positions", shadow: true},
 		{name: "strict, parents without positions", strict: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -422,6 +424,49 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 			}
 
 			txs := chainedTxs(t, roots, 6)
+
+			if tc.shadow {
+				// The roots were stored without positions; what the block creates gets one.
+				positions := make([]uint64, len(txs))
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
+
+				source := f.store.Store.(interface {
+					SetLanePositionSource(utxo.LanePositionSource)
+				})
+				source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+				t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "lenient shadow keeps the batch path")
+
+				rootHashes := map[chainhash.Hash]bool{}
+				for _, root := range roots {
+					rootHashes[*root.TxIDChainHash()] = true
+				}
+
+				published := publishedTxMeta(t, f, txs)
+
+				for i, tx := range txs {
+					want := txmetacache.WireActionADDLane
+
+					for _, in := range tx.Inputs {
+						if rootHashes[*in.PreviousTxIDChainHash()] {
+							want = txmetacache.WireActionADDOwn
+						}
+					}
+
+					require.Equal(t, want, published[*tx.TxIDChainHash()].action, "tx %d: own position only when a parent has none", i)
+				}
+
+				require.InDelta(t, refusedBefore, strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0, "nothing is refused while lane input is lenient")
+
+				return
+			}
 
 			if tc.strict {
 				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
@@ -459,9 +504,8 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 }
 
 // At shadow and under strict lane input the batch path publishes each created transaction's txmeta
-// in the lane encoding, with every parent's position in TxInpoints order: parents read from the
-// store, created in the same or an earlier list, or stored before the block, and two inputs from
-// one parent. Aerospike keeps one output per record, so a spend of output 1 answers no position.
+// as ADDLane with every parent's position in TxInpoints order, whether the parent was read from the
+// store, created in this or an earlier list, or stored before the block.
 func TestCheckBlockSubtreesBatched_PublishesParentLanePositions(t *testing.T) {
 	for _, backend := range []struct {
 		name  string

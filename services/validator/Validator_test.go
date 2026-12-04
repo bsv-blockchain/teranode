@@ -3565,6 +3565,8 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	})
 
 	t.Run("strict, a skipped entry is not published and is no error", func(t *testing.T) {
+		initPrometheusMetrics()
+
 		producer := kafka.NewKafkaAsyncProducerMock()
 		strict.txmetaKafkaProducerClient = producer
 
@@ -3598,6 +3600,15 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		t.Cleanup(func() { strict.logger = logger })
 		strict.PublishTxMeta(data(lane.None), hash, true, good)
 		require.Contains(t, captured.joined(), "failed to serialize/enqueue txmeta")
+		require.Empty(t, producer.PublishChannel())
+
+		// So is a list with a parent the block-list path found no position for.
+		missingBefore := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+		captured.lines = nil
+
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true, []uint64{good[0], lane.None})
+		require.Contains(t, captured.joined(), "failed to serialize/enqueue txmeta")
+		require.InDelta(t, missingBefore+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0)
 		require.Empty(t, producer.PublishChannel())
 	})
 }
