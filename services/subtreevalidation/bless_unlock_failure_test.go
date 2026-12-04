@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
@@ -563,4 +564,32 @@ func TestProcessTransactionsInLevels_BlockSpendRuleViolationFailsTheLevel(t *tes
 			require.Equal(t, tc.txInvalid, errors.Is(err, errors.ErrTxInvalid))
 		})
 	}
+}
+
+// Under strict lane input a blessed transaction whose position cannot be read fails the subtree,
+// instead of leaving its metadata unset and the subtree accepted.
+func TestBlessMissingTransactions_StrictLaneInputFailsOnAnUnreadablePosition(t *testing.T) {
+	server, _, txs, _ := newUnlockFailureServer(t, true, alwaysFail)
+
+	server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	// The answer carries no position, and the store holds no record to read one from.
+	server.validatorClient = &answeringValidator{Interface: server.validatorClient, answer: &meta.Data{Fee: 1, SizeInBytes: 1}}
+
+	missing := []missingTx{{tx: txs[1], idx: 0}}
+	txMetaSlice := make([]metaSliceItem, len(missing))
+
+	err := server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	require.ErrorContains(t, err, "lane position")
+	require.False(t, txMetaSlice[0].isSet)
+}
+
+type answeringValidator struct {
+	validator.Interface
+	answer *meta.Data
+}
+
+func (a *answeringValidator) ValidateWithOptions(context.Context, *bt.Tx, uint32, *validator.Options) (*meta.Data, error) {
+	return a.answer, nil
 }

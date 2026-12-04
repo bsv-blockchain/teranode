@@ -1,0 +1,109 @@
+name: CI image mirror
+# Copies the Docker Hub images in .github/ci-images.txt to
+# ghcr.io/<owner>/teranode-ci-mirror, which CI test jobs pull instead of Docker Hub
+# (.github/actions/ci-image-mirror). Test jobs used to pull them from Docker Hub through one
+# account, and a burst of merges ran that account out of pulls and failed whole runs. This
+# workflow reads and copies the listed images from Docker Hub through the org account.
+#
+# It runs when the list changes on main, daily so the floating tags (8.1, 16-alpine, latest)
+# follow Docker Hub, and by hand. A PR that starts a new image needs the copy before its tests
+# can pass: run this workflow by hand with the image in the "images" input.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/ci-images.txt
+      - .github/scripts/mirror-ci-images.sh
+      - .github/workflows/ci-image-mirror.yaml
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      images:
+        description: 'More Docker Hub images to copy now, besides the list, space-separated (e.g. postgres:17-alpine)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: ci-image-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Copy CI images to ghcr.io
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          persist-credentials: false
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        with:
+          username: ${{ vars.DOCKER_ORG }}
+          password: ${{ secrets.DOCKER_ORG_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install skopeo
+        run: command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+
+      # skopeo reads both logins from the Docker config the login steps wrote.
+      - name: Copy the images
+        env:
+          DEST: ghcr.io/${{ github.repository_owner }}/teranode-ci-mirror
+          EXTRA_IMAGES: ${{ inputs.images }}
+        # EXTRA_IMAGES is split on spaces on purpose; the script turns off globbing and checks each name.
+        run: |
+          set -f
+          # shellcheck disable=SC2086
+          .github/scripts/mirror-ci-images.sh "$DEST" $EXTRA_IMAGES
+
+  # When a floating tag moves (16-alpine, 8.1, latest), the version it pointed at stays in the
+  # package with no tag. This deletes untagged versions over a week old in every package that holds
+  # an image listed in .github/ci-images.txt, whichever tag left them. A package with no listed
+  # image is not pruned. The action keeps the per-architecture images a tagged image uses.
+  prune:
+    name: Delete untagged copies
+    needs: mirror
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        with:
+          persist-credentials: false
+
+      # Fails on an empty list: given no package, the cleanup action cleans this repository's own.
+      - name: List the mirror's packages
+        id: packages
+        run: |
+          names=$(.github/scripts/mirror-ci-images.sh --packages)
+          echo "$names"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+      - name: Delete untagged versions older than a week
+        if: steps.packages.outputs.names != ''
+        uses: dataaxiom/ghcr-cleanup-action@cd0cdb900b5dbf3a6f2cc869f0dbb0b8211f50c4 # v1.0.16
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ steps.packages.outputs.names }}
+          delete-untagged: true
+          older-than: 7 days

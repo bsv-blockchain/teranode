@@ -371,6 +371,7 @@ func TestGetBoolRenamed(t *testing.T) {
 		{name: "new key under a context only", newValue: "false", inContext: true, want: false},
 		{name: "old key under a context only: still read, with a warning", oldValue: "false", inContext: true, want: false, wantWarning: true},
 		{name: "removed legacy route key: ignored, with a warning", removedValue: "false", want: true},
+		{name: "removed legacy route key under a context only: ignored, with a warning", removedValue: "false", inContext: true, want: true},
 	}
 
 	const altContext = "renamedkeytest"
@@ -383,7 +384,7 @@ func TestGetBoolRenamed(t *testing.T) {
 				// gocore caches a configuration per context, so a context value is set on that context's own copy.
 				contexts = []string{altContext}
 
-				for key, value := range map[string]string{newKey: tt.newValue, oldKey: tt.oldValue} {
+				for key, value := range map[string]string{newKey: tt.newValue, oldKey: tt.oldValue, removedKey: tt.removedValue} {
 					if value != "" {
 						ctxKey := key + "." + altContext
 						gocore.Config(altContext).Set(ctxKey, value)
@@ -418,6 +419,9 @@ func TestGetBoolRenamed(t *testing.T) {
 
 			if tt.removedValue != "" {
 				require.Contains(t, warnings.String(), "WARN: setting "+removedKey+" was removed and is ignored")
+				require.Contains(t, warnings.String(), newKey+" now decides")
+				require.Contains(t, warnings.String(), "it defaults to true, and setting it to false keeps full validation of those blocks")
+				require.Contains(t, warnings.String(), "except one that nets below the checkpoint")
 			} else {
 				require.NotContains(t, warnings.String(), removedKey)
 			}
