@@ -326,12 +326,9 @@ func findIn[T any](s any) (T, bool) {
 	return zero, false
 }
 
-// allValid reports whether positions is a non-empty list of valid lane positions.
+// allValid reports whether every entry of positions is a valid lane position. Its caller has
+// matched the list's length against the parent count, which is never zero.
 func allValid(positions []uint64) bool {
-	if len(positions) == 0 {
-		return false
-	}
-
 	for _, p := range positions {
 		if !lane.Valid(p) {
 			return false

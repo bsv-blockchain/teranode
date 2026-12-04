@@ -886,18 +886,14 @@ func (s *Store) netBelowOwnSpent(ctx context.Context, dbTx pgx.Tx, chunk []*netB
 	}
 
 	// Under strict lane input a coin without its transaction's lane position is a fault, as in
-	// netBelowDeletes; the chunk rolls back whole.
-	if !s.laneStrict() {
+	// netBelowDeletes; the chunk rolls back whole. On a database without the coin column the
+	// chunk's stored transactions were refused already (checkIdentityLanes).
+	if !s.laneStrict() || !s.laneCoinColumn {
 		if _, err := dbTx.Exec(ctx, nettedOwnSpentSQL, leaves, ukeys, txids); err != nil {
 			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] delete list-spent coins of an existing transaction", err)
 		}
 
 		return nil
-	}
-
-	if !s.laneCoinColumn {
-		h, _ := chainhash.NewHash(keys[0].txid)
-		return utxo.NewLaneParentMissingError(h, 0)
 	}
 
 	rows, err := dbTx.Query(ctx, nettedOwnSpentLaneSQL, leaves, ukeys, txids)

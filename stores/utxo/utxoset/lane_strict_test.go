@@ -115,6 +115,12 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		_, _, err := full.SpendAndCreate(ctx, parent, height-1, utxo.WithCreateOnly())
 		require.NoError(t, err)
 
+		// A stored parent without a position whose outputs a child in the list spends, below.
+		own := tests.BuildMultiWorkload(t, 0xfd, 1, 1)
+		ownParent, ownChild := own.Roots[0], own.Txs[0]
+		_, _, err = full.SpendAndCreate(ctx, ownParent, height-1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
 		// Stored unmined while lane input was lenient: its spend took the parent's coin then.
 		child := childOf(t, parent, 0)
 		_, _, err = full.SpendAndCreate(ctx, child, height-1, utxo.WithLanePosition(lane.Pack(5, 62_301)))
@@ -123,7 +129,12 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		full.settings.UtxoStore.SetLaneConversionFinished(true)
 		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
 
-		full.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 62_302), lane.Pack(5, 62_303), lane.Pack(5, 62_304), lane.Pack(5, 62_305), lane.Pack(5, 62_306), lane.Pack(5, 62_307)))
+		listPositions := make([]uint64, 16)
+		for i := range listPositions {
+			listPositions[i] = lane.Pack(5, uint64(62_320+i)) //nolint:gosec // a small test index
+		}
+
+		full.SetLanePositionSource(tests.NewScriptedLanePositions(listPositions...))
 		t.Cleanup(func() { full.SetLanePositionSource(nil) })
 
 		// With the parent in the list too, the child's input is netted against it.
@@ -138,6 +149,31 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 				require.True(t, utxo.IsLaneParentMissing(err), "list of %d, attempt %d: %v", len(list), attempt, err)
 			}
 		}
+
+		// ownChild spends two outputs of ownParent, whose coins hold no position.
+		results, err := full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{ownParent, ownChild}), height, belowCheckpointOptions(height)...)
+		if err == nil {
+			err = results[0].Err
+		}
+
+		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+
+		// A stored child whose parent holds a position is marked mined.
+		positionedParent := tests.BuildMultiWorkload(t, 0xfe, 1, 1).Roots[0]
+		_, _, err = full.SpendAndCreate(ctx, positionedParent, height-1, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(5, 62_310)))
+		require.NoError(t, err)
+
+		full.settings.UtxoStore.SetLaneConversionFinished(false)
+
+		storedChild := childOf(t, positionedParent, 0)
+		_, _, err = full.SpendAndCreate(ctx, storedChild, height-1, utxo.WithLanePosition(lane.Pack(5, 62_311)))
+		require.NoError(t, err)
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+
+		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{storedChild}), height, belowCheckpointOptions(height)...)
+		require.NoError(t, err)
+		require.NoError(t, results[0].Err)
 	})
 
 	t.Run("no lane column on the coin rows", func(t *testing.T) {
@@ -153,5 +189,25 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 		_, _, err = s.SpendAndCreate(ctx, childOf(t, parent, 0), 901, utxo.WithLanePosition(lane.Pack(5, 62_001)))
 		require.True(t, utxo.IsLaneParentMissing(err), "a coin row that cannot say is refused: %v", err)
+
+		// The netted list refuses too: a transaction it spends for, and one stored before it.
+		s.settings.UtxoStore.SetLaneConversionFinished(false)
+
+		stored := childOf(t, parent, 1)
+		_, _, err = s.SpendAndCreate(ctx, stored, 900, utxo.WithLanePosition(lane.Pack(5, 62_002)))
+		require.NoError(t, err)
+
+		s.settings.UtxoStore.SetLaneConversionFinished(true)
+		s.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(5, 62_003), lane.Pack(5, 62_004)))
+		t.Cleanup(func() { s.SetLanePositionSource(nil) })
+
+		for _, tx := range []*bt.Tx{childOf(t, parent, 0), stored} {
+			results, err := s.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{tx}), 901, belowCheckpointOptions(901)...)
+			if err == nil {
+				err = results[0].Err
+			}
+
+			require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+		}
 	})
 }

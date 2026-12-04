@@ -1276,6 +1276,8 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)))
 		// A caller's copy that leaves a parent out is no proof the parents were checked.
 		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)), utxostore.WithParentLanePositions([]uint64{positioned}))
+		// Nor is one with an entry that is not a valid position.
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)), utxostore.WithParentLanePositions([]uint64{positioned, lane.None}))
 		requireNotStored(t, db, child)
 		requireUnspent(t, db, root1, 0)
 		requireUnspent(t, db, root0, 1)
@@ -1296,6 +1298,22 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		}
 
 		requireNotStored(t, db, child)
+		requireUnspent(t, db, root0, 0)
+	})
+
+	t.Run("a list whose refused transaction has a child in it", func(t *testing.T) {
+		child := multiSpend(t, 8, []*bt.Tx{root0}, []uint32{0}, 1)
+		grandchild := multiSpend(t, 9, []*bt.Tx{child}, []uint32{0}, 1)
+
+		results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{child, grandchild}, 901)
+		if err == nil {
+			require.Len(t, results, 2)
+			require.NotEqual(t, utxostore.MultiTxCreated, results[1].Status)
+			err = results[0].Err
+		}
+
+		requireLaneRefusal(t, err)
+		requireNotStored(t, db, child, grandchild)
 		requireUnspent(t, db, root0, 0)
 	})
 
@@ -1325,6 +1343,11 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		require.NoError(t, err)
 		require.Len(t, spends, 1)
 		require.Equal(t, positioned, spends[0].ParentLanePosition)
+
+		// A caller that brings the parent's valid position is let through too.
+		withCopy := multiSpend(t, 10, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, withCopy, 901, utxostore.WithLanePosition(lane.Pack(5, 61_005)), utxostore.WithParentLanePositions([]uint64{positioned}))
+		require.NoError(t, err)
 	})
 
 	// Last: it leaves root0's output 0 spent.
