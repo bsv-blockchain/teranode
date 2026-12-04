@@ -2887,16 +2887,15 @@ type queuedRequest struct {
 }
 
 // startQueueListener is a server whose Init, with blockassembly_storedPrefixTemplate on, made the
-// store queue and started its listener, with one storage worker and the given queue limit. At 0 MB
-// one request is admitted at a time (a request larger than the limit is admitted when nothing is
-// held), so Held is at most one request's bytes.
-func startQueueListener(t *testing.T, maxMB int) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
+// store queue and started its listener. The queue limit is 0 MB: one request is admitted at a time
+// (a request larger than the limit is admitted when nothing is held), so Held is at most one
+// request's bytes.
+func startQueueListener(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
 	t.Helper()
 
 	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = true
-		s.BlockAssembly.StoreQueueMaxMB = maxMB
-		s.BlockAssembly.SubtreeStorageWorkers = 1
+		s.BlockAssembly.StoreQueueMaxMB = 0
 	})
 	require.NotNil(t, server.storeQueue, "Init makes the queue when the flag is on")
 
@@ -2936,7 +2935,7 @@ func pushChain(t *testing.T, q *subtreeprocessor.StoreQueue, seed int, skip bool
 }
 
 func TestStoreQueueListener_HeldBytesStayUnderTheLimitAcrossGenerationsDuringAnOutage(t *testing.T) {
-	server, q, _ := startQueueListener(t, 0)
+	server, q, _ := startQueueListener(t)
 
 	fault := blobfault.New(server.subtreeStore)
 	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: blobfault.Always})
@@ -3003,7 +3002,7 @@ func TestStoreQueueListener_HeldBytesStayUnderTheLimitAcrossGenerationsDuringAnO
 }
 
 func TestStoreQueueListener_ABlockedWriteKeepsItsBytesUntilItReturns(t *testing.T) {
-	server, q, _ := startQueueListener(t, 0)
+	server, q, _ := startQueueListener(t)
 
 	fault := blobfault.New(server.subtreeStore)
 	release := make(chan struct{})
@@ -3043,70 +3042,126 @@ func TestStoreQueueListener_ABlockedWriteKeepsItsBytesUntilItReturns(t *testing.
 	require.Eventually(t, func() bool { return q.Held() == 0 }, 5*time.Second, 10*time.Millisecond)
 }
 
-// The in-order sender waits for each sequence number, so a request cancelled before pickup, by the
-// queue at its byte limit or by a worker taking it, must not leave a gap for the one after it.
-func TestStoreQueueListener_ACancelledRequestLeavesNoGapInTheNotifications(t *testing.T) {
-	for name, maxMB := range map[string]int{
-		"dropped at the byte limit":     0,
-		"cancelled when a worker takes": 1024,
-	} {
-		t.Run(name, func(t *testing.T) {
-			server, q, p := startQueueListener(t, maxMB)
+// The in-order sender waits for each sequence number. A request the queue drops before pickup has
+// none, so the requests after it are still announced.
+func TestStoreQueueListener_ADroppedRequestLeavesNoGapInTheNotifications(t *testing.T) {
+	server, q, p := startQueueListener(t)
 
-			fault := blobfault.New(server.subtreeStore)
-			release := make(chan struct{})
-			entered := make(chan struct{}, 1)
-			fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
-			server.subtreeStore = fault
-			t.Cleanup(func() {
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-			})
-
-			blocker := pushChain(t, q, 2, false)
-			<-entered // the only worker is writing it
-
-			// at the limit the stale requests are dropped on the next push, otherwise a worker cancels them
-			stale1, stale2 := pushChain(t, q, 3, false), pushChain(t, q, 4, false)
-			q.Stale(stale1.subtree, stale2.subtree)
-
-			kept := pushChain(t, q, 5, false)
-
-			fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{})
+	fault := blobfault.New(server.subtreeStore)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
+	server.subtreeStore = fault
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
 			close(release)
+		}
+	})
 
-			require.True(t, awaitResult(t, blocker.result).OK())
-			require.True(t, awaitResult(t, kept.result).OK())
-			require.True(t, awaitResult(t, stale1.result).Cancelled)
-			require.True(t, awaitResult(t, stale2.result).Cancelled)
+	blocker := pushChain(t, q, 2, false)
+	<-entered
 
-			announced := map[chainhash.Hash]bool{}
+	dropped1, dropped2 := pushChain(t, q, 3, false), pushChain(t, q, 4, false)
+	q.Stale(dropped1.subtree, dropped2.subtree)
 
-			for range 2 {
-				select {
-				case h := <-p.announced:
-					announced[h] = true
-				case <-time.After(5 * time.Second):
-					t.Fatal("a subtree after a cancelled request was never announced: the sender waits for a number nobody has")
-				}
-			}
+	kept := pushChain(t, q, 5, false) // at the limit with stale requests queued: they are dropped
 
-			require.True(t, announced[*blocker.subtree.RootHash()])
-			require.True(t, announced[*kept.subtree.RootHash()])
-			require.False(t, announced[*stale1.subtree.RootHash()], "a cancelled request is not announced")
-			require.False(t, announced[*stale2.subtree.RootHash()], "a cancelled request is not announced")
-			require.Zero(t, fault.SetCalls(stale1.subtree.RootHash()[:], fileformat.FileTypeSubtree), "and its subtree is never written")
-			require.Zero(t, fault.SetCalls(stale2.subtree.RootHash()[:], fileformat.FileTypeSubtree), "and its subtree is never written")
-			require.Eventually(t, func() bool { return q.Held() == 0 }, 5*time.Second, 10*time.Millisecond)
-		})
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{})
+	close(release)
+
+	require.True(t, awaitResult(t, blocker.result).OK())
+	require.True(t, awaitResult(t, kept.result).OK())
+	require.True(t, awaitResult(t, dropped1.result).Cancelled)
+	require.True(t, awaitResult(t, dropped2.result).Cancelled)
+
+	announced := map[chainhash.Hash]bool{}
+
+	for range 2 {
+		select {
+		case h := <-p.announced:
+			announced[h] = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("a subtree after a dropped request was never announced: the sender waits for a number nobody has")
+		}
 	}
+
+	require.True(t, announced[*blocker.subtree.RootHash()])
+	require.True(t, announced[*kept.subtree.RootHash()])
+}
+
+// With room in the queue nothing is dropped at the limit, so a stale request is still queued when
+// a worker comes to it: the worker cancels it, never writes it, and the in-order sender announces the
+// request after it.
+func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounced(t *testing.T) {
+	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
+		s.BlockAssembly.StoredPrefixTemplate = true
+		s.BlockAssembly.StoreQueueMaxMB = 1024
+		s.BlockAssembly.SubtreeStorageWorkers = 1
+	})
+	q := server.storeQueue
+	require.NotNil(t, q)
+
+	p := &storePipeline{announced: make(chan chainhash.Hash, 64)}
+	client := &blockchain.Mock{}
+	client.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+	client.On("SendNotification", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			n, _ := args.Get(1).(*blockchain.Notification)
+			p.announced <- chainhash.Hash(n.Hash)
+		}).
+		Return(nil)
+	server.blockchainClient = client
+	setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
+	setForTest(t, &metaBuildBackoff, time.Millisecond)
+
+	fault := blobfault.New(server.subtreeStore)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
+	server.subtreeStore = fault
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	first := pushChain(t, q, 2, false)
+	<-entered // the only worker is writing it
+
+	stale, last := pushChain(t, q, 3, false), pushChain(t, q, 4, false)
+	q.Stale(stale.subtree)
+
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{})
+	close(release)
+
+	require.True(t, awaitResult(t, first.result).OK())
+	require.True(t, awaitResult(t, last.result).OK())
+	require.True(t, awaitResult(t, stale.result).Cancelled)
+
+	announced := map[chainhash.Hash]bool{}
+
+	for range 2 {
+		select {
+		case h := <-p.announced:
+			announced[h] = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("a subtree after a cancelled request was never announced")
+		}
+	}
+
+	require.True(t, announced[*first.subtree.RootHash()])
+	require.True(t, announced[*last.subtree.RootHash()])
+	require.False(t, announced[*stale.subtree.RootHash()], "a cancelled request is not announced")
+	require.Zero(t, fault.SetCalls(stale.subtree.RootHash()[:], fileformat.FileTypeSubtree), "and its subtree is never written")
+	require.Eventually(t, func() bool { return q.Held() == 0 }, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestStoreQueueListener_AnAnnounceOnlyRequestAnnouncesWithoutStoring(t *testing.T) {
-	server, q, p := startQueueListener(t, 0)
+	server, q, p := startQueueListener(t)
 
 	fault := blobfault.New(server.subtreeStore)
 	server.subtreeStore = fault
@@ -3158,7 +3213,7 @@ func TestStoreQueueListener_ASilentRequestIsAnnouncedOnceWhenItSettlesAfterTheRe
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			server, q, p := startQueueListener(t, 0)
+			server, q, p := startQueueListener(t)
 
 			fault := blobfault.New(server.subtreeStore)
 			server.subtreeStore = fault
