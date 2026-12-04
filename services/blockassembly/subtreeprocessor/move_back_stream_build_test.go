@@ -164,9 +164,9 @@ func TestMoveBackBulkBuild_ReadsThePendingNodesInPlace(t *testing.T) {
 	require.Greater(t, held, inPlace+list*7/10, "a transaction already pending holds its children, which needs the whole list; none pending reads in place (%d against %d bytes)", inPlace, held)
 }
 
-// A failed build installs nothing, so the caller's restore puts back the subtrees it started from, and
-// retires what the build allocated so the mapped files are closed.
-func TestStreamBuildSubtrees_FailureInstallsNothingAndRetiresWhatItBuilt(t *testing.T) {
+// A build whose context is already cancelled leaves the open subtree untouched and retires what it
+// allocated; after a partial build the caller restores its previous subtrees.
+func TestStreamBuildSubtrees_ACancelledBuildLeavesTheOpenSubtreeAndRetiresWhatItBuilt(t *testing.T) {
 	const size = 64
 
 	stp, cleanup := newAddNodesBenchProcessor(t, size, WithMmapDir(t.TempDir()))
