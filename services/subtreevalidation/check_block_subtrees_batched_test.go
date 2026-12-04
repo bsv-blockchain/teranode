@@ -136,6 +136,8 @@ type fixtureWraps struct {
 	store func(t *testing.T) utxo.Store
 	// logger is every service's logger in place of a TestLogger.
 	logger ulogger.Logger
+	// settings adjusts the settings before any service is built.
+	settings func(*settings.Settings)
 }
 
 // newBatchedFixtureWithParams is newBatchedFixture with the regtest chain params adjusted by
@@ -156,6 +158,10 @@ func newBatchedFixtureWithParams(t *testing.T, state blockchain.FSMStateType, ad
 	adjust(&params)
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.Disabled = true
+
+	if wraps.settings != nil {
+		wraps.settings(tSettings)
+	}
 
 	var base utxo.Store
 
@@ -523,7 +529,11 @@ func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T
 func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t *testing.T) {
 	logger := &errorCaptureLogger{Logger: ulogger.TestLogger{}}
 	f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS,
-		func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{logger: logger})
+		func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{
+			logger: logger,
+			// No txmeta batcher: each entry is on the topic before PublishTxMeta returns.
+			settings: func(s *settings.Settings) { s.Validator.TxMetaKafkaBatchSize = 0 },
+		})
 
 	positions := make([]uint64, 64)
 	for i := range positions {
@@ -592,16 +602,14 @@ func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t 
 		}
 	}
 
-	published := publishedTxMeta(t, f, others)
+	published := map[chainhash.Hash]txmetaEntry{}
+	for len(f.txmeta.PublishChannel()) > 0 {
+		decodeTxMetaMessage(t, (<-f.txmeta.PublishChannel()).Value, published)
+	}
 
-	// Then everything else that reaches the topic before it has been quiet for a second.
-	for quiet := false; !quiet; {
-		select {
-		case msg := <-f.txmeta.PublishChannel():
-			decodeTxMetaMessage(t, msg.Value, published)
-		case <-time.After(time.Second):
-			quiet = true
-		}
+	for _, other := range others {
+		_, ok := published[*other.TxIDChainHash()]
+		require.True(t, ok, "an entry with every parent position is published")
 	}
 
 	for _, child := range children {
