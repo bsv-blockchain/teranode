@@ -1554,7 +1554,8 @@ func (stp *SubtreeProcessor) incompleteSubtreeMiningData(ctx context.Context) (d
 	}
 
 	if !stp.storeIncompleteSnapshot(ctx, data.Subtrees[0], stp.currentTxMap) {
-		return nil, true
+		// a failed or retrying write is no cancellation: the caller stops the processor on one
+		return nil, ctx.Err() != nil
 	}
 
 	stp.resetAnnouncementTicker()
