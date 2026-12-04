@@ -22,7 +22,6 @@ package blockassembly
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -83,8 +82,10 @@ func TestReorgScale(t *testing.T) {
 	report := storeScaleReport{Subtrees: subtrees, SubtreeSize: leaves, GOMAXPROCS: runtime.GOMAXPROCS(0)}
 
 	record := func(name string, path storeStagePath) {
-		dir := filepath.Join(base, name)
-		require.NoError(t, os.MkdirAll(dir, 0o755))
+		// a directory of its own, so the RemoveAll below removes only what this run wrote
+		require.NoError(t, os.MkdirAll(base, 0o755))
+		dir, err := os.MkdirTemp(base, name+"-")
+		require.NoError(t, err)
 
 		seconds := fx.runner(t, path)(dir).Seconds()
 		require.NoError(t, os.RemoveAll(dir))
