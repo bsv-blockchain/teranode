@@ -3037,6 +3037,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
 	noPosition := storedParent(t, base, 21, 120, s0, s0)
 	withPosition := storedParent(t, base, 22, 120, s0)
+	noPositionToo := storedParent(t, base, 23, 120, s0)
 
 	store := &countingParentStore{Store: base}
 	store.override = func(answers []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
@@ -3057,6 +3058,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 	refused := input{*noPosition.TxIDChainHash(), 0}
 	invalid := input{*withPosition.TxIDChainHash(), 5}
 	absent := input{chainhash.Hash{0xde, 0xad}, 0}
+	secondRefused := input{*noPositionToo.TxIDChainHash(), 0}
 
 	prefetchedEntry := map[chainhash.Hash]*meta.Data{
 		refused.parent: {Tx: noPosition, BlockHeights: []uint32{120}},
@@ -3134,6 +3136,8 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 		{"store answers", nil, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1}},
 		{"one parent prefetched", map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}, []chainhash.Hash{refused.parent, *withPosition.TxIDChainHash(), refused.parent}, []uint32{0, 0, 1}},
 		{"every parent prefetched", map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent]}, []chainhash.Hash{refused.parent, refused.parent}, []uint32{0, 1}},
+		{"two prefetched parents without positions", map[chainhash.Hash]*meta.Data{refused.parent: prefetchedEntry[refused.parent], secondRefused.parent: {Tx: noPositionToo, BlockHeights: []uint32{120}}}, []chainhash.Hash{refused.parent, secondRefused.parent}, []uint32{0, 0}},
+		{"two parents without positions, store answers", nil, []chainhash.Hash{refused.parent, secondRefused.parent}, []uint32{0, 0}},
 	} {
 		t.Run("no verdict, "+c.name, func(t *testing.T) {
 			v := laneShadowValidator(t, store)
@@ -3147,6 +3151,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.False(t, errors.Is(err, errors.ErrTxInvalid))
 			require.ErrorContains(t, err, "no valid lane position")
+			require.ErrorContains(t, err, refused.parent.String(), "the first parent without a position is the one named")
 			require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0)
 		})
 	}
@@ -3550,6 +3555,16 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		strict.txmetaKafkaProducerClient = producer
 		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true)
 		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
+		require.Empty(t, producer.PublishChannel())
+
+		// A created record without its own position is a fault there, logged, not a skip.
+		captured := &capturingLogger{}
+		logger := strict.logger
+		strict.logger = captured
+
+		t.Cleanup(func() { strict.logger = logger })
+		strict.PublishTxMeta(data(lane.None), hash, true)
+		require.Contains(t, captured.joined(), "failed to serialize/enqueue txmeta")
 		require.Empty(t, producer.PublishChannel())
 	})
 }

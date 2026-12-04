@@ -1844,13 +1844,18 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoWalksTheWholeBatch(t *test
 
 			hashes := []chainhash.Hash{plainHash, firstHash, badHash, secondHash}
 			out := make([]CachedMeta, len(hashes))
-			found := make([]bool, len(hashes))
+			// Reused slices: a refused entry must read as not found whatever the slot held.
+			found := []bool{true, true, true, true}
+			hitsBefore := c.metrics.hits.Load()
 
 			ownMissing := lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonOwnMissing)
 			malformed := lane.StrictRefusals("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed)
 
 			hits, err := c.GetMetaCachedInto(ctx, hashes, nil, out, found)
 			require.ErrorContains(t, err, "refused 2 of 4 present entries")
+			require.ErrorContains(t, err, plainHash.String(), "the error carries the first refusal")
+			require.NotContains(t, err.Error(), "does not decode", "not the last one")
+			require.Equal(t, hitsBefore, c.metrics.hits.Load(), "a refused batch counts no hits: its retry reads them")
 			require.Equal(t, 2, hits)
 			require.Equal(t, []bool{false, true, false, true}, found)
 			require.Equal(t, second.LanePosition, out[3].LanePosition, "an entry after a bad one is still read")
