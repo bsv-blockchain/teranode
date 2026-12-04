@@ -14,10 +14,9 @@ import (
 // of different nodes concurrently. Each handler decodes its records in the goroutine that read them
 // off the wire, with no per-record channel, and passes every full chunk to submit there. submit blocks
 // while the worker's chunk group is full, so a slow delete batch slows the wire read rather than
-// letting records pile up. A handler checks ctx before each submit and submits nothing once it is
-// done, because the worker has stopped waiting for the query. A submit begun before that, including
-// one waiting for a slot in the chunk group, still hands its chunk over, as the record stream's
-// processor could.
+// letting records pile up. A handler checks ctx before each submit and, once it is done, returns its
+// error, which aborts the query. The check is not atomic with the submit, so a chunk can still be
+// handed over just after the cancellation, as the record stream's processor could.
 type rawRecordHandlerSet struct {
 	ctx       context.Context
 	namespace string
