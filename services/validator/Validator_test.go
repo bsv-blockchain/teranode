@@ -3224,8 +3224,11 @@ func TestExistingTxMetaReadsTheStoredLanePosition(t *testing.T) {
 				bound = 5 * time.Second
 			}
 
+			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+
 			_, err := v.existingTxMeta(ctx, stored.TxIDChainHash())
 			require.Error(t, err)
+			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0, "a failed read is an error, not a refusal")
 			require.LessOrEqual(t, stalling.window, bound)
 			require.Greater(t, stalling.window, bound/2)
 
