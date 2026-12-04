@@ -521,6 +521,21 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 		require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "a record without a position is counted though the rows failed")
 	}
 
+	// A read of more chunks than there are slots reads every chunk when none fails.
+	var read atomic.Int32
+
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{calls: &read}}
+	ctx = bv.withQuickLanePositions(context.Background())
+	nineChunks := make([]*chainhash.Hash, (quickLaneReadConcurrency+1)*quickLaneReadChunk)
+
+	for i := range nineChunks {
+		nineChunks[i] = &chainhash.Hash{byte(i), byte(i >> 8)}
+	}
+
+	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, nineChunks)
+	require.False(t, quickLanePositionsFrom(ctx).hasFailed())
+	require.Equal(t, int32(quickLaneReadConcurrency+1), read.Load())
+
 	// A read that stalls ends at quickLaneReadTimeout, 30 s by default, and the attempt stores
 	// nothing.
 	timeout := quickLaneReadTimeout
@@ -637,6 +652,31 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	require.True(t, quickLanePositionsFrom(ctx).hasFailed())
 	close(release)
 	require.LessOrEqual(t, calls.Load(), int32(quickLaneReadConcurrency), "the reads stop once one has failed")
+
+	// The reads that take the failed read's slot never reach the store, though no collector receives
+	// the failure. The other reads hold, so a ninth store call could only come from that slot.
+	var direct atomic.Int32
+
+	release = make(chan struct{})
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: firstFailsStore{calls: &direct, release: release}}
+	dispatched := make(chan struct{})
+
+	go func() {
+		bv.dispatchLaneReads(context.Background(), hashes, false, make(chan laneChunkRead, 40))
+		close(dispatched)
+	}()
+
+	select {
+	case <-dispatched:
+	case <-time.After(time.Second):
+		require.Fail(t, "the dispatch did not stop at the failure")
+	}
+
+	// Each slot still taken is then a read held in the store, so no worker is left to check the flag.
+	slots := bv.quickLaneReadSlots()
+	require.Eventually(t, func() bool { return len(slots) == int(direct.Load())-1 }, time.Second, time.Millisecond)
+	require.LessOrEqual(t, direct.Load(), int32(quickLaneReadConcurrency), "no read after the failure")
+	close(release)
 
 	// Reads already started may still land on the first store; a later batch reaches none.
 	var later atomic.Int32

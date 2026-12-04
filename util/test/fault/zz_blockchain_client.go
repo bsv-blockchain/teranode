@@ -184,6 +184,19 @@ func (w *BlockchainClient) CompleteBlobDeletions(p0 context.Context, p1 []int64,
 	return r0, r1, r2
 }
 
+func (w *BlockchainClient) ExtendBlobDeletion(p0 context.Context, p1 []byte, p2 string, p3 storetypes.BlobStoreType, p4 uint32) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "ExtendBlobDeletion", true, p1, p2, p3, p4)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.ExtendBlobDeletion(p0, p1, p2, p3, p4)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *BlockchainClient) FindBlocksContainingSubtree(p0 context.Context, p1 *chainhash.Hash, p2 uint32) (r0 []*model.Block, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "FindBlocksContainingSubtree", true, p1, p2)
 	if err := c.before(); err != nil {
@@ -787,6 +800,19 @@ func (w *BlockchainClient) LaneCapGrants(p0 context.Context, p1 uint32) (r0 []la
 	}
 
 	r0, r1 = w.inner.LaneCapGrants(p0, p1)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *BlockchainClient) LaneConversionFinished(p0 context.Context) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneConversionFinished", true)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneConversionFinished(p0)
 	r1 = c.after(r1)
 
 	return r0, r1
