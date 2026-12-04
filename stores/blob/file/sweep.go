@@ -15,9 +15,10 @@ import (
 // staleTempAge is how old a leftover temp file must be before the sweep at store open removes
 // it. Several processes can share one store directory (the k8s operator mounts one volume into
 // every service pod), so a temp younger than this may be another process's live write. Most
-// writes finish in seconds; a streamed body's file changes each time 1 MiB is written out, so
-// only a peer sending under about 290 bytes a second leaves a live temp untouched this long, and
-// removing it fails that write's publish rather than publishing a wrong file.
+// writes finish in seconds, and a streamed body's file changes each time 1 MiB is written out.
+// A live write can still leave its temp untouched this long, if its source or disk stalls or a
+// peer sends under about 290 bytes a second. Removing that temp fails the write's publish; it
+// never publishes a wrong file.
 const staleTempAge = time.Hour
 
 // tempFileName matches the names createTempSibling gives in-progress writes:

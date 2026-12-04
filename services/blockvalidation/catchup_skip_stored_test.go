@@ -563,6 +563,25 @@ func TestSubtreeDataWrite_BlockStoredDuringFetch(t *testing.T) {
 			},
 		},
 		{
+			name: "catch-up worker, block not stored",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				workQueue := make(chan workItem, 1)
+				resultQueue := make(chan resultItem, 1)
+				workQueue <- workItem{block: block, index: 0}
+				close(workQueue)
+
+				require.NoError(t, server.blockWorker(context.Background(), 0, workQueue, resultQueue, "peer", baseURL, block))
+
+				result := <-resultQueue
+				require.NoError(t, result.err)
+				require.NotEmpty(t, result.freshlyWritten)
+			},
+			written: true,
+		},
+		{
 			name: "catch-up, the stored check fails",
 			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
 				m.On("GetBlockExists", mock.Anything, hash).Return(false, errors.NewServiceError("blockchain service unavailable"))
