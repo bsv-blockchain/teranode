@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -535,12 +536,47 @@ type blockingRegistryClient struct {
 	blockchain.PeerRegistryClientI
 	enteredRegister chan string
 	releaseRegister chan struct{}
+	// failAfterApply names a peer whose RegisterPeer is applied but then
+	// reported as failed, as a client deadline can after the server applied it.
+	failAfterApply string
+}
+
+type stopBudgetCompensationRegistry struct {
+	blockchain.PeerRegistryClientI
+	batcher     *peerRegistryBatcher
+	retried     chan struct{}
+	removeCalls int
+}
+
+func (c *stopBudgetCompensationRegistry) RegisterPeer(ctx context.Context, info *blockchain.PeerInfo) error {
+	if err := c.PeerRegistryClientI.RegisterPeer(ctx, info); err != nil {
+		return err
+	}
+	c.batcher.forget(info.ID)
+	return nil
+}
+
+func (c *stopBudgetCompensationRegistry) RemovePeer(ctx context.Context, peerID string) error {
+	c.removeCalls++
+	if c.removeCalls == 1 {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	err := c.PeerRegistryClientI.RemovePeer(ctx, peerID)
+	close(c.retried)
+	return err
 }
 
 func (c *blockingRegistryClient) RegisterPeer(ctx context.Context, info *blockchain.PeerInfo) error {
 	c.enteredRegister <- info.ID
 	<-c.releaseRegister
-	return c.PeerRegistryClientI.RegisterPeer(ctx, info)
+	if err := c.PeerRegistryClientI.RegisterPeer(ctx, info); err != nil {
+		return err
+	}
+	if info.ID == c.failAfterApply {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // TestPeerRegistryBatcher_ForgetDuringFlushDoesNotStickAssertState reproduces
@@ -978,6 +1014,32 @@ func TestPeerRegistryBatcher_StopHonorsBudget(t *testing.T) {
 	blocking.releaseRegister <- struct{}{}
 }
 
+func TestPeerRegistryBatcher_FinalFlushCompensationHonorsStopBudget(t *testing.T) {
+	reg := blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+	client := &stopBudgetCompensationRegistry{
+		PeerRegistryClientI: blockchain.NewLocalPeerRegistryClient(reg),
+		retried:             make(chan struct{}),
+	}
+	b := newPeerRegistryBatcher(context.Background(), ulogger.TestLogger{}, client, time.Hour)
+	client.batcher = b
+	peerID := mustNewPeerID(t).String()
+	b.enqueueRegister(peerID, "", peerHeightClaim{}, nil, "", false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	b.stop(ctx)
+	require.Less(t, time.Since(start), 500*time.Millisecond, "final compensation must not extend the stop budget")
+
+	select {
+	case <-client.retried:
+	case <-time.After(time.Second):
+		t.Fatal("failed stop-budget compensation must retry asynchronously")
+	}
+	_, exists := reg.Get(peerID)
+	require.False(t, exists, "compensation retry must remove the raced registration")
+}
+
 // TestPeerRegistryBatcher_AssertStateCountBounded verifies the assert-state
 // map cannot grow beyond registryBatcherMaxPending under a flood of distinct
 // (spoofable) peer IDs: fresh entries at the cap reject new recordings, stale
@@ -1112,4 +1174,268 @@ func TestUpdatePeerLastMessageTime_BatchedPathSkipsSelfOriginator(t *testing.T) 
 	require.True(t, ok, "sender must be registered")
 	_, ok = reg.Get(self.String())
 	require.False(t, ok, "own peer ID must not be registered from self-gossip")
+}
+
+// TestPeerRegistryBatcher_TimeoutRequeuesRemainder guards the flush-budget
+// path: when the cycle's ctx expires partway through, the updates not yet
+// pushed were already swapped out of b.pending and used to be dropped on
+// return. They must be requeued so the next cycle delivers them.
+func TestPeerRegistryBatcher_TimeoutRequeuesRemainder(t *testing.T) {
+	t.Run("budget spent before the cycle starts", func(t *testing.T) {
+		b, _, reg := newBatcherWithCountingRegistry()
+
+		peers := make([]string, 5)
+		for i := range peers {
+			peers[i] = mustNewPeerID(t).String()
+			b.enqueueRegister(peers[i], "client/1.0", peerHeightClaim{Height: uint32(i + 1), AdvertisedHeight: uint32(i + 1)}, nil, "", true)
+		}
+
+		expired, cancel := context.WithCancel(context.Background())
+		cancel()
+		b.flushOnce(expired)
+
+		for _, pid := range peers {
+			_, ok := reg.Get(pid)
+			require.False(t, ok, "nothing can be flushed under an expired budget")
+		}
+		b.mu.Lock()
+		require.Len(t, b.pending, len(peers), "every unflushed update must be requeued, not dropped")
+		b.mu.Unlock()
+
+		b.flushOnce(context.Background())
+		for i, pid := range peers {
+			got, ok := reg.Get(pid)
+			require.True(t, ok, "requeued update must land on the next cycle")
+			require.Equal(t, uint32(i+1), got.Height, "requeued registration data must survive intact")
+			require.True(t, got.IsConnected, "requeued connected intent must survive intact")
+		}
+	})
+
+	t.Run("budget spent mid-cycle", func(t *testing.T) {
+		reg := blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+		flushCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		expiring := &cancelOnFirstRegisterClient{
+			PeerRegistryClientI: blockchain.NewLocalPeerRegistryClient(reg),
+			cancel:              cancel,
+		}
+		capture := &captureLogger{}
+		b := newPeerRegistryBatcher(context.Background(), capture, expiring, time.Hour)
+
+		peers := make([]string, 5)
+		for i := range peers {
+			peers[i] = mustNewPeerID(t).String()
+			b.enqueueRegister(peers[i], "client/1.0", peerHeightClaim{Height: uint32(i + 1), AdvertisedHeight: uint32(i + 1)}, nil, "", false)
+			b.enqueueBytesReceived(peers[i], 100)
+		}
+
+		// The first RegisterPeer cancels the flush ctx: that peer's follow-up
+		// RPCs fail and are requeued individually, every later peer is
+		// requeued wholesale by the timeout path.
+		b.flushOnce(flushCtx)
+		require.Contains(t, strings.Join(capture.warns, "\n"), "4 of 5 peers unflushed, 4 requeued",
+			"the cut-short line must count the unflushed remainder, not report delivered peers as lost")
+
+		b.flushOnce(context.Background())
+		for i, pid := range peers {
+			got, ok := reg.Get(pid)
+			require.True(t, ok, "peer %d must be registered after the retry cycle", i)
+			require.Equal(t, uint32(i+1), got.Height)
+			require.Equal(t, uint64(100), got.BytesReceived, "accumulated bytes must survive the cut-short cycle")
+		}
+	})
+
+	t.Run("final stop flush reports the remainder as dropped", func(t *testing.T) {
+		reg := blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+		capture := &captureLogger{}
+		b := newPeerRegistryBatcher(context.Background(), capture, blockchain.NewLocalPeerRegistryClient(reg), time.Hour)
+		for range 3 {
+			b.enqueueRegister(mustNewPeerID(t).String(), "client/1.0", peerHeightClaim{Height: 1, AdvertisedHeight: 1}, nil, "", false)
+		}
+
+		expired, cancel := context.WithCancel(context.Background())
+		cancel()
+		b.stop(expired)
+
+		warns := strings.Join(capture.warns, "\n")
+		require.Contains(t, warns, "3 of 3 peers unflushed, dropped at shutdown", "nothing flushes after stop")
+		require.NotContains(t, warns, "requeued")
+	})
+
+	t.Run("newer observation wins over the requeued snapshot", func(t *testing.T) {
+		b, _, reg := newBatcherWithCountingRegistry()
+		pid := mustNewPeerID(t).String()
+		b.enqueueRegister(pid, "old/1.0", peerHeightClaim{Height: 10, AdvertisedHeight: 10}, nil, "", false)
+
+		expired, cancel := context.WithCancel(context.Background())
+		cancel()
+		b.flushOnce(expired)
+
+		// A fresher observation arrives before the retry.
+		b.enqueueRegister(pid, "new/2.0", peerHeightClaim{Height: 12, AdvertisedHeight: 12}, nil, "", false)
+		b.flushOnce(context.Background())
+
+		got, ok := reg.Get(pid)
+		require.True(t, ok)
+		require.Equal(t, uint32(12), got.Height, "height merge must stay monotonic across a requeue")
+		require.Equal(t, "new/2.0", got.ClientName, "latest client name must win over the requeued snapshot")
+	})
+}
+
+// cancelOnFirstRegisterClient cancels the supplied context as a side effect
+// of the first RegisterPeer, simulating a flush budget that expires while the
+// cycle is mid-way through its peers.
+type cancelOnFirstRegisterClient struct {
+	blockchain.PeerRegistryClientI
+	cancel   context.CancelFunc
+	attempts int
+}
+
+func (c *cancelOnFirstRegisterClient) RegisterPeer(ctx context.Context, info *blockchain.PeerInfo) error {
+	c.attempts++
+	err := c.PeerRegistryClientI.RegisterPeer(ctx, info)
+	if c.attempts == 1 {
+		c.cancel()
+	}
+	return err
+}
+
+// startBlockedFlushPair enqueues two connected peers and starts a flush that
+// blocks inside the first RegisterPeer. It returns the peer whose RegisterPeer
+// is in flight (the victim), the other one, the blocking hook and a channel
+// closed when the flush completes. The caller drives the interleaving.
+func startBlockedFlushPair(t *testing.T) (b *peerRegistryBatcher, reg *blockchain.CentralizedPeerRegistry, local blockchain.PeerRegistryClientI, blocking *blockingRegistryClient, victim, bystander string, flushDone chan struct{}) {
+	t.Helper()
+
+	reg = blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig())
+	local = blockchain.NewLocalPeerRegistryClient(reg)
+	blocking = &blockingRegistryClient{
+		PeerRegistryClientI: local,
+		enteredRegister:     make(chan string),
+		releaseRegister:     make(chan struct{}),
+	}
+	b = newPeerRegistryBatcher(context.Background(), ulogger.TestLogger{}, blocking, time.Hour)
+
+	victim = mustNewPeerID(t).String()
+	bystander = mustNewPeerID(t).String()
+	b.enqueueRegister(victim, "", peerHeightClaim{}, nil, "", true)
+	b.enqueueRegister(bystander, "", peerHeightClaim{}, nil, "", true)
+
+	flushDone = make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		b.flushOnce(context.Background())
+	}()
+
+	// Map iteration order decides which peer blocks first.
+	if first := recvRegisterEntered(t, blocking.enteredRegister); first != victim {
+		victim, bystander = bystander, victim
+	}
+	return b, reg, local, blocking, victim, bystander, flushDone
+}
+
+func finishBlockedFlush(t *testing.T, blocking *blockingRegistryClient, flushDone chan struct{}) {
+	t.Helper()
+	blocking.releaseRegister <- struct{}{} // victim's RegisterPeer applies now
+	recvRegisterEntered(t, blocking.enteredRegister)
+	blocking.releaseRegister <- struct{}{} // bystander's
+	select {
+	case <-flushDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("flush did not complete")
+	}
+}
+
+// TestPeerRegistryBatcher_RemovalDuringInFlightRegisterIsCompensated
+// reproduces the resurrection race: removePeer runs forget() and its own
+// RemovePeer while the flush's RegisterPeer for that peer is in flight. The
+// registry then applies the RegisterPeer AFTER the RemovePeer, leaving a live
+// entry for a peer that (being banned) will never send the message that
+// would reconcile it. The flush must notice the tombstone after its RPCs
+// return and issue a compensating RemovePeer.
+func TestPeerRegistryBatcher_RemovalDuringInFlightRegisterIsCompensated(t *testing.T) {
+	// The gRPC handler ignores the request ctx, so a RegisterPeer that reports
+	// an error may still have been applied and needs the same compensation.
+	for name, registerErrs := range map[string]bool{"register succeeds": false, "register applied then errors": true} {
+		t.Run(name, func(t *testing.T) {
+			b, reg, local, blocking, victim, bystander, flushDone := startBlockedFlushPair(t)
+			if registerErrs {
+				blocking.failAfterApply = victim
+			}
+
+			// removePeer's sequence, racing the in-flight RegisterPeer.
+			b.forget(victim)
+			require.NoError(t, local.UpdateConnectionState(context.Background(), victim, false))
+			require.NoError(t, local.RemovePeer(context.Background(), victim))
+
+			finishBlockedFlush(t, blocking, flushDone)
+
+			_, ok := reg.Get(victim)
+			require.False(t, ok, "peer removed while its RegisterPeer was in flight must not be resurrected")
+			got, ok := reg.Get(bystander)
+			require.True(t, ok, "compensating removal must be scoped to the removed peer")
+			require.True(t, got.IsConnected)
+
+			b.mu.Lock()
+			_, asserted := b.lastAsserted[victim]
+			_, pending := b.pending[victim]
+			b.mu.Unlock()
+			require.False(t, asserted, "removed peer must not be recorded as asserted")
+			require.False(t, pending, "removed peer must not be requeued")
+		})
+	}
+}
+
+// A peer that is forgotten and then re-enqueued inside the same cycle has a
+// legitimate registration pending for the next cycle, so the compensating
+// RemovePeer must be skipped: it would otherwise wipe registry writes made
+// by paths that bypass the batcher (catchup penalties, sync coordinator
+// peer info) for a peer that is coming right back.
+func TestPeerRegistryBatcher_ReenqueueDuringInFlightRegisterSkipsCompensation(t *testing.T) {
+	b, reg, local, blocking, victim, _, flushDone := startBlockedFlushPair(t)
+
+	b.forget(victim)
+	require.NoError(t, local.RemovePeer(context.Background(), victim))
+	b.enqueueRegister(victim, "back/1.0", peerHeightClaim{Height: 7, AdvertisedHeight: 7}, nil, "", true) // fresh observation mid-cycle
+
+	finishBlockedFlush(t, blocking, flushDone)
+
+	_, ok := reg.Get(victim)
+	require.True(t, ok, "a peer with a fresh pending observation must not be compensated away")
+
+	// Drain the extra blocking-hook round for the retry flush.
+	go func() {
+		<-blocking.enteredRegister
+		blocking.releaseRegister <- struct{}{}
+	}()
+	b.flushOnce(context.Background())
+
+	got, ok := reg.Get(victim)
+	require.True(t, ok)
+	require.Equal(t, uint32(7), got.Height, "the fresh observation must land on the next cycle")
+	require.Equal(t, "back/1.0", got.ClientName)
+}
+
+// The mirror image of the test above: an observation that lands BEFORE the
+// forget (a gossip worker still processing an earlier message from the peer)
+// leaves no pending registration behind, because forget clears it. The
+// compensating RemovePeer must therefore still fire, or the registry keeps
+// the resurrected entry that nothing reconciles.
+func TestPeerRegistryBatcher_EnqueueThenForgetDuringInFlightRegisterStillCompensates(t *testing.T) {
+	b, reg, local, blocking, victim, bystander, flushDone := startBlockedFlushPair(t)
+
+	b.enqueueRegister(victim, "late/1.0", peerHeightClaim{Height: 3, AdvertisedHeight: 3}, nil, "", true) // observation first...
+	b.forget(victim)                                                                                      // ...then the removal
+	require.NoError(t, local.RemovePeer(context.Background(), victim))
+
+	finishBlockedFlush(t, blocking, flushDone)
+
+	_, ok := reg.Get(victim)
+	require.False(t, ok, "an enqueue that preceded the forget must not suppress the compensating removal")
+	_, ok = reg.Get(bystander)
+	require.True(t, ok, "compensating removal must be scoped to the removed peer")
+	b.mu.Lock()
+	_, pending := b.pending[victim]
+	b.mu.Unlock()
+	require.False(t, pending, "forget must have cleared the pre-removal observation")
 }
