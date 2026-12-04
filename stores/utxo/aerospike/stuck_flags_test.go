@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
@@ -154,9 +155,14 @@ func TestClearStuckFlags(t *testing.T) {
 		return out
 	}
 
+	// probeLogs is the store logger of the row whose raw-data probe fails, set before the store starts.
+	probeLogs := &warnCapture{}
+
 	cases := []struct {
 		name string
 		run  func(t *testing.T, f *fixture)
+		// logs, when set, is the store's logger from its creation.
+		logs *warnCapture
 	}{
 		{
 			// A create killed after clearCreatingFlag cleared page 1, then mined: page 2 and the master
@@ -612,20 +618,16 @@ func TestClearStuckFlags(t *testing.T) {
 		},
 		{
 			name: "a failed raw data probe does not prevent clearing a mined parent",
+			logs: probeLogs,
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 1, fields.Locked.String(), true)
 				f.store.externalStore = failingExistsBlobStore{Store: f.store.externalStore}
-
-				logs := &warnCapture{}
-				logger := f.store.logger
-				f.store.logger = logs
-				t.Cleanup(func() { f.store.logger = logger })
 
 				res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
 				require.Empty(t, res.Refusal)
 				require.Equal(t, []uint32{1}, indexes(res.Cleared))
 				require.NotContains(t, res.Warnings, utxo.StuckFlagMissingRawData)
-				require.True(t, slices.ContainsFunc(logs.Lines(), func(line string) bool {
+				require.True(t, slices.ContainsFunc(probeLogs.Lines(), func(line string) bool {
 					return strings.Contains(line, "raw data diagnostic failed")
 				}), "the failed probe is logged")
 				require.NoError(t, spend(t, f, 5, false))
@@ -692,7 +694,16 @@ func TestClearStuckFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store, client := setupStoreForLockTest(t)
+			var (
+				store  *Store
+				client *uaerospike.Client
+			)
+			if tc.logs != nil {
+				// As setupStoreForLockTest, with the row's logger in place before the store starts.
+				store, client = newSharedTestStore(t, tc.logs, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
+			} else {
+				store, client = setupStoreForLockTest(t)
+			}
 			store.utxoBatchSize = 4
 
 			parent := txWithOutputs(t, 10)

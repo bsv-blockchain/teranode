@@ -160,7 +160,9 @@ spend itself. A check that finds a flag the command would clear counts
 `outcome="would_clear"` in `teranode_utxo_stuck_flags_total`. A check can
 also fail or stop at its deadline, and the validator skips one
 (`outcome="skipped"`) when the same parent is being checked or was checked in
-the last 30 seconds.
+the last 30 seconds. A check that panics is counted in
+`teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its
+stack.
 
 ## Grafana Shows No Data
 

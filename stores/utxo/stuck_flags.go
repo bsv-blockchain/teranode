@@ -804,7 +804,8 @@ func recoverStuckFlagCheck(logger interface{ Warnf(string, ...interface{}) }, pa
 	initStuckFlagMetrics()
 	prometheusStuckFlagPanics.WithLabelValues(caller).Inc()
 
-	// fmt.Sprint guards against a panic value whose Error or String method panics itself.
+	// The panic value goes only into the log line, where fmt guards an Error or String method that
+	// panics; the error text stays fixed.
 	format := "[StuckFlags][%s] PANIC in the check of a parent a spend was refused on (%s): %s stack=%q"
 	args := []interface{}{parent.String(), caller, fmt.Sprint(recovered), debug.Stack()}
 
