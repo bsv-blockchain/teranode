@@ -28,7 +28,10 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/testutil"
+	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -2872,6 +2875,88 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 
 		require.Equal(t, []uint64{0, second, third}, handedPositions(t, true, several))
 	})
+}
+
+// subtree_stored times storeSubtreeData up to the start of the writes, not the writes. Issue 2269
+// needs the write time itself, split into the meta build and the two file writes, to set the
+// deadline of a store a reorg waits for.
+
+type storeStepSample struct {
+	count uint64
+	sum   float64
+}
+
+func storeStep(t *testing.T, step string) storeStepSample {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	m := &dto.Metric{}
+	require.NoError(t, prometheusBlockAssemblySubtreeStoreStep.WithLabelValues(step).(prometheus.Histogram).Write(m))
+
+	return storeStepSample{m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()}
+}
+
+func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
+	server, store, subtree, txMap := setup(t)
+
+	fault := blobfault.New(store)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
+	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: release, Entered: entered})
+	server.subtreeStore = fault
+
+	steps := []string{"meta_build", "meta_write", "subtree_write"}
+	before := make(map[string]storeStepSample, len(steps))
+
+	for _, step := range steps {
+		before[step] = storeStep(t, step)
+	}
+
+	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+		Subtree:     subtree,
+		ParentTxMap: txMap,
+	}, make(chan *subtreeRetrySend, 10))
+	require.NoError(t, err)
+
+	<-entered
+	<-entered
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+
+	require.True(t, <-subtreeDone)
+	<-allDone
+
+	for _, step := range steps {
+		// At least: the histogram is process-global, so a late store of another test may add one.
+		require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+	}
+
+	require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
+		"the subtree write time includes the time the write was blocked")
+	require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
+		"the meta write time includes the time the write was blocked")
+	require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
+		"the meta build time is observed, not zero")
+}
+
+// A meta build that fails stores no meta, so it adds no meta_build sample.
+func TestStoreSubtreeData_FailedMetaBuildIsNotObserved(t *testing.T) {
+	server, _, subtree, _ := setup(t)
+
+	before := storeStep(t, "meta_build")
+
+	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+		Subtree:     subtree,
+		ParentTxMap: subtreeprocessor.NewSplitTxInpointsMap(1), // holds none of the subtree's txs
+	}, make(chan *subtreeRetrySend, 10))
+	require.NoError(t, err)
+
+	<-subtreeDone
+	<-allDone
+
+	require.Equal(t, before.count, storeStep(t, "meta_build").count)
 }
 
 // A request the storage worker abandons because its context ended must release its pin exactly

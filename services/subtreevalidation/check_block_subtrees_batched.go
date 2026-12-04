@@ -567,7 +567,10 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	}
 
 	// Under strict lane input a parent without a position goes to the per-transaction path, whose
-	// parent read refuses it before any spend.
+	// parent read refuses it before any spend. The position itself is not kept: SpendAndCreateMulti
+	// writes the child's copy from the positions its own spends return (or, for a parent in the same
+	// list, the position the list gave it), and this path sends no parent positions in txmeta. The check only makes sure a parent without one never
+	// reaches the bulk write.
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil

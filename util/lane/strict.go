@@ -35,12 +35,16 @@ const (
 	StrictReasonPlain = "plain_format"
 	// StrictReasonOwnOnly: a txmeta entry carrying the own position but not the parents'.
 	StrictReasonOwnOnly = "own_only_format"
-	// StrictReasonMalformed: an entry that does not decode, or whose positions do not check out.
+	// StrictReasonMalformed: an entry that does not decode or encode, or whose positions do not
+	// check out.
 	StrictReasonMalformed = "malformed"
 	// StrictReasonOwnMissing: a record or entry without a valid lane position of its own.
 	StrictReasonOwnMissing = "own_missing"
 	// StrictReasonParentMissing: a parent without a valid lane position.
 	StrictReasonParentMissing = "parent_missing"
+	// StrictReasonParentsNotRead: a txmeta entry whose sender read no parent positions, as a
+	// below-checkpoint outpoint-only spend does not.
+	StrictReasonParentsNotRead = "parents_not_read"
 )
 
 // TxMetaRefusals counts one Kafka message's txmeta entries refused under strict lane input, by
@@ -114,7 +118,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing). The txmeta consumers also log one error line per message. A txmeta entry the validator does not send (txmeta_sent) is logged, and the transaction it has already stored stands; every other refusal is an error returned to the caller",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read). The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored",
 		}, []string{"service", "boundary", "reason"})
 	})
 

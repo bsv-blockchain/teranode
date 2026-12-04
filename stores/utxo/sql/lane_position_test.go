@@ -115,8 +115,9 @@ func TestLanePositionContractPostgres(t *testing.T) {
 	}
 }
 
-// BatchDecorate and the validator's parent read return the lane position, and a Get
-// that does not name it leaves the field zero, on SQLite and on every Postgres create path.
+// BatchDecorate and the validator's parent read return the lane position, the parent read says
+// whether the parent is a coinbase, and a Get that does not name the position leaves it zero, on
+// SQLite and on every Postgres create path.
 func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 	type backend struct {
 		name string
@@ -170,6 +171,17 @@ func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, parents[0].Err)
 			require.Equal(t, want, parents[0].LanePosition, "strict lane input needs the parent's position from this read")
+
+			// The lanes shadow counts a coinbase parent outside the coinbase lane apart, so the read
+			// must tell one from an ordinary parent.
+			coinbase := tests.BuildMultiWorkload(t, 0xe1, 1, 1).Roots[0]
+			_, err = db.Create(ctx, coinbase, 11, utxostore.WithSetCoinbase(true))
+			require.NoError(t, err)
+
+			parents, err = db.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *coinbase.TxIDChainHash(), Vout: 0}, {TxID: *hash, Vout: 0}})
+			require.NoError(t, err)
+			require.True(t, parents[0].IsCoinbase)
+			require.False(t, parents[1].IsCoinbase)
 
 			md, err := db.Get(ctx, hash, fields.Fee)
 			require.NoError(t, err)
