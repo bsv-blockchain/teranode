@@ -424,6 +424,9 @@ type lanePartsStream struct {
 	closed bool
 }
 
+// unread is how many parts the service did not read.
+func (s *lanePartsStream) unread() int { return len(s.parts) }
+
 func (s *lanePartsStream) Recv() (*blockchain_api.InsertLaneMapRowsPart, error) {
 	if len(s.parts) == 0 {
 		return nil, s.end
@@ -459,38 +462,51 @@ func TestInsertLaneMapRowsInPartsInsertsOnlyAWholeStream(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		parts   func(hash []byte) []*blockchain_api.InsertLaneMapRowsPart
-		end     error
-		invalid bool
+		name     string
+		parts    func(hash []byte) []*blockchain_api.InsertLaneMapRowsPart
+		end      error
+		invalid  bool
+		maxBytes uint64
+		unread   int
 	}{
 		{"the whole stream", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 3, rows[2])}
-		}, io.EOF, false},
+		}, io.EOF, false, 0, 0},
 		{"a stream that breaks after every row but before its end", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 3, rows[2])}
-		}, status.Error(codes.Canceled, "client gone"), false},
+		}, status.Error(codes.Canceled, "client gone"), false, 0, 0},
 		{"a part naming another block", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(other[:], 3, rows[2])}
-		}, io.EOF, true},
+		}, io.EOF, true, 0, 0},
 		{"a part with another row count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0], rows[1]), part(h, 4, rows[2])}
-		}, io.EOF, true},
-		{"more rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
-			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 2, rows[0], rows[1]), part(h, 2, rows[2])}
-		}, io.EOF, true},
+		}, io.EOF, true, 0, 0},
+		{"more rows than the count, refused before the next part", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 2, rows[0], rows[1]), part(h, 2, rows[2]), part(h, 2)}
+		}, io.EOF, true, 0, 1},
+		{"parts past the byte bound, refused before the next part", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
+			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 3, rows[0]), part(h, 3, rows[1]), part(h, 3, rows[2])}
+		}, io.EOF, true, uint64(proto.Size(part(make([]byte, 32), 3, rows[0]))) + 1, 1},
 		{"fewer rows than the count", func(h []byte) []*blockchain_api.InsertLaneMapRowsPart {
 			return []*blockchain_api.InsertLaneMapRowsPart{part(h, 4, rows[0], rows[1]), part(h, 4, rows[2])}
-		}, io.EOF, true},
-		{"no part", func([]byte) []*blockchain_api.InsertLaneMapRowsPart { return nil }, io.EOF, true},
+		}, io.EOF, true, 0, 0},
+		{"no part", func([]byte) []*blockchain_api.InsertLaneMapRowsPart { return nil }, io.EOF, true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := setup(t)
 			blk, id := storedLaneRowsBlock(t, s)
 
+			if tc.maxBytes > 0 {
+				before := laneMapRowsStreamMaxBytes
+				laneMapRowsStreamMaxBytes = tc.maxBytes
+
+				t.Cleanup(func() { laneMapRowsStreamMaxBytes = before })
+			}
+
 			stream := &lanePartsStream{parts: tc.parts(blk.Hash()[:]), end: tc.end}
 			err := s.server.InsertLaneMapRowsInParts(stream)
+			require.Equal(t, tc.unread, stream.unread())
 
 			stored, readErr := s.server.store.LaneMapRows(ctx, id)
 			require.NoError(t, readErr)
@@ -544,4 +560,17 @@ func TestSplitLaneMapRows(t *testing.T) {
 	require.Equal(t, rows, joined)
 	require.Len(t, parts, 4, "10+10 | 500 | 10+40 | 40")
 	require.Equal(t, []*blockchain_api.LaneMapRow{rows[2]}, parts[1], "the oversized row goes alone")
+
+	exact := []*blockchain_api.LaneMapRow{row(10), row(10)}
+	require.Len(t, splitLaneMapRows(exact, proto.Size(&blockchain_api.GetLaneMapRowsResponse{Rows: exact})), 1, "rows that fill the budget exactly make one part")
+}
+
+// The production part budget, and a part holding one row of the largest hole data, both fit in
+// gRPC's 1 GB message limit with room for the part's block hash and count.
+func TestLaneMapRowsPartFitsOneMessage(t *testing.T) {
+	const grpcMessageLimit = 1 << 30
+
+	largestRow := proto.Size(&blockchain_api.LaneMapRow{Lane: 255, First: lane.MaxPosition, Last: lane.MaxPosition, FirstHole: lane.MaxPosition, Tag: 255, HoleData: make([]byte, lane.MaxRowHoleDataBytes)})
+
+	require.Less(t, max(laneMapRowsPartBytes, largestRow)+1<<10, grpcMessageLimit)
 }

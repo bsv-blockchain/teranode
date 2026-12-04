@@ -23,6 +23,12 @@ import (
 // in a part. A variable so a test can make it small.
 var laneMapRowsPartBytes = 256 << 20
 
+// laneMapRowsStreamMaxBytes bounds the encoded parts one InsertLaneMapRowsInParts stream may send,
+// counted as they arrive, so one stream cannot make the service hold more than this before it
+// refuses it. 4 GiB is more than twice the design's widest block. A variable so a test can make it
+// small.
+var laneMapRowsStreamMaxBytes uint64 = 4 << 30
+
 // laneMapRowsToProto encodes lane map rows for an InsertLaneMapRows request or a GetLaneMapRows
 // response. The bytes are shared, not copied.
 func laneMapRowsToProto(rows []lane.MapRow) []*blockchain_api.LaneMapRow {
@@ -122,14 +128,16 @@ func splitLaneMapRows(rows []*blockchain_api.LaneMapRow, maxBytes int) [][]*bloc
 
 // receiveLaneMapRowsParts reads an InsertLaneMapRowsInParts stream to its end and returns the block
 // it names and its rows. It returns rows only when the client ended the stream after its last part:
-// a stream that breaks first, a part that names another block or another row count, and parts
-// holding more or fewer rows than the count they give are errors, so nothing is inserted.
+// a stream that breaks first, a part that names another block or another row count, parts holding
+// more or fewer rows than the count they give, and parts past laneMapRowsStreamMaxBytes are errors,
+// so nothing is inserted. It stops reading at the first part with too many rows or bytes.
 func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) (*chainhash.Hash, []lane.MapRow, error) {
 	var (
 		blockHash []byte
 		rowCount  uint32
 		protoRows []*blockchain_api.LaneMapRow
 		parts     int
+		received  uint64
 	)
 
 	for {
@@ -149,6 +157,11 @@ func receiveLaneMapRowsParts(stream grpc.ClientStreamingServer[blockchain_api.In
 		}
 
 		parts++
+
+		received += uint64(proto.Size(part)) //nolint:gosec // a size is never negative
+		if received > laneMapRowsStreamMaxBytes {
+			return nil, nil, errors.NewInvalidArgumentError("lane map rows stream passes %d bytes", laneMapRowsStreamMaxBytes)
+		}
 
 		if uint64(len(protoRows))+uint64(len(part.GetRows())) > uint64(rowCount) {
 			return nil, nil, errors.NewInvalidArgumentError("lane map rows parts hold more than the %d rows they give", rowCount)

@@ -619,8 +619,10 @@ func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Has
 }
 
 // insertLaneMapRowsInParts sends a block's rows, rowCount of them, as parts on one
-// InsertLaneMapRowsInParts stream and ends it after the last. Any other return cancels the stream,
-// so the service sees it break and inserts nothing. Its error is the stream's, as gRPC returned it.
+// InsertLaneMapRowsInParts stream and ends it after the last. A return before the last part is sent
+// cancels the stream, so the service sees it break and inserts nothing. An error after the stream is
+// ended leaves it unknown whether the rows went in; the insert is insert-only, so the caller's retry
+// settles it. Its error is the stream's, as gRPC returned it.
 func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainhash.Hash, rowCount int, parts [][]*blockchain_api.LaneMapRow) error {
 	if rowCount > math.MaxUint32 {
 		return errors.NewProcessingError("block %s has %d lane map rows, more than a stream can count", blockHash.String(), rowCount)
