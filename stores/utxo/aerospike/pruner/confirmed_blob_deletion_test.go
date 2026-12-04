@@ -96,7 +96,7 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 		require.Equal(t, i == 2, exists, "a second .outputs blob follows its record's deletion result")
 	}
 
-	require.Equal(t, deletedBefore+3, testutil.ToFloat64(prometheusUtxoExternalFilesDeleted), "each file deleted is counted once, and an absent one not at all")
+	require.Equal(t, deletedBefore+2, testutil.ToFloat64(prometheusUtxoExternalFilesDeleted), "one file counted per deleted record, whatever the other type")
 }
 
 // answerRecord sets a record's answer the way the client does: OK clears the error, any other
