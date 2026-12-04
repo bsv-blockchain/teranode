@@ -2441,28 +2441,71 @@ func TestStoreRetryErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("handleRetryLogic with context cancellation", func(t *testing.T) {
+	// a retry whose context ends, during its backoff or after it with no processor left to read the
+	// channel, is cancelled rather than left unsettled on a blocked send
+	for name, afterBackoff := range map[string]bool{"during the backoff": false, "after the backoff": true} {
+		t.Run("handleRetryLogic with context cancellation "+name, func(t *testing.T) {
+			server, _ := setupServer(t)
+			setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
+
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			subtreeRetry := &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				retries:      1,
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if !afterBackoff {
+				cancel()
+			}
+
+			server.handleRetryLogic(ctx, subtreeRetry, make(chan *subtreeRetrySend), "test-item")
+
+			if afterBackoff {
+				time.Sleep(100 * time.Millisecond) // the backoff is a few milliseconds
+				cancel()
+			}
+
+			select {
+			case res := <-result:
+				require.True(t, res.Cancelled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the retry never settled")
+			}
+		})
+	}
+
+	// what is still queued when the retry processor stops is cancelled: nothing reads it afterwards
+	t.Run("the retry processor's exit settles what is still queued", func(t *testing.T) {
 		server, _ := setupServer(t)
 
-		subtreeHash := chainhash.HashH([]byte("test-retry"))
-		subtreeRetry := &subtreeRetrySend{
-			subtreeHash:      subtreeHash,
-			subtreeBytes:     []byte("test-data"),
-			subtreeMetaBytes: []byte("test-meta"),
-			retries:          1,
-		}
-
-		subtreeRetryChan := make(chan *subtreeRetrySend, 10)
-
-		// Cancel context immediately
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		// Should handle cancellation gracefully
-		server.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "test-item")
+		// the processor's select picks its context or the queued entry at random
+		for range 20 {
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			retryChan := make(chan *subtreeRetrySend, 1)
+			retryChan <- &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			}
 
-		// Give some time for potential goroutine to process cancellation
-		time.Sleep(10 * time.Millisecond)
+			server.runSubtreeRetryProcessor(ctx, retryChan)
+
+			select {
+			case <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("an entry queued at shutdown never settled")
+			}
+		}
 	})
 
 	t.Run("sendSubtreeNotification with error", func(t *testing.T) {
@@ -3280,44 +3323,51 @@ func TestStoreStages_ARetryHandOffGivesUpWhenItsContextEnds(t *testing.T) {
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			subtree, txMap := makeSubtree(t, 1)
-			result := make(chan subtreeprocessor.StoreResult, 1)
-			req := subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}
-			outcome := newSubtreeStoreOutcome(req, true, nil)
-			full := make(chan *subtreeRetrySend)
+	// with room in the channel the send would also be ready: a few tries catch a random pick of it
+	for _, room := range []int{0, 1} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("%s, room %d", tc.name, room), func(t *testing.T) {
+				for range 10 {
+					subtree, txMap := makeSubtree(t, 1)
+					result := make(chan subtreeprocessor.StoreResult, 1)
+					req := subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}
+					outcome := newSubtreeStoreOutcome(req, true, nil)
+					ch := make(chan *subtreeRetrySend, room)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
 
-			done := make(chan struct{})
+					done := make(chan struct{})
 
-			go func() {
-				sendRetry(ctx, full, tc.entry(outcome))
-				close(done)
-			}()
+					go func() {
+						sendRetry(ctx, ch, tc.entry(outcome))
+						close(done)
+					}()
 
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("sendRetry blocked on a full channel after its context ended")
-			}
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Fatal("sendRetry blocked on a full channel after its context ended")
+					}
 
-			tc.other(outcome)
+					require.Empty(t, ch, "nothing is sent after the context ended")
 
-			select {
-			case res := <-result:
-				require.True(t, res.Cancelled, "the dropped part is cancelled")
-			default:
-				t.Fatal("the dropped part never settled, so the request never did")
-			}
-		})
+					tc.other(outcome)
+
+					select {
+					case res := <-result:
+						require.True(t, res.Cancelled, "the dropped part is cancelled")
+					default:
+						t.Fatal("the dropped part never settled, so the request never did")
+					}
+				}
+			})
+		}
 	}
 }
 
-// The permits the store hands out stay bounded by the writers, the DAH update of an existing subtree
-// included.
+// The DAH updates of an existing subtree, the subtree's and the meta's, wait for a writer slot and
+// run holding it.
 func TestStoreStages_TheDAHUpdateOfAnExistingSubtreeTakesAWriterSlot(t *testing.T) {
 	server := startStagedListener(t, true, 1, 1, 64)
 
@@ -3996,13 +4046,52 @@ func TestSubtreeStorageWorkerReleasesAnAbandonedRequestAfterItsStoreEnds(t *test
 
 		var released atomic.Int32
 
+		request := newRequest(t, &released, nil)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		request.Result = result
+
 		workChan := make(chan *subtreeStorageWork, 1)
-		workChan <- &subtreeStorageWork{request: newRequest(t, &released, nil)}
+		workChan <- &subtreeStorageWork{request: request}
 		close(workChan)
 
 		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult))
 
 		require.Equal(t, int32(1), released.Load())
+		requireSettledCancelled(t, result)
+	})
+
+	t.Run("taken from the store queue after its context ended", func(t *testing.T) {
+		ba, _ := setupServer(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var released atomic.Int32
+
+		request := newRequest(t, &released, nil)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		request.Result = result
+
+		queue := subtreeprocessor.NewStoreQueue(1 << 20)
+		queue.Push(request)
+		require.NotZero(t, queue.Held())
+
+		taken := false
+		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) {
+			if taken {
+				return nil, false
+			}
+
+			taken = true
+			req, seq, ok := queue.Take(ctx)
+
+			return &subtreeStorageWork{seq: seq, request: req}, ok
+		}, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult))
+
+		require.True(t, taken)
+		require.Equal(t, int32(1), released.Load())
+		requireSettledCancelled(t, result)
+		require.Zero(t, queue.Held(), "the queue stops charging the request's bytes")
 	})
 
 	t.Run("cancelled while its result waits for the notifier", func(t *testing.T) {
@@ -4170,5 +4259,17 @@ func BenchmarkRetainedSubtrees(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// requireSettledCancelled requires a request's result to have been posted, as cancelled.
+func requireSettledCancelled(t *testing.T, result <-chan subtreeprocessor.StoreResult) {
+	t.Helper()
+
+	select {
+	case res := <-result:
+		require.True(t, res.Cancelled, "a request a shutdown left is cancelled, not failed")
+	default:
+		t.Fatal("the request never settled")
 	}
 }

@@ -656,7 +656,16 @@ func (ba *BlockAssembly) runSubtreeRetryProcessor(ctx context.Context, subtreeRe
 		select {
 		case <-ctx.Done():
 			ba.logger.Infof("Stopping subtree retry processor")
-			return
+
+			// nothing reads the channel after this: cancel what is queued, so each request settles
+			for {
+				select {
+				case subtreeRetry := <-subtreeRetryChan:
+					subtreeRetry.cancelled(ctx.Err())
+				default:
+					return
+				}
+			}
 		case subtreeRetry := <-subtreeRetryChan:
 			ba.processSubtreeRetry(ctx, subtreeRetry, subtreeRetryChan)
 		}
@@ -785,6 +794,7 @@ func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, next func() (
 	for work, ok := next(); ok; work, ok = next() {
 		select {
 		case <-ctx.Done():
+			ba.cancelUnstored(work.request, ctx.Err())
 			work.request.Done()
 
 			return
@@ -854,6 +864,13 @@ func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, next func() (
 		sendCallerErr(ctx, work.request.ErrChan, result.err)
 		work.request.Answered(result.err)
 	}
+}
+
+// cancelUnstored settles a request whose store never started as cancelled: its result is posted and
+// the store queue stops charging its bytes.
+func (ba *BlockAssembly) cancelUnstored(request subtreeprocessor.NewSubtreeRequest, err error) {
+	metaApplicable := request.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
+	newSubtreeStoreOutcome(request, metaApplicable, nil).abortCancelled(err)
 }
 
 // sendCallerErr delivers err on the caller's ErrChan, if any, abandoning the
@@ -1092,8 +1109,8 @@ func (ba *BlockAssembly) handleRetryLogic(ctx context.Context, subtreeRetry *sub
 			return
 		}
 
-		// re-add the subtree to the retry queue
-		subtreeRetryChan <- subtreeRetry
+		// re-add the subtree to the retry queue, unless the processor has stopped reading it
+		sendRetry(ctx, subtreeRetryChan, subtreeRetry)
 	}()
 }
 
@@ -1288,6 +1305,14 @@ func (ba *BlockAssembly) setDAHStaged(ctx context.Context, stage chan struct{}, 
 // sendRetry hands an entry to the retry processor, giving up when ctx ends so shutdown cannot hang on
 // a full channel. An entry it gave up on settles its parts as cancelled, so the request still settles.
 func sendRetry(ctx context.Context, ch chan *subtreeRetrySend, entry *subtreeRetrySend) {
+	// with room in the channel, select would pick the send or the end at random, and a send after the
+	// retry processor's exit drain is never read
+	if err := ctx.Err(); err != nil {
+		entry.cancelled(err)
+
+		return
+	}
+
 	select {
 	case ch <- entry:
 	case <-ctx.Done():
