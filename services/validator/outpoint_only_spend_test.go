@@ -59,8 +59,10 @@ func (s *decorateSpyStore) BatchPreviousOutputsDecorate(ctx context.Context, txs
 func TestValidate_OutpointOnlySpend(t *testing.T) {
 	tracing.SetupMockTracer()
 
-	for _, strict := range []bool{false, true} {
-		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+	for _, row := range []struct{ strict, skipPublishing bool }{{false, false}, {true, false}, {true, true}} {
+		strict := row.strict
+
+		t.Run(fmt.Sprintf("strict %t, skip txmeta publishing %t", strict, row.skipPublishing), func(t *testing.T) {
 			ctx := context.Background()
 			logger := ulogger.NewErrorTestLogger(t)
 			tSettings := test.CreateBaseTestSettings(t)
@@ -73,7 +75,7 @@ func TestValidate_OutpointOnlySpend(t *testing.T) {
 				tSettings.UtxoStore.SetLaneConversionFinished(true)
 			}
 
-			utxoStoreURL, err := url.Parse("sqlitememory:///outpointonly_spend_" + fmt.Sprint(strict))
+			utxoStoreURL, err := url.Parse(fmt.Sprintf("sqlitememory:///outpointonly_spend_%t_%t", strict, row.skipPublishing))
 			require.NoError(t, err)
 
 			store, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
@@ -147,13 +149,20 @@ func TestValidate_OutpointOnlySpend(t *testing.T) {
 				SkipPolicyChecks:     true,
 				OutpointOnlySpend:    true,
 				IgnoreLocked:         true,
+				SkipTxMetaPublishing: row.skipPublishing,
 			}
 
 			_, err = v.ValidateWithOptions(ctx, childTx, 500, opts)
 			require.NoError(t, err, "outpoint-only spend on un-extended input must succeed")
 
 			if strict {
-				require.InDelta(t, skippedBefore+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing), 0)
+				// A request that publishes no txmeta has nothing to skip, so nothing is counted.
+				wantSkipped := skippedBefore + 1
+				if row.skipPublishing {
+					wantSkipped = skippedBefore
+				}
+
+				require.InDelta(t, wantSkipped, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing), 0)
 				require.Empty(t, producer.PublishChannel())
 
 				for _, line := range captured.lines {
