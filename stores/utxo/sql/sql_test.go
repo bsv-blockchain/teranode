@@ -47,6 +47,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -187,6 +188,407 @@ func TestCreateMinedUnspendableSetsDAH(t *testing.T) {
 		dah := readDAH(t, store, tx.TxIDChainHash())
 		assert.Nil(t, dah, "a tx with spendable outputs must only get a delete_at_height once those outputs are spent")
 	})
+}
+
+// A tx whose spendable outputs are all spent gets a DAH even when it also carries outputs that
+// ShouldStoreOutputAsUTXO leaves out of the UTXO set, through every path that stamps one.
+// An output the rule keeps holds the DAH back for as long as it is unspent.
+func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
+	const height = uint32(1000)
+
+	p2pkh := func(t *testing.T) *bt.Output {
+		s, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
+		require.NoError(t, err)
+
+		return &bt.Output{Satoshis: 5000, LockingScript: s}
+	}
+	opFalseOpReturn := func(*testing.T) *bt.Output {
+		return &bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 4, 'd', 'a', 't', 'a'})}
+	}
+	bareOpReturn := func(*testing.T) *bt.Output {
+		return &bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'})}
+	}
+
+	type flowEnv struct {
+		ctx   context.Context
+		store *Store
+		tx    *bt.Tx
+	}
+
+	mined := func(id uint32, longest bool) utxo.MinedBlockInfo {
+		return utxo.MinedBlockInfo{BlockID: id, BlockHeight: height, OnLongestChain: longest}
+	}
+	createMined := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height, utxo.WithMinedBlockInfo(mined(1, true)))
+		require.NoError(t, err)
+	}
+	createUnmined := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height)
+		require.NoError(t, err)
+	}
+	spendVout0 := func(t *testing.T, e flowEnv) *bt.Tx {
+		spendTx := bt.NewTx()
+		out := e.tx.Outputs[0]
+		require.NoError(t, spendTx.From(e.tx.TxIDChainHash().String(), 0, out.LockingScript.String(), out.Satoshis))
+		require.NoError(t, spendTx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+		_, _, err := e.store.SpendAndCreate(e.ctx, spendTx, height+1, utxo.WithSpendOnly())
+		require.NoError(t, err)
+
+		return spendTx
+	}
+	hashes := func(e flowEnv) []chainhash.Hash { return []chainhash.Hash{*e.tx.TxIDChainHash()} }
+
+	cases := []struct {
+		name    string
+		outputs []func(*testing.T) *bt.Output
+		genesis uint32 // creation height is 1000, so 1500 puts the tx before Genesis
+		flow    func(t *testing.T, e flowEnv)
+		wantDAH bool
+	}{
+		{
+			name:    "spend after mined",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+
+				var writes atomic.Int32
+				setDAHBeforeWrite = func() { writes.Add(1) }
+				t.Cleanup(func() { setDAHBeforeWrite = nil })
+
+				spendVout0(t, e)
+
+				// The Postgres bulk spend stamps the DAH in its own statement, so the setDAH
+				// that follows it in the same transaction has nothing left to write.
+				if e.store.engine == "postgres" {
+					require.Zero(t, writes.Load(), "the bulk spend statement must stamp the DAH itself")
+				}
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "mined after spend",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, true))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "mined again off the longest chain",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, false))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "unlocked",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.SetLocked(e.ctx, hashes(e), true))
+				require.NoError(t, e.store.SetLocked(e.ctx, hashes(e), false))
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "marked on the longest chain",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, false))
+				require.NoError(t, err)
+
+				spendVout0(t, e)
+				require.NoError(t, e.store.MarkTransactionsOnLongestChain(e.ctx, hashes(e), true))
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "preservation expired",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.PreserveTransactions(e.ctx, hashes(e), height+5))
+				require.NoError(t, e.store.ProcessExpiredPreservations(e.ctx, height+5))
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "pre-Genesis bare OP_RETURN",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, bareOpReturn},
+			genesis: 1500,
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+			},
+			wantDAH: true,
+		},
+		{
+			name:    "spendable output left unspent",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+			},
+		},
+		{
+			name:    "post-Genesis bare OP_RETURN left unspent",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, bareOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendVout0(t, e)
+			},
+		},
+		{
+			name:    "unspend after the stamp",
+			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			flow: func(t *testing.T, e flowEnv) {
+				createMined(t, e)
+				spendTx := spendVout0(t, e)
+				require.NotNil(t, readTxDAH(t, e.ctx, e.store, e.tx.TxIDChainHash()), "fixture: the spend stamps a DAH")
+
+				spends, err := utxo.GetSpends(spendTx)
+				require.NoError(t, err)
+				require.NoError(t, e.store.Unspend(e.ctx, spends))
+			},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+				require.Greater(t, store.settings.GetUtxoStoreSpentDeleteRetention(), uint32(0), "test requires a non-zero retention")
+
+				store.settings.ChainCfgParams.GenesisActivationHeight = 1
+				if tt.genesis != 0 {
+					store.settings.ChainCfgParams.GenesisActivationHeight = tt.genesis
+				}
+
+				tx := bt.NewTx()
+				require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
+				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+
+				for _, out := range tt.outputs {
+					tx.AddOutput(out(t))
+				}
+
+				tt.flow(t, flowEnv{ctx: ctx, store: store, tx: tx})
+
+				dah := readTxDAH(t, ctx, store, tx.TxIDChainHash())
+				if tt.wantDAH {
+					require.NotNil(t, dah, "every output the UTXO set keeps is spent, so the tx must have a DAH")
+				} else {
+					require.Nil(t, dah, "an output the UTXO set keeps is unspent, so the tx must not have a DAH")
+				}
+			})
+		})
+	}
+}
+
+// Every create path marks the outputs ShouldStoreOutputAsUTXO leaves out, at the creation
+// height's era, and leaves the others NULL.
+func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
+	paths := []struct {
+		name     string
+		postgres bool
+		batchSQL bool
+		batcher  bool
+	}{
+		{name: "sqlite batched", batchSQL: true},
+		{name: "sqlite per row"},
+		{name: "postgres create batcher", postgres: true, batchSQL: true, batcher: true},
+		{name: "postgres single statement", postgres: true, batchSQL: true},
+		{name: "postgres per row", postgres: true},
+	}
+
+	eras := []struct {
+		name    string
+		genesis uint32
+		want    []sql.NullBool // P2PKH, OP_FALSE OP_RETURN, bare OP_RETURN
+	}{
+		{"post-Genesis", 1, []sql.NullBool{{}, {Bool: true, Valid: true}, {}}},
+		{"pre-Genesis", 1500, []sql.NullBool{{}, {Bool: true, Valid: true}, {Bool: true, Valid: true}}},
+	}
+
+	for _, p := range paths {
+		for _, era := range eras {
+			t.Run(p.name+"/"+era.name, func(t *testing.T) {
+				var (
+					store *Store
+					ctx   context.Context
+				)
+
+				if p.postgres {
+					store, ctx = setupPostgresStore(t)
+					require.NotNil(t, store.createBatcher, "fixture: Postgres opens with a create batcher")
+
+					if !p.batcher {
+						store.createBatcher = nil
+					}
+				} else {
+					ctx = context.Background()
+					store, _ = setup(ctx, t)
+				}
+
+				store.settings.UtxoStore.BatchSQLOperations = p.batchSQL
+				store.settings.ChainCfgParams.GenesisActivationHeight = era.genesis
+
+				tx := bt.NewTx()
+				require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
+				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+				require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+				tx.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+				tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 1, 'x'})})
+
+				_, err := store.Create(ctx, tx, 1000)
+				require.NoError(t, err)
+
+				require.Equal(t, era.want, outputsUnspendable(t, ctx, store, tx.TxIDChainHash()))
+			})
+		}
+	}
+}
+
+// A database created before outputs.unspendable and the preserve_until index gets both at the next
+// open, and opening it again changes nothing. A row written before the column existed reads NULL.
+func TestUnspendableColumnAndPreserveUntilIndexAreAddedToAnOldDatabase(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+		hasIndex := func() bool {
+			var n int
+
+			q := `SELECT count(*) FROM pg_indexes WHERE indexname = 'px_transactions_preserve_until'`
+			if store.engine != "postgres" {
+				q = `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'px_transactions_preserve_until'`
+			}
+
+			require.NoError(t, store.db.QueryRowContext(ctx, q).Scan(&n))
+
+			return n == 1
+		}
+
+		migrate := func() {
+			if store.engine == "postgres" {
+				require.NoError(t, createPostgresSchema(ctx, store.logger, store.db))
+			} else {
+				require.NoError(t, createSqliteSchema(store.db))
+			}
+		}
+
+		require.True(t, hasIndex(), "a new database has the preserve_until index")
+
+		old := newTwoOutputParent(t, 7)
+		old.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+		_, err := store.Create(ctx, old, 1000)
+		require.NoError(t, err)
+
+		_, err = store.db.ExecContext(ctx, `DROP INDEX px_transactions_preserve_until`)
+		require.NoError(t, err)
+		_, err = store.db.ExecContext(ctx, `ALTER TABLE outputs DROP COLUMN unspendable`)
+		require.NoError(t, err)
+
+		migrate()
+		require.True(t, hasIndex())
+		require.Equal(t, []sql.NullBool{{}, {}, {}}, outputsUnspendable(t, ctx, store, old.TxIDChainHash()), "rows written before the column read NULL")
+
+		migrate()
+
+		fresh := newTwoOutputParent(t, 8)
+		fresh.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
+		_, err = store.Create(ctx, fresh, 1000)
+		require.NoError(t, err)
+		require.Equal(t, []sql.NullBool{{}, {}, {Bool: true, Valid: true}}, outputsUnspendable(t, ctx, store, fresh.TxIDChainHash()))
+	})
+}
+
+func outputsUnspendable(t *testing.T, ctx context.Context, store *Store, hash *chainhash.Hash) []sql.NullBool {
+	t.Helper()
+
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT o.unspendable FROM outputs o JOIN transactions t ON t.id = o.transaction_id
+		WHERE t.hash = $1 ORDER BY o.idx`, hash[:])
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	var got []sql.NullBool
+
+	for rows.Next() {
+		var v sql.NullBool
+		require.NoError(t, rows.Scan(&v))
+		got = append(got, v)
+	}
+
+	require.NoError(t, rows.Err())
+
+	return got
+}
+
+// transactions.id is a BIGSERIAL. The Postgres bulk spend must pass a row id past the int4
+// range through both its write and its missed-row re-check.
+func TestBulkSpendTakesRowIDsPastInt4(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	store, ctx := setupPostgresStore(t)
+	require.True(t, store.settings.UtxoStore.BatchSQLOperations, "fixture: the bulk spend path")
+
+	_, err := store.db.ExecContext(ctx, `SELECT setval('transactions_id_seq', 3000000000)`)
+	require.NoError(t, err)
+
+	parent := newTwoOutputParent(t, 9)
+	_, err = store.Create(ctx, parent, 1000)
+	require.NoError(t, err)
+
+	var id int64
+	require.NoError(t, store.db.QueryRowContext(ctx, `SELECT id FROM transactions WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&id))
+	require.Greater(t, id, int64(math.MaxInt32))
+
+	t.Run("write", func(t *testing.T) {
+		_, err := store.Spend(ctx, newSpenderOf(t, parent, 1, 0), 1001)
+		require.NoError(t, err)
+		require.NotNil(t, outputSpendingData(t, ctx, store, parent, 0))
+	})
+
+	t.Run("missed-row re-check", func(t *testing.T) {
+		// A freeze between the spend's read and its write makes the write miss the row,
+		// which sends it to the re-check.
+		var freezeErr error
+
+		spendBeforeWrite = func() {
+			_, freezeErr = store.db.ExecContext(ctx, `UPDATE outputs SET frozen = true WHERE transaction_id = $1 AND idx = 1`, id)
+		}
+		t.Cleanup(func() { spendBeforeWrite = nil })
+
+		spends, err := store.Spend(ctx, newSpenderOf(t, parent, 2, 1), 1001)
+		require.NoError(t, freezeErr)
+		require.Error(t, err)
+		require.Len(t, spends, 1)
+		require.ErrorIs(t, spends[0].Err, errors.ErrFrozen)
+	})
+}
+
+func readTxDAH(t *testing.T, ctx context.Context, store *Store, hash *chainhash.Hash) *int64 {
+	t.Helper()
+
+	var dah *int64
+
+	require.NoError(t, store.db.QueryRowContext(ctx, "SELECT delete_at_height FROM transactions WHERE hash = $1", hash[:]).Scan(&dah))
+
+	return dah
 }
 
 func TestCreateDuplicate(t *testing.T) {
