@@ -157,6 +157,7 @@ type Service struct {
 	removalCommitLevel aerospike.CommitLevel
 
 	partitionWorkerFn func(ctx context.Context, blockHeight uint32, partitionStart int, partitionCount int) (int64, int64, error)
+	beforeRawQueryFn  func() // tests only: runs after the node precheck
 
 	// Cached field names (avoid repeated String() allocations in hot paths)
 	fieldTxID, fieldUtxos, fieldInputs, fieldExternal                              string
@@ -495,13 +496,16 @@ func (s *Service) partitionWorker(
 	// Create partition filter for this worker's range
 	partitionFilter := aerospike.NewPartitionFilterByRange(partitionStart, partitionCount)
 
-	// An empty cluster fails the prune, as QueryPartitions' own check did. The raw query returns the
-	// same error for a partition that has no node during the query, which is counted instead.
+	// An empty cluster fails the prune, as QueryPartitions' own check did. A partition that
+	// becomes unowned while the cluster remains available is counted instead.
 	if len(s.client.GetNodes()) == 0 {
 		s.logger.Errorf("[partitionWorker] Aerospike partition query failed (partitions %d-%d): %v",
 			partitionStart, partitionStart+partitionCount-1, aerospike.ErrClusterIsEmpty)
 
 		return 0, 0, aerospike.ErrClusterIsEmpty
+	}
+	if s.beforeRawQueryFn != nil {
+		s.beforeRawQueryFn()
 	}
 
 	var totalProcessed, totalSkipped int64
@@ -569,6 +573,13 @@ func (s *Service) partitionWorker(
 	// records unsubmitted, so the worker then fails rather than report the range pruned.
 	if err := handlers.finish(chunkGroup.Wait); err != nil {
 		return 0, 0, err
+	}
+
+	// The raw query can see an empty cluster after the precheck and before assigning any
+	// partitions. Compare the exact client error here: errors.Is also matches other
+	// INVALID_NODE_ERRORs, including a partition that becomes unowned mid-query.
+	if queryErr != nil && queryErr.Error() == aerospike.ErrClusterIsEmpty.Error() {
+		return totalProcessed, totalSkipped, queryErr
 	}
 
 	if err := s.queryErrorOutcome(queryErr, partitionStart, partitionCount); err != nil {

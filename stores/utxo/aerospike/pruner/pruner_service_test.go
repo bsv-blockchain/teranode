@@ -734,11 +734,20 @@ func TestPartitionWorkerRawQuery(t *testing.T) {
 		require.Equal(t, len(held), countExisting(t, client, held), "the held batch deleted nothing")
 	})
 
-	t.Run("an empty cluster fails the worker", func(t *testing.T) {
-		require.NoError(t, container.Stop(context.Background(), nil))
-		require.Eventually(t, func() bool { return len(client.GetNodes()) == 0 }, time.Minute, 100*time.Millisecond)
+	t.Run("a cluster emptied after the precheck fails the worker", func(t *testing.T) {
+		require.NotEmpty(t, client.GetNodes())
+		service.beforeRawQueryFn = func() {
+			require.NoError(t, container.Stop(context.Background(), nil))
+			require.Eventually(t, func() bool { return len(client.GetNodes()) == 0 }, time.Minute, 100*time.Millisecond)
+		}
+		defer func() { service.beforeRawQueryFn = nil }()
 
 		_, _, err := service.partitionWorker(context.Background(), 9, 0, 4096)
+		require.ErrorIs(t, err, aerospike.ErrClusterIsEmpty)
+
+		// The worker's own precheck must still reject an already empty cluster.
+		service.beforeRawQueryFn = nil
+		_, _, err = service.partitionWorker(context.Background(), 9, 0, 4096)
 		require.ErrorIs(t, err, aerospike.ErrClusterIsEmpty)
 	})
 }
