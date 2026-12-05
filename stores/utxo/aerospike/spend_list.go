@@ -30,8 +30,9 @@ var _ utxo.MultiSpender = (*Store)(nil)
 
 // SpendMulti implements utxo.MultiSpender. It puts the spends of txs into the spend batcher sorted
 // by parent record, so a batch carries runs of spends of one record, and the batch sender sends
-// each run as one record operation. Each transaction keeps its own items, wait, answer, rollback
-// and lane counts, as its own spend-only SpendAndCreate would.
+// each run as one record operation. Each transaction keeps its own items, answer, rollback and
+// lane counts, as its own spend-only SpendAndCreate would; a part's transactions share one wait
+// deadline.
 func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, positions []uint64,
 	opts ...utxo.CreateOption) []utxo.SpendMultiResult {
 	results := make([]utxo.SpendMultiResult, len(txs))
