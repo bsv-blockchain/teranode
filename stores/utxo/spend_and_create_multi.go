@@ -466,35 +466,39 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
 	lanes.storedCopiesOf(existing, storedCopies)
 
-	notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
-		spent[i] = true
+	if multi, ok := s.(MultiSpender); ok {
+		notStarted = spendWaveGrouped(ctx, multi, txs, toSpend, blockHeight, items, existing, results, spent)
+	} else {
+		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
+			spent[i] = true
 
-		// The first wave wrote the record with its lane position; the spends name it, so a store
-		// that records the spender's position in each parent's slot records this one. A record that
-		// already existed spends with the position read back for it, or without one when the read
-		// gave none, counted as missing.
-		var spends []*Spend
-		var err error
+			// The first wave wrote the record with its lane position; the spends name it, so a store
+			// that records the spender's position in each parent's slot records this one. A record that
+			// already existed spends with the position read back for it, or without one when the read
+			// gave none, counted as missing.
+			var spends []*Spend
+			var err error
 
-		position := existing[i]
-		if md := results[i].Meta; md != nil {
-			position = md.LanePosition
-		}
+			position := existing[i]
+			if md := results[i].Meta; md != nil {
+				position = md.LanePosition
+			}
 
-		if position != lane.None {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
-		} else {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
-		}
+			if position != lane.None {
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
+			} else {
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
+			}
 
-		if err != nil {
-			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
+			if err != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 
-			return
-		}
+				return
+			}
 
-		results[i].Spends = spends
-	})
+			results[i].Spends = spends
+		})
+	}
 
 	if notStarted {
 		// A record whose spends never ran is not a written transaction.
@@ -1190,4 +1194,52 @@ const NettingStoreScheme = "utxoset"
 // no UTXO store, such as propagation.
 func NetsBelowCheckpointURL(storeURL *url.URL) bool {
 	return storeURL != nil && storeURL.Scheme == NettingStoreScheme
+}
+
+// spendWaveGrouped is the second wave for a store that spends many transactions in one call: every
+// member of toSpend in one SpendMulti, each spending with the same options and lane position as its
+// own spend-only call would. The call is detached from ctx, as each call of runDetachedWave is, and
+// SpendMulti bounds its own waits. It reports whether the wave did not start, as runDetachedWave
+// does.
+func spendWaveGrouped(ctx context.Context, multi MultiSpender, txs []*bt.Tx, toSpend []int,
+	blockHeight uint32, items *listItems, existing map[int]uint64, results []SpendAndCreateMultiResult, spent []bool) bool {
+	if len(toSpend) == 0 {
+		return false
+	}
+
+	if ctx.Err() != nil {
+		return true
+	}
+
+	waveTxs := make([]*bt.Tx, len(toSpend))
+	positions := make([]uint64, len(toSpend))
+
+	for k, i := range toSpend {
+		spent[i] = true
+		waveTxs[k] = txs[i]
+
+		// As in the per-transaction wave: the position the first wave wrote, or the one read back for
+		// a record that already existed.
+		positions[k] = existing[i]
+		if md := results[i].Meta; md != nil {
+			positions[k] = md.LanePosition
+		}
+	}
+
+	callCtx := context.WithoutCancel(ctx)
+
+	// The transactions' own options differ only in their txid and mined-block info, which a spend
+	// does not read, so the first member's stand for all of them.
+	out := multi.SpendMulti(callCtx, waveTxs, blockHeight, positions, items.option(toSpend[0]), WithSpendOnly(), withRequireParentOutputs())
+
+	for k, i := range toSpend {
+		if err := out[k].Err; err != nil {
+			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: out[k].Spends, Err: err}
+			continue
+		}
+
+		results[i].Spends = out[k].Spends
+	}
+
+	return false
 }
