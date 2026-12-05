@@ -3047,7 +3047,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// A store that spends many transactions in one call gets all of them first, so it can send the
 	// spends of one parent record together. A transaction that fails there goes through the
 	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
-	if multi, ok := u.utxoStore.(utxo.MultiSpender); ok && ctx.Err() == nil {
+	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
 		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
 	}
 

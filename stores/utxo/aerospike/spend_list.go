@@ -10,7 +10,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"golang.org/x/sync/errgroup"
 )
+
+// spendMultiFinishWidth bounds how many transactions of a part SpendMulti finishes at once. Most
+// finish at once, all their spends answered; a failed one runs its rollback, and a spend of a
+// missing parent looks up the spender's record, which one-call-per-transaction callers ran side by
+// side.
+const spendMultiFinishWidth = 256
 
 // spendMultiChunkSpends bounds how many spends SpendMulti puts into the spend batcher before it
 // waits for them. A transaction's spend wait starts once its part is in, so a wave far larger than
@@ -46,15 +53,33 @@ func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32
 // spendMultiPart spends the transactions from start on until spendMultiChunkSpends spends are in,
 // at least one transaction, and returns the index of the first one it left.
 func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blockHeight uint32, positions []uint64,
-	options *utxo.CreateOptions, results []utxo.SpendMultiResult) int {
+	options *utxo.CreateOptions, results []utxo.SpendMultiResult) (next int) {
 	var (
 		calls     []*spendCall
 		members   []int
 		spenders  []uint64
 		toEnqueue []*batchSpend
+		finished  bool
 	)
 
-	next := start
+	// A panic before the finishes answers every transaction of the part that has no answer yet;
+	// each finish recovers its own.
+	defer func() {
+		var err error
+		handleSpendPanic(recover(), &err, s.logger)
+
+		if err == nil || finished {
+			return
+		}
+
+		for i := start; i < next; i++ {
+			if results[i].Err == nil && results[i].Spends == nil {
+				results[i].Err = err
+			}
+		}
+	}()
+
+	next = start
 	for ; next < len(txs) && (next == start || len(toEnqueue) < spendMultiChunkSpends); next++ {
 		position := options.LanePosition
 		if positions != nil && positions[next] != lane.None {
@@ -93,17 +118,27 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 	// Each transaction's wait would start when it is waited on, one after another; the part's
 	// transactions went in together, so they share one deadline from now.
 	waitUntil := time.Now().Add(s.spendWaitTimeout())
+	finished = true
+
+	var group errgroup.Group
+	group.SetLimit(spendMultiFinishWidth)
 
 	for k, call := range calls {
 		call.waitUntil = waitUntil
 
-		spends, err := s.finishSpendCallSafe(ctx, call)
-		if err == nil {
-			s.countSpendLanes(spends, spenders[k])
-		}
+		group.Go(func() error {
+			spends, err := s.finishSpendCallSafe(ctx, call)
+			if err == nil {
+				s.countSpendLanes(spends, spenders[k])
+			}
 
-		results[members[k]] = utxo.SpendMultiResult{Spends: spends, Err: err}
+			results[members[k]] = utxo.SpendMultiResult{Spends: spends, Err: err}
+
+			return nil
+		})
 	}
+
+	_ = group.Wait()
 
 	return next
 }

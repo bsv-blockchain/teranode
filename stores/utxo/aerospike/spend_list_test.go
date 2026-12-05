@@ -30,6 +30,8 @@ type spendListFixture struct {
 	client  *uaerospike.Client
 	mu      sync.Mutex
 	batches []int
+	// digests holds the key digest of every record operation sent, in order.
+	digests []string
 }
 
 func newSpendListFixture(t *testing.T, utxoBatchSize int, adjust ...func(*settings.Settings)) *spendListFixture {
@@ -49,6 +51,10 @@ func newSpendListFixture(t *testing.T, utxoBatchSize int, adjust ...func(*settin
 	store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		f.mu.Lock()
 		f.batches = append(f.batches, len(records))
+
+		for _, record := range records {
+			f.digests = append(f.digests, string(record.BatchRec().Key.Digest()))
+		}
 		f.mu.Unlock()
 
 		return client.BatchOperate(policy, records)
@@ -138,6 +144,35 @@ func (f *spendListFixture) send(t *testing.T, items []*batchSpend, group *comple
 	require.Greater(t, len(f.batches), first, "the send made no batch")
 
 	return f.batches[first]
+}
+
+// operationsOn returns how many record operations went to parent's first record after the first
+// skip operations the store sent.
+func (f *spendListFixture) operationsOn(t *testing.T, parent *bt.Tx, skip int) int {
+	t.Helper()
+
+	key, err := aerospike.NewKey(f.store.namespace, f.store.setName, uaerospike.CalculateKeySource(parent.TxIDChainHash(), 0, f.store.utxoBatchSize))
+	require.NoError(t, err)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	n := 0
+	for _, digest := range f.digests[skip:] {
+		if digest == string(key.Digest()) {
+			n++
+		}
+	}
+
+	return n
+}
+
+// sent returns how many record operations the store has sent so far.
+func (f *spendListFixture) sent() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.digests)
 }
 
 // records returns how many record operations the store has sent so far.
@@ -400,5 +435,79 @@ func TestSpendMulti(t *testing.T) {
 		f.mu.Unlock()
 
 		require.Equal(t, 7, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
+	})
+
+	t.Run("a below-checkpoint list's second wave sends a record's spends together, and a repeat ends the same", func(t *testing.T) {
+		f := newSpendListFixture(t, 128, smallBatches)
+		funding, outside := f.parent(t, 1), f.parent(t, 11)
+
+		// parent is in the list; each child spends one of its outputs, so it spends in the second
+		// wave, and one output of outside. Unsorted, batches of 10 would hold five of outside's
+		// spends each.
+		parent := spender(t, funding, 0)
+		parent.Outputs = nil
+
+		for range 10 {
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 50))
+		}
+
+		txs := make([]*bt.Tx, 0, 11)
+		txs = append(txs, parent)
+
+		for vout := range uint32(10) {
+			child := bt.NewTx()
+			child.LockTime = NextUniqueLockTime()
+			require.NoError(t, child.From(parent.TxIDChainHash().String(), vout, parent.Outputs[vout].LockingScript.String(), parent.Outputs[vout].Satoshis))
+			require.NoError(t, child.From(outside.TxIDChainHash().String(), vout, outside.Outputs[vout].LockingScript.String(), outside.Outputs[vout].Satoshis))
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+			txs = append(txs, child)
+		}
+
+		apply := func() []utxo.SpendAndCreateMultiResult {
+			results, err := f.store.SpendAndCreateMulti(context.Background(), txs, spendListHeight, utxo.WithBelowCheckpoint(),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 8, BlockHeight: spendListHeight}), utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+
+			return results
+		}
+
+		before := f.sent()
+		for i, result := range apply() {
+			require.Equal(t, utxo.MultiTxCreated, result.Status, "transaction %d: %v", i, result.Err)
+		}
+
+		require.Equal(t, 1, f.operationsOn(t, outside, before), "outside's ten spends go as one operation")
+		require.Equal(t, 10, f.bins(t, outside, 0)[fields.SpentUtxos.String()])
+		require.Equal(t, 10, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
+
+		for i, result := range apply() {
+			require.Equal(t, utxo.MultiTxExisted, result.Status, "transaction %d on the repeat: %v", i, result.Err)
+		}
+
+		require.Equal(t, 10, f.bins(t, outside, 0)[fields.SpentUtxos.String()])
+		require.Equal(t, 10, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
+	})
+
+	t.Run("a data-only pass with the checkpoint marker repeats cleanly", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 6)
+		txs := spenders(t, parent, vouts(0, 5)...)
+
+		for attempt := range 2 {
+			for i, result := range f.store.SpendMulti(context.Background(), txs, spendListHeight, nil,
+				utxo.WithIgnoreLocked(true), utxo.WithLanePosition(lane.CheckpointSpender)) {
+				require.NoError(t, result.Err, "attempt %d, transaction %d", attempt, i)
+			}
+		}
+
+		bins := f.bins(t, parent, 0)
+		require.Equal(t, 5, bins[fields.SpentUtxos.String()])
+
+		slots, ok := bins[fields.SpendingLanePositions.String()].([]byte)
+		require.True(t, ok)
+
+		for vout := range 5 {
+			require.Equal(t, lane.CheckpointSpender, binary.LittleEndian.Uint64(slots[vout*8:]), "output %d", vout)
+		}
 	})
 }
