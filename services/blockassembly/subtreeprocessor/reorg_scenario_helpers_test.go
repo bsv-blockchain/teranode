@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -65,6 +66,11 @@ type reorgScenarioConfig struct {
 	pendingSpendsLost int
 	subtreeSize       int
 	diskTxMap         bool
+
+	// lanePositions runs the processor at utxostore_laneMigration shadow: each pending tx is loaded
+	// with scenarioLanePosition(hash), the UTXO store answers a lane position read with the same
+	// for every hash, and sc.laneKeeper records the lane bitmaps of the subtrees the processor builds.
+	lanePositions bool
 
 	// parallelThreshold is blockassembly_parallelSetIfNotExistsThreshold. Zero keeps the default of
 	// 10_000, below which the remainder pass adds node by node and never reaches the wasInserted
@@ -151,6 +157,19 @@ type reorgScenarioConfig struct {
 	// marks are measured on their own against Aerospike.
 	skipStoreMarks bool
 
+	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
+	reorgStoreDeadline time.Duration
+
+	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
+	mmapDir string
+
+	// storeConsumer, when set, answers every store request in place of the default listener,
+	// which answers ErrChan and Result as stored.
+	storeConsumer func(req NewSubtreeRequest)
+
+	// storedSet, when set, is the processor's stored set (WithStoredSet); the consumer fills it.
+	storedSet *StoredSet
+
 	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
 	// difference unless it is set, and a success as one when it is.
 	expectErr bool
@@ -173,6 +192,9 @@ type reorgScenario struct {
 	pendingIDs []scenarioID
 	winnerIDs  []scenarioID
 	rawD1Txs   []*bt.Tx
+
+	// laneKeeper is set with cfg.lanePositions.
+	laneKeeper *recordingLaneKeeper
 
 	// cbChildTxs are the pending transactions that spend the lost block's coinbase, and
 	// lostCoinbase is that coinbase.
@@ -547,6 +569,48 @@ func pickSpread(ids []scenarioID, n int) []scenarioID {
 	return out
 }
 
+// parentsFirst keeps ids in their order, except that a transaction whose scenario parent is also in
+// ids follows that parent directly. The winning blocks are consecutive slices of the result, so a
+// child is never in an earlier block than its parent, nor before it in the same block.
+func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
+	inIDs := make(map[scenarioID]struct{}, len(ids))
+	for _, id := range ids {
+		inIDs[id] = struct{}{}
+	}
+
+	waiting := make(map[scenarioID][]scenarioID)
+	out := make([]scenarioID, 0, len(ids))
+	for _, id := range ids {
+		if extra, ok := sc.extraParent[id]; ok {
+			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
+				waiting[extra.parent] = append(waiting[extra.parent], id)
+			}
+		}
+	}
+
+	var emit func(id scenarioID)
+
+	emit = func(id scenarioID) {
+		out = append(out, id)
+
+		for _, child := range waiting[id] {
+			emit(child)
+		}
+	}
+
+	for _, id := range ids {
+		if extra, ok := sc.extraParent[id]; ok {
+			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
+				continue
+			}
+		}
+
+		emit(id)
+	}
+
+	return out
+}
+
 // placeCoinbaseChildren replaces spread-out pending transactions that have no parent or child in the
 // scenario with the coinbase children. They are never hits, which only take kindPending ones.
 func (sc *reorgScenario) placeCoinbaseChildren(t testing.TB) {
@@ -709,48 +773,6 @@ func (sc *reorgScenario) planRemoveMap(t testing.TB, hitPositions []uint32) {
 		sc.removeIDs = append(sc.removeIDs, id)
 		sc.droppedIDs = append(sc.droppedIDs, id)
 	}
-}
-
-// parentsFirst keeps ids in their order, except that a transaction whose scenario parent is also in
-// ids follows that parent directly. The winning blocks are consecutive slices of the result, so a
-// child is never in an earlier block than its parent, nor before it in the same block.
-func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
-	inIDs := make(map[scenarioID]struct{}, len(ids))
-	for _, id := range ids {
-		inIDs[id] = struct{}{}
-	}
-
-	waiting := make(map[scenarioID][]scenarioID)
-	out := make([]scenarioID, 0, len(ids))
-	for _, id := range ids {
-		if extra, ok := sc.extraParent[id]; ok {
-			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
-				waiting[extra.parent] = append(waiting[extra.parent], id)
-			}
-		}
-	}
-
-	var emit func(id scenarioID)
-
-	emit = func(id scenarioID) {
-		out = append(out, id)
-
-		for _, child := range waiting[id] {
-			emit(child)
-		}
-	}
-
-	for _, id := range ids {
-		if extra, ok := sc.extraParent[id]; ok {
-			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
-				continue
-			}
-		}
-
-		emit(id)
-	}
-
-	return out
 }
 
 // addParentEdges picks the pending transactions that spend another scenario transaction: first the
@@ -1040,14 +1062,31 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
+	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
 
 	if sc.cfg.parallelThreshold > 0 {
 		tSettings.BlockAssembly.ParallelSetIfNotExistsThreshold = sc.cfg.parallelThreshold
 	}
 
 	var opts []Options
+
+	if sc.cfg.lanePositions {
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		sc.utxo.Store = &scenarioLaneStore{Store: sc.utxo.Store}
+		sc.laneKeeper = newRecordingLaneKeeper()
+		opts = append(opts, WithLaneBitmapsKeeper(sc.laneKeeper))
+	}
+
 	if sc.cfg.diskTxMap {
 		opts = append(opts, WithTxMapDirs([]string{t.TempDir()}))
+	}
+
+	if sc.cfg.storedSet != nil {
+		opts = append(opts, WithStoredSet(sc.cfg.storedSet))
+	}
+
+	if sc.cfg.mmapDir != "" {
+		opts = append(opts, WithMmapDir(sc.cfg.mmapDir))
 	}
 
 	newSubtreeChan := make(chan NewSubtreeRequest, 1024)
@@ -1058,10 +1097,13 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	go func() {
 		defer close(listenerDone)
 
+		consume := sc.cfg.storeConsumer
+		if consume == nil {
+			consume = answerStored
+		}
+
 		for req := range newSubtreeChan {
-			if req.ErrChan != nil {
-				req.ErrChan <- nil
-			}
+			consume(req)
 		}
 	}()
 
@@ -1087,6 +1129,10 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 		for i, id := range ids {
 			txs[i] = sc.tx(t, id)
 			batch[i] = &utxo.UnminedTransaction{Node: &txs[i].node, TxInpoints: &txs[i].inpoints, CreatedAt: start + i}
+
+			if sc.cfg.lanePositions {
+				batch[i].LanePosition = scenarioLanePosition(txs[i].node.Hash)
+			}
 		}
 
 		require.NoError(t, stp.AddNodesDirectly(batch, true))
@@ -1151,8 +1197,34 @@ func (sc *reorgScenario) startIntake(tps int) (stop func() int) {
 	}
 }
 
-// run moves B back and the winning blocks forward through reorgBlocks.
+// answerStored answers a store request as a store that stored it.
+func answerStored(req NewSubtreeRequest) {
+	if req.Result != nil {
+		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+	}
+
+	if req.ErrChan != nil {
+		req.ErrChan <- nil
+	}
+}
+
+// run moves B back and the winning blocks forward through reorgBlocks, then runs the queue drain the
+// fast path leaves for after the reorg's response, as the dispatcher does.
 func (sc *reorgScenario) run(t testing.TB) error {
+	t.Helper()
+
+	if err := sc.runWithoutDrain(t); err != nil {
+		return err
+	}
+
+	sc.stp.runDeferredReorgDrain(context.Background())
+
+	return nil
+}
+
+// runWithoutDrain is run up to the reorg's response: what block assembly sees when it publishes the
+// first template.
+func (sc *reorgScenario) runWithoutDrain(t testing.TB) error {
 	t.Helper()
 
 	return sc.stp.reorgBlocks(context.Background(), []*model.Block{sc.lost}, sc.forward)
