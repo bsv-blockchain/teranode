@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index c5d9aaf43..059b90b36 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -483,13 +483,13 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
+ 	// as in a move-back, so the subtrees built from it keep complete lane bitmaps.
+ 	d1Positions := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
+ 
+ 	for i := range plan.d1Nodes {
+ 		var d1Position uint64
+ 		if d1Positions != nil {
+-			d1Position = d1Positions[i]
++			d1Position = 0 // mutant: D1 goes into the map without the position the store holds
+ 		}
+ 
+ 		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
+ 			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
+ 		}
+ 	}
