@@ -22,15 +22,16 @@ import (
 // saved beside each subtree (laneRows). Quick validation runs no subtree validation, so it builds
 // them from the records it writes itself. A record utxoset or Aerospike creates for the block comes
 // back with the lane position it was written with; one that comes back without a valid position, as
-// a SQL-store create does, is left out and counted. A record that already existed, written by an
-// earlier attempt of the block or stored unmined before it, is read back for its position, because
-// the position the store took for this attempt was burned, not written. A transaction skipped as
-// unspendable is looked up only in a batch that found records already written, as for the restamp
-// with the block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are the ones P2
-// builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with the
-// coinbase left out, since block assembly creates it. A redone block reads back every record the
-// first attempt wrote, so on utxoset and Aerospike it gets the same rows, and no record takes a
-// second position.
+// a SQL-store create does, is left out and counted. A record the list found already written, by an
+// earlier attempt of the block or before it, is read back for its position, because the position
+// the store took for this attempt was burned, not written. A transaction skipped as unspendable is
+// looked up only in a batch that found records already written, as for the restamp with the
+// block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are
+// the ones P2 builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with
+// the coinbase left out, since block assembly creates it. A redone block reads back every record
+// the first attempt wrote, so no record takes a second position, and on utxoset and Aerospike it
+// gets the first attempt's rows plus any skipped transaction stored before the block, which the
+// redo finds and the first attempt did not look for.
 
 // quickLanePendingMax is how many positions a block's collection holds unsorted, at 8 bytes each,
 // before it adds them to its per-lane bitmaps. The bitmaps' own size depends on how the positions
