@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/stretchr/testify/require"
@@ -100,7 +101,13 @@ func (l *phaseLogger) indexOfLine(prefix string) int {
 func newDeferredDrainScenario(t *testing.T) (*reorgScenario, *phaseLogger) {
 	t.Helper()
 
-	sc := newReorgScenario(t, smallScenarioConfig())
+	return newDeferredDrainScenarioWith(t, smallScenarioConfig())
+}
+
+func newDeferredDrainScenarioWith(t *testing.T, cfg reorgScenarioConfig) (*reorgScenario, *phaseLogger) {
+	t.Helper()
+
+	sc := newReorgScenario(t, cfg)
 	sc.stp.settings.BlockAssembly.ReorgFastPath = true
 
 	logger := &phaseLogger{}
@@ -265,65 +272,98 @@ func TestReorgScenario_FastPathFiltersALateBatchAgainstTheKeptSet(t *testing.T) 
 }
 
 // Through the dispatcher: the reorg answers while the drain is still held, block assembly is told the
-// processor is busy with it, a mining candidate asked for meanwhile is answered at once, and the drain then
-// runs to the end.
+// processor is busy with it, a mining candidate asked for meanwhile is answered at once from the state
+// before the drain, and the drain then runs to the end.
 func TestReorgScenario_FastPathDispatcherAnswersBeforeTheDrainRuns(t *testing.T) {
-	sc, _ := newDeferredDrainScenario(t)
+	newTip := func(sc *reorgScenario) chainhash.Hash { return *sc.forward[len(sc.forward)-1].Header.Hash() }
 
-	held, release := make(chan struct{}), make(chan struct{})
-
-	drainStartHook = func() {
-		close(held)
-		<-release
+	tests := []struct {
+		name        string
+		subtreeSize int
+		check       func(t *testing.T, sc *reorgScenario, incomplete, precomputed *PrecomputedMiningData)
+	}{
+		{
+			name:        "completed subtrees",
+			subtreeSize: 64,
+			check: func(t *testing.T, sc *reorgScenario, incomplete, precomputed *PrecomputedMiningData) {
+				require.Nil(t, incomplete, "with completed subtrees there is no incomplete snapshot: candidates use the precomputed data")
+				require.NotNil(t, precomputed, "a caller gets mining data while the drain runs")
+				require.NotEmpty(t, precomputed.Subtrees)
+				require.Equal(t, newTip(sc), *precomputed.PreviousHeader.Hash(), "the mining data builds on the new tip")
+			},
+		},
+		{
+			name:        "only an open subtree",
+			subtreeSize: 4096,
+			check: func(t *testing.T, sc *reorgScenario, incomplete, _ *PrecomputedMiningData) {
+				require.NotNil(t, incomplete, "the open subtree copied before the drain is served")
+				require.True(t, incomplete.IsFromIncomplete)
+				require.Len(t, incomplete.Subtrees, 1)
+				require.Greater(t, incomplete.Subtrees[0].Length(), 1, "the copy holds what the reorg left in block assembly")
+				require.Equal(t, newTip(sc), *incomplete.PreviousHeader.Hash(), "the copy builds on the new tip")
+			},
+		},
 	}
 
-	t.Cleanup(func() { drainStartHook = nil })
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.subtreeSize = tt.subtreeSize
 
-	var arrivals []scenarioID
+			sc, _ := newDeferredDrainScenarioWith(t, cfg)
 
-	onFirstFastBeat(sc, func() { arrivals = queueIntake(t, sc, 0, 30) })
+			held, release := make(chan struct{}), make(chan struct{})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+			drainStartHook = func() {
+				close(held)
+				<-release
+			}
 
-	sc.stp.Start(ctx)
+			t.Cleanup(func() { drainStartHook = nil })
 
-	reorgDone := make(chan error, 1)
-	go func() { reorgDone <- sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward) }()
+			var arrivals []scenarioID
 
-	select {
-	case <-held:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the drain never started")
-	}
+			onFirstFastBeat(sc, func() { arrivals = queueIntake(t, sc, 0, 30) })
 
-	select {
-	case err := <-reorgDone:
-		require.NoError(t, err, "the reorg answers while the drain is held")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the reorg was held back by its drain")
-	}
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 
-	require.True(t, sc.stp.DrainingAfterBlock(), "block assembly is told the drain is running")
-	require.EqualValues(t, 30, sc.stp.QueueLength(), "the queue is still full")
+			sc.stp.Start(ctx)
 
-	start := time.Now()
-	data := sc.stp.GetIncompleteSubtreeMiningData(ctx)
-	require.Less(t, time.Since(start), time.Second, "a mining candidate asked for meanwhile is not held behind the drain")
-	require.Nil(t, data, "with completed subtrees there is no incomplete snapshot: candidates use the precomputed data")
+			reorgDone := make(chan error, 1)
+			go func() { reorgDone <- sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward) }()
 
-	precomputed := sc.stp.GetPrecomputedMiningData()
-	require.NotNil(t, precomputed, "a caller gets mining data while the drain runs")
-	require.NotEmpty(t, precomputed.Subtrees)
-	require.Equal(t, sc.forward[len(sc.forward)-1].Header.Hash(), precomputed.PreviousHeader.Hash(), "the mining data builds on the new tip")
+			select {
+			case <-held:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the drain never started")
+			}
 
-	close(release)
+			select {
+			case err := <-reorgDone:
+				require.NoError(t, err, "the reorg answers while the drain is held")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the reorg was held back by its drain")
+			}
 
-	require.Eventually(t, func() bool { return !sc.stp.DrainingAfterBlock() && sc.stp.QueueLength() == 0 }, 5*time.Second, time.Millisecond)
+			require.True(t, sc.stp.DrainingAfterBlock(), "block assembly is told the drain is running")
+			require.EqualValues(t, 30, sc.stp.QueueLength(), "the queue is still full")
 
-	hashes := sc.stp.GetTransactionHashes(ctx)
+			start := time.Now()
+			incomplete := sc.stp.GetIncompleteSubtreeMiningData(ctx)
+			require.Less(t, time.Since(start), time.Second, "a mining candidate asked for meanwhile is not held behind the drain")
 
-	for _, id := range arrivals {
-		require.Contains(t, hashes, sc.hash(id))
+			tt.check(t, sc, incomplete, sc.stp.GetPrecomputedMiningData())
+
+			close(release)
+
+			require.Eventually(t, func() bool { return !sc.stp.DrainingAfterBlock() && sc.stp.QueueLength() == 0 }, 5*time.Second, time.Millisecond)
+
+			hashes := sc.stp.GetTransactionHashes(ctx)
+
+			for _, id := range arrivals {
+				require.Contains(t, hashes, sc.hash(id))
+			}
+		})
 	}
 }

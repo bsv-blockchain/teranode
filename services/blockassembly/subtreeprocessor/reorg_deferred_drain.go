@@ -68,6 +68,8 @@ func (stp *SubtreeProcessor) runDeferredReorgDrain(ctx context.Context) {
 	if drainErr = stp.runHandlerWithRecover("deferredReorgDrain", func() error {
 		return stp.drainQueueAfterBlock(ctx, drain)
 	}); drainErr != nil {
+		// recorded now, so the cleanup below is not counted as the phase that failed
+		stp.phases.fail()
 		stp.logger.Errorf("[SubtreeProcessor][reorgInPlace] error draining the queue after the reorg, requesting a block assembly reset: %v", drainErr)
 		stp.drainResetRequested.Store(true)
 	}
@@ -78,7 +80,7 @@ func (stp *SubtreeProcessor) runDeferredReorgDrain(ctx context.Context) {
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_inplace_drain")
 
-	// a failed drain is recorded by the deferred finish, as after_last_phase
+	// a failed drain was recorded above, as after_last_phase
 	if drainErr == nil {
 		stp.phases.done("fast_drain")
 	}
