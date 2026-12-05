@@ -7216,12 +7216,12 @@
 <tr>
 <td>Every pull request that changes files outside <code>docs/</code></td>
 <td><code>teranode_pr_smoketests.yaml</code></td>
-<td><code>make smoketest</code> (3 shards), <code>make prunertest</code>, <code>make legacy-sync</code>, <code>make chainintegrity</code>, and <code>make sequentialtest-shard</code> (10 shards, split by the measured times in <code>test/sequentialtest/durations.tsv</code>)</td>
+<td><code>make smoketest</code> (3 shards), <code>make prunertest</code>, <code>make legacy-sync</code>, <code>make chainintegrity</code>, and <code>make sequentialtest-shard</code> (5 shards, split by the measured times in <code>test/sequentialtest/durations.tsv</code>). <code>make prunertest</code> and <code>make chainintegrity</code> share one job.</td>
 </tr>
 <tr>
 <td>Every pull request that changes <code>fuzz.yaml</code> or the <code>Makefile</code></td>
 <td><code>fuzz.yaml</code></td>
-<td>Each fuzz target for 20 seconds</td>
+<td>Each fuzz target for 20 seconds: one job per target when <code>fuzz.yaml</code> changes, otherwise <code>make fuzz</code> in one job</td>
 </tr>
 <tr>
 <td>Every push to <code>main</code>, <code>staging</code> or <code>release/*</code>, and every <code>v*</code> tag</td>
