@@ -119,8 +119,9 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 
 	scanning = false
 
-	// A stable sort keeps the transactions' order within a record, so of two claims to one output
-	// the batch sender keeps the earlier transaction's, as it would have without the sort.
+	// A stable sort keeps the transactions' order within a record, so when two claims to one output
+	// land in one batch, the batch sender keeps the earlier transaction's. Two claims split across a
+	// batch boundary can reach the server in either order, as without the sort.
 	slices.SortStableFunc(toEnqueue, func(a, b *batchSpend) int {
 		if c := bytes.Compare(a.spend.TxID[:], b.spend.TxID[:]); c != 0 {
 			return c
