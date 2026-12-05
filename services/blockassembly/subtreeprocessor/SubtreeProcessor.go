@@ -4920,6 +4920,12 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration, storeDeadline time.Time) error {
 	for i, result := range results {
 		var r StoreResult
+
+		// The timer fires once, and an earlier wait may have read it.
+		if !time.Now().Before(storeDeadline) {
+			expired = pastStoreDeadline
+		}
+
 		select {
 		case r = <-result:
 		case <-expired:

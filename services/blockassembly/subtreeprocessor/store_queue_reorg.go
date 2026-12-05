@@ -111,6 +111,15 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 	})
 }
 
+// pastStoreDeadline is always ready: past the store deadline, a wait takes only a result that is
+// already in.
+var pastStoreDeadline = func() <-chan time.Time {
+	c := make(chan time.Time)
+	close(c)
+
+	return c
+}()
+
 // awaitOne waits for one request and reports whether the queue dropped it instead.
 func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time, storeDeadline time.Time) (dropped bool, err error) {
 	if it == nil {
@@ -132,6 +141,11 @@ func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int,
 		}
 
 		return false, nil
+	}
+
+	// The caller's timer fires once, and an earlier wait may have read it.
+	if !time.Now().Before(storeDeadline) {
+		timer = pastStoreDeadline
 	}
 
 	select {
