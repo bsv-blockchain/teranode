@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
@@ -79,6 +80,104 @@ func TestPrunerSkipsUnminedRecords(t *testing.T) {
 			require.NoError(t, store.db.QueryRowContext(ctx, `SELECT count(*) FROM transactions WHERE delete_at_height <= $1 AND hash = $2`, pruneHeight, testHash(1)).Scan(&matching))
 			require.Zero(t, matching)
 		})
+	}
+}
+
+// A prune deletes in statements of pruner_utxoChunkSize transactions, each committed on its own,
+// so a candidate held by another transaction stops only its own chunk. A candidate whose DAH that
+// transaction clears is rechecked when the lock is released, and kept.
+func TestPrunerDeletesInChunks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping Postgres integration test in short mode")
+	}
+
+	const candidates = 7
+
+	cases := []struct {
+		name     string
+		hold     string // run by the holder on the last candidate
+		wantLeft int    // after the holder commits and the prune finishes
+	}{
+		{name: "held candidate is deleted once released", hold: `SELECT id FROM transactions WHERE hash = $1 FOR UPDATE`},
+		{name: "candidate whose DAH is cleared is kept", hold: `UPDATE transactions SET delete_at_height = NULL WHERE hash = $1`, wantLeft: 1},
+	}
+
+	for _, tc := range cases {
+		for _, defensive := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defensive=%v", tc.name, defensive), func(t *testing.T) {
+				ResetPrunerServiceForTests()
+				t.Cleanup(ResetPrunerServiceForTests)
+
+				store, ctx := setupPostgresStore(t)
+				store.settings.Pruner.UTXODefensiveEnabled = defensive
+				store.settings.Pruner.UTXOChunkSize = 2
+
+				prunerSvc, err := store.GetPrunerService()
+				require.NoError(t, err)
+
+				// The last candidate has the highest DAH and is inserted last, so every scan
+				// order puts it in the last chunk.
+				for i := 1; i <= candidates; i++ {
+					_, err = store.db.ExecContext(ctx, `
+						INSERT INTO transactions (hash, version, lock_time, fee, size_in_bytes, delete_at_height)
+						VALUES ($1, 1, 0, 0, 100, $2)`, testHash(byte(i)), 90+i)
+					require.NoError(t, err)
+				}
+
+				holder, err := store.db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+
+				defer func() { _ = holder.Rollback() }()
+
+				_, err = holder.ExecContext(ctx, tc.hold, testHash(candidates))
+				require.NoError(t, err)
+
+				type result struct {
+					n   int64
+					err error
+				}
+
+				res := make(chan result, 1)
+
+				go func() {
+					n, err := prunerSvc.Prune(ctx, 100, "chunks")
+					res <- result{n, err}
+				}()
+
+				// Wait for the prune's DELETE itself to block: the background conflicting-index
+				// build also waits on the holder, so a wait on any lock is not enough.
+				require.Eventually(t, func() bool {
+					var waiting int
+
+					require.NoError(t, store.db.QueryRowContext(ctx, `
+						SELECT count(*) FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%DELETE FROM transactions%'`).Scan(&waiting))
+
+					return waiting > 0
+				}, 10*time.Second, 10*time.Millisecond, "the prune never blocked on the held candidate")
+
+				var left int
+
+				require.NoError(t, store.db.QueryRowContext(ctx, `SELECT count(*) FROM transactions`).Scan(&left))
+				require.LessOrEqual(t, left, store.settings.Pruner.UTXOChunkSize, "the chunks before the held one must already be deleted")
+
+				require.NoError(t, holder.Commit())
+
+				var r result
+
+				select {
+				case r = <-res:
+				case <-time.After(30 * time.Second):
+					t.Fatal("the prune did not finish after the holder committed")
+				}
+
+				require.NoError(t, r.err)
+				require.Equal(t, int64(candidates-tc.wantLeft), r.n)
+
+				require.NoError(t, store.db.QueryRowContext(ctx, `SELECT count(*) FROM transactions`).Scan(&left))
+				require.Equal(t, tc.wantLeft, left)
+			})
+		}
 	}
 }
 

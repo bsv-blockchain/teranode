@@ -248,6 +248,10 @@ parallel, at most `UTXOChunkGroupLimit` chunks at a time. Higher chunk sizes mea
 parallelism overhead and more memory per chunk; higher group limits mean more parallelism, faster
 pruning and higher resource usage.
 
+On the SQL UTXO store (`postgres://`, `sqlite://`), `UTXOChunkSize` is the number of transactions
+one pruner `DELETE` statement removes. Each statement commits on its own, and a value below 1 means
+1000.
+
 `UTXOChunkGroupLimit` is bounded by the Aerospike connection pool. On startup the pruner validates
 `(workers × chunkGroupLimit) + workers` against `ConnectionQueueSize × ConnectionPoolWarningThreshold`
 and reduces the group limit if it would exceed the threshold. `settings.conf` deliberately ships a
