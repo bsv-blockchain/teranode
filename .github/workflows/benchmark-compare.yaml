@@ -7,6 +7,13 @@ on:
 env:
   GO_VERSION: "1.27.0"
   BENCHSTAT: golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
+  # The PR and base binaries run from one shell, so testcontainers gives them the same
+  # session ID and each reuses the reaper the other left running. When the two sides pin
+  # different testcontainers-go versions, the reaper images differ, and the side that finds
+  # the other's reaper deadlocks before its container starts. -test.timeout does not cover
+  # benchmarks, so the job hangs until its timeout. The test jobs run without the reaper too;
+  # TestMain stops the shared containers.
+  TESTCONTAINERS_RYUK_DISABLED: "true"
 
 jobs:
   bench:
