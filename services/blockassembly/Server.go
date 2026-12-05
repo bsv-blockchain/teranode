@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,6 +148,20 @@ type BlockAssembly struct {
 	// lateAnnounce carries to the notification sender the subtrees a retry stored after their first
 	// write failed. Nil when a BlockAssembly is built without New.
 	lateAnnounce chan chainhash.Hash
+
+	// storedSet is the set of subtree roots whose files are stored, shared with the subtree
+	// processor, which cuts its templates at it. Nil unless blockassembly_storedPrefixTemplate is on.
+	storedSet *subtreeprocessor.StoredSet
+
+	// storeQueue takes the subtree processor's store requests in place of newSubtreeChan, so that
+	// none of them blocks it. Nil unless blockassembly_storedPrefixTemplate is on.
+	storeQueue *subtreeprocessor.StoreQueue
+
+	// metaSem and writeSem are the slots of the two stages of a store with the store queue: the
+	// meta builds, sized to the cores, and the blob writes, sized to the storage. Nil, meaning no
+	// limit, without the queue. Set before the workers start.
+	metaSem  chan struct{}
+	writeSem chan struct{}
 
 	// blockSubmissionChan handles block submission requests
 	blockSubmissionChan chan *BlockSubmissionRequest
@@ -389,6 +404,17 @@ func (ba *BlockAssembly) Init(ctx context.Context) (err error) {
 
 	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees)}
 
+	// one set, written by the store workers and read by the subtree processor
+	if ba.settings.BlockAssembly.StoredPrefixTemplate {
+		ba.storedSet = subtreeprocessor.NewStoredSet()
+		assemblerOpts = append(assemblerOpts, WithStoredSet(ba.storedSet))
+
+		ba.storeQueue = subtreeprocessor.NewStoreQueue(uint64(max(ba.settings.BlockAssembly.StoreQueueMaxMB, 0)) << 20)
+		assemblerOpts = append(assemblerOpts, WithStoreQueue(ba.storeQueue))
+
+		ba.metaSem, ba.writeSem = ba.storeStageSlots()
+	}
+
 	// at utxostore_laneMigration shadow the subtree processor keeps each chained subtree's lane
 	// bitmaps here, for the rows of the blocks this node mines (lane_rows.go)
 	if ba.keepsLanePositions() {
@@ -630,7 +656,16 @@ func (ba *BlockAssembly) runSubtreeRetryProcessor(ctx context.Context, subtreeRe
 		select {
 		case <-ctx.Done():
 			ba.logger.Infof("Stopping subtree retry processor")
-			return
+
+			// nothing reads the channel after this: cancel what is queued, so each request settles
+			for {
+				select {
+				case subtreeRetry := <-subtreeRetryChan:
+					subtreeRetry.cancelled(ctx.Err())
+				default:
+					return
+				}
+			}
 		case subtreeRetry := <-subtreeRetryChan:
 			ba.processSubtreeRetry(ctx, subtreeRetry, subtreeRetryChan)
 		}
@@ -656,6 +691,12 @@ type subtreeStorageResult struct {
 // runNewSubtreeListener handles incoming requests for new subtrees.
 // It uses a worker pool for parallel storage and ensures notifications are sent in order.
 func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeChan <-chan subtreeprocessor.NewSubtreeRequest, subtreeRetryChan chan *subtreeRetrySend) {
+	if ba.storeQueue != nil {
+		ba.runStoreQueueListener(ctx, subtreeRetryChan)
+
+		return
+	}
+
 	numWorkers := ba.settings.BlockAssembly.SubtreeStorageWorkers
 	if numWorkers <= 0 {
 		numWorkers = 4
@@ -670,7 +711,7 @@ func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeCh
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ba.subtreeStorageWorker(ctx, workChan, subtreeRetryChan, resultChan)
+			ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, subtreeRetryChan, resultChan)
 		}()
 	}
 
@@ -711,15 +752,64 @@ func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeCh
 	}
 }
 
-// subtreeStorageWorker processes subtree storage work items in parallel.
-func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, workChan <-chan *subtreeStorageWork, subtreeRetryChan chan *subtreeRetrySend, resultChan chan<- *subtreeStorageResult) {
-	for work := range workChan {
+// runStoreQueueListener is the listener with blockassembly_storedPrefixTemplate on: the workers take
+// requests from the store queue themselves, which gives each its sequence number at pickup, so a
+// request the queue drops before pickup leaves no gap for the in-order sender to wait on.
+func (ba *BlockAssembly) runStoreQueueListener(ctx context.Context, subtreeRetryChan chan *subtreeRetrySend) {
+	// A worker holds a request through its meta build and its writes, so there are enough of them
+	// to fill both stages. What is in flight stays bounded by the queue's byte limit.
+	numWorkers := cap(ba.metaSem) + cap(ba.writeSem)
+
+	resultChan := make(chan *subtreeStorageResult, numWorkers*2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) {
+				request, seq, ok := ba.storeQueue.Take(ctx)
+
+				return &subtreeStorageWork{seq: seq, request: request}, ok
+			}, subtreeRetryChan, resultChan)
+		}()
+	}
+
+	notifyDone := make(chan struct{})
+	go func() {
+		defer close(notifyDone)
+		ba.subtreeNotificationSender(ctx, resultChan)
+	}()
+
+	<-ctx.Done()
+	ba.logger.Infof("Stopping subtree listener")
+	wg.Wait()
+	close(resultChan)
+	<-notifyDone
+}
+
+// subtreeStorageWorker processes subtree storage work items in parallel, each taken from next until
+// it reports false.
+func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, next func() (*subtreeStorageWork, bool), subtreeRetryChan chan *subtreeRetrySend, resultChan chan<- *subtreeStorageResult) {
+	for work, ok := next(); ok; work, ok = next() {
 		select {
 		case <-ctx.Done():
+			ba.cancelUnstored(work.request, ctx.Err())
 			work.request.Done()
 
 			return
 		default:
+		}
+
+		// Nothing to store: announce a subtree that is stored, in order with the others.
+		if work.request.AnnounceOnly {
+			select {
+			case resultChan <- &subtreeStorageResult{seq: work.seq, request: work.request, storedOK: true}:
+			case <-ctx.Done():
+				return
+			}
+
+			continue
 		}
 
 		result := &subtreeStorageResult{
@@ -772,7 +862,15 @@ func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, workChan <-ch
 
 		// Send error back to caller if channel exists.
 		sendCallerErr(ctx, work.request.ErrChan, result.err)
+		work.request.Answered(result.err)
 	}
+}
+
+// cancelUnstored settles a request whose store never started as cancelled: its result is posted and
+// the store queue stops charging its bytes.
+func (ba *BlockAssembly) cancelUnstored(request subtreeprocessor.NewSubtreeRequest, err error) {
+	metaApplicable := request.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
+	newSubtreeStoreOutcome(request, metaApplicable, nil).abortCancelled(err)
 }
 
 // sendCallerErr delivers err on the caller's ErrChan, if any, abandoning the
@@ -1011,8 +1109,8 @@ func (ba *BlockAssembly) handleRetryLogic(ctx context.Context, subtreeRetry *sub
 			return
 		}
 
-		// re-add the subtree to the retry queue
-		subtreeRetryChan <- subtreeRetry
+		// re-add the subtree to the retry queue, unless the processor has stopped reading it
+		sendRetry(ctx, subtreeRetryChan, subtreeRetry)
 	}()
 }
 
@@ -1126,14 +1224,122 @@ func (ba *BlockAssembly) buildSubtreeMetaReportingReadError(subtreeRequest subtr
 	return subtreeMetaBytes, true
 }
 
+// storeStageSlots makes the slots of the meta stage and the writer stage from the settings.
+func (ba *BlockAssembly) storeStageSlots() (meta, writes chan struct{}) {
+	storageWorkers := ba.settings.BlockAssembly.SubtreeStorageWorkers
+	if storageWorkers <= 0 {
+		storageWorkers = 4
+	}
+
+	metaWidth := ba.settings.BlockAssembly.SubtreeStorageMetaWorkers
+	if metaWidth <= 0 {
+		metaWidth = runtime.GOMAXPROCS(0)
+	}
+
+	// Default: the write concurrency of the old path, where each worker has a subtree write and a
+	// meta write in flight.
+	writers := ba.settings.BlockAssembly.SubtreeStorageWriters
+	if writers <= 0 {
+		writers = 2 * storageWorkers
+	}
+
+	return make(chan struct{}, metaWidth), make(chan struct{}, writers)
+}
+
+// acquireStage takes a slot of a stage, waiting for one, and returns the function that gives it
+// back. A nil stage has no limit.
+func acquireStage(ctx context.Context, stage chan struct{}) (release func(), err error) {
+	if stage == nil {
+		return func() {}, nil
+	}
+
+	select {
+	case stage <- struct{}{}:
+		return func() { <-stage }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// setStaged is a write to the subtree store that holds a slot of the writer stage while it runs. It
+// observes the step metric of the write (subtree_write, meta_write) from the moment it has the slot,
+// so the metric leaves out the slot wait, as meta_build does.
+func (ba *BlockAssembly) setStaged(ctx context.Context, stage chan struct{}, step string, key []byte, fileType fileformat.FileType, value []byte, dah uint32) error {
+	release, err := acquireStage(ctx, stage)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	writeStart := time.Now()
+	defer func() {
+		prometheusBlockAssemblySubtreeStoreStep.WithLabelValues(step).Observe(time.Since(writeStart).Seconds())
+	}()
+
+	return ba.subtreeStore.Set(ctx, key, fileType, value, options.WithDeleteAt(dah))
+}
+
+// stagesFor is the meta and writer slots a request goes through. A snapshot has none: the subtree
+// processor waits for it, so it must not queue behind the chain writes of a reorg.
+func (ba *BlockAssembly) stagesFor(req subtreeprocessor.NewSubtreeRequest) (meta, writes chan struct{}) {
+	if req.Class == subtreeprocessor.StoreClassSnapshot {
+		return nil, nil
+	}
+
+	return ba.metaSem, ba.writeSem
+}
+
+// setDAHStaged is SetDAH holding a slot of the writer stage, so a DAH update of a stored subtree or
+// meta counts against the writers like a first write. Lane bitmap writes, retries and snapshots
+// take no slot.
+func (ba *BlockAssembly) setDAHStaged(ctx context.Context, stage chan struct{}, key []byte, fileType fileformat.FileType, dah uint32) error {
+	release, err := acquireStage(ctx, stage)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	return ba.subtreeStore.SetDAH(ctx, key, fileType, dah)
+}
+
+// sendRetry hands an entry to the retry processor, giving up when ctx ends so shutdown cannot hang on
+// a full channel. An entry it gave up on settles its parts as cancelled, so the request still settles.
+func sendRetry(ctx context.Context, ch chan *subtreeRetrySend, entry *subtreeRetrySend) {
+	// with room in the channel, select would pick the send or the end at random, and a send after the
+	// retry processor's exit drain is never read
+	if err := ctx.Err(); err != nil {
+		entry.cancelled(err)
+
+		return
+	}
+
+	select {
+	case ch <- entry:
+	case <-ctx.Done():
+		entry.cancelled(ctx.Err())
+	}
+}
+
 // storeSubtreeMeta builds, writes and settles the meta part of a request: stored, handed to the
 // retry channel with its bytes when the write failed, or failed when the build did.
 func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest subtreeprocessor.NewSubtreeRequest, dah uint32, outcome *subtreeStoreOutcome, subtreeRetryChan chan *subtreeRetrySend) {
 	subtree := subtreeRequest.Subtree
 
+	metaStage, writeStage := ba.stagesFor(subtreeRequest)
+
+	// the slot is taken before the timer starts: meta_build is the build and its retries, without the slot wait
+	releaseBuild, acquireErr := acquireStage(ctx, metaStage)
+	if acquireErr != nil {
+		// ctx ended while waiting for a slot: nothing was built, which is no store failure
+		outcome.cancel(errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] subtree meta not built: %s", subtree.RootHash().String(), acquireErr.Error()))
+
+		return
+	}
+
 	buildStart := time.Now()
 
 	subtreeMetaBytes, ok := ba.buildSubtreeMetaWithRetry(ctx, subtreeRequest)
+	releaseBuild()
 
 	if !ok {
 		// A build that ended because the context did (a shutdown during its backoff) is cancelled,
@@ -1144,7 +1350,14 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 			return
 		}
 
-		outcome.fail(errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to build subtree meta", subtree.RootHash().String()))
+		err := errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to build subtree meta", subtree.RootHash().String())
+
+		// a reset cleared the map the meta is built from: its own side effect, not a store failure
+		if subtreeRequest.Superseded() {
+			outcome.cancel(err)
+		} else {
+			outcome.fail(err)
+		}
 
 		return
 	}
@@ -1152,16 +1365,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 	// only a build that produced the meta is timed
 	prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_build").Observe(time.Since(buildStart).Seconds())
 
-	writeStart := time.Now()
-
-	err := ba.subtreeStore.Set(ctx,
-		subtree.RootHash()[:],
-		fileformat.FileTypeSubtreeMeta,
-		subtreeMetaBytes,
-		options.WithDeleteAt(dah),
-	)
-
-	prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("meta_write").Observe(time.Since(writeStart).Seconds())
+	err := ba.setStaged(ctx, writeStage, "meta_write", subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, subtreeMetaBytes, dah)
 
 	if err != nil {
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
@@ -1169,14 +1373,15 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 			outcome.metaStored()
 		} else {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree meta: %s", subtree.RootHash().String(), err)
-			subtreeRetryChan <- &subtreeRetrySend{
+			outcome.toRetry()
+			sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 				subtreeHash:      *subtree.RootHash(),
 				subtreeMetaBytes: subtreeMetaBytes,
 				retries:          0,
 				outcome:          outcome,
 				silent:           true, // the subtree was announced when its own write succeeded
 				lastErr:          err,
-			}
+			})
 		}
 
 		return
@@ -1271,6 +1476,12 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	// The typed result of this request, posted to subtreeRequest.Result once its store is settled
 	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
 	outcome := newSubtreeStoreOutcome(subtreeRequest, metaApplicable, ba.lateAnnounce)
+	outcome.logger = ba.logger
+	if ba.storedSet != nil {
+		outcome.track(ba.storedSet, *subtree.RootHash())
+	}
+
+	_, writeStage := ba.stagesFor(subtreeRequest)
 
 	// At utxostore_laneMigration shadow the subtree's lane bitmaps, kept when the subtree processor
 	// chained it, are written before the subtree file (lane_rows.go).
@@ -1281,13 +1492,18 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 		ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] subtree already exists, updating DeleteAtHeight", subtree.RootHash().String())
 		height := ba.blockAssembler.utxoStore.GetBlockHeight()
 		dah := height + ba.settings.GlobalBlockHeightRetention
-		if err := ba.subtreeStore.SetDAH(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtree, dah); err != nil {
+		if err := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtree, dah); err != nil {
 			err = errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to update subtree DAH", subtree.RootHash().String(), err)
-			outcome.abort(err)
+			if ctx.Err() != nil {
+				// the wait for a writer slot ended with the context: a shutdown, no store failure
+				outcome.abortCancelled(err)
+			} else {
+				outcome.abort(err)
+			}
 
 			return nil, nil, err
 		}
-		if err := ba.subtreeStore.SetDAH(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah); err != nil {
+		if err := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah); err != nil {
 			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] could not update subtree meta DAH (meta may not exist): %s", subtree.RootHash().String(), err)
 		}
 		if lanes {
@@ -1298,15 +1514,27 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 		if metaApplicable {
 			// Stored means both files: report whether the meta is there, checked only for a caller
-			// that reads the result. A missing one is not rebuilt, which would read the request's maps
-			// after the caller moved on (that needs pinning).
-			if subtreeRequest.Result == nil {
+			// that reads the result or the stored set. A missing one is not rebuilt, unless the stored
+			// set needs it: a subtree whose file landed and whose meta failed is sent again by the
+			// processor and would never reach the set otherwise. The build runs here, before the
+			// caller is answered, so every waiter on ErrChan or Result waits for it: a fork reorg's
+			// store pass waits for the subtrees it awaits (every chained subtree, or the first K0 when the cut
+			// and blockassembly_reorgAwaitedSubtrees are on), and right after the forward steps a meta is
+			// often still in flight, so the reorg can build it a second time here, and a failed write
+			// can block on a full subtreeRetryChan. The processor's re-send does not wait, and reads
+			// the live maps like every first-write meta build. A reset that clears them supersedes the
+			// request, and the build then ends as cancelled, not failed. It also delays the ordered
+			// announcements behind this request by one meta build; only a re-send, which announces only when
+			// an earlier announcement was lost, or a rare late send finds a subtree without its meta.
+			if subtreeRequest.Result == nil && ba.storedSet == nil {
 				outcome.metaAbsent()
 			} else if metaExists, existsErr := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta); existsErr != nil {
 				ba.logger.Warnf("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta: %s", subtree.RootHash().String(), existsErr)
 				outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta", subtree.RootHash().String(), existsErr))
 			} else if metaExists {
 				outcome.metaStored()
+			} else if ba.storedSet != nil {
+				ba.storeSubtreeMeta(ctx, subtreeRequest, dah, outcome, subtreeRetryChan)
 			} else {
 				outcome.metaAbsent()
 			}
@@ -1377,8 +1605,8 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
 			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
 			// keeps it from being queued
-			select {
-			case subtreeRetryChan <- &subtreeRetrySend{
+			outcome.toRetry()
+			sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 				subtreeHash:    *subtree.RootHash(),
 				subtreeBytes:   subtreeBytes,
 				laneBitmaps:    laneBitmaps,
@@ -1386,10 +1614,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 				retries:        0,
 				outcome:        outcome,
 				lastErr:        laneBitmapsErr,
-			}:
-			case <-ctx.Done():
-				outcome.cancel(ctx.Err())
-			}
+			})
 			subtreeDoneCh <- false
 			close(subtreeDoneCh)
 
@@ -1397,16 +1622,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 		}
 
 		storedOK := true
-		writeStart := time.Now()
-
-		err := ba.subtreeStore.Set(ctx,
-			subtree.RootHash()[:],
-			fileformat.FileTypeSubtree,
-			subtreeBytes,
-			options.WithDeleteAt(dah),
-		)
-
-		prometheusBlockAssemblySubtreeStoreStep.WithLabelValues("subtree_write").Observe(time.Since(writeStart).Seconds())
+		err := ba.setStaged(ctx, writeStage, "subtree_write", subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes, dah)
 
 		if err != nil {
 			if errors.Is(err, errors.ErrBlobAlreadyExists) {
@@ -1414,7 +1630,8 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 				outcome.subtreeStored(true)
 			} else {
 				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), err)
-				subtreeRetryChan <- &subtreeRetrySend{
+				outcome.toRetry()
+				sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 					subtreeHash:    *subtree.RootHash(),
 					subtreeBytes:   subtreeBytes,
 					laneBitmaps:    laneBitmaps,
@@ -1422,7 +1639,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 					retries:        0,
 					outcome:        outcome,
 					lastErr:        err,
-				}
+				})
 				storedOK = false
 			}
 		} else {

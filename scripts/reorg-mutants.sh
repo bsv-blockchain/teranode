@@ -13,7 +13,7 @@
 #
 # Usage: scripts/reorg-mutants.sh [test regex]
 #   REORG_MUTANT_TESTS  test regex (default: the reorg scenario, oracle and
-#                       differential tests)
+#                       differential tests, and the supersede-before-clear pin)
 set -euo pipefail
 shopt -s nullglob
 
@@ -22,14 +22,14 @@ cd "$repo_root"
 
 pkg=./services/blockassembly/subtreeprocessor
 mutant_dir=services/blockassembly/subtreeprocessor/testdata/mutants
-tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle)}}
+tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestResetSupersedes)}}
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the run
 # broke (timeout, any panic, build error): only 1 is a kill. A test that panics also prints
 # "--- FAIL", so a panic anywhere in the output makes the run broken, not killed.
 run_tests() {
 	local out status=0
-	out=$(go test -count=1 -timeout 15m -tags testtxmetacache -run "$tests" "$pkg" 2>&1) || status=$?
+	out=$(TERANODE_HEAVY_TESTS=1 go test -count=1 -timeout 15m -tags testtxmetacache -run "$tests" "$pkg" 2>&1) || status=$?
 	[[ $status -eq 0 ]] && return 0
 
 	if grep -q '^--- FAIL' <<<"$out" && ! grep -Eq 'panic: |\[recovered\]|^goroutine [0-9]+ ' <<<"$out"; then
