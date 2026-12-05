@@ -328,7 +328,7 @@ func TestSpendList_OneRecordOperationPerParentRecord(t *testing.T) {
 
 // SpendMulti sorts many transactions' spends by parent record before they go into the spend batcher,
 // so a record's spends land together and share an operation within a batch, and each transaction
-// gets the answer, rollback and wait its own spend-only call would.
+// gets the answer and rollback its own spend-only call would.
 func TestSpendMulti(t *testing.T) {
 	smallBatches := func(s *settings.Settings) { s.UtxoStore.SpendBatcherSize = 10 }
 
