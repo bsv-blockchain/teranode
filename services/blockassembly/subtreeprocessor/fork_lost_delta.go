@@ -110,7 +110,10 @@ func (stp *SubtreeProcessor) runForkLostDelta(e *forkPrepared) {
 		return
 	}
 
-	lost, err := stp.blockchainClient.GetBlock(l.ctx, &e.tip)
+	// a copy: a client that keeps the hash pointer must not keep e, and its set, alive
+	tip := e.tip
+
+	lost, err := stp.blockchainClient.GetBlock(l.ctx, &tip)
 	if err != nil {
 		l.err = errors.NewProcessingError("cannot read the tip", err)
 		return
