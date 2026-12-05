@@ -1361,8 +1361,10 @@ func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash)
 }
 
 type keyIgnoreLocked struct {
-	key               *aerospike.Key
-	hash              *chainhash.Hash
+	key *aerospike.Key
+	// hash is the parent txid by value: every spend carries its own pointer to it, so a pointer
+	// here gave each spend a record operation of its own, even two spends of one record.
+	hash              chainhash.Hash
 	blockHeight       uint32
 	ignoreConflicting bool
 	ignoreLocked      bool
@@ -1514,7 +1516,7 @@ func (s *Store) prepareSpendBatches(batch []*batchSpend, batchID uint64) (map[ke
 		mapValue := s.createSpendMapValue(idx, bItem)
 		useKey := keyIgnoreLocked{
 			key:               key,
-			hash:              bItem.spend.TxID,
+			hash:              *bItem.spend.TxID,
 			blockHeight:       bItem.blockHeight,
 			ignoreConflicting: bItem.ignoreConflicting,
 			ignoreLocked:      bItem.ignoreLocked,
