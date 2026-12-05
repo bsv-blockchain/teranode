@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -768,7 +769,9 @@ func TestQueryErrorOutcome(t *testing.T) {
 		{name: "client timeout", err: aerospike.ErrTimeout, wantTimeout: true},
 		{name: "network timeout", err: aerospike.ErrNetTimeout, wantTimeout: true},
 		{name: "network error", err: aerospike.ErrNetwork, wantTimeout: true},
-		{name: "a partition with no node", err: aerospike.ErrClusterIsEmpty, wantCounted: true},
+		{name: "no response", err: &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE}, wantTimeout: true},
+		{name: "server not available", err: aerospike.ErrServerNotAvailable, wantTimeout: true},
+		{name: "a partition with no node", err: &aerospike.AerospikeError{ResultCode: types.INVALID_NODE_ERROR}, wantCounted: true},
 		{name: "retries exhausted", err: aerospike.ErrMaxRetriesExceeded, wantCounted: true},
 		{name: "not an aerospike error", err: errors.NewProcessingError("bad bin"), wantCounted: true},
 	}
