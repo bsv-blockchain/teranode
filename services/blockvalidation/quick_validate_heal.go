@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // minedStatusNotWrittenKey marks setTxMinedStatus failing to write the block's mined status to
@@ -112,6 +113,16 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 	existing, carried, missing, total, err := u.countMissingRecords(ctx, block)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
 		return false, err
+	}
+
+	// At strict lane input the heal does not run. Its two causes are gone there: the blockchain store
+	// refuses to store a block over a quick validation that stopped part way, and the mined write
+	// passes over the data-only transactions quick validation stores no record for. A block that
+	// still reaches it stays not yet mined, with its lane bitmaps files kept.
+	if u.settings.UtxoStore.LaneStrict() {
+		lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonHeal, 1)
+
+		return false, errors.NewProcessingError("[setTxMined][%s] block %d has %d of %d records missing; strict lane input does not write them again, so the block is left not yet mined", blockHash.String(), block.Height, missing, total)
 	}
 
 	// At shadow the mined step builds the block's rows from its subtrees' lane bitmaps files, which

@@ -377,6 +377,55 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
 	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
 	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
+
+	// The subtree's file lists the transaction by its node index: 1, after the coinbase.
+	noRecord, total := quickLanePositionsFrom(ctx).noRecordOf(1)
+	require.Equal(t, uint64(1), total)
+	require.Equal(t, []uint64{1}, noRecord[0].ToArray())
+
+	// At strict lane input the mined step accepts the rows only when the files list it.
+	bv.subtreeStore = blobmemory.New()
+	block.Subtrees = []*chainhash.Hash{{1}}
+	bitmaps := quickLanePositionsFrom(ctx).subtreeBitmaps(1)
+
+	bv.settings.UtxoStore.SetLaneConversionFinished(true)
+	require.True(t, bv.settings.UtxoStore.LaneStrict())
+
+	require.NoError(t, bv.storeQuickLaneFiles(context.Background(), block, bitmaps, noRecord))
+
+	_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
+	require.NoError(t, err)
+
+	refused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch)
+
+	require.NoError(t, bv.storeQuickLaneBitmaps(context.Background(), block, bitmaps))
+
+	_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
+	require.Error(t, err)
+	require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch))
+}
+
+// Skipped transactions read back in several chunks keep their own node indexes, so the file lists
+// each one, not the first chunk's indexes again.
+func TestQuickValidationNoRecordAcrossReadChunks(t *testing.T) {
+	bv := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: decorateFailingStore{item: errors.NewTxNotFoundError("no record")}}
+
+	n := quickLaneReadChunk + quickLaneReadChunk/2
+	hashes := make([]*chainhash.Hash, n)
+	nodes := make([]uint64, n)
+
+	for i := range hashes {
+		hashes[i] = &chainhash.Hash{byte(i), byte(i >> 8)}
+		nodes[i] = uint64(i) + 7 //nolint:gosec // a test index
+	}
+
+	q := newQuickLanePositions()
+	bv.readSkippedLanePositions(context.Background(), q, 0, hashes, nodes)
+	require.False(t, q.hasFailed())
+
+	noRecord, total := q.noRecordOf(1)
+	require.Equal(t, uint64(n), total) //nolint:gosec // a test count
+	require.Equal(t, nodes, noRecord[0].ToArray())
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -982,8 +1031,9 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	return newQuickLaneCommitFixtureOn(t, quickLaneStores()[0], seed)
 }
 
-// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind.
-func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string) quickLaneCommitFixture {
+// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind. Each of extra builds a
+// transaction over the block's root, appended to its last subtree.
+func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string, extra ...func(t *testing.T, root *bt.Tx) *bt.Tx) quickLaneCommitFixture {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -997,6 +1047,18 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	var fixture *model.Block
 
 	f.layout, f.txs, fixture = quickLaneBlock(t, key, root)
+
+	if len(extra) > 0 {
+		last := len(f.layout) - 1
+
+		for _, build := range extra {
+			tx := build(t, root)
+			f.layout[last] = append(f.layout[last], tx)
+			f.txs = append(f.txs, tx)
+		}
+
+		fixture = netBlockFor(f.layout)
+	}
 
 	// Block 1 on genesis, its header committing to its coinbase and transactions, with the ID
 	// quick validation reserves for it.

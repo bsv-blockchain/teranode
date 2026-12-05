@@ -3,6 +3,7 @@ package lane
 import (
 	"encoding/hex"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -20,22 +21,90 @@ func sampleProof() ProofFile {
 	}
 }
 
+// Version 2 adds the no-record list after the lanes; a version 1 file is still read, with no list,
+// so it says nothing about transactions stored without a record.
 func TestSubtreeBitmapsGolden(t *testing.T) {
-	s := SubtreeBitmaps{SubtreeHash: chainhash.Hash{0xAA}, Lanes: LaneBitmaps{7: bitmapOf(1)}}
-
-	b, err := EncodeSubtreeBitmaps(s)
-	require.NoError(t, err)
-
-	// magic, version, hash, lane count 1, lane 7, length, then the portable bitmap {1}.
+	// hash, lane count 1, lane 7, length, then the portable bitmap {1}.
 	bm := mustBytes(t, bitmapOf(1))
-	want := "4c4e534201" + "aa" + hex.EncodeToString(make([]byte, 31)) + "0100" + "07" +
+	body := "aa" + hex.EncodeToString(make([]byte, 31)) + "0100" + "07" +
 		hex.EncodeToString([]byte{byte(len(bm)), 0, 0, 0}) + hex.EncodeToString(bm)
-	require.Equal(t, want, hex.EncodeToString(b))
+	noRecord := mustBytes(t, bitmapOf(0, 5))
+	empty := mustBytes(t, roaring64.New())
 
-	got, err := DecodeSubtreeBitmaps(b)
+	for _, c := range []struct {
+		name     string
+		noRecord *roaring64.Bitmap
+		want     string
+		read     *roaring64.Bitmap
+	}{
+		{"with transactions stored without a record", bitmapOf(0, 5), "4c4e534202" + body + hex.EncodeToString([]byte{byte(len(noRecord)), 0, 0, 0}) + hex.EncodeToString(noRecord), bitmapOf(0, 5)},
+		{"written with no list", nil, "4c4e534202" + body + hex.EncodeToString([]byte{byte(len(empty)), 0, 0, 0}) + hex.EncodeToString(empty), roaring64.New()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := SubtreeBitmaps{SubtreeHash: chainhash.Hash{0xAA}, Lanes: LaneBitmaps{7: bitmapOf(1)}, NoRecord: c.noRecord}
+
+			b, err := EncodeSubtreeBitmaps(s)
+			require.NoError(t, err)
+			require.Equal(t, c.want, hex.EncodeToString(b))
+
+			got, err := DecodeSubtreeBitmaps(b)
+			require.NoError(t, err)
+			require.Equal(t, s.SubtreeHash, got.SubtreeHash)
+			require.True(t, got.Lanes[7].Equals(s.Lanes[7]))
+			require.NotNil(t, got.NoRecord)
+			require.True(t, got.NoRecord.Equals(c.read))
+		})
+	}
+
+	t.Run("version 1", func(t *testing.T) {
+		raw, err := hex.DecodeString("4c4e534201" + body)
+		require.NoError(t, err)
+
+		got, err := DecodeSubtreeBitmaps(raw)
+		require.NoError(t, err)
+		require.True(t, got.Lanes[7].Equals(bitmapOf(1)))
+		require.Nil(t, got.NoRecord, "a version 1 file does not say which transactions have no record")
+
+		_, err = DecodeSubtreeBitmaps(append(raw, empty...))
+		require.Error(t, err, "a version 1 file has nothing after its lanes")
+	})
+
+	listOf := func(size int, data []byte) string {
+		return hex.EncodeToString([]byte{byte(size), 0, 0, 0}) + hex.EncodeToString(data)
+	}
+
+	notRunOptimized := roaring64.New()
+	for position := uint64(1); position <= 100; position++ {
+		notRunOptimized.Add(position)
+	}
+
+	unoptimized, err := notRunOptimized.ToBytes()
 	require.NoError(t, err)
-	require.Equal(t, s.SubtreeHash, got.SubtreeHash)
-	require.True(t, got.Lanes[7].Equals(s.Lanes[7]))
+
+	// The writer stores the list run-optimized, so the reader takes back what it wrote.
+	written, err := EncodeSubtreeBitmaps(SubtreeBitmaps{Lanes: LaneBitmaps{7: bitmapOf(1)}, NoRecord: notRunOptimized})
+	require.NoError(t, err)
+
+	read, err := DecodeSubtreeBitmaps(written)
+	require.NoError(t, err)
+	require.True(t, read.NoRecord.Equals(notRunOptimized))
+
+	for name, list := range map[string]string{
+		"version 2 without its list":         "",
+		"a list longer than the file":        listOf(len(noRecord)+1, noRecord),
+		"a list shorter than a bitmap":       listOf(4, noRecord[:4]),
+		"a list with bytes after its bitmap": listOf(len(noRecord)+2, append(slices.Clone(noRecord), 0, 0)),
+		"a list not run-optimized":           listOf(len(unoptimized), unoptimized),
+		"bytes after the list":               listOf(len(noRecord), noRecord) + "00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := hex.DecodeString("4c4e534202" + body + list)
+			require.NoError(t, err)
+
+			_, err = DecodeSubtreeBitmaps(raw)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestProofFileRoundTrip(t *testing.T) {

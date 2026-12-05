@@ -17,8 +17,9 @@ import (
 // the two lane by lane. A member whose position no row covers is an under-claim: the restart would
 // put it in our next block again. A row position no member returned is an over-claim: the pruner
 // could delete a parent too early. Each is counted and logged at error level, naming the block,
-// lane and positions, and nothing repairs it. The check never changes what the mined step decides:
-// today's mined_set rule stays in charge. Rows with no mined write are not checked: those of a block
+// lane and positions, and nothing repairs it. Before strict lane input the check never changes what
+// the mined step decides: today's mined_set rule stays in charge. At strict a mismatch refuses the
+// block before its rows go in (storeMinedLaneRows). Rows with no mined write are not checked: those of a block
 // quick validation marks itself, and those the seeder inserts for historical blocks (cmd/seeder).
 
 // membershipMismatchWords is how a mismatch log line names what it counts, per kind.
@@ -81,6 +82,8 @@ type membershipResult struct {
 	// partial is set when a member's route could not say its position, so over-claims were not
 	// judged.
 	partial bool
+	// unread is how many members a route answered for without a position it could say.
+	unread uint64
 }
 
 // outcome is the block's outcome label.
@@ -172,6 +175,8 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 		overRoute = "mixed"
 	}
 
+	res.unread = unanswered
+
 	// A member no route answered for has no record, as quick validation's skipped data-only
 	// transactions; with no route answering at all, the store does not report positions, so the
 	// members are unanswered and the block is partial.
@@ -222,6 +227,16 @@ func compareLaneMembership(blockID uint32, duplicateCoinbase bool, members uint6
 	return res
 }
 
+// mismatchedPositions is how many positions the result's mismatches count.
+func (r membershipResult) mismatchedPositions() uint64 {
+	var n uint64
+	for _, m := range r.mismatches {
+		n += m.count
+	}
+
+	return n
+}
+
 func (r *membershipResult) exception(reason, route string, n uint64) {
 	if n > 0 {
 		r.exceptions = append(r.exceptions, membershipException{reason: reason, route: route, n: n})
@@ -265,11 +280,12 @@ func sortedLanes(m map[uint8]*roaring64.Bitmap) []uint8 {
 }
 
 // checkLaneMembership runs the membership check of block, stored as blockID, whose rows hold taken,
-// against members, what its mined write returned. It counts and logs, and returns nothing: the
-// mined step's decision does not depend on it. members is nil when the run made no mined write.
-func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32, taken map[uint8]*roaring64.Bitmap, members *utxo.MinedLanePositions) {
+// against members, what its mined write returned. It counts and logs, and returns the result, which
+// only strict lane input acts on (storeMinedLaneRows). members is nil when the run made no mined
+// write, and the result is then empty.
+func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32, taken map[uint8]*roaring64.Bitmap, members *utxo.MinedLanePositions) membershipResult {
 	if members == nil {
-		return
+		return membershipResult{}
 	}
 
 	start := time.Now()
@@ -299,4 +315,6 @@ func (u *BlockValidation) checkLaneMembership(block *model.Block, blockID uint32
 	if u.laneMembershipChecked != nil {
 		u.laneMembershipChecked(block, res)
 	}
+
+	return res
 }

@@ -2,6 +2,7 @@ package lane
 
 import (
 	"encoding/binary"
+	"slices"
 	"sort"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -14,9 +15,12 @@ import (
 // The subtree lane bitmaps file sits beside a subtree's files, keyed by the subtree's hash:
 //
 //	[4]  magic "LNSB"
-//	[1]  format version, 1
+//	[1]  format version, 2 (version 1 files, without the list below, are still read)
 //	[32] subtree root hash
 //	lanes
+//	[4]  no-record list length, uint32 LE, then the list in the portable 64-bit Roaring format,
+//	     canonical, possibly empty: the node indexes, within the subtree, of the transactions stored
+//	     without a record (quick validation's skipped data-only transactions)
 //
 // The proof file sits beside a block's subtree files, one per block:
 //
@@ -36,8 +40,12 @@ import (
 // malformed bitmap and, in a proof file, a position two subtrees both claim in one lane.
 
 const (
-	// BitmapFormatVersion is the only version of both files.
+	// BitmapFormatVersion is the version of the proof file and of a subtree lane bitmaps file
+	// without a no-record list.
 	BitmapFormatVersion = byte(1)
+
+	// SubtreeBitmapsFormatVersion is the version a subtree lane bitmaps file is written with.
+	SubtreeBitmapsFormatVersion = byte(2)
 
 	subtreeBitmapsMagic = "LNSB"
 	proofFileMagic      = "LNPF"
@@ -49,10 +57,15 @@ const (
 // LaneBitmaps maps a lane to the positions taken in it. A lane with no positions is absent.
 type LaneBitmaps map[uint8]*roaring64.Bitmap
 
-// SubtreeBitmaps is the positions one subtree took, by lane.
+// SubtreeBitmaps is the positions one subtree took, by lane, and the subtree's transactions stored
+// without a record.
 type SubtreeBitmaps struct {
 	SubtreeHash chainhash.Hash
 	Lanes       LaneBitmaps
+	// NoRecord holds the node index, within the subtree, of each transaction stored without a
+	// record. Read from a version 1 file it is nil: that file does not say. Written as nil it is
+	// written empty.
+	NoRecord *roaring64.Bitmap
 }
 
 // ProofFile is one block's subtrees, each with the positions it took by lane, in the block's
@@ -62,17 +75,41 @@ type ProofFile struct {
 	Subtrees  []SubtreeBitmaps
 }
 
-// EncodeSubtreeBitmaps serializes s.
+// EncodeSubtreeBitmaps serializes s, in format version 2.
 func EncodeSubtreeBitmaps(s SubtreeBitmaps) ([]byte, error) {
-	buf := append([]byte(subtreeBitmapsMagic), BitmapFormatVersion)
+	buf := append([]byte(subtreeBitmapsMagic), SubtreeBitmapsFormatVersion)
 	buf = append(buf, s.SubtreeHash[:]...)
 
-	return appendLanes(buf, s.Lanes)
+	buf, err := appendLanes(buf, s.Lanes)
+	if err != nil {
+		return nil, err
+	}
+
+	noRecord := s.NoRecord
+	if noRecord == nil {
+		noRecord = roaring64.New()
+	}
+
+	c := noRecord.Clone()
+	c.RunOptimize()
+
+	data, err := c.ToBytes()
+	if err != nil {
+		return nil, errors.NewProcessingError("no-record list", err)
+	}
+
+	if uint64(len(data)) > 1<<32-1 {
+		return nil, errors.NewProcessingError("no-record list is %d bytes", len(data))
+	}
+
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(data)))
+
+	return append(buf, data...), nil
 }
 
-// DecodeSubtreeBitmaps parses and checks a subtree lane bitmaps file.
+// DecodeSubtreeBitmaps parses and checks a subtree lane bitmaps file, of version 1 or 2.
 func DecodeSubtreeBitmaps(b []byte) (SubtreeBitmaps, error) {
-	rest, err := readHeader(b, subtreeBitmapsMagic)
+	rest, version, err := readHeader(b, subtreeBitmapsMagic, BitmapFormatVersion, SubtreeBitmapsFormatVersion)
 	if err != nil {
 		return SubtreeBitmaps{}, err
 	}
@@ -90,11 +127,38 @@ func DecodeSubtreeBitmaps(b []byte) (SubtreeBitmaps, error) {
 		return SubtreeBitmaps{}, errors.NewProcessingError("subtree %s", s.SubtreeHash.String(), err)
 	}
 
+	if version == SubtreeBitmapsFormatVersion {
+		if s.NoRecord, rest, err = readNoRecord(rest); err != nil {
+			return SubtreeBitmaps{}, errors.NewProcessingError("subtree %s", s.SubtreeHash.String(), err)
+		}
+	}
+
 	if len(rest) != 0 {
 		return SubtreeBitmaps{}, errors.NewProcessingError("subtree lane bitmaps have %d trailing bytes", len(rest))
 	}
 
 	return s, nil
+}
+
+// readNoRecord reads a no-record list: its length, then a canonical Roaring bitmap, empty or not.
+func readNoRecord(b []byte) (*roaring64.Bitmap, []byte, error) {
+	if len(b) < 4 {
+		return nil, nil, errors.NewProcessingError("truncated in the no-record list length")
+	}
+
+	size := uint64(binary.LittleEndian.Uint32(b))
+	b = b[4:]
+
+	if size > uint64(len(b)) {
+		return nil, nil, errors.NewProcessingError("no-record list of %d bytes in %d", size, len(b))
+	}
+
+	bm, err := decodeCanonicalBitmap(b[:size])
+	if err != nil {
+		return nil, nil, errors.NewProcessingError("no-record list", err)
+	}
+
+	return bm, b[size:], nil
 }
 
 // EncodeProofFile serializes p after checking that no position is in two subtrees of one lane.
@@ -122,7 +186,7 @@ func EncodeProofFile(p ProofFile) ([]byte, error) {
 
 // DecodeProofFile parses and checks a proof file.
 func DecodeProofFile(b []byte) (ProofFile, error) {
-	rest, err := readHeader(b, proofFileMagic)
+	rest, _, err := readHeader(b, proofFileMagic, BitmapFormatVersion)
 	if err != nil {
 		return ProofFile{}, err
 	}
@@ -226,20 +290,22 @@ func checkDisjoint(subtrees []SubtreeBitmaps) error {
 	return nil
 }
 
-func readHeader(b []byte, magic string) ([]byte, error) {
+// readHeader checks b starts with magic and one of versions, and returns the rest and the version.
+func readHeader(b []byte, magic string, versions ...byte) ([]byte, byte, error) {
 	if len(b) < len(magic)+1 {
-		return nil, errors.NewProcessingError("lane bitmap file is %d bytes, too short", len(b))
+		return nil, 0, errors.NewProcessingError("lane bitmap file is %d bytes, too short", len(b))
 	}
 
 	if string(b[:len(magic)]) != magic {
-		return nil, errors.NewProcessingError("lane bitmap file does not start with %q", magic)
+		return nil, 0, errors.NewProcessingError("lane bitmap file does not start with %q", magic)
 	}
 
-	if b[len(magic)] != BitmapFormatVersion {
-		return nil, errors.NewProcessingError("lane bitmap file %q has unsupported version %d", magic, b[len(magic)])
+	version := b[len(magic)]
+	if !slices.Contains(versions, version) {
+		return nil, 0, errors.NewProcessingError("lane bitmap file %q has unsupported version %d", magic, version)
 	}
 
-	return b[len(magic)+1:], nil
+	return b[len(magic)+1:], version, nil
 }
 
 func appendLanes(buf []byte, lanes LaneBitmaps) ([]byte, error) {

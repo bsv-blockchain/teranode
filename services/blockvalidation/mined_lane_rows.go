@@ -22,20 +22,39 @@ import (
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
 // returns an error, which leaves mined_set false for the retry.
-// withoutRecord is the number of the block's transactions stored without a record (laneRows):
-// quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
-// as a mismatch there, and the rows still go in. members is what the block's mined write returned
+// files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
+// to read them here (laneBlockRows). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
-// commit); once the rows are in, the membership check compares the two (checkLaneMembership).
-func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64,
-	members *utxo.MinedLanePositions) error {
+// commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
+// at strict lane input it compares them before the insert and refuses a mismatch or a member whose
+// position a route could not say.
+func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool,
+	files *minedLaneFiles, members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
 	}
 
-	rows, err := u.laneBlockRows(ctx, block, meta.ID, withoutRecord)
+	rows, err := u.laneBlockRows(ctx, block, meta.ID, files)
 	if err != nil {
 		return err
+	}
+
+	// At strict lane input the membership check runs before the insert, and a mismatch refuses the
+	// block, so it keeps no rows and stays not yet mined. A run with no mined write has no answers
+	// to compare, so its rows rest on the member count alone.
+	if members != nil && u.settings.UtxoStore.LaneStrict() {
+		res := u.checkLaneMembership(block, meta.ID, rows.Taken, members)
+
+		switch {
+		case res.outcome() == lane.MembershipMismatch:
+			return refuseMinedStep(block, lane.StrictReasonMembershipMismatch, 1,
+				errors.NewProcessingError("the block's lane rows and its mined write disagree on %d lane positions", res.mismatchedPositions()))
+		case res.unread > 0:
+			return refuseMinedStep(block, lane.StrictReasonMembershipUnread, 1,
+				errors.NewProcessingError("the block's mined write could not say the lane position of %d members", res.unread))
+		}
+
+		members = nil
 	}
 
 	taken := rows.Taken

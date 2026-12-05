@@ -2019,6 +2019,23 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	members := u.minedLanePositions(blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0])
 	minedCtx := model.ContextWithMinedLanePositions(ctx, members)
 
+	// The block's lane bitmaps files are read before the mined write, which passes over the
+	// transactions they list as stored without a record; the mined step's rows come from them too.
+	var laneFiles *minedLaneFiles
+
+	if members != nil {
+		if laneFiles, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			// A block refused at strict lane input is tried again, loading its subtrees each time.
+			if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+				u.logger.Warnf("[setTxMined][%s] failed closing subtrees after the lane bitmaps read failed: %v", blockHash.String(), releaseErr)
+			}
+
+			return err
+		}
+
+		minedCtx = model.ContextWithTxsWithoutRecord(minedCtx, laneFiles.noRecordBySubtree())
+	}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		minedCtx,
@@ -2074,7 +2091,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
 		return err
 	}
 
