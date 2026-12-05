@@ -855,7 +855,8 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 					require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
 				}
 
-				_, err := aero.Create(ctx, parent, createdAt)
+				// With a lane position, which strict lane input (lanes) requires of a spent parent.
+				_, err := aero.Create(ctx, parent, createdAt, utxo.WithLanePosition(lane.Pack(3, uint64(lockTime))))
 				require.NoError(t, err)
 
 				hash := *parent.TxIDChainHash()

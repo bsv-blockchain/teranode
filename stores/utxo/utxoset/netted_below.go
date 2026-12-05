@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"sort"
+	"strconv"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
@@ -416,6 +418,12 @@ DELETE FROM utxo u USING unnest($1::smallint[], $2::uuid[], $3::bytea[]) AS k(le
    AND u.ukey = k.ukey
    AND u.txid = k.txid`
 
+// nettedOwnSpentLaneSQL is nettedOwnSpentSQL returning the txid of each deleted coin that holds no
+// valid lane position (lane.Valid), for the strict lane check (Store.laneStrict).
+var nettedOwnSpentLaneSQL = `WITH d AS (` + nettedOwnSpentSQL + `
+RETURNING u.txid, u.lane_position)
+SELECT txid FROM d WHERE lane_position IS NULL OR (lane_position & ` + strconv.FormatUint(lane.MaxPosition, 10) + `) = 0`
+
 // nettedMinedSQL is the claim: the mined record of each transaction, inserted unless it exists.
 // The returned txids are the transactions this attempt writes.
 const nettedMinedSQL = `
@@ -456,6 +464,11 @@ DELETE FROM utxo u USING k
    AND (u.flags & k.mask) < 1
    AND u.spendable_from <= k.spent_height
 RETURNING k.k`
+
+// nettedDeleteLaneSQL is nettedDeleteSQL also returning each deleted coin's lane position, its
+// creating transaction's, for the strict lane check (Store.laneStrict) on a database with
+// lane_position on utxo (Store.laneCoinColumn).
+var nettedDeleteLaneSQL = laneStatement(nettedDeleteSQL, "RETURNING k.k", "RETURNING k.k, u.lane_position")
 
 // nettedCoinsSQL writes the chunk's surviving outputs as coins.
 const nettedCoinsSQL = `
@@ -718,6 +731,12 @@ func (s *Store) netBelowClaim(ctx context.Context, dbTx pgx.Tx, p *createPlan) (
 // must be there: a new transaction has never spent before, so a missing coin is a store fault.
 func (s *Store) netBelowDeletes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool,
 	flags utxo.IgnoreFlags, blockHeight uint32) error {
+	if s.laneStrict() {
+		if err := s.checkIdentityLanes(ctx, dbTx, chunk); err != nil {
+			return err
+		}
+	}
+
 	var items []*spendItem
 
 	for _, it := range chunk {
@@ -739,27 +758,67 @@ func (s *Store) netBelowDeletes(ctx context.Context, dbTx pgx.Tx, chunk []*netBe
 
 	plan.sortRows()
 
-	rows, err := dbTx.Query(ctx, nettedDeleteSQL, plan.leaves, plan.ukeys, plan.txids, plan.idx, plan.heights, plan.masks)
+	// Under strict lane input every coin this write deletes must carry its creating transaction's
+	// lane position. The netted write reads no parent and stores no copy, so the coin row is the
+	// one place it can learn that the parent has none; a coin without one fails the chunk, which
+	// rolls back whole, so a repeat meets the same refusal.
+	strict := s.laneStrict()
+	if strict && !s.laneCoinColumn {
+		in := plan.itemTxs[plan.owner[0]].Inputs[plan.ownerVin[0]]
+		return utxo.NewLaneParentMissingError(in.PreviousTxIDChainHash(), in.PreviousTxOutIndex)
+	}
+
+	stmt := nettedDeleteSQL
+	if strict {
+		stmt = nettedDeleteLaneSQL
+	}
+
+	rows, err := dbTx.Query(ctx, stmt, plan.leaves, plan.ukeys, plan.txids, plan.idx, plan.heights, plan.masks)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] spend netted chunk", err)
 	}
 
 	done := make(map[int32]struct{}, len(plan.idx))
 
+	var unpositioned []int32
+
 	for rows.Next() {
-		var k int32
-		if err := rows.Scan(&k); err != nil {
+		var (
+			k            int32
+			lanePosition *int64
+		)
+
+		if strict {
+			err = rows.Scan(&k, &lanePosition)
+		} else {
+			err = rows.Scan(&k)
+		}
+
+		if err != nil {
 			rows.Close()
 			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] spend scan", err)
 		}
 
 		done[k] = struct{}{}
+
+		if strict && !validLanePosition(lanePosition) {
+			unpositioned = append(unpositioned, k)
+		}
 	}
 
 	rows.Close()
 
 	if err := rows.Err(); err != nil {
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] spend rows", err)
+	}
+
+	if len(unpositioned) > 0 {
+		for i, k := range plan.idx {
+			if k == unpositioned[0] {
+				in := plan.itemTxs[plan.owner[i]].Inputs[plan.ownerVin[i]]
+				return utxo.NewLaneParentMissingError(in.PreviousTxIDChainHash(), in.PreviousTxOutIndex)
+			}
+		}
 	}
 
 	if len(done) == len(plan.idx) {
@@ -826,8 +885,44 @@ func (s *Store) netBelowOwnSpent(ctx context.Context, dbTx pgx.Tx, chunk []*netB
 		leaves[i], ukeys[i], txids[i] = k.leaf, k.ukey, k.txid
 	}
 
-	if _, err := dbTx.Exec(ctx, nettedOwnSpentSQL, leaves, ukeys, txids); err != nil {
+	// Under strict lane input a coin without its transaction's lane position is a fault, as in
+	// netBelowDeletes; the chunk rolls back whole. On a database without the coin column the
+	// chunk's stored transactions were refused already (checkIdentityLanes).
+	if !s.laneStrict() || !s.laneCoinColumn {
+		if _, err := dbTx.Exec(ctx, nettedOwnSpentSQL, leaves, ukeys, txids); err != nil {
+			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] delete list-spent coins of an existing transaction", err)
+		}
+
+		return nil
+	}
+
+	rows, err := dbTx.Query(ctx, nettedOwnSpentLaneSQL, leaves, ukeys, txids)
+	if err != nil {
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] delete list-spent coins of an existing transaction", err)
+	}
+
+	var unpositioned []byte
+
+	for rows.Next() {
+		if unpositioned != nil {
+			continue
+		}
+
+		if err = rows.Scan(&unpositioned); err != nil {
+			rows.Close()
+			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] list-spent coins scan", err)
+		}
+	}
+
+	rows.Close()
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] list-spent coins rows", err)
+	}
+
+	if unpositioned != nil {
+		h, _ := chainhash.NewHash(unpositioned)
+		return utxo.NewLaneParentMissingError(h, 0)
 	}
 
 	return nil

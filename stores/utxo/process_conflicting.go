@@ -359,6 +359,11 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		// so the descendant check below aborts and rolls back rather than erase its edge.
 		affected = affected.without(confirmed)
 	}
+	// Under strict lane input a winner spending a parent without a lane position is refused here,
+	// before the forward step below unspends the original owners.
+	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
+		return nil, nil, err
+	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
 		return nil, nil, err

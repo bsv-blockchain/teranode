@@ -161,6 +161,16 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		return nil, nil, err
 	}
 
+	// Under strict lane input a parent without a lane position is a fault. The parents are read
+	// before anything is taken or spent, so a refusal writes nothing and a repeat meets it again.
+	var parentLanes map[chainhash.Hash]uint64
+
+	if !options.CreateOnly {
+		if parentLanes, err = checkParentLanes(ctx, s, tx, options); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// The position is taken before the first spend, so a create that cannot get one fails having
 	// spent nothing, rather than spending, failing and rolling the spends back.
 	//
@@ -251,6 +261,8 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 			return nil, spends, err
 		}
+
+		fillSpendLanes(spends, parentLanes)
 
 		if options.SpendOnly {
 			return nil, spends, nil
