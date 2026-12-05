@@ -140,88 +140,74 @@ func (s *groupedLaneRecordingMultiStore) SpendMulti(ctx context.Context, txs []*
 	return results
 }
 
-// In a below-checkpoint list, a child of a parent in the list is created in the first wave and
-// spends in the second. The second wave's spends name the position the first wave wrote, so a store
-// that records the spender's position in each parent's slot has it; a child whose record already
-// existed has none to name. A store that spends many transactions at once gets the wave in one call.
+// Children of an in-list parent spend in the second wave, naming the position the first wave wrote,
+// in one call on a store that spends many at once. A cancel while the list reads an existing
+// record's position back stops the second wave before any spend.
 func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
-	for _, grouped := range []bool{false, true} {
-		t.Run(map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped], func(t *testing.T) {
-			parent := multiTx(t, 1, 2, outsideOutpoint(1))
-			child := multiTx(t, 2, 1, outOf(parent, 0))
-			existed := multiTx(t, 3, 1, outOf(parent, 1))
-
-			recording := &laneRecordingMultiStore{
-				positions: map[chainhash.Hash]uint64{
-					*parent.TxIDChainHash(): lane.Pack(4, 1),
-					*child.TxIDChainHash():  lane.Pack(4, 2),
-				},
-				existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
-				failSpend: map[chainhash.Hash]error{*existed.TxIDChainHash(): errors.NewTxInvalidError("refused")},
-				spendLane: map[chainhash.Hash]uint64{},
+	for _, cancelled := range []bool{false, true} {
+		for _, grouped := range []bool{false, true} {
+			name := map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped]
+			if cancelled {
+				name += ", cancelled during the read-back"
 			}
 
-			var store SpendAndCreateMultiStore = recording
+			t.Run(name, func(t *testing.T) {
+				parent := multiTx(t, 1, 2, outsideOutpoint(1))
+				child := multiTx(t, 2, 1, outOf(parent, 0))
+				existed := multiTx(t, 3, 1, outOf(parent, 1))
 
-			groupedStore := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
-			if grouped {
-				store = groupedStore
-			}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-				[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
-			require.NoError(t, err)
-			require.NotEqual(t, MultiTxFailed, results[1].Status)
-			require.Equal(t, MultiTxFailed, results[2].Status, "a refused spend fails its own transaction")
+				recording := &laneRecordingMultiStore{
+					positions: map[chainhash.Hash]uint64{
+						*parent.TxIDChainHash(): lane.Pack(4, 1),
+						*child.TxIDChainHash():  lane.Pack(4, 2),
+					},
+					existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
+					failSpend: map[chainhash.Hash]error{*existed.TxIDChainHash(): errors.NewTxInvalidError("refused")},
+					spendLane: map[chainhash.Hash]uint64{},
+					lanesOn:   cancelled,
+				}
 
-			require.Equal(t, map[chainhash.Hash]uint64{
-				*child.TxIDChainHash():   lane.Pack(4, 2),
-				*existed.TxIDChainHash(): lane.None,
-			}, recording.spendLane, "only the children of the in-list parent spend in the second wave")
+				if cancelled {
+					recording.onRead = cancel
+				}
 
-			if grouped {
-				require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash(), *existed.TxIDChainHash()}}, groupedStore.calls)
-			}
-		})
-	}
-}
+				var store SpendAndCreateMultiStore = recording
 
-// A below-checkpoint list cancelled while it reads an existing record's lane position back, after
-// its creates, makes no spend: the second wave does not start, and the records whose spends never
-// ran are not reported as written.
-func TestBelowCheckpointListCancelledBeforeItsSpendsSpendsNothing(t *testing.T) {
-	for _, grouped := range []bool{false, true} {
-		t.Run(map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped], func(t *testing.T) {
-			parent := multiTx(t, 1, 2, outsideOutpoint(1))
-			child := multiTx(t, 2, 1, outOf(parent, 0))
-			existed := multiTx(t, 3, 1, outOf(parent, 1))
+				groupedStore := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
+				if grouped {
+					store = groupedStore
+				}
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+				results, err := DefaultSpendAndCreateMulti(ctx, store, UniformSpendAndCreateMultiWidths(2),
+					[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
 
-			recording := &laneRecordingMultiStore{
-				positions: map[chainhash.Hash]uint64{},
-				existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
-				spendLane: map[chainhash.Hash]uint64{},
-				lanesOn:   true,
-				onRead:    cancel,
-			}
+				if cancelled {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Empty(t, recording.spendLane, "no spend-only call")
+					require.Empty(t, groupedStore.calls, "no grouped call")
+					require.Equal(t, SpendAndCreateMultiResult{}, results[1])
+					require.Equal(t, SpendAndCreateMultiResult{}, results[2])
 
-			var store SpendAndCreateMultiStore = recording
+					return
+				}
 
-			groupedStore := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
-			if grouped {
-				store = groupedStore
-			}
+				require.NoError(t, err)
+				require.NotEqual(t, MultiTxFailed, results[1].Status)
+				require.Equal(t, MultiTxFailed, results[2].Status, "a refused spend fails its own transaction")
 
-			results, err := DefaultSpendAndCreateMulti(ctx, store, UniformSpendAndCreateMultiWidths(3),
-				[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
-			require.ErrorIs(t, err, context.Canceled)
-			require.Empty(t, recording.spendLane, "no spend-only call")
-			require.Empty(t, groupedStore.calls, "no grouped call")
-			require.Equal(t, SpendAndCreateMultiResult{}, results[1])
-			require.Equal(t, SpendAndCreateMultiResult{}, results[2])
-		})
+				require.Equal(t, map[chainhash.Hash]uint64{
+					*child.TxIDChainHash():   lane.Pack(4, 2),
+					*existed.TxIDChainHash(): lane.None,
+				}, recording.spendLane, "only the children of the in-list parent spend in the second wave")
+
+				if grouped {
+					require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash(), *existed.TxIDChainHash()}}, groupedStore.calls)
+				}
+			})
+		}
 	}
 }
 
