@@ -131,7 +131,12 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
 	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
 	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
-	if fits, _ := stp.forkSetFits(e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil); !fits {
+	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil)
+	if err != nil {
+		return err
+	}
+
+	if !fits {
 		return errors.NewProcessingError("not enough memory to keep the lost block's delta")
 	}
 
@@ -276,6 +281,16 @@ func deriveForkDelta(pre *reorgDelta, mask []atomic.Uint64, union *SortedHashSet
 	delta.D2 = unsetPositions(union, bitmap, workers)
 
 	return delta
+}
+
+// keptLostBytes is what e keeps of the lost block's probe: its delta at capacity and the first-winner mask.
+func (e *forkPrepared) keptLostBytes() uint64 {
+	if e == nil || !e.lost.ready() {
+		return 0
+	}
+
+	return uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
+		uint64(len(e.firstMask))*8
 }
 
 // lostDelta is the delta of the lost block against winners, the set of the blocks e was prepared for,

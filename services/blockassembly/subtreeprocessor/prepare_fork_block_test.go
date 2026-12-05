@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -891,6 +893,11 @@ func countCancels(stp *SubtreeProcessor, e *forkPrepared) *atomic.Int32 {
 // prepared against a tip that moved, or in the slot when a reorg asks for other blocks.
 func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 	t.Run("replaced by another competitor", func(t *testing.T) {
+		gcCycle := uint64(1)
+		oldCycles := reorgGCCycles
+		reorgGCCycles = func() uint64 { return gcCycle }
+		defer func() { reorgGCCycles = oldCycles }()
+
 		f := newForkFixture(t)
 
 		f.stp.PrepareBlock(f.block)
@@ -899,6 +906,83 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
 		require.Equal(t, int32(1), cancels.Load())
+		waitForkDone(t, f.stp, 1)
+
+		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
+		waitForkDone(t, f.stp, 1)
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle)
+		require.NoError(t, err)
+		require.Equal(t, uint64(16*fastPathSetBytesPerHash), retiredBytes, "both replaced competitors remain charged")
+		gcCycle++
+		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle)
+		require.NoError(t, err)
+		require.Zero(t, retiredBytes, "a later GC sample includes the retired sets")
+	})
+
+	// a builder retired while its memory gate waits on another retired build must end with its
+	// cancellation, not wait on a done channel that may close only after its own
+	t.Run("retired at its gate, the builder ends with its cancellation", func(t *testing.T) {
+		atGate := make(chan struct{}, 1)
+		oldStats := reorgMemoryStats
+		reorgMemoryStats = func() (uint64, int64) {
+			select {
+			case atGate <- struct{}{}:
+			default:
+			}
+
+			return 1 << 20, 1 << 40
+		}
+		defer func() { reorgMemoryStats = oldStats }()
+
+		f := newForkFixture(t)
+
+		other := &forkPrepared{cancel: func() {}, done: make(chan struct{})}
+		var release sync.Once
+		defer release.Do(func() { close(other.done) })
+		f.stp.preparedMu.Lock()
+		f.stp.retiredFork = append(f.stp.retiredFork, &retiredForkSet{charge: &forkCharge{done: other.done}})
+		f.stp.preparedMu.Unlock()
+
+		f.stp.PrepareBlock(f.block)
+		require.Len(t, forkEntries(f.stp), 1)
+		first := forkEntries(f.stp)[0]
+		<-atGate
+
+		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash())) // another competitor retires it
+
+		select {
+		case <-first.done:
+			require.ErrorIs(t, first.err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the retired builder still waits at its gate")
+		}
+
+		// the replacement waits on the same build: end it before the sampler is restored
+		release.Do(func() { close(other.done) })
+		waitForkDone(t, f.stp, 1)
+	})
+
+	// the charge outlives the set: a retired set is collectable once its build ends, with no later
+	// fork hint or reorg to prune it
+	t.Run("released, a built set is held only for its charge", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		f.stp.PrepareBlock(f.block)
+		set, txCount := func() (weak.Pointer[SortedHashSet], uint64) {
+			e := waitForkDone(t, f.stp, 1)[0]
+
+			return weak.Make(e.txMap), e.txCount
+		}()
+		require.NotZero(t, txCount)
+
+		f.stp.releaseForkPrepared()
+
+		require.Eventually(t, func() bool { runtime.GC(); return set.Value() == nil }, 5*time.Second, 10*time.Millisecond,
+			"a retired set stays reachable")
+
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0)
+		require.NoError(t, err)
+		require.Equal(t, txCount*fastPathSetBytesPerHash, retiredBytes, "its charge stays until a later GC sample")
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {

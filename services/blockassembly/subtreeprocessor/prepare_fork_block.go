@@ -37,6 +37,21 @@ type forkPrepared struct {
 	// which only a child that keeps lost has.
 	lost      *forkLostDelta
 	firstMask []atomic.Uint64
+	charge    *forkCharge
+}
+
+// forkCharge is what the memory gate needs of a discarded set. It is kept apart from the entry, so a
+// retired set can be collected once its build ends while its charge stays.
+type forkCharge struct {
+	done    chan struct{}
+	txCount uint64 // set before done is closed
+}
+
+// retiredForkSet keeps a discarded set charged until a GC after its build has ended.
+type retiredForkSet struct {
+	charge   *forkCharge
+	gcCycle  uint64
+	recorded bool
 }
 
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,
@@ -50,17 +65,71 @@ func forkPrepareWorkers() int {
 // been taken by a GC before the set was allocated. This can double-count the set after a GC.
 // The set and pending bytes must fit within three quarters of the memory limit. The pending
 // count is the processor's atomic one.
-func (stp *SubtreeProcessor) forkSetFits(setBytes uint64, parent *forkPrepared) (bool, uint64) {
+func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, parent *forkPrepared) (bool, uint64, error) {
+	gcCycle := reorgGCCycles()
 	live, limit := reorgMemoryStats()
 	if parent != nil {
 		live = max(live, parent.gateLive) + parent.txCount*fastPathSetBytesPerHash
 	}
 
 	if limit <= 0 || limit >= 1<<62 {
-		return true, live
+		return true, live, nil
 	}
 
-	return live+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live //nolint:gosec // limit is positive
+	retiredBytes, err := stp.retiredForkBytes(ctx, gcCycle)
+	if err != nil {
+		return false, live, err
+	}
+
+	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live, nil //nolint:gosec // limit is positive
+}
+
+// retiredForkBytes waits for discarded builders, then charges their allocations until a later GC.
+// The sample cycle is read before the live-heap sample, so a GC between them can only overcharge.
+// The wait ends with ctx: a builder that is itself retired, or that waits on another retired
+// builder at its own gate, has its context cancelled and must not wait for a done that only it closes.
+func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle uint64) (uint64, error) {
+	for {
+		stp.preparedMu.Lock()
+		var unfinished *forkCharge
+		for _, retired := range stp.retiredFork {
+			select {
+			case <-retired.charge.done:
+			default:
+				unfinished = retired.charge
+			}
+			if unfinished != nil {
+				break
+			}
+		}
+		if unfinished != nil {
+			stp.preparedMu.Unlock()
+			select {
+			case <-unfinished.done:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+			continue
+		}
+
+		gcCycle := reorgGCCycles()
+		kept := stp.retiredFork[:0]
+		var bytes uint64
+		for _, retired := range stp.retiredFork {
+			if !retired.recorded {
+				retired.gcCycle = gcCycle
+				retired.recorded = true
+			}
+			if sampleCycle <= retired.gcCycle {
+				bytes += retired.charge.txCount * fastPathSetBytesPerHash
+				kept = append(kept, retired)
+			}
+		}
+		clear(stp.retiredFork[len(kept):])
+		stp.retiredFork = kept
+		stp.preparedMu.Unlock()
+		return bytes, nil
+	}
 }
 
 // prepareForkBlock starts building the set of a block that is not a child of the tip: a competitor
@@ -131,6 +200,7 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 	}
 
 	e := &forkPrepared{tip: tipHash, done: make(chan struct{})}
+	e.charge = &forkCharge{done: e.done}
 
 	if parent != nil {
 		e.blocks = append(append(e.blocks, parent.blocks...), hash)
@@ -160,6 +230,7 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 		// another competitor: its fork replaces the one prepared
 		for _, existing := range stp.preparedFork {
 			existing.cancel()
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
 		}
 
 		stp.preparedFork = nil
@@ -267,7 +338,10 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 // runForkPrepare binds the block, checks the memory gate and builds the set of e, over the blocks of
 // the competitor too when parent is set. A failure takes e out of the slot.
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
-	defer close(e.done)
+	defer func() {
+		e.charge.txCount = e.txCount
+		close(e.done)
+	}()
 
 	// not read after the build: a competitor's entry held here would keep its set alive
 	competitor := parent == nil
@@ -336,7 +410,10 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		setBytes = e.txCount * fastPathSetBytesPerHash
 	}
 
-	fits, live := stp.forkSetFits(setBytes, parent)
+	fits, live, err := stp.forkSetFits(ctx, setBytes, parent)
+	if err != nil {
+		return err
+	}
 	if !fits {
 		return errors.NewProcessingError("not enough memory to prepare the block")
 	}
@@ -349,7 +426,12 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	keepFirst := false
 	if parent != nil && e.lost.ready() {
 		kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize + (e.txCount+63)/64*8
-		keepFirst, _ = stp.forkSetFits(e.txCount*fastPathSetBytesPerHash+kept, parent)
+		fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+kept, parent)
+		if err != nil {
+			return err
+		}
+
+		keepFirst = fits
 	}
 
 	if parent != nil && !keepFirst {
@@ -429,6 +511,7 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 		}
 
 		e.cancel()
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 	}
 
 	clear(stp.preparedFork[len(kept):])
@@ -442,6 +525,7 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 	for i, existing := range stp.preparedFork {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 			break
 		}
 	}
@@ -454,6 +538,9 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
+	for _, e := range entries {
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+	}
 	stp.preparedMu.Unlock()
 
 	for _, e := range entries {
@@ -480,11 +567,22 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 }
 
 // takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use.
-func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64) {
+func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (_ *forkPrepared, discardedBytes uint64) {
+	gcCycle := reorgGCCycles()
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	stp.preparedMu.Unlock()
+	defer func() {
+		// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
+		retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
+		discardedBytes += retiredBytes
+		stp.preparedMu.Lock()
+		for _, e := range entries {
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+		}
+		stp.preparedMu.Unlock()
+	}()
 
 	var (
 		taken     *forkPrepared
