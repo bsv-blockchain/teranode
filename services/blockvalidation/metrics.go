@@ -100,6 +100,11 @@ var (
 	// checkpoint). A rising rate indicates the fast path is in use during IBD.
 	prometheusBlockValidationOutpointOnlyBlocks prometheus.Counter
 
+	// quick-validation lane read-backs, at utxostore_laneMigration shadow: records whose lane
+	// position a batch read back, and transactions skipped as unspendable that it took as having
+	// no record without reading their positions.
+	prometheusBlockValidationQuickLaneRecords *prometheus.CounterVec
+
 	// quick-validation commit tail: per-step timings for commitBlock, the shared
 	// final commit for the quick-validation path.
 	prometheusBlockValidationQuickCommitAddBlock    prometheus.Histogram
@@ -269,6 +274,16 @@ func _initPrometheusMetrics() {
 			Name:      "revert_subtree_corrupt_total",
 			Help:      "Number of times the invalid-block revert skipped a subtree because no stored copy was usable and at least one was corrupt. A subtree is counted again on each revert attempt that reaches it. Its transactions keep the invalid block's tag; non-zero values require manual intervention, and the block and subtree hashes are in the manual_intervention_required ERROR log line.",
 		},
+	)
+
+	prometheusBlockValidationQuickLaneRecords = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "quick_lane_records_total",
+			Help:      "At utxostore_laneMigration shadow, quick validation's records by what it did for their lane positions after a batch: read_back counts records whose position it read back from the UTXO store (records the batch found already written, a replay); without_record counts transactions skipped as unspendable that it took as stored without a record, with no read of their positions. A first attempt of a block reads nothing back.",
+		},
+		[]string{"outcome"},
 	)
 
 	prometheusBlockValidationOutpointOnlyBlocks = promauto.NewCounter(
