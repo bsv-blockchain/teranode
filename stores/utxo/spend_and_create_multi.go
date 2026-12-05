@@ -372,7 +372,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	// combined call and create-only for the rest in the first wave, spend-only and
 	// RequireParentOutputs in the second, with the lane position the first wave wrote. They are built per call, so a list holds no options
 	// for its transactions while it runs; the wave's own are built once here.
-	createOnly, spendOnly, requireParentOutputs := WithCreateOnly(), WithSpendOnly(), withRequireParentOutputs()
+	createOnly, spendOnly, requireParentOutputs, completeCreating := WithCreateOnly(), WithSpendOnly(), withRequireParentOutputs(), withCompleteCreating()
 
 	// At shadow the list takes its lane positions before the first wave, so a child created before
 	// its spends carries its parents' positions when they are all in the list (listLanes).
@@ -481,9 +481,17 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 			position = md.LanePosition
 		}
 
-		if position != lane.None {
+		switch existed := results[i].Status == MultiTxExisted; {
+		case existed && position != lane.None:
+			// The create found a record at the txid and did not look at it. It can be the tentative
+			// record of a create-first attempt, which is not a stored transaction until it is
+			// finalized, so the spend completes it when it is one.
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, completeCreating, WithLanePosition(position))
+		case existed:
+			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, completeCreating)
+		case position != lane.None:
 			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
-		} else {
+		default:
 			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
 		}
 
