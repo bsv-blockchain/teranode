@@ -5194,4 +5194,26 @@ func TestAwaitStoreResults_RejectsSuccessAfterDeadline(t *testing.T) {
 		err := awaitStoreResults(t.Context(), "test", []chan StoreResult{result}, expired, 50*time.Millisecond, storeDeadline)
 		require.NoError(t, err)
 	})
+
+	// the timer fires once: a wait that read it with a finished result must not leave a later hung
+	// store unbounded
+	t.Run("a hung store after the timer was read", func(t *testing.T) {
+		storeDeadline := time.Now().Add(20 * time.Millisecond)
+		time.Sleep(time.Until(storeDeadline) + 5*time.Millisecond)
+
+		for range 20 {
+			results := []chan StoreResult{make(chan StoreResult, 1), make(chan StoreResult, 1), make(chan StoreResult, 1)}
+			results[0] <- StoreResult{SubtreeStored: true, CompletedAt: storeDeadline.Add(-time.Millisecond)}
+			results[1] <- StoreResult{SubtreeStored: true, CompletedAt: storeDeadline.Add(-time.Millisecond)}
+
+			expired := make(chan time.Time, 1)
+			expired <- storeDeadline
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err := awaitStoreResults(ctx, "test", results, expired, 20*time.Millisecond, storeDeadline)
+			cancel()
+
+			require.ErrorContains(t, err, "subtree 2 did not finish storing within")
+		}
+	})
 }
