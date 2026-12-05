@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -31,11 +32,15 @@ type spendListFixture struct {
 	batches []int
 }
 
-func newSpendListFixture(t *testing.T, utxoBatchSize int) *spendListFixture {
+func newSpendListFixture(t *testing.T, utxoBatchSize int, adjust ...func(*settings.Settings)) *spendListFixture {
 	t.Helper()
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.UtxoBatchSize = utxoBatchSize
+
+	for _, a := range adjust {
+		a(tSettings)
+	}
 
 	store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+t.TempDir()+"?hashPrefix=2")
 	require.NoError(t, store.SetBlockHeight(spendListHeight))
@@ -90,7 +95,7 @@ func spender(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
 func spendItems(t *testing.T, spenders []*bt.Tx, positions []uint64) ([]*batchSpend, *completion.Group) {
 	t.Helper()
 
-	var items []*batchSpend
+	items := make([]*batchSpend, 0, len(spenders))
 
 	for i, tx := range spenders {
 		spends, err := utxo.GetSpends(tx)
@@ -133,6 +138,19 @@ func (f *spendListFixture) send(t *testing.T, items []*batchSpend, group *comple
 	require.Greater(t, len(f.batches), first, "the send made no batch")
 
 	return f.batches[first]
+}
+
+// records returns how many record operations the store has sent so far.
+func (f *spendListFixture) records() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	n := 0
+	for _, b := range f.batches {
+		n += b
+	}
+
+	return n
 }
 
 func (f *spendListFixture) bins(t *testing.T, parent *bt.Tx, vout uint32) aerospike.BinMap {
@@ -244,6 +262,20 @@ func TestSpendList_OneRecordOperationPerParentRecord(t *testing.T) {
 		}, 10*time.Second, 50*time.Millisecond, "the master's delete-at-height is set once every page is spent")
 	})
 
+	t.Run("spends that need different flags take an operation each", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 4)
+
+		items, group := spendItems(t, spenders(t, parent, vouts(0, 4)...), nil)
+		items[1].ignoreLocked = false
+		items[3].ignoreLocked = false
+		require.Equal(t, 2, f.send(t, items, group))
+
+		for _, item := range items {
+			require.NoError(t, item.spend.Err)
+		}
+	})
+
 	t.Run("a full page of 1,024 spends in one operation", func(t *testing.T) {
 		f := newSpendListFixture(t, 1024)
 		parent := f.parent(t, 1024)
@@ -256,5 +288,117 @@ func TestSpendList_OneRecordOperationPerParentRecord(t *testing.T) {
 		}
 
 		require.Equal(t, 1024, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
+	})
+}
+
+// SpendMulti sorts many transactions' spends by parent record before they go into the spend batcher,
+// so a record's spends share an operation even across batch boundaries, and each transaction gets
+// the answer, rollback and wait its own spend-only call would.
+func TestSpendMulti(t *testing.T) {
+	smallBatches := func(s *settings.Settings) { s.UtxoStore.SpendBatcherSize = 10 }
+
+	t.Run("spends of one record share an operation across batches", func(t *testing.T) {
+		f := newSpendListFixture(t, 128, smallBatches)
+		parentA, parentB := f.parent(t, 11), f.parent(t, 11)
+
+		// Interleaved, so unsorted batches of 10 would each hold five spends of each parent.
+		txs := make([]*bt.Tx, 0, 20)
+		positions := make([]uint64, 0, 20)
+
+		for vout := range uint32(10) {
+			txs = append(txs, spender(t, parentA, vout), spender(t, parentB, vout))
+			positions = append(positions, lane.Pack(1, uint64(2*vout+1)), lane.Pack(1, uint64(2*vout+2)))
+		}
+
+		before := f.records()
+		results := f.store.SpendMulti(context.Background(), txs, spendListHeight, positions, utxo.WithIgnoreLocked(true))
+		require.Equal(t, 2, f.records()-before)
+
+		for i, result := range results {
+			require.NoError(t, result.Err, "transaction %d", i)
+			require.Len(t, result.Spends, 1)
+		}
+
+		slots, ok := f.bins(t, parentA, 0)[fields.SpendingLanePositions.String()].([]byte)
+		require.True(t, ok)
+
+		for vout := range 10 {
+			require.Equal(t, positions[2*vout], binary.LittleEndian.Uint64(slots[vout*8:]), "output %d", vout)
+		}
+	})
+
+	t.Run("a failed transaction rolls back only its own spends", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		shared, other := f.parent(t, 5), f.parent(t, 2)
+
+		_, err := f.store.Spend(context.Background(), spender(t, other, 0), spendListHeight, utxo.IgnoreFlags{IgnoreLocked: true})
+		require.NoError(t, err)
+
+		// failing spends shared:0 and other:0, which a stranger already holds; neighbour spends
+		// shared:1 in the same operation; first and second both claim shared:2.
+		failing := bt.NewTx()
+		failing.LockTime = NextUniqueLockTime()
+		require.NoError(t, failing.From(shared.TxIDChainHash().String(), 0, shared.Outputs[0].LockingScript.String(), shared.Outputs[0].Satoshis))
+		require.NoError(t, failing.From(other.TxIDChainHash().String(), 0, other.Outputs[0].LockingScript.String(), other.Outputs[0].Satoshis))
+		require.NoError(t, failing.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+
+		neighbour, first, second := spender(t, shared, 1), spender(t, shared, 2), spender(t, shared, 2)
+
+		results := f.store.SpendMulti(context.Background(), []*bt.Tx{failing, neighbour, first, second}, spendListHeight, nil,
+			utxo.WithIgnoreLocked(true))
+
+		require.Error(t, results[0].Err)
+		require.True(t, errors.Is(results[0].Err, errors.ErrSpent), "got %v", results[0].Err)
+		require.NoError(t, results[1].Err)
+		require.NoError(t, results[2].Err)
+		require.True(t, errors.Is(results[3].Err, errors.ErrSpent), "the later claim to one output loses, got %v", results[3].Err)
+
+		require.Equal(t, 2, f.bins(t, shared, 0)[fields.SpentUtxos.String()], "the failed spend of shared:0 is reversed")
+	})
+
+	t.Run("a part's transactions share one wait", func(t *testing.T) {
+		f := newSpendListFixture(t, 128, func(s *settings.Settings) { s.UtxoStore.SpendWaitTimeout = 300 * time.Millisecond })
+		parent := f.parent(t, 5)
+
+		release := make(chan struct{})
+		f.store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			<-release
+			return f.client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { close(release) })
+
+		start := time.Now()
+		results := f.store.SpendMulti(context.Background(), spenders(t, parent, vouts(0, 5)...), spendListHeight, nil, utxo.WithIgnoreLocked(true))
+
+		require.Less(t, time.Since(start), time.Second, "five waits of 300 ms one after another would take 1.5 s")
+
+		for _, result := range results {
+			require.Error(t, result.Err)
+		}
+	})
+
+	t.Run("a large wave goes in parts of whole transactions", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 8)
+
+		saved := spendMultiChunkSpends
+		spendMultiChunkSpends = 3
+		t.Cleanup(func() { spendMultiChunkSpends = saved })
+
+		f.mu.Lock()
+		first := len(f.batches)
+		f.mu.Unlock()
+
+		results := f.store.SpendMulti(context.Background(), spenders(t, parent, vouts(0, 7)...), spendListHeight, nil, utxo.WithIgnoreLocked(true))
+
+		for _, result := range results {
+			require.NoError(t, result.Err)
+		}
+
+		f.mu.Lock()
+		require.Equal(t, []int{1, 1, 1}, f.batches[first:], "parts of three, three and one transaction")
+		f.mu.Unlock()
+
+		require.Equal(t, 7, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
 	})
 }
