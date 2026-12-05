@@ -822,6 +822,7 @@ func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
 
 	blocks := sc.forward[:n]
 	e := &forkPrepared{tip: *sc.lost.Hash(), done: make(chan struct{}), cancel: func() {}}
+	e.charge = &forkCharge{done: e.done}
 
 	for _, block := range blocks {
 		list := make([]chainhash.Hash, len(block.Subtrees))
@@ -839,6 +840,7 @@ func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
 
 	// built as PrepareBlock builds it: on the bounded workers, verifying what is still to be checked
 	require.NoError(t, sc.stp.buildForkTxMap(context.Background(), e))
+	e.charge.txCount = e.txCount
 	close(e.done)
 
 	sc.stp.preparedMu.Lock()
@@ -1081,6 +1083,38 @@ func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
 			require.Equal(t, tc.admitted, !slices.Contains(rec.reasons, "memory"), "reasons: %v", rec.reasons)
 		})
 	}
+}
+
+// A child's preparation retires its competitor's set. The reorg must still charge that set when
+// the last GC sample predates both preparations.
+func TestReorgFastPath_MemoryGateChargesRetiredCompetitor(t *testing.T) {
+	oldCycles := reorgGCCycles
+	reorgGCCycles = func() uint64 { return 1 }
+	defer func() { reorgGCCycles = oldCycles }()
+
+	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.prepareForwardSet(t, 1)
+	competitor := forkEntries(sc.stp)[0]
+	sc.prepareForwardSet(t, len(sc.forward))
+	sc.stp.removeFork(competitor)
+	require.Len(t, forkEntries(sc.stp), 1)
+
+	live := uint64(1 << 20)
+	nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+	base := live + sc.lost.TransactionCount*fastPathSetBytesPerHash +
+		2*nodeCount*fastPathBytesPerPending
+	for _, block := range sc.forward {
+		base += block.TransactionCount * fastPathSetBytesPerHash
+	}
+	limit := int64((base + competitor.txCount*fastPathSetBytesPerHash/2) / 3 * 4)
+
+	old := reorgMemoryStats
+	reorgMemoryStats = func() (uint64, int64) { return live, limit }
+	defer func() { reorgMemoryStats = old }()
+
+	var rec fastPathRun
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.Equal(t, []string{"memory"}, rec.reasons)
 }
 
 // The differential harness still matches the slow path on prepared sets, over what the fast path's own

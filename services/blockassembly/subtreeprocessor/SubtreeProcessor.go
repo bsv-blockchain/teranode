@@ -445,6 +445,9 @@ type SubtreeProcessor struct {
 	// candidate to bind next, or nil. Guarded by preparedMu.
 	forkBinding map[chainhash.Hash]*model.Block
 
+	// retiredFork holds discarded sets until a later GC sample includes their allocation.
+	retiredFork []*retiredForkSet
+
 	// subtreeStore provides persistent storage for subtrees
 	subtreeStore blob.Store
 
