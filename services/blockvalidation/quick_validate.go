@@ -2832,7 +2832,6 @@ func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing m
 	defer cancel()
 
 	for subtreeIdx, hashes := range existing {
-		countQuickLaneRecords(quickLaneReadBack, len(hashes))
 		u.readExistingLanePositions(laneCtx, lanes, subtreeIdx, hashes)
 	}
 }

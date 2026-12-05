@@ -281,7 +281,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockvalidation",
 			Name:      "quick_lane_records_total",
-			Help:      "At utxostore_laneMigration shadow, quick validation's records by what it did for their lane positions after a batch: read_back counts records whose position it read back from the UTXO store (records the batch found already written, a replay); without_record counts transactions skipped as unspendable that it took as stored without a record, with no read of their positions. A first attempt of a block reads nothing back.",
+			Help:      "At utxostore_laneMigration shadow, quick validation's records by what it did for their lane positions after a batch: read_back counts records whose position a completed read returned from the UTXO store, which are records the batch found already written, by an earlier attempt or another route; without_record counts transactions skipped as unspendable that it counted as stored without a record, with no read of their positions. A batch that finds no record already written reads nothing back.",
 		},
 		[]string{"outcome"},
 	)

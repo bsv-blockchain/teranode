@@ -325,10 +325,9 @@ func TestQuickValidationLaneRowsAreTheRecordsPositions(t *testing.T) {
 	}
 }
 
-// A transaction whose create is skipped as unspendable is looked up only when its batch found records
-// already written, as for the restamp with the block's ID: a first attempt reads no position back
-// and counts it without a record, even one stored unmined before the block, which the restamp
-// also leaves out; a redo reads that one's position, and the restamp gives it the block's ID.
+// A skipped unspendable transaction is looked up only when its batch found records already written,
+// as the block-ID restamp does: a first attempt counts even one stored before the block as without a
+// record and reads nothing; a redo reads its position, and the restamp gives it the block's ID.
 func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *testing.T) {
 	stores := quickLaneStores()
 	// utxoset nets a block below the hardcoded checkpoint and so skips nothing; off the netting path
@@ -418,6 +417,8 @@ func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *test
 			again := quickValidateAttempt(t, bv, block, layout, kind, 0, 1)
 
 			require.Positive(t, positionReads.Load(), "a redo reads positions back")
+			require.Greater(t, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)), readBack,
+				"the positions a redo reads back are counted")
 			require.Contains(t, blockIDs(storedBefore), block.ID, "the restamp reaches the record stored before the block")
 
 			withoutRecord, complete = bv.writeQuickLaneBitmaps(again, block)

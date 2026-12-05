@@ -67,9 +67,10 @@ type quickLanePositions struct {
 	// unpositioned counts records stored with no valid position: written before shadow, or by a
 	// store that returned none.
 	unpositioned int
-	// noRecord counts transactions the block stores no record for: those whose create is skipped
-	// as unspendable (shouldSkipUnspendableCreate) and that their batch did not find a record for.
-	// They take no position, and nothing spends them.
+	// noRecord counts transactions whose create is skipped as unspendable
+	// (shouldSkipUnspendableCreate) and that their batch did not find a record for. A batch that
+	// found no records already written does not look, so one stored before the block counts here
+	// though its record holds a position; the rows leave it out either way.
 	noRecord int
 	// failed is the first read of existing records that failed; the collection is then incomplete.
 	failed error
@@ -369,6 +370,8 @@ func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainh
 	if err := u.utxoStore.BatchDecorate(readCtx, items, fields.LanePosition); err != nil {
 		return laneChunkRead{err: err}
 	}
+
+	countQuickLaneRecords(quickLaneReadBack, len(items))
 
 	r := laneChunkRead{positions: make([]uint64, 0, len(items))}
 
