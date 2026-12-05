@@ -29,9 +29,8 @@ import (
 // block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are
 // the ones P2 builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with
 // the coinbase left out, since block assembly creates it. A redone block reads back every record
-// the first attempt wrote, so no record takes a second position, and on utxoset and Aerospike it
-// gets the first attempt's rows plus any skipped transaction stored before the block, which the
-// redo finds and the first attempt did not look for.
+// the first attempt wrote, so no record takes a second position. Its rows can also hold a skipped
+// transaction stored before the block that the first attempt did not look for.
 
 // quickLanePendingMax is how many positions a block's collection holds unsorted, at 8 bytes each,
 // before it adds them to its per-lane bitmaps. The bitmaps' own size depends on how the positions
