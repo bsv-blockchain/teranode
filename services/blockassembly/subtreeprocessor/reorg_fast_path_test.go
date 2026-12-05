@@ -1050,6 +1050,12 @@ func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
 		{"room for the delta and the mask", func(need uint64) uint64 { return need + 2 }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// no GC between the preparation and the reorg: the first winner's retired set stays charged
+			oldCycles := reorgGCCycles
+			reorgGCCycles = func() uint64 { return 1 }
+
+			defer func() { reorgGCCycles = oldCycles }()
+
 			sc := newReorgScenario(t, smallScenarioConfig())
 			sc.prepareForwardSetWithLostDelta(t, len(sc.forward))
 
@@ -1064,7 +1070,8 @@ func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
 
 			live := uint64(1 << 20)
 			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
-			need := live + sc.lost.TransactionCount*fastPathSetBytesPerHash + 2*nodeCount*fastPathBytesPerPending + kept
+			retired := sc.forward[0].TransactionCount * fastPathSetBytesPerHash
+			need := live + sc.lost.TransactionCount*fastPathSetBytesPerHash + 2*nodeCount*fastPathBytesPerPending + kept + retired
 
 			for _, block := range sc.forward {
 				need += block.TransactionCount * fastPathSetBytesPerHash
