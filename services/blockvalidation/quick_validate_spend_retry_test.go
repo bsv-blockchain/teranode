@@ -323,6 +323,21 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		})
 	}
 
+	t.Run("grouped store: a cancel during the grouped call fails the pass though every spend succeeded", func(t *testing.T) {
+		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+		u.utxoStore = spy
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		spy.during = cancel
+
+		err := u.spendBatchWithRetry(ctx, block, txs, false)
+		require.True(t, errors.Is(err, errors.ErrContextCanceled), "got %v", err)
+		require.Equal(t, int64(3), spy.spendCalls.Load(), "nothing is spent again")
+	})
+
 	t.Run("no progress: permanently-retryable tx gives up with error", func(t *testing.T) {
 		spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}
 		u, block, txs := newSpendRetryHarness(t, spy)
@@ -344,10 +359,16 @@ func TestSpendBatchWithRetry(t *testing.T) {
 type groupedSpendSpyStore struct {
 	*spendRetrySpyStore
 	multiCalls [][]*bt.Tx
+	// during runs inside each SpendMulti, before its spends.
+	during func()
 }
 
 func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, _ []uint64, opts ...utxo.CreateOption) []utxo.SpendMultiResult {
 	s.multiCalls = append(s.multiCalls, txs)
+
+	if s.during != nil {
+		s.during()
+	}
 
 	results := make([]utxo.SpendMultiResult, len(txs))
 	for i, tx := range txs {

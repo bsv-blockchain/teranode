@@ -3049,6 +3049,12 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
 		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+
+		// The grouped call is detached, so a cancel during it is reported here rather than lost
+		// when every spend succeeded.
+		if err := ctx.Err(); err != nil {
+			return errors.NewContextCanceledError("[spendBatchWithRetry][%s] context cancelled during the grouped spend", block.Hash().String(), err)
+		}
 	}
 
 	checks := u.refusedSpendChecksBudget(ctx)

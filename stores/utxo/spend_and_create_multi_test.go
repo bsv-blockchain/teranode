@@ -59,6 +59,11 @@ func outOf(tx *bt.Tx, vout uint32) Outpoint {
 type laneRecordingMultiStore struct {
 	positions map[chainhash.Hash]uint64
 	existing  map[chainhash.Hash]bool
+	// failSpend fails a transaction's spend-only call after recording it. With lanesOn, the list
+	// reads an existing record's position back, and onRead runs inside that read.
+	failSpend map[chainhash.Hash]error
+	lanesOn   bool
+	onRead    func()
 
 	mu        sync.Mutex
 	spendLane map[chainhash.Hash]uint64
@@ -77,7 +82,7 @@ func (s *laneRecordingMultiStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _
 		s.spendLane[txid] = o.LanePosition
 		s.mu.Unlock()
 
-		return nil, nil, nil
+		return nil, nil, s.failSpend[txid]
 	}
 
 	if s.existing[txid] {
@@ -85,6 +90,16 @@ func (s *laneRecordingMultiStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _
 	}
 
 	return &meta.Data{LanePosition: s.positions[txid]}, nil, nil
+}
+
+func (s *laneRecordingMultiStore) LanePositionsOn() bool { return s.lanesOn }
+
+func (s *laneRecordingMultiStore) BatchDecorate(context.Context, []*UnresolvedMetaData, ...fields.FieldName) error {
+	if s.onRead != nil {
+		s.onRead()
+	}
+
+	return nil
 }
 
 // groupedLaneRecordingMultiStore is laneRecordingMultiStore for a store that spends a wave in one
@@ -142,6 +157,7 @@ func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 					*child.TxIDChainHash():  lane.Pack(4, 2),
 				},
 				existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
+				failSpend: map[chainhash.Hash]error{*existed.TxIDChainHash(): errors.NewTxInvalidError("refused")},
 				spendLane: map[chainhash.Hash]uint64{},
 			}
 
@@ -152,9 +168,11 @@ func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 				store = groupedStore
 			}
 
-			_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
 				[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
 			require.NoError(t, err)
+			require.NotEqual(t, MultiTxFailed, results[1].Status)
+			require.Equal(t, MultiTxFailed, results[2].Status, "a refused spend fails its own transaction")
 
 			require.Equal(t, map[chainhash.Hash]uint64{
 				*child.TxIDChainHash():   lane.Pack(4, 2),
@@ -164,6 +182,45 @@ func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 			if grouped {
 				require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash(), *existed.TxIDChainHash()}}, groupedStore.calls)
 			}
+		})
+	}
+}
+
+// A below-checkpoint list cancelled while it reads an existing record's lane position back, after
+// its creates, makes no spend: the second wave does not start, and the records whose spends never
+// ran are not reported as written.
+func TestBelowCheckpointListCancelledBeforeItsSpendsSpendsNothing(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped], func(t *testing.T) {
+			parent := multiTx(t, 1, 2, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(parent, 0))
+			existed := multiTx(t, 3, 1, outOf(parent, 1))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			recording := &laneRecordingMultiStore{
+				positions: map[chainhash.Hash]uint64{},
+				existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
+				spendLane: map[chainhash.Hash]uint64{},
+				lanesOn:   true,
+				onRead:    cancel,
+			}
+
+			var store SpendAndCreateMultiStore = recording
+
+			groupedStore := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
+			if grouped {
+				store = groupedStore
+			}
+
+			results, err := DefaultSpendAndCreateMulti(ctx, store, UniformSpendAndCreateMultiWidths(3),
+				[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, recording.spendLane, "no spend-only call")
+			require.Empty(t, groupedStore.calls, "no grouped call")
+			require.Equal(t, SpendAndCreateMultiResult{}, results[1])
+			require.Equal(t, SpendAndCreateMultiResult{}, results[2])
 		})
 	}
 }

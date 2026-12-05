@@ -395,6 +395,11 @@ func TestSpendMulti(t *testing.T) {
 		f := newSpendListFixture(t, 128, func(s *settings.Settings) { s.UtxoStore.SpendWaitTimeout = 300 * time.Millisecond })
 		parent := f.parent(t, 5)
 
+		// One finish at a time, so only the shared deadline keeps the five waits from adding up.
+		savedWidth := spendMultiFinishWidth
+		spendMultiFinishWidth = 1
+		t.Cleanup(func() { spendMultiFinishWidth = savedWidth })
+
 		release := make(chan struct{})
 		f.store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			<-release
@@ -410,6 +415,42 @@ func TestSpendMulti(t *testing.T) {
 		for _, result := range results {
 			require.Error(t, result.Err)
 		}
+	})
+
+	t.Run("an invalid lane position fails its own transaction before any spend", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 3)
+
+		positions := []uint64{lane.Pack(1, 1), lane.Pack(3, 0), lane.Pack(1, 3)}
+		results := f.store.SpendMulti(context.Background(), spenders(t, parent, vouts(0, 3)...), spendListHeight, positions,
+			utxo.WithIgnoreLocked(true))
+
+		require.NoError(t, results[0].Err)
+		require.True(t, errors.Is(results[1].Err, errors.ErrInvalidArgument), "got %v", results[1].Err)
+		require.NoError(t, results[2].Err)
+		require.Equal(t, 2, f.bins(t, parent, 0)[fields.SpentUtxos.String()], "output 1 is not spent")
+	})
+
+	t.Run("a positions list of the wrong length fails every transaction", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 2)
+
+		done := make(chan []utxo.SpendMultiResult, 1)
+		go func() {
+			done <- f.store.SpendMulti(context.Background(), spenders(t, parent, vouts(0, 2)...), spendListHeight,
+				[]uint64{lane.Pack(1, 1)}, utxo.WithIgnoreLocked(true))
+		}()
+
+		select {
+		case results := <-done:
+			for _, result := range results {
+				require.True(t, errors.Is(result.Err, errors.ErrInvalidArgument), "got %v", result.Err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("SpendMulti did not return")
+		}
+
+		require.Equal(t, 0, f.bins(t, parent, 0)[fields.SpentUtxos.String()], "nothing is spent")
 	})
 
 	t.Run("a large wave goes in parts of whole transactions", func(t *testing.T) {

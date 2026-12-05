@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sync/errgroup"
@@ -17,11 +18,12 @@ import (
 // finish at once, all their spends answered; a failed one runs its rollback, and a spend of a
 // missing parent looks up the spender's record, which one-call-per-transaction callers ran side by
 // side.
-const spendMultiFinishWidth = 256
+var spendMultiFinishWidth = 256
 
-// spendMultiChunkSpends bounds how many spends SpendMulti puts into the spend batcher before it
-// waits for them. A transaction's spend wait starts once its part is in, so a wave far larger than
-// the batcher clears within one wait goes in parts, each of whole transactions.
+// spendMultiChunkSpends is the spend count at which SpendMulti closes a part and waits for it. It
+// is checked between whole transactions, so a part can pass it by its last transaction's spends. A
+// transaction's spend wait starts once its part is in, so a wave far larger than the batcher clears
+// within one wait goes in parts.
 var spendMultiChunkSpends = 1 << 18
 
 var _ utxo.MultiSpender = (*Store)(nil)
@@ -35,6 +37,10 @@ func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32
 	results := make([]utxo.SpendMultiResult, len(txs))
 
 	options, err := utxo.ParseCreateOptions(opts...)
+	if err == nil && positions != nil && len(positions) != len(txs) {
+		err = errors.NewInvalidArgumentError("[SpendMulti] %d lane positions for %d transactions", len(positions), len(txs))
+	}
+
 	if err != nil {
 		for i := range results {
 			results[i].Err = err
@@ -59,11 +65,13 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 		members   []int
 		spenders  []uint64
 		toEnqueue []*batchSpend
+		scanning  bool
 		finished  bool
 	)
 
-	// A panic before the finishes answers every transaction of the part that has no answer yet;
-	// each finish recovers its own.
+	// A panic before the finishes answers every transaction of the part that has no answer yet,
+	// the one it was preparing included, so the next part starts after it; each finish recovers its
+	// own.
 	defer func() {
 		var err error
 		handleSpendPanic(recover(), &err, s.logger)
@@ -72,12 +80,18 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 			return
 		}
 
+		if scanning && next < len(txs) {
+			next++
+		}
+
 		for i := start; i < next; i++ {
 			if results[i].Err == nil && results[i].Spends == nil {
 				results[i].Err = err
 			}
 		}
 	}()
+
+	scanning = true
 
 	next = start
 	for ; next < len(txs) && (next == start || len(toEnqueue) < spendMultiChunkSpends); next++ {
@@ -102,6 +116,8 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 		spenders = append(spenders, position)
 		toEnqueue = append(toEnqueue, call.toEnqueue...)
 	}
+
+	scanning = false
 
 	// A stable sort keeps the transactions' order within a record, so of two claims to one output
 	// the batch sender keeps the earlier transaction's, as it would have without the sort.
