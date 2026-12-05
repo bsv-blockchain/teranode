@@ -38,6 +38,12 @@ type subtreeStoreOutcome struct {
 	// late is the notification sender's input for the announcement of a subtree a retry stored.
 	// Nil when no sender runs, in which case the announcement is sent directly.
 	late chan<- chainhash.Hash
+
+	// set is the stored set the settled request reports to, with the request's root, when
+	// blockassembly_storedPrefixTemplate is on; nil otherwise.
+	set      *subtreeprocessor.StoredSet
+	root     chainhash.Hash
+	retrying bool // a write was handed to the retry processor
 }
 
 func newSubtreeStoreOutcome(request subtreeprocessor.NewSubtreeRequest, metaApplicable bool, late chan<- chainhash.Hash) *subtreeStoreOutcome {
@@ -68,11 +74,47 @@ func (o *subtreeStoreOutcome) settle(apply func(r *subtreeprocessor.StoreResult)
 	apply(&o.res)
 
 	o.pending--
-	if o.pending == 0 && o.result != nil {
-		select {
-		case o.result <- o.res:
-		default:
+	if o.pending == 0 {
+		// before the result is posted, so a waiter that sees the result finds the root in the set
+		if o.set != nil {
+			o.set.Finish(o.root, o.res, o.retrying)
 		}
+
+		if o.result != nil {
+			select {
+			case o.result <- o.res:
+			default:
+			}
+		}
+	}
+}
+
+// track makes the outcome report to set when it settles. Nil-safe.
+func (o *subtreeStoreOutcome) track(set *subtreeprocessor.StoredSet, root chainhash.Hash) {
+	if o == nil {
+		return
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.set, o.root = set, root
+}
+
+// toRetry notes that a write was handed to the retry processor, which the stored set counts until
+// the request settles. Nil-safe.
+func (o *subtreeStoreOutcome) toRetry() {
+	if o == nil {
+		return
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if o.set != nil && !o.retrying && o.pending > 0 {
+		o.retrying = true
+
+		o.set.RetryStarted(o.root)
 	}
 }
 
@@ -122,7 +164,7 @@ func (o *subtreeStoreOutcome) abort(err error) {
 	}
 }
 
-// cancel settles a part as cancelled by shutdown.
+// cancel settles a part as cancelled: by shutdown, or because a reset superseded its request.
 func (o *subtreeStoreOutcome) cancel(err error) {
 	o.settle(func(r *subtreeprocessor.StoreResult) {
 		r.Cancelled = true
@@ -189,7 +231,7 @@ func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request 
 
 		// Only a read error of the disk tx map can clear, so a build that hit none fails at once. A
 		// build that hit a read error is retried, even when what stopped it was a missing parent.
-		if !readErr || attempt == metaBuildRetries {
+		if !readErr || attempt == metaBuildRetries || request.Superseded() {
 			return nil, false
 		}
 
