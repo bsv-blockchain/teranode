@@ -14,10 +14,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// spendMultiFinishWidth bounds how many transactions of a part SpendMulti finishes at once. Most
-// finish at once, all their spends answered; a failed one runs its rollback, and a spend of a
-// missing parent looks up the spender's record, which one-call-per-transaction callers ran side by
-// side.
+// spendMultiFinishWidth bounds how many transactions of a part SpendMulti finishes at once. A
+// finish can run a rollback, so finishes run side by side.
 var spendMultiFinishWidth = 256
 
 // spendMultiChunkSpends is the spend count at which SpendMulti closes a part and waits for it. It
@@ -29,10 +27,9 @@ var spendMultiChunkSpends = 1 << 18
 var _ utxo.MultiSpender = (*Store)(nil)
 
 // SpendMulti implements utxo.MultiSpender. It puts the spends of txs into the spend batcher sorted
-// by parent record, so a batch carries runs of spends of one record, and the batch sender sends
-// each run as one record operation. Each transaction keeps its own items, answer, rollback and
-// lane counts, as its own spend-only SpendAndCreate would; a part's transactions share one wait
-// deadline.
+// by parent record, so a batch carries runs of spends of one record for the batch sender to group.
+// Each transaction gets its own answer and rollback, as its own spend-only SpendAndCreate would; a
+// part's transactions share one wait deadline.
 func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, positions []uint64,
 	opts ...utxo.CreateOption) []utxo.SpendMultiResult {
 	results := make([]utxo.SpendMultiResult, len(txs))
@@ -133,8 +130,7 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 
 	s.enqueueSpendItems(ctx, toEnqueue)
 
-	// Each transaction's wait would start when it is waited on, one after another; the part's
-	// transactions went in together, so they share one deadline from now.
+	// The part's transactions went in together, so they share one wait deadline from now.
 	waitUntil := time.Now().Add(s.spendWaitTimeout())
 	finished = true
 
