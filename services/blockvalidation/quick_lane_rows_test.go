@@ -326,8 +326,8 @@ func TestQuickValidationLaneRowsAreTheRecordsPositions(t *testing.T) {
 }
 
 // A skipped unspendable transaction is looked up only when its batch found records already written,
-// as the block-ID restamp does: a first attempt counts even one stored before the block as without a
-// record and reads nothing; a redo reads its position, and the restamp gives it the block's ID.
+// as the block-ID restamp does: a first attempt counts one stored before the block as without a
+// record; a redo of a batch whose listed record was written reads it and the restamp stamps it.
 func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *testing.T) {
 	stores := quickLaneStores()
 	// utxoset nets a block below the hardcoded checkpoint and so skips nothing; off the netting path
@@ -757,12 +757,17 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{item: errors.NewTxNotFoundError("gone")}}
 	unpositioned = laneTxsWithoutPosition(t)
 
+	initPrometheusMetrics()
+	readBack := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack))
+
 	ctx = bv.withQuickLanePositions(context.Background())
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 
 	require.Equal(t, rowsOf(t, []uint64{lane.Pack(7, 1)}), quickRows(t, bv, ctx, block))
 	require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t))
+	require.Equal(t, readBack+1, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a record not found in a read that returned counts as read back")
 }
 
 // firstFailsStore fails its first BatchDecorate and holds every later one until release is closed.
