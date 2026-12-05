@@ -72,6 +72,7 @@ var commandHelp = map[string]string{
 	"audit-mined-set":         "List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)",
 	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
+	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to outputs-only files, dropping data outputs nothing can spend (node must be stopped; see --help)",
 	clearStuckFlagsCommand:    "Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)",
 }
 
@@ -81,6 +82,7 @@ var commandLongHelp = map[string]string{
 	"audit-mined-set":      minedSetAuditLongHelp,
 	"prepare-lane-schema":  laneSchemaLongHelp,
 	"free-spent-output":    freeSpentOutputLongHelp,
+	"trim-external-txs":    trimExternalTxsLongHelp,
 	clearStuckFlagsCommand: clearStuckFlagsLongHelp,
 }
 
@@ -518,6 +520,8 @@ func Start(args []string, version, commit string) {
 		cmd.Execute = laneSchemaExecute(logger, tSettings, os.Stdout)
 	case "free-spent-output":
 		cmd.Execute = freeSpentOutputExecute(logger, tSettings, registerFreeSpentOutputFlags(cmd.FlagSet), os.Stdout)
+	case "trim-external-txs":
+		cmd.Execute = trimExternalTxsExecute(logger, tSettings, registerTrimExternalTxsFlags(cmd.FlagSet), os.Stdout)
 	case clearStuckFlagsCommand:
 		cmd.Execute = clearStuckFlagsExecute(logger, tSettings, registerClearStuckFlagsFlags(cmd.FlagSet), os.Stdout)
 	case "validate-utxo-set":

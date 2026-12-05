@@ -250,6 +250,20 @@ func Test_processTransactionInpoints(t *testing.T) {
 		_, err := it.processTransactionInpoints(ctx, txData, bins)
 		assert.Error(t, err) // Should error because processInputsToTxInpoints will fail
 	})
+
+	// A trimmed record's .outputs file has no inputs, so its parents come from the record.
+	t.Run("TrimmedExternalTransaction", func(t *testing.T) {
+		parent := chainhash.HashH([]byte("trimmed parent"))
+		bins := map[string]interface{}{
+			fields.External.String(): true,
+			fields.Inputs.String():   []interface{}{append(parent.CloneBytes(), 2, 0, 0, 0)},
+		}
+
+		txInpoints, err := it.processTransactionInpoints(ctx, txData, bins)
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{parent}, txInpoints.GetParentTxHashes())
+		require.Equal(t, uint32(2), txInpoints.GetTxInpoints()[0].Index)
+	})
 }
 
 // Test_GetUnminedTxIterator tests the GetUnminedTxIterator method

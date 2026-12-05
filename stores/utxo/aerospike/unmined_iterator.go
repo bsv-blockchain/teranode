@@ -854,6 +854,11 @@ func (it *unminedTxIterator) processTransactionInpoints(ctx context.Context, txD
 		return it.processInternalTransactionInpoints(bins)
 	}
 
+	// A record trimmed below the checkpoint keeps its parents in the inputs bin; .outputs has none.
+	if bins[fields.Inputs.String()] != nil {
+		return trimmedTxInpoints(bins)
+	}
+
 	return it.processExternalTransactionInpoints(ctx, &txData.hash)
 }
 
