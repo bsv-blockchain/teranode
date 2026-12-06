@@ -1946,6 +1946,9 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			}
 
 			// The same TxInvalid as the decoded parent's bounds and nil checks below.
+			// A full-transaction blob was re-hashed against its key; an outputs-only
+			// blob was checked only for the txid it declares, so a corrupt one that
+			// drops an output is still reported here as a missing index.
 			output := outputs.output(outIdx)
 			if output == nil {
 				batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
@@ -1984,12 +1987,9 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		// being rejected.
 		//
 		// The caveat is that it is only as trustworthy as the parent read beneath
-		// it. Reached via the fully re-hashed FileTypeTx path it is sound. Reached
-		// via the outputs-only blob (self-declared txid only) or the inline bins
-		// (not re-hashed at all), corruption that yields a short output list still
-		// arrives here and is reported as a proven violation. That is the residual
-		// hazard the scope note in getExternalTransaction describes, and the
-		// strongest argument for extending the re-hash inline.
+		// it. Here that read is the inline bins, which are not re-hashed, so
+		// corruption that yields a short output list still arrives here and is
+		// reported as a proven violation.
 		if int(outIdx) >= len(previousTx.Outputs) || previousTx.Outputs[outIdx] == nil {
 			batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
 			continue
