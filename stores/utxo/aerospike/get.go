@@ -1883,10 +1883,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// (post-Genesis), which only ever over-retains — never over-excludes.
 			creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
-			// Only the outputs this batch asks for are ever read, so the parent is not
-			// decoded into a transaction: a fan-out parent of 180,000 outputs was about
-			// half a million objects per decode, which on a block spending from many of
-			// them kept the garbage collector running back to back.
+			// The parent's kept outputs go into a table and one script slab rather than
+			// a decoded transaction: a fan-out parent of 180,000 outputs was about half a
+			// million objects per decode, which on a block spending from many of them
+			// kept the garbage collector running back to back.
 			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
 			if readErr != nil {
 				txErrors[previousTxHash] = readErr
