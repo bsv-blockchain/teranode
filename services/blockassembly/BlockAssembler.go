@@ -401,7 +401,9 @@ type blockAssemblerOptions struct {
 }
 
 // WithStoreQueue gives the assembler's subtree processor the queue that takes its store requests
-// without ever blocking it (blockassembly_storedPrefixTemplate). Nil, the default, keeps the
+// without waiting for space (blockassembly_storedPrefixTemplate). The processor still waits
+// for the snapshot stores it sends itself (the periodic announcement and an on-demand mining
+// candidate), so storage workers all stuck in writes can hold it. Nil, the default, keeps the
 // blocking send on newSubtreeChan.
 func WithStoreQueue(q *subtreeprocessor.StoreQueue) BlockAssemblerOption {
 	return func(o *blockAssemblerOptions) { o.storeQueue = q }
