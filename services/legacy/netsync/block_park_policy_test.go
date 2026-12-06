@@ -8,14 +8,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-batcher/v2/completion"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	blockchain2 "github.com/bsv-blockchain/teranode/services/blockchain"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -543,6 +550,58 @@ func TestParkCommitFailure_ALocalDecodeFaultInTheConflictCheckIsRetried(t *testi
 	require.False(t, d.markFailed, "a local store fault does not write the hash off")
 	require.False(t, d.blamePeer, "and the peer that delivered the block is not blamed for it")
 	require.False(t, d.dropPeer)
+}
+
+// TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock: the Aerospike store's own error for a
+// large-transaction create whose lock write never got an answer, through quick validation and the
+// gRPC hop, keeps the block for a retry with no blame. A verdict on the block is still a verdict.
+func TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lockErr aerospike.Error
+	}{
+		{name: "no connection permit, nothing sent", lockErr: &uaerospike.PermitTimeoutError{AerospikeError: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}},
+		{name: "sent and timed out, in doubt", lockErr: &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}},
+		{name: "server out of memory", lockErr: &aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storeErr := aerospikeLockFault(t, tc.lockErr)
+			require.ErrorContains(t, storeErr, "failed to acquire lock", "fixture: the store failed at its lock write")
+
+			d := parkCommitFailure(parkCommitChain(errors.NewProcessingError("[applyList][hash] 1 of 1 transactions failed again with no progress, giving up", storeErr)))
+			require.Equal(t, parkDispositionRetryLater, d, "error: %v", storeErr)
+			require.Equal(t, parkBlobKeep, d.blob)
+			require.False(t, d.markFailed, "a store fault does not write the hash off")
+			require.False(t, d.blamePeer, "and the peer that delivered the block is not blamed for it")
+		})
+	}
+
+	verdict := parkCommitChain(errors.NewBlockInvalidError("[ValidateBlock][hash] block is invalid"))
+	require.Equal(t, parkDispositionBlockInvalid, parkCommitFailure(verdict))
+}
+
+// aerospikeLockFault runs the Aerospike store's large-transaction create with its lock write
+// failing with lockErr, and returns the error the store hands back to its caller.
+func aerospikeLockFault(t *testing.T, lockErr aerospike.Error) error {
+	t.Helper()
+
+	tSettings := &settings.Settings{}
+	tSettings.Aerospike.UseDefaultPolicies = true
+
+	store := &utxoaerospike.Store{}
+	store.SetSettings(tSettings)
+	store.SetNamespace("test")
+	store.SetLockPutFn(func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error {
+		return lockErr
+	})
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+	item := utxoaerospike.NewBatchStoreItem(tx.TxIDChainHash(), false, tx, 822641, []uint32{1}, 0, completion.NewGroup(1))
+	store.StoreTransactionExternally(context.Background(), item, [][]*aerospike.Bin{{}, {}})
+
+	return item.RecvDone()
 }
 
 // TestSyncManager_ARejectedParkedBlockDropsItsPeerInEveryState pins the drain's

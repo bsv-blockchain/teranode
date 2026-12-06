@@ -978,6 +978,8 @@ func TestCreateMinedReportsCreatingNotCleared(t *testing.T) {
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.False(t, utxo.IsCreateOutcomeUnknown(err), "nothing was written, so the outcome is known: %v", err)
 		require.ErrorContains(t, err, "failed to acquire lock")
+		require.True(t, errors.IsRetryableError(err), "a lock write that timed out is retried: %v", err)
+		require.True(t, errors.IsTransientLocalError(err), "and is never a verdict on a block: %v", err)
 		require.NotNil(t, lockKey, "the lock write went through the hook")
 
 		lockRec, getErr := client.Get(nil, lockKey)

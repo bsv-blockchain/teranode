@@ -710,7 +710,10 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				continue
 			}
 
-			bItem.complete(err)
+			// A StorageError, not the bare client error: a bare error carries no
+			// teranode code, so quick validation would not retry it and legacy sync
+			// would read it as a verdict on the block.
+			bItem.complete(errors.NewStorageError("[STORE_BATCH][batch:%d] aerospike batch write failed", batchID, err))
 		}
 
 		// MUST return here. The previous code fell through to the per-record loop
@@ -1395,7 +1398,7 @@ func (s *Store) storeExternallyWithLock(
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
 	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
-		failErr := errors.NewProcessingError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
+		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
 		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
 			return
@@ -1420,7 +1423,7 @@ func (s *Store) storeExternallyWithLock(
 		// Do NOT clean up partial records - leave them for the next attempt to complete
 		// The creating bin in each record prevents UTXO spending until all records exist
 		// The defer will release the lock, allowing another process to finish the creation
-		failErr := errors.NewProcessingError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
+		failErr := errors.NewStorageError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
 		if recordMayExist(batchRecords[0].BatchRec()) {
 			// The master record makes the transaction exist, creating, so its
 			// spends must stay for the next attempt to complete it.
@@ -1570,7 +1573,10 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
 		}
 
-		return nil, "", errors.NewProcessingError("failed to acquire lock", err)
+		// Any other failure is this node's store not answering (a permit wait, a
+		// timeout, an overloaded server), never a judgement on the transaction. A
+		// StorageError is retried by quick validation and keeps a legacy block parked.
+		return nil, "", errors.NewStorageError("failed to acquire lock", err)
 	}
 
 	return lockKey, token, nil
