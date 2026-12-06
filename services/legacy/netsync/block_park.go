@@ -45,6 +45,16 @@ const (
 	// that proves the block clears the stamp and re-offers it at once.
 	awaitingProofRetryAfter = 5 * time.Second
 
+	// storeFaultRetryFirst is how long a parked block waits before it is offered
+	// again after a commit that failed on this node's own store (see
+	// parkedBlock.storeFaultAt), and storeFaultRetryMax is where that wait stops
+	// doubling. The block is kept, and without a wait the drain dispatched it
+	// again on the very next turn: the whole block's validation, back to back,
+	// against a store that refuses every write. A fault that is over in seconds
+	// costs one wait; a long outage costs one attempt every two minutes.
+	storeFaultRetryFirst = 30 * time.Second
+	storeFaultRetryMax   = 2 * time.Minute
+
 	// parkStuckThreshold is how old a parked block must be before the sweep
 	// spends an RPC asking whether its parent is in the chain after all. A
 	// missing parent is not the only thing that surfaces as ErrBlockNotFound,
@@ -221,6 +231,13 @@ type parkedBlock struct {
 	// cost there is one floor, awaitingProofRetryAfter, before the drain or the
 	// sweep offers it again and it commits; never a verdict on the block.
 	awaitingProofAt time.Time
+	// storeFaultAt is when a commit of this block last failed on this node's own
+	// store, zero if it never has, and storeFaults is how many times that has
+	// happened. The drain passes over the block until storeFaultRetryAfter has
+	// gone by, and the sweep then offers it again however recently it was parked
+	// (StuckCandidates).
+	storeFaultAt time.Time
+	storeFaults  uint32
 
 	// claim is the hand-out this copy was taken under, set by Take,
 	// TakeChildren and TakeChildrenForProof, and zero on a copy nobody took
@@ -705,7 +722,33 @@ func (p *blockPark) committableChildLocked(child chainhash.Hash) (*parkedBlock, 
 		return entry, false
 	}
 
+	// Failed on this node's store within its backoff, so not worth the turn: the
+	// store that refused the last attempt refuses this one too. The sweep offers
+	// it again once the backoff has passed.
+	if entry.inStoreFaultBackoff(time.Now()) {
+		return entry, false
+	}
+
 	return entry, true
+}
+
+// storeFaultRetryAfter is how long a block waits after its faults-th store
+// fault: storeFaultRetryFirst, doubled for each fault after the first, at most
+// storeFaultRetryMax.
+func storeFaultRetryAfter(faults uint32) time.Duration {
+	wait := storeFaultRetryFirst
+
+	for i := uint32(1); i < faults && wait < storeFaultRetryMax; i++ {
+		wait *= 2
+	}
+
+	return min(wait, storeFaultRetryMax)
+}
+
+// inStoreFaultBackoff reports whether, at now, the block is still waiting out
+// the backoff of its last store fault.
+func (e *parkedBlock) inStoreFaultBackoff(now time.Time) bool {
+	return !e.storeFaultAt.IsZero() && now.Sub(e.storeFaultAt) < storeFaultRetryAfter(e.storeFaults)
 }
 
 // FirstChildFor returns a copy of the first child of parent that may be committed
@@ -876,7 +919,14 @@ func (p *blockPark) StuckCandidates(now time.Time, limit int) []parkedBlock {
 	eligible := make([]*parkedBlock, 0, len(p.entries))
 
 	for _, entry := range p.entries {
-		if now.Sub(entry.parkedAt) < parkStuckThreshold {
+		switch {
+		case !entry.storeFaultAt.IsZero():
+			// Kept after a store fault: nothing else offers it again, so the sweep
+			// does once its backoff has passed, however recently it was parked.
+			if entry.inStoreFaultBackoff(now) {
+				continue
+			}
+		case now.Sub(entry.parkedAt) < parkStuckThreshold:
 			continue
 		}
 

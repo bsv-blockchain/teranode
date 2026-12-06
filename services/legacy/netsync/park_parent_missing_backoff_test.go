@@ -119,7 +119,7 @@ func TestParkedBlockFailed_StampsAMissingParent(t *testing.T) {
 			"without the stamp the next turn picks this same block again, which is the seven-a-second spin")
 	})
 
-	t.Run("a local fault is not stamped, because it says nothing about the parent", func(t *testing.T) {
+	t.Run("a local fault is not stamped as a missing parent, because it says nothing about the parent", func(t *testing.T) {
 		h := newParkWiringHarness(t, true)
 
 		// The parent is in the chain: a retry-later failure is stamped only when the
@@ -135,7 +135,7 @@ func TestParkedBlockFailed_StampsAMissingParent(t *testing.T) {
 		got, ok := h.sm.blockPark.Take(entry.hash)
 		require.True(t, ok)
 		require.True(t, got.parentMissingAt.IsZero(),
-			"a busy store is over in seconds and must not delay a block whose parent may be perfectly fine")
+			"a busy store says nothing about the parent; it has a backoff of its own (TestStoreFaultBackoff)")
 	})
 
 	// Block validation refuses a legacy block whose parent it does not hold with a
@@ -185,5 +185,64 @@ func TestParkedBlockFailed_StampsAMissingParent(t *testing.T) {
 		got, ok := h.sm.blockPark.FirstChildFor(h.genesis)
 		require.True(t, ok, "a parent that has landed since must not cost the block a backoff")
 		require.Equal(t, entry.hash, got.hash)
+	})
+}
+
+// TestStoreFaultBackoff: a parked block whose commit failed on this node's own store is kept and
+// waits out a backoff, since the store that refused one attempt's writes refuses the next one's;
+// once the backoff has passed, the sweep offers it again however recently it was parked.
+func TestStoreFaultBackoff(t *testing.T) {
+	parent := chainhash.Hash{0xca}
+
+	t.Run("a store fault is stamped, and neither the drain nor the sweep offers the block inside the backoff", func(t *testing.T) {
+		h := newParkWiringHarness(t, true)
+
+		// Parked long enough ago that the sweep would otherwise look at it.
+		entry := parkedBlock{hash: chainhash.Hash{0x21}, prevBlock: h.genesis, size: 1024, parkedAt: time.Now().Add(-parkStuckThreshold - time.Minute)}
+		require.True(t, h.sm.blockPark.AdoptWritten(entry))
+		entry, ok := h.sm.blockPark.Take(entry.hash)
+		require.True(t, ok)
+
+		// Quick validation's give-up on block 823,045 with every write refused, once the lock
+		// fault no longer hides it: a spend the store's open circuit breaker refused.
+		spendRefused := errors.NewUtxoError("error in aerospike spend (batched mode) - errors",
+			errors.JoinCapped(10, errors.NewServiceUnavailableError("[SPEND] circuit breaker open, rejecting request")))
+		err := errors.NewProcessingError("failed to process block",
+			errors.NewProcessingError("[applyList][hash] 2 of 2 transactions failed again with no progress, giving up", spendRefused))
+		require.Equal(t, parkDispositionRetryLater, parkCommitFailure(err), "precondition: the block is kept")
+
+		require.False(t, h.sm.parkedBlockFailed(entry, err))
+
+		_, ok = h.sm.blockPark.FirstChildFor(h.genesis)
+		require.False(t, ok, "dispatched again at once, the block's whole validation re-runs against a store that refuses every write")
+		require.Empty(t, h.sm.blockPark.TakeChildren(h.genesis), "nor may the drain that takes every child hand it out")
+		require.Empty(t, h.sm.blockPark.StuckCandidates(time.Now(), parkSweepRPCBudget), "nor the sweep, inside the backoff")
+
+		got, ok := h.sm.blockPark.Take(entry.hash)
+		require.True(t, ok, "the block stays parked")
+		require.Equal(t, uint32(1), got.storeFaults)
+	})
+
+	t.Run("once the backoff has passed the sweep offers it, however recently it was parked", func(t *testing.T) {
+		p := newParkWiringHarness(t, true).sm.blockPark
+
+		e := parkedBlock{hash: chainhash.Hash{0x22}, prevBlock: parent, size: 1024, parkedAt: time.Now(),
+			storeFaultAt: time.Now().Add(-storeFaultRetryFirst - time.Second), storeFaults: 1}
+		require.True(t, p.AdoptWritten(e))
+
+		candidates := p.StuckCandidates(time.Now(), parkSweepRPCBudget)
+		require.Len(t, candidates, 1, "nothing else offers a kept block again, and it is younger than parkStuckThreshold")
+		require.Equal(t, e.hash, candidates[0].hash)
+
+		got, ok := p.FirstChildFor(parent)
+		require.True(t, ok, "the backoff is a wait, not an abandonment")
+		require.Equal(t, e.hash, got.hash)
+	})
+
+	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {
+		require.Equal(t, 30*time.Second, storeFaultRetryAfter(1))
+		require.Equal(t, time.Minute, storeFaultRetryAfter(2))
+		require.Equal(t, 2*time.Minute, storeFaultRetryAfter(3))
+		require.Equal(t, 2*time.Minute, storeFaultRetryAfter(40))
 	})
 }

@@ -367,6 +367,14 @@ func (sm *SyncManager) parkedBlockFailed(entry parkedBlock, err error) bool {
 			entry.awaitingProofAt = time.Now()
 		}
 
+		// A store that refused this attempt's writes refuses the next one's too, and
+		// each attempt re-runs the whole block's validation, so the block waits out
+		// a backoff (storeFaultRetryAfter) instead of going again on the next turn.
+		if d.reason == parkDispositionRetryLater.reason && isStoreFault(err) {
+			entry.storeFaultAt = time.Now()
+			entry.storeFaults++
+		}
+
 		if d.reason == parkDispositionLocalUtxoFault.reason {
 			// At error level because, unlike every other keep row, nothing on
 			// this node's own path clears it: the block is retried by the
@@ -850,10 +858,24 @@ func (sm *SyncManager) sweepParkedBlocks(now time.Time) {
 		// something neither of them covers actually happened, most likely a
 		// parent committed by something other than legacy sync. If a soak never
 		// prints this, the polling this sweep still does has no job left.
-		sm.logger.Infof("[sweepParkedBlocks][%s] parent %s was in the chain after all; the commit-driven drain and the startup pass both missed it", entry.hash, entry.prevBlock)
+		if !entry.storeFaultAt.IsZero() {
+			sm.logger.Infof("[sweepParkedBlocks][%s] offering the block again after %d store fault(s)", entry.hash, entry.storeFaults)
+		} else {
+			sm.logger.Infof("[sweepParkedBlocks][%s] parent %s was in the chain after all; the commit-driven drain and the startup pass both missed it", entry.hash, entry.prevBlock)
+		}
 
 		sm.submitParkCommit(parkCommit{entry: entry, parentHeight: parentHeight})
 	}
+}
+
+// isStoreFault reports whether err carries a fault of this node's own store. A
+// plain ServiceError is left out: block validation also raises it for refusals
+// that clear without the store, a missing parent or header proof, which carry
+// stamps of their own.
+func isStoreFault(err error) bool {
+	return errors.Is(err, errors.ErrStorageError) ||
+		errors.Is(err, errors.ErrStorageUnavailable) ||
+		errors.Is(err, errors.ErrServiceUnavailable)
 }
 
 // parentAbsentFromChain reports whether a parked block's parent is positively

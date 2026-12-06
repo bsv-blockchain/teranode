@@ -206,3 +206,28 @@ func (i *BatchStoreItem) RecvDone() error {
 	}
 	return i.result
 }
+
+// LockWriteFault runs the large-transaction create with its lock write failing with lockErr,
+// and returns the error the store hands its caller. It lets a test in another package classify
+// the store's real error rather than one built by hand.
+func LockWriteFault(lockErr aerospike.Error) error {
+	tx := bt.NewTx()
+	if err := tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000); err != nil {
+		return err
+	}
+
+	tSettings := &settings.Settings{}
+	tSettings.Aerospike.UseDefaultPolicies = true
+
+	store := &Store{}
+	store.SetSettings(tSettings)
+	store.SetNamespace("test")
+	store.SetLockPutFn(func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error {
+		return lockErr
+	})
+
+	item := NewBatchStoreItem(tx.TxIDChainHash(), false, tx, 1, []uint32{1}, 0, completion.NewGroup(1))
+	store.StoreTransactionExternally(context.Background(), item, [][]*aerospike.Bin{{}, {}})
+
+	return item.RecvDone()
+}
