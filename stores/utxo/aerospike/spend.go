@@ -706,9 +706,9 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 func (s *Store) enqueueSpendItems(ctx context.Context, items []*batchSpend) {
 	// PutBatchCtx is a no-op on an empty slice (e.g. every input fast-failed).
 	// Guard the enqueue: Store.Close may close the spend batcher while an
-	// external caller is still spending. One send carries the whole group, so a
-	// rejected send rejects every item — complete all of them and let the
-	// resolveSpendCompletions path below report it, instead of parking on
+	// external caller is still spending. One send carries every item, so a
+	// rejected send rejects every item — complete all of them and let
+	// finishSpendCall report it, instead of parking on
 	// group.Wait for the full spendTimeout and reporting a bogus timeout.
 	if enqueueErr := safeBatcherPutBatchCtx(s.spendBatcher, ctx, items, "spend"); enqueueErr != nil {
 		for _, item := range items {
