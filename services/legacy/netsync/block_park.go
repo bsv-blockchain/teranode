@@ -747,12 +747,6 @@ func storeFaultRetryAfter(faults uint32) time.Duration {
 	return min(wait, storeFaultRetryMax)
 }
 
-// storeFaultUnswept reports whether the block failed on a store fault and the
-// sweep has not looked at it since.
-func (e *parkedBlock) storeFaultUnswept() bool {
-	return !e.storeFaultAt.IsZero() && e.lastSweptAt.Before(e.storeFaultAt)
-}
-
 // inStoreFaultBackoff reports whether, at now, the block is still waiting out
 // the backoff of its last store fault.
 func (e *parkedBlock) inStoreFaultBackoff(now time.Time) bool {
@@ -913,9 +907,8 @@ func (p *blockPark) Delete(ctx context.Context, entry parkedBlock) {
 
 // StuckCandidates returns up to limit blocks that have been parked longer than
 // parkStuckThreshold, without removing them. A block kept after a store fault is
-// returned instead once its backoff has passed, however recently it was parked,
-// and ahead of the others the first time after each fault; one still inside its
-// backoff is not returned at all.
+// returned instead once its backoff has passed, however recently it was parked;
+// one still inside its backoff is not returned at all.
 // The caller asks the chain whether
 // their parent is present after all — ErrBlockNotFound has more than one cause,
 // and a block recovered from disk after a restart never sees a commit event for
@@ -954,15 +947,6 @@ func (p *blockPark) StuckCandidates(now time.Time, limit int) []parkedBlock {
 	// the oldest parked, then on the hash, so the order is total and the sweep is
 	// reproducible.
 	sort.Slice(eligible, func(i, j int) bool {
-		// A block kept after a store fault and not looked at since goes first:
-		// nothing else offers it again, and it is usually the lowest parked block,
-		// the one the rest wait on. Behind a full park's round robin it would wait
-		// several ticks past its backoff. Once looked at, it rejoins the round
-		// robin until it faults again, so it cannot keep the others from a turn.
-		if fi, fj := eligible[i].storeFaultUnswept(), eligible[j].storeFaultUnswept(); fi != fj {
-			return fi
-		}
-
 		if !eligible[i].lastSweptAt.Equal(eligible[j].lastSweptAt) {
 			return eligible[i].lastSweptAt.Before(eligible[j].lastSweptAt)
 		}
