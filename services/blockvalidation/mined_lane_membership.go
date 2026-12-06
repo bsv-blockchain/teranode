@@ -13,13 +13,13 @@ import (
 
 // The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2), compares the lane
 // positions the mined write reports (utxo.MinedLanePositions) with the block's rows lane by lane. A
-// member whose position no row
-// covers is an under-claim: the restart would put it in our next block again. A row position no
-// member returned is an over-claim: the pruner could delete a parent too early. Each is counted and
-// logged at error level, naming the block, lane and positions, and nothing repairs it. When the
-// comparison runs, and what a mismatch does at strict lane input, is storeMinedLaneRows's. Rows with
-// no mined write are not checked: those of a block quick validation marks itself, and those the
-// seeder inserts for historical blocks (cmd/seeder).
+// member whose position no row covers is an under-claim: the restart would put it in our next block
+// again. A row position no member returned is an over-claim: the pruner could delete a parent too
+// early. Over-claims are judged only when every member was answered (partial below). Mismatches are
+// counted and logged at error level, and nothing repairs them. When the comparison runs, and what a
+// mismatch does at strict lane input, is storeMinedLaneRows's. Rows with no mined write are not
+// checked: those of a block quick validation marks itself, and those the seeder inserts for
+// historical blocks (cmd/seeder).
 
 // membershipMismatchWords is how a mismatch log line names what it counts, per kind.
 var membershipMismatchWords = map[string]string{
