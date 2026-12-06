@@ -146,7 +146,7 @@ func CheckSpendOnlyPosition(position uint64) error {
 	}
 
 	if err := lane.CheckSpenderPosition(position); err != nil {
-		return errors.NewInvalidArgumentError("[SequentialSpendAndCreate] spender lane position", err)
+		return errors.NewInvalidArgumentError("[CheckSpendOnlyPosition] spender lane position", err)
 	}
 
 	return nil
