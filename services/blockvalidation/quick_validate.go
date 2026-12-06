@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -2609,13 +2610,18 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		for txIdx := txRange[0]; txIdx < txRange[1]; txIdx++ {
 			tx := batch.batchTxs[txIdx]
 
-			if !nets && !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
-				// The batch leaves out the coinbase, node 0 of subtree 0 (extendBatch).
-				node := txIdx - txRange[0]
-				if globalSubtreeIdx == 0 {
-					node++
-				}
+			// The batch leaves out the coinbase, node 0 of subtree 0 (extendBatch).
+			node := txIdx - txRange[0]
+			if globalSubtreeIdx == 0 {
+				node++
+			}
 
+			skipCreate := !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height)
+			if isHealPass(ctx) {
+				skipCreate = healPassSkipsCreate(ctx, globalSubtreeIdx, uint64(node)) //nolint:gosec // a node index is never negative
+			}
+
+			if !nets && skipCreate {
 				unspendableTxs = append(unspendableTxs, tx)
 				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
 				unspendableNode = append(unspendableNode, uint64(node)) //nolint:gosec // a node index is never negative
@@ -2737,17 +2743,37 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 // healPassKey marks a context the heal runs its create-and-spend pass under (withHealPass).
 type healPassKey struct{}
 
+// healPass is what withHealPass puts on a context.
+type healPass struct {
+	withoutRecord map[int]*roaring64.Bitmap
+}
+
 // withHealPass makes the create-and-spend pass run under ctx apply its lists in parent order
-// (applyInParentOrder) and create every record, unspendable ones included: the heal's block is
-// already stored, and setMined, which follows the heal, needs a record for every transaction.
-func withHealPass(ctx context.Context) context.Context {
-	return context.WithValue(ctx, healPassKey{}, true)
+// (applyInParentOrder) and create every record, unspendable ones included, except the transactions
+// withoutRecord lists by subtree index and node index: their inputs are spent and no record is
+// created. setMined, which follows the heal, needs a record for every transaction its mined write
+// does not pass over.
+func withHealPass(ctx context.Context, withoutRecord map[int]*roaring64.Bitmap) context.Context {
+	return context.WithValue(ctx, healPassKey{}, &healPass{withoutRecord: withoutRecord})
 }
 
 func isHealPass(ctx context.Context) bool {
-	heal, _ := ctx.Value(healPassKey{}).(bool)
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
 
-	return heal
+	return heal != nil
+}
+
+// healPassSkipsCreate reports whether the heal pass on ctx creates no record for the transaction at
+// node of subtree subtreeIdx.
+func healPassSkipsCreate(ctx context.Context, subtreeIdx int, node uint64) bool {
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
+	if heal == nil {
+		return false
+	}
+
+	listed := heal.withoutRecord[subtreeIdx]
+
+	return listed != nil && listed.Contains(node)
 }
 
 // applyInParentOrder applies txs, which are in block order, as a run of lists that each hold no

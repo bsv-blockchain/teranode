@@ -1271,6 +1271,8 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 		{name: "not listed, at strict", strict: true},
 		{name: "not listed, before strict", mined: true, record: true},
 		{name: "listed, records name an unstored id, before strict", listed: true, unstored: true, mined: true, record: true},
+		{name: "listed, records name an unstored id, at strict", strict: true, listed: true, unstored: true, mined: true},
+		{name: "not listed, records name an unstored id, at strict", strict: true, unstored: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "STRICT_DATA_ONLY_"+c.name, dataOnlyOf)
@@ -1336,14 +1338,24 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 				require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, withRecord)), storedRows(t, f))
 			}
 
+			if c.mined && c.unstored {
+				for _, tx := range withRecord {
+					md, getErr := f.store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+					require.NoError(t, getErr)
+					require.NotContains(t, md.BlockIDs, f.block.ID+1000, "the heal drops the id no stored block holds")
+				}
+			}
+
 			if c.strict && !c.mined {
 				require.Equal(t, healRefused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonHeal))
 				require.Empty(t, storedRows(t, f))
+			}
 
+			if c.strict {
 				for _, hash := range f.block.Subtrees {
 					exists, existsErr := f.bv.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
 					require.NoError(t, existsErr)
-					require.True(t, exists, "the refused heal keeps the lane bitmaps files")
+					require.True(t, exists, "at strict the heal, refused or run, keeps the lane bitmaps files")
 				}
 			}
 		})
