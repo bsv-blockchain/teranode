@@ -622,8 +622,9 @@ func (sm *SyncManager) requestBlocks(assigner *downloadAssigner, candidates []wa
 }
 
 // highestHeld is the greater of the lowest wanted height and the height of the highest wanted block
-// that is parked or arriving and, with the held blocks below it, fits within backstop bytes; zero
-// when wanted is empty. A block at or below it is not stopped by the disk backstop. Held blocks are summed from the lowest height up, at
+// that is parked or arriving, is not a far probe, and with the held blocks below it fits within
+// backstop bytes; zero when wanted is empty. A block at or below it is not stopped by the disk
+// backstop. Held blocks are summed from the lowest height up, at
 // their wire or declared size (unknown when the park has none), so a held block above the first
 // backstop's worth does not make every block below it a gap: on 2026-12-06 a far probe parked
 // before a restart, no longer marked as one, made the whole window a gap with 122 GB held against
