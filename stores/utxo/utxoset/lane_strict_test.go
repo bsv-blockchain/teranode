@@ -6,6 +6,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -158,14 +159,19 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
 
-		// A list whose child spends an outside coin without a position (netBelowDeletes).
-		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{childOf(t, ownParent, 1)}), height, belowCheckpointOptions(height)...)
+		// A list whose child spends an outside coin without a position (netBelowDeletes): refused,
+		// and the chunk rolls back, so the child is not stored.
+		outside := childOf(t, ownParent, 1)
+		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{outside}), height, belowCheckpointOptions(height)...)
 		if err == nil {
 			err = results[0].Err
 		}
 
 		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
 		require.Contains(t, err.Error(), ownParent.TxIDChainHash().String()+":1 ")
+
+		_, err = full.Get(ctx, outside.TxIDChainHash())
+		require.ErrorIs(t, err, errors.ErrTxNotFound, "the refused chunk rolled back")
 
 		// The refusal names the output the list spends, not output 0.
 		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{ownParent, childOf(t, ownParent, 1)}), height, belowCheckpointOptions(height)...)
