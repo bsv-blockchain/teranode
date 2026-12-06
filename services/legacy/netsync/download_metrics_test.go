@@ -59,8 +59,11 @@ func TestPublishDownloadMetrics_ReportsOwedCachedAndHeldAhead(t *testing.T) {
 	localBefore := testutil.ToFloat64(prometheusLegacyNetsyncDownloadLocalFaultDrained)
 	localNow := h.sm.waste.localFaultDrained.Add(2)
 
+	h.sm.settings.Legacy.ParkBackstopBytes = 40 << 30
+
 	for _, g := range []interface{ Set(float64) }{
 		prometheusLegacyNetsyncBlocksOwed, prometheusLegacyNetsyncHeaderCacheHeights, prometheusLegacyNetsyncBytesAhead,
+		prometheusLegacyNetsyncParkBackstopBytes,
 	} {
 		g.Set(-1)
 	}
@@ -77,7 +80,8 @@ func TestPublishDownloadMetrics_ReportsOwedCachedAndHeldAhead(t *testing.T) {
 	require.Positive(t, ahead, "sanity: the parked block carries its wire size")
 	require.Equal(t, float64(ahead), testutil.ToFloat64(prometheusLegacyNetsyncBytesAhead))
 
-	require.Equal(t, float64(parkBackstopBytes), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes))
+	require.Equal(t, float64(int64(40)<<30), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes),
+		"the gauge is legacy_parkBackstopBytes")
 
 	require.Equal(t, localBefore+float64(localNow), testutil.ToFloat64(prometheusLegacyNetsyncDownloadLocalFaultDrained),
 		"the same tick publishes the waste counters")

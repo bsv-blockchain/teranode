@@ -191,18 +191,45 @@ func TestScheduleNoBlockWaitsWhileAPeerHasRoom(t *testing.T) {
 }
 
 // The disk backstop counts the blocks a pass gives at the recent mean size, so one pass cannot
-// ask for far more than the backstop. At 12:26 on 2026-10-08 the node held 136 GB against the
-// 107 GB backstop, which was checked once for each pass.
+// ask for far more than the backstop (136 GB against 107 GB on 2026-10-08). It is
+// legacy_parkBackstopBytes, and a limit below what is already held still fills a hole below it.
 func TestScheduleTheBackstopStopsAPassPartWay(t *testing.T) {
-	sm := schedulerManager(t)
-	p := measuredPeer(t, sm, 1, 16, 50*mb)
+	const configured = int64(40) << 30
 
-	a := deadlineAssigner([]*assignerPeer{p}, nil)
-	a.held = parkBackstopBytes - 900*mb
+	tests := []struct {
+		name        string
+		setting     int64
+		held        int64
+		highestHeld int32
+		want        []int32
+	}{
+		{name: "default", setting: 0, held: defaultParkBackstopBytes - 900*mb, want: []int32{11, 12}},
+		{name: "negative is the default", setting: -1, held: defaultParkBackstopBytes - 900*mb, want: []int32{11, 12}},
+		{name: "configured", setting: configured, held: configured - 900*mb, want: []int32{11, 12}},
+		{name: "configured, under it", setting: configured, held: configured - 2000*mb, want: []int32{11, 12, 13}},
+		{name: "lowered below what is held", setting: configured, held: 2 * configured, highestHeld: 12, want: []int32{11, 12}},
+	}
 
-	sm.requestBlocks(a, []wantedBlock{wantedAt(11), wantedAt(12), wantedAt(13)}, 0)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := schedulerManager(t)
+			sm.settings.Legacy.ParkBackstopBytes = tt.setting
+			p := measuredPeer(t, sm, 1, 16, 50*mb)
 
-	require.Len(t, placed(p), 2, "two blocks at the 500 MB mean reach the backstop")
+			a := deadlineAssigner([]*assignerPeer{p}, nil)
+			a.backstop = sm.parkBackstopBytes()
+			a.held = tt.held
+
+			sm.requestBlocks(a, []wantedBlock{wantedAt(11), wantedAt(12), wantedAt(13)}, tt.highestHeld)
+
+			want := make([]chainhash.Hash, 0, len(tt.want))
+			for _, height := range tt.want {
+				want = append(want, wantedAt(height).hash)
+			}
+
+			require.Equal(t, want, placed(p))
+		})
+	}
 }
 
 // A slow peer holds blocks in proportion to its rate against the fastest peer: 16 x 5 / 50 is 1.6,
@@ -219,9 +246,11 @@ func TestASlowPeerHoldsBlocksInProportionToItsRate(t *testing.T) {
 	slow, _ := schedulerPeer(t, sm, 2, 5000)
 	sm.streams.rates[fast] = 50 * mb
 	sm.streams.rates[slow] = 5 * mb
+	sm.settings.Legacy.ParkBackstopBytes = 40 << 30
 
 	a := sm.newDownloadAssigner()
 	require.NotNil(t, a)
+	require.Equal(t, int64(40)<<30, a.backstop, "the pass brakes at legacy_parkBackstopBytes")
 
 	budgets := map[*peerpkg.Peer]int{}
 	for _, p := range a.peers {

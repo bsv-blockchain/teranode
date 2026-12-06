@@ -1537,8 +1537,8 @@ func (sm *SyncManager) logDownloadQueues() {
 		float64(w.bytesWasted.Load())/1e9, w.droppedOwing.Load(), w.blocksOwedAtDrop.Load(), w.reAskedQuiet.Load(), w.rescued.Load())
 }
 
-// publishDownloadMetrics sets the download gauges, blocks owed, heights the header cache names
-// and bytes held ahead of the chain, and adds the waste counters' increase since the last call.
+// publishDownloadMetrics sets the download gauges, blocks owed, heights the header cache names,
+// bytes held ahead of the chain and the backstop they are measured against, and adds the waste counters' increase since the last call.
 // The report tick is its only production caller, so the gauges lag by up to 30 seconds.
 func (sm *SyncManager) publishDownloadMetrics() {
 	if prometheusLegacyNetsyncBlocksOwed == nil {
@@ -1554,6 +1554,7 @@ func (sm *SyncManager) publishDownloadMetrics() {
 	}
 
 	prometheusLegacyNetsyncBytesAhead.Set(float64(sm.bytesAhead(largest)))
+	prometheusLegacyNetsyncParkBackstopBytes.Set(float64(sm.parkBackstopBytes()))
 
 	sm.waste.publish()
 }
@@ -1600,5 +1601,5 @@ func (sm *SyncManager) logSchedulerQueues() {
 	}
 
 	sm.logger.Infof("[downloadQueue] %d eligible peers, %d idle; %d below their depth of up to %d requests; pace %.2f blocks/s; %.1f GB held ahead of the chain, parked and arriving, against a %.1f GB backstop; %d blocks owed; receiving %.1f MB/s",
-		len(eligible), idle, short, depth, sm.commitRate.pace(), float64(sm.bytesAhead(largest))/1e9, float64(parkBackstopBytes)/1e9, sm.blockDownloads.Len(), sm.waste.rateSinceLast(time.Now())/1e6)
+		len(eligible), idle, short, depth, sm.commitRate.pace(), float64(sm.bytesAhead(largest))/1e9, float64(sm.parkBackstopBytes())/1e9, sm.blockDownloads.Len(), sm.waste.rateSinceLast(time.Now())/1e6)
 }

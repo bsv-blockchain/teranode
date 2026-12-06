@@ -75,10 +75,16 @@ func (a *downloadAssigner) schedulePick(height int32, avoid func(*peerpkg.Peer) 
 }
 
 // overBackstop reports whether the bytes held in front of the chain, with each block this pass
-// gave counted at the recent mean size, have reached parkBackstopBytes. On 2026-10-08 the
-// backstop was read once for each pass, and one pass took the node to 136 GB against 107 GB.
+// gave counted at the recent mean size, have reached the backstop (legacy_parkBackstopBytes). On
+// 2026-10-08 the backstop was read once for each pass, and one pass took the node to 136 GB against
+// 107 GB. An assigner built without a backstop uses the default.
 func (a *downloadAssigner) overBackstop() bool {
-	return a.held+int64(a.given)*a.mean >= parkBackstopBytes
+	backstop := a.backstop
+	if backstop <= 0 {
+		backstop = defaultParkBackstopBytes
+	}
+
+	return a.held+int64(a.given)*a.mean >= backstop
 }
 
 // placeUnmeasured gives each peer with no rate and room one of the highest unowned blocks of the

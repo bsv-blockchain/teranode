@@ -57,15 +57,26 @@ func (sm *SyncManager) peerQueueDepth(p *peerpkg.Peer, depth int, fastest float6
 	return max(1, int(math.Ceil(float64(depth)*rate/fastest)))
 }
 
-// parkBackstopBytes is the most block bytes the node holds ahead of the chain, parked and
-// arriving, before it stops asking for blocks further ahead. It guards the disk and is not meant to
-// pace the download: SV Node has no byte limit, only its 1,024-block window.
+// defaultParkBackstopBytes is legacy_parkBackstopBytes when it is unset, zero or negative: the most
+// block bytes the node holds ahead of the chain, parked and arriving, before it stops asking for
+// blocks further ahead. It guards the disk and is not meant to pace the download: SV Node has no
+// byte limit, only its 1,024-block window.
 //
 // It was 20 GiB until 2026-09-25, which is about five minutes of lead at height 754,000, and a
 // block the chain needs must be asked for at least its own download time ahead. Block 754,562 is
 // 4.0 GB and took 8 minutes 48 seconds from one peer at 7.6 MB/s, and the chain waited on it with
 // 27.9 GB parked and six of eight peers idle.
-const parkBackstopBytes = int64(100) << 30
+const defaultParkBackstopBytes = int64(100) << 30
+
+// parkBackstopBytes is the configured backstop, legacy_parkBackstopBytes, or the default when it is
+// zero or negative: a zero backstop would stop every block above the highest one held.
+func (sm *SyncManager) parkBackstopBytes() int64 {
+	if sm.settings == nil || sm.settings.Legacy.ParkBackstopBytes <= 0 {
+		return defaultParkBackstopBytes
+	}
+
+	return sm.settings.Legacy.ParkBackstopBytes
+}
 
 // streamingPeerDepth is how many blocks a peer holds with the park on: legacy_maxBlocksInTransitPerPeer,
 // 16 by default, as SV Node's MAX_BLOCKS_IN_TRANSIT_PER_PEER. It does not depend on block size.
@@ -115,10 +126,12 @@ type downloadAssigner struct {
 	// remaining is the node-wide budget left in this pass.
 	remaining int
 	// held is the bytes held in front of the chain at the start of the pass, parked and arriving;
-	// given is the blocks the pass gave; mean is the recent mean block size (overBackstop).
-	held  int64
-	given int
-	mean  int64
+	// given is the blocks the pass gave; mean is the recent mean block size; backstop is
+	// sm.parkBackstopBytes, or the default when zero (overBackstop).
+	held     int64
+	given    int
+	mean     int64
+	backstop int64
 	// full holds the eligible peers with no room left, for fastestAvoiding: a block re-asked
 	// because its owner went quiet may go to one of them.
 	full []*assignerPeer
@@ -228,7 +241,7 @@ func (sm *SyncManager) newDownloadAssigner() *downloadAssigner {
 	// faster than they arrive, so the park grows only while the chain waits on
 	// one slow block, and no peer should ever be idle. The one brake is a
 	// backstop for the disk: the bytes really held ahead of the chain, parked
-	// and arriving, reaching parkBackstopBytes. A block asked for but not yet
+	// and arriving, reaching legacy_parkBackstopBytes. A block asked for but not yet
 	// arriving holds nothing and is not counted. It used to count at the
 	// largest recent block, and after a 2.3 GB block on 2026-09-25 that filled
 	// the budget with bytes that did not exist while four of eight peers idled.
@@ -285,7 +298,10 @@ func (sm *SyncManager) newDownloadAssigner() *downloadAssigner {
 	// not the whole node-wide window: at the default window of 1024 and one peer
 	// able to take 16, sizing the round by the window would make 1024 round trips
 	// to place 16 blocks, on every arriving block.
-	return &downloadAssigner{peers: peers, remaining: min(remaining, assignable), full: full, held: held, mean: sm.blockSizeTracker.meanRecentSize()}
+	return &downloadAssigner{
+		peers: peers, remaining: min(remaining, assignable), full: full,
+		held: held, mean: sm.blockSizeTracker.meanRecentSize(), backstop: sm.parkBackstopBytes(),
+	}
 }
 
 // bytesAhead is how many bytes of blocks the node really holds ahead of the chain: parked blocks
