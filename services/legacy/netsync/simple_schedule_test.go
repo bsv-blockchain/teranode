@@ -279,3 +279,59 @@ func TestAFarBlockGivenToAnUnmeasuredPeerIsMarkedAsAProbe(t *testing.T) {
 	require.Empty(t, sm.farProbes.within([]wantedBlock{wantedAt(11)}), "the block left the window")
 	require.Empty(t, sm.farProbes.within([]wantedBlock{wantedAt(900)}), "and its mark with it")
 }
+
+// Held blocks open the gaps below them only up to the first backstop's worth counted from the tip:
+// a parked block high in the window with no probe mark, as a restart leaves a far probe, must not
+// make every block below it a gap. The block the chain waits on is still asked for.
+func TestHighestHeldOpensGapsOnlyWithinTheBackstop(t *testing.T) {
+	const gb = int64(1) << 30
+
+	window := make([]wantedBlock, 0, 10)
+	for h := int32(11); h <= 20; h++ {
+		window = append(window, wantedAt(h))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		parked   map[int32]int64 // height to wire size
+		backstop int64
+		asked    []int32
+		want     []int32
+	}{
+		{"a far block parked before a restart opens no gaps over the backstop", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, 5 * gb / 2, []int32{14, 15, 16}, nil},
+		{"under the backstop every gap below the highest held block is asked", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, 10 * gb, []int32{14, 15, 16}, []int32{14, 15, 16}},
+		{"the lowest wanted block is asked when the first held block alone passes the backstop", map[int32]int64{12: 3 * gb}, 2 * gb, []int32{11, 13}, []int32{11}},
+		{"the lowest wanted block is asked when an orphan outside the window passes the backstop", map[int32]int64{900: 3 * gb}, 2 * gb, []int32{11, 12}, []int32{11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm := schedulerManager(t)
+			sm.blockPark = newIndexOnlyPark()
+			fast := measuredPeer(t, sm, 1, 16, 50*mb)
+
+			var held int64
+			for height, size := range tc.parked {
+				hash := wantedAt(height).hash
+				sm.blockPark.entries[hash] = &parkedBlock{hash: hash, height: height, wireSize: size}
+				held += size
+			}
+
+			a := deadlineAssigner([]*assignerPeer{fast}, nil)
+			a.held = held
+			a.backstop = tc.backstop
+
+			asked := make([]wantedBlock, 0, len(tc.asked))
+			for _, h := range tc.asked {
+				asked = append(asked, wantedAt(h))
+			}
+
+			sm.requestBlocks(a, asked, sm.highestHeld(window, a.backstopBytes(), gb))
+
+			want := make([]chainhash.Hash, 0, len(tc.want))
+			for _, h := range tc.want {
+				want = append(want, wantedAt(h).hash)
+			}
+
+			require.ElementsMatch(t, want, placed(fast))
+		})
+	}
+}

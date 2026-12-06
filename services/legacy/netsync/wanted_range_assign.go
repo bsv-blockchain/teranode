@@ -141,7 +141,7 @@ func (sm *SyncManager) assignWantedBlocks() {
 		return
 	}
 
-	sm.requestBlocks(assigner, candidates, sm.highestHeld(wanted))
+	sm.requestBlocks(assigner, candidates, sm.highestHeld(wanted, assigner.backstopBytes(), sm.blockSizeTracker.largestRecentSize()))
 
 	// One send per peer that got work, with headerMu released. This is the only
 	// place in the pass that talks to a peer at all.
@@ -541,10 +541,11 @@ func (sm *SyncManager) requestBlocks(assigner *downloadAssigner, candidates []wa
 	candidates = sm.placeUnmeasured(assigner, candidates, highestHeld)
 
 	for _, block := range candidates {
-		// The disk backstop bounds how far ahead the node reaches, never a gap below
-		// blocks it already holds: on 2026-09-24 parked blocks over the budget
-		// stopped the one missing block above the tip being asked for, and the
-		// chain stopped with them.
+		// The disk backstop bounds how far ahead the node reaches, not a gap below
+		// the held blocks highestHeld counts, which always include the block the
+		// chain waits on: on 2026-09-24 parked blocks over the budget stopped the
+		// one missing block above the tip being asked for, and the chain stopped
+		// with them.
 		extends := block.height > highestHeld
 		if extends && assigner.overBackstop() {
 			return
@@ -620,13 +621,20 @@ func (sm *SyncManager) requestBlocks(assigner *downloadAssigner, candidates []wa
 	}
 }
 
-// highestHeld is the height of the highest wanted block that is parked or arriving, or zero if
-// none is. A block below it is a gap, which the disk backstop never stops.
-func (sm *SyncManager) highestHeld(wanted []wantedBlock) int32 {
+// highestHeld is the height of the highest wanted block that is parked or arriving and, with the
+// held blocks below it, fits within backstop bytes; or zero if none is held. A block below it is a
+// gap, which the disk backstop does not stop. Held blocks are summed from the lowest height up, at
+// their wire or declared size (unknown when the park has none), so a held block above the first
+// backstop's worth does not make every block below it a gap: on 2026-12-06 a far probe parked
+// before a restart, no longer marked as one, made the whole window a gap with 122 GB held against
+// a 42.9 GB backstop. The lowest wanted block always counts, because the chain needs it before any
+// held block can commit.
+func (sm *SyncManager) highestHeld(wanted []wantedBlock, backstop, unknown int64) int32 {
 	var (
-		highest   int32
-		lowest    int32
-		probeHeld bool
+		highest int32
+		lowest  int32
+		held    int64
+		full    bool
 	)
 
 	probes := sm.farProbes.within(wanted)
@@ -639,29 +647,35 @@ func (sm *SyncManager) highestHeld(wanted []wantedBlock) int32 {
 		// Parked or arriving only. A block only asked for holds no bytes, and on 2026-10-08 a
 		// request for the top block of the window made each block below it a gap for an hour, so
 		// the backstop never applied.
-		if !sm.blockPark.Has(block.hash) && !sm.streams.arriving(block.hash) {
-			continue
+		size, parked := sm.blockPark.heldBytes(block.hash, unknown)
+		if !parked {
+			var arriving bool
+			if size, arriving = sm.streams.arrivingSize(block.hash); !arriving {
+				continue
+			}
+		}
+
+		held += size
+		if held > backstop {
+			full = true
 		}
 
 		// A far block given to a peer with no rate (placeUnmeasured) is not counted: it sits at
 		// the top of the window, so once it arrives or parks each block below it would be a gap
 		// and the backstop would stop nothing in the window. Its bytes still count toward the
 		// backstop.
-		if _, probe := probes[block.hash]; probe {
-			probeHeld = true
-
+		if _, probe := probes[block.hash]; probe || full {
 			continue
 		}
 
 		highest = max(highest, block.height)
 	}
 
-	// A held probe still needs the lowest wanted block before the chain can reach it. Were probes
-	// alone over the backstop, nothing else held, that block would extend and never be asked: the
-	// chain would stop with the bytes that stop it waiting on the chain.
-	if probeHeld {
-		highest = max(highest, lowest)
-	}
+	// The lowest wanted block is never braked. Were the bytes over the backstop with no wanted block
+	// counted (the first held one alone passes it, or the bytes are an orphan outside the wanted
+	// range that the sweep keeps for a day), it would extend and never be asked: the chain would stop
+	// with the bytes that stop it waiting on the chain.
+	highest = max(highest, lowest)
 
 	return highest
 }

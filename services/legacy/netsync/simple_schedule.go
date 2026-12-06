@@ -79,12 +79,16 @@ func (a *downloadAssigner) schedulePick(height int32, avoid func(*peerpkg.Peer) 
 // 2026-10-08 the backstop was read once for each pass, and one pass took the node to 136 GB against
 // 107 GB. An assigner built without a backstop uses the default.
 func (a *downloadAssigner) overBackstop() bool {
-	backstop := a.backstop
-	if backstop <= 0 {
-		backstop = defaultParkBackstopBytes
+	return a.held+int64(a.given)*a.mean >= a.backstopBytes()
+}
+
+// backstopBytes is the pass's backstop, or defaultParkBackstopBytes when it has none.
+func (a *downloadAssigner) backstopBytes() int64 {
+	if a.backstop <= 0 {
+		return defaultParkBackstopBytes
 	}
 
-	return a.held+int64(a.given)*a.mean >= backstop
+	return a.backstop
 }
 
 // placeUnmeasured gives each peer with no rate and room one of the highest unowned blocks of the
@@ -150,7 +154,8 @@ func (sm *SyncManager) placeUnmeasured(a *downloadAssigner, candidates []wantedB
 // farProbeSet is the blocks placeUnmeasured gave a peer with no rate, from the top of the window.
 // highestHeld does not count them: once such a block arrives or parks, each block below it would
 // count as a gap, and the disk backstop would stop nothing in the whole window. The mark is in
-// memory only, so a probe parked before a restart counts again until the chain reaches it.
+// memory only, so a probe parked before a restart counts again, but only within the backstop's
+// worth of held blocks that highestHeld sums from the chain up.
 type farProbeSet struct {
 	mu     sync.Mutex
 	hashes map[chainhash.Hash]struct{}
