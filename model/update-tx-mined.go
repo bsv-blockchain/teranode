@@ -36,7 +36,7 @@ type txsWithoutRecordKey struct{}
 // ContextWithTxsWithoutRecord returns ctx carrying, by subtree index, the node indexes of a block's
 // transactions stored without a record, which a run that marks the block mined passes over: quick
 // validation skipped their creates as data-only, and lists them in each subtree's lane bitmaps
-// file. Block validation sets it only at utxostore_laneMigration shadow.
+// file. Block validation sets it at utxostore_laneMigration shadow and the steps after it.
 func ContextWithTxsWithoutRecord(ctx context.Context, nodes map[int]*roaring64.Bitmap) context.Context {
 	return context.WithValue(ctx, txsWithoutRecordKey{}, nodes)
 }
