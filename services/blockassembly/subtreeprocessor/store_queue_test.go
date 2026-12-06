@@ -1186,29 +1186,8 @@ func TestStoreQueue_AReorgAndTheWatcherBothSeeTheResultOfOneRequest(t *testing.T
 }
 
 // At the limit a Push scans the backlog for stale requests only when some were marked, so an outage
-// backlog does not cost a scan per Push.
+// backlog does not cost a scan per Push, and a mark costs one scan, not one per later Push.
 func TestStoreQueue_AtTheLimitAPushScansForStaleRequestsOnlyWhenSomeWereMarked(t *testing.T) {
-	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
-
-	reqs := make([]NewSubtreeRequest, 4)
-	for i := range reqs {
-		reqs[i] = chainRequest(t, byte(i+1))
-		q.Push(reqs[i])
-	}
-
-	require.False(t, q.mayHaveStale(), "nothing was marked stale: no scan")
-
-	q.Stale(reqs[2].Subtree) // at the limit: dropped at once
-	require.Equal(t, 3, q.Len())
-	require.False(t, q.mayHaveStale(), "the scan dropped every stale request")
-
-	q.Push(chainRequest(t, 9))
-	require.False(t, q.mayHaveStale())
-}
-
-// Pushes into a full queue with nothing stale never scan the backlog, and a mark that leaves
-// nothing stale costs one scan, not one per Push.
-func TestStoreQueue_PushesIntoAFullQueueDoNotScanTheBacklog(t *testing.T) {
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
 
 	reqs := make([]NewSubtreeRequest, 50)
@@ -1217,18 +1196,25 @@ func TestStoreQueue_PushesIntoAFullQueueDoNotScanTheBacklog(t *testing.T) {
 		q.Push(reqs[i])
 	}
 
+	require.False(t, q.mayHaveStale(), "nothing was marked stale")
 	require.Equal(t, 0, q.scans(), "nothing was marked stale: no scan")
 
-	// marking one request and restoring it leaves nothing stale, but the hint stays set
+	q.Stale(reqs[2].Subtree) // at the limit: dropped at once
+	require.Equal(t, 49, q.Len())
+	require.False(t, q.mayHaveStale(), "the scan dropped every stale request")
+	require.Equal(t, 1, q.scans())
+
+	// marking one request and restoring it leaves nothing stale
 	q.Stale(reqs[10].Subtree)
 	q.Wanted(reqs[10].Subtree)
-	require.Equal(t, 1, q.scans(), "the mark cost one scan")
+	require.Equal(t, 2, q.scans(), "the mark cost one scan")
 
 	for i := range 20 {
 		q.Push(chainRequest(t, byte(100+i)))
 	}
 
-	require.Equal(t, 1, q.scans(), "the scan cleared the mark: later pushes do not scan")
+	require.False(t, q.mayHaveStale())
+	require.Equal(t, 2, q.scans(), "the scans cleared the marks: later pushes do not scan")
 }
 
 // BenchmarkStoreQueue_RemoveQueuedOverABacklog retires, one by one, every subtree of a backlog
