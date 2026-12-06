@@ -69,7 +69,7 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 		return true, live, nil
 	}
 
-	retiredBytes, err := stp.retiredForkBytes(ctx, gcCycle)
+	retiredBytes, err := stp.retiredForkBytes(ctx, gcCycle, nil)
 	if err != nil {
 		return false, live, err
 	}
@@ -81,7 +81,7 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 // The sample cycle is read before the live-heap sample, so a GC between them can only overcharge.
 // The wait ends with ctx: a builder that is itself retired, or that waits on another retired
 // builder at its own gate, has its context cancelled and must not wait for a done that only it closes.
-func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle uint64) (uint64, error) {
+func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle uint64, skip *forkCharge) (uint64, error) {
 	for {
 		stp.preparedMu.Lock()
 		var unfinished *forkCharge
@@ -114,7 +114,10 @@ func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle u
 				retired.recorded = true
 			}
 			if sampleCycle <= retired.gcCycle {
-				bytes += retired.charge.txCount * fastPathSetBytesPerHash
+				if retired.charge != skip {
+					bytes += retired.charge.txCount * fastPathSetBytesPerHash
+				}
+
 				kept = append(kept, retired)
 			}
 		}
@@ -438,16 +441,21 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 		}
 	}
 
+	// the set the reorg uses is charged by the reorg as the winners' set, not as a discarded one; it is
+	// retired all the same, for the gates after the reorg
+	var skip *forkCharge
+	if usable {
+		skip = taken.charge
+	}
+
 	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
-	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
+	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
 
 	if !usable {
 		return nil, nil, false, retiredBytes
 	}
 
-	// the set the reorg uses is charged by the reorg as the winners' set, not as a discarded one; it is
-	// retired all the same, for the gates after the reorg
-	return taken.txMap, taken.conflicting, true, retiredBytes - taken.charge.txCount*fastPathSetBytesPerHash
+	return taken.txMap, taken.conflicting, true, retiredBytes
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

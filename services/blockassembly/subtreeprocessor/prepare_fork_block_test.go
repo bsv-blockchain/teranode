@@ -227,6 +227,34 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
 	require.Empty(t, forkEntries(f.stp))
+
+	// gates that run while the take waits can prune the taken set's retired record: the bytes the take
+	// reports leave that set out either way, and never wrap below zero
+	oldCycles := reorgGCCycles
+
+	var gcCycle atomic.Uint64
+	gcCycle.Store(oldCycles() + 1) // past the cycle the sets retired above were recorded at
+	reorgGCCycles = gcCycle.Load
+	defer func() { reorgGCCycles = oldCycles }()
+
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+
+	gates := &forkPrepared{done: make(chan struct{}), cancel: func() {
+		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // records the take's entries
+		gcCycle.Add(1)                                                          // a GC completes
+		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // and prunes them
+	}}
+	gates.charge = &forkCharge{done: gates.done}
+	close(gates.done)
+
+	f.stp.preparedMu.Lock()
+	f.stp.preparedFork = append(f.stp.preparedFork, gates)
+	f.stp.preparedMu.Unlock()
+
+	_, _, ok, retired := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	require.True(t, ok)
+	require.Zero(t, retired, "nothing else is retired")
 }
 
 // A set that is still being built is not used: a reorg takes the rebuild at full width. Its build
@@ -809,11 +837,11 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
 		waitForkDone(t, f.stp, 1)
-		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle)
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle, nil)
 		require.NoError(t, err)
 		require.Equal(t, uint64(16*fastPathSetBytesPerHash), retiredBytes, "both replaced competitors remain charged")
 		gcCycle++
-		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle)
+		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle, nil)
 		require.NoError(t, err)
 		require.Zero(t, retiredBytes, "a later GC sample includes the retired sets")
 	})
@@ -879,7 +907,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		require.Eventually(t, func() bool { runtime.GC(); return set.Value() == nil }, 5*time.Second, 10*time.Millisecond,
 			"a retired set stays reachable")
 
-		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0)
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
 		require.NoError(t, err)
 		require.Equal(t, txCount*fastPathSetBytesPerHash, retiredBytes, "its charge stays until a later GC sample")
 	})
