@@ -158,6 +158,15 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
 
+		// A list whose child spends an outside coin without a position (netBelowDeletes).
+		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{childOf(t, ownParent, 1)}), height, belowCheckpointOptions(height)...)
+		if err == nil {
+			err = results[0].Err
+		}
+
+		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+		require.Contains(t, err.Error(), ownParent.TxIDChainHash().String()+":1 ")
+
 		// The refusal names the output the list spends, not output 0.
 		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{ownParent, childOf(t, ownParent, 1)}), height, belowCheckpointOptions(height)...)
 		if err == nil {

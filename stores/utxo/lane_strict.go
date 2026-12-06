@@ -12,10 +12,12 @@ import (
 
 // Strict lane input (settings.UtxoStoreSettings.LaneStrict) holds every live record to a lane
 // position. A spend whose parent answers that it holds none therefore meets a fault, not a gap: the
-// store refuses that spend, on every route, and nothing of it is written. The caller's other
-// checks read the parent before they spend; these stores check what the spend itself answers, so a
-// caller that spends without reading the parent first (an outpoint-only spend, quick validation
-// below the checkpoint, a batched list) is held to the same rule.
+// store refuses that spend and nothing of it is written. The caller's other checks read the parent
+// before they spend; these stores check what the spend itself answers, so a caller that spends
+// without reading the parent first (an outpoint-only spend, quick validation below the checkpoint,
+// a batched list) is held to the same rule. On Aerospike the check is in SpendAndCreate and the
+// list and conflict-processing routes; its bare Spend, which only SpendAndCreate calls, does not
+// repeat it.
 
 const laneParentMissingKey = "lane_parent_missing"
 

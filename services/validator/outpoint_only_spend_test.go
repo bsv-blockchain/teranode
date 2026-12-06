@@ -899,6 +899,34 @@ func TestValidate_OutpointOnlySpend_LegacyCandidateBlockShape(t *testing.T) {
 	}
 }
 
+// strictOutpointOnlySettings is the settings of the strict-lane outpoint-only tests: a checkpoint
+// above the test height, so the outpoint-only route is allowed, and the lane migration at shadow.
+func strictOutpointOnlySettings(t *testing.T) *settings.Settings {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	return tSettings
+}
+
+// strictOutpointOnlyValidator is a validator on store that publishes txmeta to the returned mock.
+func strictOutpointOnlyValidator(t *testing.T, store utxostore.Store, tSettings *settings.Settings) (*Validator, *kafka.KafkaAsyncProducerMock) {
+	t.Helper()
+
+	producer := kafka.NewKafkaAsyncProducerMock()
+
+	return &Validator{
+		logger:                    ulogger.NewErrorTestLogger(t),
+		utxoStore:                 store,
+		settings:                  tSettings,
+		txValidator:               NewTxValidator(ulogger.NewErrorTestLogger(t), tSettings),
+		stats:                     gocore.NewStat("validator"),
+		txmetaKafkaProducerClient: producer,
+	}, producer
+}
+
 // Under strict lane input an outpoint-only spend reads no parent, so the utxoset store checks each
 // spent coin's lane position: a parent with one goes out in the child's txmeta (ADDLane), and a
 // parent without one is refused as a fault, counted, with nothing spent, created or published.
@@ -919,9 +947,7 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
 	u, err := url.Parse(dsn)
 	require.NoError(t, err)
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings := strictOutpointOnlySettings(t)
 
 	first, err := utxoset.New(ctx, ulogger.TestLogger{}, tSettings, u)
 	require.NoError(t, err)
@@ -946,15 +972,7 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnUtxoset(t *testing.T) {
 
 	tSettings.UtxoStore.SetLaneConversionFinished(true)
 
-	producer := kafka.NewKafkaAsyncProducerMock()
-	v := &Validator{
-		logger:                    ulogger.NewErrorTestLogger(t),
-		utxoStore:                 store,
-		settings:                  tSettings,
-		txValidator:               NewTxValidator(ulogger.NewErrorTestLogger(t), tSettings),
-		stats:                     gocore.NewStat("validator"),
-		txmetaKafkaProducerClient: producer,
-	}
+	v, producer := strictOutpointOnlyValidator(t, store, tSettings)
 
 	opts := &Options{SkipScriptValidation: true, SkipPolicyChecks: true, OutpointOnlySpend: true, IgnoreLocked: true}
 
@@ -1007,9 +1025,7 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnSQL(t *testing.T) {
 	initPrometheusMetrics()
 
 	ctx := context.Background()
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings := strictOutpointOnlySettings(t)
 
 	u, err := url.Parse("sqlitememory:///outpointonly_strict_sql")
 	require.NoError(t, err)
@@ -1026,15 +1042,7 @@ func TestValidate_OutpointOnlySpendUnderStrictLaneInputOnSQL(t *testing.T) {
 
 	tSettings.UtxoStore.SetLaneConversionFinished(true)
 
-	producer := kafka.NewKafkaAsyncProducerMock()
-	v := &Validator{
-		logger:                    ulogger.NewErrorTestLogger(t),
-		utxoStore:                 store,
-		settings:                  tSettings,
-		txValidator:               NewTxValidator(ulogger.NewErrorTestLogger(t), tSettings),
-		stats:                     gocore.NewStat("validator"),
-		txmetaKafkaProducerClient: producer,
-	}
+	v, producer := strictOutpointOnlyValidator(t, store, tSettings)
 
 	notRead := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead)
 	missing := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
