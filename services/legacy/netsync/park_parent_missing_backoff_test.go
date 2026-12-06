@@ -249,13 +249,19 @@ func TestStoreFaultBackoff(t *testing.T) {
 			require.True(t, p.AdoptWritten(parkedBlock{hash: chainhash.HashH([]byte(fmt.Sprintf("descendant-%d", i))), prevBlock: chainhash.HashH([]byte(fmt.Sprintf("p-%d", i))), size: 1024, parkedAt: old}))
 		}
 
-		faulted := parkedBlock{hash: chainhash.Hash{0x23}, prevBlock: parent, size: 1024, parkedAt: old, lastSweptAt: time.Now().Add(-time.Minute),
+		// Looked at by the sweep before its last fault, so the round robin alone puts it last.
+		faulted := parkedBlock{hash: chainhash.Hash{0x23}, prevBlock: parent, size: 1024, parkedAt: old, lastSweptAt: time.Now().Add(-3 * time.Minute),
 			storeFaultAt: time.Now().Add(-storeFaultRetryMax - time.Second), storeFaults: 3}
 		require.True(t, p.AdoptWritten(faulted))
 
 		candidates := p.StuckCandidates(time.Now(), parkSweepRPCBudget)
 		require.Len(t, candidates, parkSweepRPCBudget)
 		require.Equal(t, faulted.hash, candidates[0].hash, "the block every other parked block waits on is offered on the first tick past its backoff")
+
+		// Looked at now, it rejoins the round robin: the next tick starts with the one block never looked at.
+		next := p.StuckCandidates(time.Now(), 1)
+		require.Len(t, next, 1)
+		require.NotEqual(t, faulted.hash, next[0].hash, "a faulted block must not keep every other parked block from a turn")
 	})
 
 	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {
