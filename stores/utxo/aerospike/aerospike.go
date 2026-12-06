@@ -986,6 +986,11 @@ func (s *Store) Close(ctx context.Context) error {
 			s.lockedBatcher.Close()
 		}
 
+		// The outpoint batcher has drained, so nothing reads this cache any more.
+		if s.externalOutputsCache != nil {
+			s.externalOutputsCache.Stop()
+		}
+
 		// Drains complete; close the external blob store (created in
 		// Store.New) so its handles/connections are not leaked.
 		if s.externalStore != nil {

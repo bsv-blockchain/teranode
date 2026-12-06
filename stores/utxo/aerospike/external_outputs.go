@@ -40,8 +40,18 @@ type externalOutputSlot struct {
 
 const absentOutput = math.MaxUint64
 
-// output returns a fresh copy of output vout, or nil when the parent has no such output. The
-// copy keeps a child that holds the script from holding the whole slab.
+// sharedScriptBytes is the script length from which output shares the slab instead of copying.
+const sharedScriptBytes = 64 << 10
+
+// maxExternalBlobRead is the largest blob read whole. Above it a lookup takes the decoding
+// reader, so a corrupt reported size cannot force one buffer of that size. The largest external
+// transaction on mainnet-aero on 2026-12-06 was 176 MB.
+var maxExternalBlobRead = 1 << 30
+
+// output returns output vout, or nil when the parent has no such output. A script under
+// sharedScriptBytes is copied, so a child holding it does not hold the whole slab; a larger one
+// is shared, so many inputs claiming one large output do not each copy it. A shared script's
+// capacity ends at its length, so an append cannot write into the slab.
 func (e *externalOutputs) output(vout uint32) *bt.Output {
 	if e == nil || uint64(vout) >= uint64(len(e.slots)) {
 		return nil
@@ -52,7 +62,12 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
 		return nil
 	}
 
-	script := bscript.Script(bytes.Clone(e.scripts[slot.start : slot.start+slot.length]))
+	end := slot.start + slot.length
+
+	script := bscript.Script(e.scripts[slot.start:end:end])
+	if slot.length < sharedScriptBytes {
+		script = bytes.Clone(script)
+	}
 
 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
 }
@@ -106,9 +121,13 @@ func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhas
 	}
 	defer reader.Close()
 
-	blob, err := readBlob(reader)
+	blob, tooLarge, err := readBlob(reader, maxExternalBlobRead)
 	if err != nil {
 		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream", previousTxHash.String(), err)
+	}
+
+	if tooLarge {
+		return s.decodedExternalOutputs(ctx, previousTxHash, creationHeight)
 	}
 
 	genesisHeight := s.settings.ChainCfgParams.GenesisActivationHeight
@@ -121,22 +140,73 @@ func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhas
 }
 
 // readBlob reads the rest of r into one buffer, sized up front when r can say how much is left.
-func readBlob(r io.Reader) ([]byte, error) {
+// It reports tooLarge, having allocated nothing for the blob, when more than limit bytes remain.
+func readBlob(r io.Reader, limit int) (blob []byte, tooLarge bool, err error) {
 	n, known, err := remainingBlobBytes(r)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	if !known {
-		return io.ReadAll(r)
+		blob, err = io.ReadAll(io.LimitReader(r, int64(limit)+1))
+		if err != nil {
+			return nil, false, err
+		}
+
+		if len(blob) > limit {
+			return nil, true, nil
+		}
+
+		return blob, false, nil
 	}
 
-	blob := make([]byte, n)
+	if n > limit {
+		return nil, true, nil
+	}
+
+	blob = make([]byte, n)
 	if _, err = io.ReadFull(r, blob); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	return blob, nil
+	return blob, false, nil
+}
+
+// decodedExternalOutputs answers for a blob over maxExternalBlobRead through the decoding
+// reader, which bounds its own up-front allocation, and copies its kept outputs into a table.
+func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
+	tx, err := s.GetOutpointsFromExternalStore(ctx, previousTxHash, creationHeight)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	slots := make([]externalOutputSlot, len(tx.Outputs))
+
+	var (
+		kept      int
+		slabBytes uint64
+	)
+
+	for i, out := range tx.Outputs {
+		if out == nil || out.LockingScript == nil {
+			slots[i].length = absentOutput
+			continue
+		}
+
+		slots[i] = externalOutputSlot{satoshis: out.Satoshis, start: slabBytes, length: uint64(len(*out.LockingScript))}
+		slabBytes += slots[i].length
+		kept++
+	}
+
+	scripts := make([]byte, 0, slabBytes)
+
+	for _, out := range tx.Outputs {
+		if out != nil && out.LockingScript != nil {
+			scripts = append(scripts, *out.LockingScript...)
+		}
+	}
+
+	return &externalOutputs{slots: slots, scripts: scripts}, kept, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and

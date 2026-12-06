@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -112,43 +114,117 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 		{"outputs only, with a pruned output", fileformat.FileTypeOutputs, outputsBlob(parent, map[int]bool{1: true})},
 	}
 
+	readCaps := []struct {
+		name string
+		cap  int
+	}{
+		{"read whole", maxExternalBlobRead},
+		{"past the read cap", 1},
+	}
+
 	for _, b := range blobs {
 		for _, height := range []uint32{preGenesisHeight, postGenesisHeight} {
-			t.Run(fmt.Sprintf("%s at height %d", b.name, height), func(t *testing.T) {
-				s := newExternalOutputsStore(t)
-				require.NoError(t, s.externalStore.Set(ctx, parentHash[:], b.fileType, b.blob))
+			for _, readCap := range readCaps {
+				t.Run(fmt.Sprintf("%s at height %d, %s", b.name, height, readCap.name), func(t *testing.T) {
+					defaultCap := maxExternalBlobRead
+					maxExternalBlobRead = readCap.cap
+					t.Cleanup(func() { maxExternalBlobRead = defaultCap })
 
-				decoded, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
-				require.NoError(t, err)
+					s := newExternalOutputsStore(t)
+					require.NoError(t, s.externalStore.Set(ctx, parentHash[:], b.fileType, b.blob))
 
-				outputs, live, err := s.readExternalOutputs(ctx, parentHash, height)
-				require.NoError(t, err)
+					decoded, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
+					require.NoError(t, err)
 
-				wantLive := 0
+					outputs, live, err := s.readExternalOutputs(ctx, parentHash, height)
+					require.NoError(t, err)
 
-				for vout := 0; vout < len(decoded.Outputs)+2; vout++ {
-					var want *bt.Output
-					if vout < len(decoded.Outputs) {
-						want = decoded.Outputs[vout]
+					wantLive := 0
+
+					for vout := 0; vout < len(decoded.Outputs)+2; vout++ {
+						var want *bt.Output
+						if vout < len(decoded.Outputs) {
+							want = decoded.Outputs[vout]
+						}
+
+						got := outputs.output(uint32(vout))
+						if want == nil {
+							require.Nil(t, got, "output %d", vout)
+							continue
+						}
+
+						wantLive++
+
+						require.NotNil(t, got, "output %d", vout)
+						require.Equal(t, want.Satoshis, got.Satoshis, "output %d", vout)
+						require.Equal(t, []byte(*want.LockingScript), []byte(*got.LockingScript), "output %d", vout)
 					}
 
-					got := outputs.output(uint32(vout))
-					if want == nil {
-						require.Nil(t, got, "output %d", vout)
-						continue
-					}
-
-					wantLive++
-
-					require.NotNil(t, got, "output %d", vout)
-					require.Equal(t, want.Satoshis, got.Satoshis, "output %d", vout)
-					require.Equal(t, []byte(*want.LockingScript), []byte(*got.LockingScript), "output %d", vout)
-				}
-
-				require.Equal(t, wantLive, live)
-			})
+					require.Equal(t, wantLive, live)
+				})
+			}
 		}
 	}
+}
+
+// readBlob must stop at its limit without allocating the blob, whether or not the reader can
+// say how much is left, so a corrupt reported size cannot force one huge buffer.
+func TestReadBlob_StopsPastTheLimit(t *testing.T) {
+	data := []byte("an external transaction blob")
+
+	readers := []struct {
+		name string
+		open func() io.Reader
+	}{
+		{"size known", func() io.Reader { return bytes.NewReader(data) }},
+		{"size unknown", func() io.Reader { return struct{ io.Reader }{bytes.NewReader(data)} }},
+	}
+
+	for _, r := range readers {
+		t.Run(r.name, func(t *testing.T) {
+			blob, tooLarge, err := readBlob(r.open(), len(data))
+			require.NoError(t, err)
+			require.False(t, tooLarge)
+			require.Equal(t, data, blob)
+
+			blob, tooLarge, err = readBlob(r.open(), len(data)-1)
+			require.NoError(t, err)
+			require.True(t, tooLarge)
+			require.Nil(t, blob)
+		})
+	}
+}
+
+// Many inputs claiming one large output must share its script rather than each copy it; a
+// small script is copied so a child does not hold the whole slab.
+func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
+	scripts := make([]byte, sharedScriptBytes+1)
+	parent := &externalOutputs{
+		slots: []externalOutputSlot{
+			{satoshis: 1, start: 0, length: sharedScriptBytes},
+			{satoshis: 2, start: sharedScriptBytes, length: 1},
+		},
+		scripts: scripts,
+	}
+
+	first, second := *parent.output(0).LockingScript, *parent.output(0).LockingScript
+	require.Same(t, &scripts[0], &first[0], "a large script is shared with the slab")
+	require.Same(t, &first[0], &second[0])
+	require.Equal(t, len(first), cap(first), "an append must not write into the slab")
+
+	small := *parent.output(1).LockingScript
+	require.NotSame(t, &scripts[sharedScriptBytes], &small[0], "a small script is copied")
+}
+
+// txReadFault fails every full-transaction read with a fault that is not absence.
+type txReadFault struct{ blob.Store }
+
+func (f txReadFault) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if fileType == fileformat.FileTypeTx {
+		return nil, errors.NewStorageError("disk fault")
+	}
+
+	return f.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
 // TestReadExternalOutputs_RefusesBadBlobs pins that every blob the decoded reconstruction
@@ -182,21 +258,27 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 		fileType fileformat.FileType
 		blob     []byte
 		message  string
+		txFault  bool
 	}{
-		{"another transaction under the key", fileformat.FileTypeTx, other.ExtendedBytes(), "does not hash to the key it was stored under"},
-		{"a flipped byte in a locking script", fileformat.FileTypeTx, flipped, "does not hash to the key it was stored under"},
-		{"a truncated transaction", fileformat.FileTypeTx, good[:len(good)/2], "could not read tx from stream"},
-		{"a transaction cut before its locktime", fileformat.FileTypeTx, good[:len(good)-2], "could not read tx from stream"},
-		{"an output count larger than the blob", fileformat.FileTypeTx, hugeCount, "blob ends before its outputs"},
-		{"an outputs blob declaring another txid", fileformat.FileTypeOutputs, outputsBlob(other, nil), "declares a different txid"},
-		{"a truncated outputs blob", fileformat.FileTypeOutputs, outputs[:len(outputs)-3], "could not read outputs from reader"},
-		{"an outputs blob with a far output index", fileformat.FileTypeOutputs, farIndex.Bytes(), "reconstruction bound"},
+		{"another transaction under the key", fileformat.FileTypeTx, other.ExtendedBytes(), "does not hash to the key it was stored under", false},
+		{"a flipped byte in a locking script", fileformat.FileTypeTx, flipped, "does not hash to the key it was stored under", false},
+		{"a truncated transaction", fileformat.FileTypeTx, good[:len(good)/2], "could not read tx from stream", false},
+		{"a transaction cut before its locktime", fileformat.FileTypeTx, good[:len(good)-2], "could not read tx from stream", false},
+		{"an output count larger than the blob", fileformat.FileTypeTx, hugeCount, "blob ends before its outputs", false},
+		{"an outputs blob declaring another txid", fileformat.FileTypeOutputs, outputsBlob(other, nil), "declares a different txid", false},
+		{"a truncated outputs blob", fileformat.FileTypeOutputs, outputs[:len(outputs)-3], "could not read outputs from reader", false},
+		{"an outputs blob with a far output index", fileformat.FileTypeOutputs, farIndex.Bytes(), "reconstruction bound", false},
+		{"a fault reading the transaction beside a good outputs blob", fileformat.FileTypeOutputs, outputs, "could not read tx from external store", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newExternalOutputsStore(t)
 			require.NoError(t, s.externalStore.Set(ctx, parentHash[:], tt.fileType, tt.blob))
+
+			if tt.txFault {
+				s.externalStore = txReadFault{Store: s.externalStore}
+			}
 
 			_, _, err := s.readExternalOutputs(ctx, parentHash, postGenesisHeight)
 			require.Error(t, err)

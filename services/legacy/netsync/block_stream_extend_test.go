@@ -171,6 +171,8 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := streamBuilderForBounds(t, tt.limit, tt.outputLimit)
 
+			var newest chainhash.Hash
+
 			for i := 0; i < 50; i++ {
 				tx := simpleFundingTx(t, uint64(1000+i))
 				for extra := 1; extra < tt.outputsPerTx; extra++ {
@@ -178,6 +180,7 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 				}
 
 				require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
+				newest = *tx.TxIDChainHash()
 			}
 
 			remembered := 0
@@ -190,6 +193,9 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 			require.LessOrEqual(t, remembered, tt.wantMaxOutputs, "the outputs remembered must be bounded too")
 			require.Equal(t, remembered, b.recentOutputCount, "the running count must match what is held")
 			require.Equal(t, tt.wantRememberAny, remembered > 0)
+
+			_, kept := b.recentOutputs[newest]
+			require.Equal(t, tt.wantRememberAny, kept, "eviction takes the oldest, so the newest parent stays")
 		})
 	}
 }
