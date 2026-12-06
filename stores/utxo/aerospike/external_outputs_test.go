@@ -354,8 +354,8 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 		})
 	}
 
-	// The in-memory blob store cannot say a blob's size, so reading it grows a buffer a
-	// logarithmic number of times; anything near one object per output is the defect.
+	// The fixture's readers report their size, as the file store's do, so the blob is read
+	// into one buffer; anything near one object per output is the defect.
 	small, large := allocsFor(10), allocsFor(20000)
 	require.Less(t, large-small, 200.0, "a lookup allocated %.0f objects for a 20,000-output parent and %.0f for a 10-output one", large, small)
 }

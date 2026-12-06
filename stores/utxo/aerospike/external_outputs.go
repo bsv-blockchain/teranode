@@ -108,8 +108,9 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 // readExternalTransaction, with the same fallback to the outputs-only file when the full
 // transaction is absent, and gives the same answers to the same faults: a full transaction is
 // re-hashed against its key, an outputs file must declare its key, and a blob that does not
-// parse is a storage fault. The difference is that nothing is decoded into objects: the blob is
-// read into one buffer, parsed in place and hashed as it is parsed.
+// parse is a storage fault. When the reader reports a size within maxExternalBlobRead, nothing
+// is decoded into objects: the blob is read into one buffer, parsed in place and hashed as it is
+// parsed. Otherwise the lookup takes the decoding reader (decodedExternalOutputs).
 func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
 	fileType := fileformat.FileTypeTx
 
