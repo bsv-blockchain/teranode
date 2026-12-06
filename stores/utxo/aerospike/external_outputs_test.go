@@ -30,7 +30,7 @@ const (
 )
 
 // newExternalOutputsStore is a Store with only what the external reads need: regtest
-// settings and an in-memory blob store. Neither cache is set unless a test sets one.
+// settings and an in-memory blob store whose readers report their size. Neither cache is set unless a test sets one.
 func newExternalOutputsStore(t testing.TB) *Store {
 	t.Helper()
 
@@ -41,8 +41,25 @@ func newExternalOutputsStore(t testing.TB) *Store {
 	mem := memory.New()
 	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
 
-	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: mem}
+	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: sizedReads{Store: mem}}
 }
+
+// sizedReads hands out readers that can say how much is left, as the file blob store's can; the
+// memory store's cannot.
+type sizedReads struct{ blob.Store }
+
+func (s sizedReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	data, err := s.Store.Get(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return sizedReader{bytes.NewReader(data)}, nil
+}
+
+type sizedReader struct{ *bytes.Reader }
+
+func (sizedReader) Close() error { return nil }
 
 // fanOutParent is a parent with outputs P2PKH-like outputs, each script and value distinct.
 // Every spendable output is cheap to build, so a test can make one as large as a mainnet
@@ -114,23 +131,28 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 		{"outputs only, with a pruned output", fileformat.FileTypeOutputs, outputsBlob(parent, map[int]bool{1: true})},
 	}
 
-	readCaps := []struct {
-		name string
-		cap  int
+	readers := []struct {
+		name  string
+		cap   int
+		sized bool
 	}{
-		{"read whole", maxExternalBlobRead},
-		{"past the read cap", 1},
+		{"read whole", maxExternalBlobRead, true},
+		{"past the read cap", 1, true},
+		{"unsized reader", maxExternalBlobRead, false},
 	}
 
 	for _, b := range blobs {
 		for _, height := range []uint32{preGenesisHeight, postGenesisHeight} {
-			for _, readCap := range readCaps {
-				t.Run(fmt.Sprintf("%s at height %d, %s", b.name, height, readCap.name), func(t *testing.T) {
+			for _, reader := range readers {
+				t.Run(fmt.Sprintf("%s at height %d, %s", b.name, height, reader.name), func(t *testing.T) {
 					defaultCap := maxExternalBlobRead
-					maxExternalBlobRead = readCap.cap
+					maxExternalBlobRead = reader.cap
 					t.Cleanup(func() { maxExternalBlobRead = defaultCap })
 
 					s := newExternalOutputsStore(t)
+					if !reader.sized {
+						s.externalStore = s.externalStore.(sizedReads).Store
+					}
 					require.NoError(t, s.externalStore.Set(ctx, parentHash[:], b.fileType, b.blob))
 
 					decoded, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
@@ -167,30 +189,42 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 	}
 }
 
-// readBlob must stop at its limit without allocating the blob, whether or not the reader can
-// say how much is left, so a corrupt reported size cannot force one huge buffer.
-func TestReadBlob_StopsPastTheLimit(t *testing.T) {
+// readBlob reads a blob whole only when the reader says how much is left and that fits the
+// limit; otherwise it reads nothing, so neither a corrupt size nor an unsized stream makes a huge buffer.
+func TestReadBlob_ReadsWholeOnlyWhenSizedAndWithinTheLimit(t *testing.T) {
 	data := []byte("an external transaction blob")
 
-	readers := []struct {
-		name string
-		open func() io.Reader
+	tests := []struct {
+		name       string
+		reader     *bytes.Reader
+		sized      bool
+		limit      int
+		wantDecode bool
 	}{
-		{"size known", func() io.Reader { return bytes.NewReader(data) }},
-		{"size unknown", func() io.Reader { return struct{ io.Reader }{bytes.NewReader(data)} }},
+		{"sized, within the limit", bytes.NewReader(data), true, len(data), false},
+		{"sized, past the limit", bytes.NewReader(data), true, len(data) - 1, true},
+		{"unsized", bytes.NewReader(data), false, len(data), true},
 	}
 
-	for _, r := range readers {
-		t.Run(r.name, func(t *testing.T) {
-			blob, tooLarge, err := readBlob(r.open(), len(data))
-			require.NoError(t, err)
-			require.False(t, tooLarge)
-			require.Equal(t, data, blob)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var r io.Reader = tt.reader
+			if !tt.sized {
+				r = struct{ io.Reader }{tt.reader}
+			}
 
-			blob, tooLarge, err = readBlob(r.open(), len(data)-1)
+			blob, decode, err := readBlob(r, tt.limit)
 			require.NoError(t, err)
-			require.True(t, tooLarge)
-			require.Nil(t, blob)
+			require.Equal(t, tt.wantDecode, decode)
+
+			if tt.wantDecode {
+				require.Nil(t, blob)
+				require.Equal(t, len(data), tt.reader.Len(), "nothing is read before the decoding reader takes over")
+
+				return
+			}
+
+			require.Equal(t, data, blob)
 		})
 	}
 }
@@ -198,22 +232,20 @@ func TestReadBlob_StopsPastTheLimit(t *testing.T) {
 // Many inputs claiming one large output must share its script rather than each copy it; a
 // small script is copied so a child does not hold the whole slab.
 func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
-	scripts := make([]byte, sharedScriptBytes+1)
-	parent := &externalOutputs{
-		slots: []externalOutputSlot{
-			{satoshis: 1, start: 0, length: sharedScriptBytes},
-			{satoshis: 2, start: sharedScriptBytes, length: 1},
-		},
-		scripts: scripts,
-	}
+	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}}
+	slots := []externalOutputSlot{{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}}
+	parent := packSlots(slots, func(i int) []byte { return sources[i] })
+
+	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
 
 	first, second := *parent.output(0).LockingScript, *parent.output(0).LockingScript
-	require.Same(t, &scripts[0], &first[0], "a large script is shared with the slab")
-	require.Same(t, &first[0], &second[0])
-	require.Equal(t, len(first), cap(first), "an append must not write into the slab")
+	require.Same(t, &first[0], &second[0], "every lookup of a large script shares one copy")
+	require.NotSame(t, &sources[0][0], &first[0], "that copy is the parent's own, not the blob's")
+	require.Equal(t, len(first), cap(first), "an append must not write into it")
 
-	small := *parent.output(1).LockingScript
-	require.NotSame(t, &scripts[sharedScriptBytes], &small[0], "a small script is copied")
+	small := *parent.output(2).LockingScript
+	require.Equal(t, []byte{0x52}, []byte(small))
+	require.NotSame(t, &parent.scripts[1], &small[0], "a small script is copied out of the slab")
 }
 
 // txReadFault fails every full-transaction read with a fault that is not absence.

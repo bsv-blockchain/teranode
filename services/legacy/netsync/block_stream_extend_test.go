@@ -158,7 +158,7 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 		limit           int
 		outputLimit     int
 		outputsPerTx    int
-		wantMaxTxs      int
+		wantTxs         int
 		wantMaxOutputs  int
 		wantRememberAny bool
 	}{
@@ -171,7 +171,7 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := streamBuilderForBounds(t, tt.limit, tt.outputLimit)
 
-			var newest chainhash.Hash
+			var added []chainhash.Hash
 
 			for i := 0; i < 50; i++ {
 				tx := simpleFundingTx(t, uint64(1000+i))
@@ -180,7 +180,7 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 				}
 
 				require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
-				newest = *tx.TxIDChainHash()
+				added = append(added, *tx.TxIDChainHash())
 			}
 
 			remembered := 0
@@ -188,14 +188,15 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 				remembered += len(outputs)
 			}
 
-			require.LessOrEqual(t, len(b.recentOutputs), tt.wantMaxTxs,
+			require.Len(t, b.recentOutputs, tt.wantTxs,
 				"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
 			require.LessOrEqual(t, remembered, tt.wantMaxOutputs, "the outputs remembered must be bounded too")
 			require.Equal(t, remembered, b.recentOutputCount, "the running count must match what is held")
 			require.Equal(t, tt.wantRememberAny, remembered > 0)
 
-			_, kept := b.recentOutputs[newest]
-			require.Equal(t, tt.wantRememberAny, kept, "eviction takes the oldest, so the newest parent stays")
+			for _, hash := range added[len(added)-tt.wantTxs:] {
+				require.Contains(t, b.recentOutputs, hash, "eviction takes the oldest, so the newest parents stay")
+			}
 		})
 	}
 }
