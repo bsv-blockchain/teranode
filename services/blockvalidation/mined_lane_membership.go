@@ -11,10 +11,9 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2). Where the UTXO
-// store reports them (utxo.MinedLanePositions), the mined write returns lane positions for block
-// members it reaches, and block validation compares the positions it got with the block's rows lane
-// by lane. A member whose position no row
+// The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2), compares the lane
+// positions the mined write reports (utxo.MinedLanePositions) with the block's rows lane by lane. A
+// member whose position no row
 // covers is an under-claim: the restart would put it in our next block again. A row position no
 // member returned is an over-claim: the pruner could delete a parent too early. Each is counted and
 // logged at error level, naming the block, lane and positions, and nothing repairs it. When the
