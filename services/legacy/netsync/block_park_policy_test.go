@@ -553,8 +553,8 @@ func TestParkCommitFailure_ALocalDecodeFaultInTheConflictCheckIsRetried(t *testi
 }
 
 // TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock: the Aerospike store's own error for a
-// large-transaction create whose lock write never got an answer, through quick validation and the
-// gRPC hop, keeps the block for a retry with no blame. A verdict on the block is still a verdict.
+// large-transaction create whose lock write failed, wrapped as quick validation's give-up and the
+// gRPC hop wrap it, keeps the block with no blame. A verdict on the block is still a verdict.
 func TestParkCommitFailure_AnAerospikeLockFaultKeepsTheBlock(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -988,6 +988,7 @@ func TestBatchList_RetryWithNoProgressGivesUp(t *testing.T) {
 	err := bv.createAndSpendUTXOsForBatch(context.Background(), block, batch)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "no progress")
+	require.True(t, errors.IsTransientLocalError(err), "a give-up on store faults alone stays a local fault, which the legacy park keeps: %v", err)
 	require.Len(t, recorder.recordedLists(), 2, "the first pass, then one retry that fails the same two")
 }
 
