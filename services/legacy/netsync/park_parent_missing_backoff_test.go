@@ -192,13 +192,10 @@ func TestParkedBlockFailed_StampsAMissingParent(t *testing.T) {
 // waits out a backoff, since the store that refused one attempt's writes refuses the next one's;
 // once the backoff has passed, the sweep offers it again however recently it was parked.
 func TestStoreFaultBackoff(t *testing.T) {
-	parent := chainhash.Hash{0xca}
-
-	t.Run("a store fault is stamped, and neither the drain nor the sweep offers the block inside the backoff", func(t *testing.T) {
+	t.Run("a store fault is stamped, and the drain passes the block over inside the backoff", func(t *testing.T) {
 		h := newParkWiringHarness(t, true)
 
-		// Parked long enough ago that the sweep would otherwise look at it.
-		entry := parkedBlock{hash: chainhash.Hash{0x21}, prevBlock: h.genesis, size: 1024, parkedAt: time.Now().Add(-parkStuckThreshold - time.Minute)}
+		entry := parkedBlock{hash: chainhash.Hash{0x21}, prevBlock: h.genesis, size: 1024, parkedAt: time.Now()}
 		require.True(t, h.sm.blockPark.AdoptWritten(entry))
 		entry, ok := h.sm.blockPark.Take(entry.hash)
 		require.True(t, ok)
@@ -216,27 +213,43 @@ func TestStoreFaultBackoff(t *testing.T) {
 		_, ok = h.sm.blockPark.FirstChildFor(h.genesis)
 		require.False(t, ok, "dispatched again at once, the block's whole validation re-runs against a store that refuses every write")
 		require.Empty(t, h.sm.blockPark.TakeChildren(h.genesis), "nor may the drain that takes every child hand it out")
-		require.Empty(t, h.sm.blockPark.StuckCandidates(time.Now(), parkSweepRPCBudget), "nor the sweep, inside the backoff")
 
 		got, ok := h.sm.blockPark.Take(entry.hash)
 		require.True(t, ok, "the block stays parked")
 		require.Equal(t, uint32(1), got.storeFaults)
 	})
 
-	t.Run("once the backoff has passed the sweep offers it, however recently it was parked", func(t *testing.T) {
-		p := newParkWiringHarness(t, true).sm.blockPark
+	t.Run("once the backoff has passed the sweep's tick offers it again, and it commits", func(t *testing.T) {
+		h := newParkWiringHarness(t, true)
 
-		e := parkedBlock{hash: chainhash.Hash{0x22}, prevBlock: parent, size: 1024, parkedAt: time.Now(),
-			storeFaultAt: time.Now().Add(-storeFaultRetryFirst - time.Second), storeFaults: 1}
-		require.True(t, p.AdoptWritten(e))
+		child := h.blocks[1].MsgBlock().BlockHash()
+		parent := h.blocks[0].MsgBlock().BlockHash()
 
-		candidates := p.StuckCandidates(time.Now(), parkSweepRPCBudget)
-		require.Len(t, candidates, 1, "nothing else offers a kept block again, and it is younger than parkStuckThreshold")
-		require.Equal(t, e.hash, candidates[0].hash)
+		h.validation.failOnce(child, errors.NewStorageError("the store refused the write"))
 
-		got, ok := p.FirstChildFor(parent)
-		require.True(t, ok, "the backoff is a wait, not an abandonment")
-		require.Equal(t, e.hash, got.hash)
+		require.NoError(t, h.deliver(t, 1))
+		require.NoError(t, h.deliver(t, 0))
+		h.requireCommitted(t, parent)
+		require.Equal(t, 1, h.validation.callsFor(child), "the first attempt failed on the store")
+
+		h.sm.reofferParkedBlocksAfterStoreFault(time.Now())
+		require.Equal(t, 1, h.validation.callsFor(child), "inside the backoff the tick leaves the block parked")
+		require.Equal(t, 1, h.sm.blockPark.Len())
+
+		h.sm.blockPark.mu.Lock()
+		h.sm.blockPark.entries[child].storeFaultAt = time.Now().Add(-storeFaultRetryFirst)
+		h.sm.blockPark.mu.Unlock()
+
+		// The real block handler's sweep ticker, not a direct call. The block was parked
+		// under parkStuckThreshold ago, so the sweep's own pass leaves it alone.
+		runBlockHandlerWithAFastParkSweep(t, h.sm)
+		require.True(t, WaitUntil(func() bool { return h.sm.blockPark.Len() == 0 }, 5*time.Second),
+			"the sweep's tick must offer the block again once its backoff has passed")
+
+		exists, err := h.chain.GetBlockExists(h.sm.ctx, &child)
+		require.NoError(t, err)
+		require.True(t, exists, "nothing but this tick offers a kept block again, and it commits from disk")
+		require.Equal(t, 2, h.validation.callsFor(child))
 	})
 
 	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {

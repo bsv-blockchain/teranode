@@ -59,8 +59,6 @@ const (
 	// spends an RPC asking whether its parent is in the chain after all. A
 	// missing parent is not the only thing that surfaces as ErrBlockNotFound,
 	// and restart-recovered blocks never see a commit event for their parent.
-	// A block kept after a store fault does not wait for it: the sweep looks at
-	// it once its store-fault backoff has passed.
 	parkStuckThreshold = 2 * time.Minute
 
 	// parkAbandonAfter is how long a parked block may wait with its parent
@@ -236,8 +234,7 @@ type parkedBlock struct {
 	// storeFaultAt is when a commit of this block last failed on this node's own
 	// store, zero if it never has, and storeFaults is how many times that has
 	// happened. The drain passes over the block until storeFaultRetryAfter has
-	// gone by, and the sweep then offers it again however recently it was parked
-	// (StuckCandidates).
+	// gone by, and reofferParkedBlocksAfterStoreFault then offers it again.
 	storeFaultAt time.Time
 	storeFaults  uint32
 
@@ -725,8 +722,8 @@ func (p *blockPark) committableChildLocked(child chainhash.Hash) (*parkedBlock, 
 	}
 
 	// Failed on this node's store within its backoff, so not worth the turn: the
-	// store that refused the last attempt refuses this one too. The sweep offers
-	// it again once the backoff has passed.
+	// store that refused the last attempt refuses this one too.
+	// reofferParkedBlocksAfterStoreFault offers it again once the backoff has passed.
 	if entry.inStoreFaultBackoff(time.Now()) {
 		return entry, false
 	}
@@ -906,10 +903,7 @@ func (p *blockPark) Delete(ctx context.Context, entry parkedBlock) {
 }
 
 // StuckCandidates returns up to limit blocks that have been parked longer than
-// parkStuckThreshold, without removing them. A block kept after a store fault is
-// returned instead once its backoff has passed, however recently it was parked;
-// one still inside its backoff is not returned at all.
-// The caller asks the chain whether
+// parkStuckThreshold, without removing them. The caller asks the chain whether
 // their parent is present after all — ErrBlockNotFound has more than one cause,
 // and a block recovered from disk after a restart never sees a commit event for
 // a parent that is already in the chain.
@@ -924,14 +918,7 @@ func (p *blockPark) StuckCandidates(now time.Time, limit int) []parkedBlock {
 	eligible := make([]*parkedBlock, 0, len(p.entries))
 
 	for _, entry := range p.entries {
-		switch {
-		case !entry.storeFaultAt.IsZero():
-			// Kept after a store fault: nothing else offers it again, so the sweep
-			// does once its backoff has passed, however recently it was parked.
-			if entry.inStoreFaultBackoff(now) {
-				continue
-			}
-		case now.Sub(entry.parkedAt) < parkStuckThreshold:
+		if now.Sub(entry.parkedAt) < parkStuckThreshold {
 			continue
 		}
 

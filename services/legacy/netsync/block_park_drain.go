@@ -477,6 +477,9 @@ func (sm *SyncManager) runParkSweep() {
 			return
 
 		case <-ticker.C:
+			// Before the sweep, whose per-tick budget can run out first.
+			sm.reofferParkedBlocksAfterStoreFault(time.Now())
+
 			sm.sweepParkedBlocks(time.Now())
 
 			// A converted copy whose verdict never reached QueueBlockOnDisk or
@@ -858,13 +861,45 @@ func (sm *SyncManager) sweepParkedBlocks(now time.Time) {
 		// something neither of them covers actually happened, most likely a
 		// parent committed by something other than legacy sync. If a soak never
 		// prints this, the polling this sweep still does has no job left.
-		if !entry.storeFaultAt.IsZero() {
-			sm.logger.Infof("[sweepParkedBlocks][%s] offering the block again after %d store fault(s)", entry.hash, entry.storeFaults)
-		} else {
-			sm.logger.Infof("[sweepParkedBlocks][%s] parent %s was in the chain after all; the commit-driven drain and the startup pass both missed it", entry.hash, entry.prevBlock)
-		}
+		sm.logger.Infof("[sweepParkedBlocks][%s] parent %s was in the chain after all; the commit-driven drain and the startup pass both missed it", entry.hash, entry.prevBlock)
 
 		sm.submitParkCommit(parkCommit{entry: entry, parentHeight: parentHeight})
+	}
+}
+
+// reofferParkedBlocksAfterStoreFault hands the blocks parked directly behind the
+// committed tip whose store-fault backoff has passed back to the block-queue
+// consumer, as reofferParkedBlocksProvenBy does once a proof arrives. Nothing else
+// offers such a block again: the drain dropped its parent's request while the
+// backoff held, and the sweep looks at a block only after parkStuckThreshold and
+// within a per-tick budget that slow parent lookups can use up. Only the tip's
+// children are re-offered, since a block behind anything else cannot commit yet.
+// One chain lookup per tick, and no parent lookups, since the tip is the parent.
+// It runs on the sweep's goroutine, so it posts through submitParkCommit.
+func (sm *SyncManager) reofferParkedBlocksAfterStoreFault(now time.Time) {
+	if sm.blockPark == nil {
+		return
+	}
+
+	best, tipHash, ok := sm.committedTip()
+	if !ok {
+		return
+	}
+
+	for _, candidate := range sm.blockPark.AllParked() {
+		if candidate.prevBlock != tipHash || candidate.storeFaultAt.IsZero() || candidate.inStoreFaultBackoff(now) {
+			continue
+		}
+
+		entry, ok := sm.blockPark.Take(candidate.hash)
+		if !ok {
+			// Taken since the copy was made: the drain or the sweep has it.
+			continue
+		}
+
+		sm.logger.Infof("[reofferParkedBlocksAfterStoreFault][%s] re-offering parked block %s for commit after %d store fault(s)", tipHash, entry.hash, entry.storeFaults)
+
+		sm.submitParkCommit(parkCommit{entry: entry, parentHeight: uint32(best)}) //nolint:gosec // a committed height, never negative
 	}
 }
 
