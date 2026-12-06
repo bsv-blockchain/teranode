@@ -1,9 +1,9 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go b/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
-index c225b4848..4036ecf00 100644
+index 841d5a0f2..ff5c804f9 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
-@@ -39,7 +39,7 @@ func (stp *SubtreeProcessor) dequeueDuringReorg(ctx context.Context, transaction
- 	// into it with only a log line.
+@@ -40,7 +40,7 @@ func (stp *SubtreeProcessor) dequeueDuringReorg(ctx context.Context, transaction
+ 	// inpoints still drains one node at a time (addDrainedBatches), so a full open subtree drops it as before.
  	hasOpen := stp.currentSubtree.Load() != nil
  
 -	parallel := reorgParallelDrain && hasOpen && len(conflictingHashes) == 0 && (losingTxHashesMap == nil || losingTxHashesMap.Length() == 0)
