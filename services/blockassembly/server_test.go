@@ -3403,6 +3403,41 @@ func TestStoreStages_TheDAHUpdateOfAnExistingSubtreeTakesAWriterSlot(t *testing.
 	_, _, err = server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: make(chan subtreeprocessor.StoreResult, 1)}, make(chan *subtreeRetrySend, 1))
 	require.ErrorIs(t, err, errors.ErrBlobAlreadyExists, "the subtree was already stored")
 	require.Equal(t, map[fileformat.FileType]uint32{fileformat.FileTypeSubtree: dah, fileformat.FileTypeSubtreeMeta: dah}, slots.dahs())
+
+	// a shutdown between the two updates leaves the meta's retention unset: the request is cancelled,
+	// not reported stored
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+
+	server.subtreeStore = &cancelAfterSubtreeDAH{Store: slots.Store, cancel: cancel}
+	result = make(chan subtreeprocessor.StoreResult, 1)
+
+	_, _, err = server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}, make(chan *subtreeRetrySend, 1))
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, (<-result).Cancelled, "the meta's DAH update ended with the context")
+}
+
+// cancelAfterSubtreeDAH ends the context once the subtree's DAH is updated, and fails a later update
+// whose context has ended, as a store that honours it does.
+type cancelAfterSubtreeDAH struct {
+	blob.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterSubtreeDAH) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := s.Store.SetDAH(ctx, key, fileType, dah, opts...); err != nil {
+		return err
+	}
+
+	if fileType == fileformat.FileTypeSubtree {
+		s.cancel()
+	}
+
+	return nil
 }
 
 // slotCheckStore records the DAH given to each file type while a writer slot was held; an update made
