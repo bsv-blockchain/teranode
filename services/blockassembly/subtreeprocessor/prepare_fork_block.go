@@ -393,64 +393,61 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
 // reorg can also wait on the build of a set it does not need. The final return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (_ *SortedHashSet, _ []chainhash.Hash, _ bool, discardedBytes uint64) {
+func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
 	gcCycle := reorgGCCycles()
+
+	// Every entry leaves the slot for the retired list under one lock, so the gate of a fork hint that
+	// arrives meanwhile charges them all and waits for their builds.
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
-	stp.preparedMu.Unlock()
-	defer func() {
-		// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
-		retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
-		discardedBytes += retiredBytes
-		stp.preparedMu.Lock()
-		for _, e := range entries {
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
-		}
-		stp.preparedMu.Unlock()
-	}()
 
-	var (
-		taken     *forkPrepared
-		unmatched uint64
-	)
+	var taken *forkPrepared
 
 	for _, e := range entries {
 		if taken == nil && e.matches(blocks) {
 			taken = e
+		}
+
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+	}
+	stp.preparedMu.Unlock()
+
+	usable := false
+
+	for _, e := range entries {
+		if e != taken {
+			// cancelled, its build ended, and its set charged: it can stay allocated until a GC
+			e.cancel()
 			continue
 		}
 
-		// cancelled, its build ended, and its set charged: it can stay allocated until a GC
-		e.cancel()
-		<-e.done
+		select {
+		case <-e.done:
+			usable = e.err == nil && !stp.forkStale(e)
+		default:
+			// Still being built: the reorg builds its own on all cores. The build is cancelled and
+			// waited for, for as long as the work the cancel does not stop takes (see above). Its
+			// partial set may remain allocated until GC, so the reorg gate charges the full set as a bound.
+		}
 
-		unmatched += e.txCount * fastPathSetBytesPerHash
+		if usable {
+			defer e.cancel()
+		} else {
+			e.cancel()
+		}
 	}
 
-	if taken == nil {
-		return nil, nil, false, unmatched
+	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
+	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
+
+	if !usable {
+		return nil, nil, false, retiredBytes
 	}
 
-	defer taken.cancel()
-
-	select {
-	case <-taken.done:
-	default:
-		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
-		// for, for as long as the work the cancel does not stop takes (see above). Its partial set may
-		// remain allocated until GC, so the reorg gate charges the full set as a bound.
-		taken.cancel()
-		<-taken.done
-
-		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash
-	}
-
-	if taken.err != nil || stp.forkStale(taken) {
-		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash
-	}
-
-	return taken.txMap, taken.conflicting, true, unmatched
+	// the set the reorg uses is charged by the reorg as the winners' set, not as a discarded one; it is
+	// retired all the same, for the gates after the reorg
+	return taken.txMap, taken.conflicting, true, retiredBytes - taken.charge.txCount*fastPathSetBytesPerHash
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

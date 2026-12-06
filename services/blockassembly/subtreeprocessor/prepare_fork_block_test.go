@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -282,6 +283,31 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	default:
 		require.FailNow(t, "the build of the unmatched set was still running when the reorg went on")
 	}
+
+	// while the reorg waits for a cancelled build to end, the entry is already retired: a fork hint's
+	// gate meanwhile charges it and waits for it
+	unfinished := &forkPrepared{blocks: []chainhash.Hash{*f2.Hash()}, done: make(chan struct{}), cancel: func() {}}
+	unfinished.charge = &forkCharge{done: unfinished.done}
+
+	f.stp.preparedMu.Lock()
+	f.stp.preparedFork = append(f.stp.preparedFork, unfinished)
+	f.stp.preparedMu.Unlock()
+
+	taken := make(chan struct{})
+	go func() {
+		defer close(taken)
+		f.stp.takePreparedForkSet([]*model.Block{f.block})
+	}()
+
+	require.Eventually(t, func() bool {
+		f.stp.preparedMu.Lock()
+		defer f.stp.preparedMu.Unlock()
+
+		return slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == unfinished.charge })
+	}, 5*time.Second, time.Millisecond, "the entry is retired before its build has ended")
+
+	close(unfinished.done)
+	<-taken
 }
 
 // The length of a middle subtree is read from its header, not from its nodes, which the build reads
