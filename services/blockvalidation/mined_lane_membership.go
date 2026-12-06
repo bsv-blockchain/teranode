@@ -15,7 +15,7 @@ import (
 // positions the mined write reports (utxo.MinedLanePositions) with the block's rows lane by lane. A
 // member whose position no row covers is an under-claim: the restart would put it in our next block
 // again. A row position no member returned is an over-claim: the pruner could delete a parent too
-// early. Over-claims are judged only when every member was answered (partial below). Mismatches are
+// early. How a member with no answer changes either is compareLaneMembership's. Mismatches are
 // counted and logged at error level, and nothing repairs them. When the comparison runs, and what a
 // mismatch does at strict lane input, is storeMinedLaneRows's. Rows with no mined write are not
 // checked: those of a block quick validation marks itself, and those the seeder inserts for
