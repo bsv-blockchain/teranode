@@ -158,6 +158,15 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 
 		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
 
+		// The refusal names the output the list spends, not output 0.
+		results, err = full.SpendAndCreateMulti(ctx, outpointOnly([]*bt.Tx{ownParent, childOf(t, ownParent, 1)}), height, belowCheckpointOptions(height)...)
+		if err == nil {
+			err = results[0].Err
+		}
+
+		require.True(t, utxo.IsLaneParentMissing(err), "%v", err)
+		require.Contains(t, err.Error(), ownParent.TxIDChainHash().String()+":1 ")
+
 		// A stored child whose parent holds a position is marked mined.
 		positionedParent := tests.BuildMultiWorkload(t, 0xfe, 1, 1).Roots[0]
 		_, _, err = full.SpendAndCreate(ctx, positionedParent, height-1, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(5, 62_310)))

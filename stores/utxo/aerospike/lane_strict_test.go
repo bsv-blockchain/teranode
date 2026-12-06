@@ -85,6 +85,28 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.Equal(t, []interface{}{int(lane.ToSigned(listPositions[0])), int(lane.ToSigned(position))}, grandCopy)
 	})
 
+	t.Run("a below-checkpoint list keeps a refused child's descendant's lane refusal", func(t *testing.T) {
+		parent := laneParent(t, 33, 2)
+		_, err := store.Create(ctx, parent, 100)
+		require.NoError(t, err)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(6, 7_301), lane.Pack(6, 7_302)))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		tSettings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { tSettings.UtxoStore.SetLaneConversionFinished(false) })
+
+		child := laneChild(t, parent, 0)
+		grandchild := laneChild(t, child, 0)
+
+		results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{child, grandchild}, 101, utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, utxo.MultiTxFailed, results[0].Status)
+		require.True(t, utxo.IsLaneParentMissing(results[0].Err), "%v", results[0].Err)
+		require.Equal(t, utxo.MultiTxParentFailed, results[1].Status)
+		require.True(t, utxo.IsLaneParentMissing(results[1].Err), "the descendant keeps the refusal: %v", results[1].Err)
+	})
+
 	t.Run("a retried list whose stored parent's page record lacks the master's position", func(t *testing.T) {
 		batch := tSettings.UtxoStore.UtxoBatchSize
 

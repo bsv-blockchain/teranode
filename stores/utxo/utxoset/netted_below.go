@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"sort"
 	"strconv"
 
@@ -418,11 +419,11 @@ DELETE FROM utxo u USING unnest($1::smallint[], $2::uuid[], $3::bytea[]) AS k(le
    AND u.ukey = k.ukey
    AND u.txid = k.txid`
 
-// nettedOwnSpentLaneSQL is nettedOwnSpentSQL returning the txid of each deleted coin that holds no
-// valid lane position (lane.Valid), for the strict lane check (Store.laneStrict).
+// nettedOwnSpentLaneSQL is nettedOwnSpentSQL returning the txid and packed key of each deleted coin
+// that holds no valid lane position (lane.Valid), for the strict lane check (Store.laneStrict).
 var nettedOwnSpentLaneSQL = `WITH d AS (` + nettedOwnSpentSQL + `
-RETURNING u.txid, u.lane_position)
-SELECT txid FROM d WHERE lane_position IS NULL OR (lane_position & ` + strconv.FormatUint(lane.MaxPosition, 10) + `) = 0`
+RETURNING u.txid, u.ukey, u.lane_position)
+SELECT txid, ukey FROM d WHERE lane_position IS NULL OR (lane_position & ` + strconv.FormatUint(lane.MaxPosition, 10) + `) = 0`
 
 // nettedMinedSQL is the claim: the mined record of each transaction, inserted unless it exists.
 // The returned txids are the transactions this attempt writes.
@@ -901,14 +902,17 @@ func (s *Store) netBelowOwnSpent(ctx context.Context, dbTx pgx.Tx, chunk []*netB
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] delete list-spent coins of an existing transaction", err)
 	}
 
-	var unpositioned []byte
+	var (
+		unpositioned    []byte
+		unpositionedKey [16]byte
+	)
 
 	for rows.Next() {
 		if unpositioned != nil {
 			continue
 		}
 
-		if err = rows.Scan(&unpositioned); err != nil {
+		if err = rows.Scan(&unpositioned, &unpositionedKey); err != nil {
 			rows.Close()
 			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] list-spent coins scan", err)
 		}
@@ -921,8 +925,11 @@ func (s *Store) netBelowOwnSpent(ctx context.Context, dbTx pgx.Tx, chunk []*netB
 	}
 
 	if unpositioned != nil {
-		h, _ := chainhash.NewHash(unpositioned)
-		return utxo.NewLaneParentMissingError(h, 0)
+		var h chainhash.Hash
+		copy(h[:], unpositioned)
+
+		// Pack keeps the output index in the key's last four bytes, big-endian.
+		return utxo.NewLaneParentMissingError(&h, binary.BigEndian.Uint32(unpositionedKey[12:]))
 	}
 
 	return nil

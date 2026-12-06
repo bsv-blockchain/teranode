@@ -452,7 +452,8 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	toSpend := make([]int, 0, len(txs))
 
 	for i := range txs {
-		if results[i].Status == MultiTxFailed {
+		// A descendant refused before the wave keeps its lane refusal (checkListParentLanes).
+		if results[i].Status == MultiTxFailed || results[i].Status == MultiTxParentFailed {
 			continue
 		}
 
