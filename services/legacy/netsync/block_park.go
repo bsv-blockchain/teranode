@@ -942,6 +942,14 @@ func (p *blockPark) StuckCandidates(now time.Time, limit int) []parkedBlock {
 	// the oldest parked, then on the hash, so the order is total and the sweep is
 	// reproducible.
 	sort.Slice(eligible, func(i, j int) bool {
+		// A block kept after a store fault and past its backoff goes first: nothing
+		// else offers it again, and it is usually the lowest parked block, the one
+		// the rest wait on. Behind a full park's round robin it would wait several
+		// ticks past its backoff.
+		if fi, fj := !eligible[i].storeFaultAt.IsZero(), !eligible[j].storeFaultAt.IsZero(); fi != fj {
+			return fi
+		}
+
 		if !eligible[i].lastSweptAt.Equal(eligible[j].lastSweptAt) {
 			return eligible[i].lastSweptAt.Before(eligible[j].lastSweptAt)
 		}
