@@ -14,8 +14,11 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -528,6 +531,123 @@ func TestStoredLookupError_KeepsLocalLabels(t *testing.T) {
 			if tc.not != nil {
 				require.False(t, errors.Is(err, tc.not), "got %v", err)
 			}
+		})
+	}
+}
+
+// Catch-up does not write a subtree data body whose block another path stored during the fetch:
+// nothing would read it, and only the pruner would remove it. A failed lookup still writes it, and
+// revalidation of a stored block writes it.
+func TestSubtreeDataWrite_BlockStoredDuringFetch(t *testing.T) {
+	tests := []struct {
+		name    string
+		exists  func(m *blockchain.Mock, hash *chainhash.Hash)
+		fetch   func(t *testing.T, server *Server, block *model.Block, baseURL string)
+		written bool
+	}{
+		{
+			name: "catch-up worker, block stored during the fetch",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, nil).Once()
+				m.On("GetBlockExists", mock.Anything, hash).Return(true, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				workQueue := make(chan workItem, 1)
+				resultQueue := make(chan resultItem, 1)
+				workQueue <- workItem{block: block, index: 0}
+				close(workQueue)
+
+				require.NoError(t, server.blockWorker(context.Background(), 0, workQueue, resultQueue, "peer", baseURL, block))
+
+				result := <-resultQueue
+				require.NoError(t, result.err)
+				require.Empty(t, result.freshlyWritten, "only a body this attempt wrote is marked fresh")
+			},
+		},
+		{
+			name: "catch-up worker, block not stored",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				workQueue := make(chan workItem, 1)
+				resultQueue := make(chan resultItem, 1)
+				workQueue <- workItem{block: block, index: 0}
+				close(workQueue)
+
+				require.NoError(t, server.blockWorker(context.Background(), 0, workQueue, resultQueue, "peer", baseURL, block))
+
+				result := <-resultQueue
+				require.NoError(t, result.err)
+				require.NotEmpty(t, result.freshlyWritten)
+			},
+			written: true,
+		},
+		{
+			name: "catch-up, the stored check fails",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(false, errors.NewServiceError("blockchain service unavailable"))
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				_, freshlyWritten, err := server.fetchSubtreeDataForCatchup(context.Background(), block, "peer", baseURL)
+				require.NoError(t, err)
+				require.NotEmpty(t, freshlyWritten)
+			},
+			written: true,
+		},
+		{
+			name: "revalidation of a stored block",
+			exists: func(m *blockchain.Mock, hash *chainhash.Hash) {
+				m.On("GetBlockExists", mock.Anything, hash).Return(true, nil)
+			},
+			fetch: func(t *testing.T, server *Server, block *model.Block, baseURL string) {
+				_, freshlyWritten, err := server.fetchSubtreeDataForBlock(context.Background(), block, "peer", baseURL)
+				require.NoError(t, err)
+				require.NotEmpty(t, freshlyWritten, "revalidation records what it wrote, as before")
+			},
+			written: true,
+		},
+	}
+
+	// The catch-up worker cases run as production does: New leaves the fetch override unset.
+	tSettings := test.CreateBaseTestSettings(t)
+	require.Nil(t, New(ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil, nil, nil, nil).fetchSubtreeDataForBlockFn)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, mockBlockchainClient, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			store := memory.New()
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+			server.subtreeStore = store
+			server.fetchSubtreeDataForBlockFn = nil
+
+			subtree, _, body := newStreamingSubtreeDataFixture(t)
+			subtreeHash := subtree.RootHash()
+
+			subtreeBytes, err := subtree.Serialize()
+			require.NoError(t, err)
+			require.NoError(t, store.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+			block := testhelpers.CreateTestBlockChain(t, 2)[1]
+			block.Subtrees = []*chainhash.Hash{subtreeHash}
+			tc.exists(mockBlockchainClient, block.Header.Hash())
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			baseURL := "http://peer:8080"
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", baseURL, subtreeHash.String()),
+				httpmock.NewBytesResponder(200, body))
+
+			tc.fetch(t, server, block, baseURL)
+
+			require.Equal(t, 1, httpmock.GetTotalCallCount(), "the body is fetched in every case")
+
+			exists, err := store.Exists(context.Background(), subtreeHash[:], fileformat.FileTypeSubtreeData)
+			require.NoError(t, err)
+			require.Equal(t, tc.written, exists)
 		})
 	}
 }

@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -198,6 +199,26 @@ func TestConformance(t *testing.T) {
 	t.Run("SetLockedBehavior", func(t *testing.T) {
 		db, _ := newUncheckpointedStore(t)
 		tests.SetLockedBehavior(t, db)
+	})
+
+	// The stuck-flag clear on the lock: left alone unmined, cleared once mined on the main chain,
+	// and a move-back's lock written between the judgement and the clear is never undone.
+	t.Run("StuckLockedFlag", func(t *testing.T) {
+		db, _ := newUncheckpointedStore(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		tests.StuckLockedFlag(t, ctx, db)
+	})
+
+	t.Run("StuckLockedFlagByLaneRow", func(t *testing.T) {
+		db, _ := newUncheckpointedLaneStore(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		tests.StuckLockedFlagByLaneRow(t, ctx, db)
 	})
 
 	// Re-spending a UTXO with the SAME spending transaction is a no-op success, not a double
