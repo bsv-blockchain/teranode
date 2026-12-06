@@ -319,6 +319,39 @@ func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 	require.Equal(t, hashes[ladder], candidate, "the next header not yet considered is still a candidate")
 }
 
+// With the scheduler off the sync peer's pass is braked by legacy_parkBackstopBytes too: nothing
+// above the highest held block is asked for once the bytes held ahead reach it.
+func TestScheduler_OffPathHonoursTheBackstop(t *testing.T) {
+	sm := schedulerManager(t)
+	sm.settings.Legacy.MultiPeerBlockDownload = false
+	sm.settings.Legacy.ParkBackstopBytes = 40 << 30
+	sm.blockSizeTracker.addBlockSize(500 * mb)
+
+	syncPeer, _ := schedulerPeer(t, sm, 98, 5000)
+	sm.storeSyncPeer(syncPeer, &syncPeerState{})
+
+	for _, tc := range []struct {
+		name string
+		held int64
+		want int
+	}{
+		{"under the backstop", 0, 3},
+		{"at the backstop", 40 << 30, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sm.newDownloadAssigner()
+			require.NotNil(t, a)
+			require.Equal(t, int64(40)<<30, a.backstop)
+			require.Equal(t, int64(500*mb), a.mean)
+
+			a.held = tc.held
+			sm.requestBlocks(a, []wantedBlock{wantedAt(1011), wantedAt(1012), wantedAt(1013)}, 0)
+
+			require.Len(t, placed(a.peers[0]), tc.want)
+		})
+	}
+}
+
 // TestScheduler_OffPathWithNoSyncPeerRequestsNothing keeps the other half of the
 // old behaviour: with the scheduler off there is nowhere for a block request to
 // go until a sync peer has been elected.

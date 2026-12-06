@@ -205,7 +205,7 @@ func (sm *SyncManager) newDownloadAssigner() *downloadAssigner {
 	ladder := sm.blockSizeTracker.calculateMaxInFlightBlocks()
 
 	if !sm.settings.Legacy.MultiPeerBlockDownload {
-		return sm.singlePeerAssigner(ladder)
+		return sm.singlePeerAssigner(ladder, largest)
 	}
 
 	eligible := sm.eligibleBlockPeers()
@@ -317,8 +317,8 @@ func (sm *SyncManager) bytesAhead(unknownSize int64) int64 {
 
 // singlePeerAssigner is the behaviour the node had before the scheduler: one
 // budget, the block-size ladder's, spent on one peer, the sync peer. It is what
-// legacy_multiPeerBlockDownload=false restores.
-func (sm *SyncManager) singlePeerAssigner(ladder int) *downloadAssigner {
+// legacy_multiPeerBlockDownload=false restores, braked by the same backstop as the scheduler.
+func (sm *SyncManager) singlePeerAssigner(ladder int, largest int64) *downloadAssigner {
 	sp := sm.loadSyncPeer()
 	if sp == nil {
 		sm.logger.Warnf("fetchHeaderBlocks called with no sync peer")
@@ -345,6 +345,9 @@ func (sm *SyncManager) singlePeerAssigner(ladder int) *downloadAssigner {
 	return &downloadAssigner{
 		peers:     []*assignerPeer{{peer: sp, state: state, budget: budget}},
 		remaining: budget,
+		held:      sm.bytesAhead(largest),
+		mean:      sm.blockSizeTracker.meanRecentSize(),
+		backstop:  sm.parkBackstopBytes(),
 	}
 }
 
