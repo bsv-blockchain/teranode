@@ -58,8 +58,9 @@ func WithStoredSet(set *StoredSet) Options {
 	}
 }
 
-// WithStoreQueue makes the processor hand every store request to q, which never blocks it, instead
-// of sending on newSubtreeChan (blockassembly_storedPrefixTemplate). Nil, the default, keeps the
+// WithStoreQueue makes the processor hand every store request to q, which accepts it without
+// waiting for space, instead of sending on newSubtreeChan (blockassembly_storedPrefixTemplate).
+// The processor still waits for the snapshot stores it sends itself. Nil, the default, keeps the
 // blocking send.
 func WithStoreQueue(q *StoreQueue) Options {
 	return func(stp *SubtreeProcessor) {
