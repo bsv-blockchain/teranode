@@ -201,7 +201,7 @@ func _initPrometheusMetrics() {
 		Namespace: "teranode",
 		Subsystem: "legacy_netsync",
 		Name:      "park_backstop_bytes",
-		Help:      "The bytes_ahead figure at which no block further ahead is asked for until the chain catches up: legacy_parkBackstopBytes",
+		Help:      "The bytes_ahead figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): legacy_parkBackstopBytes",
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncParkBackstopBytes)
 

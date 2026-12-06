@@ -280,7 +280,7 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_legacy_netsync_blocks_owed` | Gauge | Blocks asked of peers and not yet delivered, every peer together, including blocks arriving now |
 | `teranode_legacy_netsync_header_cache_heights` | Gauge | Heights the headers-first header cache names, the header run the download pass picks blocks from below the last checkpoint |
 | `teranode_legacy_netsync_bytes_ahead` | Gauge | Block bytes held ahead of the chain, parked plus arriving, which the download measures against `park_backstop_bytes` |
-| `teranode_legacy_netsync_park_backstop_bytes` | Gauge | The `bytes_ahead` figure at which no block further ahead is asked for until the chain catches up: `legacy_parkBackstopBytes`, 100 GiB by default. Set on the report tick |
+| `teranode_legacy_netsync_park_backstop_bytes` | Gauge | The `bytes_ahead` figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): `legacy_parkBackstopBytes`, 100 GiB by default. Set on the report tick |
 | `teranode_legacy_netsync_download_received_bytes_total` | Counter | Block body bytes read off the wire |
 | `teranode_legacy_netsync_download_duplicate_copies_drained_total` | Counter | Block copies drained unwritten because another copy of the same block was converting |
 | `teranode_legacy_netsync_download_duplicate_copies_converted_total` | Counter | Block copies converted in full for a block already parked |
