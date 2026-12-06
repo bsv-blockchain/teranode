@@ -242,7 +242,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 
 	gates := &forkPrepared{done: make(chan struct{}), cancel: func() {
 		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // records the take's entries
-		gcCycle.Add(1)                                                          // a GC completes
+		gcCycle.Add(1)                                                           // a GC completes
 		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // and prunes them
 	}}
 	gates.charge = &forkCharge{done: gates.done}
