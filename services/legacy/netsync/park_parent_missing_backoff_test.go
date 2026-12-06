@@ -190,7 +190,7 @@ func TestParkedBlockFailed_StampsAMissingParent(t *testing.T) {
 
 // TestStoreFaultBackoff: a parked block whose commit failed on this node's own store is kept and
 // waits out a backoff, since the store that refused one attempt's writes refuses the next one's;
-// once the backoff has passed, the sweep offers it again however recently it was parked.
+// once the backoff has passed, the sweep's tick offers it again if its parent is the tip.
 func TestStoreFaultBackoff(t *testing.T) {
 	t.Run("a store fault is stamped, and the drain passes the block over inside the backoff", func(t *testing.T) {
 		h := newParkWiringHarness(t, true)
@@ -221,6 +221,7 @@ func TestStoreFaultBackoff(t *testing.T) {
 
 	t.Run("once the backoff has passed the sweep's tick offers it again, and it commits", func(t *testing.T) {
 		h := newParkWiringHarness(t, true)
+		h.sm.parkCommits = make(chan parkCommit, parkSweepRPCBudget)
 
 		child := h.blocks[1].MsgBlock().BlockHash()
 		parent := h.blocks[0].MsgBlock().BlockHash()
@@ -229,27 +230,52 @@ func TestStoreFaultBackoff(t *testing.T) {
 
 		require.NoError(t, h.deliver(t, 1))
 		require.NoError(t, h.deliver(t, 0))
+		h.drainOneParkCommit(t)
 		h.requireCommitted(t, parent)
 		require.Equal(t, 1, h.validation.callsFor(child), "the first attempt failed on the store")
 
+		// A faulted block whose parent is not the tip cannot commit yet, so the tick leaves it.
+		behind := parkedBlock{hash: chainhash.Hash{0x77}, prevBlock: chainhash.Hash{0x66}, size: 1024, parkedAt: time.Now()}
+		require.True(t, h.sm.blockPark.AdoptWritten(behind))
+
 		h.sm.reofferParkedBlocksAfterStoreFault(time.Now())
-		require.Equal(t, 1, h.validation.callsFor(child), "inside the backoff the tick leaves the block parked")
-		require.Equal(t, 1, h.sm.blockPark.Len())
+		require.Empty(t, h.sm.parkCommits, "inside the backoff the tick leaves the block parked")
 
 		h.sm.blockPark.mu.Lock()
-		h.sm.blockPark.entries[child].storeFaultAt = time.Now().Add(-storeFaultRetryFirst)
+		for _, hash := range []chainhash.Hash{child, behind.hash} {
+			h.sm.blockPark.entries[hash].storeFaultAt = time.Now().Add(-storeFaultRetryFirst)
+			h.sm.blockPark.entries[hash].storeFaults = 1
+		}
 		h.sm.blockPark.mu.Unlock()
 
-		// The real block handler's sweep ticker, not a direct call. The block was parked
-		// under parkStuckThreshold ago, so the sweep's own pass leaves it alone.
-		runBlockHandlerWithAFastParkSweep(t, h.sm)
-		require.True(t, WaitUntil(func() bool { return h.sm.blockPark.Len() == 0 }, 5*time.Second),
-			"the sweep's tick must offer the block again once its backoff has passed")
+		// The sweep's own ticker, without the block handler's startup pass, which would
+		// commit the tip's children itself. The blocks are too young for the sweep proper.
+		previous := parkSweepInterval
+		parkSweepInterval = 10 * time.Millisecond
+		t.Cleanup(func() { parkSweepInterval = previous })
+
+		h.sm.quit = make(chan struct{})
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+
+			h.sm.runParkSweep()
+		}()
+
+		require.True(t, WaitUntil(func() bool { return len(h.sm.parkCommits) > 0 }, 5*time.Second),
+			"once its backoff has passed, only the sweep's tick offers a kept block again")
+		close(h.sm.quit)
+		<-done
+
+		require.Len(t, h.sm.parkCommits, 1, "only the tip's child is offered")
+		h.drainOneParkCommit(t)
 
 		exists, err := h.chain.GetBlockExists(h.sm.ctx, &child)
 		require.NoError(t, err)
-		require.True(t, exists, "nothing but this tick offers a kept block again, and it commits from disk")
+		require.True(t, exists, "the re-offered block commits from disk")
 		require.Equal(t, 2, h.validation.callsFor(child))
+		require.Equal(t, 1, h.sm.blockPark.Len(), "the block behind a missing parent stays parked")
 	})
 
 	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {
