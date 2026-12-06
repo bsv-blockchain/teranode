@@ -34,11 +34,11 @@ type externalOutputs struct {
 // length is absentOutput for an output the store never held.
 type externalOutputSlot struct {
 	satoshis uint64
-	start    uint32
-	length   uint32
+	start    uint64
+	length   uint64
 }
 
-const absentOutput = math.MaxUint32
+const absentOutput = math.MaxUint64
 
 // output returns a fresh copy of output vout, or nil when the parent has no such output. The
 // copy keeps a child that holds the script from holding the whole slab.
@@ -349,7 +349,7 @@ func keptSlot(satoshis uint64, script []byte, start int, creationHeight, genesis
 		return externalOutputSlot{length: absentOutput}
 	}
 
-	return externalOutputSlot{satoshis: satoshis, start: uint32(start), length: uint32(len(script))} //nolint:gosec // a blob is far below 4 GiB
+	return externalOutputSlot{satoshis: satoshis, start: uint64(start), length: uint64(len(script))} //nolint:gosec // start is a slice offset, never negative
 }
 
 // packSlots copies the kept scripts, whose starts are offsets into blob, into a slab of exactly
@@ -363,7 +363,7 @@ func packSlots(slots []externalOutputSlot, blob []byte, slabBytes uint64) *exter
 		}
 
 		start := slots[i].start
-		slots[i].start = uint32(len(scripts)) //nolint:gosec // the slab is smaller than the blob
+		slots[i].start = uint64(len(scripts))
 		scripts = append(scripts, blob[start:start+slots[i].length]...)
 	}
 

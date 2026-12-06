@@ -162,6 +162,15 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 	flipped := bytes.Clone(good)
 	flipped[bytes.Index(good, script)+3] ^= 0xff
 
+	// An output count no blob could hold must be refused before the table is allocated.
+	countBytes := bt.VarInt(uint64(len(parent.Outputs))).Bytes()
+	outputBytes := 0
+	for _, out := range parent.Outputs {
+		outputBytes += len(out.Bytes())
+	}
+	countAt := len(good) - 4 - outputBytes - len(countBytes)
+	hugeCount := append(append(bytes.Clone(good[:countAt]), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), good[countAt+len(countBytes):]...)
+
 	farIndex := utxopersister.UTXOWrapper{TxID: parentHash, UTXOs: []*utxopersister.UTXO{{Index: 1 << 30, Value: 1, Script: []byte{0x51}}}}
 	outputs := outputsBlob(parent, nil)
 
@@ -175,6 +184,7 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 		{"a flipped byte in a locking script", fileformat.FileTypeTx, flipped, "does not hash to the key it was stored under"},
 		{"a truncated transaction", fileformat.FileTypeTx, good[:len(good)/2], "could not read tx from stream"},
 		{"a transaction cut before its locktime", fileformat.FileTypeTx, good[:len(good)-2], "could not read tx from stream"},
+		{"an output count larger than the blob", fileformat.FileTypeTx, hugeCount, "blob ends before its outputs"},
 		{"an outputs blob declaring another txid", fileformat.FileTypeOutputs, outputsBlob(other, nil), "declares a different txid"},
 		{"a truncated outputs blob", fileformat.FileTypeOutputs, outputs[:len(outputs)-3], "could not read outputs from reader"},
 		{"an outputs blob with a far output index", fileformat.FileTypeOutputs, farIndex.Bytes(), "reconstruction bound"},

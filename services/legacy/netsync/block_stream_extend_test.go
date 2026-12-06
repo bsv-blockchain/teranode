@@ -149,11 +149,9 @@ func TestStreamBuilder_DoesNotExtendFromItself(t *testing.T) {
 		"a transaction must not extend from its own outputs; they are not remembered until after it is processed")
 }
 
-// TestStreamBuilder_BoundsWhatItRemembers is the memory guard. Remembering every
-// output of every transaction is the thing streaming exists to avoid: at target
-// scale that is the whole block's output data back in the heap. The window is
-// bounded in outputs as well as transactions, because 4,096 fan-out transactions
-// of 180,000 outputs each held 4.5 GB on mainnet-aero.
+// TestStreamBuilder_BoundsWhatItRemembers is the memory guard: the window is bounded
+// in outputs as well as transactions, because a transaction bound alone let fan-out
+// transactions hold gigabytes of outputs.
 func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 	tests := []struct {
 		name            string
