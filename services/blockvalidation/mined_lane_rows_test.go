@@ -29,8 +29,10 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -1283,9 +1285,15 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 			dataOnly := f.txs[len(f.txs)-1]
 			withRecord := f.txs[:len(f.txs)-1]
 
+			in := dataOnly.Inputs[0]
+			inputHash, err := util.UTXOHashFromOutput(in.PreviousTxIDChainHash(), &bt.Output{LockingScript: in.PreviousTxScript, Satoshis: in.PreviousTxSatoshis}, in.PreviousTxOutIndex)
+			require.NoError(t, err)
+
+			dataOnlyInput := &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex, UTXOHash: inputHash}
+
 			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 
-			_, err := f.store.Get(ctx, dataOnly.TxIDChainHash())
+			_, err = f.store.Get(ctx, dataOnly.TxIDChainHash())
 			require.ErrorIs(t, err, errors.ErrTxNotFound, "quick validation keeps no record of the data-only transaction")
 
 			if c.listed {
@@ -1310,6 +1318,12 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 				}
 
 				require.NoError(t, f.bv.setBlockIDOn(ctx, f.block, f.block.ID+1000, records, false))
+				// The data-only transaction's input unspent, as a run stopped before its spend leaves it.
+				require.NoError(t, f.store.Unspend(ctx, []*utxo.Spend{{TxID: dataOnlyInput.TxID, Vout: dataOnlyInput.Vout,
+					UTXOHash: dataOnlyInput.UTXOHash, SpendingData: spendpkg.NewSpendingData(dataOnly.TxIDChainHash(), 0)}}))
+				spend, spendErr := f.store.GetSpend(ctx, dataOnlyInput)
+				require.NoError(t, spendErr)
+				require.Nil(t, spend.SpendingData)
 			}
 
 			f.bv.settings.UtxoStore.SetLaneConversionFinished(c.strict)
@@ -1339,6 +1353,11 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 			}
 
 			if c.mined && c.unstored {
+				spend, spendErr := f.store.GetSpend(ctx, dataOnlyInput)
+				require.NoError(t, spendErr)
+				require.NotNil(t, spend.SpendingData, "the heal spends the data-only transaction's input again")
+				require.Equal(t, dataOnly.TxIDChainHash().String(), spend.SpendingData.TxID.String())
+
 				for _, tx := range withRecord {
 					md, getErr := f.store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
 					require.NoError(t, getErr)
