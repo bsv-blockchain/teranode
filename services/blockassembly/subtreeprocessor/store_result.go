@@ -11,9 +11,10 @@ import "time"
 // the retries ran out.
 //
 // A retry, or a meta build, cancelled during its backoff settles its part as cancelled, and the
-// result is posted only if every other part has settled too. Nothing is posted for a worker that
-// sees its context end before it starts the store, or for requests left in the worker or retry
-// queues at shutdown.
+// result is posted only if every other part has settled too. A request a worker takes after its
+// context ended settles as cancelled, and so does each entry the retry processor finds queued when
+// it stops; a retry sent after that drain is never read. Nothing is posted for requests left in the
+// worker queue at shutdown.
 // A waiter must also watch its context.
 //
 // A subtree that existed with no meta file is reported with MetaStored false and Err nil. An

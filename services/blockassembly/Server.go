@@ -1504,6 +1504,14 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			return nil, nil, err
 		}
 		if err := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah); err != nil {
+			if ctx.Err() != nil {
+				// a shutdown cut the meta's update short: it is not known to be kept
+				err = errors.NewProcessingError("[BlockAssembly:storeSubtreeData][%s] failed to update subtree meta DAH", subtree.RootHash().String(), err)
+				outcome.abortCancelled(err)
+
+				return nil, nil, err
+			}
+
 			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] could not update subtree meta DAH (meta may not exist): %s", subtree.RootHash().String(), err)
 		}
 		if lanes {
