@@ -2508,6 +2508,51 @@ func TestStoreRetryErrorPaths(t *testing.T) {
 		}
 	})
 
+	// a hand-off that passed its context check before the processor's exit drain must not send after it
+	t.Run("a hand-off racing the retry processor's exit settles", func(t *testing.T) {
+		// with room in the channel the late send and the context's end are both ready: a few tries catch the send
+		for range 20 {
+			server, _ := setupServer(t)
+			checked, release := make(chan struct{}), make(chan struct{})
+			server.afterRetryContextCheck = func() {
+				close(checked)
+				<-release
+			}
+
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			retryChan := make(chan *subtreeRetrySend, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+
+			go server.sendRetry(ctx, retryChan, &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			})
+			<-checked
+			cancel()
+
+			stopped := make(chan struct{})
+			go func() {
+				server.runSubtreeRetryProcessor(ctx, retryChan)
+				close(stopped)
+			}()
+
+			select { // the processor exits here unless it waits for the hand-off
+			case <-stopped:
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+
+			select {
+			case <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a hand-off that raced the processor's exit never settled")
+			}
+			<-stopped
+		}
+	})
+
 	t.Run("sendSubtreeNotification with error", func(t *testing.T) {
 		server, _ := setupServer(t)
 
@@ -3340,7 +3385,7 @@ func TestStoreStages_ARetryHandOffGivesUpWhenItsContextEnds(t *testing.T) {
 					done := make(chan struct{})
 
 					go func() {
-						sendRetry(ctx, ch, tc.entry(outcome))
+						(&BlockAssembly{}).sendRetry(ctx, ch, tc.entry(outcome))
 						close(done)
 					}()
 

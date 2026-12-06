@@ -132,6 +132,13 @@ type BlockAssembly struct {
 	afterPinnedRead       func()
 	beforeJobSubtreesRead func()
 
+	// afterRetryContextCheck runs in sendRetry between its context check and its send. Tests set it
+	// to interleave a hand-off with the retry processor's exit; nil in production.
+	afterRetryContextCheck func()
+
+	// retryGates holds a *retryGate per retry channel: see sendRetry.
+	retryGates sync.Map
+
 	// ownLaneBitmaps keeps the lane bitmaps of the subtrees this service's subtree processor sealed or rebuilt, by subtree hash,
 	// for the lane map rows of the blocks it mines, at utxostore_laneMigration shadow (lane_rows.go).
 	ownLaneBitmaps ownLaneBitmaps
@@ -657,6 +664,12 @@ func (ba *BlockAssembly) runSubtreeRetryProcessor(ctx context.Context, subtreeRe
 		case <-ctx.Done():
 			ba.logger.Infof("Stopping subtree retry processor")
 
+			// close the gate first: a hand-off that passed its context check sends before the drain below
+			gate := ba.retryGate(subtreeRetryChan)
+			gate.mu.Lock()
+			gate.closed = true
+			gate.mu.Unlock()
+
 			// nothing reads the channel after this: cancel what is queued, so each request settles
 			for {
 				select {
@@ -1110,7 +1123,7 @@ func (ba *BlockAssembly) handleRetryLogic(ctx context.Context, subtreeRetry *sub
 		}
 
 		// re-add the subtree to the retry queue, unless the processor has stopped reading it
-		sendRetry(ctx, subtreeRetryChan, subtreeRetry)
+		ba.sendRetry(ctx, subtreeRetryChan, subtreeRetry)
 	}()
 }
 
@@ -1302,15 +1315,43 @@ func (ba *BlockAssembly) setDAHStaged(ctx context.Context, stage chan struct{}, 
 	return ba.subtreeStore.SetDAH(ctx, key, fileType, dah)
 }
 
+// retryGate orders hand-offs to one retry channel before its processor's exit drain: a hand-off
+// sends holding the read lock, and the processor closes the gate under the write lock before it drains.
+type retryGate struct {
+	mu     sync.RWMutex
+	closed bool
+}
+
+func (ba *BlockAssembly) retryGate(ch chan *subtreeRetrySend) *retryGate {
+	gate, _ := ba.retryGates.LoadOrStore(ch, &retryGate{})
+
+	return gate.(*retryGate)
+}
+
 // sendRetry hands an entry to the retry processor, giving up when ctx ends so shutdown cannot hang on
 // a full channel. An entry it gave up on settles its parts as cancelled, so the request still settles.
-func sendRetry(ctx context.Context, ch chan *subtreeRetrySend, entry *subtreeRetrySend) {
+func (ba *BlockAssembly) sendRetry(ctx context.Context, ch chan *subtreeRetrySend, entry *subtreeRetrySend) {
+	// held across the check and the send, so the retry processor's exit drain runs after the send
+	gate := ba.retryGate(ch)
+	gate.mu.RLock()
+	defer gate.mu.RUnlock()
+
+	if gate.closed {
+		entry.cancelled(context.Canceled)
+
+		return
+	}
+
 	// with room in the channel, select would pick the send or the end at random, and a send after the
 	// retry processor's exit drain is never read
 	if err := ctx.Err(); err != nil {
 		entry.cancelled(err)
 
 		return
+	}
+
+	if ba.afterRetryContextCheck != nil {
+		ba.afterRetryContextCheck()
 	}
 
 	select {
@@ -1374,7 +1415,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 		} else {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree meta: %s", subtree.RootHash().String(), err)
 			outcome.toRetry()
-			sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
+			ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 				subtreeHash:      *subtree.RootHash(),
 				subtreeMetaBytes: subtreeMetaBytes,
 				retries:          0,
@@ -1612,7 +1653,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
 			// keeps it from being queued
 			outcome.toRetry()
-			sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
+			ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 				subtreeHash:    *subtree.RootHash(),
 				subtreeBytes:   subtreeBytes,
 				laneBitmaps:    laneBitmaps,
@@ -1637,7 +1678,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			} else {
 				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), err)
 				outcome.toRetry()
-				sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
+				ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
 					subtreeHash:    *subtree.RootHash(),
 					subtreeBytes:   subtreeBytes,
 					laneBitmaps:    laneBitmaps,
