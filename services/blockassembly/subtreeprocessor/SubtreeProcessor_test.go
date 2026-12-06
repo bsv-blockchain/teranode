@@ -1504,6 +1504,73 @@ func TestParallelBuildRemainderSubtrees_MultiChunk(t *testing.T) {
 	}
 }
 
+// A failed build retires every subtree it allocated and did not install, so their mmap files are
+// closed: the slow-reorg drain, the deferred drain and the fast path all reach this builder.
+func TestParallelBuildRemainderSubtrees_AFailedBuildRetiresWhatItAllocated(t *testing.T) {
+	const size = 64
+
+	tests := []struct {
+		name string
+		// setup returns the build's context
+		setup func(t *testing.T, stp *SubtreeProcessor) context.Context
+		// chained counts the subtrees the build chained before it failed, and retired the ones it
+		// allocated and left out
+		chained, retired int
+	}{
+		{
+			name: "cancelled before the build",
+			setup: func(*testing.T, *SubtreeProcessor) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return ctx
+			},
+			retired: 4,
+		},
+		{
+			// the first send is taken and the second never is: the open subtree and the first new one are
+			// chained, the last one is installed as the open subtree, and the two between are left out
+			name: "cancelled while chaining",
+			setup: func(t *testing.T, stp *SubtreeProcessor) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				ch := make(chan NewSubtreeRequest)
+				stp.newSubtreeChan = ch
+
+				go func() {
+					req := <-ch
+					req.Done()
+					cancel()
+				}()
+
+				return ctx
+			},
+			chained: 2,
+			retired: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp, cleanup := newAddNodesBenchProcessor(t, size, WithMmapDir(t.TempDir()))
+			defer cleanup()
+
+			ctx := tt.setup(t, stp)
+			retiredBefore := len(stp.retiredSubtrees)
+
+			// the open subtree takes 63 nodes, then three full subtrees and one with a single node
+			require.Error(t, stp.parallelBuildRemainderSubtrees(ctx, batchTestNodes(0, 4*size), nil, true))
+
+			require.Len(t, stp.chainedSubtrees, tt.chained)
+			require.Len(t, stp.retiredSubtrees, retiredBefore+tt.retired, "every subtree it allocated and left out is retired, to be closed")
+
+			for _, st := range stp.retiredSubtrees[retiredBefore:] {
+				require.NotContains(t, stp.chainedSubtrees, st, "a chained subtree is not retired")
+				require.NotSame(t, stp.currentSubtree.Load(), st, "the open subtree is not retired")
+			}
+		})
+	}
+}
+
 func BenchmarkBlockAssembler_AddTx(b *testing.B) {
 	newSubtreeChan := make(chan NewSubtreeRequest)
 
