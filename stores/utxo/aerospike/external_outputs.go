@@ -188,7 +188,7 @@ func readBlob(r io.Reader, limit int) (blob []byte, decode bool, err error) {
 
 // decodedExternalOutputs answers through GetOutpointsFromExternalStore, the decoding reader every
 // lookup took before, and its cache, which subtree validation's prefetch fills too. The result
-// refers to that reconstruction rather than copying it, so the two caches hold one copy.
+// refers to the reconstruction that call returns rather than copying it.
 func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
 	tx, err := s.GetOutpointsFromExternalStore(ctx, previousTxHash, creationHeight)
 	if err != nil {
