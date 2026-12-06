@@ -904,7 +904,10 @@ func (p *blockPark) Delete(ctx context.Context, entry parkedBlock) {
 }
 
 // StuckCandidates returns up to limit blocks that have been parked longer than
-// parkStuckThreshold, without removing them. The caller asks the chain whether
+// parkStuckThreshold, without removing them. A block kept after a store fault is
+// returned instead once its backoff has passed, however recently it was parked,
+// and ahead of the others; one still inside its backoff is not returned at all.
+// The caller asks the chain whether
 // their parent is present after all — ErrBlockNotFound has more than one cause,
 // and a block recovered from disk after a restart never sees a commit event for
 // a parent that is already in the chain.
