@@ -232,11 +232,15 @@ func TestReadBlob_ReadsWholeOnlyWhenSizedAndWithinTheLimit(t *testing.T) {
 // Many inputs claiming one large output must share its script rather than each copy it; a
 // small script is copied so a child does not hold the whole slab.
 func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
-	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}}
-	slots := []externalOutputSlot{{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}}
+	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes)}
+	slots := []externalOutputSlot{
+		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
+	}
 	parent := packSlots(slots, func(i int) []byte { return sources[i] })
 
 	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
+	require.Len(t, parent.large, 2, "a script of exactly sharedScriptBytes is large")
+	require.Equal(t, sources[3], []byte(*parent.output(3).LockingScript))
 
 	first, second := *parent.output(0).LockingScript, *parent.output(0).LockingScript
 	require.Same(t, &first[0], &second[0], "every lookup of a large script shares one copy")

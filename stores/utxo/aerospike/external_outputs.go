@@ -21,7 +21,7 @@ import (
 // one table entry per output index and one slab holding the kept locking scripts back to back,
 // except that a script of sharedScriptBytes or more has its own allocation in large.
 // Neither the table nor the slab holds a pointer, so a cached parent costs the garbage collector
-// a few objects to mark,
+// those two objects plus one per large script to mark,
 // where a decoded *bt.Tx costs about three per output (the Output, its script header and the
 // script). A fan-out parent of 180,000 outputs was about half a million objects per decode.
 //
@@ -170,10 +170,11 @@ func readBlob(r io.Reader, limit int) (blob []byte, decode bool, err error) {
 	return blob, false, nil
 }
 
-// decodedExternalOutputs answers through the decoding reader (GetOutpointsFromExternalStore), the
-// path every lookup took before, and copies its kept outputs into a table.
+// decodedExternalOutputs answers through the decoding reader every lookup took before, and copies
+// its kept outputs into a table. It reads past externalOutpointsCache, so the decoded transaction
+// is garbage once copied and only the table is cached, by externalParentOutputs.
 func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
-	tx, err := s.GetOutpointsFromExternalStore(ctx, previousTxHash, creationHeight)
+	tx, _, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
 	if err != nil {
 		return nil, 0, err
 	}
