@@ -31,6 +31,10 @@ type externalOutputs struct {
 	slots   []externalOutputSlot
 	scripts []byte
 	large   map[int][]byte
+
+	// decoded, when set, is the decoding reader's reconstruction, answered from directly and
+	// shared with externalOutpointsCache instead of copied; slots, scripts and large are unused.
+	decoded *bt.Tx
 }
 
 // externalOutputSlot is one output: its value and where its script sits in the slab (start is
@@ -59,6 +63,16 @@ var maxExternalBlobRead = 1 << 30
 // claiming one large output do not each copy it, and a child holding it holds nothing else of
 // the parent. Its capacity ends at its length, so an append cannot write into it.
 func (e *externalOutputs) output(vout uint32) *bt.Output {
+	if e != nil && e.decoded != nil {
+		if uint64(vout) >= uint64(len(e.decoded.Outputs)) || e.decoded.Outputs[vout] == nil {
+			return nil
+		}
+
+		out := e.decoded.Outputs[vout]
+
+		return &bt.Output{Satoshis: out.Satoshis, LockingScript: out.LockingScript}
+	}
+
 	if e == nil || uint64(vout) >= uint64(len(e.slots)) {
 		return nil
 	}
@@ -109,8 +123,9 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 // transaction is absent, and gives the same answers to the same faults: a full transaction is
 // re-hashed against its key, an outputs file must declare its key, and a blob that does not
 // parse is a storage fault. When the reader reports a size within maxExternalBlobRead, nothing
-// is decoded into objects: the blob is read into one buffer, parsed in place and hashed as it is
-// parsed. Otherwise the lookup takes the decoding reader (decodedExternalOutputs).
+// is decoded into objects: the blob is read into one buffer and parsed in place, and a full
+// transaction is hashed as it is parsed. Otherwise the lookup takes the decoding reader
+// (decodedExternalOutputs).
 func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
 	fileType := fileformat.FileTypeTx
 
@@ -171,30 +186,24 @@ func readBlob(r io.Reader, limit int) (blob []byte, decode bool, err error) {
 	return blob, false, nil
 }
 
-// decodedExternalOutputs answers through the decoding reader every lookup took before, and copies
-// its kept outputs into a table. It reads past externalOutpointsCache, so the decoded transaction
-// is garbage once copied and only the table is cached, by externalParentOutputs.
+// decodedExternalOutputs answers through GetOutpointsFromExternalStore, the decoding reader every
+// lookup took before, and its cache, which subtree validation's prefetch fills too. The result
+// refers to that reconstruction rather than copying it, so the two caches hold one copy.
 func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
-	tx, _, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
+	tx, err := s.GetOutpointsFromExternalStore(ctx, previousTxHash, creationHeight)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	slots := make([]externalOutputSlot, len(tx.Outputs))
-
 	kept := 0
 
-	for i, out := range tx.Outputs {
-		if out == nil || out.LockingScript == nil {
-			slots[i].length = absentOutput
-			continue
+	for _, out := range tx.Outputs {
+		if out != nil {
+			kept++
 		}
-
-		slots[i] = externalOutputSlot{satoshis: out.Satoshis, length: uint64(len(*out.LockingScript))}
-		kept++
 	}
 
-	return packSlots(slots, func(i int) []byte { return *tx.Outputs[i].LockingScript }), kept, nil
+	return &externalOutputs{decoded: tx}, kept, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and
