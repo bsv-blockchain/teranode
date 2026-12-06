@@ -1813,6 +1813,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	}
 
 	txs := make(map[chainhash.Hash]*bt.Tx, len(batchRecords))
+	// External parents, kept as their outputs only: see externalParentOutputs.
+	externalTxs := make(map[chainhash.Hash]*externalOutputs)
 	txErrors := make(map[chainhash.Hash]error)
 	// Per parent: whether its output list came from an external blob, and the
 	// block heights recorded for it (nil when the bin could not be parsed; see
@@ -1881,11 +1883,20 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// (post-Genesis), which only ever over-retains — never over-excludes.
 			creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
-			if previousTx, err = s.GetOutpointsFromExternalStore(s.ctx, previousTxHash, creationHeight); err != nil {
-				txErrors[previousTxHash] = err
+			// Only the outputs this batch asks for are ever read, so the parent is not
+			// decoded into a transaction: a fan-out parent of 180,000 outputs was about
+			// half a million objects per decode, which on a block spending from many of
+			// them kept the garbage collector running back to back.
+			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
+			if readErr != nil {
+				txErrors[previousTxHash] = readErr
 
 				continue
 			}
+
+			externalTxs[previousTxHash] = outputs
+
+			continue
 		} else {
 			previousTx, err = outputsFromBins(bins)
 			if err != nil {
@@ -1903,13 +1914,46 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		parentTxID := batchItem.parentTxID()
 
 		if batchItem.parent != nil {
-			batchItem.answer = parentOutputAnswer(batchItem.parent.Vout, txs[parentTxID], txErrors[parentTxID],
-				txExternal[parentTxID], txHeights[parentTxID], heightErrors[parentTxID])
+			if txExternal[parentTxID] {
+				batchItem.answer = externalParentOutputAnswer(batchItem.parent.Vout, externalTxs[parentTxID], txErrors[parentTxID],
+					txHeights[parentTxID], heightErrors[parentTxID])
+			} else {
+				batchItem.answer = parentOutputAnswer(batchItem.parent.Vout, txs[parentTxID], txErrors[parentTxID],
+					false, txHeights[parentTxID], heightErrors[parentTxID])
+			}
 			if batchItem.answer.Err == nil {
 				batchItem.answer.LanePosition = txLanes[parentTxID]
 				batchItem.answer.IsCoinbase = txCoinbases[parentTxID]
 			}
 
+			batchItem.complete(nil)
+
+			continue
+		}
+
+		outIdx := batchItem.outpoint.PreviousTxOutIndex
+
+		if txExternal[parentTxID] {
+			outputs := externalTxs[parentTxID]
+			if outputs == nil {
+				if err, ok := txErrors[parentTxID]; ok {
+					batchItem.complete(err)
+				} else {
+					batchItem.complete(errors.NewTxNotFoundError("previous tx not found: %v", batchItem.outpoint.PreviousTxID))
+				}
+
+				continue
+			}
+
+			// The same TxInvalid as the decoded parent's bounds and nil checks below.
+			output := outputs.output(outIdx)
+			if output == nil {
+				batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
+				continue
+			}
+
+			batchItem.outpoint.PreviousTxSatoshis = output.Satoshis
+			batchItem.outpoint.PreviousTxScript = output.LockingScript
 			batchItem.complete(nil)
 
 			continue
@@ -1946,7 +1990,6 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		// arrives here and is reported as a proven violation. That is the residual
 		// hazard the scope note in getExternalTransaction describes, and the
 		// strongest argument for extending the re-hash inline.
-		outIdx := batchItem.outpoint.PreviousTxOutIndex
 		if int(outIdx) >= len(previousTx.Outputs) || previousTx.Outputs[outIdx] == nil {
 			batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
 			continue
