@@ -16,7 +16,7 @@ import (
 // configures. This repo has shipped that mistake before.
 //
 // The park's byte bound, legacy_parkBackstopBytes, is not here: it brakes the
-// download before a block is asked for (TestLegacyBlockScheduler_Defaults), not
+// download pass before a block is asked for (TestLegacyBlockScheduler_Defaults), not
 // the park when a block arrives, so a hole below parked blocks is still filled.
 func TestLegacyBlockPark_Defaults(t *testing.T) {
 	tSettings := NewSettings()

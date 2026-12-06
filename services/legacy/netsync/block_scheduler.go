@@ -57,9 +57,10 @@ func (sm *SyncManager) peerQueueDepth(p *peerpkg.Peer, depth int, fastest float6
 	return max(1, int(math.Ceil(float64(depth)*rate/fastest)))
 }
 
-// defaultParkBackstopBytes is legacy_parkBackstopBytes when it is unset, zero or negative: the most
-// block bytes the node holds ahead of the chain, parked and arriving, before it stops asking for
-// blocks further ahead. It guards the disk and is not meant to pace the download: SV Node has no
+// defaultParkBackstopBytes is legacy_parkBackstopBytes when it is unset, zero or negative: the
+// block bytes held ahead of the chain, parked and arriving, at which the download pass stops asking
+// for blocks further ahead. Blocks announced above the last checkpoint are requested without this
+// check, so it is a threshold, not a cap. It guards the disk and is not meant to pace the download: SV Node has no
 // byte limit, only its 1,024-block window.
 //
 // It was 20 GiB until 2026-09-25, which is about five minutes of lead at height 754,000, and a
