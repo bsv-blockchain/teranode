@@ -1259,7 +1259,10 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 		strict bool
 		// listed is whether the subtree's lane bitmaps file lists the data-only transaction.
 		listed bool
-		mined  bool
+		// unstored is whether the records also name an id no stored block holds, as a retry after a
+		// refused stale id reservation leaves them.
+		unstored bool
+		mined    bool
 		// record is whether the data-only transaction has a record at the end.
 		record bool
 	}{
@@ -1267,6 +1270,7 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 		{name: "listed, before strict", listed: true, mined: true},
 		{name: "not listed, at strict", strict: true},
 		{name: "not listed, before strict", mined: true, record: true},
+		{name: "listed, records name an unstored id, before strict", listed: true, unstored: true, mined: true, record: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "STRICT_DATA_ONLY_"+c.name, dataOnlyOf)
@@ -1292,6 +1296,20 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 			// The commit stored the block and stopped before mined_set.
 			storeUnderReservedID(t, f)
 
+			if c.unstored {
+				records := make(map[int][]*chainhash.Hash)
+
+				for i, txs := range f.layout {
+					for _, tx := range txs {
+						if tx != dataOnly {
+							records[i] = append(records[i], tx.TxIDChainHash())
+						}
+					}
+				}
+
+				require.NoError(t, f.bv.setBlockIDOn(ctx, f.block, f.block.ID+1000, records, false))
+			}
+
 			f.bv.settings.UtxoStore.SetLaneConversionFinished(c.strict)
 			require.Equal(t, c.strict, f.bv.settings.UtxoStore.LaneStrict())
 
@@ -1305,8 +1323,14 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 			require.Equal(t, c.mined, err == nil, "%v", err)
 			require.Equal(t, c.mined, blockMined(t, f))
 
-			_, err = f.store.Get(ctx, dataOnly.TxIDChainHash())
+			md, err := f.store.Get(ctx, dataOnly.TxIDChainHash(), fields.BlockIDs, fields.Locked)
 			require.Equal(t, c.record, err == nil, "%v", err)
+
+			if c.record {
+				require.Contains(t, md.BlockIDs, f.block.ID, "the written record is tagged with the block")
+				require.False(t, md.Locked, "the written record is unlocked")
+				require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, f.txs)), storedRows(t, f))
+			}
 
 			if c.mined && !c.record {
 				require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, withRecord)), storedRows(t, f))

@@ -1807,7 +1807,7 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 				h.bv.blockchainClient = tc.chain(h.bv.blockchainClient)
 			}
 
-			err = h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
+			healed, err := h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
 			if tc.wantErr {
 				require.Error(t, err)
 
@@ -1819,6 +1819,7 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			require.Equal(t, tc.wantHealed, healed)
 
 			// A block is healed once per process, so a second heal runs only if the first did not.
 			again, err := h.bv.healIncompleteQuickValidation(h.ctx, f.block.Hash(), true)

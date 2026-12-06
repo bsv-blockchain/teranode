@@ -2072,8 +2072,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// Unmarking runs only for an invalid block, which the heal refuses as off the main chain, so
 	// skipping it here saves only the lookups.
 	if len(unsetMined) == 0 || !unsetMined[0] {
-		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
-			return err
+		healed, healErr := u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids())
+		if healErr != nil {
+			return healErr
+		}
+
+		// The heal can write records the mined write above passed over, and at shadow it deletes the
+		// lane bitmaps files this run read, so the step runs again, as retrySetMinedAfterHeal runs it.
+		if healed {
+			return u.setTxMinedStatus(ctx, blockHash, false)
 		}
 	}
 

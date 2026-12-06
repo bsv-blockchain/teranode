@@ -387,18 +387,17 @@ func (r *ancestorQueryRecorder) ids() []uint32 {
 // that id, so such an id means a run that stopped part way, before another route stored the block or
 // during an earlier heal. Its records can all exist with their inputs unspent, which no missing
 // record would show. ids are the ones setMined's slow path asked about, empty in normal running.
-func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) error {
+// It reports true when the heal ran.
+func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) (bool, error) {
 	for _, id := range ids {
 		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
 			continue
 		} else if !errors.Is(err, errors.ErrBlockNotFound) {
-			return err
+			return false, err
 		}
 
-		_, err := u.healIncompleteQuickValidation(ctx, blockHash, true)
-
-		return err
+		return u.healIncompleteQuickValidation(ctx, blockHash, true)
 	}
 
-	return nil
+	return false, nil
 }
