@@ -11,16 +11,15 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2). Today's mined
-// write reaches every member of a block but those the lane bitmaps files list as stored without a
-// record, so at shadow it also returns each member's own lane position (utxo.MinedLanePositions), and once the block's rows are in, block validation compares
-// the two lane by lane. A member whose position no row covers is an under-claim: the restart would
-// put it in our next block again. A row position no member returned is an over-claim: the pruner
-// could delete a parent too early. Each is counted and logged at error level, naming the block,
-// lane and positions, and nothing repairs it. Before strict lane input the check never changes what
-// the mined step decides: today's mined_set rule stays in charge. At strict a mismatch refuses the
-// block before its rows go in (storeMinedLaneRows). Rows with no mined write are not checked: those of a block
-// quick validation marks itself, and those the seeder inserts for historical blocks (cmd/seeder).
+// The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2). The mined write
+// reports the lane position of the block members it reaches (utxo.MinedLanePositions), and block
+// validation compares those with the block's rows lane by lane. A member whose position no row
+// covers is an under-claim: the restart would put it in our next block again. A row position no
+// member returned is an over-claim: the pruner could delete a parent too early. Each is counted and
+// logged at error level, naming the block, lane and positions, and nothing repairs it. When the
+// comparison runs, and what a mismatch does at strict lane input, is storeMinedLaneRows's. Rows with
+// no mined write are not checked: those of a block quick validation marks itself, and those the
+// seeder inserts for historical blocks (cmd/seeder).
 
 // membershipMismatchWords is how a mismatch log line names what it counts, per kind.
 var membershipMismatchWords = map[string]string{
