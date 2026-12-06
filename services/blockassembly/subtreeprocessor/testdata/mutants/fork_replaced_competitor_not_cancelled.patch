@@ -1,11 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 89e157420..0d792cc35 100644
+index ca4ed0d5a..f4cee0d1d 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -193,13 +193,13 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
- 		}
- 	}
- 
+@@ -241,7 +241,7 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool, gen
  	if parent == nil {
  		// another competitor: its fork replaces the one prepared
  		for _, existing := range stp.preparedFork {
@@ -13,7 +10,4 @@ index 89e157420..0d792cc35 100644
 +			_ = existing // mutant: the replaced fork keeps building
  			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
  		}
- 
- 		stp.preparedFork = nil
- 	}
  
