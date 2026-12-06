@@ -62,12 +62,43 @@ func queuedDuringReorg(t testing.TB, parallel bool, modes *[]bool, shape *[]chai
 	}
 }
 
-func TestReorgParallelDrain_RunsOnEveryCoreWhenNothingConflicts(t *testing.T) {
-	for _, disk := range []bool{false, true} {
-		t.Run(map[bool]string{false: "in-memory map", true: "disk map"}[disk], func(t *testing.T) {
+// Each drain of a fork reorg (the head drain, then one per forward step) runs on every core unless a
+// conflict is in play in its step, and ends with the same subtrees as the drains on one goroutine.
+func TestReorgParallelDrain_RunsOnEveryCoreUnlessAStepHasConflicts(t *testing.T) {
+	allParallel := func(t *testing.T, modes []bool) { require.Equal(t, []bool{true, true, true}, modes) }
+
+	tests := []struct {
+		name      string
+		configure func(cfg *reorgScenarioConfig)
+		modes     func(t *testing.T, modes []bool)
+	}{
+		{name: "nothing conflicts, in-memory map", configure: func(*reorgScenarioConfig) {}, modes: allParallel},
+		{name: "nothing conflicts, disk map", configure: func(cfg *reorgScenarioConfig) { cfg.diskTxMap = true }, modes: allParallel},
+		{
+			// a tx is dropped when an earlier queued tx was, which the parallel steps do not keep; the
+			// head drain has no filter
+			name:      "a step with conflicting nodes",
+			configure: func(cfg *reorgScenarioConfig) { cfg.conflictsInWinner = 3 },
+			modes: func(t *testing.T, modes []bool) {
+				require.Len(t, modes, 3)
+				require.True(t, modes[0], "the head drain has no filter")
+				require.Contains(t, modes[1:], false, "the step that applies the conflicting nodes drains sequentially: %v", modes)
+			},
+		},
+		{
+			// a conflict the move-back reversed reaches a forward step only through that step's own
+			// conflicting nodes, and the winners here have none
+			name:      "a reverted lost conflict alone",
+			configure: func(cfg *reorgScenarioConfig) { cfg.conflictsInLost = 2 },
+			modes:     allParallel,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			cfg := smallScenarioConfig()
 			cfg.parallelThreshold = 1
-			cfg.diskTxMap = disk
+			tt.configure(&cfg)
 
 			var modes, sequential []bool
 
@@ -76,44 +107,12 @@ func TestReorgParallelDrain_RunsOnEveryCoreWhenNothingConflicts(t *testing.T) {
 			// the reference drains every queued transaction one at a time
 			requireReorgEquivalent(t, cfg, queuedDuringReorg(t, false, &sequential, &sequentialShape), queuedDuringReorg(t, true, &modes, &shape))
 
-			// the head drain, then the drain of each of the two forward steps
-			require.Equal(t, []bool{true, true, true}, modes)
+			tt.modes(t, modes)
 			require.Equal(t, []bool{false, false, false}, sequential)
 			require.NotEmpty(t, shape)
 			require.Equal(t, sequentialShape, shape, "the same subtrees, not only the same leaves in the same order")
 		})
 	}
-}
-
-// A drain is skipped by a conflict in the order of the queue: a tx is dropped when an earlier queued
-// tx was, which the parallel steps do not keep. The head drain has no filter, so it still runs on
-// every core; a step that has conflicting or losing hashes does not.
-func TestReorgParallelDrain_StaysSequentialInAStepWithConflicts(t *testing.T) {
-	cfg := smallScenarioConfig()
-	cfg.parallelThreshold = 1
-	cfg.conflictsInWinner = 3
-
-	var modes, sequential []bool
-
-	requireReorgEquivalent(t, cfg, queuedDuringReorg(t, false, &sequential, new([]chainhash.Hash)), queuedDuringReorg(t, true, &modes, new([]chainhash.Hash)))
-
-	require.Len(t, modes, 3)
-	require.True(t, modes[0], "the head drain has no filter")
-	require.Contains(t, modes[1:], false, "the step that applies the conflicting nodes drains sequentially: %v", modes)
-}
-
-// A conflict the move-back reversed reaches a forward step only through that step's own conflicting
-// nodes. A reorg whose winners have none has nothing in play in any step, whatever the lost block did.
-func TestReorgParallelDrain_ARevertedLostConflictAloneDoesNotBlockIt(t *testing.T) {
-	cfg := smallScenarioConfig()
-	cfg.parallelThreshold = 1
-	cfg.conflictsInLost = 2
-
-	var modes, sequential []bool
-
-	requireReorgEquivalent(t, cfg, queuedDuringReorg(t, false, &sequential, new([]chainhash.Hash)), queuedDuringReorg(t, true, &modes, new([]chainhash.Hash)))
-
-	require.Equal(t, []bool{true, true, true}, modes)
 }
 
 // BenchmarkReorgDrain times a fork reorg with half a million transactions queued when it starts (issue

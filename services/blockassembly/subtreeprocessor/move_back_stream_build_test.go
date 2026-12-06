@@ -164,27 +164,70 @@ func TestMoveBackBulkBuild_ReadsThePendingNodesInPlace(t *testing.T) {
 	require.Greater(t, held, inPlace+list*7/10, "a transaction already pending holds its children, which needs the whole list; none pending reads in place (%d against %d bytes)", inPlace, held)
 }
 
-// A build whose context is already cancelled leaves the open subtree untouched and retires what it
-// allocated; after a partial build the caller restores its previous subtrees.
-func TestStreamBuildSubtrees_ACancelledBuildLeavesTheOpenSubtreeAndRetiresWhatItBuilt(t *testing.T) {
+// A failed build installs none of the subtrees it allocated and retires them all. A build whose
+// context is already cancelled leaves the open subtree untouched; after a chunk fails mid-build the
+// open subtree holds part of the list, which the caller's restore puts back.
+func TestStreamBuildSubtrees_AFailedBuildRetiresWhatItBuilt(t *testing.T) {
 	const size = 64
 
-	stp, cleanup := newAddNodesBenchProcessor(t, size, WithMmapDir(t.TempDir()))
-	defer cleanup()
+	tests := []struct {
+		name string
+		// setup returns the build's context
+		setup         func(t *testing.T, stp *SubtreeProcessor) context.Context
+		openIsTouched bool
+	}{
+		{
+			name: "cancelled before the build",
+			setup: func(*testing.T, *SubtreeProcessor) context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
 
-	open := stp.currentSubtree.Load()
-	openNodes := len(open.Nodes)
+				return ctx
+			},
+		},
+		{
+			// an open subtree with room for less than the build gives it fails its chunk once full,
+			// after other chunks were built
+			name: "a chunk fails mid-build",
+			setup: func(t *testing.T, stp *SubtreeProcessor) context.Context {
+				small, err := stp.newSubtree(size / 2)
+				require.NoError(t, err)
+				require.NoError(t, small.AddCoinbaseNode())
+				stp.retireSubtrees(stp.currentSubtree.Load())
+				stp.currentSubtree.Store(small)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+				return context.Background()
+			},
+			openIsTouched: true,
+		},
+	}
 
-	err := stp.streamBuildSubtrees(ctx, splitRuns(batchTestNodes(0, 4*size), size), size)
-	require.Error(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp, cleanup := newAddNodesBenchProcessor(t, size, WithMmapDir(t.TempDir()))
+			defer cleanup()
 
-	require.Empty(t, stp.chainedSubtrees)
-	require.Same(t, open, stp.currentSubtree.Load())
-	require.Len(t, open.Nodes, openNodes, "the open subtree is untouched when the build never started")
-	require.NotEmpty(t, stp.retiredSubtrees, "the subtrees it allocated are retired, to be closed")
+			ctx := tt.setup(t, stp)
+
+			open := stp.currentSubtree.Load()
+			openNodes := len(open.Nodes)
+			retiredBefore := len(stp.retiredSubtrees)
+
+			// the open subtree takes 63 nodes, then three full subtrees and one with a single node
+			err := stp.streamBuildSubtrees(ctx, splitRuns(batchTestNodes(0, 4*size), size), size)
+			require.Error(t, err)
+
+			require.Empty(t, stp.chainedSubtrees)
+			require.Same(t, open, stp.currentSubtree.Load())
+			require.Len(t, stp.retiredSubtrees, retiredBefore+4, "every subtree it allocated is retired, to be closed")
+
+			if tt.openIsTouched {
+				require.Greater(t, len(open.Nodes), openNodes, "the open subtree took part of the list before the failure")
+			} else {
+				require.Len(t, open.Nodes, openNodes, "the open subtree is untouched when the build never started")
+			}
+		})
+	}
 }
 
 // moveBackBuildBeforePR9 is moveBackBlockBulkBuild as it was before issue 2269 (PR 9), for a lost block
