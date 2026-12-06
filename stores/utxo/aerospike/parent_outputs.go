@@ -19,8 +19,9 @@ import (
 // once, fetching only the outputs, external and blockHeights bins and, with lane
 // positions on, the parent's lanePos and isCoinbase bins in that same read, the
 // second for the lanes shadow only. External parents are read through
-// externalParentOutputs, which re-hashes the blob against its key and caches
-// the outputs.
+// externalParentOutputs: a full-transaction blob is re-hashed against its key,
+// an outputs-only blob is checked against the txid it declares, and a result
+// with at least two live outputs is cached when the cache is configured.
 //
 // An index past the end of the parent's output list is NoSuchIndex, and so is a
 // nil entry inside it: an output the seeder left out when it rebuilt the parent

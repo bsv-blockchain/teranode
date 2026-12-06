@@ -36,7 +36,10 @@ func newExternalOutputsStore(t testing.TB) *Store {
 	tSettings := &settings.Settings{}
 	tSettings.ChainCfgParams = &chainParams
 
-	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: memory.New()}
+	mem := memory.New()
+	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
+
+	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: mem}
 }
 
 // fanOutParent is a parent with outputs P2PKH-like outputs, each script and value distinct.
@@ -202,6 +205,16 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 			require.False(t, errors.Is(err, errors.ErrTxInvalid), "must never be a consensus violation")
 		})
 	}
+}
+
+// An extended blob carries each input's previous script, so an output can start past 4 GiB
+// in a valid transaction; its slot must keep the whole offset.
+func TestKeptSlot_KeepsOffsetsPastFourGiB(t *testing.T) {
+	const start = 1<<32 + 7
+
+	slot := keptSlot(1000, []byte{0x51}, start, postGenesisHeight, 10000)
+	require.Equal(t, uint64(start), slot.start)
+	require.Equal(t, uint64(1), slot.length)
 }
 
 // TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs pins the mainnet-aero stall: one
