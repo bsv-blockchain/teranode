@@ -12,8 +12,8 @@ import (
 )
 
 // The lanes membership check, at utxostore_laneMigration shadow (lanes Phase 2). Today's mined
-// write reaches every member of a block, so at shadow it also returns each member's own lane
-// position (utxo.MinedLanePositions), and once the block's rows are in, block validation compares
+// write reaches every member of a block but those the lane bitmaps files list as stored without a
+// record, so at shadow it also returns each member's own lane position (utxo.MinedLanePositions), and once the block's rows are in, block validation compares
 // the two lane by lane. A member whose position no row covers is an under-claim: the restart would
 // put it in our next block again. A row position no member returned is an over-claim: the pruner
 // could delete a parent too early. Each is counted and logged at error level, naming the block,
