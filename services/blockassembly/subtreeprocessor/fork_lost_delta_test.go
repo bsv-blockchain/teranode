@@ -346,30 +346,6 @@ func TestForkLostDelta_LetGoWithTheSlot(t *testing.T) {
 	require.Error(t, stale.lost.ctx.Err())
 }
 
-// The probe's room is gated: a set that fits but a probe that does not leaves the competitor prepared
-// without one.
-func TestForkLostDelta_NotProbedWhenTheMemoryGateFails(t *testing.T) {
-	f := newForkFixture(t)
-	f.serveTip(f.child(t, model.GenesisBlockHeader.Hash()))
-
-	const txCount = 8
-
-	setNeed := 2*txCount*fastPathSetBytesPerHash + f.stp.TxCount()*fastPathBytesPerPending
-
-	old := reorgMemoryStats
-	reorgMemoryStats = func() (uint64, int64) { return 0, int64(setNeed/3*4 + 8) }
-
-	defer func() { reorgMemoryStats = old }()
-
-	f.stp.PrepareBlock(f.block)
-
-	competitor := waitForkDone(t, f.stp, 1)[0]
-	require.NoError(t, competitor.err)
-	waitLostDelta(t, competitor.lost)
-	require.False(t, competitor.lost.ready())
-	require.Nil(t, competitor.lostDelta(f.block, competitor.txMap, 2))
-}
-
 // The gate charges append capacity, both copies of D2 and the competitor's set while the probe
 // runs, not only the exact-sized D1 copies or the kept result. The gate's rounding leaves 4 to 6
 // bytes of slack, so the boundary rows sit 7 bytes under and exactly at the full charge.
@@ -412,11 +388,12 @@ func TestReorgScenario_ForkLostDeltaMemoryGateChargesThePeakOfTheDelta(t *testin
 
 			require.False(t, competitor.lost.ready())
 			require.ErrorContains(t, competitor.lost.err, "not enough memory")
+			require.Nil(t, competitor.lostDelta(f.block, competitor.txMap, 2), "the competitor stays prepared, with no delta for the reorg")
 		})
 	}
 }
 
-// debugLogger records Debugf lines; everything else is dropped as by TestLogger.
+// debugLogger records Debugf and Warnf lines; everything else is dropped as by TestLogger.
 type debugLogger struct {
 	ulogger.TestLogger
 
@@ -429,6 +406,10 @@ func (l *debugLogger) Debugf(format string, args ...interface{}) {
 	defer l.mu.Unlock()
 
 	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *debugLogger) Warnf(format string, args ...interface{}) {
+	l.Debugf(format, args...)
 }
 
 func (l *debugLogger) recorded() []string {
@@ -495,6 +476,19 @@ func TestReorgScenario_ForkLostDeltaRefusesWhenTheUnionMissesAHash(t *testing.T)
 	mask, ok = markFirstSet(cancelled, firstSet, firstSet, 2)
 	require.False(t, ok)
 	require.Nil(t, mask)
+
+	// the child's build logs the broken invariant, and not a cancellation, and keeps no mask
+	logger := &debugLogger{}
+	stp.logger = logger
+	child := &forkPrepared{blocks: []chainhash.Hash{*first.Hash(), *second.Hash()}, txMap: secondOnly}
+
+	stp.markFirstWinner(cancelled, child, firstSet)
+	require.Empty(t, logger.recorded(), "a cancelled build is not a broken invariant")
+
+	stp.markFirstWinner(ctx, child, firstSet)
+	require.Nil(t, child.firstMask)
+	require.Len(t, logger.recorded(), 1)
+	require.Contains(t, logger.recorded()[0], "lacks a hash of the competitor's set")
 
 	pre, err := stp.computeReorgDelta(ctx, []*model.Block{lost}, firstSet, 2)
 	require.NoError(t, err)

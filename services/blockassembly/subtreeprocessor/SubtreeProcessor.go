@@ -443,7 +443,10 @@ type SubtreeProcessor struct {
 	preparedFork []*forkPrepared
 	// forkBinding has an entry for each block hash with a bind of another subtree list running: the
 	// candidate to bind next, or nil. Guarded by preparedMu.
-	forkBinding map[chainhash.Hash]*model.Block
+	forkBinding map[chainhash.Hash]*forkHint
+	// forkGen counts the competitors that started in the slot, so a bind that ends after another
+	// competitor replaced it does not take it back. Guarded by preparedMu.
+	forkGen uint64
 
 	// retiredFork holds discarded sets until a later GC sample includes their allocation.
 	retiredFork []*retiredForkSet

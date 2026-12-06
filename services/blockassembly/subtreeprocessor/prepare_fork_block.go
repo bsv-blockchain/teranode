@@ -140,12 +140,19 @@ func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle u
 // list is bound to its header first, off the hint's path, and replaces the prepared one only if it
 // binds: the header, not the order of the hints, says which list is the block's.
 func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
-	stp.startForkBlock(block, false)
+	stp.startForkBlock(block, false, 0)
+}
+
+// forkHint is a hint whose subtree list waits to be bound, with the slot's generation when it was heard.
+type forkHint struct {
+	block *model.Block
+	gen   uint64
 }
 
 // startForkBlock is prepareForkBlock; bound is true when the block's list is known to be the one its
-// header commits to.
-func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
+// header commits to. A bound hint is dropped when a competitor started in the slot after it was heard,
+// at generation gen: the newer hint wins.
+func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool, gen uint64) {
 	tip := stp.currentBlockHeader.Load()
 	if tip == nil {
 		return
@@ -164,15 +171,20 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 	stp.preparedMu.Lock()
 	stp.dropStaleForkLocked(tipHash)
 
+	if bound && gen != stp.forkGen {
+		stp.preparedMu.Unlock()
+		return
+	}
+
 	if stp.replaceForkWithOtherListLocked(hash, subtrees, bound) {
 		// one bind runs for a hash at a time, and the last list heard is the next to be bound: a flood
 		// of hints for one hash costs neither goroutines nor store reads
 		if stp.forkBinding == nil {
-			stp.forkBinding = make(map[chainhash.Hash]*model.Block)
+			stp.forkBinding = make(map[chainhash.Hash]*forkHint)
 		}
 
 		_, running := stp.forkBinding[hash]
-		stp.forkBinding[hash] = block
+		stp.forkBinding[hash] = &forkHint{block: block, gen: stp.forkGen}
 		stp.preparedMu.Unlock()
 
 		if !running {
@@ -234,6 +246,7 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool) {
 		}
 
 		stp.preparedFork = nil
+		stp.forkGen++
 	}
 
 	var ctx context.Context
@@ -315,8 +328,8 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 	for {
 		stp.preparedMu.Lock()
 
-		block := stp.forkBinding[hash]
-		if block == nil {
+		hint := stp.forkBinding[hash]
+		if hint == nil {
 			delete(stp.forkBinding, hash)
 			stp.preparedMu.Unlock()
 
@@ -326,12 +339,12 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 		stp.forkBinding[hash] = nil
 		stp.preparedMu.Unlock()
 
-		if _, _, err := stp.bindPreparedBlock(context.Background(), block, true); err != nil {
-			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", block.String(), err)
+		if _, _, err := stp.bindPreparedBlock(context.Background(), hint.block, true); err != nil {
+			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", hint.block.String(), err)
 			continue
 		}
 
-		stp.startForkBlock(block, true)
+		stp.startForkBlock(hint.block, true, hint.gen)
 	}
 }
 
@@ -454,12 +467,21 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		return err
 	}
 
-	e.firstMask, _ = markFirstSet(ctx, first, e.txMap, forkPrepareWorkers())
-	if err := ctx.Err(); err != nil {
-		return err
+	stp.markFirstWinner(ctx, e, first)
+
+	return ctx.Err()
+}
+
+// markFirstWinner keeps in e the mask of first's hashes in e's set. A hash of first that e's set lacks
+// cannot happen, as both are built from the same blocks: it is logged, and the reorg reads the lost
+// block again, without a mask.
+func (stp *SubtreeProcessor) markFirstWinner(ctx context.Context, e *forkPrepared, first *SortedHashSet) {
+	mask, ok := markFirstSet(ctx, first, e.txMap, forkPrepareWorkers())
+	if !ok && ctx.Err() == nil {
+		stp.logger.Warnf("[PrepareBlock][%s] the set over the competitor and its child lacks a hash of the competitor's set: keeping no first-winner mask", e.blocks[len(e.blocks)-1].String())
 	}
 
-	return nil
+	e.firstMask = mask
 }
 
 // buildForkTxMap builds the set of every subtree of e's blocks, bounded to a quarter of the cores,
