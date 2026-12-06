@@ -523,7 +523,12 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
-			again, keptSpends, resolveErr := inTheWay.resolve(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, options.CreateOnly, spends, err)
+			existingHash := options.TxID
+			if existingHash == nil {
+				existingHash = tx.TxIDChainHash()
+			}
+
+			again, keptSpends, resolveErr := inTheWay.resolve(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, existingHash, blockHeight, options.IgnoreFlags, blockContext, options.CreateOnly, spends, err)
 			if again {
 				positionClean = positionClean && proven
 
@@ -731,8 +736,7 @@ const (
 // returns existsErr. In block context it first finishes a rollback that its owner left open
 // (FinishRollBackCreating), which leaves a hold it then clears, so a block does not wait for the
 // pruner sweep with the create-first order on or off.
-func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext, createOnly bool, spends []*Spend, existsErr error) (bool, []*Spend, error) {
-	hash := tx.TxIDChainHash()
+func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext, createOnly bool, spends []*Spend, existsErr error) (bool, []*Spend, error) {
 
 	// The read runs under a context of its own: a caller whose context ended during the round
 	// would otherwise get no answer, and the record may be a hold, which a duplicate is not.

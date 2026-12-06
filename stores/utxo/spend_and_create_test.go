@@ -20,11 +20,12 @@ import (
 )
 
 type fakeSequentialStore struct {
-	spends      []*Spend
-	spendErr    error
-	createMeta  *meta.Data
-	createErr   error
-	finalizeErr error
+	spends          []*Spend
+	spendErr        error
+	lastGetMetaHash *chainhash.Hash
+	createMeta      *meta.Data
+	createErr       error
+	finalizeErr     error
 	// finalizeErrs is popped once per FinalizeTransaction call; finalizeErr applies when exhausted.
 	finalizeErrs []error
 	deleteErr    error
@@ -417,8 +418,9 @@ func (f *fakeSequentialStore) BeginCreateFirstRollback(_ context.Context, _ *cha
 	return !f.beginDeclined, nil
 }
 
-func (f *fakeSequentialStore) GetMeta(_ context.Context, _ *chainhash.Hash, data *meta.Data) error {
+func (f *fakeSequentialStore) GetMeta(_ context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	f.callSeq = append(f.callSeq, "getmeta")
+	f.lastGetMetaHash = hash
 
 	if len(f.getMetaErrs) > 0 {
 		err := f.getMetaErrs[0]
@@ -1444,6 +1446,20 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.Nil(t, spends)
 		require.Equal(t, []string{"create", "getmeta"}, f.callSeq, "no clear, no unspend: a create-only call made no spend, and outside a block it finishes no rollback")
+	})
+
+	t.Run("a create-only call over an existing record reads it by the supplied txid, and never rehashes a transaction with empty output slots", func(t *testing.T) {
+		rebuilt := &bt.Tx{Outputs: []*bt.Output{nil}}
+		suppliedID := chainhash.HashH([]byte("supplied txid"))
+
+		f := &fakeSequentialStore{createErr: errors.NewTxExistsError("exists"), existing: meta.Data{}}
+
+		require.NotPanics(t, func() {
+			_, _, err := SequentialSpendAndCreate(ctx, logger, f, rebuilt, 100, false, WithCreateOnly(), WithTXID(&suppliedID))
+			require.ErrorIs(t, err, errors.ErrTxExists)
+		})
+		require.NotNil(t, f.lastGetMetaHash)
+		require.Equal(t, suppliedID, *f.lastGetMetaHash)
 	})
 
 	t.Run("a create-only call in block context finishes a rollback that its owner left open, and creates again", func(t *testing.T) {
