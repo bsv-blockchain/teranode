@@ -2867,7 +2867,8 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecor
 
 	// Under strict lane input only the lane encoding goes out. The entry is not sent, so a
 	// consumer that needs this transaction reads it from the store, which must answer with its
-	// position. A caller that read no parent positions (subtree validation's block-list path) or
+	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend on
+	// the SQL store, whose spends answer none) or
 	// created no record (SkipUtxoCreation) cannot send
 	// one by design: that entry is skipped and counted, with no payload and no error. Any other
 	// refusal, such as a created record with no own position or parent positions that do not

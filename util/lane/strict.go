@@ -18,8 +18,8 @@ import (
 const (
 	// StrictTxMetaReceived: a txmeta entry a consumer received from Kafka.
 	StrictTxMetaReceived = "txmeta_received"
-	// StrictTxMetaSent: a txmeta entry the validator, or subtree validation's batched path, would
-	// have published.
+	// StrictTxMetaSent: a txmeta entry the validator would have published, for itself or for
+	// subtree validation's batched path.
 	StrictTxMetaSent = "txmeta_sent"
 	// StrictCacheAdmit: a value offered to the txmeta cache.
 	StrictCacheAdmit = "cache_admit"
@@ -42,8 +42,8 @@ const (
 	StrictReasonOwnMissing = "own_missing"
 	// StrictReasonParentMissing: a parent without a valid lane position.
 	StrictReasonParentMissing = "parent_missing"
-	// StrictReasonParentsNotRead: a txmeta entry whose sender read no parent positions, as
-	// subtree validation's block-list path does not.
+	// StrictReasonParentsNotRead: a txmeta entry whose sender read no parent positions, as a
+	// below-checkpoint outpoint-only spend on the SQL store does not.
 	StrictReasonParentsNotRead = "parents_not_read"
 )
 
@@ -118,7 +118,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read). The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (subtree validation's block-list path) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored. At store_read, parent_missing also counts a spend the utxoset or Aerospike store refused for a parent without a lane position",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read). The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend on the SQL store, whose spends answer no parent positions) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored. At store_read, parent_missing also counts a spend the utxoset or Aerospike store refused for a parent without a lane position",
 		}, []string{"service", "boundary", "reason"})
 	})
 
