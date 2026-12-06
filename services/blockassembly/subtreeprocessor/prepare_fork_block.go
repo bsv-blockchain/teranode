@@ -309,7 +309,10 @@ func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash,
 
 	for _, e := range stp.preparedFork {
 		if slices.Contains(other, e) {
+			// built or still building, its set stays allocated until a GC after its build ends
 			e.cancel()
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+
 			continue
 		}
 

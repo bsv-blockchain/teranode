@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -756,6 +757,34 @@ func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
 		return len(e) == 1 && sameSubtrees(e[0].subtrees[0], f.block.Subtrees)
 	}, 10*time.Second, 5*time.Millisecond)
 	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
+}
+
+// A bound hint lets go of the slot's entries for its block with another list, built or still
+// building, and keeps them charged until their builds end and a GC has run.
+func TestPrepareForkBlock_ABoundHintRetiresTheEntriesItReplaces(t *testing.T) {
+	for _, built := range []bool{true, false} {
+		t.Run(fmt.Sprintf("built %v", built), func(t *testing.T) {
+			stp := &SubtreeProcessor{}
+			hash := chainhash.HashH([]byte("block"))
+			cancelled := false
+			e := &forkPrepared{blocks: []chainhash.Hash{hash}, subtrees: [][]chainhash.Hash{{chainhash.HashH([]byte("listed"))}}, done: make(chan struct{}), cancel: func() { cancelled = true }}
+			e.charge = &forkCharge{done: e.done}
+
+			if built {
+				close(e.done)
+			}
+
+			stp.preparedFork = []*forkPrepared{e}
+
+			stp.preparedMu.Lock()
+			stp.replaceForkWithOtherListLocked(hash, []chainhash.Hash{chainhash.HashH([]byte("other"))}, true)
+			stp.preparedMu.Unlock()
+
+			require.True(t, cancelled)
+			require.Empty(t, stp.preparedFork)
+			require.True(t, slices.ContainsFunc(stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == e.charge }), "the replaced entry stays charged")
+		})
+	}
 }
 
 // A bind that ends after another competitor replaced the slot does not take the slot back: the newer
