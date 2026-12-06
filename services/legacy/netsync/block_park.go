@@ -51,7 +51,7 @@ const (
 	// doubling. The block is kept, and without a wait the drain dispatched it
 	// again on the very next turn: the whole block's validation, back to back,
 	// against a store that refuses every write. A fault that is over in seconds
-	// costs one wait; a long outage costs one attempt every two minutes.
+	// costs one wait; a long outage costs about one attempt every two minutes.
 	storeFaultRetryFirst = 30 * time.Second
 	storeFaultRetryMax   = 2 * time.Minute
 
@@ -59,6 +59,8 @@ const (
 	// spends an RPC asking whether its parent is in the chain after all. A
 	// missing parent is not the only thing that surfaces as ErrBlockNotFound,
 	// and restart-recovered blocks never see a commit event for their parent.
+	// A block kept after a store fault does not wait for it: the sweep looks at
+	// it once its store-fault backoff has passed.
 	parkStuckThreshold = 2 * time.Minute
 
 	// parkAbandonAfter is how long a parked block may wait with its parent
