@@ -46,12 +46,12 @@ func streamBuilderWithParentAndChild(t *testing.T) (b *blockStreamBuilder, paren
 }
 
 // streamBuilderForBounds returns a builder whose remembered-outputs window is
-// set to limit, small enough to exercise eviction within a short loop. The
-// window cannot be handed in through newBlockStreamBuilder's own parameters —
-// it is not part of that constructor's contract — so the test reaches past it
-// and sets the unexported field directly, which is available to it because
-// this file is in the same package.
-func streamBuilderForBounds(t *testing.T, limit int) *blockStreamBuilder {
+// set to limit transactions and outputLimit outputs, small enough to exercise
+// eviction within a short loop. The window cannot be handed in through
+// newBlockStreamBuilder's own parameters — it is not part of that constructor's
+// contract — so the test reaches past it and sets the unexported fields
+// directly, which is available to it because this file is in the same package.
+func streamBuilderForBounds(t *testing.T, limit, outputLimit int) *blockStreamBuilder {
 	t.Helper()
 
 	const txCount = 64
@@ -61,6 +61,7 @@ func streamBuilderForBounds(t *testing.T, limit int) *blockStreamBuilder {
 	require.NoError(t, err)
 
 	b.recentLimit = limit
+	b.recentOutputLimit = outputLimit
 
 	return b
 }
@@ -150,15 +151,47 @@ func TestStreamBuilder_DoesNotExtendFromItself(t *testing.T) {
 
 // TestStreamBuilder_BoundsWhatItRemembers is the memory guard. Remembering every
 // output of every transaction is the thing streaming exists to avoid: at target
-// scale that is the whole block's output data back in the heap.
+// scale that is the whole block's output data back in the heap. The window is
+// bounded in outputs as well as transactions, because 4,096 fan-out transactions
+// of 180,000 outputs each held 4.5 GB on mainnet-aero.
 func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
-	b := streamBuilderForBounds(t, 4)
-
-	for i := 0; i < 50; i++ {
-		tx := simpleFundingTx(t, uint64(1000+i))
-		require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
+	tests := []struct {
+		name            string
+		limit           int
+		outputLimit     int
+		outputsPerTx    int
+		wantMaxTxs      int
+		wantMaxOutputs  int
+		wantRememberAny bool
+	}{
+		{"by transactions", 4, 1000, 1, 4, 4, true},
+		{"by outputs", 100, 25, 10, 2, 25, true},
+		{"a transaction over the output bound is not remembered", 100, 25, 30, 0, 0, false},
 	}
 
-	require.LessOrEqual(t, len(b.recentOutputs), 4,
-		"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := streamBuilderForBounds(t, tt.limit, tt.outputLimit)
+
+			for i := 0; i < 50; i++ {
+				tx := simpleFundingTx(t, uint64(1000+i))
+				for extra := 1; extra < tt.outputsPerTx; extra++ {
+					require.NoError(t, tx.PayToAddress("1BitcoinEaterAddressDontSendf59kuE", uint64(extra)))
+				}
+
+				require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
+			}
+
+			remembered := 0
+			for _, outputs := range b.recentOutputs {
+				remembered += len(outputs)
+			}
+
+			require.LessOrEqual(t, len(b.recentOutputs), tt.wantMaxTxs,
+				"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
+			require.LessOrEqual(t, remembered, tt.wantMaxOutputs, "the outputs remembered must be bounded too")
+			require.Equal(t, remembered, b.recentOutputCount, "the running count must match what is held")
+			require.Equal(t, tt.wantRememberAny, remembered > 0)
+		})
+	}
 }
