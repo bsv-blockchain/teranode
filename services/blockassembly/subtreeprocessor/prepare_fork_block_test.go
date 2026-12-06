@@ -275,8 +275,18 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok, _ = f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
-	require.False(t, ok)
+	took := make(chan bool, 1)
+	go func() {
+		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+		took <- ok
+	}()
+
+	select {
+	case ok = <-took:
+		require.False(t, ok)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the reorg waits for the unmatched build to end, so it must have been cancelled")
+	}
 
 	select {
 	case <-entries[0].done:

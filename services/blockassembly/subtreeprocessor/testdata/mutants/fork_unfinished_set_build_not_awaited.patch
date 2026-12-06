@@ -1,19 +1,14 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 6e55d3c2b..6956a9189 100644
+index 639161200..3357d4dcd 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -345,13 +345,13 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
- 	case <-taken.done:
- 	default:
- 		// Still being built: the reorg builds its own on all cores. The build is cancelled and waited
- 		// for, for as long as the work the cancel does not stop takes (see above). Its partial set may
- 		// remain allocated until GC, so the reorg gate charges the full set as a bound.
- 		taken.cancel()
--		<-taken.done
-+		_ = taken // mutant: the build is not waited for
- 
- 		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash
+@@ -439,7 +439,8 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
  	}
  
- 	if taken.err != nil || stp.forkStale(taken) {
- 		return nil, nil, false, unmatched + taken.txCount*fastPathSetBytesPerHash
+ 	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
+-	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle)
++	retiredBytes := uint64(0) // mutant: the cancelled builds are neither waited for nor charged
++	_ = gcCycle
+ 
+ 	if !usable {
+ 		return nil, nil, false, retiredBytes
