@@ -2,6 +2,7 @@ package netsync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -109,6 +110,15 @@ func TestApplyParkDisposition_CountsByName(t *testing.T) {
 	require.Equal(t, 1, h.sm.blockPark.Len(), "the child must be kept after a store fault")
 	require.Equal(t, committedBefore+1, testutil.ToFloat64(committed), "the parent's commit is one committed disposition")
 	require.Equal(t, retryBefore+1, testutil.ToFloat64(retryLater), "the child's store fault is one retry-later disposition")
+
+	// Inside its store-fault backoff the drain passes the child over.
+	h.sm.drainParkedDescendants(parent)
+	require.Equal(t, 1, h.sm.blockPark.Len(), "the child waits out its store-fault backoff")
+	require.Equal(t, committedBefore+1, testutil.ToFloat64(committed))
+
+	h.sm.blockPark.mu.Lock()
+	h.sm.blockPark.entries[child].storeFaultAt = time.Now().Add(-storeFaultRetryFirst)
+	h.sm.blockPark.mu.Unlock()
 
 	h.sm.drainParkedDescendants(parent)
 
