@@ -535,6 +535,15 @@ func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool
 			prometheusSvp2pBridgeOrphans.Dec()
 			prometheusSvp2pBridgeOrphanTime.Observe(float64(time.Since(entry.addedAt).Microseconds()) / 1_000_000)
 
+			// A transaction the validator reports already mined was in the
+			// block just accepted: peers must not be told about it as new.
+			// It still leaves the pool and its children are still tried.
+			if len(txMeta.BlockIDs) > 0 {
+				queue = append(queue, hash)
+
+				continue
+			}
+
 			released = append(released, ReleasedOrphan{
 				TxHash: hash,
 				Fee:    txMeta.Fee,

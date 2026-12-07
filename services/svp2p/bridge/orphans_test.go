@@ -426,6 +426,52 @@ func TestOrphanPool_ReleaseAfterBlockPromotesChildrenOfABlockTransaction(t *test
 	require.Equal(t, 0, sm.orphanPool.m.Len(), "promoted orphans leave the pool")
 }
 
+func TestOrphanPool_ReleaseAfterBlockDoesNotAnnounceOrphansMinedInTheBlock(t *testing.T) {
+	tSettings := newOrphanTestSettings(time.Hour, 100)
+
+	parent := makeIngestTestTx(t, "mined-parent")
+	parentHash := *parent.TxIDChainHash()
+
+	minedChild := makeChildOrphanTx(t, parentHash, "mined-child")
+	minedChildHash := *minedChild.TxIDChainHash()
+
+	grandchild := makeChildOrphanTx(t, minedChildHash, "mined-grandchild")
+	grandchildHash := *grandchild.TxIDChainHash()
+
+	var blockAccepted atomic.Bool
+
+	rv := newRecordingValidator(func(chainhash.Hash) (*meta.Data, error) { return nil, nil })
+	rv.MockValidator.ValidateFunc = func(_ context.Context, tx *bt.Tx) (*meta.Data, error) {
+		hash := *tx.TxIDChainHash()
+
+		if !blockAccepted.Load() {
+			return nil, errors.ErrTxMissingParent
+		}
+
+		if hash == minedChildHash {
+			return &meta.Data{Fee: 100, SizeInBytes: 200, BlockIDs: []uint32{7}}, nil
+		}
+
+		return &meta.Data{Fee: 100, SizeInBytes: 200}, nil
+	}
+
+	sm := newOrphanTestBridge(t, rv.MockValidator, tSettings)
+
+	for _, tx := range []*bt.Tx{minedChild, grandchild} {
+		result, err := sm.IngestTx(t.Context(), tx.Bytes(), "peer1:8333")
+		require.NoError(t, err)
+		require.True(t, result.Orphan)
+	}
+
+	blockAccepted.Store(true)
+
+	released := sm.orphanPool.releaseAfterBlock(t.Context())
+
+	require.Len(t, released, 1, "an orphan the block already mined is not announced as a new transaction")
+	require.Equal(t, grandchildHash, released[0].TxHash, "its unmined child is still promoted")
+	require.Equal(t, 0, sm.orphanPool.m.Len(), "the mined orphan leaves the pool too")
+}
+
 // TestOrphanPool_ReleaseValidatesMultiParentOrphanExactlyOnce is fix round
 // 1, Issue I2: an orphan with two resident parents, both promoted in the
 // same walk, must be validated and released exactly once — legacy's own
