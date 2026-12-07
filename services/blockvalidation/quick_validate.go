@@ -2709,10 +2709,24 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 
 	// A record found already written means an earlier attempt or another route wrote this batch.
 	// Full validation also writes the unspendable transactions this list skips, so those that have
-	// a record are restamped too.
+	// a record are restamped too. With none found, the unspendable transactions are not looked up,
+	// and those count as stored without a record.
+	found := make(map[*bt.Tx]struct{})
+
 	if existingCount > 0 && len(unspendableTxs) > 0 {
-		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, collectExisting); err != nil {
+		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, func(tx *bt.Tx, subtreeIdx int) {
+			found[tx] = struct{}{}
+			collectExisting(tx, subtreeIdx)
+		}); err != nil {
 			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to look up the records of %d unspendable txs", block.Hash().String(), len(unspendableTxs), err)
+		}
+	}
+
+	unspendableWithoutRecord := make(map[int][]uint64)
+
+	for i, tx := range unspendableTxs {
+		if _, ok := found[tx]; !ok {
+			unspendableWithoutRecord[unspendableIdx[i]] = append(unspendableWithoutRecord[unspendableIdx[i]], unspendableNode[i])
 		}
 	}
 
@@ -2736,7 +2750,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		}
 	}
 
-	u.readBatchLanePositions(ctx, existingTxHashes, unspendableTxs, unspendableIdx, unspendableNode)
+	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
 
 	return nil
 }
@@ -2836,34 +2850,55 @@ func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []
 }
 
 // readBatchLanePositions reads back, at shadow, the lane positions of a batch's records that the
-// store did not create on this attempt, under one deadline (quickLaneReadTimeout). The position
-// the store took for an existing transaction was burned, so its record's own is read; a
-// transaction skipped as unspendable has a record only if it was stored before
-// (readSkippedLanePositions); skippedNode[i] is skippedTxs[i]'s node index in its subtree.
-func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, skippedTxs []*bt.Tx, skippedIdx []int, skippedNode []uint64) {
+// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and records
+// withoutRecord, the node indexes by subtree of the transactions skipped as unspendable that the
+// batch found no record for, as stored without a record. The position the store took for an
+// existing transaction was burned, so its record's own is read. existing holds the unspendable
+// transactions the batch found a record for (collectWrittenUnspendables), so their positions are
+// read with the rest. The others are not read: the batch looks an unspendable transaction up only
+// when it found records already written, as the restamp with the block's ID does, so the rows
+// leave out exactly the records that restamp leaves out.
+func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, withoutRecord map[int][]uint64) {
 	lanes := quickLanePositionsFrom(ctx)
-	if lanes == nil || (len(existing) == 0 && len(skippedTxs) == 0) {
+	if lanes == nil {
+		return
+	}
+
+	var n int
+
+	for subtreeIdx, nodes := range withoutRecord {
+		lanes.addNoRecord(subtreeIdx, nodes...)
+		n += len(nodes)
+	}
+
+	countQuickLaneRecords(quickLaneWithoutRecord, n)
+
+	if len(existing) == 0 {
 		return
 	}
 
 	laneCtx, cancel := context.WithTimeout(ctx, quickLaneReadTimeout)
 	defer cancel()
 
-	skipped := make(map[int][]*chainhash.Hash)
-	skippedNodes := make(map[int][]uint64)
-
-	for i, tx := range skippedTxs {
-		skipped[skippedIdx[i]] = append(skipped[skippedIdx[i]], tx.TxIDChainHash())
-		skippedNodes[skippedIdx[i]] = append(skippedNodes[skippedIdx[i]], skippedNode[i])
-	}
-
-	for subtreeIdx, hashes := range skipped {
-		u.readSkippedLanePositions(laneCtx, lanes, subtreeIdx, hashes, skippedNodes[subtreeIdx])
-	}
-
 	for subtreeIdx, hashes := range existing {
 		u.readExistingLanePositions(laneCtx, lanes, subtreeIdx, hashes)
 	}
+}
+
+// Outcomes of prometheusBlockValidationQuickLaneRecords.
+const (
+	quickLaneReadBack      = "read_back"
+	quickLaneWithoutRecord = "without_record"
+)
+
+// countQuickLaneRecords adds n records to outcome's count.
+func countQuickLaneRecords(outcome string, n int) {
+	if n <= 0 {
+		return
+	}
+
+	initPrometheusMetrics()
+	prometheusBlockValidationQuickLaneRecords.WithLabelValues(outcome).Add(float64(n))
 }
 
 // txApply is one transaction applyTxsWithRetry has to apply.
