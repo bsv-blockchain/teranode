@@ -1291,7 +1291,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 	// Block validation relies on catchup aborting here for the invalid block's descendants.
 	for i := commonAncestorIndex; i < len(storedMetas); i++ {
 		if storedMetas[i].Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), peerHeaders[i].Hash().String(), storedMetas[i].Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, peerHeaders[i], storedMetas[i].Height, commonAncestorHash)
 		}
 	}
 
@@ -1350,11 +1350,27 @@ func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *Catc
 		}
 
 		if meta.Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), header.Hash().String(), meta.Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, header, meta.Height, commonAncestorHash)
 		}
 	}
 
 	return nil
+}
+
+// invalidStoredHeaderError is the abort for an offered header this node stores as invalid. When that
+// header is a strict ancestor of the announced block, the announced block is invalid only because
+// this node condemned an ancestor, which an honest peer on that chain keeps building on, so the
+// error is marked inherited and the peer is not reported malicious for it. When the invalid header
+// is the announced block itself, the peer is serving a block this node already rejected, and the
+// error stays unmarked.
+func invalidStoredHeaderError(catchupCtx *CatchupContext, header *model.BlockHeader, height uint32, commonAncestorHash *chainhash.Hash) error {
+	err := errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), header.Hash().String(), height, commonAncestorHash.String())
+
+	if header.Hash().IsEqual(catchupCtx.blockUpTo.Hash()) {
+		return err
+	}
+
+	return markInheritedInvalid(err)
 }
 
 // lastOnCurrentChain returns the index of the last header in the stored prefix of peerHeaders

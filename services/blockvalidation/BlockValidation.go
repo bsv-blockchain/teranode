@@ -2851,8 +2851,10 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		//     without a new row.
 		//   - So each such descendant announcement costs one catch-up header round instead of one
 		//     parent-row lookup, and only for chains built on a block this node already condemned.
-		//     The verdict is marked inherited (markInheritedInvalid), so the catch-up consensus
-		//     failure path does not report the announcing peer malicious for it.
+		//     The verdict is marked inherited (markInheritedInvalid), both here and where the
+		//     catch-up header walk aborts on a stored invalid strict ancestor (invalidStoredHeaderError),
+		//     so the catch-up consensus failure path does not report the announcing peer malicious
+		//     for it.
 		//   - Once the parent is reconsidered, the child returns through normal sync; it is not
 		//     available from the local store for an operator reconsider.
 		if u.checkParentInvalid(parentMeta) {

@@ -627,6 +627,7 @@ func TestCatchup_InvalidStoredSideBlockAfterAncestorIsRejected(t *testing.T) {
 
 	require.Error(t, run.err)
 	require.True(t, errors.Is(run.err, errors.ErrBlockInvalid), "an offer through a stored invalid block must be rejected as invalid: %v", run.err)
+	require.True(t, isInheritedInvalidError(run.err), "the invalid block is a strict ancestor of the announced block, so the verdict is inherited: %v", run.err)
 	require.Contains(t, run.err.Error(), run.offered[0].Hash().String(), "the error must name s6, the first invalid offered block")
 	requireSideBranchOfferUntouched(t, run)
 }
@@ -650,6 +651,7 @@ func TestCatchup_InvalidStoredBlockAboveTipIsRejected(t *testing.T) {
 
 	require.Error(t, run.err)
 	require.True(t, errors.Is(run.err, errors.ErrBlockInvalid), "an offer through a stored invalid block must be rejected as invalid: %v", run.err)
+	require.True(t, isInheritedInvalidError(run.err), "the invalid block is a strict ancestor of the announced block, so the verdict is inherited: %v", run.err)
 	require.Contains(t, run.err.Error(), s11.Hash().String(), "the error must name s11, the first invalid offered block")
 	require.Zero(t, run.blocksRequests, "no block may be fetched for a rejected offer")
 	require.Zero(t, run.minedClears, "a rejected offer must not un-stamp any local block (step 9.6)")
@@ -680,6 +682,7 @@ func TestCatchup_ValidThenInvalidStoredBlocksAboveTipAreRejected(t *testing.T) {
 
 	require.Error(t, run.err)
 	require.True(t, errors.Is(run.err, errors.ErrBlockInvalid), "an offer through a stored invalid block must be rejected as invalid: %v", run.err)
+	require.True(t, isInheritedInvalidError(run.err), "the invalid block is a strict ancestor of the announced block, so the verdict is inherited: %v", run.err)
 	require.Contains(t, run.err.Error(), s12.Hash().String(), "the error must name s12, the first invalid offered block")
 	require.Zero(t, run.blocksRequests, "no block may be fetched for a rejected offer")
 	require.Zero(t, run.minedClears, "a rejected offer must not un-stamp any local block (step 9.6)")
@@ -764,6 +767,18 @@ func TestRejectInvalidStoredHeader(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
 		require.Contains(t, err.Error(), s2.Hash().String())
+		require.False(t, isInheritedInvalidError(err), "the invalid header is the announced block itself, so the peer stays chargeable: %v", err)
+	})
+
+	t.Run("strict_ancestor_is_inherited", func(t *testing.T) {
+		descendant := forkHeadersFrom(t, s2, 1, 1, 701)[0]
+		descendantCtx := &CatchupContext{blockUpTo: &model.Block{Header: descendant}}
+		server := &Server{logger: logger, blockchainClient: client}
+
+		err := server.rejectInvalidStoredHeader(ctx, descendantCtx, []*model.BlockHeader{s1, s2}, ancestorHash)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+		require.True(t, isInheritedInvalidError(err), "an invalid stored ancestor of the announced block is an inherited verdict: %v", err)
 	})
 
 	t.Run("all_stored_valid", func(t *testing.T) {
