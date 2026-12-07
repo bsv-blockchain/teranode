@@ -6353,6 +6353,9 @@ func (m *mockBlockAssemblyClient) GetBlockAssemblyState(ctx context.Context) (*b
 func (m *mockBlockAssemblyClient) GetBlockAssemblyQueueStats(ctx context.Context) (blockassembly.QueueStats, error) {
 	return blockassembly.QueueStats{}, nil
 }
+func (m *mockBlockAssemblyClient) GetBlockAssemblyProcessedBlock(ctx context.Context) (blockassembly.ProcessedBlock, error) {
+	return blockassembly.ProcessedBlock{}, nil
+}
 func (m *mockBlockAssemblyClient) GetBlockAssemblyBlockCandidate(ctx context.Context) (*model.Block, error) {
 	return nil, nil
 }

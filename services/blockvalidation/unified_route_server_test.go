@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
-	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/blockvalidation_api"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
@@ -454,7 +453,7 @@ func TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockPro
 			// Block assembly reports height 0 and the gate allows nothing behind it,
 			// so a block at height 1 is refused by the gate for as long as it is asked.
 			ba := blockassembly.NewMock()
-			ba.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
+			ba.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Height: 0}, nil)
 			us.s.blockAssemblyClient = ba
 			us.s.settings.BlockValidation.MaxBlocksBehindBlockAssembly = 0
 

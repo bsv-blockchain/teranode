@@ -1051,6 +1051,59 @@ func (x *QueueStatsMessage) GetMaxHeld() int64 {
 	return 0
 }
 
+// ProcessedBlockMessage is the block block assembly has finished moving to.
+type ProcessedBlockMessage struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"` // height of the block
+	Hash          []byte                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`      // hash of the block, 32 bytes
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProcessedBlockMessage) Reset() {
+	*x = ProcessedBlockMessage{}
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessedBlockMessage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessedBlockMessage) ProtoMessage() {}
+
+func (x *ProcessedBlockMessage) ProtoReflect() protoreflect.Message {
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessedBlockMessage.ProtoReflect.Descriptor instead.
+func (*ProcessedBlockMessage) Descriptor() ([]byte, []int) {
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ProcessedBlockMessage) GetHeight() uint32 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
+}
+
+func (x *ProcessedBlockMessage) GetHash() []byte {
+	if x != nil {
+		return x.Hash
+	}
+	return nil
+}
+
 // Response containing the difficulty required for the next block (not the
 // current tip's difficulty).
 type GetCurrentDifficultyResponse struct {
@@ -1063,7 +1116,7 @@ type GetCurrentDifficultyResponse struct {
 
 func (x *GetCurrentDifficultyResponse) Reset() {
 	*x = GetCurrentDifficultyResponse{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[14]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1075,7 +1128,7 @@ func (x *GetCurrentDifficultyResponse) String() string {
 func (*GetCurrentDifficultyResponse) ProtoMessage() {}
 
 func (x *GetCurrentDifficultyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[14]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1088,7 +1141,7 @@ func (x *GetCurrentDifficultyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCurrentDifficultyResponse.ProtoReflect.Descriptor instead.
 func (*GetCurrentDifficultyResponse) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{14}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetCurrentDifficultyResponse) GetDifficulty() float64 {
@@ -1117,7 +1170,7 @@ type GenerateBlocksRequest struct {
 
 func (x *GenerateBlocksRequest) Reset() {
 	*x = GenerateBlocksRequest{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[15]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1129,7 +1182,7 @@ func (x *GenerateBlocksRequest) String() string {
 func (*GenerateBlocksRequest) ProtoMessage() {}
 
 func (x *GenerateBlocksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[15]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1142,7 +1195,7 @@ func (x *GenerateBlocksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GenerateBlocksRequest.ProtoReflect.Descriptor instead.
 func (*GenerateBlocksRequest) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{15}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GenerateBlocksRequest) GetCount() int32 {
@@ -1176,7 +1229,7 @@ type GetBlockAssemblyBlockCandidateResponse struct {
 
 func (x *GetBlockAssemblyBlockCandidateResponse) Reset() {
 	*x = GetBlockAssemblyBlockCandidateResponse{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[16]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1188,7 +1241,7 @@ func (x *GetBlockAssemblyBlockCandidateResponse) String() string {
 func (*GetBlockAssemblyBlockCandidateResponse) ProtoMessage() {}
 
 func (x *GetBlockAssemblyBlockCandidateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[16]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1201,7 +1254,7 @@ func (x *GetBlockAssemblyBlockCandidateResponse) ProtoReflect() protoreflect.Mes
 
 // Deprecated: Use GetBlockAssemblyBlockCandidateResponse.ProtoReflect.Descriptor instead.
 func (*GetBlockAssemblyBlockCandidateResponse) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{16}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *GetBlockAssemblyBlockCandidateResponse) GetBlock() []byte {
@@ -1222,7 +1275,7 @@ type GetBlockAssemblyTxsResponse struct {
 
 func (x *GetBlockAssemblyTxsResponse) Reset() {
 	*x = GetBlockAssemblyTxsResponse{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[17]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1234,7 +1287,7 @@ func (x *GetBlockAssemblyTxsResponse) String() string {
 func (*GetBlockAssemblyTxsResponse) ProtoMessage() {}
 
 func (x *GetBlockAssemblyTxsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[17]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1247,7 +1300,7 @@ func (x *GetBlockAssemblyTxsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetBlockAssemblyTxsResponse.ProtoReflect.Descriptor instead.
 func (*GetBlockAssemblyTxsResponse) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{17}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *GetBlockAssemblyTxsResponse) GetTxCount() uint64 {
@@ -1274,7 +1327,7 @@ type PrepareBlockRequest struct {
 
 func (x *PrepareBlockRequest) Reset() {
 	*x = PrepareBlockRequest{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[18]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1286,7 +1339,7 @@ func (x *PrepareBlockRequest) String() string {
 func (*PrepareBlockRequest) ProtoMessage() {}
 
 func (x *PrepareBlockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[18]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1299,7 +1352,7 @@ func (x *PrepareBlockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareBlockRequest.ProtoReflect.Descriptor instead.
 func (*PrepareBlockRequest) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{18}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *PrepareBlockRequest) GetBlock() []byte {
@@ -1319,7 +1372,7 @@ type GetCandidateBlockRequest struct {
 
 func (x *GetCandidateBlockRequest) Reset() {
 	*x = GetCandidateBlockRequest{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[19]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1331,7 +1384,7 @@ func (x *GetCandidateBlockRequest) String() string {
 func (*GetCandidateBlockRequest) ProtoMessage() {}
 
 func (x *GetCandidateBlockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[19]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1344,7 +1397,7 @@ func (x *GetCandidateBlockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCandidateBlockRequest.ProtoReflect.Descriptor instead.
 func (*GetCandidateBlockRequest) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{19}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetCandidateBlockRequest) GetId() []byte {
@@ -1367,7 +1420,7 @@ type GetCandidateBlockResponse struct {
 
 func (x *GetCandidateBlockResponse) Reset() {
 	*x = GetCandidateBlockResponse{}
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[20]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1379,7 +1432,7 @@ func (x *GetCandidateBlockResponse) String() string {
 func (*GetCandidateBlockResponse) ProtoMessage() {}
 
 func (x *GetCandidateBlockResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[20]
+	mi := &file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1392,7 +1445,7 @@ func (x *GetCandidateBlockResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCandidateBlockResponse.ProtoReflect.Descriptor instead.
 func (*GetCandidateBlockResponse) Descriptor() ([]byte, []int) {
-	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{20}
+	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *GetCandidateBlockResponse) GetHeader() []byte {
@@ -1510,7 +1563,10 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\x17doubleSpendWindowMillis\x18\x03 \x01(\x03R\x17doubleSpendWindowMillis\x12$\n" +
 	"\rqueueMaxItems\x18\x04 \x01(\x03R\rqueueMaxItems\x12\x1c\n" +
 	"\theldCount\x18\x05 \x01(\x03R\theldCount\x12\x18\n" +
-	"\amaxHeld\x18\x06 \x01(\x03R\amaxHeld\"\\\n" +
+	"\amaxHeld\x18\x06 \x01(\x03R\amaxHeld\"C\n" +
+	"\x15ProcessedBlockMessage\x12\x16\n" +
+	"\x06height\x18\x01 \x01(\rR\x06height\x12\x12\n" +
+	"\x04hash\x18\x02 \x01(\fR\x04hash\"\\\n" +
 	"\x1cGetCurrentDifficultyResponse\x12\x1e\n" +
 	"\n" +
 	"difficulty\x18\x01 \x01(\x01R\n" +
@@ -1537,7 +1593,7 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\vcoinbase_tx\x18\x02 \x01(\fR\n" +
 	"coinbaseTx\x12%\n" +
 	"\x0esubtree_hashes\x18\x03 \x03(\fR\rsubtreeHashes\x12+\n" +
-	"\x11transaction_count\x18\x04 \x01(\x04R\x10transactionCount2\xbf\x0f\n" +
+	"\x11transaction_count\x18\x04 \x01(\x04R\x10transactionCount2\xae\x10\n" +
 	"\x10BlockAssemblyAPI\x12R\n" +
 	"\n" +
 	"HealthGRPC\x12\x1f.blockassembly_api.EmptyMessage\x1a!.blockassembly_api.HealthResponse\"\x00\x12L\n" +
@@ -1554,7 +1610,8 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	" ResetBlockAssemblyValidateInputs\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12f\n" +
 	" CheckBlockAssemblyValidateInputs\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12[\n" +
 	"\x15GetBlockAssemblyState\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.StateMessage\"\x00\x12e\n" +
-	"\x1aGetBlockAssemblyQueueStats\x12\x1f.blockassembly_api.EmptyMessage\x1a$.blockassembly_api.QueueStatsMessage\"\x00\x12]\n" +
+	"\x1aGetBlockAssemblyQueueStats\x12\x1f.blockassembly_api.EmptyMessage\x1a$.blockassembly_api.QueueStatsMessage\"\x00\x12m\n" +
+	"\x1eGetBlockAssemblyProcessedBlock\x12\x1f.blockassembly_api.EmptyMessage\x1a(.blockassembly_api.ProcessedBlockMessage\"\x00\x12]\n" +
 	"\x0eGenerateBlocks\x12(.blockassembly_api.GenerateBlocksRequest\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12V\n" +
 	"\x12CheckBlockAssembly\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1d.blockassembly_api.OKResponse\"\x00\x12~\n" +
 	"\x1eGetBlockAssemblyBlockCandidate\x12\x1f.blockassembly_api.EmptyMessage\x1a9.blockassembly_api.GetBlockAssemblyBlockCandidateResponse\"\x00\x12h\n" +
@@ -1574,7 +1631,7 @@ func file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDe
 	return file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDescData
 }
 
-var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_goTypes = []any{
 	(*EmptyMessage)(nil),                           // 0: blockassembly_api.EmptyMessage
 	(*HealthResponse)(nil),                         // 1: blockassembly_api.HealthResponse
@@ -1590,18 +1647,19 @@ var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_goType
 	(*OKResponse)(nil),                             // 11: blockassembly_api.OKResponse
 	(*StateMessage)(nil),                           // 12: blockassembly_api.StateMessage
 	(*QueueStatsMessage)(nil),                      // 13: blockassembly_api.QueueStatsMessage
-	(*GetCurrentDifficultyResponse)(nil),           // 14: blockassembly_api.GetCurrentDifficultyResponse
-	(*GenerateBlocksRequest)(nil),                  // 15: blockassembly_api.GenerateBlocksRequest
-	(*GetBlockAssemblyBlockCandidateResponse)(nil), // 16: blockassembly_api.GetBlockAssemblyBlockCandidateResponse
-	(*GetBlockAssemblyTxsResponse)(nil),            // 17: blockassembly_api.GetBlockAssemblyTxsResponse
-	(*PrepareBlockRequest)(nil),                    // 18: blockassembly_api.PrepareBlockRequest
-	(*GetCandidateBlockRequest)(nil),               // 19: blockassembly_api.GetCandidateBlockRequest
-	(*GetCandidateBlockResponse)(nil),              // 20: blockassembly_api.GetCandidateBlockResponse
-	(*timestamppb.Timestamp)(nil),                  // 21: google.protobuf.Timestamp
-	(*model.MiningCandidate)(nil),                  // 22: model.MiningCandidate
+	(*ProcessedBlockMessage)(nil),                  // 14: blockassembly_api.ProcessedBlockMessage
+	(*GetCurrentDifficultyResponse)(nil),           // 15: blockassembly_api.GetCurrentDifficultyResponse
+	(*GenerateBlocksRequest)(nil),                  // 16: blockassembly_api.GenerateBlocksRequest
+	(*GetBlockAssemblyBlockCandidateResponse)(nil), // 17: blockassembly_api.GetBlockAssemblyBlockCandidateResponse
+	(*GetBlockAssemblyTxsResponse)(nil),            // 18: blockassembly_api.GetBlockAssemblyTxsResponse
+	(*PrepareBlockRequest)(nil),                    // 19: blockassembly_api.PrepareBlockRequest
+	(*GetCandidateBlockRequest)(nil),               // 20: blockassembly_api.GetCandidateBlockRequest
+	(*GetCandidateBlockResponse)(nil),              // 21: blockassembly_api.GetCandidateBlockResponse
+	(*timestamppb.Timestamp)(nil),                  // 22: google.protobuf.Timestamp
+	(*model.MiningCandidate)(nil),                  // 23: model.MiningCandidate
 }
 var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_depIdxs = []int32{
-	21, // 0: blockassembly_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
+	22, // 0: blockassembly_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
 	3,  // 1: blockassembly_api.AddTxBatchRequest.txRequests:type_name -> blockassembly_api.AddTxRequest
 	0,  // 2: blockassembly_api.BlockAssemblyAPI.HealthGRPC:input_type -> blockassembly_api.EmptyMessage
 	3,  // 3: blockassembly_api.BlockAssemblyAPI.AddTx:input_type -> blockassembly_api.AddTxRequest
@@ -1617,34 +1675,36 @@ var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_depIdx
 	0,  // 13: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:input_type -> blockassembly_api.EmptyMessage
 	0,  // 14: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:input_type -> blockassembly_api.EmptyMessage
 	0,  // 15: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:input_type -> blockassembly_api.EmptyMessage
-	15, // 16: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:input_type -> blockassembly_api.GenerateBlocksRequest
-	0,  // 17: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:input_type -> blockassembly_api.EmptyMessage
-	0,  // 18: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:input_type -> blockassembly_api.EmptyMessage
-	0,  // 19: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:input_type -> blockassembly_api.EmptyMessage
-	19, // 20: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:input_type -> blockassembly_api.GetCandidateBlockRequest
-	18, // 21: blockassembly_api.BlockAssemblyAPI.PrepareBlock:input_type -> blockassembly_api.PrepareBlockRequest
-	1,  // 22: blockassembly_api.BlockAssemblyAPI.HealthGRPC:output_type -> blockassembly_api.HealthResponse
-	8,  // 23: blockassembly_api.BlockAssemblyAPI.AddTx:output_type -> blockassembly_api.AddTxResponse
-	0,  // 24: blockassembly_api.BlockAssemblyAPI.RemoveTx:output_type -> blockassembly_api.EmptyMessage
-	9,  // 25: blockassembly_api.BlockAssemblyAPI.AddTxBatch:output_type -> blockassembly_api.AddTxBatchResponse
-	9,  // 26: blockassembly_api.BlockAssemblyAPI.AddTxBatchColumnar:output_type -> blockassembly_api.AddTxBatchResponse
-	22, // 27: blockassembly_api.BlockAssemblyAPI.GetMiningCandidate:output_type -> model.MiningCandidate
-	14, // 28: blockassembly_api.BlockAssemblyAPI.GetCurrentDifficulty:output_type -> blockassembly_api.GetCurrentDifficultyResponse
-	11, // 29: blockassembly_api.BlockAssemblyAPI.SubmitMiningSolution:output_type -> blockassembly_api.OKResponse
-	0,  // 30: blockassembly_api.BlockAssemblyAPI.ResetBlockAssembly:output_type -> blockassembly_api.EmptyMessage
-	0,  // 31: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyFully:output_type -> blockassembly_api.EmptyMessage
-	0,  // 32: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyValidateInputs:output_type -> blockassembly_api.EmptyMessage
-	0,  // 33: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:output_type -> blockassembly_api.EmptyMessage
-	12, // 34: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:output_type -> blockassembly_api.StateMessage
-	13, // 35: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:output_type -> blockassembly_api.QueueStatsMessage
-	0,  // 36: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:output_type -> blockassembly_api.EmptyMessage
-	11, // 37: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:output_type -> blockassembly_api.OKResponse
-	16, // 38: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:output_type -> blockassembly_api.GetBlockAssemblyBlockCandidateResponse
-	17, // 39: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:output_type -> blockassembly_api.GetBlockAssemblyTxsResponse
-	20, // 40: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:output_type -> blockassembly_api.GetCandidateBlockResponse
-	0,  // 41: blockassembly_api.BlockAssemblyAPI.PrepareBlock:output_type -> blockassembly_api.EmptyMessage
-	22, // [22:42] is the sub-list for method output_type
-	2,  // [2:22] is the sub-list for method input_type
+	0,  // 16: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyProcessedBlock:input_type -> blockassembly_api.EmptyMessage
+	16, // 17: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:input_type -> blockassembly_api.GenerateBlocksRequest
+	0,  // 18: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:input_type -> blockassembly_api.EmptyMessage
+	0,  // 19: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:input_type -> blockassembly_api.EmptyMessage
+	0,  // 20: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:input_type -> blockassembly_api.EmptyMessage
+	20, // 21: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:input_type -> blockassembly_api.GetCandidateBlockRequest
+	19, // 22: blockassembly_api.BlockAssemblyAPI.PrepareBlock:input_type -> blockassembly_api.PrepareBlockRequest
+	1,  // 23: blockassembly_api.BlockAssemblyAPI.HealthGRPC:output_type -> blockassembly_api.HealthResponse
+	8,  // 24: blockassembly_api.BlockAssemblyAPI.AddTx:output_type -> blockassembly_api.AddTxResponse
+	0,  // 25: blockassembly_api.BlockAssemblyAPI.RemoveTx:output_type -> blockassembly_api.EmptyMessage
+	9,  // 26: blockassembly_api.BlockAssemblyAPI.AddTxBatch:output_type -> blockassembly_api.AddTxBatchResponse
+	9,  // 27: blockassembly_api.BlockAssemblyAPI.AddTxBatchColumnar:output_type -> blockassembly_api.AddTxBatchResponse
+	23, // 28: blockassembly_api.BlockAssemblyAPI.GetMiningCandidate:output_type -> model.MiningCandidate
+	15, // 29: blockassembly_api.BlockAssemblyAPI.GetCurrentDifficulty:output_type -> blockassembly_api.GetCurrentDifficultyResponse
+	11, // 30: blockassembly_api.BlockAssemblyAPI.SubmitMiningSolution:output_type -> blockassembly_api.OKResponse
+	0,  // 31: blockassembly_api.BlockAssemblyAPI.ResetBlockAssembly:output_type -> blockassembly_api.EmptyMessage
+	0,  // 32: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyFully:output_type -> blockassembly_api.EmptyMessage
+	0,  // 33: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyValidateInputs:output_type -> blockassembly_api.EmptyMessage
+	0,  // 34: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:output_type -> blockassembly_api.EmptyMessage
+	12, // 35: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:output_type -> blockassembly_api.StateMessage
+	13, // 36: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:output_type -> blockassembly_api.QueueStatsMessage
+	14, // 37: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyProcessedBlock:output_type -> blockassembly_api.ProcessedBlockMessage
+	0,  // 38: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:output_type -> blockassembly_api.EmptyMessage
+	11, // 39: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:output_type -> blockassembly_api.OKResponse
+	17, // 40: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:output_type -> blockassembly_api.GetBlockAssemblyBlockCandidateResponse
+	18, // 41: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:output_type -> blockassembly_api.GetBlockAssemblyTxsResponse
+	21, // 42: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:output_type -> blockassembly_api.GetCandidateBlockResponse
+	0,  // 43: blockassembly_api.BlockAssemblyAPI.PrepareBlock:output_type -> blockassembly_api.EmptyMessage
+	23, // [23:44] is the sub-list for method output_type
+	2,  // [2:23] is the sub-list for method input_type
 	2,  // [2:2] is the sub-list for extension type_name
 	2,  // [2:2] is the sub-list for extension extendee
 	0,  // [0:2] is the sub-list for field type_name
@@ -1656,14 +1716,14 @@ func file_services_blockassembly_blockassembly_api_blockassembly_api_proto_init(
 		return
 	}
 	file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[10].OneofWrappers = []any{}
-	file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[15].OneofWrappers = []any{}
+	file_services_blockassembly_blockassembly_api_blockassembly_api_proto_msgTypes[16].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDesc), len(file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   21,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

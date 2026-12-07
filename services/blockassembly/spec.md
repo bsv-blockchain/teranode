@@ -143,6 +143,7 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 **BA-SOLUTION-007.** When any post-validation step in BA-SOLUTION-003 fails after the block has already been submitted, the service MUST invalidate the block via the Blockchain client and continue serving new candidates.
 
 **BA-SOLUTION-008.** A solution that produces an invalid block (fails block validation) MUST be rejected, and the chain MUST NOT change as a consequence. What else happens depends on the cause:
+
 - When the block breaks a consensus rule on data the miner chose (its timestamp, block version or coinbase), local assembly state did not cause the fault and a reset would not stop it recurring. The candidate's tracking entry SHALL be kept, since every miner on that candidate was handed the same coinbase, and the assembler SHALL NOT reset. The entry goes when its TTL lapses or a block is mined, as in bitcoin-sv, where an invalid `submitminingsolution` leaves the candidate alone.
 - Any other validation failure (corrupt body, duplicate transaction, merkle mismatch, processing or storage error) points at what this node built, and MUST cause (a) the offending candidate's tracking entry to be deleted and (b) a full Reset of the assembler.
 
@@ -252,6 +253,8 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 **BA-OBSERVABILITY-003.** `BlockAssemblyState == "running"` SHALL be reported if and only if all the following hold: unmined-transaction recovery is complete; the service is not mid-reset; the service is not mid-reorg; the service is not currently processing a block notification; the Blockchain service is reachable.
 
 **BA-OBSERVABILITY-004.** `GetBlockAssemblyState` MUST be safe to call from any operational state, including `Idle`. It MUST NOT mutate state and MUST NOT block.
+
+**BA-OBSERVABILITY-004a.** The service SHALL expose `GetBlockAssemblyProcessedBlock`, returning the height and hash of the block it has finished moving to, coinbase outputs included. It MUST answer without waiting on the subtree processor's main loop, so a caller is never held behind a block move. During a reset it MUST report the block from before the reset until the reset completes: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009). Before block assembly has any block it MUST return an error, not height zero. Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads this call, not `GetBlockAssemblyState`, which waits up to 1s on the main loop for the subtree hashes. A client talking to a block assembly without the call falls back to `GetBlockAssemblyState`.
 
 **BA-OBSERVABILITY-005.** `HealthGRPC` SHALL return liveness status. It MUST be safe to call from any operational state.
 
@@ -449,6 +452,20 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Persistence** | None |
 | **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004 |
 
+### `GetBlockAssemblyProcessedBlock`
+
+| Field | Value |
+|---|---|
+| **Operation** | `GetBlockAssemblyProcessedBlock` |
+| **Valid states** | All states including `Idle` |
+| **Request validation** | None |
+| **Success effect** | Returns the height and hash of the block block assembly has finished moving to |
+| **Error responses** | Service unavailable before block assembly has any block |
+| **Idempotency** | Yes |
+| **Concurrency** | Safe; reads one atomic value, never waits on the subtree processor's main loop |
+| **Persistence** | None |
+| **Requirement IDs** | BA-OBSERVABILITY-004a |
+
 ### `GenerateBlocks`
 
 | Field | Value |
@@ -551,6 +568,7 @@ stateDiagram-v2
 |---|---|---|---|---|---|---|---|
 | `HealthGRPC` | accept | accept | accept | accept | accept | accept | accept |
 | `GetBlockAssemblyState` | accept | accept | accept | accept | accept | accept | accept |
+| `GetBlockAssemblyProcessedBlock` | accept | accept | accept | accept (block before the reset) | accept | accept | accept |
 | `AddTx` / `AddTxBatch` / `AddTxBatchColumnar` | reject (not ready) | reject (not ready) | accept (enqueue) | accept (enqueue); with the in-memory limit set, non-block batches are refused as held while the reset reloads | accept (enqueue) | accept (enqueue) | reject (idle) |
 | `RemoveTx` | reject (not ready) | reject (not ready) | accept | accept | accept | accept | reject (idle) |
 | `GetMiningCandidate` | reject (not ready) | reject (not ready) | accept | accept (stale data) | accept (stale data) | accept (stale data) | reject (idle) |

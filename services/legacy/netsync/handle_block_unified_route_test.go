@@ -12,7 +12,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
-	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -42,7 +41,7 @@ func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.
 	// up comes from the short context below, not from these mocked calls —
 	// WaitForBlockAssemblyReady retries up to 100 times on a linear backoff.
 	blockAssembly := blockassembly.NewMock()
-	blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
+	blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Height: 0}, nil)
 
 	sm := &SyncManager{
 		settings:         tSettings,
@@ -80,5 +79,5 @@ func TestHandleConvertedBlock_GateFailureOnUnifiedRouteIsALocalFault(t *testing.
 	require.Error(t, err)
 	require.True(t, errors.IsTransientLocalError(err), "a parked gate on the unified route must be a local fault, got: %v", err)
 	require.Contains(t, err.Error(), "block assembly not ready")
-	blockAssembly.AssertCalled(t, "GetBlockAssemblyState", mock.Anything)
+	blockAssembly.AssertCalled(t, "GetBlockAssemblyProcessedBlock", mock.Anything)
 }

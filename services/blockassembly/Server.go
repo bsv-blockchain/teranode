@@ -3372,6 +3372,36 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 	}, nil
 }
 
+// GetBlockAssemblyProcessedBlock returns the block block assembly has finished moving
+// to, coinbase outputs included. It reads one atomic value, so unlike
+// GetBlockAssemblyState it never waits on the subtree-processor main loop. Block
+// validation's readiness wait calls it before every block and needs only the height;
+// through GetBlockAssemblyState it queued behind block assembly's move to the previous
+// block.
+//
+// The height comes from BlockAssembler.ProcessedBlock, not CurrentBlock: during a
+// reset CurrentBlock already reports the target, before the target range's coinbases
+// exist, and the readiness wait must not let block validation run ahead of those.
+//
+// Parameters:
+//   - ctx: Context for cancellation
+//   - _: Empty message request (unused)
+//
+// Returns:
+//   - *blockassembly_api.ProcessedBlockMessage: Height and hash of the processed block
+//   - error: A service-unavailable error before block assembly has processed any block
+func (ba *BlockAssembly) GetBlockAssemblyProcessedBlock(_ context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.ProcessedBlockMessage, error) {
+	header, height := ba.blockAssembler.ProcessedBlock()
+	if header == nil {
+		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[GetBlockAssemblyProcessedBlock] block assembly has not processed a block yet"))
+	}
+
+	return &blockassembly_api.ProcessedBlockMessage{
+		Height: height,
+		Hash:   header.Hash().CloneBytes(),
+	}, nil
+}
+
 func (ba *BlockAssembly) GetBlockAssemblyTxs(ctx context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.GetBlockAssemblyTxsResponse, error) {
 	_, _, deferFn := tracing.Tracer("blockassembly").Start(ctx, "GetBlockAssemblyTxsResponse",
 		tracing.WithParentStat(ba.stats),

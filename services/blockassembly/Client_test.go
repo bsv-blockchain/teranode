@@ -1260,6 +1260,73 @@ func TestClient_GetBlockAssemblyQueueStats_RoundTrip(t *testing.T) {
 	})
 }
 
+// TestClient_GetBlockAssemblyProcessedBlock pins the conversion to native types and the fallback
+// for a block assembly built before the call: Unimplemented reads the height from
+// GetBlockAssemblyState, so block validation can be upgraded first without failing every block.
+func TestClient_GetBlockAssemblyProcessedBlock(t *testing.T) {
+	ctx := context.Background()
+	hash := chainhash.HashH([]byte("processed block"))
+
+	for _, tc := range []struct {
+		name    string
+		setup   func(m *mockBlockAssemblyAPIClient)
+		want    ProcessedBlock
+		wantErr bool
+	}{
+		{
+			name: "height and hash survive the conversion",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(&blockassembly_api.ProcessedBlockMessage{Height: 844418, Hash: hash.CloneBytes()}, nil)
+			},
+			want: ProcessedBlock{Hash: hash, Height: 844418},
+		},
+		{
+			name: "an older block assembly answers through GetBlockAssemblyState",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
+				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
+					Return(&blockassembly_api.StateMessage{CurrentHeight: 844417, CurrentHash: hash.String()}, nil)
+			},
+			want: ProcessedBlock{Hash: hash, Height: 844417},
+		},
+		{
+			name: "any other error is returned, without the fallback",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(nil, status.Error(codes.Unavailable, "block assembly unavailable"))
+			},
+			wantErr: true,
+		},
+		{
+			name: "a malformed hash is an error",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(&blockassembly_api.ProcessedBlockMessage{Height: 1, Hash: []byte{1, 2, 3}}, nil)
+			},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockClient := &mockBlockAssemblyAPIClient{}
+			tc.setup(mockClient)
+			t.Cleanup(func() { mockClient.AssertExpectations(t) })
+
+			got, err := createTestClient(mockClient, 0).GetBlockAssemblyProcessedBlock(ctx)
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Equal(t, ProcessedBlock{}, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func newInBlockTestClient(mockClient *mockBlockAssemblyAPIClient, batchSize int, columnar bool) *Client {
 	client := createTestClient(mockClient, batchSize)
 	client.settings.BlockAssembly.UseColumnarBatch = columnar

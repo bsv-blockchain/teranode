@@ -174,6 +174,12 @@ type BlockAssembler struct {
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
 
+	// processedBlock is the block block assembly has finished moving to, coinbase
+	// outputs included. Only setBestBlockHeader writes it. A reset stores its target in
+	// bestBlock before the subtree processor creates that range's coinbases, so this
+	// value, not bestBlock, is the one block validation's readiness wait may trust.
+	processedBlock atomic.Pointer[BestBlockInfo]
+
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
 	// slots because the busy and main candidate paths key on different parents
@@ -1850,10 +1856,13 @@ func (b *BlockAssembler) resetAfterRefusedMove(ctx context.Context, header *mode
 func (b *BlockAssembler) setBestBlockHeader(bestBlockchainBlockHeader *model.BlockHeader, height uint32) {
 	b.logger.Infof("[BlockAssembler][%s] setting best block header to height %d", bestBlockchainBlockHeader.Hash(), height)
 
-	b.bestBlock.Store(&BestBlockInfo{
+	info := &BestBlockInfo{
 		Header: bestBlockchainBlockHeader,
 		Height: height,
-	})
+	}
+
+	b.bestBlock.Store(info)
+	b.processedBlock.Store(info)
 
 	if b.subtreeProcessor != nil {
 		b.subtreeProcessor.SetTxEra(height + 1)
@@ -2845,6 +2854,18 @@ func (b *BlockAssembler) SetStateChangeCh(ch chan BestBlockInfo) {
 //   - uint32: Current block height (0 if not set)
 func (b *BlockAssembler) CurrentBlock() (*model.BlockHeader, uint32) {
 	info := b.bestBlock.Load()
+	if info == nil {
+		return nil, 0
+	}
+	return info.Header, info.Height
+}
+
+// ProcessedBlock returns the block block assembly has finished moving to, with its
+// height, or nil and 0 before the first one. It differs from CurrentBlock only while
+// a reset runs: CurrentBlock already reports the reset's target, ProcessedBlock still
+// reports the block from before it, because the target's coinbases may not exist yet.
+func (b *BlockAssembler) ProcessedBlock() (*model.BlockHeader, uint32) {
+	info := b.processedBlock.Load()
 	if info == nil {
 		return nil, 0
 	}

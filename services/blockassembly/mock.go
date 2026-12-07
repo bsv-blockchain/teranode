@@ -183,6 +183,16 @@ func (m *Mock) GetBlockAssemblyQueueStats(ctx context.Context) (stats QueueStats
 	return args.Get(0).(QueueStats), nil
 }
 
+func (m *Mock) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error) {
+	args := m.Called(ctx)
+
+	if args.Error(1) != nil {
+		return ProcessedBlock{}, args.Error(1)
+	}
+
+	return args.Get(0).(ProcessedBlock), nil
+}
+
 func (m *Mock) GetBlockAssemblyBlockCandidate(ctx context.Context) (*model.Block, error) {
 	args := m.Called(ctx)
 
@@ -344,6 +354,14 @@ func (m *mockBlockAssemblyAPIClient) GetBlockAssemblyQueueStats(ctx context.Cont
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*blockassembly_api.QueueStatsMessage), args.Error(1)
+}
+
+func (m *mockBlockAssemblyAPIClient) GetBlockAssemblyProcessedBlock(ctx context.Context, in *blockassembly_api.EmptyMessage, opts ...grpc.CallOption) (*blockassembly_api.ProcessedBlockMessage, error) {
+	args := m.Called(ctx, in, opts)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*blockassembly_api.ProcessedBlockMessage), args.Error(1)
 }
 
 func (m *mockBlockAssemblyAPIClient) GenerateBlocks(ctx context.Context, in *blockassembly_api.GenerateBlocksRequest, opts ...grpc.CallOption) (*blockassembly_api.EmptyMessage, error) {

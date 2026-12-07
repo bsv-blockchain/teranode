@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/mining"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -3667,5 +3668,137 @@ func TestLoadUnminedTransactionsUsesTheSkippingScan(t *testing.T) {
 				require.True(t, ok, "the load must put the tx in block assembly")
 			}
 		})
+	}
+}
+
+// TestProcessedBlock_ReportsTheBlockBeforeAMoveOrResetUntilItEnds: block validation's readiness
+// wait reads this height without queueing on the subtree processor loop, so while a move or a
+// reset holds that loop it must answer at once with the block from before, never the target.
+func TestProcessedBlock_ReportsTheBlockBeforeAMoveOrResetUntilItEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hold  func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments))
+		start func(ctx context.Context, items *baTestItems, target *model.BlockHeader)
+	}{
+		{
+			name: "move forward",
+			hold: func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments)) {
+				stp.On("MoveForwardBlock", mock.Anything).Return(nil).Run(hold).Once()
+			},
+			start: func(ctx context.Context, items *baTestItems, _ *model.BlockHeader) {
+				items.blockAssembler.processNewBlockAnnouncement(ctx)
+			},
+		},
+		{
+			name: "reset",
+			hold: func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments)) {
+				stp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+				stp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(subtreeprocessor.ResetResponse{}).Run(hold).Once()
+			},
+			start: func(ctx context.Context, items *baTestItems, target *model.BlockHeader) {
+				_, _ = items.blockAssembler.resetToBlockWithResponse(ctx, target, 2)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initPrometheusMetrics()
+			ctx := t.Context()
+
+			items := setupBlockAssemblyTest(t)
+			genesis := genesisHeader(t, items)
+			chain := buildChain(genesis, 2, 41000)
+			addChain(t, items, chain)
+			items.blockAssembler.setBestBlockHeader(chain[0], 1)
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+
+			stp := &subtreeprocessor.MockSubtreeProcessor{}
+			tc.hold(stp, func(mock.Arguments) {
+				close(entered)
+				<-release
+			})
+			// The loop is busy, so a read that queued on it would wait for the release.
+			stp.On("GetSubtreeHashes", mock.Anything).Run(func(mock.Arguments) { <-release }).Return([]chainhash.Hash{}).Maybe()
+			injectMockStp(t, items, stp)
+
+			server := &BlockAssembly{blockAssembler: items.blockAssembler, logger: items.blockAssembler.logger}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.start(ctx, items, chain[1])
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the subtree processor was never asked to move")
+			}
+
+			requireProcessedHeight(t, server, 1, chain[0])
+			stp.AssertNotCalled(t, "GetSubtreeHashes", mock.Anything)
+
+			close(release)
+			<-done
+
+			requireProcessedHeight(t, server, 2, chain[1])
+		})
+	}
+}
+
+// TestProcessedBlock_ResetPublishesTheTargetOnlyAsCurrentBlock pins why the readiness height is
+// not CurrentBlock: a reset stores its target there before the subtree processor runs it.
+func TestProcessedBlock_ResetPublishesTheTargetOnlyAsCurrentBlock(t *testing.T) {
+	initPrometheusMetrics()
+
+	items := setupBlockAssemblyTest(t)
+	genesis := genesisHeader(t, items)
+	chain := buildChain(genesis, 2, 42000)
+	addChain(t, items, chain)
+	items.blockAssembler.setBestBlockHeader(chain[0], 1)
+
+	var current, processed uint32
+
+	stp := &subtreeprocessor.MockSubtreeProcessor{}
+	stp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+	stp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(subtreeprocessor.ResetResponse{}).Run(func(mock.Arguments) {
+		_, current = items.blockAssembler.CurrentBlock()
+		_, processed = items.blockAssembler.ProcessedBlock()
+	}).Once()
+	injectMockStp(t, items, stp)
+
+	_, _ = items.blockAssembler.resetToBlockWithResponse(t.Context(), chain[1], 2)
+
+	require.Equal(t, uint32(2), current, "inside the reset CurrentBlock already reports the target")
+	require.Equal(t, uint32(1), processed, "inside the reset ProcessedBlock still reports the block before it")
+}
+
+// requireProcessedHeight calls GetBlockAssemblyProcessedBlock and fails if it does not answer
+// within a second, which is what a read queued behind the subtree processor loop would do.
+func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader) {
+	t.Helper()
+
+	type answer struct {
+		resp *blockassembly_api.ProcessedBlockMessage
+		err  error
+	}
+
+	answerCh := make(chan answer, 1)
+
+	go func() {
+		resp, err := server.GetBlockAssemblyProcessedBlock(t.Context(), &blockassembly_api.EmptyMessage{})
+		answerCh <- answer{resp: resp, err: err}
+	}()
+
+	select {
+	case got := <-answerCh:
+		require.NoError(t, got.err)
+		require.Equal(t, height, got.resp.Height)
+		require.Equal(t, header.Hash().CloneBytes(), got.resp.Hash)
+	case <-time.After(time.Second):
+		t.Fatal("GetBlockAssemblyProcessedBlock waited on the subtree processor loop")
 	}
 }

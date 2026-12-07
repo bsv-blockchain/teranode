@@ -67,6 +67,16 @@ type QueueStats struct {
 	DoubleSpendWindow time.Duration
 }
 
+// ProcessedBlock is the block block assembly has finished moving to, coinbase outputs
+// included, returned by GetBlockAssemblyProcessedBlock.
+type ProcessedBlock struct {
+	// Hash is the hash of the block.
+	Hash chainhash.Hash
+
+	// Height is the height of the block.
+	Height uint32
+}
+
 // ClientI defines the interface for block assembly client operations.
 // This interface provides methods for external components to interact with the block assembly service,
 // including transaction submission, mining operations, and service management functions.
@@ -202,6 +212,20 @@ type ClientI interface {
 	//   - QueueStats: Queue depth, head-batch age and the reported double-spend window
 	//   - error: Any error encountered during retrieval
 	GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, error)
+
+	// GetBlockAssemblyProcessedBlock retrieves the block block assembly has finished
+	// moving to, coinbase outputs included. It never waits on the subtree-processor main
+	// loop, so block validation's readiness wait uses it rather than GetBlockAssemblyState,
+	// which queues behind a block move. During a reset it reports the block from before
+	// the reset.
+	//
+	// Parameters:
+	//   - ctx: Context for cancellation
+	//
+	// Returns:
+	//   - ProcessedBlock: Hash and height of the processed block
+	//   - error: Any error encountered during retrieval
+	GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error)
 
 	// GetBlockAssemblyBlockCandidate retrieves the block candidate for block assembly.
 	//

@@ -3120,3 +3120,13 @@ func BenchmarkRetainedSubtrees(b *testing.B) {
 		}
 	}
 }
+
+// TestGetBlockAssemblyProcessedBlock_BeforeFirstBlock: before block assembly has a block the call
+// answers with an error, which the readiness wait retries, instead of a height of zero.
+func TestGetBlockAssemblyProcessedBlock_BeforeFirstBlock(t *testing.T) {
+	server := &BlockAssembly{blockAssembler: &BlockAssembler{}, logger: ulogger.TestLogger{}}
+
+	resp, err := server.GetBlockAssemblyProcessedBlock(t.Context(), &blockassembly_api.EmptyMessage{})
+	require.Error(t, err)
+	require.Nil(t, resp)
+}

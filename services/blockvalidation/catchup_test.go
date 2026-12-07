@@ -21,7 +21,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/adaptivefetch"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
-	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	chainwork "github.com/bsv-blockchain/teranode/services/blockchain/work"
@@ -1779,11 +1778,7 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 			Return([]chainhash.Hash{}, nil).Maybe()
 
 		// Mock block assembly client methods
-		mockBAClient.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{
-			BlockAssemblyState:    "IDLE",
-			SubtreeProcessorState: "IDLE",
-			CurrentHeight:         uint32(1017),
-		}, nil).Maybe()
+		mockBAClient.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Height: 1017}, nil).Maybe()
 
 		// Mock block validation methods - use mock.Anything for hash to handle any other headers
 		// This is needed because FilterNewHeaders will check various headers
@@ -2722,12 +2717,9 @@ func SkipTestCatchupPerformanceWithHeaderCache(t *testing.T) {
 	mockBlockAssembly := &blockassembly.Mock{}
 	server.blockAssemblyClient = mockBlockAssembly
 
-	// Mock GetBlockAssemblyState to return ready state
-	mockBlockAssembly.On("GetBlockAssemblyState", mock.Anything, mock.Anything).
-		Return(&blockassembly_api.StateMessage{
-			BlockAssemblyState: "RUNNING",
-			CurrentHeight:      0,
-		}, nil).Maybe()
+	// Block assembly reports height 0 to the readiness wait
+	mockBlockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).
+		Return(blockassembly.ProcessedBlock{Height: 0}, nil).Maybe()
 
 	// Mock blockchain FSM state
 	state := blockchain.FSMStateRUNNING

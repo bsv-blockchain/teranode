@@ -893,6 +893,53 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 	}, nil
 }
 
+// GetBlockAssemblyProcessedBlock retrieves the block block assembly has finished moving
+// to, without waiting on its subtree-processor main loop.
+//
+// A block assembly built before this call answers Unimplemented. The height then comes
+// from GetBlockAssemblyState, as it did before, so a block validation upgraded ahead of
+// block assembly keeps working at the old pace instead of failing every readiness wait.
+//
+// Parameters:
+//   - ctx: Context for cancellation
+//
+// Returns:
+//   - ProcessedBlock: Hash and height of the processed block
+//   - error: Any error encountered during retrieval
+func (s *Client) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error) {
+	resp, err := s.client.GetBlockAssemblyProcessedBlock(ctx, &blockassembly_api.EmptyMessage{})
+	if status.Code(err) == codes.Unimplemented {
+		return s.processedBlockFromState(ctx)
+	}
+
+	if err != nil {
+		return ProcessedBlock{}, errors.UnwrapGRPC(err)
+	}
+
+	hash, err := chainhash.NewHash(resp.Hash)
+	if err != nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in response", err)
+	}
+
+	return ProcessedBlock{Hash: *hash, Height: resp.Height}, nil
+}
+
+// processedBlockFromState reads the processed block from GetBlockAssemblyState, for a
+// block assembly that does not have GetBlockAssemblyProcessedBlock.
+func (s *Client) processedBlockFromState(ctx context.Context) (ProcessedBlock, error) {
+	state, err := s.GetBlockAssemblyState(ctx)
+	if err != nil {
+		return ProcessedBlock{}, err
+	}
+
+	hash, err := chainhash.NewHashFromStr(state.CurrentHash)
+	if err != nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in block assembly state", err)
+	}
+
+	return ProcessedBlock{Hash: *hash, Height: state.CurrentHeight}, nil
+}
+
 // BlockAssemblyAPIClient returns the underlying gRPC client for block assembly API.
 //
 // Returns:
