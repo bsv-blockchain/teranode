@@ -401,53 +401,76 @@ func TestComputeFloorsWalksDownOnlyToAForkRowsHeight(t *testing.T) {
 	})
 }
 
-// inFlightRows records the most row reads running at once.
+// inFlightRows records the most row reads running at once, and the largest sum of their
+// estimates, by block ID from weights.
 type inFlightRows struct {
 	FloorSource
-	mu       sync.Mutex
-	now, max int
+	weights            map[uint32]int64
+	mu                 sync.Mutex
+	now, max           int
+	nowWeight, maxSeen int64
 }
 
 func (s *inFlightRows) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
 	s.mu.Lock()
 	s.now++
-	s.max = max(s.max, s.now)
+	s.nowWeight += s.weights[id]
+	s.max, s.maxSeen = max(s.max, s.now), max(s.maxSeen, s.nowWeight)
 	s.mu.Unlock()
 
 	time.Sleep(20 * time.Millisecond)
 
 	s.mu.Lock()
 	s.now--
+	s.nowWeight -= s.weights[id]
 	s.mu.Unlock()
 
 	return s.FloorSource.LaneMapRows(ctx, id)
 }
 
-// Blocks whose estimated rows reach the read budget are read one at a time; small ones together.
-func TestComputeFloorsReadsBlocksOverTheBudgetAlone(t *testing.T) {
+// Row reads run together only while their estimates fit the read budget: small blocks together,
+// blocks over half the budget one at a time, and a block at the full budget alone.
+func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	c := newChain(t, newStore(t, "sqlite"))
 	ctx := context.Background()
+	weights := map[uint32]int64{}
 
-	small := c.minedLine(nil, 6)
+	var parent *stored
+	for range 6 {
+		parent = c.mined(parent)
+		weights[parent.id] = rowBytesEstimate(2)
+	}
 
-	src := &inFlightRows{FloorSource: c.store}
-	_, err := ComputeFloors(ctx, src, small.hash)
+	src := &inFlightRows{FloorSource: c.store, weights: weights}
+	_, err := ComputeFloors(ctx, src, parent.hash)
 	require.NoError(t, err)
 	require.Greater(t, src.max, 1)
 
-	big := small
-	for range 6 {
-		big = c.addBlock(big, floorReadBudget/64)
-		require.NoError(t, c.store.SetBlockMinedSet(ctx, &big.hash, nil))
-	}
-
 	require.Equal(t, int64(floorReadBudget), rowBytesEstimate(floorReadBudget/64))
 
-	// A floor anchored at the last small block keeps the walk to the big blocks.
-	require.NoError(t, c.store.InsertLaneFloors(ctx, small.id, []lane.Floor{{Lane: 7, Position: 1}}))
+	for _, tc := range []struct {
+		txCount uint64
+		overlap bool
+	}{
+		{txCount: floorReadBudget * 4 / 10 / 64, overlap: true},
+		{txCount: floorReadBudget * 6 / 10 / 64},
+		{txCount: floorReadBudget / 64},
+	} {
+		txCount := tc.txCount
 
-	src = &inFlightRows{FloorSource: c.store}
-	_, err = ComputeFloors(ctx, src, big.hash)
-	require.NoError(t, err)
-	require.Equal(t, 1, src.max)
+		// A floor anchored at the last block keeps the walk to the new blocks and that one.
+		require.NoError(t, c.store.InsertLaneFloors(ctx, parent.id, []lane.Floor{{Lane: 7, Position: 1}}))
+
+		for range 4 {
+			parent = c.addBlock(parent, txCount)
+			require.NoError(t, c.store.SetBlockMinedSet(ctx, &parent.hash, nil))
+			weights[parent.id] = rowBytesEstimate(txCount)
+		}
+
+		src = &inFlightRows{FloorSource: c.store, weights: weights}
+		_, err = ComputeFloors(ctx, src, parent.hash)
+		require.NoError(t, err)
+		require.LessOrEqual(t, src.maxSeen, int64(floorReadBudget), "blocks of %d transactions", txCount)
+		require.Equal(t, tc.overlap, src.max > 1, "blocks of %d transactions", txCount)
+	}
 }
