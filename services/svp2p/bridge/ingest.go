@@ -362,7 +362,7 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 	}
 
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "IngestBlock",
-		tracing.WithLogMessage(
+		tracing.WithDebugLogMessage(
 			sm.logger,
 			"[IngestBlock][%s %d] %d txs, peer %s",
 			blockHash.String(),
