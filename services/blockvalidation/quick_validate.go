@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -3080,7 +3081,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// spends of one parent record together. A transaction that fails there goes through the
 	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, u.utxoStore, multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.logger, u.utxoStore, multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3129,13 +3130,22 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 // SpendMulti bounds its own waits. Under strict lane input an item spending a parent without a lane
 // position is left out of the grouped call, which checks no parent, and returned with the failed
 // ones, so its own spend-only call refuses it.
-func spendGroupedFirst(ctx context.Context, store any, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
 	txs := make([]*bt.Tx, len(items))
 	for i, item := range items {
 		txs[i] = item.tx
 	}
 
 	refused := utxo.StrictSpendRefusals(context.WithoutCancel(ctx), store, txs)
+
+	// A failed read refuses every transaction it covered; each then reads its own parents.
+	for _, err := range refused {
+		if !utxo.IsLaneParentMissing(err) {
+			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
+
+			break
+		}
+	}
 
 	failed := items[:0:0]
 	grouped := items[:0:0]
