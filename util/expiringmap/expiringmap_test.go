@@ -500,6 +500,49 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 		require.False(t, ok)
 		require.Equal(t, int64(0), m.Weight())
 		require.False(t, m.SetIfAbsent("b", 11))
+
+		m.Set("c", 3)
+		m.Set("d", 11)
+		_, ok = m.Get("c")
+		require.True(t, ok, "an oversized value evicts nothing else")
+	})
+
+	t.Run("a key set again counts as new for the oldest-first order", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 4)
+		m.Set("c", 4)
+
+		_, ok := m.Get("b")
+		require.False(t, ok, "b is now the oldest")
+		_, ok = m.Get("a")
+		require.True(t, ok)
+	})
+
+	t.Run("an eviction veto leaves entries above a bound set later", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithEvictionFunction(func(string, int) bool { return false })
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(16), m.Weight())
+		m.Set("c", 1)
+		_, ok := m.Get("c")
+		require.False(t, ok, "a vetoed eviction drops the new entry")
+	})
+
+	t.Run("the insertion order stays within about twice the map", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithMaxWeight(1<<40, weigh)
+		t.Cleanup(m.Stop)
+
+		for i := 0; i < 10000; i++ {
+			m.Set("same", 1)
+		}
+
+		require.LessOrEqual(t, len(m.order), 2*m.Len()+65)
 	})
 
 	t.Run("replacing a key counts its weight once", func(t *testing.T) {

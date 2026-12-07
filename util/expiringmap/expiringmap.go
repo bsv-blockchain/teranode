@@ -11,6 +11,7 @@ type itemWrapper[V any] struct {
 	expiry  int64
 	addedAt int64
 	weight  int64
+	seq     uint64 // insertion sequence, unique where clock readings can repeat
 }
 
 // ExpiringMap is a map that expires items after a given duration.
@@ -35,6 +36,18 @@ type ExpiringMap[K comparable, V any] struct {
 	maxWeight int64
 	weigh     func(V) int64
 	weight    int64
+
+	// order lists entries by insertion under a weight bound, so the oldest-first
+	// policy evicts without scanning the map. An element whose key is gone or was
+	// set again since is stale and skipped; order[orderHead:] is still to visit.
+	order     []orderedKey[K]
+	orderHead int
+	seq       uint64
+}
+
+type orderedKey[K comparable] struct {
+	key K
+	seq uint64
 }
 
 // New creates a new ExpiringMap with the given expiry duration.
@@ -115,8 +128,9 @@ func (m *ExpiringMap[K, V]) WithMaxSize(n int) *ExpiringMap[K, V] {
 // replaces nothing: any earlier value for its key is removed. If an eviction
 // function vetoes an eviction, the new entry is dropped, as for WithMaxSize. A
 // max of 0 disables the bound. It applies alongside WithMaxSize. Entries
-// already in the map are weighed again with weigh, and evicted oldest first
-// until they fit.
+// already in the map are weighed with weigh and evicted under the configured
+// policy until they fit, unless the eviction function vetoes one, which
+// leaves them above the bound.
 func (m *ExpiringMap[K, V]) WithMaxWeight(maxWeight int64, weigh func(V) int64) *ExpiringMap[K, V] {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -134,8 +148,18 @@ func (m *ExpiringMap[K, V]) WithMaxWeight(maxWeight int64, weigh func(V) int64) 
 		m.weight += item.weight
 	}
 
-	if maxWeight > 0 && m.weight > maxWeight {
-		_ = m.evictUntilLocked(maxWeight)
+	m.order, m.orderHead = m.order[:0], 0
+
+	if maxWeight > 0 {
+		for key, item := range m.items {
+			m.order = append(m.order, orderedKey[K]{key: key, seq: item.seq})
+		}
+
+		sort.Slice(m.order, func(i, j int) bool { return m.order[i].seq < m.order[j].seq })
+
+		if m.weight > maxWeight {
+			_ = m.evictUntilLocked(maxWeight)
+		}
 	}
 
 	return m
@@ -182,8 +206,11 @@ func (m *ExpiringMap[K, V]) Set(key K, value V) {
 		expiry:  now.Add(m.expiry).UnixNano(),
 		addedAt: now.UnixNano(),
 		weight:  weight,
+		seq:     m.seq,
 	}
 	m.weight += weight
+	m.recordOrderLocked(key, m.seq)
+	m.seq++
 }
 
 // makeRoomLocked evicts what the size and weight caps need before key is set
@@ -221,44 +248,37 @@ func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 }
 
 // evictUntilLocked evicts entries under the configured policy until the summed
-// weight is at most target. The oldest-first policy orders the entries once, so
-// making room for one heavy entry costs one scan and a sort, not one scan per
-// evicted entry. It returns false when the eviction function vetoes an eviction
-// or nothing is left to evict. The caller must hold m.mu for writing.
+// weight is at most target. The oldest-first policy takes them from order, so
+// each eviction is one step, not a scan of the map. It returns false when the
+// eviction function vetoes an eviction or nothing is left to evict. The caller
+// must hold m.mu for writing.
 func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
-	if m.randomEviction {
-		for m.weight > target {
+	for m.weight > target {
+		if m.randomEviction {
 			if !m.evictOneLocked() {
 				return false
 			}
+
+			continue
 		}
 
-		return true
-	}
-
-	type aged struct {
-		key     K
-		addedAt int64
-	}
-
-	order := make([]aged, 0, len(m.items))
-	for key, item := range m.items {
-		order = append(order, aged{key: key, addedAt: item.addedAt})
-	}
-
-	sort.Slice(order, func(i, j int) bool { return order[i].addedAt < order[j].addedAt })
-
-	for _, entry := range order {
-		if m.weight <= target {
-			return true
+		if m.orderHead >= len(m.order) {
+			return false
 		}
 
-		item := m.items[entry.key]
+		entry := m.order[m.orderHead]
+
+		item, ok := m.items[entry.key]
+		if !ok || item.seq != entry.seq {
+			m.orderHead++
+			continue
+		}
 
 		if m.evictionFn != nil && !m.evictionFn(entry.key, item.item) {
 			return false
 		}
 
+		m.orderHead++
 		m.deleteLocked(entry.key)
 
 		if m.evictionCh != nil {
@@ -269,7 +289,33 @@ func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
 		}
 	}
 
-	return m.weight <= target
+	return true
+}
+
+// recordOrderLocked appends key to order under a weight bound, and drops the
+// stale and visited elements once they outnumber the live entries, so order
+// stays within about twice the map. The caller must hold m.mu for writing.
+func (m *ExpiringMap[K, V]) recordOrderLocked(key K, seq uint64) {
+	if m.maxWeight <= 0 {
+		return
+	}
+
+	m.order = append(m.order, orderedKey[K]{key: key, seq: seq})
+
+	if len(m.order) <= 2*len(m.items)+64 {
+		return
+	}
+
+	live := m.order[:0]
+
+	for _, entry := range m.order[m.orderHead:] {
+		if item, ok := m.items[entry.key]; ok && item.seq == entry.seq {
+			live = append(live, entry)
+		}
+	}
+
+	clear(m.order[len(live):])
+	m.order, m.orderHead = live, 0
 }
 
 // deleteLocked removes key and its weight. The caller must hold m.mu for writing.
@@ -305,8 +351,11 @@ func (m *ExpiringMap[K, V]) SetIfAbsent(key K, value V) bool {
 		expiry:  now.Add(m.expiry).UnixNano(),
 		addedAt: now.UnixNano(),
 		weight:  weight,
+		seq:     m.seq,
 	}
 	m.weight += weight
+	m.recordOrderLocked(key, m.seq)
+	m.seq++
 
 	return true
 }
@@ -496,6 +545,7 @@ func (m *ExpiringMap[K, V]) Clear() {
 
 	m.items = make(map[K]*itemWrapper[V])
 	m.weight = 0
+	m.order, m.orderHead = nil, 0
 }
 
 func (m *ExpiringMap[K, V]) clean() {
