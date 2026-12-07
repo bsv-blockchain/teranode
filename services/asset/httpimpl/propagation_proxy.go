@@ -15,9 +15,11 @@ import (
 // The target URL must be pre-validated by the caller.
 //
 // X-Forwarded-For carries one address, the client IP Asset itself resolved
-// (the key its own ban list and rate limits use), replacing any incoming chain.
-// Propagation trusts Asset as a proxy, so it keys on that client whatever sits
-// in front of Asset, and a client cannot strip or forge hops on the way.
+// (the key its own ban list and rate limits use), replacing any incoming chain,
+// so it is only as trustworthy as Asset's own trusted-proxy setting.
+// Propagation keys on it when its http_trustedProxies trusts Asset's address
+// (the default trusts private networks; a CIDR list also trusts loopback).
+// When it does not, as with direct, every proxied request shares Asset's key.
 func (h *HTTP) ProxyPropagationTx(target *url.URL, backendPath string) echo.HandlerFunc {
 	proxy := &httputil.ReverseProxy{
 		// Rewrite, unlike Director, drops the incoming X-Forwarded-* headers and
