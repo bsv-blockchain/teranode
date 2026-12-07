@@ -2375,8 +2375,28 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 }
 
 // rolledForwardTxMeta is the metadata of a record the store rolled forward in this call, built
-// from the transaction when the record cannot be read. The roll-forward leaves the record locked.
-// The lane position is not known, so block assembly gets none, as for a record created without one.
+// from the transaction when the record cannot be read. It is a copy, not the record, and four of
+// its fields differ from what the store holds. Each difference is one nothing reads from this meta:
+//
+//   - Locked is true, because the roll-forward leaves the record locked. The hand-off below unlocks
+//     it, as it does for a record this call created.
+//
+//   - LanePosition is unset, so at lane shadow block assembly is handed 0 and the txmeta send
+//     refuses and counts the entry under strict lane input, both as for a record created without
+//     one. The position is in the record; this call could not read it.
+//
+//   - BlockIDs is empty and UnminedSince is 0, because the mined state was not read. Nothing reads
+//     either from the meta validation returns: the mined write stamps the blocks, the txmeta cache
+//     carries neither, and every reader of UnminedSince (the creating sweep, the pruner's
+//     retention, block assembly's replay) reads it from the record.
+//
+//   - Fee is the caller's own, computed from the transaction, or 0 when the caller is
+//     outpoint-only: TxMetaDataFromTx needs extended inputs, which that path does not have. The
+//     store builds the meta the same way, so a readable record on that path carries 0 too. A
+//     caller that is not outpoint-only and hands a transaction whose inputs are not extended gets
+//     an error from here rather than a meta with a fee it cannot compute.
+//
+// Tx and SizeInBytes are exact, being computed from the caller's own transaction.
 func rolledForwardTxMeta(tx *bt.Tx, validationOptions *Options) (*meta.Data, error) {
 	fromTx := util.TxMetaDataFromTx
 	if validationOptions.OutpointOnlySpend {

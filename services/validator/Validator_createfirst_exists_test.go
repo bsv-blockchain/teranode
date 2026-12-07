@@ -238,17 +238,19 @@ func TestValidate_CreateFirst_ErrTxExistsCreating(t *testing.T) {
 }
 
 type eventBlockAssembly struct {
-	events *[]string
-	stored []chainhash.Hash
-	err    error
+	events        *[]string
+	stored        []chainhash.Hash
+	lanePositions []uint64
+	err           error
 }
 
-func (b *eventBlockAssembly) Store(_ context.Context, hash *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, _ uint64) (bool, error) {
+func (b *eventBlockAssembly) Store(_ context.Context, hash *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, lanePosition uint64) (bool, error) {
 	if b.err != nil {
 		return false, b.err
 	}
 
 	b.stored = append(b.stored, *hash)
+	b.lanePositions = append(b.lanePositions, lanePosition)
 	*b.events = append(*b.events, "store")
 
 	return true, nil
@@ -346,6 +348,48 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 		require.Equal(t, []chainhash.Hash{*childTx.TxIDChainHash()}, ba.stored)
 		require.Equal(t, []string{"store", "setLocked(false)"}, *shim.events, "this call is the only one that still owes the hand-off and the unlock")
 		require.False(t, md.Locked)
+	})
+
+	// The answer is built from the transaction, so the fields the record would have supplied are
+	// absent. Each is a divergence an operator or a later reader could act on, so they are pinned
+	// here rather than left to the comment on rolledForwardTxMeta.
+	t.Run("the answer built from the transaction says what the unreadable record would have", func(t *testing.T) {
+		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_handoff_fields", true)
+		shim.locked = true
+		shim.metaErr = errors.NewStorageError("read boom")
+		ba := withEventBlockAssembly(v, shim)
+
+		md, err := v.ValidateWithOptions(ctx, childTx, 500, creatingExistsOpts())
+
+		require.NoError(t, err)
+		require.Equal(t, childTx, md.Tx, "the transaction itself is exact")
+		require.NotZero(t, md.SizeInBytes, "the size is computed from the transaction, not read")
+
+		// No lane position: block assembly is handed 0, which it counts, as for a record created
+		// without one. The position is in the record; this call could not read it.
+		require.Zero(t, md.LanePosition)
+		require.Equal(t, []uint64{0}, ba.lanePositions, "block assembly is handed no lane position")
+
+		// The mined state was not read.
+		require.Empty(t, md.BlockIDs)
+		require.Zero(t, md.UnminedSince)
+
+		// OutpointOnlySpend builds the meta without a fee, as the store does on that path, so the
+		// hand-off carries 0 where a readable record would carry the stored fee.
+		require.Zero(t, md.Fee)
+	})
+
+	t.Run("rolledForwardTxMeta locks the record it stands for, and takes the fee rule of the caller", func(t *testing.T) {
+		_, childTx, _ := newCreatingExistsValidator(t, "creating_exists_handoff_meta", true)
+
+		// The block path passes OutpointOnlySpend, so the meta is built without a fee. The real-fee
+		// builder needs extended inputs, which an outpoint-only call does not have, so this is the
+		// branch the block hand-off takes.
+		md, err := rolledForwardTxMeta(childTx, &Options{OutpointOnlySpend: true})
+		require.NoError(t, err)
+		require.True(t, md.Locked, "the roll-forward leaves the record locked, and the hand-off's unlock clears it")
+		require.Zero(t, md.Fee)
+		require.NotZero(t, md.SizeInBytes)
 	})
 
 	t.Run("under strict lane input a rolled forward tx with no readable position still reaches block assembly then unlocks", func(t *testing.T) {
