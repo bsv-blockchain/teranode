@@ -138,7 +138,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
 	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
 	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
-	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil)
+	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil, nil)
 	if err != nil {
 		return err
 	}

@@ -867,13 +867,13 @@ func (sc *reorgScenario) prepareForwardSetWithLostDelta(t testing.TB, n int) {
 		return
 	}
 
-	sc.stp.releaseForkPrepared()
-
+	// as the child's build does: it holds the probe before its competitor leaves the slot
 	sc.prepareForwardSet(t, n)
 
-	child := forkEntries(sc.stp)[0]
+	child := forkEntries(sc.stp)[1]
 	child.lost = first.lost
 	child.firstMask, _ = markFirstSet(context.Background(), first.txMap, child.txMap, forkPrepareWorkers())
+	sc.stp.removeFork(first)
 }
 
 // With the winning blocks' set prepared, the fast path uses it: the winners' subtrees are not read
@@ -990,6 +990,15 @@ func TestReorgFastPath_MemoryGateChargesAPreparedSetToo(t *testing.T) {
 
 	require.NoError(t, recordingFastPath(&rec)(t, prepared))
 	require.Equal(t, []string{"memory"}, rec.reasons, "prepared, the set is charged all the same")
+
+	// a reorg that passed the gate ends its reservation with the reorg
+	reorgMemoryStats = func() (uint64, int64) { return live, 1 << 40 }
+	applied := newReorgScenario(t, smallScenarioConfig())
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, applied))
+	require.True(t, rec.applied, "declined: %v", rec.reasons)
+	require.Zero(t, applied.stp.reorgReserved, "the reorg's reservation ended with it")
 }
 
 // A canceled build can leave its partial set allocated until GC, so a replacement build must
