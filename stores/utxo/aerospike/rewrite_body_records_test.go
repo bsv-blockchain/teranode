@@ -152,6 +152,30 @@ func TestPlanBodyRewrite(t *testing.T) {
 	}
 }
 
+// TestWriteBytesCoversElementHeaders pins the guard's charge for a record with many outputs: at least
+// its outputs and utxos lists as Aerospike encodes them, with a header on every element.
+func TestWriteBytesCoversElementHeaders(t *testing.T) {
+	tx := bodyTestTx(t)
+	for range 500 {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	bins := bodyBins(t, tx)
+	kept, saving, _, err := planBodyRewrite(bins, rewriteTestLimits)
+	require.NoError(t, err)
+
+	encoded := int64(0)
+
+	for _, list := range [][]interface{}{kept, bins[fields.Utxos.String()].([]interface{})} {
+		for _, element := range list {
+			b, _ := element.([]byte)
+			encoded += int64(len(b)) + 3 // a blob of under 256 bytes: a 2-byte bin8 header and a particle type
+		}
+	}
+
+	require.GreaterOrEqual(t, writeBytes(saving.Kept), encoded)
+}
+
 // TestSpaceGuard pins the free-space guard: it lets writes through at or above the minimum,
 // holds them while the share is below it, and stops the run after the pause timeout or when the
 // share cannot be read.
