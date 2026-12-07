@@ -979,6 +979,26 @@ func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.
 			require.Equal(t, 2*competitor.txCount, child.txCount)
 			require.Equal(t, tc.kept, child.firstMask != nil)
 			require.Equal(t, tc.kept, child.lost != nil)
+
+			// a dropped probe is charged with the competitor's set until a GC; one the child keeps is
+			// charged when the child goes too, and once
+			probe := uint64(cap(competitor.lost.delta.D1))*forkLostNodeBytes + uint64(cap(competitor.lost.delta.D2))*chainhash.HashSize
+			set := competitor.txCount * fastPathSetBytesPerHash
+
+			retired, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+
+			if tc.kept {
+				require.Equal(t, set, retired, "the child still holds the probe")
+			} else {
+				require.Equal(t, set+probe, retired, "the dropped probe is charged")
+			}
+
+			f.stp.releaseForkPrepared()
+
+			retired, err = f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+			require.Equal(t, set+probe+child.txCount*fastPathSetBytesPerHash+uint64(len(child.firstMask))*8, retired, "the probe is charged once")
 		})
 	}
 }
