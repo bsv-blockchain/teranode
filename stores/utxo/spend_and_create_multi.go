@@ -673,11 +673,16 @@ func parentHoldsNoLanePosition(spends []*Spend) bool {
 	return false
 }
 
-// parentsWritten reports whether the first wave wrote the record of every parent of transaction i
-// in the list, so each holds the position the list took for it.
-func (l *listLanes) parentsWritten(i int) bool {
+// parentsHoldTakenPositions reports whether the first wave wrote the record of every parent of
+// transaction i in the list with the position the list took for it. A parent whose combined call
+// adopted another validator's position holds that one instead.
+func (l *listLanes) parentsHoldTakenPositions(i int, results []SpendAndCreateMultiResult) bool {
 	for _, p := range l.list.ParentsInList[i] {
 		if !l.wrote[p] {
+			return false
+		}
+
+		if md := results[p].Meta; md != nil && md.LanePosition != lane.None && md.LanePosition != l.positions[p] {
 			return false
 		}
 	}
@@ -733,7 +738,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 					own = append(own, l.positions[i])
 					parents = append(parents, want)
 					held = append(held, l.copies[i])
-				case want == nil && l.copies[i] != nil && !l.parentsWritten(i):
+				case want == nil && l.copies[i] != nil && !l.parentsHoldTakenPositions(i, results):
 					txids = append(txids, l.list.TxIDs[i])
 					own = append(own, l.positions[i])
 					parents = append(parents, nil)

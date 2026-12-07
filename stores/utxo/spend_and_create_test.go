@@ -709,6 +709,28 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 			"every slot follows the record, from what it holds")
 	})
 
+	// A taken proposal that may still sit in a fresh slot never goes back for reuse; one the create
+	// carried and an existing record refused does.
+	for _, tc := range []struct {
+		name     string
+		spends   []*Spend
+		returned []uint64
+	}{
+		{name: "an adopted proposal is not returned when the record exists", spends: []*Spend{held(other), fresh()}},
+		{name: "a kept proposal is returned when the record exists", spends: []*Spend{fresh(), fresh()}, returned: []uint64{proposed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newStore(t, tc.spends...)
+			src := &returningSource{position: proposed}
+			a.SetLanePositionSource(src)
+			a.createErr = MarkLanePositionUnwritten(errors.NewTxExistsError("exists"))
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			require.Equal(t, tc.returned, src.returned)
+		})
+	}
+
 	t.Run("a create whose outcome is unknown moves nothing", func(t *testing.T) {
 		a := newStore(t, held(other), fresh())
 		a.createErr = context.DeadlineExceeded
