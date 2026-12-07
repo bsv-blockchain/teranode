@@ -154,17 +154,17 @@ func TestStreamBuilder_DoesNotExtendFromItself(t *testing.T) {
 // transactions hold gigabytes of outputs.
 func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 	tests := []struct {
-		name            string
-		limit           int
-		outputLimit     int
-		outputsPerTx    int
-		wantTxs         int
-		wantMaxOutputs  int
-		wantRememberAny bool
+		name           string
+		limit          int
+		outputLimit    int
+		outputsPerTx   int
+		wantTxs        int
+		wantMaxOutputs int
+		thenOversized  bool
 	}{
-		{"by transactions", 4, 1000, 1, 4, 4, true},
-		{"by outputs", 100, 25, 10, 2, 25, true},
-		{"a transaction over the output bound is not remembered", 100, 25, 30, 0, 0, false},
+		{"by transactions", 4, 1000, 1, 4, 4, false},
+		{"by outputs", 100, 25, 10, 2, 25, false},
+		{"a transaction over the output bound is not remembered and evicts nothing", 100, 25, 10, 2, 25, true},
 	}
 
 	for _, tt := range tests {
@@ -183,6 +183,16 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 				added = append(added, *tx.TxIDChainHash())
 			}
 
+			if tt.thenOversized {
+				oversized := simpleFundingTx(t, 999)
+				for extra := 0; extra < tt.outputLimit; extra++ {
+					require.NoError(t, oversized.PayToAddress("1BitcoinEaterAddressDontSendf59kuE", uint64(extra+1)))
+				}
+
+				require.NoError(t, b.AddTx(oversized, oversized.TxIDChainHash()))
+				require.NotContains(t, b.recentOutputs, *oversized.TxIDChainHash())
+			}
+
 			remembered := 0
 			for _, outputs := range b.recentOutputs {
 				remembered += len(outputs)
@@ -192,7 +202,7 @@ func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
 				"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
 			require.LessOrEqual(t, remembered, tt.wantMaxOutputs, "the outputs remembered must be bounded too")
 			require.Equal(t, remembered, b.recentOutputCount, "the running count must match what is held")
-			require.Equal(t, tt.wantRememberAny, remembered > 0)
+			require.Positive(t, remembered)
 
 			for _, hash := range added[len(added)-tt.wantTxs:] {
 				require.Contains(t, b.recentOutputs, hash, "eviction takes the oldest, so the newest parents stay")

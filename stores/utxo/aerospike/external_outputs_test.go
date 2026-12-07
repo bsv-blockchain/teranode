@@ -406,6 +406,10 @@ func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T)
 
 			require.NoError(t, err)
 			require.Equal(t, uint64(1000), parentOutputs.output(0).Satoshis)
+
+			// Each era is its own entry, since the era rule decides which outputs are kept.
+			_, err = s.externalParentOutputs(ctx, parentHash, preGenesisHeight)
+			require.Error(t, err)
 		})
 	}
 }
