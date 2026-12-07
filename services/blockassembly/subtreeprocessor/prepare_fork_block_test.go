@@ -944,6 +944,39 @@ func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
 	}
 }
 
+// A reorg waits for every let-go build to end, so each step a build can block in ends with its
+// context: a cancel while any of the build's store reads is held ends the build there.
+func TestPrepareForkBlock_ACancelledBuildEndsAtEveryRead(t *testing.T) {
+	f := newForkFixture(t)
+	start := f.gated.reads.Load()
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+	reads := f.gated.reads.Load() - start
+	require.GreaterOrEqual(t, reads, int32(4), "the bind reads the first and last subtree, the build reads both")
+
+	for held := int32(1); held <= reads; held++ {
+		t.Run(fmt.Sprintf("read %d of %d", held, reads), func(t *testing.T) {
+			f := newForkFixture(t)
+			f.gated.from.Store(f.gated.reads.Load() + held)
+			f.gated.hold()
+			defer f.gated.release()
+
+			f.stp.PrepareBlock(f.block)
+			entries := forkEntries(f.stp)
+			require.Len(t, entries, 1)
+			require.Eventually(t, func() bool { return f.gated.reads.Load() >= f.gated.from.Load() }, 10*time.Second, time.Millisecond)
+
+			f.stp.releaseForkPrepared()
+
+			select {
+			case <-entries[0].done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the build did not end with the store still held")
+			}
+		})
+	}
+}
+
 // The child keeps the competitor's set for the first-winner mask only if the memory still fits when
 // the child's set is built, with the probe's delta and the mask charged: the heap is sampled again
 // after the child's own gate has passed.

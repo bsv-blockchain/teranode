@@ -32,6 +32,7 @@ type gatedStore struct {
 	blob.Store
 	gate  atomic.Pointer[chan struct{}]
 	reads atomic.Int32
+	from  atomic.Int32 // with hold, the first read that is held; 0 holds every read
 	read  sync.Map // key -> *atomic.Int64, the bytes read through its readers
 }
 
@@ -47,9 +48,9 @@ func (g *gatedStore) release() {
 }
 
 func (g *gatedStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
-	g.reads.Add(1)
+	n := g.reads.Add(1)
 
-	if ch := g.gate.Load(); ch != nil {
+	if ch := g.gate.Load(); ch != nil && n >= g.from.Load() {
 		select {
 		case <-*ch:
 		case <-ctx.Done():
