@@ -1982,8 +1982,8 @@ func (s inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, fields
 	return data, err
 }
 
-// A transaction whose parents' spends cannot be undone, or a block whose transactions cannot be
-// listed, must stop the rewind before it writes anything, in a dry run too.
+// Below the checkpoint, a transaction whose parents' spends cannot be undone, or a block whose
+// transactions cannot be listed, must stop the rewind before it writes anything, in a dry run too.
 func TestRewind_RefusesATransactionWithoutRecordedInputsBeforeAnyChange(t *testing.T) {
 	for _, tc := range []struct {
 		dryRun, subtreeMissing bool
