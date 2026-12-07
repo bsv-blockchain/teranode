@@ -367,6 +367,21 @@ func TestPrepareForkBlock_MiddleLengthCheckReadsOnlyTheHeader(t *testing.T) {
 func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	f := newForkFixture(t)
 
+	// the tip moves while the block is bound: no set is built
+	f.gated.hold()
+
+	reads := f.gated.reads.Load()
+
+	f.stp.PrepareBlock(f.block)
+	require.Eventually(t, func() bool { return f.gated.reads.Load() > reads }, 10*time.Second, time.Millisecond)
+
+	f.stp.currentBlockHeader.Store(f.block.Header)
+	f.gated.release()
+
+	require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
+
+	f.stp.currentBlockHeader.Store(f.tip)
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
