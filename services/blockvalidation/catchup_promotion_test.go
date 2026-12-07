@@ -236,8 +236,8 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 	require.Equal(t, 2, client.runCalls, "IDLE refusal must stop further retries")
 }
 
-// A failed run asks for RUN only when its last header is within ten blocks of the tip, so a node
-// still catching up keeps the batch path; a failed fork reaching further also stays catching.
+// One row per rule for whether a catchup run asks for RUN: a failed run's last header ten or eleven
+// blocks from the tip, a failed run at the tip, a successful run, and a failed run with an unreadable tip.
 func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	failed := errors.NewProcessingError("peer data unavailable")
 
