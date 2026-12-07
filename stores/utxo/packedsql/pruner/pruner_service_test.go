@@ -114,7 +114,8 @@ func TestPruneDeletesTombstoned(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		tx := newParentTx(t, 810_000+uint64(i)*1000)
 
-		_, err := store.Create(ctx, tx, 100)
+		_, err := store.Create(ctx, tx, 100,
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: uint32(i + 1), BlockHeight: 100, OnLongestChain: true}))
 		require.NoError(t, err)
 
 		dah := int64(150)

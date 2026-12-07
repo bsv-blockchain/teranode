@@ -6,6 +6,8 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	packedpruner "github.com/bsv-blockchain/teranode/stores/utxo/packedsql/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -65,7 +67,8 @@ func TestPruneDefensiveScansAllSlots(t *testing.T) {
 
 	parent := newShiftedParentTx(t)
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := store.Create(ctx, parent, 100,
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
 	var page0Count int
@@ -97,4 +100,42 @@ func TestPruneDefensiveScansAllSlots(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx,
 		`SELECT count(*) FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&n))
 	require.Equal(t, 1, n)
+}
+
+// TestPruneSkipsUnminedRowsAndClearsStaleDAH pins that a fully spent tx moved off the main chain
+// keeps its row (it is back in the mempool) and loses the stale delete_at_height.
+func TestPruneSkipsUnminedRowsAndClearsStaleDAH(t *testing.T) {
+	for _, defensive := range []bool{false, true} {
+		store, pool, tSettings := newStoreAndPool(t, defensive)
+		ctx := context.Background()
+
+		tx := newParentTx(t, 840_000)
+
+		_, err := store.Create(ctx, tx, 100,
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		_, err = pool.Exec(ctx, `UPDATE packed_txs SET delete_at_height = 150 WHERE hash = $1`, tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		require.NoError(t, store.SetBlockHeight(160))
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, false))
+
+		svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool})
+		require.NoError(t, err)
+
+		deleted, err := svc.Prune(ctx, 1_000, "testblock")
+		require.NoError(t, err)
+		require.Zero(t, deleted, "defensive=%t: an unmined tx must not be pruned", defensive)
+
+		var (
+			n   int
+			dah *int64
+		)
+
+		require.NoError(t, pool.QueryRow(ctx,
+			`SELECT count(*), max(delete_at_height) FROM packed_txs WHERE hash = $1`, tx.TxIDChainHash()[:]).Scan(&n, &dah))
+		require.Equal(t, 1, n)
+		require.Nil(t, dah, "defensive=%t: the stale DAH must be cleared", defensive)
+	}
 }
