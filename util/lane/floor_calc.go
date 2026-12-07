@@ -134,10 +134,21 @@ func NewFloorBuilder(laneNum uint8, prev *Floor) (*FloorBuilder, error) {
 	return &FloorBuilder{lane: laneNum, fl: fl}, nil
 }
 
-// Fold folds one map row of block blockID into the floor.
+// maxFloorGap is the widest stretch above the floor one fold may list. Listed as one run it holds
+// a container per 65,536 positions, each at least 8 bytes encoded, so a wider one alone passes
+// MaxFloorListedBytes.
+const maxFloorGap = uint64(MaxFloorListedBytes/8) << 16
+
+// Fold folds one map row of block blockID into the floor. A row ending maxFloorGap or more above
+// the floor is refused before the fold lists that stretch, even when a row not yet folded would
+// take part of it.
 func (b *FloorBuilder) Fold(blockID uint32, r MapRow) error {
 	if r.Lane != b.lane {
 		return errors.NewProcessingError("lane %d floor given block %d's row of lane %d", b.lane, blockID, r.Lane)
+	}
+
+	if r.Last >= b.fl.floor && r.Last-b.fl.floor >= maxFloorGap {
+		return errors.NewProcessingError("lane %d floor %d: block %d's row ending at %d would list more than the floor can hold", b.lane, b.fl.floor, blockID, r.Last)
 	}
 
 	ir, err := loadRow(blockID, r)

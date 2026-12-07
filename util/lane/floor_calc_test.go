@@ -130,3 +130,14 @@ func TestFloorBuilderRefusesAnotherLanesFloorOrRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, b.Fold(1, rowsTaking(t, 4, [2]uint64{1, 10})[0]))
 }
+
+// A row so far above the floor that listing the stretch alone passes the list limit is refused
+// before the fold builds that list.
+func TestFloorBuilderRefusesARowPastTheWidestGap(t *testing.T) {
+	b, err := NewFloorBuilder(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Fold(1, rowsTaking(t, 3, [2]uint64{1, 10})[0]))
+
+	far := uint64(11) + maxFloorGap
+	require.ErrorContains(t, b.Fold(2, rowsTaking(t, 3, [2]uint64{far, far})[0]), "more than the floor can hold")
+}
