@@ -9,7 +9,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
@@ -247,59 +246,39 @@ func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
 	return ops
 }
 
-// A level wider than one chunk is read in sorted chunks of about parentOutputsChunkSize, and
-// no parent's outpoints are split across two calls, so a parent the store cannot cache is read once.
-func Test_prefetchLevelParents_ReadsInParentAlignedChunks(t *testing.T) {
+// A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
+// outpoints, each asked once, so a fan-out parent's outpoints share as few calls as they can.
+func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
 	const children = 2*parentOutputsChunkSize + 7
 
-	for _, tt := range []struct {
-		name      string
-		parents   int
-		wantCalls int
-	}{
-		{"one parent wider than a chunk is one call", 1, 1},
-		{"three parents: a chunk runs on to its last parent's end", 3, 2},
-		{"a parent per child: chunks of parentOutputsChunkSize", children, 3},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			server, cleanup := setupTestServer(t)
-			defer cleanup()
-
-			levelTxs := make([]missingTx, 0, children)
-			for i := 0; i < children; i++ {
-				levelTxs = append(levelTxs, missingTx{tx: mkExtendedTx(t, parentHex(1+i%tt.parents), uint32(i)), idx: i}) //nolint:gosec // test sizes
-			}
-
-			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: minedAnswer}
-			server.utxoStore = store
-
-			got, err := server.prefetchLevelParents(context.Background(), levelTxs)
-			require.NoError(t, err)
-			require.Len(t, got, children)
-			require.Len(t, store.calls, tt.wantCalls)
-
-			var all []utxostore.Outpoint
-
-			callOf := map[chainhash.Hash]int{}
-
-			for i, call := range store.calls {
-				require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
-
-				for _, outpoint := range call {
-					if first, seen := callOf[outpoint.TxID]; seen {
-						require.Equal(t, first, i, "parent %s is read by two calls", outpoint.TxID)
-					}
-
-					callOf[outpoint.TxID] = i
-				}
-
-				all = append(all, call...)
-			}
-
-			slices.SortFunc(all, compareOutpoints)
-			require.Len(t, slices.CompactFunc(all, func(a, b utxostore.Outpoint) bool { return a == b }), children, "every outpoint is asked once")
-		})
+	levelTxs := make([]missingTx, 0, children)
+	for i := 0; i < children; i++ {
+		levelTxs = append(levelTxs, missingTx{tx: mkExtendedTx(t, parentHex(1+i%3), uint32(i)), idx: i}) //nolint:gosec // test sizes
 	}
+
+	store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: minedAnswer}
+	server.utxoStore = store
+
+	got, err := server.prefetchLevelParents(context.Background(), levelTxs)
+	require.NoError(t, err)
+	require.Len(t, got, children)
+	require.Len(t, store.calls, 3)
+
+	var all []utxostore.Outpoint
+
+	for _, call := range store.calls {
+		require.LessOrEqual(t, len(call), parentOutputsChunkSize)
+		require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
+
+		all = append(all, call...)
+	}
+
+	slices.SortFunc(all, compareOutpoints)
+	require.Len(t, slices.CompactFunc(all, func(a, b utxostore.Outpoint) bool { return a == b }), children, "every outpoint is asked once")
+	require.True(t, slices.IsSortedFunc(all, compareOutpoints))
 }
 
 func compareOutpoints(a, b utxostore.Outpoint) int {

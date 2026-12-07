@@ -1983,10 +1983,11 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 // outpoint a level's transactions spend, and returns the answers keyed by outpoint
 // for validator.Options.PrefetchedOutputs.
 //
-// It deduplicates shared parents: the outpoints are sorted, and a chunk never splits
-// one parent's outpoints, so a fan-out level (one funding tx, many children) asks for
-// that parent in one call. Like the validator's own read, the level keeps only the
-// answers for the outputs it spends, never a whole parent.
+// It deduplicates shared parents: a fan-out level (one funding tx, many children) asks
+// for each outpoint once, not the parent once per child. The outpoints are sorted, so
+// one parent's outpoints share as few calls as they can, and a call holds at most
+// parentOutputsChunkSize outpoints, as the batched path's do. Like the validator's own
+// read, the level keeps only the answers for the outputs it spends, never a whole parent.
 //
 // An outpoint whose parent the store does not hold (ParentOutputTxNotFound) is
 // omitted: the parent may live in a later batch (cross-subtree), and the validator
@@ -2034,8 +2035,8 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
 
-	for chunkStart, chunkEnd := 0, 0; chunkStart < len(outpoints); chunkStart = chunkEnd {
-		chunkEnd = parentAlignedChunkEnd(outpoints, chunkStart, parentOutputsChunkSize)
+	for chunkStart := 0; chunkStart < len(outpoints); chunkStart += parentOutputsChunkSize {
+		chunkEnd := min(chunkStart+parentOutputsChunkSize, len(outpoints))
 
 		g.Go(func() error {
 			chunk, err := u.utxoStore.ParentOutputsForValidation(gCtx, outpoints[chunkStart:chunkEnd])
@@ -2072,18 +2073,6 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	}
 
 	return result, nil
-}
-
-// parentAlignedChunkEnd is the end of the chunk of sorted outpoints that starts at start: size
-// outpoints on, moved forward past the rest of the last parent's outpoints so that no parent is
-// read by two calls.
-func parentAlignedChunkEnd(outpoints []utxostore.Outpoint, start, size int) int {
-	end := min(start+size, len(outpoints))
-	for end < len(outpoints) && outpoints[end].TxID == outpoints[end-1].TxID {
-		end++
-	}
-
-	return end
 }
 
 // buildParentMapFromLevel builds a hash map of all transactions in a level for quick parent lookups.

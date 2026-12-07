@@ -236,7 +236,7 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 		{name: "fanout_1x180k_spent20k", parents: 1, outputs: 180_000, children: 20_000, stride: 9},
 		{name: "fanout_1x180k_spent20k_cache1MiB", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20},
 		{name: "fanout_1x180k_spent20k_cache1MiB_serial", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 1},
-		{name: "fanout_1x180k_spent20k_cache1MiB_serial_batches", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 1, batches: 1},
+		{name: "fanout_1x180k_spent20k_cache1MiB_4chunks", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 4},
 	}
 
 	storeURL := benchStoreURL(b, "aerospike")
