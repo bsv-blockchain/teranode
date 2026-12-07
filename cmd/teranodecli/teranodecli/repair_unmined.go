@@ -709,9 +709,10 @@ func markBlock(ctx context.Context, store utxostore.Store, blockHash chainhash.H
 }
 
 // confirmBlockStillOnMain checks the block again after its write. Unless the check confirms the block is
-// still on the main chain, it takes the block id back off every record it attempted, which puts an
-// unmined mark back on a record left with no block (at a height the store picks, not the original one),
-// and returns false. The undo runs even after the command is cancelled.
+// still on the main chain, it tries to take the block id back off every record it attempted, which puts
+// an unmined mark back on a record left with no block (at a height the store picks, not the original
+// one), and returns false. The undo runs even after the command is cancelled. It reports each record
+// whose undo the store refuses and does not retry it.
 func confirmBlockStillOnMain(ctx context.Context, chain repairUnminedChain, store utxostore.Store, blockHash chainhash.Hash, info utxostore.MinedBlockInfo, attempted []*chainhash.Hash, result *repairUnminedResult, out io.Writer) bool {
 	onMain, err := onMainChain(ctx, chain, info.BlockID)
 	if err == nil && onMain {
