@@ -451,6 +451,8 @@ The metered blob store wrapper records these metrics for each store. The `store`
 | `teranode_blob_errors_total` | CounterVec | Number of blob store calls that failed, by `store`. Not-found results, cancelled calls and blobs that already exist are not counted |
 | `teranode_blob_read_duration_seconds` | HistogramVec | Duration of blob store read calls in seconds, by `store`. `GetIoReader` measures the time to open the reader |
 | `teranode_blob_write_duration_seconds` | HistogramVec | Duration of blob store write calls in seconds, by `store`. `SetFromReader` includes the time to read the source |
+| `teranode_blob_file_stale_temp_files_removed_total` | Counter | Temp files older than an hour removed by the file blob store's sweep at open |
+| `teranode_blob_file_stale_temp_bytes_removed_total` | Counter | Bytes of temp files older than an hour removed by the file blob store's sweep at open |
 
 ## Aerospike Service Metrics
 
