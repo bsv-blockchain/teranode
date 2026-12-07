@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -206,43 +207,113 @@ func awaitEnsure(t *testing.T, done <-chan error) error {
 
 // TestPartitionCreationWaitsForTheAdvisoryLock: the lock is what keeps a second store from
 // running DDL at all. While another session holds the partition's key, the ensure must wait
-// before its state read, and once the key is released it must create and attach the partition.
+// before its state read. Released, it creates and attaches the partition; cancelled, it fails
+// on the lock and leaves nothing behind.
 func TestPartitionCreationWaitsForTheAdvisoryLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"released", false},
+		{"cancelled", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			const height = 700_000
+
+			child := fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks)
+
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = holder.Rollback(ctx) }()
+
+			_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(child))
+			require.NoError(t, err)
+
+			ensureCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			done := make(chan error, 1)
+
+			go func() { done <- s.ensureTxBodyPartition(ensureCtx, height) }()
+
+			require.Eventually(t, func() bool { return waitingOn(s, ctx, "advisory") }, 10*time.Second, 10*time.Millisecond,
+				"the ensure must wait for the partition's advisory lock")
+
+			requireAbsent(t, s, ctx, child, "no DDL may run while another session holds the partition's lock")
+
+			select {
+			case err := <-done:
+				t.Fatalf("the ensure returned while the lock was held: %v", err)
+			default:
+			}
+
+			if tc.cancel {
+				cancel()
+				require.ErrorContains(t, awaitEnsure(t, done), "lock partition attach of "+child)
+				requireAbsent(t, s, ctx, child, "a cancelled ensure must leave nothing behind")
+
+				return
+			}
+
+			require.NoError(t, holder.Rollback(ctx))
+			require.NoError(t, awaitEnsure(t, done))
+			requireAttached(t, s, ctx, "tx_body", child)
+		})
+	}
+}
+
+// requireAbsent fails the test if a relation of the given name exists.
+func requireAbsent(t *testing.T, s *Store, ctx context.Context, name, msg string) {
+	t.Helper()
+
+	var exists bool
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists))
+	require.False(t, exists, msg)
+}
+
+// TestPartitionCreationReportsStorageErrors: a statement that fails after the lock is taken
+// returns its error and leaves no partition, whether it fails at once or only at commit.
+func TestPartitionCreationReportsStorageErrors(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newTestStore(t)
 
-	const height = 700_000
-
-	child := fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks)
-
-	holder, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = holder.Rollback(ctx) }()
-
-	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(child))
+	// A deferred foreign key is checked at COMMIT, so an insert that breaks it lets every
+	// statement of the ensure succeed and fails only the commit.
+	_, err := s.pool.Exec(ctx, `CREATE TABLE commit_probe_ref (k int PRIMARY KEY);
+		CREATE TABLE commit_probe (k int REFERENCES commit_probe_ref DEFERRABLE INITIALLY DEFERRED)`)
 	require.NoError(t, err)
 
-	done := make(chan error, 1)
-
-	go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
-
-	require.Eventually(t, func() bool { return waitingOn(s, ctx, "advisory") }, 10*time.Second, 10*time.Millisecond,
-		"the ensure must wait for the partition's advisory lock")
-
-	var exists bool
-	require.NoError(t, s.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, child).Scan(&exists))
-	require.False(t, exists, "no DDL may run while another session holds the partition's lock")
-
-	select {
-	case err := <-done:
-		t.Fatalf("the ensure returned while the lock was held: %v", err)
-	default:
+	for _, tc := range []struct {
+		name string
+		spec partitionSpec
+		want string
+	}{
+		{"state read", partitionSpec{parent: "no_such_parent", child: "no_such_parent_w0", key: "k", lo: 0, hi: 1},
+			"read partition state of no_such_parent_w0"},
+		{"commit", partitionSpec{parent: "tx_body", child: "tx_body_w14583", key: "created_height", lo: 699_984, hi: 700_032,
+			after: []string{`INSERT INTO commit_probe VALUES (1)`}},
+			"commit partition attach of tx_body_w14583"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorContains(t, s.ensureAttachedPartition(ctx, tc.spec), tc.want)
+			requireAbsent(t, s, ctx, tc.spec.child, "a failed ensure must leave no partition")
+		})
 	}
 
-	require.NoError(t, holder.Rollback(ctx))
-	require.NoError(t, awaitEnsure(t, done))
-	requireAttached(t, s, ctx, "tx_body", child)
+	// The fallback's re-read counts a read it could not make as "not attached", so the ensure
+	// returns the error it already has rather than claiming success.
+	spec := partitionSpec{parent: "tx_body", child: "tx_body_w14584", key: "created_height", lo: 700_032, hi: 700_080}
+	require.NoError(t, s.ensureAttachedPartition(ctx, spec))
+	require.True(t, s.partitionAttached(ctx, spec))
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, s.partitionAttached(cancelled, spec), "a failed read must not report the partition attached")
 }
 
 // TestPartitionCreationToleratesAPeerWithoutTheLock: during a rolling upgrade an older binary
@@ -340,23 +411,30 @@ func TestIsConcurrentCreate(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		sql  string
+		sql  string // raised by PostgreSQL; empty for the rows that carry err instead
+		err  error
 		code string
 		want bool
 	}{
 		// A table's row type colliding with a type that has no relation of its own: what an
 		// unlocked peer's committed table produces when its row type is seen before its relation.
-		{"duplicate object", `CREATE TABLE concurrent_create_probe (x int)`, usql.PgErrDuplicateObject, true},
-		{"duplicate table", `CREATE TABLE concurrent_create_table (k int)`, usql.PgErrDuplicateTable, true},
-		{"unique violation", `INSERT INTO concurrent_create_table VALUES (1)`, usql.PgErrUniqueViolation, true},
-		{"anything else", `SELECT 1/0`, "22012", false},
+		{"duplicate object", `CREATE TABLE concurrent_create_probe (x int)`, nil, usql.PgErrDuplicateObject, true},
+		{"duplicate table", `CREATE TABLE concurrent_create_table (k int)`, nil, usql.PgErrDuplicateTable, true},
+		{"unique violation", `INSERT INTO concurrent_create_table VALUES (1)`, nil, usql.PgErrUniqueViolation, true},
+		{"anything else", `SELECT 1/0`, nil, "22012", false},
+		{"not a postgres error", "", stderrors.New("connection reset"), "", false},
+		{"wrapped non-postgres error", "", fmt.Errorf("exec: %w", context.Canceled), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := s.pool.Exec(ctx, tc.sql)
+			err := tc.err
+			if tc.sql != "" {
+				_, err = s.pool.Exec(ctx, tc.sql)
 
-			var pgErr *pgconn.PgError
-			require.ErrorAs(t, err, &pgErr)
-			require.Equal(t, tc.code, pgErr.Code, "%v", err)
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr)
+				require.Equal(t, tc.code, pgErr.Code, "%v", err)
+			}
+
 			require.Equal(t, tc.want, isConcurrentCreate(err), "%v", err)
 		})
 	}
