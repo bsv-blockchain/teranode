@@ -136,7 +136,9 @@ type storeItem struct {
 	result   chan StoreResult
 }
 
-// NewStoreQueue returns a queue that holds at most maxBytes of requests.
+// NewStoreQueue returns a queue that admits chain requests up to maxBytes of estimated store size.
+// It does not bound the backlog: a request that does not fit waits in the queue uncharged, a snapshot
+// is admitted past the limit, and one request larger than the limit is admitted when nothing is held.
 func NewStoreQueue(maxBytes uint64) *StoreQueue {
 	return &StoreQueue{
 		limit: maxBytes, wake: make(chan struct{}),
