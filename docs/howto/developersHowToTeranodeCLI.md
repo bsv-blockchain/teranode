@@ -385,7 +385,7 @@ ever synced with the catch-up checkpoint override (`blockvalidation_catchup_chec
 
 Options:
 
-- `--dry-run` - Check every file and report what would be converted; it changes no file and no transaction record. Opening the store still does its normal Aerospike startup: it registers the Lua module, creates any missing indexes, and writes and deletes one probe record
+- `--dry-run` - Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)
 - `--workers` - Files converted at once (default: 8)
 - `--limit` - Stop after this many files (default: 0, all)
 

@@ -57,9 +57,9 @@ Do not run it on a node that ever synced with the catch-up checkpoint override
 (blockvalidation_catchup_checkpoint_hash with _height): its records below the checkpoint may not be on
 the checkpointed chain. While the override is set the command trims nothing.
 
---dry-run writes no file and changes no transaction record. Opening the store still does its normal
-startup in Aerospike: it registers the Lua module and creates the indexes if they are missing, and
-writes and deletes one probe record.`
+--dry-run converts no file and changes no transaction record. Opening the blockchain and Aerospike
+stores still makes their normal startup writes: in Aerospike the Lua module, any missing indexes,
+probe records and the layout marker.`
 
 type trimExternalTxsFlags struct {
 	dryRun  *bool
@@ -69,7 +69,7 @@ type trimExternalTxsFlags struct {
 
 func registerTrimExternalTxsFlags(fs *flag.FlagSet) *trimExternalTxsFlags {
 	return &trimExternalTxsFlags{
-		dryRun:  fs.Bool("dry-run", false, "Check every file and report what would be converted, writing nothing"),
+		dryRun:  fs.Bool("dry-run", false, "Check every file and report what would be converted, converting nothing"),
 		limit:   fs.Int("limit", 0, "Stop after this many files (0 = all)"),
 		workers: fs.Int("workers", 8, "Files converted at once"),
 	}
