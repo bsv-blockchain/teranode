@@ -217,8 +217,10 @@ func (m *ExpiringMap[K, V]) Set(key K, value V) {
 // to value, removes an existing entry for key once there is room, and returns
 // value's weight. It returns false when value cannot be kept: it is heavier
 // than the weight cap, which drops an existing entry for key too, or the
-// eviction function vetoed an eviction, which leaves an existing entry for key
-// as it was. The caller must hold m.mu for writing.
+// eviction function vetoed an eviction. A veto leaves an existing entry for
+// key in place, unless an earlier eviction in the same attempt took it, which
+// the eviction function allowed and was told of. The caller must hold m.mu for
+// writing.
 func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 	var weight int64
 	if m.weigh != nil {

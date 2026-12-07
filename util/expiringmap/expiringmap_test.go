@@ -535,6 +535,25 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 		require.Equal(t, int64(8), m.Weight())
 	})
 
+	t.Run("a re-Set whose own old entry was evicted before a veto leaves neither", func(t *testing.T) {
+		var evicted []string
+
+		m := New[string, int](time.Hour).WithEvictionFunction(func(key string, _ int) bool {
+			evicted = append(evicted, key)
+			return key != "b"
+		}).WithMaxWeight(10, weigh)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 8)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, []string{"a", "b"}, evicted, "the eviction function allowed a and was asked about b")
+		require.Equal(t, int64(4), m.Weight())
+	})
+
 	t.Run("a re-Set counts only the new weight", func(t *testing.T) {
 		m := newMap()
 		m.Set("a", 6)
