@@ -3122,8 +3122,9 @@ var groupedSpendChunkSpends = 1 << 18
 // spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
 // groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
 // Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
-// call does; a spend batcher enqueue that blocks does not see that deadline. A call does not start
-// once ctx is done, as a per-transaction call does not.
+// call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
+// before each call, as before each per-transaction call, so a cancel after that check does not stop
+// that call.
 func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
 	failed := items[:0:0]
 

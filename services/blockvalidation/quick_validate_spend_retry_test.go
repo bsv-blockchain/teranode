@@ -351,7 +351,8 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		require.NoError(t, spy.callCtxs[0].err, "the cancel does not reach the call in flight")
 	})
 
-	// A call closes once its spends reach groupedSpendChunkSpends, counted over whole transactions.
+	// A call closes once its spends reach groupedSpendChunkSpends, counted over whole transactions,
+	// and a failure in a later call is spent again as that call's own transaction.
 	t.Run("grouped store: a call closes at the spend count", func(t *testing.T) {
 		chunk := groupedSpendChunkSpends
 		groupedSpendChunkSpends = 2
@@ -367,8 +368,13 @@ func TestSpendBatchWithRetry(t *testing.T) {
 			tx.Inputs = append(tx.Inputs, input)
 		}
 
+		spy.callsByTx = map[chainhash.Hash]int{}
+		spy.failuresLeft[*txs[2].TxIDChainHash()] = 1
+		spy.failErr[*txs[2].TxIDChainHash()] = errors.NewStorageError("transient device overload")
+
 		require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
 		require.Equal(t, [][]*bt.Tx{txs[:2], txs[2:]}, spy.multiCalls)
+		require.Equal(t, map[chainhash.Hash]int{*txs[0].TxIDChainHash(): 1, *txs[1].TxIDChainHash(): 1, *txs[2].TxIDChainHash(): 2}, spy.callsByTx)
 	})
 
 	t.Run("grouped store: a cancel during the grouped call fails the pass though every spend succeeded", func(t *testing.T) {
