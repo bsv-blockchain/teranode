@@ -68,8 +68,9 @@ func forkPrepareWorkers() int {
 // forkSetFits charges a competitor's set on top of the current live sample, which may have
 // been taken by a GC before the set was allocated. This can double-count the set after a GC.
 // The set and pending bytes must fit within three quarters of the memory limit. The pending
-// count is the processor's atomic one. A reorg's reservation is charged too, and a set that fits is
-// reserved for e until endForkReservation; e is nil for a check that reserves nothing.
+// count is the processor's atomic one. A reorg's reservation is charged too, and a set that fits
+// raises e's reservation to setBytes, the most its build holds at once, until endForkReservation; e is
+// nil for a check that reserves nothing.
 func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, parent *forkPrepared, e *forkPrepared) (bool, uint64, error) {
 	gcCycle := reorgGCCycles()
 	live, limit := reorgMemoryStats()
@@ -92,9 +93,9 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 		return false, live, nil
 	}
 
-	if e != nil {
-		e.reserved += setBytes
-		stp.forkReserved += setBytes
+	if e != nil && setBytes > e.reserved {
+		stp.forkReserved += setBytes - e.reserved
+		e.reserved = setBytes
 	}
 
 	return true, live, nil
@@ -640,9 +641,9 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 	}
 }
 
-// retireForkLocked charges entries that left the slot until a GC after their builds end. A finished
-// probe of the lost block is charged with the last entry that held it: a probe still running is
-// cancelled with it and leaves no result. Entries leave the slot before they are retired here.
+// retireForkLocked charges entries that left the slot until a GC after their builds end. The probe of
+// the lost block is charged with the last entry that held it: its result when it finished, its gate's
+// bound when it is still running. Entries leave the slot before they are retired here.
 // preparedMu is held.
 func (stp *SubtreeProcessor) retireForkLocked(entries ...*forkPrepared) {
 	for _, e := range entries {
@@ -650,11 +651,11 @@ func (stp *SubtreeProcessor) retireForkLocked(entries ...*forkPrepared) {
 	}
 }
 
-// releasedLostBytesLocked is what e's probe result costs if e is the last entry to hold it, or 0.
-// preparedMu is held.
+// releasedLostBytesLocked is what e's probe costs if e is the last entry to hold it, or 0. preparedMu
+// is held.
 func (stp *SubtreeProcessor) releasedLostBytesLocked(e *forkPrepared) uint64 {
 	l := e.lost
-	if l == nil || l.charged || !l.ready() {
+	if l == nil || l.charged {
 		return 0
 	}
 
@@ -665,6 +666,11 @@ func (stp *SubtreeProcessor) releasedLostBytesLocked(e *forkPrepared) uint64 {
 	}
 
 	l.charged = true
+
+	if !l.ready() {
+		// cancelled now: past its gate it can hold up to the bound until a GC, before it it stops there
+		return l.gateBytes.Load()
+	}
 
 	return uint64(cap(l.delta.D1))*forkLostNodeBytes + uint64(cap(l.delta.D2))*chainhash.HashSize
 }

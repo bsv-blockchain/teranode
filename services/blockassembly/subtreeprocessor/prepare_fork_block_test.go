@@ -1374,6 +1374,22 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		require.True(t, f.stp.reserveReorgMemory(setBytes))
 	})
 
+	t.Run("a second gate of one build raises its reservation to the build's total", func(t *testing.T) {
+		f := newForkFixture(t)
+		e := &forkPrepared{}
+
+		for _, total := range []uint64{setBytes / 2, setBytes/2 + setBytes/4} {
+			fits, _, err := f.stp.forkSetFits(ctx, total, nil, e)
+			require.NoError(t, err)
+			require.True(t, fits)
+			require.Equal(t, total, e.reserved)
+			require.Equal(t, total, f.stp.forkReserved)
+		}
+
+		f.stp.endForkReservation(e)
+		require.Zero(t, f.stp.forkReserved)
+	})
+
 	t.Run("a prepared build ends its reservation", func(t *testing.T) {
 		f := newForkFixture(t)
 		f.stp.PrepareBlock(f.block)
