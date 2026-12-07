@@ -582,6 +582,27 @@ func (r *streamRegistry) arriving(h chainhash.Hash) bool {
 	return false
 }
 
+// arrivingSizes maps each block arriving now from a peer that owes it to the total declared size
+// of all its arriving copies, read under one lock so a pass need not scan the streams per block.
+func (r *streamRegistry) arrivingSizes() map[chainhash.Hash]int64 {
+	if r == nil {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sizes := make(map[chainhash.Hash]int64, len(r.active))
+
+	for s := range r.active {
+		if s.owner != nil {
+			sizes[s.hash] += s.total
+		}
+	}
+
+	return sizes
+}
+
 // arrivingFrom reports the progress of block h's bytes from peer p, which owes it: read so far,
 // its declared size, and when they began. ok is false when none are arriving from p.
 func (r *streamRegistry) arrivingFrom(h chainhash.Hash, p *peerpkg.Peer) (read, total int64, start time.Time, ok bool) {
@@ -1235,6 +1256,11 @@ func (sm *SyncManager) trackBlockStreams(inner func(chainhash.Hash, *wire.BlockH
 
 // runFrontierRace considers the race every raceCheckInterval until the manager quits.
 func (sm *SyncManager) runFrontierRace() {
+	// The backstop gauge reads the setting, so it is right before the first report tick.
+	if prometheusLegacyNetsyncParkBackstopBytes != nil {
+		prometheusLegacyNetsyncParkBackstopBytes.Set(float64(sm.parkBackstopBytes()))
+	}
+
 	ticker := time.NewTicker(raceCheckInterval)
 	defer ticker.Stop()
 
@@ -1537,9 +1563,10 @@ func (sm *SyncManager) logDownloadQueues() {
 		float64(w.bytesWasted.Load())/1e9, w.droppedOwing.Load(), w.blocksOwedAtDrop.Load(), w.reAskedQuiet.Load(), w.rescued.Load())
 }
 
-// publishDownloadMetrics sets the download gauges, blocks owed, heights the header cache names
-// and bytes held ahead of the chain, and adds the waste counters' increase since the last call.
-// The report tick is its only production caller, so the gauges lag by up to 30 seconds.
+// publishDownloadMetrics sets the download gauges, blocks owed, heights the header cache names,
+// bytes held ahead of the chain and the backstop they are measured against, and adds the waste counters' increase since the last call.
+// The report tick is its only production caller, so the gauges lag by up to 30 seconds; the
+// backstop gauge is also set when the race loop starts.
 func (sm *SyncManager) publishDownloadMetrics() {
 	if prometheusLegacyNetsyncBlocksOwed == nil {
 		return
@@ -1554,6 +1581,7 @@ func (sm *SyncManager) publishDownloadMetrics() {
 	}
 
 	prometheusLegacyNetsyncBytesAhead.Set(float64(sm.bytesAhead(largest)))
+	prometheusLegacyNetsyncParkBackstopBytes.Set(float64(sm.parkBackstopBytes()))
 
 	sm.waste.publish()
 }
@@ -1600,5 +1628,5 @@ func (sm *SyncManager) logSchedulerQueues() {
 	}
 
 	sm.logger.Infof("[downloadQueue] %d eligible peers, %d idle; %d below their depth of up to %d requests; pace %.2f blocks/s; %.1f GB held ahead of the chain, parked and arriving, against a %.1f GB backstop; %d blocks owed; receiving %.1f MB/s",
-		len(eligible), idle, short, depth, sm.commitRate.pace(), float64(sm.bytesAhead(largest))/1e9, float64(parkBackstopBytes)/1e9, sm.blockDownloads.Len(), sm.waste.rateSinceLast(time.Now())/1e6)
+		len(eligible), idle, short, depth, sm.commitRate.pace(), float64(sm.bytesAhead(largest))/1e9, float64(sm.parkBackstopBytes())/1e9, sm.blockDownloads.Len(), sm.waste.rateSinceLast(time.Now())/1e6)
 }

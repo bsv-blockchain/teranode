@@ -748,6 +748,14 @@ func TestStore_Initialization(t *testing.T) {
 		})
 	})
 
+	t.Run("NewRefusesANegativeExternalOutputsBudget", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.ExternalOutputsCacheMaxBytes = -1
+
+		_, err := New(t.Context(), ulogger.TestLogger{}, tSettings, &url.URL{Path: "/test"})
+		require.ErrorContains(t, err, "utxostore_externalOutputsCacheMaxBytes")
+	})
+
 	t.Run("PartiallyInitializedStore", func(t *testing.T) {
 		store := &Store{
 			namespace:     "partial",
