@@ -401,10 +401,7 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 // assembly's scan leaves it out, the plain scan still fails, and the pruner warns that it cannot
 // preserve its parents.
 func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
-	// A server of its own, and a set for each shape: the scans read every unmined record in the set.
-	server := acquireOwnTestServerForInternalTests(t)
-
-	for i, shape := range []struct {
+	for _, shape := range []struct {
 		name     string
 		external bool
 	}{
@@ -415,7 +412,9 @@ func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
 			ctx := context.Background()
 			tSettings := bodyTestSettings(t, !shape.external, func(s *settings.Settings) { s.UtxoStore.TrimExternalBelowCheckpoint = shape.external })
 
-			storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s%d&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, i, t.TempDir()))
+			// A server of its own: the scans read every unmined record in the set.
+			server := acquireOwnTestServerForInternalTests(t)
+			storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
 			require.NoError(t, err)
 
 			// Set before New: the store's background self-test reads the logger.
