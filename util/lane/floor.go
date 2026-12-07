@@ -10,8 +10,8 @@ import (
 
 // Floor is one lane's floor as the blockchain database keeps it, in lane_floor. Every position of
 // the lane from 1 up to one below Position was mined in the floor's anchor block or one of its
-// ancestors, except the positions Listed holds. A listed position is judged by the rows. How deep
-// those blocks are depends on the chain judged: 100 deep only where it runs 100 blocks past the anchor.
+// ancestors, except the positions Listed holds. A listed position is judged by the rows. On a chain
+// that runs 100 blocks past the anchor, every one of them is at least 100 blocks deep.
 //
 // Take lane 7 with floor 200,000,000 and positions 1,200 and 88,001 listed: position 5,000 is
 // settled, 1,200 is not known to be, and 200,000,000 and above are judged by the rows.
