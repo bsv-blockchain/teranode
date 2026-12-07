@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -344,6 +345,26 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []chainhash.Hash{*childTx.TxIDChainHash()}, ba.stored)
 		require.Equal(t, []string{"store", "setLocked(false)"}, *shim.events, "this call is the only one that still owes the hand-off and the unlock")
+		require.False(t, md.Locked)
+	})
+
+	t.Run("under strict lane input a rolled forward tx with no readable position still reaches block assembly then unlocks", func(t *testing.T) {
+		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_handoff_strict", true)
+		shim.locked = true
+		v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		v.settings.UtxoStore.SetLaneConversionFinished(true)
+		require.True(t, v.laneStrict())
+
+		ba := withEventBlockAssembly(v, shim)
+
+		_, readErr := v.existingTxMeta(ctx, childTx.TxIDChainHash())
+		require.Error(t, readErr, "fixture: the strict read of the record is refused")
+
+		md, err := v.ValidateWithOptions(ctx, childTx, 500, creatingExistsOpts())
+
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{*childTx.TxIDChainHash()}, ba.stored)
+		require.Equal(t, []string{"store", "setLocked(false)"}, *shim.events)
 		require.False(t, md.Locked)
 	})
 

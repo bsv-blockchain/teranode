@@ -1372,13 +1372,15 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			existsErr := err
 
 			if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
-				if !rolledForward || v.laneStrict() {
+				if !rolledForward {
 					return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 				}
 
 				// The store completed the record inside this call, so this call owes it the hand-off
 				// and the unlock, and no later call does: a resubmission finds a final record and
-				// returns early. The answer is therefore built from the transaction.
+				// returns early. The answer is therefore built from the transaction, under strict lane
+				// input too: block assembly takes a transaction without a position, and the txmeta
+				// send refuses and counts an entry without one, as for a record this call created.
 				v.logger.Warnf("[Validate][%s] the record this call rolled forward could not be read, answering from the transaction: %v", txID, err)
 
 				if txMetaData, err = rolledForwardTxMeta(tx, validationOptions); err != nil {
