@@ -21,6 +21,9 @@ import (
 //   - readInvalid — net_processing.cpp:3610-3616, Misbehaving(pfrom, 100,
 //     "invalid-cmpctblk-txns"). The peer supplied bytes that cannot be what it
 //     was asked for.
+//   - readOK — the peer's part decoded and matched; the rest of the body is
+//     ours, so a block that fails validation anyway is not the sender's to
+//     answer for, and SVNode does not punish a compact block's source for it.
 //   - readFailed — net_processing.cpp:3618-3623, "Might have collided, fall
 //     back to getdata now". A short ID is 48 bits, so an honest peer's
 //     transaction can hash onto the slot we asked about. SVNode does not
@@ -54,7 +57,7 @@ func TestBlockDoneCompactStatusDecidesThePeersFate(t *testing.T) {
 	}{
 		{name: "readInvalid is the peer's fault", status: readInvalid, delta: scoreInvalidBlock, drops: true},
 		{name: "readFailed is nobody's fault", status: readFailed, delta: 0, drops: false},
-		{name: "readOK leaves the ingest verdict alone", status: readOK, delta: scoreInvalidBlock, drops: true},
+		{name: "readOK is nobody's fault", status: readOK, delta: 0, drops: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := syncTestManager(t, idx, &recordingIngestor{})

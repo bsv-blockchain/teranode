@@ -2036,6 +2036,17 @@ func (m *PeerManager) BlockDone(syncPeer *SyncPeer, hash chainhash.Hash, outcome
 			m.logger.Debugf("[svp2p] compact block for %s unreconstructable, falling back to getdata", hash)
 
 		case readOK:
+			// The peer's own part, the cmpctblock and any blocktxn, decoded and
+			// matched. The rest of the body came from this node's index, so a
+			// block that still fails validation is no evidence against the
+			// sender: SVNode records a compact block's source as not punishable
+			// (mapBlockSource's punish flag is false for MSG_CMPCT_BLOCK), and a
+			// stale index entry or a short ID collision gives an invalid body
+			// from an honest peer. Only readInvalid, above, is the peer's.
+			delta = 0
+			disconnect = nil
+
+			m.logger.Debugf("[svp2p] compact block %s failed validation after reconstruction, the sender is not punished: %v", hash, outcome.Err)
 		}
 	}
 

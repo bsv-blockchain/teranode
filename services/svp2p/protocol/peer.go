@@ -525,7 +525,7 @@ const ingestReportQueue = 4
 func NewPeer(cfg PeerConfig) *Peer {
 	return &Peer{
 		cfg:         cfg,
-		hs:          NewHandshake(cfg.Handshake),
+		hs:          NewHandshake(withBanning(cfg.Handshake, cfg.DisableBanning)),
 		established: make(chan struct{}),
 		connectedAt: time.Now(),
 		gone:        make(chan struct{}),
@@ -1708,4 +1708,11 @@ func randNonce() uint64 {
 	_, _ = rand.Read(b[:])
 
 	return binary.LittleEndian.Uint64(b[:])
+}
+
+// withBanning carries the peer's no-banning switch into its handshake config.
+func withBanning(cfg HandshakeConfig, disabled bool) HandshakeConfig {
+	cfg.DisableBanning = disabled
+
+	return cfg
 }
