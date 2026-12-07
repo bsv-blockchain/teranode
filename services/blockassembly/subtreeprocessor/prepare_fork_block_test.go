@@ -377,6 +377,14 @@ func TestPrepareForkBlock_MiddleLengthCheckReadsOnlyTheHeader(t *testing.T) {
 	require.LessOrEqual(t, f.gated.bytesRead(key), int64(56), "the file's header: root, fees, size and leaf count")
 
 	require.ErrorContains(t, f.stp.checkMiddleLengths(context.Background(), block, 8), "middle subtree 1 has length 4, expected 8")
+
+	// a file whose header names another root is not the key's subtree, whatever length it claims
+	body, err := f.store.Get(context.Background(), key, fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	body[0] ^= 0xff
+	require.NoError(t, f.store.Del(context.Background(), key, fileformat.FileTypeSubtree))
+	require.NoError(t, f.store.Set(context.Background(), key, fileformat.FileTypeSubtree, body))
+	require.ErrorContains(t, f.stp.checkMiddleLengths(context.Background(), block, 4), "does not hash to its key")
 }
 
 // The sets belong to the tip they were prepared against: when the tip moves they are let go, whether
