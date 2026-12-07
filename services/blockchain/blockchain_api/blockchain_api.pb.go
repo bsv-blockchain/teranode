@@ -8366,6 +8366,67 @@ func (x *InsertLaneMapRowsRequest) GetRows() []*LaneMapRow {
 	return nil
 }
 
+// InsertLaneMapRowsPart is one part of a stored block's lane map rows sent on an InsertLaneMapRowsInParts stream. Every part names the same block and the same row count, and the parts' rows, in the order sent, are the block's rows.
+type InsertLaneMapRowsPart struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	BlockHash     []byte                 `protobuf:"bytes,1,opt,name=block_hash,json=blockHash,proto3" json:"block_hash,omitempty"` // The block's hash
+	RowCount      uint32                 `protobuf:"varint,2,opt,name=row_count,json=rowCount,proto3" json:"row_count,omitempty"`   // How many rows the parts hold together
+	Rows          []*LaneMapRow          `protobuf:"bytes,3,rep,name=rows,proto3" json:"rows,omitempty"`                            // This part's rows
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InsertLaneMapRowsPart) Reset() {
+	*x = InsertLaneMapRowsPart{}
+	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[144]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InsertLaneMapRowsPart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InsertLaneMapRowsPart) ProtoMessage() {}
+
+func (x *InsertLaneMapRowsPart) ProtoReflect() protoreflect.Message {
+	mi := &file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes[144]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InsertLaneMapRowsPart.ProtoReflect.Descriptor instead.
+func (*InsertLaneMapRowsPart) Descriptor() ([]byte, []int) {
+	return file_services_blockchain_blockchain_api_blockchain_api_proto_rawDescGZIP(), []int{144}
+}
+
+func (x *InsertLaneMapRowsPart) GetBlockHash() []byte {
+	if x != nil {
+		return x.BlockHash
+	}
+	return nil
+}
+
+func (x *InsertLaneMapRowsPart) GetRowCount() uint32 {
+	if x != nil {
+		return x.RowCount
+	}
+	return 0
+}
+
+func (x *InsertLaneMapRowsPart) GetRows() []*LaneMapRow {
+	if x != nil {
+		return x.Rows
+	}
+	return nil
+}
+
 var File_services_blockchain_blockchain_api_blockchain_api_proto protoreflect.FileDescriptor
 
 const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" +
@@ -8940,7 +9001,12 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x18InsertLaneMapRowsRequest\x12\x1d\n" +
 	"\n" +
 	"block_hash\x18\x01 \x01(\fR\tblockHash\x12.\n" +
-	"\x04rows\x18\x02 \x03(\v2\x1a.blockchain_api.LaneMapRowR\x04rows*F\n" +
+	"\x04rows\x18\x02 \x03(\v2\x1a.blockchain_api.LaneMapRowR\x04rows\"\x83\x01\n" +
+	"\x15InsertLaneMapRowsPart\x12\x1d\n" +
+	"\n" +
+	"block_hash\x18\x01 \x01(\fR\tblockHash\x12\x1b\n" +
+	"\trow_count\x18\x02 \x01(\rR\browCount\x12.\n" +
+	"\x04rows\x18\x03 \x03(\v2\x1a.blockchain_api.LaneMapRowR\x04rows*F\n" +
 	"\fFSMEventType\x12\b\n" +
 	"\x04STOP\x10\x00\x12\a\n" +
 	"\x03RUN\x10\x01\x12\x11\n" +
@@ -8952,7 +9018,7 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\fFSMStateType\x12\b\n" +
 	"\x04IDLE\x10\x00\x12\v\n" +
 	"\aRUNNING\x10\x01\x12\x12\n" +
-	"\x0eCATCHINGBLOCKS\x10\x02\"\x04\b\x03\x10\x03*\rLEGACYSYNCING2\xb0<\n" +
+	"\x0eCATCHINGBLOCKS\x10\x02\"\x04\b\x03\x10\x03*\rLEGACYSYNCING2\xfb=\n" +
 	"\rBlockchainAPI\x12F\n" +
 	"\n" +
 	"HealthGRPC\x12\x16.google.protobuf.Empty\x1a\x1e.blockchain_api.HealthResponse\"\x00\x12E\n" +
@@ -8988,7 +9054,9 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x0eRenewLaneLease\x12%.blockchain_api.RenewLaneLeaseRequest\x1a&.blockchain_api.RenewLaneLeaseResponse\"\x00\x12g\n" +
 	"\x10ReleaseLaneLease\x12'.blockchain_api.ReleaseLaneLeaseRequest\x1a(.blockchain_api.ReleaseLaneLeaseResponse\"\x00\x12a\n" +
 	"\x0eGetLaneMapRows\x12%.blockchain_api.GetLaneMapRowsRequest\x1a&.blockchain_api.GetLaneMapRowsResponse\"\x00\x12W\n" +
-	"\x11InsertLaneMapRows\x12(.blockchain_api.InsertLaneMapRowsRequest\x1a\x16.google.protobuf.Empty\"\x00\x12g\n" +
+	"\x11InsertLaneMapRows\x12(.blockchain_api.InsertLaneMapRowsRequest\x1a\x16.google.protobuf.Empty\"\x00\x12]\n" +
+	"\x18InsertLaneMapRowsInParts\x12%.blockchain_api.InsertLaneMapRowsPart\x1a\x16.google.protobuf.Empty\"\x00(\x01\x12j\n" +
+	"\x15GetLaneMapRowsInParts\x12%.blockchain_api.GetLaneMapRowsRequest\x1a&.blockchain_api.GetLaneMapRowsResponse\"\x000\x01\x12g\n" +
 	"\x10GetLaneCapGrants\x12'.blockchain_api.GetLaneCapGrantsRequest\x1a(.blockchain_api.GetLaneCapGrantsResponse\"\x00\x12h\n" +
 	"\x19GetLaneConversionFinished\x12\x16.google.protobuf.Empty\x1a1.blockchain_api.GetLaneConversionFinishedResponse\"\x00\x12V\n" +
 	"\x12GetBestBlockHeader\x12\x16.google.protobuf.Empty\x1a&.blockchain_api.GetBlockHeaderResponse\"\x00\x12\x81\x01\n" +
@@ -9072,7 +9140,7 @@ func file_services_blockchain_blockchain_api_blockchain_api_proto_rawDescGZIP() 
 }
 
 var file_services_blockchain_blockchain_api_blockchain_api_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes = make([]protoimpl.MessageInfo, 145)
+var file_services_blockchain_blockchain_api_blockchain_api_proto_msgTypes = make([]protoimpl.MessageInfo, 146)
 var file_services_blockchain_blockchain_api_blockchain_api_proto_goTypes = []any{
 	(FSMEventType)(0),                                // 0: blockchain_api.FSMEventType
 	(TransportType)(0),                               // 1: blockchain_api.TransportType
@@ -9221,261 +9289,267 @@ var file_services_blockchain_blockchain_api_blockchain_api_proto_goTypes = []any
 	(*ReleaseLaneLeaseRequest)(nil),                  // 144: blockchain_api.ReleaseLaneLeaseRequest
 	(*ReleaseLaneLeaseResponse)(nil),                 // 145: blockchain_api.ReleaseLaneLeaseResponse
 	(*InsertLaneMapRowsRequest)(nil),                 // 146: blockchain_api.InsertLaneMapRowsRequest
-	nil,                                              // 147: blockchain_api.NotificationMetadata.MetadataEntry
-	(*timestamppb.Timestamp)(nil),                    // 148: google.protobuf.Timestamp
-	(model.NotificationType)(0),                      // 149: model.NotificationType
-	(*model.BlockInfo)(nil),                          // 150: model.BlockInfo
-	(*model.SuitableBlock)(nil),                      // 151: model.SuitableBlock
-	(*model.ChainTip)(nil),                           // 152: model.ChainTip
-	(*emptypb.Empty)(nil),                            // 153: google.protobuf.Empty
-	(*model.BlockStats)(nil),                         // 154: model.BlockStats
-	(*model.BlockDataPoints)(nil),                    // 155: model.BlockDataPoints
+	(*InsertLaneMapRowsPart)(nil),                    // 147: blockchain_api.InsertLaneMapRowsPart
+	nil,                                              // 148: blockchain_api.NotificationMetadata.MetadataEntry
+	(*timestamppb.Timestamp)(nil),                    // 149: google.protobuf.Timestamp
+	(model.NotificationType)(0),                      // 150: model.NotificationType
+	(*model.BlockInfo)(nil),                          // 151: model.BlockInfo
+	(*model.SuitableBlock)(nil),                      // 152: model.SuitableBlock
+	(*model.ChainTip)(nil),                           // 153: model.ChainTip
+	(*emptypb.Empty)(nil),                            // 154: google.protobuf.Empty
+	(*model.BlockStats)(nil),                         // 155: model.BlockStats
+	(*model.BlockDataPoints)(nil),                    // 156: model.BlockDataPoints
 }
 var file_services_blockchain_blockchain_api_blockchain_api_proto_depIdxs = []int32{
-	148, // 0: blockchain_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
+	149, // 0: blockchain_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
 	5,   // 1: blockchain_api.AddBlockRequest.lane_map_rows:type_name -> blockchain_api.LaneMapRow
 	5,   // 2: blockchain_api.GetLaneMapRowsResponse.rows:type_name -> blockchain_api.LaneMapRow
 	9,   // 3: blockchain_api.GetLaneCapGrantsResponse.grants:type_name -> blockchain_api.LaneCapGrant
-	148, // 4: blockchain_api.GetBlockHeaderResponse.processed_at:type_name -> google.protobuf.Timestamp
-	149, // 5: blockchain_api.Notification.type:type_name -> model.NotificationType
+	149, // 4: blockchain_api.GetBlockHeaderResponse.processed_at:type_name -> google.protobuf.Timestamp
+	150, // 5: blockchain_api.Notification.type:type_name -> model.NotificationType
 	56,  // 6: blockchain_api.Notification.metadata:type_name -> blockchain_api.NotificationMetadata
-	147, // 7: blockchain_api.NotificationMetadata.metadata:type_name -> blockchain_api.NotificationMetadata.MetadataEntry
-	150, // 8: blockchain_api.GetLastNBlocksResponse.blocks:type_name -> model.BlockInfo
-	150, // 9: blockchain_api.GetLastNInvalidBlocksResponse.blocks:type_name -> model.BlockInfo
-	151, // 10: blockchain_api.GetSuitableBlockResponse.block:type_name -> model.SuitableBlock
+	148, // 7: blockchain_api.NotificationMetadata.metadata:type_name -> blockchain_api.NotificationMetadata.MetadataEntry
+	151, // 8: blockchain_api.GetLastNBlocksResponse.blocks:type_name -> model.BlockInfo
+	151, // 9: blockchain_api.GetLastNInvalidBlocksResponse.blocks:type_name -> model.BlockInfo
+	152, // 10: blockchain_api.GetSuitableBlockResponse.block:type_name -> model.SuitableBlock
 	2,   // 11: blockchain_api.GetFSMStateResponse.state:type_name -> blockchain_api.FSMStateType
 	0,   // 12: blockchain_api.SendFSMEventRequest.event:type_name -> blockchain_api.FSMEventType
 	1,   // 13: blockchain_api.PeerRegistryInfo.transport_type:type_name -> blockchain_api.TransportType
-	148, // 14: blockchain_api.PeerRegistryInfo.connected_at:type_name -> google.protobuf.Timestamp
-	148, // 15: blockchain_api.PeerRegistryInfo.last_message_time:type_name -> google.protobuf.Timestamp
-	148, // 16: blockchain_api.PeerRegistryInfo.last_interaction_attempt:type_name -> google.protobuf.Timestamp
-	148, // 17: blockchain_api.PeerRegistryInfo.last_interaction_success:type_name -> google.protobuf.Timestamp
-	148, // 18: blockchain_api.PeerRegistryInfo.last_interaction_failure:type_name -> google.protobuf.Timestamp
-	148, // 19: blockchain_api.PeerRegistryInfo.last_seen:type_name -> google.protobuf.Timestamp
-	148, // 20: blockchain_api.PeerRegistryInfo.last_block_time:type_name -> google.protobuf.Timestamp
-	148, // 21: blockchain_api.PeerRegistryInfo.last_sync_attempt:type_name -> google.protobuf.Timestamp
-	148, // 22: blockchain_api.PeerRegistryInfo.last_reputation_reset:type_name -> google.protobuf.Timestamp
-	148, // 23: blockchain_api.PeerRegistryInfo.last_catchup_error_time:type_name -> google.protobuf.Timestamp
-	148, // 24: blockchain_api.PeerRegistryInfo.last_validated_at:type_name -> google.protobuf.Timestamp
-	148, // 25: blockchain_api.PeerRegistryInfo.full_storage_penalty_until:type_name -> google.protobuf.Timestamp
+	149, // 14: blockchain_api.PeerRegistryInfo.connected_at:type_name -> google.protobuf.Timestamp
+	149, // 15: blockchain_api.PeerRegistryInfo.last_message_time:type_name -> google.protobuf.Timestamp
+	149, // 16: blockchain_api.PeerRegistryInfo.last_interaction_attempt:type_name -> google.protobuf.Timestamp
+	149, // 17: blockchain_api.PeerRegistryInfo.last_interaction_success:type_name -> google.protobuf.Timestamp
+	149, // 18: blockchain_api.PeerRegistryInfo.last_interaction_failure:type_name -> google.protobuf.Timestamp
+	149, // 19: blockchain_api.PeerRegistryInfo.last_seen:type_name -> google.protobuf.Timestamp
+	149, // 20: blockchain_api.PeerRegistryInfo.last_block_time:type_name -> google.protobuf.Timestamp
+	149, // 21: blockchain_api.PeerRegistryInfo.last_sync_attempt:type_name -> google.protobuf.Timestamp
+	149, // 22: blockchain_api.PeerRegistryInfo.last_reputation_reset:type_name -> google.protobuf.Timestamp
+	149, // 23: blockchain_api.PeerRegistryInfo.last_catchup_error_time:type_name -> google.protobuf.Timestamp
+	149, // 24: blockchain_api.PeerRegistryInfo.last_validated_at:type_name -> google.protobuf.Timestamp
+	149, // 25: blockchain_api.PeerRegistryInfo.full_storage_penalty_until:type_name -> google.protobuf.Timestamp
 	139, // 26: blockchain_api.PeerRegistryInfo.legacy:type_name -> blockchain_api.LegacyPeerInfo
 	81,  // 27: blockchain_api.RegisterPeerRequest.peer:type_name -> blockchain_api.PeerRegistryInfo
 	1,   // 28: blockchain_api.ListPeersRequest.transport_filter:type_name -> blockchain_api.TransportType
 	81,  // 29: blockchain_api.ListPeersResponse.peers:type_name -> blockchain_api.PeerRegistryInfo
 	81,  // 30: blockchain_api.GetPeerResponse.peer:type_name -> blockchain_api.PeerRegistryInfo
-	152, // 31: blockchain_api.GetChainTipsResponse.tips:type_name -> model.ChainTip
+	153, // 31: blockchain_api.GetChainTipsResponse.tips:type_name -> model.ChainTip
 	126, // 32: blockchain_api.ListScheduledDeletionsResponse.deletions:type_name -> blockchain_api.ScheduledDeletion
 	126, // 33: blockchain_api.GetPendingBlobDeletionsResponse.deletions:type_name -> blockchain_api.ScheduledDeletion
 	126, // 34: blockchain_api.AcquireBlobDeletionBatchResponse.deletions:type_name -> blockchain_api.ScheduledDeletion
-	148, // 35: blockchain_api.LegacyPeerInfo.time_connected:type_name -> google.protobuf.Timestamp
+	149, // 35: blockchain_api.LegacyPeerInfo.time_connected:type_name -> google.protobuf.Timestamp
 	5,   // 36: blockchain_api.InsertLaneMapRowsRequest.rows:type_name -> blockchain_api.LaneMapRow
-	153, // 37: blockchain_api.BlockchainAPI.HealthGRPC:input_type -> google.protobuf.Empty
-	4,   // 38: blockchain_api.BlockchainAPI.AddBlock:input_type -> blockchain_api.AddBlockRequest
-	12,  // 39: blockchain_api.BlockchainAPI.GetBlock:input_type -> blockchain_api.GetBlockRequest
-	13,  // 40: blockchain_api.BlockchainAPI.GetBlocks:input_type -> blockchain_api.GetBlocksRequest
-	15,  // 41: blockchain_api.BlockchainAPI.GetBlockByHeight:input_type -> blockchain_api.GetBlockByHeightRequest
-	16,  // 42: blockchain_api.BlockchainAPI.GetBlockByID:input_type -> blockchain_api.GetBlockByIDRequest
-	153, // 43: blockchain_api.BlockchainAPI.GetNextBlockID:input_type -> google.protobuf.Empty
-	18,  // 44: blockchain_api.BlockchainAPI.AssignBlockID:input_type -> blockchain_api.AssignBlockIDRequest
-	153, // 45: blockchain_api.BlockchainAPI.GetBlockStats:input_type -> google.protobuf.Empty
-	23,  // 46: blockchain_api.BlockchainAPI.GetBlockGraphData:input_type -> blockchain_api.GetBlockGraphDataRequest
-	63,  // 47: blockchain_api.BlockchainAPI.GetLastNBlocks:input_type -> blockchain_api.GetLastNBlocksRequest
-	65,  // 48: blockchain_api.BlockchainAPI.GetLastNInvalidBlocks:input_type -> blockchain_api.GetLastNInvalidBlocksRequest
-	67,  // 49: blockchain_api.BlockchainAPI.GetSuitableBlock:input_type -> blockchain_api.GetSuitableBlockRequest
-	69,  // 50: blockchain_api.BlockchainAPI.GetHashOfAncestorBlock:input_type -> blockchain_api.GetHashOfAncestorBlockRequest
-	71,  // 51: blockchain_api.BlockchainAPI.GetNextWorkRequired:input_type -> blockchain_api.GetNextWorkRequiredRequest
-	12,  // 52: blockchain_api.BlockchainAPI.GetBlockExists:input_type -> blockchain_api.GetBlockRequest
-	26,  // 53: blockchain_api.BlockchainAPI.GetBlockHeaders:input_type -> blockchain_api.GetBlockHeadersRequest
-	153, // 54: blockchain_api.BlockchainAPI.GetBestBlockHeaderUncached:input_type -> google.protobuf.Empty
-	26,  // 55: blockchain_api.BlockchainAPI.GetBlockHeadersByParentLinks:input_type -> blockchain_api.GetBlockHeadersRequest
-	27,  // 56: blockchain_api.BlockchainAPI.GetBlockHeadersToCommonAncestor:input_type -> blockchain_api.GetBlockHeadersToCommonAncestorRequest
-	28,  // 57: blockchain_api.BlockchainAPI.GetBlockHeadersFromCommonAncestor:input_type -> blockchain_api.GetBlockHeadersFromCommonAncestorRequest
-	30,  // 58: blockchain_api.BlockchainAPI.GetBlockHeadersFromHeight:input_type -> blockchain_api.GetBlockHeadersFromHeightRequest
-	32,  // 59: blockchain_api.BlockchainAPI.BlocksBetterThan:input_type -> blockchain_api.BlocksBetterThanRequest
-	34,  // 60: blockchain_api.BlockchainAPI.ClearBestTipLowWater:input_type -> blockchain_api.ClearBestTipLowWaterRequest
-	35,  // 61: blockchain_api.BlockchainAPI.GetBlockHeadersByHeight:input_type -> blockchain_api.GetBlockHeadersByHeightRequest
-	37,  // 62: blockchain_api.BlockchainAPI.GetMedianTimePastByHeights:input_type -> blockchain_api.GetMedianTimePastByHeightsRequest
-	39,  // 63: blockchain_api.BlockchainAPI.GetBlocksByHeight:input_type -> blockchain_api.GetBlocksByHeightRequest
-	41,  // 64: blockchain_api.BlockchainAPI.FindBlocksContainingSubtree:input_type -> blockchain_api.FindBlocksContainingSubtreeRequest
-	26,  // 65: blockchain_api.BlockchainAPI.GetBlockHeaderIDs:input_type -> blockchain_api.GetBlockHeadersRequest
-	140, // 66: blockchain_api.BlockchainAPI.OpenLaneLease:input_type -> blockchain_api.OpenLaneLeaseRequest
-	142, // 67: blockchain_api.BlockchainAPI.RenewLaneLease:input_type -> blockchain_api.RenewLaneLeaseRequest
-	144, // 68: blockchain_api.BlockchainAPI.ReleaseLaneLease:input_type -> blockchain_api.ReleaseLaneLeaseRequest
-	6,   // 69: blockchain_api.BlockchainAPI.GetLaneMapRows:input_type -> blockchain_api.GetLaneMapRowsRequest
-	146, // 70: blockchain_api.BlockchainAPI.InsertLaneMapRows:input_type -> blockchain_api.InsertLaneMapRowsRequest
-	8,   // 71: blockchain_api.BlockchainAPI.GetLaneCapGrants:input_type -> blockchain_api.GetLaneCapGrantsRequest
-	153, // 72: blockchain_api.BlockchainAPI.GetLaneConversionFinished:input_type -> google.protobuf.Empty
-	153, // 73: blockchain_api.BlockchainAPI.GetBestBlockHeader:input_type -> google.protobuf.Empty
-	46,  // 74: blockchain_api.BlockchainAPI.CheckBlockIsInCurrentChain:input_type -> blockchain_api.CheckBlockIsCurrentChainRequest
-	52,  // 75: blockchain_api.BlockchainAPI.CheckBlockIsAncestorOfBlock:input_type -> blockchain_api.CheckBlockIsAncestorOfBlockRequest
-	153, // 76: blockchain_api.BlockchainAPI.GetChainTips:input_type -> google.protobuf.Empty
-	45,  // 77: blockchain_api.BlockchainAPI.GetBlockHeader:input_type -> blockchain_api.GetBlockHeaderRequest
-	47,  // 78: blockchain_api.BlockchainAPI.InvalidateBlock:input_type -> blockchain_api.InvalidateBlockRequest
-	49,  // 79: blockchain_api.BlockchainAPI.RevalidateBlock:input_type -> blockchain_api.RevalidateBlockRequest
-	54,  // 80: blockchain_api.BlockchainAPI.Subscribe:input_type -> blockchain_api.SubscribeRequest
-	55,  // 81: blockchain_api.BlockchainAPI.SendNotification:input_type -> blockchain_api.Notification
-	153, // 82: blockchain_api.BlockchainAPI.GetSubscribers:input_type -> google.protobuf.Empty
-	58,  // 83: blockchain_api.BlockchainAPI.GetState:input_type -> blockchain_api.GetStateRequest
-	60,  // 84: blockchain_api.BlockchainAPI.SetState:input_type -> blockchain_api.SetStateRequest
-	61,  // 85: blockchain_api.BlockchainAPI.GetBlockIsMined:input_type -> blockchain_api.GetBlockIsMinedRequest
-	73,  // 86: blockchain_api.BlockchainAPI.SetBlockMinedSet:input_type -> blockchain_api.SetBlockMinedSetRequest
-	74,  // 87: blockchain_api.BlockchainAPI.ClearBlockMinedSet:input_type -> blockchain_api.ClearBlockMinedSetRequest
-	153, // 88: blockchain_api.BlockchainAPI.GetBlocksMinedNotSet:input_type -> google.protobuf.Empty
-	76,  // 89: blockchain_api.BlockchainAPI.SetBlockSubtreesSet:input_type -> blockchain_api.SetBlockSubtreesSetRequest
-	153, // 90: blockchain_api.BlockchainAPI.GetBlocksSubtreesNotSet:input_type -> google.protobuf.Empty
-	78,  // 91: blockchain_api.BlockchainAPI.SetBlockProcessedAt:input_type -> blockchain_api.SetBlockProcessedAtRequest
-	116, // 92: blockchain_api.BlockchainAPI.SetBlockPersistedAt:input_type -> blockchain_api.SetBlockPersistedAtRequest
-	117, // 93: blockchain_api.BlockchainAPI.GetBlocksNotPersisted:input_type -> blockchain_api.GetBlocksNotPersistedRequest
-	80,  // 94: blockchain_api.BlockchainAPI.SendFSMEvent:input_type -> blockchain_api.SendFSMEventRequest
-	153, // 95: blockchain_api.BlockchainAPI.GetFSMCurrentState:input_type -> google.protobuf.Empty
-	153, // 96: blockchain_api.BlockchainAPI.WaitUntilFSMTransitionFromIdleState:input_type -> google.protobuf.Empty
-	153, // 97: blockchain_api.BlockchainAPI.Run:input_type -> google.protobuf.Empty
-	153, // 98: blockchain_api.BlockchainAPI.CatchUpBlocks:input_type -> google.protobuf.Empty
-	153, // 99: blockchain_api.BlockchainAPI.Idle:input_type -> google.protobuf.Empty
-	115, // 100: blockchain_api.BlockchainAPI.ReportPeerFailure:input_type -> blockchain_api.ReportPeerFailureRequest
-	109, // 101: blockchain_api.BlockchainAPI.GetBlockLocator:input_type -> blockchain_api.GetBlockLocatorRequest
-	111, // 102: blockchain_api.BlockchainAPI.LocateBlockHeaders:input_type -> blockchain_api.LocateBlockHeadersRequest
-	153, // 103: blockchain_api.BlockchainAPI.GetBestHeightAndTime:input_type -> google.protobuf.Empty
-	119, // 104: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:input_type -> blockchain_api.ScheduleBlobDeletionRequest
-	121, // 105: blockchain_api.BlockchainAPI.CancelBlobDeletion:input_type -> blockchain_api.CancelBlobDeletionRequest
-	123, // 106: blockchain_api.BlockchainAPI.ExtendBlobDeletion:input_type -> blockchain_api.ExtendBlobDeletionRequest
-	125, // 107: blockchain_api.BlockchainAPI.ListScheduledDeletions:input_type -> blockchain_api.ListScheduledDeletionsRequest
-	128, // 108: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:input_type -> blockchain_api.GetPendingBlobDeletionsRequest
-	130, // 109: blockchain_api.BlockchainAPI.RemoveBlobDeletion:input_type -> blockchain_api.RemoveBlobDeletionRequest
-	131, // 110: blockchain_api.BlockchainAPI.IncrementBlobDeletionRetry:input_type -> blockchain_api.IncrementBlobDeletionRetryRequest
-	133, // 111: blockchain_api.BlockchainAPI.CompleteBlobDeletions:input_type -> blockchain_api.CompleteBlobDeletionsRequest
-	135, // 112: blockchain_api.BlockchainAPI.AcquireBlobDeletionBatch:input_type -> blockchain_api.AcquireBlobDeletionBatchRequest
-	137, // 113: blockchain_api.BlockchainAPI.CompleteBlobDeletionBatch:input_type -> blockchain_api.CompleteBlobDeletionBatchRequest
-	82,  // 114: blockchain_api.PeerRegistryService.RegisterPeer:input_type -> blockchain_api.RegisterPeerRequest
-	84,  // 115: blockchain_api.PeerRegistryService.UpdatePeerMetrics:input_type -> blockchain_api.UpdatePeerMetricsRequest
-	85,  // 116: blockchain_api.PeerRegistryService.RemovePeer:input_type -> blockchain_api.RemovePeerRequest
-	86,  // 117: blockchain_api.PeerRegistryService.ListPeers:input_type -> blockchain_api.ListPeersRequest
-	88,  // 118: blockchain_api.PeerRegistryService.GetPeer:input_type -> blockchain_api.GetPeerRequest
-	90,  // 119: blockchain_api.PeerRegistryService.AddBanScore:input_type -> blockchain_api.AddBanScoreRequest
-	92,  // 120: blockchain_api.PeerRegistryService.IsPeerBanned:input_type -> blockchain_api.IsPeerBannedRequest
-	153, // 121: blockchain_api.PeerRegistryService.ListBannedPeers:input_type -> google.protobuf.Empty
-	153, // 122: blockchain_api.PeerRegistryService.ClearBannedPeers:input_type -> google.protobuf.Empty
-	95,  // 123: blockchain_api.PeerRegistryService.UpdateConnectionState:input_type -> blockchain_api.UpdateConnectionStateRequest
-	96,  // 124: blockchain_api.PeerRegistryService.UpdateLastMessageTime:input_type -> blockchain_api.UpdateLastMessageTimeRequest
-	97,  // 125: blockchain_api.PeerRegistryService.UpdateStorage:input_type -> blockchain_api.UpdateStorageRequest
-	98,  // 126: blockchain_api.PeerRegistryService.RecordSyncAttempt:input_type -> blockchain_api.RecordSyncAttemptRequest
-	153, // 127: blockchain_api.PeerRegistryService.ClearAllSyncAttempts:input_type -> google.protobuf.Empty
-	100, // 128: blockchain_api.PeerRegistryService.RecordBlockReceived:input_type -> blockchain_api.RecordReceivedRequest
-	100, // 129: blockchain_api.PeerRegistryService.RecordSubtreeReceived:input_type -> blockchain_api.RecordReceivedRequest
-	100, // 130: blockchain_api.PeerRegistryService.RecordTransactionReceived:input_type -> blockchain_api.RecordReceivedRequest
-	101, // 131: blockchain_api.PeerRegistryService.RecordCatchupError:input_type -> blockchain_api.RecordCatchupErrorRequest
-	102, // 132: blockchain_api.PeerRegistryService.RecordCatchupAttempt:input_type -> blockchain_api.RecordCatchupAttemptRequest
-	103, // 133: blockchain_api.PeerRegistryService.RecordCatchupSuccess:input_type -> blockchain_api.RecordCatchupSuccessRequest
-	104, // 134: blockchain_api.PeerRegistryService.RecordCatchupFailure:input_type -> blockchain_api.RecordCatchupFailureRequest
-	105, // 135: blockchain_api.PeerRegistryService.ResetReputation:input_type -> blockchain_api.ResetReputationRequest
-	107, // 136: blockchain_api.PeerRegistryService.ReconsiderBadPeers:input_type -> blockchain_api.ReconsiderBadPeersRequest
-	83,  // 137: blockchain_api.PeerRegistryService.RecordValidatedPeerProgress:input_type -> blockchain_api.RecordValidatedPeerProgressRequest
-	3,   // 138: blockchain_api.BlockchainAPI.HealthGRPC:output_type -> blockchain_api.HealthResponse
-	153, // 139: blockchain_api.BlockchainAPI.AddBlock:output_type -> google.protobuf.Empty
-	21,  // 140: blockchain_api.BlockchainAPI.GetBlock:output_type -> blockchain_api.GetBlockResponse
-	14,  // 141: blockchain_api.BlockchainAPI.GetBlocks:output_type -> blockchain_api.GetBlocksResponse
-	21,  // 142: blockchain_api.BlockchainAPI.GetBlockByHeight:output_type -> blockchain_api.GetBlockResponse
-	21,  // 143: blockchain_api.BlockchainAPI.GetBlockByID:output_type -> blockchain_api.GetBlockResponse
-	17,  // 144: blockchain_api.BlockchainAPI.GetNextBlockID:output_type -> blockchain_api.GetNextBlockIDResponse
-	19,  // 145: blockchain_api.BlockchainAPI.AssignBlockID:output_type -> blockchain_api.AssignBlockIDResponse
-	154, // 146: blockchain_api.BlockchainAPI.GetBlockStats:output_type -> model.BlockStats
-	155, // 147: blockchain_api.BlockchainAPI.GetBlockGraphData:output_type -> model.BlockDataPoints
-	64,  // 148: blockchain_api.BlockchainAPI.GetLastNBlocks:output_type -> blockchain_api.GetLastNBlocksResponse
-	66,  // 149: blockchain_api.BlockchainAPI.GetLastNInvalidBlocks:output_type -> blockchain_api.GetLastNInvalidBlocksResponse
-	68,  // 150: blockchain_api.BlockchainAPI.GetSuitableBlock:output_type -> blockchain_api.GetSuitableBlockResponse
-	70,  // 151: blockchain_api.BlockchainAPI.GetHashOfAncestorBlock:output_type -> blockchain_api.GetHashOfAncestorBlockResponse
-	72,  // 152: blockchain_api.BlockchainAPI.GetNextWorkRequired:output_type -> blockchain_api.GetNextWorkRequiredResponse
-	24,  // 153: blockchain_api.BlockchainAPI.GetBlockExists:output_type -> blockchain_api.GetBlockExistsResponse
-	29,  // 154: blockchain_api.BlockchainAPI.GetBlockHeaders:output_type -> blockchain_api.GetBlockHeadersResponse
-	50,  // 155: blockchain_api.BlockchainAPI.GetBestBlockHeaderUncached:output_type -> blockchain_api.GetBlockHeaderResponse
-	29,  // 156: blockchain_api.BlockchainAPI.GetBlockHeadersByParentLinks:output_type -> blockchain_api.GetBlockHeadersResponse
-	29,  // 157: blockchain_api.BlockchainAPI.GetBlockHeadersToCommonAncestor:output_type -> blockchain_api.GetBlockHeadersResponse
-	29,  // 158: blockchain_api.BlockchainAPI.GetBlockHeadersFromCommonAncestor:output_type -> blockchain_api.GetBlockHeadersResponse
-	31,  // 159: blockchain_api.BlockchainAPI.GetBlockHeadersFromHeight:output_type -> blockchain_api.GetBlockHeadersFromHeightResponse
-	33,  // 160: blockchain_api.BlockchainAPI.BlocksBetterThan:output_type -> blockchain_api.BlocksBetterThanResponse
-	153, // 161: blockchain_api.BlockchainAPI.ClearBestTipLowWater:output_type -> google.protobuf.Empty
-	36,  // 162: blockchain_api.BlockchainAPI.GetBlockHeadersByHeight:output_type -> blockchain_api.GetBlockHeadersByHeightResponse
-	38,  // 163: blockchain_api.BlockchainAPI.GetMedianTimePastByHeights:output_type -> blockchain_api.GetMedianTimePastByHeightsResponse
-	40,  // 164: blockchain_api.BlockchainAPI.GetBlocksByHeight:output_type -> blockchain_api.GetBlocksByHeightResponse
-	42,  // 165: blockchain_api.BlockchainAPI.FindBlocksContainingSubtree:output_type -> blockchain_api.FindBlocksContainingSubtreeResponse
-	43,  // 166: blockchain_api.BlockchainAPI.GetBlockHeaderIDs:output_type -> blockchain_api.GetBlockHeaderIDsResponse
-	141, // 167: blockchain_api.BlockchainAPI.OpenLaneLease:output_type -> blockchain_api.LaneLeaseGrant
-	143, // 168: blockchain_api.BlockchainAPI.RenewLaneLease:output_type -> blockchain_api.RenewLaneLeaseResponse
-	145, // 169: blockchain_api.BlockchainAPI.ReleaseLaneLease:output_type -> blockchain_api.ReleaseLaneLeaseResponse
-	7,   // 170: blockchain_api.BlockchainAPI.GetLaneMapRows:output_type -> blockchain_api.GetLaneMapRowsResponse
-	153, // 171: blockchain_api.BlockchainAPI.InsertLaneMapRows:output_type -> google.protobuf.Empty
-	10,  // 172: blockchain_api.BlockchainAPI.GetLaneCapGrants:output_type -> blockchain_api.GetLaneCapGrantsResponse
-	11,  // 173: blockchain_api.BlockchainAPI.GetLaneConversionFinished:output_type -> blockchain_api.GetLaneConversionFinishedResponse
-	50,  // 174: blockchain_api.BlockchainAPI.GetBestBlockHeader:output_type -> blockchain_api.GetBlockHeaderResponse
-	51,  // 175: blockchain_api.BlockchainAPI.CheckBlockIsInCurrentChain:output_type -> blockchain_api.CheckBlockIsCurrentChainResponse
-	53,  // 176: blockchain_api.BlockchainAPI.CheckBlockIsAncestorOfBlock:output_type -> blockchain_api.CheckBlockIsAncestorOfBlockResponse
-	114, // 177: blockchain_api.BlockchainAPI.GetChainTips:output_type -> blockchain_api.GetChainTipsResponse
-	50,  // 178: blockchain_api.BlockchainAPI.GetBlockHeader:output_type -> blockchain_api.GetBlockHeaderResponse
-	48,  // 179: blockchain_api.BlockchainAPI.InvalidateBlock:output_type -> blockchain_api.InvalidateBlockResponse
-	153, // 180: blockchain_api.BlockchainAPI.RevalidateBlock:output_type -> google.protobuf.Empty
-	55,  // 181: blockchain_api.BlockchainAPI.Subscribe:output_type -> blockchain_api.Notification
-	153, // 182: blockchain_api.BlockchainAPI.SendNotification:output_type -> google.protobuf.Empty
-	57,  // 183: blockchain_api.BlockchainAPI.GetSubscribers:output_type -> blockchain_api.GetSubscribersResponse
-	59,  // 184: blockchain_api.BlockchainAPI.GetState:output_type -> blockchain_api.StateResponse
-	153, // 185: blockchain_api.BlockchainAPI.SetState:output_type -> google.protobuf.Empty
-	62,  // 186: blockchain_api.BlockchainAPI.GetBlockIsMined:output_type -> blockchain_api.GetBlockIsMinedResponse
-	153, // 187: blockchain_api.BlockchainAPI.SetBlockMinedSet:output_type -> google.protobuf.Empty
-	153, // 188: blockchain_api.BlockchainAPI.ClearBlockMinedSet:output_type -> google.protobuf.Empty
-	75,  // 189: blockchain_api.BlockchainAPI.GetBlocksMinedNotSet:output_type -> blockchain_api.GetBlocksMinedNotSetResponse
-	153, // 190: blockchain_api.BlockchainAPI.SetBlockSubtreesSet:output_type -> google.protobuf.Empty
-	77,  // 191: blockchain_api.BlockchainAPI.GetBlocksSubtreesNotSet:output_type -> blockchain_api.GetBlocksSubtreesNotSetResponse
-	153, // 192: blockchain_api.BlockchainAPI.SetBlockProcessedAt:output_type -> google.protobuf.Empty
-	153, // 193: blockchain_api.BlockchainAPI.SetBlockPersistedAt:output_type -> google.protobuf.Empty
-	118, // 194: blockchain_api.BlockchainAPI.GetBlocksNotPersisted:output_type -> blockchain_api.GetBlocksNotPersistedResponse
-	79,  // 195: blockchain_api.BlockchainAPI.SendFSMEvent:output_type -> blockchain_api.GetFSMStateResponse
-	79,  // 196: blockchain_api.BlockchainAPI.GetFSMCurrentState:output_type -> blockchain_api.GetFSMStateResponse
-	153, // 197: blockchain_api.BlockchainAPI.WaitUntilFSMTransitionFromIdleState:output_type -> google.protobuf.Empty
-	153, // 198: blockchain_api.BlockchainAPI.Run:output_type -> google.protobuf.Empty
-	153, // 199: blockchain_api.BlockchainAPI.CatchUpBlocks:output_type -> google.protobuf.Empty
-	153, // 200: blockchain_api.BlockchainAPI.Idle:output_type -> google.protobuf.Empty
-	153, // 201: blockchain_api.BlockchainAPI.ReportPeerFailure:output_type -> google.protobuf.Empty
-	110, // 202: blockchain_api.BlockchainAPI.GetBlockLocator:output_type -> blockchain_api.GetBlockLocatorResponse
-	112, // 203: blockchain_api.BlockchainAPI.LocateBlockHeaders:output_type -> blockchain_api.LocateBlockHeadersResponse
-	113, // 204: blockchain_api.BlockchainAPI.GetBestHeightAndTime:output_type -> blockchain_api.GetBestHeightAndTimeResponse
-	120, // 205: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:output_type -> blockchain_api.ScheduleBlobDeletionResponse
-	122, // 206: blockchain_api.BlockchainAPI.CancelBlobDeletion:output_type -> blockchain_api.CancelBlobDeletionResponse
-	124, // 207: blockchain_api.BlockchainAPI.ExtendBlobDeletion:output_type -> blockchain_api.ExtendBlobDeletionResponse
-	127, // 208: blockchain_api.BlockchainAPI.ListScheduledDeletions:output_type -> blockchain_api.ListScheduledDeletionsResponse
-	129, // 209: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:output_type -> blockchain_api.GetPendingBlobDeletionsResponse
-	153, // 210: blockchain_api.BlockchainAPI.RemoveBlobDeletion:output_type -> google.protobuf.Empty
-	132, // 211: blockchain_api.BlockchainAPI.IncrementBlobDeletionRetry:output_type -> blockchain_api.IncrementBlobDeletionRetryResponse
-	134, // 212: blockchain_api.BlockchainAPI.CompleteBlobDeletions:output_type -> blockchain_api.CompleteBlobDeletionsResponse
-	136, // 213: blockchain_api.BlockchainAPI.AcquireBlobDeletionBatch:output_type -> blockchain_api.AcquireBlobDeletionBatchResponse
-	153, // 214: blockchain_api.BlockchainAPI.CompleteBlobDeletionBatch:output_type -> google.protobuf.Empty
-	153, // 215: blockchain_api.PeerRegistryService.RegisterPeer:output_type -> google.protobuf.Empty
-	153, // 216: blockchain_api.PeerRegistryService.UpdatePeerMetrics:output_type -> google.protobuf.Empty
-	153, // 217: blockchain_api.PeerRegistryService.RemovePeer:output_type -> google.protobuf.Empty
-	87,  // 218: blockchain_api.PeerRegistryService.ListPeers:output_type -> blockchain_api.ListPeersResponse
-	89,  // 219: blockchain_api.PeerRegistryService.GetPeer:output_type -> blockchain_api.GetPeerResponse
-	91,  // 220: blockchain_api.PeerRegistryService.AddBanScore:output_type -> blockchain_api.AddBanScoreResponse
-	93,  // 221: blockchain_api.PeerRegistryService.IsPeerBanned:output_type -> blockchain_api.IsPeerBannedResponse
-	94,  // 222: blockchain_api.PeerRegistryService.ListBannedPeers:output_type -> blockchain_api.ListBannedPeersResponse
-	153, // 223: blockchain_api.PeerRegistryService.ClearBannedPeers:output_type -> google.protobuf.Empty
-	153, // 224: blockchain_api.PeerRegistryService.UpdateConnectionState:output_type -> google.protobuf.Empty
-	153, // 225: blockchain_api.PeerRegistryService.UpdateLastMessageTime:output_type -> google.protobuf.Empty
-	153, // 226: blockchain_api.PeerRegistryService.UpdateStorage:output_type -> google.protobuf.Empty
-	153, // 227: blockchain_api.PeerRegistryService.RecordSyncAttempt:output_type -> google.protobuf.Empty
-	99,  // 228: blockchain_api.PeerRegistryService.ClearAllSyncAttempts:output_type -> blockchain_api.ClearAllSyncAttemptsResponse
-	153, // 229: blockchain_api.PeerRegistryService.RecordBlockReceived:output_type -> google.protobuf.Empty
-	153, // 230: blockchain_api.PeerRegistryService.RecordSubtreeReceived:output_type -> google.protobuf.Empty
-	153, // 231: blockchain_api.PeerRegistryService.RecordTransactionReceived:output_type -> google.protobuf.Empty
-	153, // 232: blockchain_api.PeerRegistryService.RecordCatchupError:output_type -> google.protobuf.Empty
-	153, // 233: blockchain_api.PeerRegistryService.RecordCatchupAttempt:output_type -> google.protobuf.Empty
-	153, // 234: blockchain_api.PeerRegistryService.RecordCatchupSuccess:output_type -> google.protobuf.Empty
-	153, // 235: blockchain_api.PeerRegistryService.RecordCatchupFailure:output_type -> google.protobuf.Empty
-	106, // 236: blockchain_api.PeerRegistryService.ResetReputation:output_type -> blockchain_api.ResetReputationResponse
-	108, // 237: blockchain_api.PeerRegistryService.ReconsiderBadPeers:output_type -> blockchain_api.ReconsiderBadPeersResponse
-	153, // 238: blockchain_api.PeerRegistryService.RecordValidatedPeerProgress:output_type -> google.protobuf.Empty
-	138, // [138:239] is the sub-list for method output_type
-	37,  // [37:138] is the sub-list for method input_type
-	37,  // [37:37] is the sub-list for extension type_name
-	37,  // [37:37] is the sub-list for extension extendee
-	0,   // [0:37] is the sub-list for field type_name
+	5,   // 37: blockchain_api.InsertLaneMapRowsPart.rows:type_name -> blockchain_api.LaneMapRow
+	154, // 38: blockchain_api.BlockchainAPI.HealthGRPC:input_type -> google.protobuf.Empty
+	4,   // 39: blockchain_api.BlockchainAPI.AddBlock:input_type -> blockchain_api.AddBlockRequest
+	12,  // 40: blockchain_api.BlockchainAPI.GetBlock:input_type -> blockchain_api.GetBlockRequest
+	13,  // 41: blockchain_api.BlockchainAPI.GetBlocks:input_type -> blockchain_api.GetBlocksRequest
+	15,  // 42: blockchain_api.BlockchainAPI.GetBlockByHeight:input_type -> blockchain_api.GetBlockByHeightRequest
+	16,  // 43: blockchain_api.BlockchainAPI.GetBlockByID:input_type -> blockchain_api.GetBlockByIDRequest
+	154, // 44: blockchain_api.BlockchainAPI.GetNextBlockID:input_type -> google.protobuf.Empty
+	18,  // 45: blockchain_api.BlockchainAPI.AssignBlockID:input_type -> blockchain_api.AssignBlockIDRequest
+	154, // 46: blockchain_api.BlockchainAPI.GetBlockStats:input_type -> google.protobuf.Empty
+	23,  // 47: blockchain_api.BlockchainAPI.GetBlockGraphData:input_type -> blockchain_api.GetBlockGraphDataRequest
+	63,  // 48: blockchain_api.BlockchainAPI.GetLastNBlocks:input_type -> blockchain_api.GetLastNBlocksRequest
+	65,  // 49: blockchain_api.BlockchainAPI.GetLastNInvalidBlocks:input_type -> blockchain_api.GetLastNInvalidBlocksRequest
+	67,  // 50: blockchain_api.BlockchainAPI.GetSuitableBlock:input_type -> blockchain_api.GetSuitableBlockRequest
+	69,  // 51: blockchain_api.BlockchainAPI.GetHashOfAncestorBlock:input_type -> blockchain_api.GetHashOfAncestorBlockRequest
+	71,  // 52: blockchain_api.BlockchainAPI.GetNextWorkRequired:input_type -> blockchain_api.GetNextWorkRequiredRequest
+	12,  // 53: blockchain_api.BlockchainAPI.GetBlockExists:input_type -> blockchain_api.GetBlockRequest
+	26,  // 54: blockchain_api.BlockchainAPI.GetBlockHeaders:input_type -> blockchain_api.GetBlockHeadersRequest
+	154, // 55: blockchain_api.BlockchainAPI.GetBestBlockHeaderUncached:input_type -> google.protobuf.Empty
+	26,  // 56: blockchain_api.BlockchainAPI.GetBlockHeadersByParentLinks:input_type -> blockchain_api.GetBlockHeadersRequest
+	27,  // 57: blockchain_api.BlockchainAPI.GetBlockHeadersToCommonAncestor:input_type -> blockchain_api.GetBlockHeadersToCommonAncestorRequest
+	28,  // 58: blockchain_api.BlockchainAPI.GetBlockHeadersFromCommonAncestor:input_type -> blockchain_api.GetBlockHeadersFromCommonAncestorRequest
+	30,  // 59: blockchain_api.BlockchainAPI.GetBlockHeadersFromHeight:input_type -> blockchain_api.GetBlockHeadersFromHeightRequest
+	32,  // 60: blockchain_api.BlockchainAPI.BlocksBetterThan:input_type -> blockchain_api.BlocksBetterThanRequest
+	34,  // 61: blockchain_api.BlockchainAPI.ClearBestTipLowWater:input_type -> blockchain_api.ClearBestTipLowWaterRequest
+	35,  // 62: blockchain_api.BlockchainAPI.GetBlockHeadersByHeight:input_type -> blockchain_api.GetBlockHeadersByHeightRequest
+	37,  // 63: blockchain_api.BlockchainAPI.GetMedianTimePastByHeights:input_type -> blockchain_api.GetMedianTimePastByHeightsRequest
+	39,  // 64: blockchain_api.BlockchainAPI.GetBlocksByHeight:input_type -> blockchain_api.GetBlocksByHeightRequest
+	41,  // 65: blockchain_api.BlockchainAPI.FindBlocksContainingSubtree:input_type -> blockchain_api.FindBlocksContainingSubtreeRequest
+	26,  // 66: blockchain_api.BlockchainAPI.GetBlockHeaderIDs:input_type -> blockchain_api.GetBlockHeadersRequest
+	140, // 67: blockchain_api.BlockchainAPI.OpenLaneLease:input_type -> blockchain_api.OpenLaneLeaseRequest
+	142, // 68: blockchain_api.BlockchainAPI.RenewLaneLease:input_type -> blockchain_api.RenewLaneLeaseRequest
+	144, // 69: blockchain_api.BlockchainAPI.ReleaseLaneLease:input_type -> blockchain_api.ReleaseLaneLeaseRequest
+	6,   // 70: blockchain_api.BlockchainAPI.GetLaneMapRows:input_type -> blockchain_api.GetLaneMapRowsRequest
+	146, // 71: blockchain_api.BlockchainAPI.InsertLaneMapRows:input_type -> blockchain_api.InsertLaneMapRowsRequest
+	147, // 72: blockchain_api.BlockchainAPI.InsertLaneMapRowsInParts:input_type -> blockchain_api.InsertLaneMapRowsPart
+	6,   // 73: blockchain_api.BlockchainAPI.GetLaneMapRowsInParts:input_type -> blockchain_api.GetLaneMapRowsRequest
+	8,   // 74: blockchain_api.BlockchainAPI.GetLaneCapGrants:input_type -> blockchain_api.GetLaneCapGrantsRequest
+	154, // 75: blockchain_api.BlockchainAPI.GetLaneConversionFinished:input_type -> google.protobuf.Empty
+	154, // 76: blockchain_api.BlockchainAPI.GetBestBlockHeader:input_type -> google.protobuf.Empty
+	46,  // 77: blockchain_api.BlockchainAPI.CheckBlockIsInCurrentChain:input_type -> blockchain_api.CheckBlockIsCurrentChainRequest
+	52,  // 78: blockchain_api.BlockchainAPI.CheckBlockIsAncestorOfBlock:input_type -> blockchain_api.CheckBlockIsAncestorOfBlockRequest
+	154, // 79: blockchain_api.BlockchainAPI.GetChainTips:input_type -> google.protobuf.Empty
+	45,  // 80: blockchain_api.BlockchainAPI.GetBlockHeader:input_type -> blockchain_api.GetBlockHeaderRequest
+	47,  // 81: blockchain_api.BlockchainAPI.InvalidateBlock:input_type -> blockchain_api.InvalidateBlockRequest
+	49,  // 82: blockchain_api.BlockchainAPI.RevalidateBlock:input_type -> blockchain_api.RevalidateBlockRequest
+	54,  // 83: blockchain_api.BlockchainAPI.Subscribe:input_type -> blockchain_api.SubscribeRequest
+	55,  // 84: blockchain_api.BlockchainAPI.SendNotification:input_type -> blockchain_api.Notification
+	154, // 85: blockchain_api.BlockchainAPI.GetSubscribers:input_type -> google.protobuf.Empty
+	58,  // 86: blockchain_api.BlockchainAPI.GetState:input_type -> blockchain_api.GetStateRequest
+	60,  // 87: blockchain_api.BlockchainAPI.SetState:input_type -> blockchain_api.SetStateRequest
+	61,  // 88: blockchain_api.BlockchainAPI.GetBlockIsMined:input_type -> blockchain_api.GetBlockIsMinedRequest
+	73,  // 89: blockchain_api.BlockchainAPI.SetBlockMinedSet:input_type -> blockchain_api.SetBlockMinedSetRequest
+	74,  // 90: blockchain_api.BlockchainAPI.ClearBlockMinedSet:input_type -> blockchain_api.ClearBlockMinedSetRequest
+	154, // 91: blockchain_api.BlockchainAPI.GetBlocksMinedNotSet:input_type -> google.protobuf.Empty
+	76,  // 92: blockchain_api.BlockchainAPI.SetBlockSubtreesSet:input_type -> blockchain_api.SetBlockSubtreesSetRequest
+	154, // 93: blockchain_api.BlockchainAPI.GetBlocksSubtreesNotSet:input_type -> google.protobuf.Empty
+	78,  // 94: blockchain_api.BlockchainAPI.SetBlockProcessedAt:input_type -> blockchain_api.SetBlockProcessedAtRequest
+	116, // 95: blockchain_api.BlockchainAPI.SetBlockPersistedAt:input_type -> blockchain_api.SetBlockPersistedAtRequest
+	117, // 96: blockchain_api.BlockchainAPI.GetBlocksNotPersisted:input_type -> blockchain_api.GetBlocksNotPersistedRequest
+	80,  // 97: blockchain_api.BlockchainAPI.SendFSMEvent:input_type -> blockchain_api.SendFSMEventRequest
+	154, // 98: blockchain_api.BlockchainAPI.GetFSMCurrentState:input_type -> google.protobuf.Empty
+	154, // 99: blockchain_api.BlockchainAPI.WaitUntilFSMTransitionFromIdleState:input_type -> google.protobuf.Empty
+	154, // 100: blockchain_api.BlockchainAPI.Run:input_type -> google.protobuf.Empty
+	154, // 101: blockchain_api.BlockchainAPI.CatchUpBlocks:input_type -> google.protobuf.Empty
+	154, // 102: blockchain_api.BlockchainAPI.Idle:input_type -> google.protobuf.Empty
+	115, // 103: blockchain_api.BlockchainAPI.ReportPeerFailure:input_type -> blockchain_api.ReportPeerFailureRequest
+	109, // 104: blockchain_api.BlockchainAPI.GetBlockLocator:input_type -> blockchain_api.GetBlockLocatorRequest
+	111, // 105: blockchain_api.BlockchainAPI.LocateBlockHeaders:input_type -> blockchain_api.LocateBlockHeadersRequest
+	154, // 106: blockchain_api.BlockchainAPI.GetBestHeightAndTime:input_type -> google.protobuf.Empty
+	119, // 107: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:input_type -> blockchain_api.ScheduleBlobDeletionRequest
+	121, // 108: blockchain_api.BlockchainAPI.CancelBlobDeletion:input_type -> blockchain_api.CancelBlobDeletionRequest
+	123, // 109: blockchain_api.BlockchainAPI.ExtendBlobDeletion:input_type -> blockchain_api.ExtendBlobDeletionRequest
+	125, // 110: blockchain_api.BlockchainAPI.ListScheduledDeletions:input_type -> blockchain_api.ListScheduledDeletionsRequest
+	128, // 111: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:input_type -> blockchain_api.GetPendingBlobDeletionsRequest
+	130, // 112: blockchain_api.BlockchainAPI.RemoveBlobDeletion:input_type -> blockchain_api.RemoveBlobDeletionRequest
+	131, // 113: blockchain_api.BlockchainAPI.IncrementBlobDeletionRetry:input_type -> blockchain_api.IncrementBlobDeletionRetryRequest
+	133, // 114: blockchain_api.BlockchainAPI.CompleteBlobDeletions:input_type -> blockchain_api.CompleteBlobDeletionsRequest
+	135, // 115: blockchain_api.BlockchainAPI.AcquireBlobDeletionBatch:input_type -> blockchain_api.AcquireBlobDeletionBatchRequest
+	137, // 116: blockchain_api.BlockchainAPI.CompleteBlobDeletionBatch:input_type -> blockchain_api.CompleteBlobDeletionBatchRequest
+	82,  // 117: blockchain_api.PeerRegistryService.RegisterPeer:input_type -> blockchain_api.RegisterPeerRequest
+	84,  // 118: blockchain_api.PeerRegistryService.UpdatePeerMetrics:input_type -> blockchain_api.UpdatePeerMetricsRequest
+	85,  // 119: blockchain_api.PeerRegistryService.RemovePeer:input_type -> blockchain_api.RemovePeerRequest
+	86,  // 120: blockchain_api.PeerRegistryService.ListPeers:input_type -> blockchain_api.ListPeersRequest
+	88,  // 121: blockchain_api.PeerRegistryService.GetPeer:input_type -> blockchain_api.GetPeerRequest
+	90,  // 122: blockchain_api.PeerRegistryService.AddBanScore:input_type -> blockchain_api.AddBanScoreRequest
+	92,  // 123: blockchain_api.PeerRegistryService.IsPeerBanned:input_type -> blockchain_api.IsPeerBannedRequest
+	154, // 124: blockchain_api.PeerRegistryService.ListBannedPeers:input_type -> google.protobuf.Empty
+	154, // 125: blockchain_api.PeerRegistryService.ClearBannedPeers:input_type -> google.protobuf.Empty
+	95,  // 126: blockchain_api.PeerRegistryService.UpdateConnectionState:input_type -> blockchain_api.UpdateConnectionStateRequest
+	96,  // 127: blockchain_api.PeerRegistryService.UpdateLastMessageTime:input_type -> blockchain_api.UpdateLastMessageTimeRequest
+	97,  // 128: blockchain_api.PeerRegistryService.UpdateStorage:input_type -> blockchain_api.UpdateStorageRequest
+	98,  // 129: blockchain_api.PeerRegistryService.RecordSyncAttempt:input_type -> blockchain_api.RecordSyncAttemptRequest
+	154, // 130: blockchain_api.PeerRegistryService.ClearAllSyncAttempts:input_type -> google.protobuf.Empty
+	100, // 131: blockchain_api.PeerRegistryService.RecordBlockReceived:input_type -> blockchain_api.RecordReceivedRequest
+	100, // 132: blockchain_api.PeerRegistryService.RecordSubtreeReceived:input_type -> blockchain_api.RecordReceivedRequest
+	100, // 133: blockchain_api.PeerRegistryService.RecordTransactionReceived:input_type -> blockchain_api.RecordReceivedRequest
+	101, // 134: blockchain_api.PeerRegistryService.RecordCatchupError:input_type -> blockchain_api.RecordCatchupErrorRequest
+	102, // 135: blockchain_api.PeerRegistryService.RecordCatchupAttempt:input_type -> blockchain_api.RecordCatchupAttemptRequest
+	103, // 136: blockchain_api.PeerRegistryService.RecordCatchupSuccess:input_type -> blockchain_api.RecordCatchupSuccessRequest
+	104, // 137: blockchain_api.PeerRegistryService.RecordCatchupFailure:input_type -> blockchain_api.RecordCatchupFailureRequest
+	105, // 138: blockchain_api.PeerRegistryService.ResetReputation:input_type -> blockchain_api.ResetReputationRequest
+	107, // 139: blockchain_api.PeerRegistryService.ReconsiderBadPeers:input_type -> blockchain_api.ReconsiderBadPeersRequest
+	83,  // 140: blockchain_api.PeerRegistryService.RecordValidatedPeerProgress:input_type -> blockchain_api.RecordValidatedPeerProgressRequest
+	3,   // 141: blockchain_api.BlockchainAPI.HealthGRPC:output_type -> blockchain_api.HealthResponse
+	154, // 142: blockchain_api.BlockchainAPI.AddBlock:output_type -> google.protobuf.Empty
+	21,  // 143: blockchain_api.BlockchainAPI.GetBlock:output_type -> blockchain_api.GetBlockResponse
+	14,  // 144: blockchain_api.BlockchainAPI.GetBlocks:output_type -> blockchain_api.GetBlocksResponse
+	21,  // 145: blockchain_api.BlockchainAPI.GetBlockByHeight:output_type -> blockchain_api.GetBlockResponse
+	21,  // 146: blockchain_api.BlockchainAPI.GetBlockByID:output_type -> blockchain_api.GetBlockResponse
+	17,  // 147: blockchain_api.BlockchainAPI.GetNextBlockID:output_type -> blockchain_api.GetNextBlockIDResponse
+	19,  // 148: blockchain_api.BlockchainAPI.AssignBlockID:output_type -> blockchain_api.AssignBlockIDResponse
+	155, // 149: blockchain_api.BlockchainAPI.GetBlockStats:output_type -> model.BlockStats
+	156, // 150: blockchain_api.BlockchainAPI.GetBlockGraphData:output_type -> model.BlockDataPoints
+	64,  // 151: blockchain_api.BlockchainAPI.GetLastNBlocks:output_type -> blockchain_api.GetLastNBlocksResponse
+	66,  // 152: blockchain_api.BlockchainAPI.GetLastNInvalidBlocks:output_type -> blockchain_api.GetLastNInvalidBlocksResponse
+	68,  // 153: blockchain_api.BlockchainAPI.GetSuitableBlock:output_type -> blockchain_api.GetSuitableBlockResponse
+	70,  // 154: blockchain_api.BlockchainAPI.GetHashOfAncestorBlock:output_type -> blockchain_api.GetHashOfAncestorBlockResponse
+	72,  // 155: blockchain_api.BlockchainAPI.GetNextWorkRequired:output_type -> blockchain_api.GetNextWorkRequiredResponse
+	24,  // 156: blockchain_api.BlockchainAPI.GetBlockExists:output_type -> blockchain_api.GetBlockExistsResponse
+	29,  // 157: blockchain_api.BlockchainAPI.GetBlockHeaders:output_type -> blockchain_api.GetBlockHeadersResponse
+	50,  // 158: blockchain_api.BlockchainAPI.GetBestBlockHeaderUncached:output_type -> blockchain_api.GetBlockHeaderResponse
+	29,  // 159: blockchain_api.BlockchainAPI.GetBlockHeadersByParentLinks:output_type -> blockchain_api.GetBlockHeadersResponse
+	29,  // 160: blockchain_api.BlockchainAPI.GetBlockHeadersToCommonAncestor:output_type -> blockchain_api.GetBlockHeadersResponse
+	29,  // 161: blockchain_api.BlockchainAPI.GetBlockHeadersFromCommonAncestor:output_type -> blockchain_api.GetBlockHeadersResponse
+	31,  // 162: blockchain_api.BlockchainAPI.GetBlockHeadersFromHeight:output_type -> blockchain_api.GetBlockHeadersFromHeightResponse
+	33,  // 163: blockchain_api.BlockchainAPI.BlocksBetterThan:output_type -> blockchain_api.BlocksBetterThanResponse
+	154, // 164: blockchain_api.BlockchainAPI.ClearBestTipLowWater:output_type -> google.protobuf.Empty
+	36,  // 165: blockchain_api.BlockchainAPI.GetBlockHeadersByHeight:output_type -> blockchain_api.GetBlockHeadersByHeightResponse
+	38,  // 166: blockchain_api.BlockchainAPI.GetMedianTimePastByHeights:output_type -> blockchain_api.GetMedianTimePastByHeightsResponse
+	40,  // 167: blockchain_api.BlockchainAPI.GetBlocksByHeight:output_type -> blockchain_api.GetBlocksByHeightResponse
+	42,  // 168: blockchain_api.BlockchainAPI.FindBlocksContainingSubtree:output_type -> blockchain_api.FindBlocksContainingSubtreeResponse
+	43,  // 169: blockchain_api.BlockchainAPI.GetBlockHeaderIDs:output_type -> blockchain_api.GetBlockHeaderIDsResponse
+	141, // 170: blockchain_api.BlockchainAPI.OpenLaneLease:output_type -> blockchain_api.LaneLeaseGrant
+	143, // 171: blockchain_api.BlockchainAPI.RenewLaneLease:output_type -> blockchain_api.RenewLaneLeaseResponse
+	145, // 172: blockchain_api.BlockchainAPI.ReleaseLaneLease:output_type -> blockchain_api.ReleaseLaneLeaseResponse
+	7,   // 173: blockchain_api.BlockchainAPI.GetLaneMapRows:output_type -> blockchain_api.GetLaneMapRowsResponse
+	154, // 174: blockchain_api.BlockchainAPI.InsertLaneMapRows:output_type -> google.protobuf.Empty
+	154, // 175: blockchain_api.BlockchainAPI.InsertLaneMapRowsInParts:output_type -> google.protobuf.Empty
+	7,   // 176: blockchain_api.BlockchainAPI.GetLaneMapRowsInParts:output_type -> blockchain_api.GetLaneMapRowsResponse
+	10,  // 177: blockchain_api.BlockchainAPI.GetLaneCapGrants:output_type -> blockchain_api.GetLaneCapGrantsResponse
+	11,  // 178: blockchain_api.BlockchainAPI.GetLaneConversionFinished:output_type -> blockchain_api.GetLaneConversionFinishedResponse
+	50,  // 179: blockchain_api.BlockchainAPI.GetBestBlockHeader:output_type -> blockchain_api.GetBlockHeaderResponse
+	51,  // 180: blockchain_api.BlockchainAPI.CheckBlockIsInCurrentChain:output_type -> blockchain_api.CheckBlockIsCurrentChainResponse
+	53,  // 181: blockchain_api.BlockchainAPI.CheckBlockIsAncestorOfBlock:output_type -> blockchain_api.CheckBlockIsAncestorOfBlockResponse
+	114, // 182: blockchain_api.BlockchainAPI.GetChainTips:output_type -> blockchain_api.GetChainTipsResponse
+	50,  // 183: blockchain_api.BlockchainAPI.GetBlockHeader:output_type -> blockchain_api.GetBlockHeaderResponse
+	48,  // 184: blockchain_api.BlockchainAPI.InvalidateBlock:output_type -> blockchain_api.InvalidateBlockResponse
+	154, // 185: blockchain_api.BlockchainAPI.RevalidateBlock:output_type -> google.protobuf.Empty
+	55,  // 186: blockchain_api.BlockchainAPI.Subscribe:output_type -> blockchain_api.Notification
+	154, // 187: blockchain_api.BlockchainAPI.SendNotification:output_type -> google.protobuf.Empty
+	57,  // 188: blockchain_api.BlockchainAPI.GetSubscribers:output_type -> blockchain_api.GetSubscribersResponse
+	59,  // 189: blockchain_api.BlockchainAPI.GetState:output_type -> blockchain_api.StateResponse
+	154, // 190: blockchain_api.BlockchainAPI.SetState:output_type -> google.protobuf.Empty
+	62,  // 191: blockchain_api.BlockchainAPI.GetBlockIsMined:output_type -> blockchain_api.GetBlockIsMinedResponse
+	154, // 192: blockchain_api.BlockchainAPI.SetBlockMinedSet:output_type -> google.protobuf.Empty
+	154, // 193: blockchain_api.BlockchainAPI.ClearBlockMinedSet:output_type -> google.protobuf.Empty
+	75,  // 194: blockchain_api.BlockchainAPI.GetBlocksMinedNotSet:output_type -> blockchain_api.GetBlocksMinedNotSetResponse
+	154, // 195: blockchain_api.BlockchainAPI.SetBlockSubtreesSet:output_type -> google.protobuf.Empty
+	77,  // 196: blockchain_api.BlockchainAPI.GetBlocksSubtreesNotSet:output_type -> blockchain_api.GetBlocksSubtreesNotSetResponse
+	154, // 197: blockchain_api.BlockchainAPI.SetBlockProcessedAt:output_type -> google.protobuf.Empty
+	154, // 198: blockchain_api.BlockchainAPI.SetBlockPersistedAt:output_type -> google.protobuf.Empty
+	118, // 199: blockchain_api.BlockchainAPI.GetBlocksNotPersisted:output_type -> blockchain_api.GetBlocksNotPersistedResponse
+	79,  // 200: blockchain_api.BlockchainAPI.SendFSMEvent:output_type -> blockchain_api.GetFSMStateResponse
+	79,  // 201: blockchain_api.BlockchainAPI.GetFSMCurrentState:output_type -> blockchain_api.GetFSMStateResponse
+	154, // 202: blockchain_api.BlockchainAPI.WaitUntilFSMTransitionFromIdleState:output_type -> google.protobuf.Empty
+	154, // 203: blockchain_api.BlockchainAPI.Run:output_type -> google.protobuf.Empty
+	154, // 204: blockchain_api.BlockchainAPI.CatchUpBlocks:output_type -> google.protobuf.Empty
+	154, // 205: blockchain_api.BlockchainAPI.Idle:output_type -> google.protobuf.Empty
+	154, // 206: blockchain_api.BlockchainAPI.ReportPeerFailure:output_type -> google.protobuf.Empty
+	110, // 207: blockchain_api.BlockchainAPI.GetBlockLocator:output_type -> blockchain_api.GetBlockLocatorResponse
+	112, // 208: blockchain_api.BlockchainAPI.LocateBlockHeaders:output_type -> blockchain_api.LocateBlockHeadersResponse
+	113, // 209: blockchain_api.BlockchainAPI.GetBestHeightAndTime:output_type -> blockchain_api.GetBestHeightAndTimeResponse
+	120, // 210: blockchain_api.BlockchainAPI.ScheduleBlobDeletion:output_type -> blockchain_api.ScheduleBlobDeletionResponse
+	122, // 211: blockchain_api.BlockchainAPI.CancelBlobDeletion:output_type -> blockchain_api.CancelBlobDeletionResponse
+	124, // 212: blockchain_api.BlockchainAPI.ExtendBlobDeletion:output_type -> blockchain_api.ExtendBlobDeletionResponse
+	127, // 213: blockchain_api.BlockchainAPI.ListScheduledDeletions:output_type -> blockchain_api.ListScheduledDeletionsResponse
+	129, // 214: blockchain_api.BlockchainAPI.GetPendingBlobDeletions:output_type -> blockchain_api.GetPendingBlobDeletionsResponse
+	154, // 215: blockchain_api.BlockchainAPI.RemoveBlobDeletion:output_type -> google.protobuf.Empty
+	132, // 216: blockchain_api.BlockchainAPI.IncrementBlobDeletionRetry:output_type -> blockchain_api.IncrementBlobDeletionRetryResponse
+	134, // 217: blockchain_api.BlockchainAPI.CompleteBlobDeletions:output_type -> blockchain_api.CompleteBlobDeletionsResponse
+	136, // 218: blockchain_api.BlockchainAPI.AcquireBlobDeletionBatch:output_type -> blockchain_api.AcquireBlobDeletionBatchResponse
+	154, // 219: blockchain_api.BlockchainAPI.CompleteBlobDeletionBatch:output_type -> google.protobuf.Empty
+	154, // 220: blockchain_api.PeerRegistryService.RegisterPeer:output_type -> google.protobuf.Empty
+	154, // 221: blockchain_api.PeerRegistryService.UpdatePeerMetrics:output_type -> google.protobuf.Empty
+	154, // 222: blockchain_api.PeerRegistryService.RemovePeer:output_type -> google.protobuf.Empty
+	87,  // 223: blockchain_api.PeerRegistryService.ListPeers:output_type -> blockchain_api.ListPeersResponse
+	89,  // 224: blockchain_api.PeerRegistryService.GetPeer:output_type -> blockchain_api.GetPeerResponse
+	91,  // 225: blockchain_api.PeerRegistryService.AddBanScore:output_type -> blockchain_api.AddBanScoreResponse
+	93,  // 226: blockchain_api.PeerRegistryService.IsPeerBanned:output_type -> blockchain_api.IsPeerBannedResponse
+	94,  // 227: blockchain_api.PeerRegistryService.ListBannedPeers:output_type -> blockchain_api.ListBannedPeersResponse
+	154, // 228: blockchain_api.PeerRegistryService.ClearBannedPeers:output_type -> google.protobuf.Empty
+	154, // 229: blockchain_api.PeerRegistryService.UpdateConnectionState:output_type -> google.protobuf.Empty
+	154, // 230: blockchain_api.PeerRegistryService.UpdateLastMessageTime:output_type -> google.protobuf.Empty
+	154, // 231: blockchain_api.PeerRegistryService.UpdateStorage:output_type -> google.protobuf.Empty
+	154, // 232: blockchain_api.PeerRegistryService.RecordSyncAttempt:output_type -> google.protobuf.Empty
+	99,  // 233: blockchain_api.PeerRegistryService.ClearAllSyncAttempts:output_type -> blockchain_api.ClearAllSyncAttemptsResponse
+	154, // 234: blockchain_api.PeerRegistryService.RecordBlockReceived:output_type -> google.protobuf.Empty
+	154, // 235: blockchain_api.PeerRegistryService.RecordSubtreeReceived:output_type -> google.protobuf.Empty
+	154, // 236: blockchain_api.PeerRegistryService.RecordTransactionReceived:output_type -> google.protobuf.Empty
+	154, // 237: blockchain_api.PeerRegistryService.RecordCatchupError:output_type -> google.protobuf.Empty
+	154, // 238: blockchain_api.PeerRegistryService.RecordCatchupAttempt:output_type -> google.protobuf.Empty
+	154, // 239: blockchain_api.PeerRegistryService.RecordCatchupSuccess:output_type -> google.protobuf.Empty
+	154, // 240: blockchain_api.PeerRegistryService.RecordCatchupFailure:output_type -> google.protobuf.Empty
+	106, // 241: blockchain_api.PeerRegistryService.ResetReputation:output_type -> blockchain_api.ResetReputationResponse
+	108, // 242: blockchain_api.PeerRegistryService.ReconsiderBadPeers:output_type -> blockchain_api.ReconsiderBadPeersResponse
+	154, // 243: blockchain_api.PeerRegistryService.RecordValidatedPeerProgress:output_type -> google.protobuf.Empty
+	141, // [141:244] is the sub-list for method output_type
+	38,  // [38:141] is the sub-list for method input_type
+	38,  // [38:38] is the sub-list for extension type_name
+	38,  // [38:38] is the sub-list for extension extendee
+	0,   // [0:38] is the sub-list for field type_name
 }
 
 func init() { file_services_blockchain_blockchain_api_blockchain_api_proto_init() }
@@ -9490,7 +9564,7 @@ func file_services_blockchain_blockchain_api_blockchain_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc), len(file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   145,
+			NumMessages:   146,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
