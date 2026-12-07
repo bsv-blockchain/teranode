@@ -169,7 +169,8 @@ func TestPeerDispatchesInboundTxOffTheLoop(t *testing.T) {
 	peer.Disconnect("test done")
 
 	select {
-	case <-done:
+	case err := <-done:
+		require.Error(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after disconnect")
 	}
