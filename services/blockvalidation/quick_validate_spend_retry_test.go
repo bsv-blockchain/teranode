@@ -346,8 +346,29 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		require.Equal(t, int64(1), spy.spendCalls.Load())
 		require.Len(t, spy.callCtxs, 1)
 
-		require.True(t, spy.callCtxs[0].hasDeadline, "the grouped call is bounded")
+		require.Positive(t, spy.callCtxs[0].remaining, "the grouped call has a deadline")
+		require.LessOrEqual(t, spy.callCtxs[0].remaining, u.detachedStoreCallBound())
 		require.NoError(t, spy.callCtxs[0].err, "the cancel does not reach the call in flight")
+	})
+
+	// A call closes once its spends reach groupedSpendChunkSpends, counted over whole transactions.
+	t.Run("grouped store: a call closes at the spend count", func(t *testing.T) {
+		chunk := groupedSpendChunkSpends
+		groupedSpendChunkSpends = 2
+		t.Cleanup(func() { groupedSpendChunkSpends = chunk })
+
+		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+		u.utxoStore = spy
+
+		for i, tx := range txs {
+			input := &bt.Input{PreviousTxOutIndex: uint32(i)} //nolint:gosec // i is below 3
+			require.NoError(t, input.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
+			tx.Inputs = append(tx.Inputs, input)
+		}
+
+		require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+		require.Equal(t, [][]*bt.Tx{txs[:2], txs[2:]}, spy.multiCalls)
 	})
 
 	t.Run("grouped store: a cancel during the grouped call fails the pass though every spend succeeded", func(t *testing.T) {
@@ -386,8 +407,8 @@ func TestSpendBatchWithRetry(t *testing.T) {
 type groupedSpendSpyStore struct {
 	*spendRetrySpyStore
 	multiCalls [][]*bt.Tx
-	// callCtxs holds, for each SpendMulti, whether its context had a deadline and its error once
-	// during had run.
+	// callCtxs holds, for each SpendMulti, the time its context had left and its error once during
+	// had run.
 	callCtxs []spyCallCtx
 	// during runs inside each SpendMulti, before its spends.
 	during func()
@@ -400,8 +421,12 @@ func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blo
 		s.during()
 	}
 
-	_, hasDeadline := ctx.Deadline()
-	s.callCtxs = append(s.callCtxs, spyCallCtx{hasDeadline: hasDeadline, err: ctx.Err()})
+	call := spyCallCtx{err: ctx.Err()}
+	if deadline, ok := ctx.Deadline(); ok {
+		call.remaining = time.Until(deadline)
+	}
+
+	s.callCtxs = append(s.callCtxs, call)
 
 	results := make([]utxo.SpendMultiResult, len(txs))
 	for i, tx := range txs {
@@ -414,8 +439,9 @@ func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blo
 
 // spyCallCtx is what a grouped spy call saw of its context.
 type spyCallCtx struct {
-	hasDeadline bool
-	err         error
+	// remaining is zero when the context had no deadline.
+	remaining time.Duration
+	err       error
 }
 
 // spyFailure is one answer the spy store gives before its usual ones.
