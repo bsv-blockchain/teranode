@@ -262,6 +262,7 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool, gen 
 		}
 
 		stp.forkGen++
+		stp.endForkBindsLocked()
 	}
 
 	var ctx context.Context
@@ -356,14 +357,32 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 		}
 
 		stp.forkBinding[hash] = nil
+
+		if stp.forkBindCtx == nil {
+			stp.forkBindCtx, stp.forkBindCancel = context.WithCancel(context.Background())
+		}
+
+		ctx := stp.forkBindCtx
 		stp.preparedMu.Unlock()
 
-		if _, _, err := stp.bindPreparedBlock(context.Background(), hint.block, true); err != nil {
-			stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", hint.block.String(), err)
+		if _, _, err := stp.bindPreparedBlock(ctx, hint.block, true); err != nil {
+			if ctx.Err() == nil {
+				stp.logger.Warnf("[PrepareBlock][%s] not preparing the block for a fork reorg: %v", hint.block.String(), err)
+			}
+
 			continue
 		}
 
 		stp.startForkBlock(hint.block, true, hint.gen)
+	}
+}
+
+// endForkBindsLocked ends the binds running for the slot: their hints are stale, and a bind's result
+// would be dropped. preparedMu is held.
+func (stp *SubtreeProcessor) endForkBindsLocked() {
+	if stp.forkBindCancel != nil {
+		stp.forkBindCancel()
+		stp.forkBindCtx, stp.forkBindCancel = nil, nil
 	}
 }
 
@@ -621,6 +640,7 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	stp.retireForkLocked(entries...)
+	stp.endForkBindsLocked()
 	stp.preparedMu.Unlock()
 
 	for _, e := range entries {
@@ -676,6 +696,7 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 			stp.retireForkLocked(e)
 		}
 	}
+	stp.endForkBindsLocked()
 	stp.preparedMu.Unlock()
 
 	usable := false

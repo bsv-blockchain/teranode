@@ -885,33 +885,55 @@ func TestPrepareForkBlock_ABoundHintRetiresTheEntriesItReplaces(t *testing.T) {
 	}
 }
 
-// A bind that ends after another competitor replaced the slot does not take the slot back: the newer
-// hint stays prepared.
-func TestPrepareForkBlock_ABindThatEndsAfterTheSlotWasReplacedIsDropped(t *testing.T) {
-	f := newForkFixture(t)
-	doctored := f.withSubtrees(t, f.subtrees[0].RootHash(), f.spare.RootHash())
+// A bind that goes stale while it reads the store ends there, and its result is dropped: another
+// competitor replaced the slot, or a block on the tip let the slot go.
+func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		competing bool // another competitor replaces the slot; else a block on the tip lets it go
+	}{
+		{"another competitor replaces the slot", true},
+		{"a block on the tip lets the slot go", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			doctored := f.withSubtrees(t, f.subtrees[0].RootHash(), f.spare.RootHash())
 
-	f.gated.hold()
-	f.stp.PrepareBlock(doctored) // in the slot, its bind waiting on the store
-	f.stp.PrepareBlock(f.block)  // the real list, bound off the hint's path
-	require.Eventually(t, func() bool { return f.gated.reads.Load() >= 2 }, 10*time.Second, time.Millisecond)
+			f.gated.hold()
+			defer f.gated.release()
 
-	other := f.child(t, model.GenesisBlockHeader.Hash()) // another competitor replaces the slot
-	f.stp.PrepareBlock(other)
-	f.gated.release()
+			f.stp.PrepareBlock(doctored) // in the slot, its bind waiting on the store
+			f.stp.PrepareBlock(f.block)  // the real list, bound off the hint's path
+			require.Eventually(t, func() bool { return f.gated.reads.Load() >= 2 }, 10*time.Second, time.Millisecond)
 
-	hash := *f.block.Hash()
-	require.Eventually(t, func() bool {
-		f.stp.preparedMu.Lock()
-		defer f.stp.preparedMu.Unlock()
+			other := f.child(t, model.GenesisBlockHeader.Hash())
+			if tc.competing {
+				f.stp.PrepareBlock(other)
+			} else {
+				f.stp.releaseForkPrepared()
+			}
 
-		_, binding := f.stp.forkBinding[hash]
+			hash := *f.block.Hash()
+			require.Eventually(t, func() bool {
+				f.stp.preparedMu.Lock()
+				defer f.stp.preparedMu.Unlock()
 
-		return !binding
-	}, 10*time.Second, time.Millisecond, "the bind ended")
+				_, binding := f.stp.forkBinding[hash]
 
-	entries := waitForkDone(t, f.stp, 1)
-	require.Equal(t, *other.Hash(), entries[0].blocks[0], "the newer competitor stays prepared")
+				return !binding
+			}, 10*time.Second, time.Millisecond, "the bind ended with the store still held")
+
+			f.gated.release()
+
+			if !tc.competing {
+				require.Empty(t, forkEntries(f.stp))
+				return
+			}
+
+			entries := waitForkDone(t, f.stp, 1)
+			require.Equal(t, *other.Hash(), entries[0].blocks[0], "the newer competitor stays prepared")
+		})
+	}
 }
 
 // The child keeps the competitor's set for the first-winner mask only if the memory still fits when
