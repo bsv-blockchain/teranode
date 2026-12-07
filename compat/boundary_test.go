@@ -1,15 +1,22 @@
 package compat
 
 import (
+	"bytes"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/tools/go/packages"
 )
+
+const compatRoot = "github.com/bsv-blockchain/teranode/compat"
+
+var buildTags = []string{"testtxmetacache", "aerospike", "test_txscript", "largetxmetacache"}
 
 // legacyRoot is the package tree that owns the fenced packages below. It,
 // and everything under it, may import the fenced packages freely: they are
@@ -63,6 +70,13 @@ var allowlist = []allowlistEntry{
 			"Must gain a compat equivalent, or be dropped, when " +
 			"services/legacy is deleted at cutover (spec §8 follow-up).",
 	},
+	{
+		pkgPath:  "github.com/bsv-blockchain/teranode/test/longtest/services/legacy/txscript",
+		testOnly: true,
+		reason: "canonical_push_test.go is the long test of services/legacy/txscript, " +
+			"which still runs until cutover. test/longtest/compat/txscript holds the compat copy. " +
+			"Delete this file and this row when services/legacy is deleted.",
+	},
 }
 
 // TestBoundary fails if any package outside services/legacy/ (and not on
@@ -90,6 +104,125 @@ func TestBoundary(t *testing.T) {
 			t.Fatal(b.String())
 		})
 	}
+}
+
+// TestCompatImportsNoLegacy fails if any compat package imports a package
+// under services/legacy, because that would stop services/legacy from being
+// deleted at cutover.
+func TestCompatImportsNoLegacy(t *testing.T) {
+	pkgs := loadModulePackages(t)
+
+	var found []string
+
+	for _, p := range pkgs {
+		if !isUnderCompat(basePkgPath(p)) {
+			continue
+		}
+
+		for imp := range p.Imports {
+			if isUnderLegacyRoot(imp) {
+				found = append(found, fmt.Sprintf("  %s imports %s", p.ID, imp))
+			}
+		}
+	}
+
+	sort.Strings(found)
+	require.Empty(t, found, "compat must not import services/legacy:\n%s", strings.Join(found, "\n"))
+}
+
+// TestAllowlistRowsMatch fails if an allowlist row names a package that no
+// longer imports a fenced path, so a stale row cannot reopen the fence.
+func TestAllowlistRowsMatch(t *testing.T) {
+	pkgs := loadModulePackages(t)
+
+	for _, e := range allowlist {
+		matched := false
+
+		for _, p := range pkgs {
+			if basePkgPath(p) != e.pkgPath || (e.testOnly && !isTestVariant(p)) {
+				continue
+			}
+
+			for imp := range p.Imports {
+				for _, fencedPath := range fencedPaths {
+					if matchesFenced(imp, fencedPath) {
+						matched = true
+					}
+				}
+			}
+		}
+
+		require.True(t, matched, "allowlist row %s imports no fenced package; remove it", e.pkgPath)
+	}
+}
+
+// driftExceptions are compat files that intentionally differ from their
+// legacy source once import paths are normalised.
+var driftExceptions = map[string]string{
+	"bsvec/precompute.go":      "go:generate directive replaced by a pointer to services/legacy/bsvec",
+	"bsvutil/internal_test.go": "SetBlockBytes dropped: compat/bsvutil has no Block type",
+}
+
+// compatOnlyFiles are compat files with no legacy original.
+var compatOnlyFiles = map[string]string{
+	"txscript/shortform_test.go": "new test for the compat short-form helpers",
+}
+
+// TestCompatMatchesLegacy fails if a compat file differs from its legacy
+// original beyond the import path, so a fix landed in one tree cannot be
+// missed in the other.
+func TestCompatMatchesLegacy(t *testing.T) {
+	root := repoRoot(t)
+
+	for _, dir := range []string{"bsvec", "bsvutil", "txscript"} {
+		compatDir := filepath.Join(root, "compat", dir)
+
+		err := filepath.WalkDir(compatDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+
+			rel, err := filepath.Rel(filepath.Join(root, "compat"), path)
+			require.NoError(t, err)
+
+			rel = filepath.ToSlash(rel)
+
+			if _, ok := driftExceptions[rel]; ok {
+				return nil
+			}
+
+			if _, ok := compatOnlyFiles[rel]; ok {
+				return nil
+			}
+
+			legacyPath := filepath.Join(root, "services", "legacy", filepath.FromSlash(rel))
+			legacy, err := os.ReadFile(legacyPath)
+			require.NoError(t, err, "%s has no legacy original; add it to compatOnlyFiles if intended", rel)
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			want := bytes.ReplaceAll(legacy, []byte(legacyRoot+"/"), []byte(compatRoot+"/"))
+			require.True(t, bytes.Equal(want, got), "compat/%s differs from services/legacy/%s beyond import paths", rel, rel)
+
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
+	for rel := range driftExceptions {
+		_, err := os.Stat(filepath.Join(root, "compat", filepath.FromSlash(rel)))
+		require.NoError(t, err, "drift exception %s names a missing file", rel)
+	}
+
+	for rel := range compatOnlyFiles {
+		_, err := os.Stat(filepath.Join(root, "compat", filepath.FromSlash(rel)))
+		require.NoError(t, err, "compat-only entry %s names a missing file", rel)
+	}
+}
+
+func isUnderCompat(pkgPath string) bool {
+	return pkgPath == compatRoot || strings.HasPrefix(pkgPath, compatRoot+"/")
 }
 
 type violation struct {
@@ -173,13 +306,12 @@ func loadModulePackages(t *testing.T) []*packages.Package {
 	t.Helper()
 
 	cfg := &packages.Config{
-		Mode:  packages.NeedName | packages.NeedImports,
-		Tests: true,
-		Dir:   repoRoot(t),
+		Mode:       packages.NeedName | packages.NeedImports,
+		Tests:      true,
+		Dir:        repoRoot(t),
+		BuildFlags: []string{"-tags=" + strings.Join(buildTags, ",")},
 	}
 
-	// The fence loads with default build tags only, so consumers behind
-	// build tags (e.g., test_txscript, aerospike) would evade it.
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
 		t.Fatalf("packages.Load: %v", err)
@@ -200,16 +332,13 @@ func loadModulePackages(t *testing.T) []*packages.Package {
 	return pkgs
 }
 
-// repoRoot locates the module root from this test file's own location
-// (compat/boundary_test.go), so the load works regardless of the process's
-// current working directory.
+// repoRoot returns the module root. go test runs in the package directory
+// (compat/), so the root is its parent. This holds under -trimpath.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller(0) failed; cannot locate repo root")
-	}
+	root, err := filepath.Abs("..")
+	require.NoError(t, err)
 
-	return filepath.Dir(filepath.Dir(thisFile))
+	return root
 }
