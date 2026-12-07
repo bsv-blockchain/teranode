@@ -3815,7 +3815,13 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 				t.Fatal("the subtree processor was never asked to move")
 			}
 
-			requireProcessedHeight(t, server, 1, covered)
+			// A move that takes blocks off the chain counts once, before it removes any coinbase.
+			var lowerings uint64
+			if tc.fork {
+				lowerings = 1
+			}
+
+			requireProcessedHeight(t, server, 1, covered, lowerings)
 			stp.AssertNotCalled(t, "GetSubtreeHashes", mock.Anything)
 
 			if tc.currentInside != 0 {
@@ -3826,18 +3832,18 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 			<-done
 
 			if tc.failed {
-				requireProcessedHeight(t, server, 1, covered)
+				requireProcessedHeight(t, server, 1, covered, lowerings)
 				return
 			}
 
-			requireProcessedHeight(t, server, targetHeight, target)
+			requireProcessedHeight(t, server, targetHeight, target, lowerings)
 		})
 	}
 }
 
 // requireProcessedHeight calls GetBlockAssemblyProcessedBlock and fails if it does not answer
 // within a second, which is what a read queued behind the subtree processor loop would do.
-func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader) {
+func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader, lowerings uint64) {
 	t.Helper()
 
 	type answer struct {
@@ -3857,6 +3863,7 @@ func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, 
 		require.NoError(t, got.err)
 		require.Equal(t, height, got.resp.Height)
 		require.Equal(t, header.Hash().CloneBytes(), got.resp.Hash)
+		require.Equal(t, lowerings, got.resp.Lowerings, "lowerings")
 	case <-time.After(time.Second):
 		t.Fatal("GetBlockAssemblyProcessedBlock waited on the subtree processor loop")
 	}

@@ -174,14 +174,19 @@ type BlockAssembler struct {
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
 
-	// processedBlock is the block block assembly has finished moving to, its coinbase
-	// outputs created. Block validation's readiness wait reads it without queueing on
+	// processedBlock is the block block assembly last finished moving to, or after a start
+	// the saved tip it resumed from. Block validation's readiness wait reads it without queueing on
 	// the subtree processor. Only a successful move, catch-up, reorg or reset raises
 	// it, and Start publishes it after the startup coinbase check. A reorg or reset
 	// that takes blocks off the chain lowers it to their common ancestor first, because
 	// it removes their coinbases before it creates the new chain's. It is nil until
 	// Start publishes it.
 	processedBlock atomic.Pointer[processedTip]
+
+	// processedLowerings counts the reorgs and resets that took blocks off the chain since
+	// this block assembly started. It is raised before processedBlock is lowered, so block
+	// validation can tell that coinbases were removed while it validated a block.
+	processedLowerings atomic.Uint64
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
@@ -2890,6 +2895,11 @@ func (b *BlockAssembler) ProcessedBlock() (*chainhash.Hash, uint32) {
 	return &hash, tip.height
 }
 
+// ProcessedLowerings returns the processedLowerings count.
+func (b *BlockAssembler) ProcessedLowerings() uint64 {
+	return b.processedLowerings.Load()
+}
+
 // setProcessedBlock raises the processed block to a block whose move has succeeded.
 func (b *BlockAssembler) setProcessedBlock(header *model.BlockHeader, height uint32) {
 	b.processedBlock.Store(&processedTip{hash: *header.Hash(), height: height})
@@ -2903,6 +2913,8 @@ func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
 	if len(moveBack) == 0 {
 		return
 	}
+
+	b.processedLowerings.Add(1)
 
 	lowest := moveBack[0]
 	for _, candidate := range moveBack[1:] {

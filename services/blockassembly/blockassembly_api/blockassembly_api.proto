@@ -332,6 +332,7 @@ message QueueStatsMessage {
 message ProcessedBlockMessage {
   uint32 height = 1; // height of the block
   bytes hash = 2; // hash of the block, 32 bytes
+  uint64 lowerings = 3; // times block assembly has lowered the block since it started; a change means coinbases were removed
 }
 
 // Response containing the difficulty required for the next block (not the

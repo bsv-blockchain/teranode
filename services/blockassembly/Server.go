@@ -3379,8 +3379,8 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 	}, nil
 }
 
-// GetBlockAssemblyProcessedBlock returns the block block assembly has finished moving
-// to, coinbase outputs included. It reads one atomic value, so unlike
+// GetBlockAssemblyProcessedBlock returns the block block assembly last finished moving
+// to, with its count of lowerings. It reads atomic values, so unlike
 // GetBlockAssemblyState it never waits on the subtree-processor main loop. Block
 // validation's readiness wait calls it before every block and needs only the height;
 // through GetBlockAssemblyState it queued behind block assembly's move to the previous
@@ -3388,8 +3388,7 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 //
 // The height comes from BlockAssembler.ProcessedBlock, not CurrentBlock: a reset
 // reports its target as CurrentBlock before the target range's coinbases exist, and
-// a reorg removes coinbases before CurrentBlock moves. The readiness wait must not let
-// block validation run ahead of coinbases that are missing.
+// a reorg removes coinbases before CurrentBlock moves.
 //
 // Parameters:
 //   - ctx: Context for cancellation
@@ -3405,8 +3404,9 @@ func (ba *BlockAssembly) GetBlockAssemblyProcessedBlock(_ context.Context, _ *bl
 	}
 
 	return &blockassembly_api.ProcessedBlockMessage{
-		Height: height,
-		Hash:   hash.CloneBytes(),
+		Height:    height,
+		Hash:      hash.CloneBytes(),
+		Lowerings: ba.blockAssembler.ProcessedLowerings(),
 	}, nil
 }
 

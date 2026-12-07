@@ -319,6 +319,8 @@ func TestValidateBlock_OptimisticPeerBlocks_NonFinalCoinbaseWithSubtreesNotAdded
 	ba.On("PrepareBlock", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		prepared <- *args.Get(1).(*model.Block).Hash()
 	}).Return(nil).Once()
+	// Read before the subtree pass for the floater verdict; not what this test pins.
+	ba.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, nil).Maybe()
 
 	bv, client, strikes, tSettings := newOptimisticPeerBlockHarness(ctx, t, blockassembly.ClientI(ba))
 
@@ -380,6 +382,8 @@ func TestValidateBlock_OptimisticPeerBlocks_SwappedCoinbaseWithSubtreesNotAddedE
 	ba.On("PrepareBlock", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		prepared <- *args.Get(1).(*model.Block).Hash()
 	}).Return(nil).Once()
+	// Read before the subtree pass for the floater verdict; not what this test pins.
+	ba.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, nil).Maybe()
 
 	bv, client, strikes, tSettings := newOptimisticPeerBlockHarness(ctx, t, blockassembly.ClientI(ba))
 

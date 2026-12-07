@@ -1054,8 +1054,9 @@ func (x *QueueStatsMessage) GetMaxHeld() int64 {
 // ProcessedBlockMessage is the block block assembly has finished moving to.
 type ProcessedBlockMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"` // height of the block
-	Hash          []byte                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`      // hash of the block, 32 bytes
+	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"`       // height of the block
+	Hash          []byte                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`            // hash of the block, 32 bytes
+	Lowerings     uint64                 `protobuf:"varint,3,opt,name=lowerings,proto3" json:"lowerings,omitempty"` // times block assembly has lowered the block since it started; a change means coinbases were removed
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1102,6 +1103,13 @@ func (x *ProcessedBlockMessage) GetHash() []byte {
 		return x.Hash
 	}
 	return nil
+}
+
+func (x *ProcessedBlockMessage) GetLowerings() uint64 {
+	if x != nil {
+		return x.Lowerings
+	}
+	return 0
 }
 
 // Response containing the difficulty required for the next block (not the
@@ -1563,10 +1571,11 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\x17doubleSpendWindowMillis\x18\x03 \x01(\x03R\x17doubleSpendWindowMillis\x12$\n" +
 	"\rqueueMaxItems\x18\x04 \x01(\x03R\rqueueMaxItems\x12\x1c\n" +
 	"\theldCount\x18\x05 \x01(\x03R\theldCount\x12\x18\n" +
-	"\amaxHeld\x18\x06 \x01(\x03R\amaxHeld\"C\n" +
+	"\amaxHeld\x18\x06 \x01(\x03R\amaxHeld\"a\n" +
 	"\x15ProcessedBlockMessage\x12\x16\n" +
 	"\x06height\x18\x01 \x01(\rR\x06height\x12\x12\n" +
-	"\x04hash\x18\x02 \x01(\fR\x04hash\"\\\n" +
+	"\x04hash\x18\x02 \x01(\fR\x04hash\x12\x1c\n" +
+	"\tlowerings\x18\x03 \x01(\x04R\tlowerings\"\\\n" +
 	"\x1cGetCurrentDifficultyResponse\x12\x1e\n" +
 	"\n" +
 	"difficulty\x18\x01 \x01(\x01R\n" +

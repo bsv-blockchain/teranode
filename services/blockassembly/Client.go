@@ -921,11 +921,12 @@ func (s *Client) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedB
 		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in response", err)
 	}
 
-	return ProcessedBlock{Hash: *hash, Height: resp.Height}, nil
+	return ProcessedBlock{Hash: *hash, Height: resp.Height, Lowerings: resp.Lowerings}, nil
 }
 
 // processedBlockFromState reads the processed block from GetBlockAssemblyState, for a
-// block assembly that does not have GetBlockAssemblyProcessedBlock.
+// block assembly that does not have GetBlockAssemblyProcessedBlock. It has no count of
+// lowerings, so Lowerings stays 0.
 func (s *Client) processedBlockFromState(ctx context.Context) (ProcessedBlock, error) {
 	state, err := s.GetBlockAssemblyState(ctx)
 	if err != nil {

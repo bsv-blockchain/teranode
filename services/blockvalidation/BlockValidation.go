@@ -2895,6 +2895,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 		// that type is never handed to the fetch branch and this attempt writes nothing for it.
 		subtreeToCheckPresentBefore := u.subtreeToCheckPresentBefore(ctx, block)
 
+		// Read before any parent of the block is looked up, for the floater verdicts below.
+		blockAssemblyBefore := u.markBlockAssembly(ctx)
+
 		if err = u.validateBlockSubtrees(ctx, block, opts.PeerID, baseURL, opts.KeepBlockAssemblyHandoff); err != nil {
 			// Corrupt subtree body (bitcoin-sv/teranode#4692): a body-derived failure surfaced during subtree
 			// validation (e.g. a CVE-2012-2459 duplicate tx in the received subtree, subtreevalidation
@@ -3231,7 +3234,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 							// we should try again to re-validate the block, as we failed to mark it as invalid
 							u.reValidateOptimisticallyAddedBlock(block, baseURL)
 						}
-					} else if errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(decoupledCtx) {
+					} else if errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(decoupledCtx) && u.missingParentIsTheBlocks(decoupledCtx, block, blockAssemblyBefore) {
 						// RUNNING: a not-in-block parent with empty/absent BlockIDs is a floater that
 						// will never confirm (SetMinedMulti->MinedSet invariant: all accepted-ancestor
 						// txs are durably stamped before waitForPreviousBlocksToBeProcessed returns).
@@ -3397,8 +3400,11 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//   - sync (CATCHINGBLOCKS): a #1031 catchup-ordering
 				//     parent we have not absorbed yet — stay incomplete so catchup
 				//     retries another peer; never poison the DB.
+				//   - caught up, but block assembly left the block's chain or removed
+				//     coinbases while it was validated (missingParentIsTheBlocks): the
+				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
-					if u.isCaughtUp(ctx) {
+					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
 						if !opts.IsRevalidation {
 							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error()); refused != nil {
 								return refused
@@ -3690,6 +3696,74 @@ func (u *BlockValidation) isCaughtUp(ctx context.Context) bool {
 	}
 
 	return *st == blockchain.FSMStateRUNNING
+}
+
+// blockAssemblyMark is block assembly's processed block as block validation read it before a
+// block's subtree and parent checks. ok is false when there was nothing to read.
+type blockAssemblyMark struct {
+	processed blockassembly.ProcessedBlock
+	ok        bool
+}
+
+// markBlockAssembly reads block assembly's processed block for missingParentIsTheBlocks. A
+// failed read leaves the mark unset, which makes a later floater verdict a retry.
+func (u *BlockValidation) markBlockAssembly(ctx context.Context) blockAssemblyMark {
+	if u.blockAssemblyClient == nil {
+		return blockAssemblyMark{}
+	}
+
+	processed, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
+	if err != nil {
+		u.logger.Warnf("[ValidateBlock] could not read block assembly's processed block before validating: %v", err)
+
+		return blockAssemblyMark{}
+	}
+
+	return blockAssemblyMark{processed: processed, ok: true}
+}
+
+// missingParentIsTheBlocks reports whether a parent found missing while caught up can be blamed
+// on the block (a floater) rather than on block assembly. Block assembly creates coinbases and a
+// reorg deletes them, so the verdict stands only when, from before until now, block assembly
+// was on the block's chain no lower than the coinbase maturity allows, and removed no coinbase.
+// Without a block assembly client the verdict stands, as it did before.
+func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *model.Block, before blockAssemblyMark) bool {
+	if u.blockAssemblyClient == nil {
+		return true
+	}
+
+	if !before.ok {
+		return false
+	}
+
+	now, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
+	if err != nil || now.Lowerings != before.processed.Lowerings {
+		return false
+	}
+
+	_, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, block.Header.HashPrevBlock)
+	if err != nil || parentMeta == nil {
+		return false
+	}
+
+	// The block's coinbase spends reach down to its height minus the maturity. Block assembly
+	// must share the block's chain at or above that height.
+	shared := min(before.processed.Height, parentMeta.Height)
+	if uint64(shared)+uint64(u.settings.ChainCfgParams.CoinbaseMaturity) < uint64(parentMeta.Height)+1 {
+		return false
+	}
+
+	onBlockChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, block.Header.HashPrevBlock, int(parentMeta.Height-shared))
+	if err != nil {
+		return false
+	}
+
+	onBlockAssemblyChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, &before.processed.Hash, int(before.processed.Height-shared))
+	if err != nil {
+		return false
+	}
+
+	return onBlockChain.IsEqual(onBlockAssemblyChain)
 }
 
 func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.Block, reason string, peerID string, peerURL string) error {
@@ -4629,6 +4703,9 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		}
 	}
 
+	// Read before any parent of the block is looked up, for the floater verdict below.
+	blockAssemblyBefore := u.markBlockAssembly(ctx)
+
 	// validate all the subtrees in the block
 	u.logger.Infof("[ReValidateBlock][%s] validating %d subtrees", blockData.block.Hash().String(), len(blockData.block.Subtrees))
 
@@ -4680,7 +4757,8 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		// converges to rollback in RUNNING instead of silently exhausting its
 		// bounded retries with the block left optimistically accepted. In sync
 		// states isCaughtUp is false, so it stays the #1031 retry/exhaust path.
-		if errors.Is(err, errors.ErrBlockInvalid) || (errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx)) || invalidateCorruptOnChain {
+		floater := errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore)
+		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
 			}
