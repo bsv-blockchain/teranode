@@ -38,6 +38,10 @@ type forkLostDelta struct {
 	ctx    context.Context
 	// refs is the entries holding it: it is cancelled when the last lets go
 	refs *atomic.Int32
+	// charged is set when the result is charged to the memory gate with the last entry that held it.
+	// preparedMu guards it.
+	charged bool
+
 	// done is closed when the fields below are set
 	done chan struct{}
 

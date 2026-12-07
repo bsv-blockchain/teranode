@@ -43,15 +43,18 @@ type forkPrepared struct {
 // forkCharge is what the memory gate needs of a discarded set. It is kept apart from the entry, so a
 // retired set can be collected once its build ends while its charge stays.
 type forkCharge struct {
-	done    chan struct{}
-	txCount uint64 // set before done is closed
+	done      chan struct{}
+	txCount   uint64 // set before done is closed
+	maskBytes uint64 // the first-winner mask's, set before done is closed
 }
 
-// retiredForkSet keeps a discarded set charged until a GC after its build has ended.
+// retiredForkSet keeps a discarded set charged until a GC after its build has ended. lostBytes is the
+// lost block's probe result, charged with the last entry that held it.
 type retiredForkSet struct {
-	charge   *forkCharge
-	gcCycle  uint64
-	recorded bool
+	charge    *forkCharge
+	lostBytes uint64
+	gcCycle   uint64
+	recorded  bool
 }
 
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,
@@ -122,7 +125,7 @@ func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle u
 			}
 			if sampleCycle <= retired.gcCycle {
 				if retired.charge != skip {
-					bytes += retired.charge.txCount * fastPathSetBytesPerHash
+					bytes += retired.charge.txCount*fastPathSetBytesPerHash + retired.charge.maskBytes + retired.lostBytes
 				}
 
 				kept = append(kept, retired)
@@ -251,12 +254,14 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool, gen 
 
 	if parent == nil {
 		// another competitor: its fork replaces the one prepared
-		for _, existing := range stp.preparedFork {
+		replaced := stp.preparedFork
+		stp.preparedFork = nil
+		stp.retireForkLocked(replaced...)
+
+		for _, existing := range replaced {
 			existing.cancel()
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
 		}
 
-		stp.preparedFork = nil
 		stp.forkGen++
 	}
 
@@ -319,19 +324,20 @@ func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash,
 	kept := stp.preparedFork[:0]
 
 	for _, e := range stp.preparedFork {
-		if slices.Contains(other, e) {
-			// built or still building, its set stays allocated until a GC after its build ends
-			e.cancel()
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
-
-			continue
+		if !slices.Contains(other, e) {
+			kept = append(kept, e)
 		}
-
-		kept = append(kept, e)
 	}
 
 	clear(stp.preparedFork[len(kept):])
 	stp.preparedFork = kept
+
+	// built or still building, their sets stay allocated until a GC after their builds end
+	stp.retireForkLocked(other...)
+
+	for _, e := range other {
+		e.cancel()
+	}
 
 	return false
 }
@@ -367,6 +373,7 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
 	defer func() {
 		e.charge.txCount = e.txCount
+		e.charge.maskBytes = uint64(len(e.firstMask)) * 8
 		close(e.done)
 	}()
 
@@ -462,9 +469,12 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	}
 
 	if parent != nil && !keepFirst {
-		// a probe still running is not waited for: it would compete with this build
+		// a probe still running is not waited for: it would compete with this build. The slot reads
+		// e.lost to charge the probe with its last holder, the competitor removed below.
 		e.lost.cancel()
+		stp.preparedMu.Lock()
 		e.lost = nil
+		stp.preparedMu.Unlock()
 	}
 
 	// the competitor's set is let go with its entry unless it is kept here
@@ -538,6 +548,8 @@ func (stp *SubtreeProcessor) forkStale(e *forkPrepared) bool {
 
 // dropStaleForkLocked lets go of every set prepared against another tip. preparedMu is held.
 func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
+	var stale []*forkPrepared
+
 	kept := stp.preparedFork[:0]
 
 	for _, e := range stp.preparedFork {
@@ -546,12 +558,46 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 			continue
 		}
 
-		e.cancel()
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+		stale = append(stale, e)
 	}
 
 	clear(stp.preparedFork[len(kept):])
 	stp.preparedFork = kept
+
+	stp.retireForkLocked(stale...)
+
+	for _, e := range stale {
+		e.cancel()
+	}
+}
+
+// retireForkLocked charges entries that left the slot until a GC after their builds end. A finished
+// probe of the lost block is charged with the last entry that held it: a probe still running is
+// cancelled with it and leaves no result. Entries leave the slot before they are retired here.
+// preparedMu is held.
+func (stp *SubtreeProcessor) retireForkLocked(entries ...*forkPrepared) {
+	for _, e := range entries {
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge, lostBytes: stp.releasedLostBytesLocked(e)})
+	}
+}
+
+// releasedLostBytesLocked is what e's probe result costs if e is the last entry to hold it, or 0.
+// preparedMu is held.
+func (stp *SubtreeProcessor) releasedLostBytesLocked(e *forkPrepared) uint64 {
+	l := e.lost
+	if l == nil || l.charged || !l.ready() {
+		return 0
+	}
+
+	for _, other := range stp.preparedFork {
+		if other.lost == l {
+			return 0
+		}
+	}
+
+	l.charged = true
+
+	return uint64(cap(l.delta.D1))*forkLostNodeBytes + uint64(cap(l.delta.D2))*chainhash.HashSize
 }
 
 func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
@@ -561,7 +607,8 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 	for i, existing := range stp.preparedFork {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+			stp.retireForkLocked(e)
+
 			break
 		}
 	}
@@ -574,9 +621,7 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	stp.preparedMu.Lock()
 	entries := stp.preparedFork
 	stp.preparedFork = nil
-	for _, e := range entries {
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
-	}
+	stp.retireForkLocked(entries...)
 	stp.preparedMu.Unlock()
 
 	for _, e := range entries {
@@ -615,11 +660,22 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 	var taken *forkPrepared
 
 	for _, e := range entries {
-		if taken == nil && e.matches(blocks) {
+		if e.matches(blocks) {
 			taken = e
+			break
 		}
+	}
 
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+	// the taken entry first: a probe it shares is charged with it, which the take leaves out below as
+	// the reorg charges it itself
+	if taken != nil {
+		stp.retireForkLocked(taken)
+	}
+
+	for _, e := range entries {
+		if e != taken {
+			stp.retireForkLocked(e)
+		}
 	}
 	stp.preparedMu.Unlock()
 
