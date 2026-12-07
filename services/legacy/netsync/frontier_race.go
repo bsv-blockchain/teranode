@@ -582,8 +582,8 @@ func (r *streamRegistry) arriving(h chainhash.Hash) bool {
 	return false
 }
 
-// arrivingSize is the declared size of block h when its bytes are arriving now from a peer that owes
-// it; ok is false otherwise.
+// arrivingSize is the total declared size of all copies of block h arriving now from peers that
+// owe it; ok is false otherwise.
 func (r *streamRegistry) arrivingSize(h chainhash.Hash) (int64, bool) {
 	if r == nil {
 		return 0, false
@@ -592,13 +592,16 @@ func (r *streamRegistry) arrivingSize(h chainhash.Hash) (int64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	var size int64
+	var arriving bool
 	for s := range r.active {
 		if s.hash == h && s.owner != nil {
-			return s.total, true
+			size += s.total
+			arriving = true
 		}
 	}
 
-	return 0, false
+	return size, arriving
 }
 
 // arrivingFrom reports the progress of block h's bytes from peer p, which owes it: read so far,

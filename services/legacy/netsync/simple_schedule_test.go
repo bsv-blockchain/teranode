@@ -2,6 +2,7 @@ package netsync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
@@ -294,29 +295,34 @@ func TestHighestHeldOpensGapsOnlyWithinTheBackstop(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		parked   map[int32]int64 // height to wire size
+		arriving []int64         // sizes of copies arriving at height 20
 		backstop int64
 		asked    []int32
 		want     []int32
 	}{
-		{"a far block parked before a restart opens no gaps over the backstop", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, 5 * gb / 2, []int32{14, 15, 16}, nil},
-		{"under the backstop every gap below the highest held block is asked", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, 10 * gb, []int32{14, 15, 16}, []int32{14, 15, 16}},
-		{"the lowest wanted block is asked when the first held block alone passes the backstop", map[int32]int64{12: 3 * gb}, 2 * gb, []int32{11, 13}, []int32{11}},
-		{"the lowest wanted block is asked when an orphan outside the window passes the backstop", map[int32]int64{900: 3 * gb}, 2 * gb, []int32{11, 12}, []int32{11}},
+		{"a far block parked before a restart opens no gaps over the backstop", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, nil, 5 * gb / 2, []int32{14, 15, 16}, nil},
+		{"under the backstop every gap below the highest held block is asked", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, nil, 10 * gb, []int32{14, 15, 16}, []int32{14, 15, 16}},
+		{"the lowest wanted block is asked when the first held block alone passes the backstop", map[int32]int64{12: 3 * gb}, nil, 2 * gb, []int32{11, 13}, []int32{11}},
+		{"the lowest wanted block is asked when an orphan outside the window passes the backstop", map[int32]int64{900: 3 * gb}, nil, 2 * gb, []int32{11, 12}, []int32{11}},
+		{"two arriving copies count toward the backstop", map[int32]int64{11: gb, 12: gb, 13: gb}, []int64{gb, gb}, 4 * gb, []int32{14, 15, 16}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sm := schedulerManager(t)
 			sm.blockPark = newIndexOnlyPark()
+			sm.streams = newStreamRegistry()
 			fast := measuredPeer(t, sm, 1, 16, 50*mb)
 
-			var held int64
 			for height, size := range tc.parked {
 				hash := wantedAt(height).hash
 				sm.blockPark.entries[hash] = &parkedBlock{hash: hash, height: height, wireSize: size}
-				held += size
+			}
+			for i, size := range tc.arriving {
+				peer, _ := schedulerPeer(t, sm, uint8(i+2), 5000) //nolint:gosec // two test peers
+				sm.streams.start(wantedAt(20).hash, 20, peer, size, time.Now())
 			}
 
 			a := deadlineAssigner([]*assignerPeer{fast}, nil)
-			a.held = held
+			a.held = sm.bytesAhead(gb)
 			a.backstop = tc.backstop
 
 			asked := make([]wantedBlock, 0, len(tc.asked))
