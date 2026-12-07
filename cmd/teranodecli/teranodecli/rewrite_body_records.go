@@ -40,9 +40,10 @@ stopped at any point and run again: rewritten records are not read a second time
 The run writes new copies before Aerospike's defrag frees the old ones, so it watches the
 namespace's data_avail_pct. It refuses to start below --start-avail-pct. Below --min-avail-pct it
 pauses its writes, and after --pause-timeout without recovery it stops with an error. It also stops
-when it cannot read the statistic. It reads the statistic once a second, so the writes of that
-second can take the share a little past --min-avail-pct. Set these with the namespace's stop-writes-avail-pct in mind;
-with it at 0, this guard is the only one.
+when it cannot read the statistic. It reads the statistic again every second and after every
+64 MiB of new copies, so at most that much plus one record per worker is written unseen. Set
+these with the namespace's stop-writes-avail-pct in mind; with it at 0, this guard is the only one.
+A stopped run prints the --from-partition and --partitions that finish its range.
 
 It needs the blockchain store's settings as well as the UTXO store's, and stops with an error
 when the stored chain has reached none of the hardcoded checkpoints.
@@ -168,7 +169,7 @@ func rewriteBodyRecordsExecute(logger ulogger.Logger, tSettings *settings.Settin
 }
 
 // partitionRange is the partitions from first, count of them, within Aerospike's 4,096. A count of
-// 0 runs to the last partition, so a stopped run resumes with --from-partition alone.
+// 0 runs to the last partition.
 func partitionRange(first, count int) ([]int, error) {
 	if count == 0 {
 		count = 4096 - first
@@ -213,7 +214,8 @@ func rewriteBodyRecords(ctx context.Context, store bodyRewriter, limits aerospik
 	printRewriteTotals(out, totals, *f.dryRun)
 
 	if err != nil {
-		return errors.NewProcessingError("stopped; every partition below %d is done, resume with --from-partition %d", progress.resumeAt(), progress.resumeAt(), err)
+		resume, remaining := progress.resumeArgs()
+		return errors.NewProcessingError("stopped; every partition below %d is done, resume with --from-partition %d --partitions %d", resume, resume, remaining, err)
 	}
 
 	if totals.Errors > 0 {
@@ -255,6 +257,19 @@ func (p *rewriteProgress) done(partition int, totals aerospike.BodyRewriteTotals
 	_, _ = fmt.Fprintf(p.out, "partitions below %d done (%d of %d); scanned %d; rewritten %d; saved %d bytes; errors %d\n",
 		p.resumeAtLocked(), p.next, len(p.order), totals.Scanned,
 		totals.Outcomes[aerospike.BodyRewriteRewritten]+totals.Outcomes[aerospike.BodyRewriteWouldRewrite], totals.Saving.Saved(), totals.Errors)
+}
+
+// resumeArgs are the --from-partition and --partitions that run the rest of this run's range.
+func (p *rewriteProgress) resumeArgs() (int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	resume := p.resumeAtLocked()
+	if len(p.order) == 0 {
+		return resume, 0
+	}
+
+	return resume, p.order[len(p.order)-1] + 1 - resume
 }
 
 func (p *rewriteProgress) resumeAt() int {

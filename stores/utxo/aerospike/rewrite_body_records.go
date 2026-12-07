@@ -298,12 +298,14 @@ type BodyRewriteOptions struct {
 	// The free-space guard, for a run that writes. A write waits while the namespace's
 	// data_avail_pct is below MinAvailPct, and the run stops once it has waited PauseTimeout. A
 	// run does not start below StartAvailPct. The share is read again every CheckEvery (default one
-	// second), so the writes of that interval can take it past MinAvailPct before the guard sees
-	// it. AvailPct reads the free share; nil reads the namespace statistics.
+	// second) and after every CheckBytes of new copies (default 64 MiB), so writes no reading has
+	// seen are at most CheckBytes plus one record per worker. AvailPct reads the free share; nil
+	// reads the namespace statistics.
 	MinAvailPct   int
 	StartAvailPct int
 	PauseTimeout  time.Duration
 	CheckEvery    time.Duration
+	CheckBytes    int64
 	AvailPct      func() (int, error)
 
 	// Progress is called after each partition with its number and the run's totals so far.
@@ -340,14 +342,24 @@ func (s *Store) RewriteBodyRecords(ctx context.Context, opts BodyRewriteOptions)
 	var guard *spaceGuard
 
 	if !opts.DryRun {
+		// The writes no reading has seen, CheckBytes plus a record per worker, need a reserve
+		// under them: at least 1% of the namespace, gigabytes on any node this runs on.
+		if opts.MinAvailPct < 1 {
+			return totals, errors.NewConfigurationError("a run needs a free-space floor of at least 1%%, not %d", opts.MinAvailPct)
+		}
+
 		avail := opts.AvailPct
 		if avail == nil {
 			avail = s.DataAvailPct
 		}
 
-		guard = &spaceGuard{avail: avail, min: opts.MinAvailPct, timeout: opts.PauseTimeout, every: opts.CheckEvery}
+		guard = &spaceGuard{avail: avail, min: opts.MinAvailPct, timeout: opts.PauseTimeout, every: opts.CheckEvery, budget: opts.CheckBytes}
 		if guard.every <= 0 {
 			guard.every = time.Second
+		}
+
+		if guard.budget <= 0 {
+			guard.budget = 64 << 20
 		}
 
 		if guard.timeout <= 0 {
@@ -469,7 +481,7 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 			if opts.DryRun {
 				outcome = BodyRewriteWouldRewrite
 			} else {
-				if err := guard.wait(ctx); err != nil {
+				if err := guard.wait(ctx, saving.Kept); err != nil {
 					return totals, err
 				}
 
@@ -496,23 +508,27 @@ type spaceGuard struct {
 	min     int
 	timeout time.Duration
 	every   time.Duration
+	budget  int64 // bytes the writes may take between two readings
 
 	mu      sync.Mutex
 	last    int
 	checked time.Time
+	written int64 // bytes let through since the last reading
 }
 
-// wait returns once data_avail_pct is at least min, reading it again when the last reading is
-// older than every. It fails when the reading fails, or when the share stays below min for
-// timeout: defrag is not freeing blocks as fast as the run writes, and the run must stop.
-func (g *spaceGuard) wait(ctx context.Context) error {
+// wait returns once data_avail_pct is at least min, for a write of size bytes. It reads the share
+// again when the last reading is older than every, or when this write would take the bytes let
+// through since it past budget. So the writes no reading has seen are at most budget, plus the
+// writes still in flight when it was taken, one per worker. It fails when the reading fails, or when
+// the share stays below min for timeout: defrag is not freeing blocks as fast as the run writes.
+func (g *spaceGuard) wait(ctx context.Context, size int64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	var lowSince time.Time
 
 	for {
-		if time.Since(g.checked) >= g.every || g.last < g.min {
+		if time.Since(g.checked) >= g.every || g.last < g.min || g.written+size > g.budget {
 			pct, err := g.avail()
 			if err != nil {
 				return errors.NewStorageError("could not read the free share of the namespace; stopping", err)
@@ -520,9 +536,11 @@ func (g *spaceGuard) wait(ctx context.Context) error {
 
 			g.last = pct
 			g.checked = time.Now()
+			g.written = 0
 		}
 
 		if g.last >= g.min {
+			g.written += size
 			return nil
 		}
 

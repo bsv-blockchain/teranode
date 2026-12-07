@@ -83,6 +83,9 @@ func TestPlanBodyRewrite(t *testing.T) {
 		{"unspent outputs kept, the data output dropped", nil, []bool{true, false, true}, "", false},
 		{"a spent output keeps its bytes", func(b aerospike.BinMap) { spend(b, 0, spender, 600) }, []bool{true, false, true}, "", false},
 		{"a frozen output keeps its bytes", func(b aerospike.BinMap) { spend(b, 0, frozenUTXOBytes, 600) }, []bool{true, false, true}, "", false},
+		{"mined at the checkpoint itself", func(b aerospike.BinMap) {
+			b[fields.BlockHeights.String()] = []interface{}{bodyTestCheckpoint}
+		}, []bool{true, false, true}, "", false},
 		{"already body-less", func(b aerospike.BinMap) { delete(b, fields.Inputs.String()); b[binBodySkipped] = true }, nil, BodyRewriteAlreadyBodyless, false},
 		{"external", func(b aerospike.BinMap) { b[fields.External.String()] = true }, nil, BodyRewriteExternal, false},
 		{"mid-create", func(b aerospike.BinMap) { b[fields.Creating.String()] = true }, nil, BodyRewriteCreating, false},
@@ -166,28 +169,44 @@ func TestSpaceGuard(t *testing.T) {
 
 	t.Run("passes at the minimum", func(t *testing.T) {
 		g := &spaceGuard{avail: readings(8), min: 8, timeout: time.Second, every: time.Millisecond}
-		require.NoError(t, g.wait(context.Background()))
+		require.NoError(t, g.wait(context.Background(), 1))
 	})
 
 	t.Run("waits for defrag, then resumes", func(t *testing.T) {
 		g := &spaceGuard{avail: readings(7, 7, 7, 9), min: 8, timeout: time.Second, every: time.Millisecond}
-		require.NoError(t, g.wait(context.Background()))
+		require.NoError(t, g.wait(context.Background(), 1))
 		require.Equal(t, 9, g.last)
+	})
+
+	t.Run("reads again once the writes since the last reading reach the budget", func(t *testing.T) {
+		calls := 0
+		g := &spaceGuard{avail: func() (int, error) { calls++; return 9, nil }, min: 8, timeout: time.Second, every: time.Hour, budget: 100}
+		require.NoError(t, g.wait(context.Background(), 50))
+		require.NoError(t, g.wait(context.Background(), 50))
+		require.Equal(t, 1, calls)
+		require.NoError(t, g.wait(context.Background(), 1))
+		require.Equal(t, 2, calls)
 	})
 
 	t.Run("stops after the pause timeout", func(t *testing.T) {
 		g := &spaceGuard{avail: readings(7), min: 8, timeout: 50 * time.Millisecond, every: time.Millisecond}
-		require.ErrorContains(t, g.wait(context.Background()), "stayed at 7")
+		require.ErrorContains(t, g.wait(context.Background(), 1), "stayed at 7")
 	})
 
 	t.Run("stops when the share cannot be read", func(t *testing.T) {
 		g := &spaceGuard{avail: func() (int, error) { return 0, errors.NewStorageError("down") }, min: 8, timeout: time.Second, every: time.Millisecond}
-		require.Error(t, g.wait(context.Background()))
+		require.Error(t, g.wait(context.Background(), 1))
+	})
+
+	t.Run("a run with no free-space floor does not start", func(t *testing.T) {
+		store := &Store{}
+		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{StartAvailPct: 14, AvailPct: readings(50), Partitions: []int{0}})
+		require.ErrorContains(t, err, "at least 1%")
 	})
 
 	t.Run("a run does not start below the start share", func(t *testing.T) {
 		store := &Store{}
-		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{StartAvailPct: 14, AvailPct: readings(13), Partitions: []int{0}})
+		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, AvailPct: readings(13), Partitions: []int{0}})
 		require.ErrorContains(t, err, "below the 14")
 	})
 }
@@ -229,10 +248,10 @@ func TestRewriteBodyRecords(t *testing.T) {
 		return tx
 	}
 
-	spendOutput := func(parent *bt.Tx, vout uint32, height uint32) *bt.Tx {
+	spendOutputPaying := func(parent *bt.Tx, vout uint32, height uint32, satoshis uint64) *bt.Tx {
 		child := bt.NewTx()
 		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: vout, Satoshis: parent.Outputs[vout].Satoshis, LockingScript: parent.Outputs[vout].LockingScript}))
-		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", satoshis))
 
 		_, err := store.Spend(ctx, child, height)
 		require.NoError(t, err)
@@ -240,8 +259,12 @@ func TestRewriteBodyRecords(t *testing.T) {
 		return child
 	}
 
+	spendOutput := func(parent *bt.Tx, vout uint32, height uint32) *bt.Tx {
+		return spendOutputPaying(parent, vout, height, 500)
+	}
+
 	old := create(500, minedAt(500))
-	spendOutput(old, 0, 600)
+	oldSpender := spendOutput(old, 0, 600)
 
 	recent := create(500, minedAt(500))
 	spendOutput(recent, 0, 950)
@@ -308,6 +331,18 @@ func TestRewriteBodyRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, utxo.ParentOutputMined, answers[1].Status)
 	require.NotEqual(t, utxo.ParentOutputNoSuchIndex, answers[0].Status, "the spent output can still be read")
+
+	// An undone spend finds its output again, and it can be spent anew.
+	spends, err := utxo.GetSpends(oldSpender)
+	require.NoError(t, err)
+	require.NoError(t, store.Unspend(ctx, spends))
+
+	answers, err = store.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: hash, Vout: 0}})
+	require.NoError(t, err)
+	require.Equal(t, utxo.ParentOutputMined, answers[0].Status)
+	require.Equal(t, old.Outputs[0].Satoshis, answers[0].Satoshis)
+
+	spendOutputPaying(old, 0, 650, 400)
 
 	// The output still unspent is spent as before, and the record is then marked for deletion.
 	spendOutput(old, 2, 700)

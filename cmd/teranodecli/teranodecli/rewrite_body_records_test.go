@@ -1,13 +1,18 @@
 package teranodecli
 
 import (
+	"bytes"
 	"context"
+	"flag"
+	"net/url"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -89,6 +94,9 @@ func TestRewriteProgress(t *testing.T) {
 	p.done(10, aerospike.BodyRewriteTotals{})
 	require.Equal(t, 12, p.resumeAt())
 
+	from, count := p.resumeArgs()
+	require.Equal(t, [2]int{12, 1}, [2]int{from, count}, "a stopped run resumes within its own range")
+
 	p.done(12, aerospike.BodyRewriteTotals{})
 	require.Equal(t, 13, p.resumeAt())
 }
@@ -96,3 +104,85 @@ func TestRewriteProgress(t *testing.T) {
 type discard struct{}
 
 func (discard) Write(b []byte) (int, error) { return len(b), nil }
+
+// fakeRewriter records the options it was run with.
+type fakeRewriter struct {
+	opts *aerospike.BodyRewriteOptions
+}
+
+func (f *fakeRewriter) RewriteBodyRecords(_ context.Context, opts aerospike.BodyRewriteOptions) (aerospike.BodyRewriteTotals, error) {
+	f.opts = &opts
+	return aerospike.BodyRewriteTotals{Outcomes: map[aerospike.BodyRewriteOutcome]int64{aerospike.BodyRewriteWouldRewrite: 3}}, nil
+}
+
+func (f *fakeRewriter) DataAvailPct() (int, error) { return 40, nil }
+
+// TestRewriteBodyRecordsExecute pins the command's refusals before it opens a store, and the run it
+// starts otherwise: a node synced with the catch-up checkpoint override set is never rewritten.
+func TestRewriteBodyRecordsExecute(t *testing.T) {
+	checkpoint := &chainhash.Hash{1}
+
+	cases := []struct {
+		name      string
+		storeURL  string
+		catchup   bool
+		args      []string
+		wantError string
+	}{
+		{"runs against the proven checkpoint", "aerospike://localhost:3000/utxo-store?set=utxo", false, []string{"--dry-run", "--from-partition", "4000"}, ""},
+		{"the catch-up override is set", "aerospike://localhost:3000/utxo-store?set=utxo", true, []string{"--dry-run"}, "catch-up checkpoint override"},
+		{"not an aerospike store", "postgres://localhost/teranode", false, []string{"--dry-run"}, "needs an aerospike utxostore"},
+		{"a partition out of range", "aerospike://localhost:3000/utxo-store?set=utxo", false, []string{"--from-partition", "4096"}, "partition"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			storeURL, err := url.Parse(tc.storeURL)
+			require.NoError(t, err)
+
+			tSettings := &settings.Settings{ChainCfgParams: &chaincfg.Params{Checkpoints: []chaincfg.Checkpoint{{Height: 800, Hash: checkpoint}}}}
+			tSettings.UtxoStore.UtxoStore = storeURL
+
+			if tc.catchup {
+				tSettings.BlockValidation.CatchupCheckpointHash = checkpoint.String()
+				tSettings.BlockValidation.CatchupCheckpointHeight = 800
+			}
+
+			rewriter := &fakeRewriter{}
+			opened := false
+
+			savedChain, savedRewriter := openRewriteChain, openBodyRewriter
+			t.Cleanup(func() { openRewriteChain, openBodyRewriter = savedChain, savedRewriter })
+
+			openRewriteChain = func(ulogger.Logger, *settings.Settings) (bestChain, error) {
+				opened = true
+				return &fakeBestChain{height: 823, ancestors: map[uint32]*chainhash.Hash{800: checkpoint}}, nil
+			}
+			openBodyRewriter = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (bodyRewriter, error) {
+				opened = true
+				return rewriter, nil
+			}
+
+			fs := flag.NewFlagSet("rewrite-body-records", flag.ContinueOnError)
+			f := registerRewriteBodyRecordsFlags(fs)
+			require.NoError(t, fs.Parse(tc.args))
+
+			var out bytes.Buffer
+			err = rewriteBodyRecordsExecute(ulogger.TestLogger{}, tSettings, f, &out)(nil)
+
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.False(t, opened, "no store is opened")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, rewriter.opts)
+			require.Equal(t, aerospike.BodyRewriteLimits{ProvenHeight: 800}, rewriter.opts.Limits)
+			require.True(t, rewriter.opts.DryRun)
+			require.Len(t, rewriter.opts.Partitions, 96)
+			require.Contains(t, out.String(), "checkpoint 800")
+		})
+	}
+}
