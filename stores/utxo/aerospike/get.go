@@ -1663,7 +1663,10 @@ func applyExtraRecordUTXOs(txID *chainhash.Hash, recordNum int, extraUtxos []int
 //   - Handles both internal and external storage
 //   - Returns locking scripts and amounts
 func (s *Store) PreviousOutputsDecorate(_ context.Context, tx *bt.Tx) error {
-	items := decorateItems(tx)
+	items, err := decorateItems(tx)
+	if err != nil {
+		return err
+	}
 
 	group := completion.NewGroup(int32(len(items)))
 
@@ -1705,19 +1708,24 @@ func (s *Store) PreviousOutputsDecorate(_ context.Context, tx *bt.Tx) error {
 // every such input. A batch reads a parent once per item it holds, and a consolidating
 // transaction spends thousands of one parent's outputs: as one item per input, its inputs were
 // spread over hundreds of batches, each reading the whole parent again.
-func decorateItems(tx *bt.Tx) []*batchOutpoint {
+func decorateItems(tx *bt.Tx) ([]*batchOutpoint, error) {
 	items := make([]*batchOutpoint, 0, 1)
 
 	// Built only once a second parent appears; most transactions spend one or two parents.
 	var byParent map[chainhash.Hash]*batchOutpoint
 
-	for _, input := range tx.Inputs {
+	for i, input := range tx.Inputs {
 		if input.PreviousTxScript != nil {
 			// skip if the input already has a previous output script
 			continue
 		}
 
-		parent := *input.PreviousTxIDChainHash()
+		parentHash := input.PreviousTxIDChainHash()
+		if parentHash == nil {
+			return nil, errors.NewTxInvalidError("[PreviousOutputsDecorate][%s] input %d has no previous txid", tx.TxIDChainHash().String(), i)
+		}
+
+		parent := *parentHash
 
 		if n := len(items); n > 0 && items[n-1].parentTxID() == parent {
 			items[n-1].outpoints = append(items[n-1].outpoints, input)
@@ -1741,7 +1749,7 @@ func decorateItems(tx *bt.Tx) []*batchOutpoint {
 		}
 	}
 
-	return items
+	return items, nil
 }
 
 // BatchPreviousOutputsDecorate fetches previous output information for inputs across

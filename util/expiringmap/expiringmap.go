@@ -214,23 +214,22 @@ func (m *ExpiringMap[K, V]) Set(key K, value V) {
 }
 
 // makeRoomLocked evicts what the size and weight caps need before key is set
-// to value, and returns value's weight. It returns false when value cannot be
-// kept: it is heavier than the weight cap, or the eviction function vetoed an
-// eviction. With a weigh function an existing entry for key is removed first,
-// so its weight is not counted twice. The caller must hold m.mu for writing.
+// to value, removes an existing entry for key once there is room, and returns
+// value's weight. It returns false when value cannot be kept: it is heavier
+// than the weight cap, which drops an existing entry for key too, or the
+// eviction function vetoed an eviction, which leaves an existing entry for key
+// as it was. The caller must hold m.mu for writing.
 func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 	var weight int64
 	if m.weigh != nil {
 		weight = m.weigh(value)
 	}
 
-	if m.weigh != nil {
+	if m.maxWeight > 0 && weight > m.maxWeight {
 		if _, exists := m.items[key]; exists {
 			m.deleteLocked(key)
 		}
-	}
 
-	if m.maxWeight > 0 && weight > m.maxWeight {
 		return 0, false
 	}
 
@@ -240,33 +239,56 @@ func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 		}
 	}
 
-	if m.maxWeight > 0 && m.weight+weight > m.maxWeight && !m.evictUntilLocked(m.maxWeight-weight) {
-		return 0, false
+	// The entry value replaces does not count against its room, and may itself be evicted.
+	for m.maxWeight > 0 && m.weight-m.weightOfLocked(key)+weight > m.maxWeight {
+		if !m.evictStepLocked() {
+			return 0, false
+		}
+	}
+
+	if _, exists := m.items[key]; exists {
+		m.deleteLocked(key)
 	}
 
 	return weight, true
 }
 
+// weightOfLocked returns the weight of key's entry, or 0 when there is none.
+// The caller must hold m.mu.
+func (m *ExpiringMap[K, V]) weightOfLocked(key K) int64 {
+	if item, ok := m.items[key]; ok {
+		return item.weight
+	}
+
+	return 0
+}
+
 // evictUntilLocked evicts entries under the configured policy until the summed
-// weight is at most target. The oldest-first policy takes them from the front
-// of order instead of scanning the map. Elements left stale by deletes, expiry
-// or a key set again are skipped on the way, each once, since the front only
-// moves forward. It returns false when the eviction function vetoes an
-// eviction or nothing is left to evict. The caller must hold m.mu for writing.
+// weight is at most target. It returns false when the eviction function vetoes
+// an eviction or nothing is left to evict. The caller must hold m.mu for
+// writing.
 func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
 	for m.weight > target {
-		if m.randomEviction {
-			if !m.evictOneLocked() {
-				return false
-			}
-
-			continue
-		}
-
-		if m.orderHead >= len(m.order) {
+		if !m.evictStepLocked() {
 			return false
 		}
+	}
 
+	return true
+}
+
+// evictStepLocked evicts one entry under the configured policy. The
+// oldest-first policy takes it from the front of order instead of scanning the
+// map. Elements left stale by deletes, expiry or a key set again are skipped on
+// the way, each once, since the front only moves forward. It returns false
+// when the eviction function vetoes the eviction or nothing is left to evict.
+// The caller must hold m.mu for writing.
+func (m *ExpiringMap[K, V]) evictStepLocked() bool {
+	if m.randomEviction {
+		return m.evictOneLocked()
+	}
+
+	for m.orderHead < len(m.order) {
 		entry := m.order[m.orderHead]
 
 		item, ok := m.items[entry.key]
@@ -288,9 +310,11 @@ func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
 			default:
 			}
 		}
+
+		return true
 	}
 
-	return true
+	return false
 }
 
 // recordOrderLocked appends key to order under a weight bound, and drops the

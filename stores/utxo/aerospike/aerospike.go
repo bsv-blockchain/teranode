@@ -381,6 +381,10 @@ func resolveBatcherMaxConcurrent(perBatcher, shared int) int {
 func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, aerospikeURL *url.URL) (*Store, error) {
 	InitPrometheusMetrics()
 
+	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
+		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
+
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
 	}

@@ -35,6 +35,10 @@ type externalOutputs struct {
 	// decoded, when set, is the decoding reader's reconstruction, answered from directly and
 	// shared with externalOutpointsCache instead of copied; slots, scripts and large are unused.
 	decoded *bt.Tx
+
+	// held is measureHeldBytes, taken once when the outputs are built, so the cache weighs an
+	// entry without walking its outputs under its locks.
+	held int64
 }
 
 // externalOutputSlot is one output: its value and where its script sits in the slab (start is
@@ -109,6 +113,11 @@ func (e *externalOutputs) heldBytes() int64 {
 		return 0
 	}
 
+	return e.held
+}
+
+// measureHeldBytes counts what heldBytes reports. It walks every output of a decoded parent.
+func (e *externalOutputs) measureHeldBytes() int64 {
 	held := int64(externalOutputsBaseBytes) + int64(cap(e.slots))*externalOutputSlotBytes + int64(cap(e.scripts))
 
 	for _, script := range e.large {
@@ -132,7 +141,9 @@ func (e *externalOutputs) heldBytes() int64 {
 // resolution. creationHeight selects the era rule, as in GetOutpointsFromExternalStore. Like
 // that reconstruction it is cached for ten seconds by txid and era, and a parent with fewer than
 // two live outputs is not cached, because nothing else will ask for it. The cache is bounded by
-// heldBytes, so a parent larger than its whole budget is returned and not kept.
+// heldBytes, so a parent larger than its whole budget is returned and not kept here. A parent
+// read through a reader that cannot report its size is decoded instead, and that decoded copy
+// stays in the entry-count-bounded externalOutpointsCache as before.
 func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
 	if s.externalOutputsCache == nil {
 		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
@@ -238,7 +249,10 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 		}
 	}
 
-	return &externalOutputs{decoded: tx}, kept, nil
+	outputs := &externalOutputs{decoded: tx}
+	outputs.held = outputs.measureHeldBytes()
+
+	return outputs, kept, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and
@@ -489,6 +503,8 @@ func packSlots(slots []externalOutputSlot, scriptOf func(i int) []byte) *externa
 		slots[i].start = uint64(len(parent.scripts))
 		parent.scripts = append(parent.scripts, script...)
 	}
+
+	parent.held = parent.measureHeldBytes()
 
 	return parent
 }

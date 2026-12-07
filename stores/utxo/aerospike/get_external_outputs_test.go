@@ -427,7 +427,10 @@ func TestSendOutpointBatch_HoldsOneUncachedExternalParent(t *testing.T) {
 		_ = input.PreviousTxIDAdd(&parentHash)
 		child.Inputs = append(child.Inputs, input)
 
-		for _, item := range decorateItems(child) {
+		childItems, err := decorateItems(child)
+		require.NoError(t, err)
+
+		for _, item := range childItems {
 			item.group = group
 			batch = append(batch, item)
 		}
@@ -493,7 +496,10 @@ func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
 
 			got := map[chainhash.Hash][]uint32{}
 
-			for _, item := range decorateItems(tx) {
+			items, err := decorateItems(tx)
+			require.NoError(t, err)
+
+			for _, item := range items {
 				_, seen := got[item.parentTxID()]
 				require.False(t, seen, "parent %s has two items", item.parentTxID())
 
@@ -506,4 +512,14 @@ func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+
+	t.Run("an input with no previous txid is refused, not a panic", func(t *testing.T) {
+		tx := bt.NewTx()
+		tx.Inputs = []*bt.Input{input(parentA, 0, false), {PreviousTxOutIndex: 1}}
+
+		items, err := decorateItems(tx)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid))
+		require.Nil(t, items)
+	})
 }
