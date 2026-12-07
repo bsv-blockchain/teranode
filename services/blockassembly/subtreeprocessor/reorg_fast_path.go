@@ -90,6 +90,8 @@ type fastReorgPlan struct {
 // before changing anything, and reorgBlocks then runs the slow path. An error means the coinbase of the
 // lost block is gone and only a reset can follow.
 func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, moveForwardBlocks []*model.Block, moveBackConflicting [][]chainhash.Hash) (*reorgFastResult, error) {
+	defer stp.endReorgReservation()
+
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
 		// the sets prepared for the winners are no use to the slow path, which allocates next
@@ -192,9 +194,9 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	setBytes += cancelledSetBytes
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
-	// build copies it into the new subtrees, and the old subtrees are alive until the install.
-	if live, limit := reorgMemoryStats(); limit > 0 && limit < 1<<62 &&
-		live+setBytes+2*uint64(nodeCount)*fastPathBytesPerPending > uint64(limit)/4*3 { //nolint:gosec // limit is positive
+	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
+	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
+	if !stp.reserveReorgMemory(setBytes + 2*uint64(nodeCount)*fastPathBytesPerPending) {
 		return nil, "memory"
 	}
 

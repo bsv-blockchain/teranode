@@ -31,6 +31,7 @@ type forkPrepared struct {
 	conflicting []chainhash.Hash
 	err         error
 	charge      *forkCharge
+	reserved    uint64 // what its gate reserved, until its build ends; guarded by preparedMu
 }
 
 // forkCharge is what the memory gate needs of a discarded set. It is kept apart from the entry, so a
@@ -57,8 +58,9 @@ func forkPrepareWorkers() int {
 // forkSetFits charges a competitor's set on top of the current live sample, which may have
 // been taken by a GC before the set was allocated. This can double-count the set after a GC.
 // The set and pending bytes must fit within three quarters of the memory limit. The pending
-// count is the processor's atomic one.
-func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, parent *forkPrepared) (bool, uint64, error) {
+// count is the processor's atomic one. A reorg's reservation is charged too, and a set that fits is
+// reserved for e until endForkReservation; e is nil for a check that reserves nothing.
+func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, parent *forkPrepared, e *forkPrepared) (bool, uint64, error) {
 	gcCycle := reorgGCCycles()
 	live, limit := reorgMemoryStats()
 	if parent != nil {
@@ -73,7 +75,55 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 		return true, live, nil
 	}
 
-	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live, nil //nolint:gosec // limit is positive
+	stp.preparedMu.Lock()
+	defer stp.preparedMu.Unlock()
+
+	if live+retiredBytes+setBytes+stp.reorgReserved+stp.TxCount()*fastPathBytesPerPending > uint64(limit)/4*3 { //nolint:gosec // limit is positive
+		return false, live, nil
+	}
+
+	if e != nil {
+		e.reserved += setBytes
+		stp.forkReserved += setBytes
+	}
+
+	return true, live, nil
+}
+
+// endForkReservation ends what e's gate reserved: its build has ended, and its set is in the slot,
+// charged as a competitor or a retired set, or gone.
+func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
+	stp.preparedMu.Lock()
+	stp.forkReserved -= e.reserved
+	e.reserved = 0
+	stp.preparedMu.Unlock()
+}
+
+// reserveReorgMemory admits what the reorg is about to allocate on top of the live heap and of what
+// the fork builds past their gates have reserved, and reserves it until endReorgReservation.
+func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
+	live, limit := reorgMemoryStats()
+	if limit <= 0 || limit >= 1<<62 {
+		return true
+	}
+
+	stp.preparedMu.Lock()
+	defer stp.preparedMu.Unlock()
+
+	if live+bytes+stp.forkReserved > uint64(limit)/4*3 { //nolint:gosec // limit is positive
+		return false
+	}
+
+	stp.reorgReserved = bytes
+
+	return true
+}
+
+// endReorgReservation ends the reorg's reservation: the reorg is over.
+func (stp *SubtreeProcessor) endReorgReservation() {
+	stp.preparedMu.Lock()
+	stp.reorgReserved = 0
+	stp.preparedMu.Unlock()
 }
 
 // retiredForkBytes waits for discarded builders, then charges their allocations until a later GC.
@@ -227,6 +277,7 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
 	defer func() {
 		e.charge.txCount = e.txCount
+		stp.endForkReservation(e)
 		close(e.done)
 	}()
 
@@ -292,7 +343,7 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 		setBytes = e.txCount * fastPathSetBytesPerHash
 	}
 
-	fits, live, err := stp.forkSetFits(ctx, setBytes, parent)
+	fits, live, err := stp.forkSetFits(ctx, setBytes, parent, e)
 	if err != nil {
 		return err
 	}

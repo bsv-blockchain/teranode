@@ -969,12 +969,12 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		waitForkDone(t, f.stp, 1)
 		f.stp.releaseForkPrepared()
 
-		_, _, err := f.stp.forkSetFits(context.Background(), 0, nil)
+		_, _, err := f.stp.forkSetFits(context.Background(), 0, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, f.stp.retiredFork, 1, "the first sample records the retired set")
 
 		gcCycle++
-		_, _, err = f.stp.forkSetFits(context.Background(), 0, nil)
+		_, _, err = f.stp.forkSetFits(context.Background(), 0, nil, nil)
 		require.NoError(t, err)
 		require.Empty(t, f.stp.retiredFork, "the later sample must prune the retired record")
 	})
@@ -1001,5 +1001,57 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
 		require.False(t, ok)
 		require.Equal(t, int32(1), cancels.Load())
+	})
+}
+
+// The reorg's gate and a fork build's gate sample the same heap. Each reserves what it is about to
+// allocate until that is done, and the other charges it, so the two cannot both pass on one sample.
+func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
+	const live, setBytes = uint64(1 << 20), uint64(1 << 20)
+
+	// room for one of the two allocations, not for both
+	limit := int64((live + setBytes + setBytes/2) / 3 * 4)
+	room := uint64(limit)/4*3 - live
+
+	old := reorgMemoryStats
+	reorgMemoryStats = func() (uint64, int64) { return live, limit }
+	defer func() { reorgMemoryStats = old }()
+
+	ctx := context.Background()
+
+	t.Run("a reorg's reservation refuses a fork build until the reorg ends", func(t *testing.T) {
+		f := newForkFixture(t)
+		require.True(t, f.stp.reserveReorgMemory(setBytes))
+
+		fits, _, err := f.stp.forkSetFits(ctx, setBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.False(t, fits)
+
+		f.stp.endReorgReservation()
+
+		fits, _, err = f.stp.forkSetFits(ctx, setBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.True(t, fits)
+	})
+
+	t.Run("a fork build's reservation refuses the reorg until the build ends", func(t *testing.T) {
+		f := newForkFixture(t)
+		e := &forkPrepared{}
+
+		fits, _, err := f.stp.forkSetFits(ctx, setBytes, nil, e)
+		require.NoError(t, err)
+		require.True(t, fits)
+		require.False(t, f.stp.reserveReorgMemory(setBytes))
+
+		f.stp.endForkReservation(e)
+		require.True(t, f.stp.reserveReorgMemory(setBytes))
+	})
+
+	t.Run("a prepared build ends its reservation", func(t *testing.T) {
+		f := newForkFixture(t)
+		f.stp.PrepareBlock(f.block)
+		entries := waitForkDone(t, f.stp, 1)
+		require.NoError(t, entries[0].err)
+		require.True(t, f.stp.reserveReorgMemory(room), "the whole room is free again")
 	})
 }
