@@ -216,7 +216,11 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 3)
 
-		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+1)
+		got, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+1)
+		require.NoError(t, err, "the largest floor")
+		require.Empty(t, got)
+
+		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+2)
 		require.Error(t, err)
 	})
 }

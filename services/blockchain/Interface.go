@@ -123,7 +123,8 @@ type ClientI interface {
 
 	// LaneMapRowsEndingAbove returns every lane map row of a lane whose range ends above a position,
 	// from every block, by block and first position, each checked. A reader loads these with a lane
-	// floor: a late-mined transaction's row can end above the floor however old its block.
+	// floor: a late-mined transaction's row can end above the floor however old its block. above may
+	// be a floor's position, up to lane.MaxPosition+1.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
 
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses

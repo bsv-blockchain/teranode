@@ -280,10 +280,20 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 }
 
 // InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only, in
-// calls of at most laneMapRowsPartBytes each. A call that fails leaves the floors of the calls
-// before it stored; the insert is insert-only, so the caller's retry settles the rest.
+// calls of at most laneMapRowsPartBytes each, after checking them all with lane.CheckFloors. No
+// floor is still one call, so the server checks the anchor. A call that fails leaves the floors of
+// the calls before it stored; the insert is insert-only, so the caller's retry settles the rest.
 func (c *Client) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
-	for _, part := range splitParts(laneFloorsToProto(floors), laneMapRowsPartBytes) {
+	if err := lane.CheckFloors(floors); err != nil {
+		return err
+	}
+
+	parts := splitParts(laneFloorsToProto(floors), laneMapRowsPartBytes)
+	if len(parts) == 0 {
+		parts = [][]*blockchain_api.LaneFloor{nil}
+	}
+
+	for _, part := range parts {
 		if _, err := c.client.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: anchorHash[:], Floors: part}); err != nil {
 			return errors.UnwrapGRPC(err)
 		}

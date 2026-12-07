@@ -75,6 +75,7 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			}
 
 			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "an anchor not stored takes no floor")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), nil), "an anchor not stored is refused with no floor too")
 
 			_, _, err := tc.server.store.StoreBlock(ctx, blk, "peer")
 			require.NoError(t, err)
@@ -152,6 +153,15 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 
 	_, err := c.client.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: blk.Hash()[:], Floors: laneFloorsToProto(floors)})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "one message cannot carry the floors")
+
+	// The whole list is checked before the first part goes: a second floor of lane 1, or a bad
+	// floor, in the last part stores nothing.
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), floors[0])))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
+
+	stored, err := c.LaneFloors(ctx, 0)
+	require.NoError(t, err)
+	require.Empty(t, stored)
 
 	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
 
@@ -296,7 +306,7 @@ func TestLaneFloorsFromProtoRefuseWhatDoesNotFit(t *testing.T) {
 	}
 
 	_, err = blockMapRowsFromProto([]*blockchain_api.LaneBlockMapRow{{BlockId: 5}})
-	require.Error(t, err, "a row entry without its row")
+	require.ErrorContains(t, err, "is missing", "a row entry without its row")
 
 	_, err = blockMapRowsFromProto([]*blockchain_api.LaneBlockMapRow{{BlockId: 5, Row: &blockchain_api.LaneMapRow{Lane: 7, First: 10, Last: 9}}})
 	require.Error(t, err, "a row that does not check")
@@ -305,8 +315,9 @@ func TestLaneFloorsFromProtoRefuseWhatDoesNotFit(t *testing.T) {
 	require.Error(t, err, "a lane past a byte")
 }
 
-// The server refuses a lane past a byte before it reads the store.
-func TestGetLaneMapRowsEndingAboveRefusesALanePastAByte(t *testing.T) {
+// The server refuses a lane past a byte before it reads the store, and a position past the largest
+// floor; the largest floor itself has no row ending above it.
+func TestGetLaneMapRowsEndingAboveRefusesWhatDoesNotFit(t *testing.T) {
 	tc := setup(t)
 	c := laneRowsClient(t, tc, tc.server, 1<<20)
 
@@ -316,6 +327,10 @@ func TestGetLaneMapRowsEndingAboveRefusesALanePastAByte(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
 
-	_, err = c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1)
-	require.Error(t, err, "a position wider than seven bytes")
+	got, err := c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1)
+	require.NoError(t, err, "the largest floor")
+	require.Empty(t, got)
+
+	_, err = c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+2)
+	require.Error(t, err, "a position past the largest floor")
 }

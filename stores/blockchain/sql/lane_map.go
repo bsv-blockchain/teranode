@@ -362,10 +362,11 @@ func (s *SQL) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, e
 
 // LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position,
 // from every block, by block and first position, each checked. A reader loads these with a floor:
-// rows below the floor's position that a late-mined transaction left are still needed.
+// rows below the floor's position that a late-mined transaction left are still needed. above may
+// be a floor's position, so MaxPosition+1 is allowed, and no row ends above it.
 func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
-	if above > lane.MaxPosition {
-		return nil, errors.NewProcessingError("position %d is wider than seven bytes", above)
+	if above > lane.MaxPosition+1 {
+		return nil, errors.NewProcessingError("position %d is past the largest floor, %d", above, uint64(lane.MaxPosition)+1)
 	}
 
 	return queryLaneMapRows(ctx, s.db, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE lane = $1 AND last > $2 ORDER BY block_id, first`, int(laneNum), positionArg(above))
