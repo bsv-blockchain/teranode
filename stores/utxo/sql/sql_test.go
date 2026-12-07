@@ -190,10 +190,9 @@ func TestCreateMinedUnspendableSetsDAH(t *testing.T) {
 	})
 }
 
-// A tx whose spendable outputs are all spent gets a DAH even when it also carries an output that
-// ShouldStoreOutputAsUTXO leaves out of the UTXO set, through every path that stamps one. Whether
-// a bare OP_RETURN is left out depends on the era of the block that mines the tx, not on the
-// height the tx was created at, so the carrier crosses Genesis between the two.
+// Every path that stamps a DAH ignores an unspent output ShouldStoreOutputAsUTXO leaves out of the
+// UTXO set. For a bare OP_RETURN that depends on the era of the tx's highest block, not the creation
+// height, so carriers cross Genesis between creation and mining, and between two blocks.
 func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 	// A tx created unmined is created at height-1 and mined at height, so with Genesis at height
 	// it is created before Genesis and mined at it.
@@ -229,6 +228,10 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 	}
 	createMined := func(t *testing.T, e flowEnv) {
 		_, err := e.store.Create(e.ctx, e.tx, height, utxo.WithMinedBlockInfo(mined(1, true)))
+		require.NoError(t, err)
+	}
+	createMinedBefore := func(t *testing.T, e flowEnv) {
+		_, err := e.store.Create(e.ctx, e.tx, height-1, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: height - 1, OnLongestChain: true}))
 		require.NoError(t, err)
 	}
 	createUnmined := func(t *testing.T, e flowEnv) {
@@ -282,6 +285,29 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 				require.NoError(t, err)
 
 				spendVout0(t, e)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "reorged into a later block after the stamp",
+			flow: func(t *testing.T, e flowEnv) {
+				createMinedBefore(t, e)
+				spendVout0(t, e)
+				require.NoError(t, e.store.MarkTransactionsOnLongestChain(e.ctx, hashes(e), false))
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, true))
+				require.NoError(t, err)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "mined again in a later fork block after the stamp",
+			flow: func(t *testing.T, e flowEnv) {
+				createMinedBefore(t, e)
+				spendVout0(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(2, false))
+				require.NoError(t, err)
 			},
 			wantDAH: true,
 		},

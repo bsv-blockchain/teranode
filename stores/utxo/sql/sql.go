@@ -5007,6 +5007,9 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 			// 2. If DAH already exists and is less than new value -> bump it forward
 			// 3. If DAH is NULL and all UTXOs are spent -> set DAH for the first time
 			// 4. Otherwise -> leave DAH unchanged
+			// Before 2, a non-conflicting tx loses its DAH when this block puts an unspent output
+			// of it in the UTXO set that its earlier blocks left out (a reorg across Genesis):
+			// the stamp was made without that output.
 			inClause3, inArgs3 := buildINClause(existingHashBytes, 2)
 			flooredDAH := flooredDAHSQL("transactions.id", "$1", retention)
 			qUpdate := fmt.Sprintf(`
@@ -5015,6 +5018,13 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 				   ,unmined_since = NULL
 				   ,delete_at_height = CASE
 				        WHEN preserve_until IS NOT NULL THEN delete_at_height
+				        WHEN delete_at_height IS NOT NULL AND NOT conflicting
+				             AND EXISTS (
+				                 SELECT 1 FROM outputs o
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL
+				                   AND NOT o.unspendable AND `+s.inUTXOSetSQL()+`
+				             )
+				             THEN NULL
 				        WHEN delete_at_height IS NOT NULL AND delete_at_height < %[1]s THEN %[1]s
 				        WHEN delete_at_height IS NULL
 				             AND NOT EXISTS (
