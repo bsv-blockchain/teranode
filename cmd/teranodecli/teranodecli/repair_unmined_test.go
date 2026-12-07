@@ -26,7 +26,8 @@ import (
 )
 
 // repairChain knows the blocks in headers, puts the ids in mainChain on the main chain, fails a
-// main-chain check that asks about an id in failIDs and has its tip at tip.
+// main-chain check that asks about an id in failIDs (answering true, which the caller must ignore)
+// and has its tip at tip.
 type repairChain struct {
 	headers   map[chainhash.Hash]*model.BlockHeaderMeta
 	mainChain map[uint32]bool
@@ -46,7 +47,7 @@ func (c repairChain) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*m
 func (c repairChain) CheckBlockIsInCurrentChain(_ context.Context, ids []uint32) (bool, error) {
 	for _, id := range ids {
 		if c.failIDs[id] {
-			return false, errors.NewServiceError("chain down")
+			return true, errors.NewServiceError("chain down")
 		}
 	}
 
@@ -363,6 +364,21 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 	require.Contains(t, out.String(), "1 in a block that left the main chain (1 not taken back)")
 
 	store.afterSetMined, store.failSetMined = nil, false
+	chain.mainChain[5] = true
+
+	// Cancelling the command after the write does not stop the undo.
+	cancelledAfterWrite := newTx(9)
+	writeCtx, cancelWrite := context.WithCancel(ctx)
+	store.afterSetMined = func() { chain.mainChain[5] = false; cancelWrite() }
+
+	out.Reset()
+	require.Error(t, applyUnminedRepair(writeCtx, chain, store, nil, []repairUnminedLine{{txID: cancelledAfterWrite, blockHash: repairMainBlock}}, repairOpts, &out))
+
+	data, err = store.Get(ctx, &cancelledAfterWrite)
+	require.NoError(t, err)
+	require.Empty(t, data.BlockIDs, "the undo ran after the cancel")
+
+	store.afterSetMined = nil
 	chain.mainChain[5] = true
 
 	cancelled, cancel := context.WithCancel(ctx)
