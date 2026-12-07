@@ -122,8 +122,6 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	hash := block.Subtrees[i]
 
 	reader, err := u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
-	validated := err == nil
-
 	if subtreeAbsent(err) {
 		reader, err = u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck)
 	}
@@ -169,31 +167,42 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
-	dah := block.Height + u.subtreeBlockHeightRetention
+	// From the higher of the block's height and the current one, as the subtree file's writers count
+	// it: an older block's subtree file, validated during catch-up, is kept from the current height.
+	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + u.subtreeBlockHeightRetention
 
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
 		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
-	if validated {
-		if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash, dah); err != nil {
-			return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
+	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash); err != nil {
+		// Removed, so the next attempt finds no file and writes it again, rather than reading one
+		// that could expire while its subtree file stays.
+		if delErr := u.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+			u.logger.Errorf("[setTxMined][%s] removing the lane bitmaps file of subtree %d (%s) it could not keep: %v", block.Hash().String(), i, hash.String(), delErr)
 		}
+
+		return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
 	}
 
 	return lanes, nil
 }
 
-// keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with deletion
-// at dah, permanent when its subtree file has no scheduled deletion, as after the block persister
-// made it permanent. Otherwise a rewrite after the persister's promotion would let the file expire
-// while the subtree file stays, and a strict mined step run again on the block would refuse it. The
-// persister cancels the subtree file's deletion before it promotes this file, and this runs after
-// the write, so a promotion running alongside is never undone. The extension only moves the subtree
-// file's deletion later, to dah at most.
-func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
-	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, dah)
+// keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with a
+// deletion height, permanent when its validated subtree file exists with no scheduled deletion, as
+// after the block persister made it permanent. Otherwise a rewrite after the persister's promotion
+// would let the file expire while the subtree file stays, and a strict mined step run again on the
+// block would refuse it. The persister makes the subtree file permanent once it exists, and only
+// then promotes this file. Both checks run after the write, so a promotion running alongside is
+// never undone. Extending a deletion to height 0 moves nothing; it only says whether one is scheduled.
+func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash) error {
+	validated, err := u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtree)
+	if err != nil || !validated {
+		return err
+	}
+
+	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, 0)
 	if err != nil || scheduled {
 		return err
 	}

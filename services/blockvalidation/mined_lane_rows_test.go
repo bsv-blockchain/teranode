@@ -1383,36 +1383,71 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 	}
 }
 
+// bitmapsDAHStore keeps the deletion height a lane bitmaps file was last given, 0 for permanent.
+type bitmapsDAHStore struct {
+	blob.Store
+	dah uint32
+}
+
+func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+		s.dah = options.NewFileOptions(opts...).DAH
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+		s.dah = dah
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+// extendFailsChain answers every ExtendBlobDeletion with an error.
+type extendFailsChain struct{ blockchain.ClientI }
+
+func (extendFailsChain) ExtendBlobDeletion(context.Context, []byte, string, storetypes.BlobStoreType, uint32) (bool, error) {
+	return false, errors.NewServiceUnavailableError("blockchain service down")
+}
+
 // A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
-// the block persister made the subtree file permanent, so a strict run later on the block finds it.
+// the block persister made the subtree file permanent, and otherwise kept from the current height.
 func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 	ctx := context.Background()
+
+	const scheduledAt, tip = uint32(5), uint32(50)
 
 	cases := []struct {
 		name string
 		// scheduled gives the subtree file a scheduled deletion; toCheck stores it as not yet validated.
-		scheduled, toCheck bool
-		permanent          bool
+		scheduled, toCheck, checkFails bool
+		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
+		permanent bool
 	}{
 		{name: "subtree file permanent", permanent: true},
 		{name: "subtree file due for deletion", scheduled: true},
 		{name: "subtree file not yet validated", toCheck: true},
+		{name: "the check fails", checkFails: true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSetMinedFixture(t, 2)
-			store := &setDAHRecordingStore{Store: f.subtreeStore}
+			store := &bitmapsDAHStore{Store: f.subtreeStore}
 			f.bv.subtreeStore = store
+			require.NoError(t, f.utxoStore.SetBlockHeight(tip))
 			hash := f.block.Subtrees[0]
 
-			if tc.scheduled {
-				scheduler, ok := f.chainStore.(interface {
-					ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
-				})
-				require.True(t, ok)
+			scheduler, ok := f.chainStore.(interface {
+				ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
+				ListScheduledBlobDeletions(context.Context, *blockchainsql.ListFilters) ([]*blockchainsql.ScheduledDeletion, int, error)
+			})
+			require.True(t, ok)
 
-				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 5})
+			if tc.scheduled {
+				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: scheduledAt})
 				require.NoError(t, err)
 			}
 
@@ -1423,11 +1458,41 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
 			}
 
+			if tc.checkFails {
+				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient}
+			}
+
 			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
+
+			if tc.checkFails {
+				// The file is removed, so the next attempt writes it again.
+				require.Error(t, err)
+
+				exists, existsErr := f.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+				require.NoError(t, existsErr)
+				require.False(t, exists)
+
+				return
+			}
+
 			require.NoError(t, err)
 
-			promoted := slices.Contains(store.calls, setDAHCall{key: *hash, fileType: fileformat.FileTypeSubtreeLaneBitmaps})
-			require.Equal(t, tc.permanent, promoted)
+			if tc.permanent {
+				require.Zero(t, store.dah)
+			} else {
+				require.Equal(t, tip+f.bv.subtreeBlockHeightRetention, store.dah)
+			}
+
+			// The check leaves the subtree file's own deletion where it was.
+			scheduledDeletions, _, err := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+			require.NoError(t, err)
+
+			if tc.scheduled {
+				require.Len(t, scheduledDeletions, 1)
+				require.Equal(t, scheduledAt, scheduledDeletions[0].DeleteAtHeight)
+			} else {
+				require.Empty(t, scheduledDeletions)
+			}
 		})
 	}
 }
