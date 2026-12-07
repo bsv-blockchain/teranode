@@ -457,8 +457,8 @@ func reloadLaneRecords(t *testing.T, ba *BlockAssembler, utxoStore utxo.Store, l
 }
 
 // requireReloadLanePositions checks a reload's outcome for one of reloadLaneCases: under strict
-// lane input a record without a position fails it before any tx enters the pool; otherwise every
-// tx is in the pool with its position, none at off.
+// lane input a record without a position fails it before any tx of its batch (here all five)
+// enters the pool; otherwise every tx is in the pool with its position, none at off.
 func requireReloadLanePositions(t *testing.T, ba *BlockAssembler, err error, strict, shadow bool, positions map[chainhash.Hash]uint64, unpositioned chainhash.Hash) {
 	t.Helper()
 

@@ -5866,10 +5866,6 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 				}
 			}
 
-			if err = b.refuseUnpositionedReload(unminedTx); err != nil {
-				return err
-			}
-
 			if err = sorter.AddAt(int64(unminedTx.CreatedAt), *unminedTx.Node, unminedTx.TxInpoints, validatedHeight, unminedTx.LanePosition); err != nil {
 				return errors.NewProcessingError("error buffering unmined transaction %s for sorting", unminedTx.Node.Hash, err)
 			}
@@ -5929,6 +5925,14 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+
+		// Checked after the era filter, as the in-memory path is, so a record the template keeps
+		// out cannot fail the reload. A failed reload is retried from an empty pool.
+		for _, unminedTx := range batch {
+			if err := b.refuseUnpositionedReload(unminedTx); err != nil {
+				return err
+			}
+		}
 
 		laneToday.keepSorted(batch)
 

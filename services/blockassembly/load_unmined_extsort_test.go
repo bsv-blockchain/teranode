@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,30 +162,40 @@ func TestLoadUnminedSorted_ParentsFirstOnTies(t *testing.T) {
 
 // TestLoadUnminedSorted_HeightsFollowTheParentsFirstReorder pins that each transaction keeps
 // its own validated height when an equal-CreatedAt run is put parents first: the parent here
-// was validated under other rules and goes, and its child goes with it, whatever order the
-// iterator gave them in.
+// was validated under other rules and goes, and its child goes with it. Under strict lane input
+// the two the era filter drops have no lane position and do not fail the reload.
 func TestLoadUnminedSorted_HeightsFollowTheParentsFirstReorder(t *testing.T) {
 	initPrometheusMetrics()
 
-	ba, _, cleanup := setupDiskSortTest(t)
-	defer cleanup()
+	for _, strict := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "strict"}[strict], func(t *testing.T) {
+			ba, _, cleanup := setupDiskSortTest(t)
+			defer cleanup()
 
-	ba.settings.BlockAssembly.UnminedTxDiskSortPaths = []string{t.TempDir()}
-	ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
-	ba.subtreeProcessor.SetTxEra(150)
+			ba.settings.BlockAssembly.UnminedTxDiskSortPaths = []string{t.TempDir()}
+			ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
+			ba.subtreeProcessor.SetTxEra(150)
 
-	parent := unminedAt(1, 5000)
-	parent.UnminedSince = 99
-	child := unminedAt(2, 5000, parent.Hash)
-	child.UnminedSince = 150
-	unrelated := unminedAt(3, 4000)
-	unrelated.UnminedSince = 150
+			parent := unminedAt(1, 5000)
+			parent.UnminedSince = 99
+			child := unminedAt(2, 5000, parent.Hash)
+			child.UnminedSince = 150
+			unrelated := unminedAt(3, 4000)
+			unrelated.UnminedSince = 150
 
-	iter := &sliceUnminedIterator{batches: [][]*utxo.UnminedTransaction{{child, parent, unrelated}}}
+			if strict {
+				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				ba.settings.UtxoStore.SetLaneConversionFinished(true)
+				unrelated.LanePosition = lane.Pack(4, 1)
+			}
 
-	require.NoError(t, ba.loadUnminedSorted(context.Background(), iter, map[uint32]bool{}, false))
+			iter := &sliceUnminedIterator{batches: [][]*utxo.UnminedTransaction{{child, parent, unrelated}}}
 
-	require.Equal(t, []chainhash.Hash{unrelated.Hash}, loadedHashes(t, ba))
+			require.NoError(t, ba.loadUnminedSorted(context.Background(), iter, map[uint32]bool{}, false))
+
+			require.Equal(t, []chainhash.Hash{unrelated.Hash}, loadedHashes(t, ba))
+		})
+	}
 }
 
 func TestLoadUnminedSorted_SamplesTheEraFilteredPool(t *testing.T) {
