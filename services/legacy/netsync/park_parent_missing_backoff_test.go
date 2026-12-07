@@ -234,7 +234,7 @@ func TestStoreFaultBackoff(t *testing.T) {
 		h.requireCommitted(t, parent)
 		require.Equal(t, 1, h.validation.callsFor(child), "the first attempt failed on the store")
 
-		// A faulted block whose parent is not the tip cannot commit yet, so the tick leaves it.
+		// A faulted block whose parent is missing cannot commit yet, so the tick leaves it.
 		behind := parkedBlock{hash: chainhash.Hash{0x77}, prevBlock: chainhash.Hash{0x66}, size: 1024, parkedAt: time.Now()}
 		require.True(t, h.sm.blockPark.AdoptWritten(behind))
 
