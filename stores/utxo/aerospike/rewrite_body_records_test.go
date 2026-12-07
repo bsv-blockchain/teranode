@@ -16,9 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rewriteTestLimits act on records mined at or below bodyTestCheckpoint and drop spent outputs
-// spent at or below 900.
-var rewriteTestLimits = BodyRewriteLimits{ProvenHeight: bodyTestCheckpoint, SpentDropHeight: 900}
+// rewriteTestLimits act on records mined at or below bodyTestCheckpoint.
+var rewriteTestLimits = BodyRewriteLimits{ProvenHeight: bodyTestCheckpoint}
 
 // bodyBins is the bins a create below the checkpoint wrote with the body for bodyTestTx's shape:
 // outputs 0 and 2 spendable, output 1 a data output with no utxo hash, mined at 500.
@@ -66,10 +65,9 @@ func spend(bins aerospike.BinMap, i int, spendingData []byte, spendHeight uint32
 	bins[fields.SpendHeights.String()] = heights
 }
 
-// TestPlanBodyRewrite pins what a record written with its body becomes: no inputs, the outputs
-// with a utxo hash, and a spent output's bytes only while its recorded spend is at or below the
-// drop height and not a freeze. A record a create below the checkpoint would not have written
-// body-less stays as it is.
+// TestPlanBodyRewrite pins what a record written with its body becomes: no inputs, and only the
+// outputs with a utxo hash, spent ones included, since an undone spend must find its output again.
+// A record a create below the checkpoint would not have written body-less stays as it is.
 func TestPlanBodyRewrite(t *testing.T) {
 	tx := bodyTestTx(t)
 	spender := make([]byte, 36)
@@ -83,13 +81,7 @@ func TestPlanBodyRewrite(t *testing.T) {
 		err     bool
 	}{
 		{"unspent outputs kept, the data output dropped", nil, []bool{true, false, true}, "", false},
-		{"a spend at or below the drop height drops the output", func(b aerospike.BinMap) { spend(b, 0, spender, 900) }, []bool{false, false, true}, "", false},
-		{"a later spend keeps it", func(b aerospike.BinMap) { spend(b, 0, spender, 901) }, []bool{true, false, true}, "", false},
-		{"a spend with no recorded height keeps it", func(b aerospike.BinMap) { spend(b, 0, spender, 0) }, []bool{true, false, true}, "", false},
-		{"a spendHeights bin too short for the slot keeps it", func(b aerospike.BinMap) {
-			spend(b, 2, spender, 600)
-			b[fields.SpendHeights.String()] = b[fields.SpendHeights.String()].([]byte)[:2*spendHeightSize]
-		}, []bool{true, false, true}, "", false},
+		{"a spent output keeps its bytes", func(b aerospike.BinMap) { spend(b, 0, spender, 600) }, []bool{true, false, true}, "", false},
 		{"a frozen output keeps its bytes", func(b aerospike.BinMap) { spend(b, 0, frozenUTXOBytes, 600) }, []bool{true, false, true}, "", false},
 		{"already body-less", func(b aerospike.BinMap) { delete(b, fields.Inputs.String()); b[binBodySkipped] = true }, nil, BodyRewriteAlreadyBodyless, false},
 		{"external", func(b aerospike.BinMap) { b[fields.External.String()] = true }, nil, BodyRewriteExternal, false},
@@ -150,7 +142,7 @@ func TestPlanBodyRewrite(t *testing.T) {
 			}
 
 			require.Equal(t, int64(len(tx.Outputs[1].Bytes())), saving.Unspendable)
-			require.Equal(t, dropped, saving.Unspendable+saving.SpentDropped)
+			require.Equal(t, dropped, saving.Unspendable)
 			require.Equal(t, int64(len(tx.Inputs[0].Bytes(false))+1), saving.Inputs)
 			require.Positive(t, saving.Kept)
 		})
@@ -284,7 +276,6 @@ func TestRewriteBodyRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, totals.Outcomes[BodyRewriteWouldRewrite], int64(2))
 	require.Positive(t, totals.Saving.Inputs)
-	require.Positive(t, totals.Saving.SpentDropped)
 
 	for _, tx := range []*bt.Tx{old, recent, above, conflicting} {
 		bodyKept(tx)
@@ -301,11 +292,11 @@ func TestRewriteBodyRecords(t *testing.T) {
 	oldBins := rawBins(t, store, old.TxIDChainHash())
 	require.Nil(t, oldBins[fields.Inputs.String()])
 	require.Equal(t, true, oldBins[binBodySkipped])
-	require.Equal(t, []interface{}{nil, nil, old.Outputs[2].Bytes()}, oldBins[fields.Outputs.String()], "spent at 600: dropped")
+	require.Equal(t, []interface{}{old.Outputs[0].Bytes(), nil, old.Outputs[2].Bytes()}, oldBins[fields.Outputs.String()], "the spent output is kept")
 
 	recentBins := rawBins(t, store, recent.TxIDChainHash())
 	require.Nil(t, recentBins[fields.Inputs.String()])
-	require.Equal(t, []interface{}{recent.Outputs[0].Bytes(), nil, recent.Outputs[2].Bytes()}, recentBins[fields.Outputs.String()], "spent at 950: kept")
+	require.Equal(t, []interface{}{recent.Outputs[0].Bytes(), nil, recent.Outputs[2].Bytes()}, recentBins[fields.Outputs.String()])
 
 	// Readers see the body-less record a create below the checkpoint writes.
 	data, err := store.Get(ctx, old.TxIDChainHash(), fields.Tx)
@@ -315,8 +306,8 @@ func TestRewriteBodyRecords(t *testing.T) {
 	hash := *old.TxIDChainHash()
 	answers, err := store.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: hash, Vout: 0}, {TxID: hash, Vout: 2}})
 	require.NoError(t, err)
-	require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[0].Status)
 	require.Equal(t, utxo.ParentOutputMined, answers[1].Status)
+	require.NotEqual(t, utxo.ParentOutputNoSuchIndex, answers[0].Status, "the spent output can still be read")
 
 	// The output still unspent is spent as before, and the record is then marked for deletion.
 	spendOutput(old, 2, 700)

@@ -28,14 +28,8 @@ body-less shape utxostore_skipTxBodyBelowCheckpoint writes at create, for transa
 only on blocks at or below the highest hardcoded checkpoint that the node's stored best chain
 holds with its pinned hash. It is the backfill for that setting, which only affects new creates:
 the inputs bin goes, the outputs bin keeps only the outputs that have a utxo hash, and the record
-gets the body-skipped marker.
-
-It also drops the bytes of a spent output whose spend the record dates at or below the lower of
-that checkpoint and the stored best block less --spend-margin. A create keeps spent outputs; the
-seeder leaves them out the same way, and a spend of such an output is refused as having no such
-output, as for a seeded record. A block the node replays after a restart is above that height, so
-every output it spends is still there. A spent output with no recorded spend height, or frozen,
-keeps its bytes.
+gets the body-skipped marker. Spent outputs keep their bytes, as at create: a spend can be undone,
+and the output must then be readable again.
 
 It skips external, conflicting, locked, mid-create, reassigned, unmined and paged records, and
 records already marked for deletion. Before each write it checks every kept output against the
@@ -46,7 +40,8 @@ stopped at any point and run again: rewritten records are not read a second time
 The run writes new copies before Aerospike's defrag frees the old ones, so it watches the
 namespace's data_avail_pct. It refuses to start below --start-avail-pct. Below --min-avail-pct it
 pauses its writes, and after --pause-timeout without recovery it stops with an error. It also stops
-when it cannot read the statistic. Set these with the namespace's stop-writes-avail-pct in mind;
+when it cannot read the statistic. It reads the statistic once a second, so the writes of that
+second can take the share a little past --min-avail-pct. Set these with the namespace's stop-writes-avail-pct in mind;
 with it at 0, this guard is the only one.
 
 It needs the blockchain store's settings as well as the UTXO store's, and stops with an error
@@ -65,7 +60,6 @@ type rewriteBodyRecordsFlags struct {
 	fromPartition *int
 	partitions    *int
 	workers       *int
-	spendMargin   *uint
 	minAvailPct   *int
 	startAvailPct *int
 	pauseTimeout  *time.Duration
@@ -75,9 +69,8 @@ func registerRewriteBodyRecordsFlags(fs *flag.FlagSet) *rewriteBodyRecordsFlags 
 	return &rewriteBodyRecordsFlags{
 		dryRun:        fs.Bool("dry-run", false, "Read every record and print what a run would save, writing nothing"),
 		fromPartition: fs.Int("from-partition", 0, "First of the 4,096 partitions to scan; a stopped run prints where to resume"),
-		partitions:    fs.Int("partitions", 4096, "How many partitions to scan from --from-partition"),
+		partitions:    fs.Int("partitions", 0, "How many partitions to scan from --from-partition (0 = to the last)"),
 		workers:       fs.Int("workers", 16, "Partitions scanned at once"),
-		spendMargin:   fs.Uint("spend-margin", 1000, "Blocks below the stored best block a spend must be for its output's bytes to go"),
 		minAvailPct:   fs.Int("min-avail-pct", 8, "Pause writes while the namespace's data_avail_pct is below this"),
 		startAvailPct: fs.Int("start-avail-pct", 14, "Refuse to start a run below this data_avail_pct"),
 		pauseTimeout:  fs.Duration("pause-timeout", 10*time.Minute, "Stop after writes have paused this long"),
@@ -104,11 +97,10 @@ var openBodyRewriter = func(ctx context.Context, logger ulogger.Logger, tSetting
 	return aerospike.New(ctx, logger, tSettings, storeURL)
 }
 
-// rewriteLimits returns the heights the run acts below: the highest hardcoded checkpoint the
-// stored best chain holds with its pinned hash, and the highest spend height whose outputs' bytes
-// go, the lower of that checkpoint and the best block less margin. It checks from the highest
+// rewriteLimits returns the height the run acts below, the highest hardcoded checkpoint the stored
+// best chain holds with its pinned hash, and the best block's height. It checks from the highest
 // checkpoint down and stops at the first one on the chain.
-func rewriteLimits(ctx context.Context, chain bestChain, checkpoints []chaincfg.Checkpoint, margin uint32) (aerospike.BodyRewriteLimits, uint32, error) {
+func rewriteLimits(ctx context.Context, chain bestChain, checkpoints []chaincfg.Checkpoint) (aerospike.BodyRewriteLimits, uint32, error) {
 	best, bestMeta, err := chain.GetBestBlockHeader(ctx)
 	if err != nil {
 		return aerospike.BodyRewriteLimits{}, 0, errors.NewStorageError("could not read the best block from the blockchain store", err)
@@ -131,14 +123,7 @@ func rewriteLimits(ctx context.Context, chain bestChain, checkpoints []chaincfg.
 			continue
 		}
 
-		proven := uint32(checkpoint.Height)
-		drop := uint32(0)
-
-		if bestMeta.Height > margin {
-			drop = min(proven, bestMeta.Height-margin)
-		}
-
-		return aerospike.BodyRewriteLimits{ProvenHeight: proven, SpentDropHeight: drop}, bestMeta.Height, nil
+		return aerospike.BodyRewriteLimits{ProvenHeight: uint32(checkpoint.Height)}, bestMeta.Height, nil
 	}
 
 	return aerospike.BodyRewriteLimits{}, bestMeta.Height, errors.NewProcessingError("the stored best chain, at height %d, holds none of the hardcoded checkpoints yet, so no record can be rewritten", bestMeta.Height)
@@ -168,7 +153,7 @@ func rewriteBodyRecordsExecute(logger ulogger.Logger, tSettings *settings.Settin
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
 
-		limits, best, err := rewriteLimits(ctx, chain, tSettings.ChainCfgParams.Checkpoints, uint32(*f.spendMargin)) //nolint:gosec // a block count
+		limits, best, err := rewriteLimits(ctx, chain, tSettings.ChainCfgParams.Checkpoints)
 		if err != nil {
 			return err
 		}
@@ -182,8 +167,13 @@ func rewriteBodyRecordsExecute(logger ulogger.Logger, tSettings *settings.Settin
 	}
 }
 
-// partitionRange is the partitions from first, count of them, within Aerospike's 4,096.
+// partitionRange is the partitions from first, count of them, within Aerospike's 4,096. A count of
+// 0 runs to the last partition, so a stopped run resumes with --from-partition alone.
 func partitionRange(first, count int) ([]int, error) {
+	if count == 0 {
+		count = 4096 - first
+	}
+
 	if first < 0 || count < 1 || first+count > 4096 {
 		return nil, errors.NewInvalidArgumentError("partitions %d to %d are not within 0 to 4095", first, first+count-1)
 	}
@@ -204,8 +194,8 @@ func rewriteBodyRecords(ctx context.Context, store bodyRewriter, limits aerospik
 		return err
 	}
 
-	_, _ = fmt.Fprintf(out, "best block %d; rewriting records mined at or below checkpoint %d; dropping spent outputs spent at or below %d; data_avail_pct %d%%\n",
-		best, limits.ProvenHeight, limits.SpentDropHeight, avail)
+	_, _ = fmt.Fprintf(out, "best block %d; rewriting records mined at or below checkpoint %d; data_avail_pct %d%%\n",
+		best, limits.ProvenHeight, avail)
 
 	progress := newRewriteProgress(partitions, out)
 
@@ -307,8 +297,7 @@ func printRewriteTotals(out io.Writer, totals aerospike.BodyRewriteTotals, dryRu
 	}
 
 	s := totals.Saving
-	_, _ = fmt.Fprintf(out, "%s %d bytes: inputs %d, unspendable outputs %d, spent outputs %d\n", verb, s.Saved(), s.Inputs, s.Unspendable, s.SpentDropped)
-	_, _ = fmt.Fprintf(out, "spent outputs kept (no recorded spend height, a later spend, or frozen): %d, %d bytes\n", s.SpentKeptN, s.SpentKept)
+	_, _ = fmt.Fprintf(out, "%s %d bytes: inputs %d, unspendable outputs %d\n", verb, s.Saved(), s.Inputs, s.Unspendable)
 	_, _ = fmt.Fprintf(out, "new copies written: %d bytes of bin values\n", s.Kept)
 	_, _ = fmt.Fprintf(out, "errors: %d\n", totals.Errors)
 }

@@ -3,7 +3,6 @@ package aerospike
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,44 +38,34 @@ const (
 
 // BodyRewriteLimits are the heights the rewrite may act below. ProvenHeight is the highest
 // hardcoded checkpoint the stored best chain holds with its pinned hash: a record mined on any
-// block above it keeps its body. SpentDropHeight is the highest spend height at which a spent
-// output's bytes are dropped; a block the node may still replay after a restart must find every
-// output it spends, so the caller keeps it well below the stored best block and at or below
-// ProvenHeight.
+// block above it keeps its body.
 type BodyRewriteLimits struct {
-	ProvenHeight    uint32
-	SpentDropHeight uint32
+	ProvenHeight uint32
 }
 
 // BodyRewriteSaving is the payload one record gives up, and keeps, in bytes. The sizes are of the
 // bin values, not of the record on the device, which adds Aerospike's own headers and bin names.
 type BodyRewriteSaving struct {
-	Inputs       int64 // the inputs bin
-	Unspendable  int64 // outputs the record never gave a utxo hash
-	SpentDropped int64 // spent outputs whose recorded spend height is at or below SpentDropHeight
-	SpentKept    int64 // spent outputs kept: no recorded spend height, a later spend, or frozen
-	SpentKeptN   int64 // how many spent outputs were kept
-	Kept         int64 // every bin value the rewritten record still holds, the size of its new copy
+	Inputs      int64 // the inputs bin
+	Unspendable int64 // outputs the record never gave a utxo hash
+	Kept        int64 // every bin value the rewritten record still holds, the size of its new copy
 }
 
 // Add adds other to s.
 func (s *BodyRewriteSaving) Add(other BodyRewriteSaving) {
 	s.Inputs += other.Inputs
 	s.Unspendable += other.Unspendable
-	s.SpentDropped += other.SpentDropped
-	s.SpentKept += other.SpentKept
-	s.SpentKeptN += other.SpentKeptN
 	s.Kept += other.Kept
 }
 
 // Saved is the payload the rewrite removes.
 func (s *BodyRewriteSaving) Saved() int64 {
-	return s.Inputs + s.Unspendable + s.SpentDropped
+	return s.Inputs + s.Unspendable
 }
 
 // planBodyRewrite decides what a record written with its body becomes: the body-less record
-// skipsTxBodyAtCreate writes, with the spent outputs limits allows dropped too. bins are all of
-// the record's bins. It returns the new outputs bin, or an outcome saying why the record stays as
+// skipsTxBodyAtCreate writes, which keeps every output that has a utxo hash, spent or not, since a
+// spend can be undone and the output must then be readable again. bins are all of the record's bins. It returns the new outputs bin, or an outcome saying why the record stays as
 // it is. An error means the record does not hold what a create writes, and it is left alone.
 func planBodyRewrite(bins aerospike.BinMap, limits BodyRewriteLimits) ([]interface{}, BodyRewriteSaving, BodyRewriteOutcome, error) {
 	var saving BodyRewriteSaving
@@ -101,7 +90,6 @@ func planBodyRewrite(bins aerospike.BinMap, limits BodyRewriteLimits) ([]interfa
 		return nil, saving, "", errors.NewStorageError("[%s] the record's outputs and utxos bins do not agree slot for slot", txHash)
 	}
 
-	spendHeights := asBytes(bins[fields.SpendHeights.String()])
 	kept := make([]interface{}, len(outputs))
 
 	for i, value := range outputs {
@@ -119,16 +107,6 @@ func planBodyRewrite(bins aerospike.BinMap, limits BodyRewriteLimits) ([]interfa
 
 		if err := checkOutputHash(txHash, uint32(i), output, slot[:chainhash.HashSize]); err != nil { //nolint:gosec // i < len(outputs)
 			return nil, saving, "", err
-		}
-
-		if len(slot) > chainhash.HashSize {
-			if spentLongAgo(slot[chainhash.HashSize:], spendHeights, i, limits.SpentDropHeight) {
-				saving.SpentDropped += int64(len(output))
-				continue
-			}
-
-			saving.SpentKept += int64(len(output))
-			saving.SpentKeptN++
 		}
 
 		kept[i] = output
@@ -193,24 +171,6 @@ func bodyRewriteSkip(bins aerospike.BinMap, provenHeight uint32) (bool, BodyRewr
 	}
 
 	return false, ""
-}
-
-// spentLongAgo reports whether a spent output's bytes may go: its spend is not a freeze, and the
-// spendHeights bin records a height for it at or below dropHeight. Zero means no height was
-// recorded, so the spend's age is unknown and the output is kept.
-func spentLongAgo(spendingData, spendHeights []byte, index int, dropHeight uint32) bool {
-	if bytes.Equal(spendingData, frozenUTXOBytes) {
-		return false
-	}
-
-	offset := index * spendHeightSize
-	if offset+spendHeightSize > len(spendHeights) {
-		return false
-	}
-
-	height := binary.LittleEndian.Uint32(spendHeights[offset : offset+spendHeightSize])
-
-	return height != 0 && height <= dropHeight
 }
 
 // checkOutputHash fails unless output, as the outputs bin holds it, hashes to the record's utxo
@@ -337,8 +297,9 @@ type BodyRewriteOptions struct {
 
 	// The free-space guard, for a run that writes. A write waits while the namespace's
 	// data_avail_pct is below MinAvailPct, and the run stops once it has waited PauseTimeout. A
-	// run does not start below StartAvailPct. AvailPct reads the free share; nil reads the
-	// namespace statistics.
+	// run does not start below StartAvailPct. The share is read again every CheckEvery (default one
+	// second), so the writes of that interval can take it past MinAvailPct before the guard sees
+	// it. AvailPct reads the free share; nil reads the namespace statistics.
 	MinAvailPct   int
 	StartAvailPct int
 	PauseTimeout  time.Duration
@@ -386,7 +347,7 @@ func (s *Store) RewriteBodyRecords(ctx context.Context, opts BodyRewriteOptions)
 
 		guard = &spaceGuard{avail: avail, min: opts.MinAvailPct, timeout: opts.PauseTimeout, every: opts.CheckEvery}
 		if guard.every <= 0 {
-			guard.every = 2 * time.Second
+			guard.every = time.Second
 		}
 
 		if guard.timeout <= 0 {

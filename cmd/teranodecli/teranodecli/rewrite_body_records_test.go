@@ -25,9 +25,8 @@ func (c *fakeBestChain) GetHashOfAncestorBlock(_ context.Context, _ *chainhash.H
 	return c.ancestors[c.height-uint32(depth)], nil //nolint:gosec // test heights
 }
 
-// TestRewriteLimits pins the heights the rewrite acts below: the highest checkpoint the best chain
-// holds with its pinned hash, and spends at or below the lower of it and the best block less the
-// margin.
+// TestRewriteLimits pins the height the rewrite acts below: the highest checkpoint the best chain
+// holds with its pinned hash.
 func TestRewriteLimits(t *testing.T) {
 	low, high, other := &chainhash.Hash{1}, &chainhash.Hash{2}, &chainhash.Hash{3}
 	checkpoints := []chaincfg.Checkpoint{{Height: 800, Hash: low}, {Height: 850, Hash: high}}
@@ -35,39 +34,43 @@ func TestRewriteLimits(t *testing.T) {
 	cases := []struct {
 		name      string
 		chain     *fakeBestChain
-		margin    uint32
-		want      aerospike.BodyRewriteLimits
+		want      uint32
 		wantError bool
 	}{
-		{"below the higher checkpoint", &fakeBestChain{height: 823, ancestors: map[uint32]*chainhash.Hash{800: low}}, 10, aerospike.BodyRewriteLimits{ProvenHeight: 800, SpentDropHeight: 800}, false},
-		{"past both", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: low, 850: high}}, 10, aerospike.BodyRewriteLimits{ProvenHeight: 850, SpentDropHeight: 850}, false},
-		{"the margin binds", &fakeBestChain{height: 855, ancestors: map[uint32]*chainhash.Hash{800: low, 850: high}}, 10, aerospike.BodyRewriteLimits{ProvenHeight: 850, SpentDropHeight: 845}, false},
-		{"another block at the higher checkpoint", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: low, 850: other}}, 10, aerospike.BodyRewriteLimits{ProvenHeight: 800, SpentDropHeight: 800}, false},
-		{"a margin past the best block drops nothing", &fakeBestChain{height: 823, ancestors: map[uint32]*chainhash.Hash{800: low}}, 1000, aerospike.BodyRewriteLimits{ProvenHeight: 800}, false},
-		{"no checkpoint reached", &fakeBestChain{height: 700}, 10, aerospike.BodyRewriteLimits{}, true},
+		{"below the higher checkpoint", &fakeBestChain{height: 823, ancestors: map[uint32]*chainhash.Hash{800: low}}, 800, false},
+		{"past both", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: low, 850: high}}, 850, false},
+		{"another block at the higher checkpoint", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: low, 850: other}}, 800, false},
+		{"another block at both", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: other, 850: other}}, 0, true},
+		{"no checkpoint reached", &fakeBestChain{height: 700}, 0, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			limits, best, err := rewriteLimits(context.Background(), tc.chain, checkpoints, tc.margin)
+			limits, best, err := rewriteLimits(context.Background(), tc.chain, checkpoints)
 			if tc.wantError {
 				require.Error(t, err)
 				return
 			}
 
 			require.NoError(t, err)
-			require.Equal(t, tc.want, limits)
+			require.Equal(t, aerospike.BodyRewriteLimits{ProvenHeight: tc.want}, limits)
 			require.Equal(t, tc.chain.height, best)
 		})
 	}
 }
 
+// TestPartitionRange pins the partitions a run scans; a count of 0 runs to the last, so a stopped
+// run resumes with --from-partition alone.
 func TestPartitionRange(t *testing.T) {
 	partitions, err := partitionRange(4094, 2)
 	require.NoError(t, err)
 	require.Equal(t, []int{4094, 4095}, partitions)
 
-	for _, bad := range [][2]int{{-1, 2}, {0, 0}, {4095, 2}} {
+	partitions, err = partitionRange(4093, 0)
+	require.NoError(t, err)
+	require.Equal(t, []int{4093, 4094, 4095}, partitions)
+
+	for _, bad := range [][2]int{{-1, 2}, {4096, 0}, {4095, 2}, {0, -1}} {
 		_, err := partitionRange(bad[0], bad[1])
 		require.Error(t, err, "%v", bad)
 	}
