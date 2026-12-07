@@ -27,7 +27,7 @@ func (c *fakeBestChain) GetBestBlockHeader(context.Context) (*model.BlockHeader,
 	return &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, &model.BlockHeaderMeta{Height: c.height}, nil
 }
 
-// GetBlockHeaderIDs answers up to n block IDs, using each block's height as its ID.
+// GetBlockHeaderIDs answers up to n nonsequential block IDs, distinct from their positions.
 func (c *fakeBestChain) GetBlockHeaderIDs(_ context.Context, _ *chainhash.Hash, n uint64) ([]uint32, error) {
 	limit := n
 	if c.idCount > 0 {
@@ -35,8 +35,8 @@ func (c *fakeBestChain) GetBlockHeaderIDs(_ context.Context, _ *chainhash.Hash, 
 	}
 
 	ids := make([]uint32, 0, limit)
-	for id := uint32(0); uint64(id) < limit; id++ {
-		ids = append(ids, id)
+	for height := uint32(0); uint64(height) < limit; height++ {
+		ids = append(ids, 1000+height*3)
 	}
 
 	return ids, nil
@@ -77,6 +77,12 @@ func TestRewriteLimits(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, limits.ProvenHeight)
 			require.Len(t, limits.OnChain, int(tc.want)+1)
+			for height := uint32(0); height <= tc.want; height++ {
+				_, onChain := limits.OnChain[1000+height*3]
+				require.True(t, onChain, "block ID at height %d", height)
+			}
+			_, onChain := limits.OnChain[0]
+			require.False(t, onChain, "slice position is not a block ID")
 			require.Equal(t, tc.chain.height, best)
 		})
 	}
