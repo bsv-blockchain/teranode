@@ -314,6 +314,17 @@ func TestPartitionCreationReportsStorageErrors(t *testing.T) {
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	require.False(t, s.partitionAttached(cancelled, spec), "a failed read must not report the partition attached")
+
+	// A partition stuck mid-detach is one the pruner is retiring, so the fallback must not adopt it.
+	// Only a catalog write reaches that state, so a role without one skips this subtest alone.
+	t.Run("detach pending", func(t *testing.T) {
+		if _, err := s.pool.Exec(ctx, `UPDATE pg_inherits SET inhdetachpending = true
+         WHERE inhrelid = 'tx_body_w14584'::regclass AND inhparent = 'tx_body'::regclass`); err != nil {
+			t.Skipf("cannot reach the detach-pending state here, which needs a catalog write: %v", err)
+		}
+
+		require.False(t, s.partitionAttached(ctx, spec), "a partition with a detach pending must not count as attached")
+	})
 }
 
 // TestPartitionCreationToleratesAPeerWithoutTheLock: during a rolling upgrade an older binary
