@@ -204,7 +204,7 @@ type BlockchainAPIClient interface {
 	GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error)
 	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
-	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose range ends above a position, from every stored block at a height or below, by block and first position: the rows a reader loads with a lane floor.
+	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -1257,7 +1257,7 @@ type BlockchainAPIServer interface {
 	GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error
 	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
-	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose range ends above a position, from every stored block at a height or below, by block and first position: the rows a reader loads with a lane floor.
+	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)

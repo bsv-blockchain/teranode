@@ -570,7 +570,7 @@ func (x *GetLaneMapRowsResponse) GetRows() []*LaneMapRow {
 type GetLaneMapRowsEndingAboveRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`                            // Lane number, 0 to 255
-	Above         uint64                 `protobuf:"varint,2,opt,name=above,proto3" json:"above,omitempty"`                          // Rows whose last position is above this one, at most 2^56, the largest floor
+	Above         uint64                 `protobuf:"varint,2,opt,name=above,proto3" json:"above,omitempty"`                          // Rows whose last position is above this one, at most 2^56
 	MaxHeight     uint32                 `protobuf:"varint,3,opt,name=max_height,json=maxHeight,proto3" json:"max_height,omitempty"` // Rows of blocks at this height or below
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

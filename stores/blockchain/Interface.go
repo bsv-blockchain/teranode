@@ -492,8 +492,8 @@ type Store interface {
 	// LaneMapRows returns one block's map rows, checked, by lane and first position.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
-	// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position, from
-	// every stored block at maxHeight or below.
+	// LaneMapRowsEndingAbove returns every map row of a lane whose last position is above the
+	// position above, from every stored block at maxHeight or below.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
 	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
