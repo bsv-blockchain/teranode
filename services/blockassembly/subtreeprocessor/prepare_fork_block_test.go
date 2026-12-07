@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -244,6 +245,34 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
 	require.Empty(t, forkEntries(f.stp))
+
+	// gates that run while the take waits can prune the taken set's retired record: the bytes the take
+	// reports leave that set out either way, and never wrap below zero
+	oldCycles := reorgGCCycles
+
+	var gcCycle atomic.Uint64
+	gcCycle.Store(oldCycles() + 1) // past the cycle the sets retired above were recorded at
+	reorgGCCycles = gcCycle.Load
+	defer func() { reorgGCCycles = oldCycles }()
+
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+
+	gates := &forkPrepared{done: make(chan struct{}), cancel: func() {
+		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // records the take's entries
+		gcCycle.Add(1)                                                           // a GC completes
+		_, _ = f.stp.retiredForkBytes(context.Background(), gcCycle.Load(), nil) // and prunes them
+	}}
+	gates.charge = &forkCharge{done: gates.done}
+	close(gates.done)
+
+	f.stp.preparedMu.Lock()
+	f.stp.preparedFork = append(f.stp.preparedFork, gates)
+	f.stp.preparedMu.Unlock()
+
+	_, _, ok, retired := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	require.True(t, ok)
+	require.Zero(t, retired, "nothing else is retired")
 }
 
 // A set that is still being built is not used: a reorg takes the rebuild at full width. Its build
@@ -292,14 +321,49 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok, _ = f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
-	require.False(t, ok)
+	took := make(chan bool, 1)
+	go func() {
+		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+		took <- ok
+	}()
+
+	select {
+	case ok = <-took:
+		require.False(t, ok)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the reorg waits for the unmatched build to end, so it must have been cancelled")
+	}
 
 	select {
 	case <-entries[0].done:
 	default:
 		require.FailNow(t, "the build of the unmatched set was still running when the reorg went on")
 	}
+
+	// while the reorg waits for a cancelled build to end, the entry is already retired: a fork hint's
+	// gate meanwhile charges it and waits for it
+	unfinished := &forkPrepared{blocks: []chainhash.Hash{*f2.Hash()}, done: make(chan struct{}), cancel: func() {}}
+	unfinished.charge = &forkCharge{done: unfinished.done}
+
+	f.stp.preparedMu.Lock()
+	f.stp.preparedFork = append(f.stp.preparedFork, unfinished)
+	f.stp.preparedMu.Unlock()
+
+	taken := make(chan struct{})
+	go func() {
+		defer close(taken)
+		f.stp.takePreparedForkSet([]*model.Block{f.block})
+	}()
+
+	require.Eventually(t, func() bool {
+		f.stp.preparedMu.Lock()
+		defer f.stp.preparedMu.Unlock()
+
+		return slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == unfinished.charge })
+	}, 5*time.Second, time.Millisecond, "the entry is retired before its build has ended")
+
+	close(unfinished.done)
+	<-taken
 }
 
 // The length of a middle subtree is read from its header, not from its nodes, which the build reads
@@ -321,6 +385,21 @@ func TestPrepareForkBlock_MiddleLengthCheckReadsOnlyTheHeader(t *testing.T) {
 func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	f := newForkFixture(t)
 
+	// the tip moves while the block is bound: no set is built
+	f.gated.hold()
+
+	reads := f.gated.reads.Load()
+
+	f.stp.PrepareBlock(f.block)
+	require.Eventually(t, func() bool { return f.gated.reads.Load() > reads }, 10*time.Second, time.Millisecond)
+
+	f.stp.currentBlockHeader.Store(f.block.Header)
+	f.gated.release()
+
+	require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
+
+	f.stp.currentBlockHeader.Store(f.tip)
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
@@ -349,6 +428,26 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	entries := waitForkDone(t, f.stp, 1)
 	require.NotSame(t, stale, entries[0], "the set prepared against the old tip is gone")
 	require.Equal(t, *f.block.Hash(), entries[0].tip)
+
+	// a hint that read the old tip and then waited for the slot is the older one: it does not drop a
+	// set prepared against the new tip
+	f.stp.currentBlockHeader.Store(f.tip)
+	f.stp.preparedMu.Lock()
+
+	hinted := make(chan struct{})
+	go func() {
+		defer close(hinted)
+		f.stp.PrepareBlock(f.block)
+	}()
+
+	time.Sleep(50 * time.Millisecond) // the hint has read the tip and waits for the slot
+	f.stp.currentBlockHeader.Store(f.block.Header)
+	f.stp.preparedMu.Unlock()
+	<-hinted
+
+	kept := forkEntries(f.stp)
+	require.Len(t, kept, 1)
+	require.Same(t, entries[0], kept[0], "the set prepared against the new tip stays")
 }
 
 // A set is built only if the live heap, two sets and the pending set's 48 bytes a transaction fit in
@@ -758,6 +857,34 @@ func TestPrepareForkBlock_OtherListHintsRunOneBindAtATime(t *testing.T) {
 	require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
 }
 
+// A bound hint lets go of the slot's entries for its block with another list, built or still
+// building, and keeps them charged until their builds end and a GC has run.
+func TestPrepareForkBlock_ABoundHintRetiresTheEntriesItReplaces(t *testing.T) {
+	for _, built := range []bool{true, false} {
+		t.Run(fmt.Sprintf("built %v", built), func(t *testing.T) {
+			stp := &SubtreeProcessor{}
+			hash := chainhash.HashH([]byte("block"))
+			cancelled := false
+			e := &forkPrepared{blocks: []chainhash.Hash{hash}, subtrees: [][]chainhash.Hash{{chainhash.HashH([]byte("listed"))}}, done: make(chan struct{}), cancel: func() { cancelled = true }}
+			e.charge = &forkCharge{done: e.done}
+
+			if built {
+				close(e.done)
+			}
+
+			stp.preparedFork = []*forkPrepared{e}
+
+			stp.preparedMu.Lock()
+			stp.replaceForkWithOtherListLocked(hash, []chainhash.Hash{chainhash.HashH([]byte("other"))}, true)
+			stp.preparedMu.Unlock()
+
+			require.True(t, cancelled)
+			require.Empty(t, stp.preparedFork)
+			require.True(t, slices.ContainsFunc(stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == e.charge }), "the replaced entry stays charged")
+		})
+	}
+}
+
 // A bind that ends after another competitor replaced the slot does not take the slot back: the newer
 // hint stays prepared.
 func TestPrepareForkBlock_ABindThatEndsAfterTheSlotWasReplacedIsDropped(t *testing.T) {
@@ -852,6 +979,26 @@ func TestPrepareForkBlock_ChildDropsTheProbeWhenTheKeptSetDoesNotFit(t *testing.
 			require.Equal(t, 2*competitor.txCount, child.txCount)
 			require.Equal(t, tc.kept, child.firstMask != nil)
 			require.Equal(t, tc.kept, child.lost != nil)
+
+			// a dropped probe is charged with the competitor's set until a GC; one the child keeps is
+			// charged when the child goes too, and once
+			probe := uint64(cap(competitor.lost.delta.D1))*forkLostNodeBytes + uint64(cap(competitor.lost.delta.D2))*chainhash.HashSize
+			set := competitor.txCount * fastPathSetBytesPerHash
+
+			retired, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+
+			if tc.kept {
+				require.Equal(t, set, retired, "the child still holds the probe")
+			} else {
+				require.Equal(t, set+probe, retired, "the dropped probe is charged")
+			}
+
+			f.stp.releaseForkPrepared()
+
+			retired, err = f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+			require.Equal(t, set+probe+child.txCount*fastPathSetBytesPerHash+uint64(len(child.firstMask))*8, retired, "the probe is charged once")
 		})
 	}
 }
@@ -939,13 +1086,51 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash()))
 		waitForkDone(t, f.stp, 1)
-		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle)
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), gcCycle, nil)
 		require.NoError(t, err)
 		require.Equal(t, uint64(16*fastPathSetBytesPerHash), retiredBytes, "both replaced competitors remain charged")
 		gcCycle++
-		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle)
+		retiredBytes, err = f.stp.retiredForkBytes(context.Background(), gcCycle, nil)
 		require.NoError(t, err)
 		require.Zero(t, retiredBytes, "a later GC sample includes the retired sets")
+	})
+
+	t.Run("bound alternate list retires the built set at the preparation gate", func(t *testing.T) {
+		f := newForkFixture(t)
+		combined, err := subtreepkg.NewTreeByLeafCount(8)
+		require.NoError(t, err)
+		for i, subtree := range f.subtrees {
+			for j, node := range subtree.Nodes {
+				if i == 0 && j == 0 {
+					require.NoError(t, combined.AddCoinbaseNode())
+				} else {
+					require.NoError(t, combined.AddNode(node.Hash, node.Fee, node.SizeInBytes))
+				}
+			}
+		}
+		body, err := combined.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, f.store.Set(context.Background(), combined.RootHash().CloneBytes(), fileformat.FileTypeSubtree, body))
+		alternate := f.withSubtrees(t, combined.RootHash())
+		count, _, err := f.stp.bindPreparedBlock(context.Background(), alternate, true)
+		require.NoError(t, err, "both subtree partitions bind to the same header")
+		require.Equal(t, uint64(8), count)
+
+		f.stp.PrepareBlock(f.block)
+		prepared := waitForkDone(t, f.stp, 1)[0]
+		require.NoError(t, prepared.err)
+
+		f.stp.preparedMu.Lock()
+		needsBinding := f.stp.replaceForkWithOtherListLocked(*alternate.Hash(), []chainhash.Hash{*combined.RootHash()}, true)
+		f.stp.preparedMu.Unlock()
+		require.False(t, needsBinding)
+
+		oldStats := reorgMemoryStats
+		reorgMemoryStats = func() (uint64, int64) { return 100, 484 } // three-quarter budget: 363 bytes
+		defer func() { reorgMemoryStats = oldStats }()
+		fits, _, err := f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.False(t, fits, "the discarded eight-hash set adds 264 bytes to the gate")
 	})
 
 	// a builder retired while its memory gate waits on another retired build must end with its
@@ -1009,9 +1194,31 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		require.Eventually(t, func() bool { runtime.GC(); return set.Value() == nil }, 5*time.Second, 10*time.Millisecond,
 			"a retired set stays reachable")
 
-		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0)
+		retiredBytes, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
 		require.NoError(t, err)
 		require.Equal(t, txCount*fastPathSetBytesPerHash, retiredBytes, "its charge stays until a later GC sample")
+	})
+
+	t.Run("unlimited memory gate prunes retired sets after GC", func(t *testing.T) {
+		gcCycle := uint64(1)
+		oldCycles, oldStats := reorgGCCycles, reorgMemoryStats
+		reorgGCCycles = func() uint64 { return gcCycle }
+		reorgMemoryStats = func() (uint64, int64) { return 0, 1 << 62 }
+		defer func() { reorgGCCycles, reorgMemoryStats = oldCycles, oldStats }()
+
+		f := newForkFixture(t)
+		f.stp.PrepareBlock(f.block)
+		waitForkDone(t, f.stp, 1)
+		f.stp.releaseForkPrepared()
+
+		_, _, err := f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.Len(t, f.stp.retiredFork, 1, "the first sample records the retired set")
+
+		gcCycle++
+		_, _, err = f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.Empty(t, f.stp.retiredFork, "the later sample must prune the retired record")
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {
