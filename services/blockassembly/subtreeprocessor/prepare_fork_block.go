@@ -297,6 +297,7 @@ func (stp *SubtreeProcessor) replaceForkWithOtherListLocked(hash chainhash.Hash,
 	for _, e := range stp.preparedFork {
 		if slices.Contains(other, e) {
 			e.cancel()
+			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
 			continue
 		}
 

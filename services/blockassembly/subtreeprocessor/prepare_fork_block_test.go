@@ -919,6 +919,44 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		require.Zero(t, retiredBytes, "a later GC sample includes the retired sets")
 	})
 
+	t.Run("bound alternate list retires the built set at the preparation gate", func(t *testing.T) {
+		f := newForkFixture(t)
+		combined, err := subtreepkg.NewTreeByLeafCount(8)
+		require.NoError(t, err)
+		for i, subtree := range f.subtrees {
+			for j, node := range subtree.Nodes {
+				if i == 0 && j == 0 {
+					require.NoError(t, combined.AddCoinbaseNode())
+				} else {
+					require.NoError(t, combined.AddNode(node.Hash, node.Fee, node.SizeInBytes))
+				}
+			}
+		}
+		body, err := combined.Serialize()
+		require.NoError(t, err)
+		require.NoError(t, f.store.Set(context.Background(), combined.RootHash().CloneBytes(), fileformat.FileTypeSubtree, body))
+		alternate := f.withSubtrees(t, combined.RootHash())
+		count, _, err := f.stp.bindPreparedBlock(context.Background(), alternate, true)
+		require.NoError(t, err, "both subtree partitions bind to the same header")
+		require.Equal(t, uint64(8), count)
+
+		f.stp.PrepareBlock(f.block)
+		prepared := waitForkDone(t, f.stp, 1)[0]
+		require.NoError(t, prepared.err)
+
+		f.stp.preparedMu.Lock()
+		needsBinding := f.stp.replaceForkWithOtherListLocked(*alternate.Hash(), []chainhash.Hash{*combined.RootHash()}, true)
+		f.stp.preparedMu.Unlock()
+		require.False(t, needsBinding)
+
+		oldStats := reorgMemoryStats
+		reorgMemoryStats = func() (uint64, int64) { return 100, 484 } // three-quarter budget: 363 bytes
+		defer func() { reorgMemoryStats = oldStats }()
+		fits, _, err := f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.False(t, fits, "the discarded eight-hash set adds 264 bytes to the gate")
+	})
+
 	// a builder retired while its memory gate waits on another retired build must end with its
 	// cancellation, not wait on a done channel that may close only after its own
 	t.Run("retired at its gate, the builder ends with its cancellation", func(t *testing.T) {
