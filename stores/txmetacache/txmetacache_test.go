@@ -1450,6 +1450,47 @@ func Test_txMetaCache_GetMetaAtShadowCachesNoEntryWithoutAPosition(t *testing.T)
 	}
 }
 
+// The validator and block validation hold the UTXO store wrapped in the cache, so the stuck-flag
+// clear reaches the store through it, and a wrapped store without the clear is an error.
+func TestTxMetaCacheClearsStuckFlagsThroughTheStore(t *testing.T) {
+	ctx := context.Background()
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///stuck_flags")
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), utxoStoreURL)
+	require.NoError(t, err)
+
+	c, err := NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, utxoStore, Unallocated)
+	require.NoError(t, err)
+
+	stuckCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	tests.StuckLockedFlag(t, stuckCtx, c)
+
+	cacheClearer, ok := c.(utxo.StuckFlagClearer)
+	require.True(t, ok)
+
+	_, err = cacheClearer.ReadStuckFlags(ctx, chainhash.Hash{0xee})
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "the wrapped store's error is passed on")
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	c, err = NewTxMetaCache(ctx, settings.NewSettings(), ulogger.TestLogger{}, ns, Unallocated)
+	require.NoError(t, err)
+
+	clearer, ok := c.(utxo.StuckFlagClearer)
+	require.True(t, ok)
+
+	_, err = clearer.ReadStuckFlags(ctx, chainhash.Hash{})
+	require.ErrorContains(t, err, "cannot clear stuck flags")
+
+	_, _, err = clearer.ClearStuckFlags(ctx, chainhash.Hash{}, nil)
+	require.ErrorContains(t, err, "cannot clear stuck flags")
+}
+
 // laneInputModes are the lane migration steps and whether each refuses input without a position.
 var laneInputModes = []struct {
 	name      string
