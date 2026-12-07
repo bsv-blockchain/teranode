@@ -450,7 +450,7 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	blockContext := options.IgnoreFlags.IgnoreLocked || len(options.MinedBlockInfos) > 0
-	inTheWay := rollbackInTheWay{deadline: time.Now().Add(2 * rollbackBound(s))}
+	inTheWay := rollbackInTheWay{deadline: time.Now().Add(2 * rollbackBound(s)), txidSupplied: options.TxID != nil}
 
 	// A position taken here goes back to the source only on a terminal exit, once. The loop calls
 	// Create more than once with the same position, so it is never given back before a round that
@@ -729,6 +729,10 @@ type rollbackInTheWay struct {
 	// carried holds the spends of an earlier round that may still be in effect: the round ended
 	// with the record out of the way, and the call went around to spend and create again.
 	carried []*Spend
+	// txidSupplied says the caller named the txid (WithTXID). The transaction then may not hash to
+	// it, or hash at all, so the call finishes no rollback from it and leaves that to the sweep,
+	// which reads the transaction of the record.
+	txidSupplied bool
 }
 
 // besideRollback is what a spend-first call found, or did, at the record of a rollback.
@@ -812,7 +816,7 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 	expired := !time.Now().Before(r.deadline)
 
 	if createOnly {
-		if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 {
+		if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 && !r.txidSupplied {
 			// A rollback that its owner left open would otherwise wait for the pruner sweep, and the
 			// sweep waits for the chain to advance. A block that contains the transaction must not
 			// depend on that, so the call finishes the rollback when it can, as the create-first

@@ -1525,6 +1525,11 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 				&fakeSequentialStore{},
 				[]string{"create", "getmeta"},
 			},
+			// The seeder's call: the transaction is rebuilt from the UTXO set and cannot be hashed.
+			"the caller supplied the txid": {
+				&fakeSequentialStore{},
+				[]string{"create", "getmeta"},
+			},
 		} {
 			f := tc.store
 			f.createErr = errors.NewTxExistsError("rolling back")
@@ -1534,7 +1539,15 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 				f.existing.Attempt = nil
 			}
 
-			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, rolledBack, 100, false, inBlock...)
+			callTx, callOpts := rolledBack, inBlock
+
+			if name == "the caller supplied the txid" {
+				suppliedID := chainhash.HashH([]byte("supplied txid"))
+				callTx = &bt.Tx{Outputs: []*bt.Output{nil}}
+				callOpts = append(append([]CreateOption(nil), inBlock...), WithTXID(&suppliedID))
+			}
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, callTx, 100, false, callOpts...)
 			require.True(t, errors.IsRetryableError(err), "%s: a state that ends by itself is a retryable error: %v", name, err)
 			require.NotErrorIs(t, err, errors.ErrTxExists, "%s: a record that is rolling back is not a stored transaction", name)
 			require.Nil(t, spends, name)
