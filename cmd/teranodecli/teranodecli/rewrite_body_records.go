@@ -238,7 +238,7 @@ type rewriteProgress struct {
 	mu      sync.Mutex
 	out     io.Writer
 	order   []int
-	doneSet   map[int]bool
+	doneSet map[int]bool
 	next    int // index into order of the first partition not done
 	printed time.Time
 }
