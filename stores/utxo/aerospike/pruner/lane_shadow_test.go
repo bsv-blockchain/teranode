@@ -1581,6 +1581,10 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 
 				require.True(t, bytesEqualDigest(br.Key, stale), "the spender's master record")
 
+				read, isRead := records[0].(*aerospike.BatchRead)
+				require.True(t, isRead)
+				require.Contains(t, read.BinNames, fields.SlotMovesOwed.String(), "the record read carries the owed moves")
+
 				bins := aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(own))}
 				if tc.owed != nil {
 					bins[fields.SlotMovesOwed.String()] = tc.owed
