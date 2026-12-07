@@ -33,7 +33,8 @@ func (stp *SubtreeProcessor) announceDeferredReorgDrain() {
 // runDeferredReorgDrain drains the queue against the winning blocks' transactions, if the reorg that just
 // answered left a drain to run. A transaction a winning block mined can miss the drain (the double-spend
 // window holds its batch back, or the item bound ends the drain first) and reach an ordinary dequeue
-// later: the set the reorg kept filters it there, until its retention has passed.
+// later: the set the reorg kept filters it there, and remains until batches
+// already queued at commit have been checked even if its retention has passed.
 //
 // It does not clear the retired tx map half, as runDeferredBlockDrain does: the fast path never swapped maps.
 func (stp *SubtreeProcessor) runDeferredReorgDrain(ctx context.Context) {
