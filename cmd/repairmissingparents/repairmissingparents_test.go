@@ -1196,6 +1196,32 @@ func localChildStore(f *fixture) *utxo.MockUtxostore {
 	return holdSpenders(store, f)
 }
 
+// A --txids run looks up only the named parents. An unrelated unmined transaction
+// whose parent the store has no expectation for must not cause a lookup.
+func TestTxidsRunDoesNotLookUpUnrelatedParents(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	unrelated := bt.NewTx()
+	require.NoError(t, unrelated.From(chainhash.HashH([]byte("unrelated-parent")).String(), 0, "51", 5000))
+	require.NoError(t, unrelated.PayToAddress(payAddress, 4000))
+
+	store := baseStore(f.unminedChild, unrelated)
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+	holdSpenders(store, f)
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}, DryRun: true})
+
+	report, err := r.Run(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 2, report.Scanned)
+	require.Len(t, report.Results, 1)
+	require.Equal(t, OutcomePlanned, report.Results[0].Outcome, report.Results[0].Detail)
+	require.Len(t, r.localSpends, 1)
+	require.Contains(t, r.localSpends, parentHash)
+	store.AssertNotCalled(t, "Get", mock.Anything, hashPtr(*unrelated.Inputs[0].PreviousTxIDChainHash()), mock.Anything)
+}
+
 // The peer never saw the local child, so it reports the output unspent. Rebuilding it
 // unspent would drop the child's spend and let any other spend of it through. This
 // must hold for a --txids run too, not only for --scan.

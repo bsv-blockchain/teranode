@@ -111,7 +111,7 @@ type Result struct {
 
 // Report is the outcome of a run.
 type Report struct {
-	// Scanned is the number of unmined transactions walked when Options.Scan is set.
+	// Scanned is the number of unmined transactions walked to find their parents.
 	Scanned int
 	Results []Result
 }
@@ -348,9 +348,25 @@ func (r *Repairer) planAll(ctx context.Context) ([]*plan, int, error) {
 	}
 
 	// The unmined set is always walked: without it a --txids run cannot see the local
-	// children whose spends the rebuilt record must keep. Absent parents are queued
-	// only with --scan.
-	missing, scanned, err := r.scanUnmined(ctx)
+	// children whose spends the rebuilt record must keep. A --scan run looks up every
+	// parent and queues the absent ones. A --txids run looks up only the named
+	// parents, and walks again for each further parent that planning queues.
+	r.localSpends = make(map[chainhash.Hash]map[uint32][]chainhash.Hash)
+
+	var only map[chainhash.Hash]struct{}
+
+	walked := make(map[chainhash.Hash]struct{}, len(r.opts.TxIDs))
+
+	if !r.opts.Scan {
+		only = make(map[chainhash.Hash]struct{}, len(r.opts.TxIDs))
+
+		for _, h := range r.opts.TxIDs {
+			only[h] = struct{}{}
+			walked[h] = struct{}{}
+		}
+	}
+
+	missing, scanned, err := r.scanUnmined(ctx, only)
 	if err != nil {
 		return nil, scanned, err
 	}
@@ -370,8 +386,21 @@ func (r *Repairer) planAll(ctx context.Context) ([]*plan, int, error) {
 		p, more := r.planOne(ctx, parent)
 		plans = append(plans, p)
 
+		fresh := make(map[chainhash.Hash]struct{})
+
 		for _, h := range more {
 			enqueue(h)
+
+			if _, done := walked[h]; !done && !r.opts.Scan {
+				walked[h] = struct{}{}
+				fresh[h] = struct{}{}
+			}
+		}
+
+		if len(fresh) > 0 {
+			if _, _, err := r.scanUnmined(ctx, fresh); err != nil {
+				return nil, scanned, err
+			}
 		}
 	}
 
@@ -404,7 +433,10 @@ func (r *Repairer) gate(ctx context.Context) error {
 
 // scanUnmined returns the parents of unmined transactions that are absent from the
 // store, and records in r.localSpends which outputs of each one the children spend.
-func (r *Repairer) scanUnmined(ctx context.Context) ([]chainhash.Hash, int, error) {
+// When only is not nil, the walk looks up and records only the parents it names, so a
+// run for a few parents does not pay a lookup for every parent of every unmined
+// transaction.
+func (r *Repairer) scanUnmined(ctx context.Context, only map[chainhash.Hash]struct{}) ([]chainhash.Hash, int, error) {
 	iter, err := r.store.GetUnminedTxIterator()
 	if err != nil {
 		return nil, 0, errors.NewStorageError("failed to get unmined tx iterator", err)
@@ -414,7 +446,6 @@ func (r *Repairer) scanUnmined(ctx context.Context) ([]chainhash.Hash, int, erro
 	checked := make(map[chainhash.Hash]bool)
 	missing := make([]chainhash.Hash, 0)
 	scanned := 0
-	r.localSpends = make(map[chainhash.Hash]map[uint32][]chainhash.Hash)
 
 	for {
 		batch, err := iter.Next(ctx)
@@ -434,6 +465,12 @@ func (r *Repairer) scanUnmined(ctx context.Context) ([]chainhash.Hash, int, erro
 			scanned++
 
 			for i, parent := range tx.TxInpoints.ParentTxHashes {
+				if only != nil {
+					if _, wanted := only[parent]; !wanted {
+						continue
+					}
+				}
+
 				present, seen := checked[parent]
 
 				if !seen {
