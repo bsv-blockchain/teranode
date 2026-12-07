@@ -294,8 +294,8 @@ func TestHighestHeldOpensGapsOnlyWithinTheBackstop(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		parked   map[int32]int64 // height to wire size, 0 for unknown
-		arriving map[int32]int64 // height to declared size
+		parked   map[int32]int64   // height to wire size, 0 for unknown
+		arriving map[int32][]int64 // height to the declared size of each copy arriving
 		backstop int64
 		asked    []int32
 		want     []int32
@@ -304,36 +304,32 @@ func TestHighestHeldOpensGapsOnlyWithinTheBackstop(t *testing.T) {
 		{"under the backstop every gap below the highest held block is asked", map[int32]int64{11: gb, 12: gb, 13: gb, 20: gb}, nil, 10 * gb, []int32{14, 15, 16}, []int32{14, 15, 16}},
 		{"the lowest wanted block is asked when the first held block alone passes the backstop", map[int32]int64{12: 3 * gb}, nil, 2 * gb, []int32{11, 13}, []int32{11}},
 		{"the lowest wanted block is asked when an orphan outside the window passes the backstop", map[int32]int64{900: 3 * gb}, nil, 2 * gb, []int32{11, 12}, []int32{11}},
-		{"a block still arriving within the backstop opens the gaps below it", map[int32]int64{900: 3 * gb}, map[int32]int64{16: gb}, 2 * gb, []int32{13, 15, 17}, []int32{13, 15}},
+		{"two arriving copies count toward the backstop", map[int32]int64{11: gb, 12: gb, 13: gb}, map[int32][]int64{20: {gb, gb}}, 4 * gb, []int32{14, 15, 16}, nil},
+		{"a block still arriving within the backstop opens the gaps below it", map[int32]int64{900: 3 * gb}, map[int32][]int64{16: {gb}}, 2 * gb, []int32{13, 15, 17}, []int32{13, 15}},
 		{"a parked block of unknown size counts at the largest recent block", map[int32]int64{11: 0, 12: 0, 13: 0, 20: 0}, nil, 5 * gb / 2, []int32{14, 15, 16}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sm := schedulerManager(t)
 			sm.blockPark = newIndexOnlyPark()
+			sm.streams = newStreamRegistry()
 			fast := measuredPeer(t, sm, 1, 16, 50*mb)
 
-			var held int64
 			for height, size := range tc.parked {
 				hash := wantedAt(height).hash
 				sm.blockPark.entries[hash] = &parkedBlock{hash: hash, height: height, wireSize: size}
-				if size == 0 {
-					size = gb // what highestHeld is given for a block of unknown size
+			}
+
+			copies := uint8(1)
+			for height, sizes := range tc.arriving {
+				for _, size := range sizes {
+					copies++
+					peer, _ := schedulerPeer(t, sm, copies, 5000)
+					sm.streams.start(wantedAt(height).hash, height, peer, size, time.Now())
 				}
-
-				held += size
-			}
-
-			if sm.streams == nil {
-				sm.streams = newStreamRegistry()
-			}
-
-			for height, size := range tc.arriving {
-				sm.streams.start(wantedAt(height).hash, height, fast.peer, size, time.Now())
-				held += size
 			}
 
 			a := deadlineAssigner([]*assignerPeer{fast}, nil)
-			a.held = held
+			a.held = sm.bytesAhead(gb)
 			a.backstop = tc.backstop
 
 			asked := make([]wantedBlock, 0, len(tc.asked))

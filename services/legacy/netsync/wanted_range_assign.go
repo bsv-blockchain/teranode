@@ -648,15 +648,13 @@ func (sm *SyncManager) highestHeld(wanted []wantedBlock, backstop, unknown int64
 		// Parked or arriving only. A block only asked for holds no bytes, and on 2026-10-08 a
 		// request for the top block of the window made each block below it a gap for an hour, so
 		// the backstop never applied.
-		size, parked := sm.blockPark.heldBytes(block.hash, unknown)
-		if !parked {
-			var arriving bool
-			if size, arriving = sm.streams.arrivingSize(block.hash); !arriving {
-				continue
-			}
+		parkedSize, parked := sm.blockPark.heldBytes(block.hash, unknown)
+		arrivingSize, arriving := sm.streams.arrivingSize(block.hash)
+		if !parked && !arriving {
+			continue
 		}
 
-		held += size
+		held += parkedSize + arrivingSize
 		if held > backstop {
 			full = true
 		}
