@@ -198,12 +198,6 @@ func bodyRewriteSkip(bins aerospike.BinMap, limits BodyRewriteLimits) (bool, Bod
 		return false, "", err
 	}
 
-	// The two lists are written together, one entry per block, so lists of different lengths are
-	// malformed. A record with no block IDs is judged off the best chain below.
-	if len(blockIDs) > 0 && len(blockIDs) != len(heights) {
-		return false, "", errors.NewProcessingError("the record has %d block heights and %d block IDs", len(heights), len(blockIDs))
-	}
-
 	for _, blockID := range blockIDs {
 		if _, ok := limits.OnChain[blockID]; ok {
 			return false, "", nil

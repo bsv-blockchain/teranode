@@ -107,9 +107,9 @@ func TestPlanBodyRewrite(t *testing.T) {
 		{"malformed block heights", func(b aerospike.BinMap) { b[fields.BlockHeights.String()] = "500" }, nil, "", true},
 		{"malformed block IDs", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = []interface{}{"x"} }, nil, "", true},
 		{"a block IDs bin that is not a list", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = "10500" }, nil, "", true},
-		{"block heights and block IDs of different lengths", func(b aerospike.BinMap) {
-			b[fields.BlockIDs.String()] = []interface{}{10_500, 99}
-		}, nil, "", true},
+		{"a block ID removed with its height left, as RemoveBlockIDs leaves it", func(b aerospike.BinMap) {
+			b[fields.BlockHeights.String()] = []interface{}{500, 500}
+		}, []bool{true, false, true}, "", false},
 		{"one block above the checkpoint", func(b aerospike.BinMap) {
 			b[fields.BlockHeights.String()] = []interface{}{500, bodyTestCheckpoint + 1}
 		}, nil, BodyRewriteAboveCheckpoint, false},
@@ -337,10 +337,16 @@ func TestRewriteBodyRecords(t *testing.T) {
 	offChain := create(500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 500, OnLongestChain: true}), utxo.WithCheckpointProven())
 	conflicting := create(500, minedAt(500), utxo.WithConflicting(true))
 
+	// RemoveBlockIDs takes a block ID out and leaves its height, so the lists differ in length.
+	trimmed := create(500, minedAt(500))
+	_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{trimmed.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 500, OnLongestChain: true})
+	require.NoError(t, err)
+	require.NoError(t, store.RemoveBlockIDs(ctx, []utxo.BlockIDsRemoval{{TxHash: trimmed.TxIDChainHash(), BlockIDs: []uint32{99}}}))
+
 	seen := map[int]bool{}
 	var partitions []int
 
-	for _, tx := range []*bt.Tx{old, recent, above, conflicting, offChain} {
+	for _, tx := range []*bt.Tx{old, recent, above, conflicting, offChain, trimmed} {
 		if p := partitionOf(t, store, tx.TxIDChainHash()); !seen[p] {
 			seen[p] = true
 			partitions = append(partitions, p)
@@ -393,6 +399,11 @@ func TestRewriteBodyRecords(t *testing.T) {
 	require.Nil(t, oldBins[fields.Inputs.String()])
 	require.Equal(t, true, oldBins[binBodySkipped])
 	require.Equal(t, []interface{}{old.Outputs[0].Bytes(), nil, old.Outputs[2].Bytes()}, oldBins[fields.Outputs.String()], "the spent output is kept")
+
+	trimmedBins := rawBins(t, store, trimmed.TxIDChainHash())
+	require.Len(t, trimmedBins[fields.BlockHeights.String()], 2)
+	require.Len(t, trimmedBins[fields.BlockIDs.String()], 1)
+	require.Nil(t, trimmedBins[fields.Inputs.String()], "a record with one block ID removed is rewritten")
 
 	recentBins := rawBins(t, store, recent.TxIDChainHash())
 	require.Nil(t, recentBins[fields.Inputs.String()])

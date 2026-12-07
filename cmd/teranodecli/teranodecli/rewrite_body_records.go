@@ -36,9 +36,9 @@ records already marked for deletion, and records none of whose block IDs is on t
 utxo hash the record holds for it, and a record that fails is left alone and counted as an error.
 Each record is one write that fails if the record changed since it was read, so the run can be
 stopped at any point and run again: rewritten records are not read a second time. Each write
-sets the record's last-update time to the run's time, so after the next restart block assembly's
-lane-migration shadow read, which picks records by last-update time, reads every rewritten record
-until the run falls out of its window; that read only measures, so it costs time, not correctness.
+sets the record's last-update time to the run's time, so a lane-migration shadow read that block
+assembly completes on a later restart includes the rewritten records while those times are inside
+its window. That read can be skipped or interrupted, and it costs time, not correctness.
 
 The run writes new copies before Aerospike's defrag frees the old ones, so it watches the
 namespace's data_avail_pct. It refuses to start below --start-avail-pct. Below --min-avail-pct it
