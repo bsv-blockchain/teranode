@@ -98,6 +98,51 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
 }
 
+// onceScriptBytes is the script length from which oncePerIndex answers an index once. Below it
+// each input keeps its own copy, under 200 bytes with the output and slice header around it, and
+// P2PKH, P2SH and P2PK scripts are all shorter, so a consolidation spending thousands builds no map.
+const onceScriptBytes = 128
+
+// oncePerIndex returns a lookup that answers an index whose script output copies, and is at least
+// onceScriptBytes, once, handing every later lookup of it the same output. Without it many inputs
+// claiming one output each held their own copy: about 100,000 sendrawtransaction inputs on one
+// script just under sharedScriptBytes held 6 to 8 GiB.
+func (e *externalOutputs) oncePerIndex() func(vout uint32) *bt.Output {
+	var answered map[uint32]*bt.Output
+
+	return func(vout uint32) *bt.Output {
+		if !e.copiesScript(vout) {
+			return e.output(vout)
+		}
+
+		if out, ok := answered[vout]; ok {
+			return out
+		}
+
+		out := e.output(vout)
+
+		if answered == nil {
+			answered = make(map[uint32]*bt.Output)
+		}
+
+		answered[vout] = out
+
+		return out
+	}
+}
+
+// copiesScript reports whether output copies vout's script out of the slab and the script is at
+// least onceScriptBytes.
+func (e *externalOutputs) copiesScript(vout uint32) bool {
+	if e == nil || e.decoded != nil || uint64(vout) >= uint64(len(e.slots)) {
+		return false
+	}
+
+	length := e.slots[vout].length
+
+	return length != absentOutput && length >= onceScriptBytes && length < sharedScriptBytes
+}
+
 // Sizes heldBytes counts: one table entry and a map entry for a large script.
 const (
 	externalOutputSlotBytes  = 24

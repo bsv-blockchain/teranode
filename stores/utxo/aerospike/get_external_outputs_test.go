@@ -1,6 +1,7 @@
 package aerospike
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"runtime"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
@@ -284,7 +286,7 @@ func TestGetExternalTransaction_FallsBackOnlyOnNotFound(t *testing.T) {
 // newExternalBatchStore is newExternalOutputsStore with what sendOutpointBatch touches: an
 // Aerospike stand-in that answers every parent record as external and mined at
 // postGenesisHeight, and the outpoint batcher, batchSize outpoints per batch.
-func newExternalBatchStore(t *testing.T, batchSize int) *Store {
+func newExternalBatchStore(t testing.TB, batchSize int) *Store {
 	t.Helper()
 
 	InitPrometheusMetrics()
@@ -522,4 +524,166 @@ func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
 		require.True(t, errors.Is(err, errors.ErrTxInvalid))
 		require.Nil(t, items)
 	})
+}
+
+// scriptParent is a parent whose outputs have the given scripts, the first output's value 1000
+// and each later one 1 more.
+func scriptParent(t testing.TB, scripts ...[]byte) *bt.Tx {
+	t.Helper()
+
+	parent := fanOutParent(t, 0)
+
+	for i, script := range scripts {
+		s := bscript.Script(script)
+		parent.AddOutput(&bt.Output{Satoshis: uint64(1000 + i), LockingScript: &s})
+	}
+
+	return parent
+}
+
+// spendingInputs is count inputs, each spending output vout of parent.
+func spendingInputs(parent *bt.Tx, vout uint32, count int) []*bt.Input {
+	inputs := make([]*bt.Input, count)
+
+	for i := range inputs {
+		inputs[i] = &bt.Input{PreviousTxOutIndex: vout}
+		_ = inputs[i].PreviousTxIDAdd(parent.TxIDChainHash())
+	}
+
+	return inputs
+}
+
+// almostShared is a script one byte short of sharedScriptBytes, so every lookup copies it.
+func almostShared(fill byte) []byte {
+	return bytes.Repeat([]byte{fill}, sharedScriptBytes-1)
+}
+
+// TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint pins the sendrawtransaction case: inputs
+// spending one external output each copied its script out of the parent, so about 100,000 of them
+// on a script just under sharedScriptBytes held 6 to 8 GiB during the maxrawtxfee check.
+func TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint(t *testing.T) {
+	ctx := context.Background()
+	s := newExternalBatchStore(t, 16)
+
+	// Output 1 is exactly onceScriptBytes; output 3 is shorter, so each input gets its own copy.
+	parentA := scriptParent(t, almostShared(0xa0), bytes.Repeat([]byte{0xa1}, onceScriptBytes), almostShared(0xa2), []byte{0x51})
+	parentB := scriptParent(t, almostShared(0xb0))
+
+	for _, parent := range []*bt.Tx{parentA, parentB} {
+		require.NoError(t, s.externalStore.Set(ctx, parent.TxIDChainHash()[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+	}
+
+	// Inputs on one outpoint are interleaved with inputs on another outpoint of the same parent and
+	// on another parent, and a second transaction spends the first outpoint too.
+	tx := bt.NewTx()
+	for range 50 {
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 0, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 1, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 2, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentB, 0, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 3, 1)...)
+	}
+
+	other := bt.NewTx()
+	other.Inputs = spendingInputs(parentA, 0, 3)
+
+	// Both transactions' items in one batch, as the batcher groups them when they arrive together.
+	var batch []*batchOutpoint
+
+	for _, spender := range []*bt.Tx{tx, other} {
+		items, err := decorateItems(spender)
+		require.NoError(t, err)
+
+		batch = append(batch, items...)
+	}
+
+	group := completion.NewGroup(int32(len(batch)))
+	for _, item := range batch {
+		item.group = group
+	}
+
+	s.sendOutpointBatch(batch)
+	requireGroupCompleted(t, group, 5*time.Second)
+
+	for _, item := range batch {
+		require.NoError(t, item.result)
+	}
+
+	parents := map[chainhash.Hash]*bt.Tx{*parentA.TxIDChainHash(): parentA, *parentB.TxIDChainHash(): parentB}
+	firstCopy := map[utxo.Outpoint]*byte{}
+
+	for _, input := range append(tx.Inputs, other.Inputs...) {
+		outpoint := utxo.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}
+		want := parents[outpoint.TxID].Outputs[outpoint.Vout]
+
+		require.NotNil(t, input.PreviousTxScript, "%v not decorated", outpoint)
+		require.Equal(t, want.Satoshis, input.PreviousTxSatoshis, "%v", outpoint)
+		require.Equal(t, []byte(*want.LockingScript), []byte(*input.PreviousTxScript), "%v", outpoint)
+
+		script := *input.PreviousTxScript
+		if len(script) < onceScriptBytes {
+			continue
+		}
+
+		if first, seen := firstCopy[outpoint]; seen {
+			require.Same(t, first, &script[0], "%v: every input on one outpoint shares one copy", outpoint)
+		} else {
+			firstCopy[outpoint] = &script[0]
+		}
+	}
+
+	require.Len(t, firstCopy, 4, "every outpoint with a script of onceScriptBytes or more was checked")
+}
+
+// BenchmarkPreviousOutputsDecorate_InputsOnOneOutpoint decorates one transaction whose inputs all
+// spend one external output with a script just under sharedScriptBytes, and, for what answering
+// each index once costs when no index repeats, a consolidation of a 20,000-output parent. B/op is
+// what one decoration allocates.
+func BenchmarkPreviousOutputsDecorate_InputsOnOneOutpoint(b *testing.B) {
+	ctx := context.Background()
+
+	onOneOutpoint := func(inputs int) func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+		return func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+			parent := scriptParent(b, almostShared(0xa0))
+
+			return parent, func() []*bt.Input { return spendingInputs(parent, 0, inputs) }
+		}
+	}
+
+	cases := []struct {
+		name  string
+		setup func(b *testing.B) (*bt.Tx, func() []*bt.Input)
+	}{
+		{"one outpoint, inputs=1", onOneOutpoint(1)},
+		{"one outpoint, inputs=100", onOneOutpoint(100)},
+		{"one outpoint, inputs=10000", onOneOutpoint(10000)},
+		{"consolidation of 20000 distinct outputs", func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+			parent := fanOutParent(b, 20000)
+
+			return parent, func() []*bt.Input { return consolidation(parent).Inputs }
+		}},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			s := newExternalBatchStore(b, 16)
+			parent, inputs := tc.setup(b)
+			require.NoError(b, s.externalStore.Set(ctx, parent.TxIDChainHash()[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			tx := bt.NewTx()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+				tx.Inputs = inputs()
+				b.StartTimer()
+
+				if err := s.PreviousOutputsDecorate(ctx, tx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
