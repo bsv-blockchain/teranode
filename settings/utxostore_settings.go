@@ -95,8 +95,9 @@ type UtxoStoreSettings struct {
 	laneConversionFinished bool
 }
 
-// Defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout, which the UTXO stores
-// also use for a value of zero or less.
+// Defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout. The Aerospike and SQL
+// UTXO stores also use them for a value of zero or less, for a batched spend's wait and for the
+// rollback of a failed spend's partial spends.
 const (
 	DefaultSpendWaitTimeout     = 30 * time.Second
 	DefaultSpendRollbackTimeout = 120 * time.Second

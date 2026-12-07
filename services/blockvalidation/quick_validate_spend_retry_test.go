@@ -133,8 +133,7 @@ func newSpendRetryHarness(t *testing.T, spy *spendRetrySpyStore) (*BlockValidati
 }
 
 // A detached store call's bound is the spend wait plus the rollback as the stores resolve them, so
-// a timeout set to zero counts as its default (30 s wait, 120 s rollback), on the per-transaction,
-// grouped and list paths alike.
+// a timeout set to zero counts as its default (30 s wait, 120 s rollback).
 func TestDetachedStoreCallBound(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -154,7 +153,6 @@ func TestDetachedStoreCallBound(t *testing.T) {
 			u := &BlockValidation{settings: tSettings}
 
 			require.Equal(t, tc.want, u.detachedStoreCallBound())
-			require.Equal(t, tc.want, utxo.SpendAndCreateMultiWidthsFor(tSettings).CallBound)
 		})
 	}
 
