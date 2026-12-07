@@ -139,7 +139,7 @@ service BlockchainAPI {
   // GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
-  // GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose range ends above a position, from every block, by block and first position: the rows a reader loads with a lane floor.
+  // GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose range ends above a position, from every stored block at a height or below, by block and first position: the rows a reader loads with a lane floor.
   rpc GetLaneMapRowsEndingAbove(GetLaneMapRowsEndingAboveRequest) returns (stream GetLaneMapRowsEndingAboveResponse) {}
 
   // InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
@@ -331,10 +331,11 @@ message GetLaneMapRowsResponse {
   repeated LaneMapRow rows = 1;
 }
 
-// GetLaneMapRowsEndingAboveRequest names a lane and a position.
+// GetLaneMapRowsEndingAboveRequest names a lane, a position and a block height.
 message GetLaneMapRowsEndingAboveRequest {
-  uint32 lane = 1;   // Lane number, 0 to 255
-  uint64 above = 2;  // Rows whose last position is above this one, at most 2^56-1
+  uint32 lane = 1;        // Lane number, 0 to 255
+  uint64 above = 2;       // Rows whose last position is above this one, at most 2^56, the largest floor
+  uint32 max_height = 3;  // Rows of blocks at this height or below
 }
 
 // LaneBlockMapRow is a lane map row with the ID of its block.

@@ -566,11 +566,12 @@ func (x *GetLaneMapRowsResponse) GetRows() []*LaneMapRow {
 	return nil
 }
 
-// GetLaneMapRowsEndingAboveRequest names a lane and a position.
+// GetLaneMapRowsEndingAboveRequest names a lane, a position and a block height.
 type GetLaneMapRowsEndingAboveRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`   // Lane number, 0 to 255
-	Above         uint64                 `protobuf:"varint,2,opt,name=above,proto3" json:"above,omitempty"` // Rows whose last position is above this one, at most 2^56-1
+	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`                            // Lane number, 0 to 255
+	Above         uint64                 `protobuf:"varint,2,opt,name=above,proto3" json:"above,omitempty"`                          // Rows whose last position is above this one, at most 2^56, the largest floor
+	MaxHeight     uint32                 `protobuf:"varint,3,opt,name=max_height,json=maxHeight,proto3" json:"max_height,omitempty"` // Rows of blocks at this height or below
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -615,6 +616,13 @@ func (x *GetLaneMapRowsEndingAboveRequest) GetLane() uint32 {
 func (x *GetLaneMapRowsEndingAboveRequest) GetAbove() uint64 {
 	if x != nil {
 		return x.Above
+	}
+	return 0
+}
+
+func (x *GetLaneMapRowsEndingAboveRequest) GetMaxHeight() uint32 {
+	if x != nil {
+		return x.MaxHeight
 	}
 	return 0
 }
@@ -8844,10 +8852,12 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x15GetLaneMapRowsRequest\x12\x19\n" +
 	"\bblock_id\x18\x01 \x01(\rR\ablockId\"H\n" +
 	"\x16GetLaneMapRowsResponse\x12.\n" +
-	"\x04rows\x18\x01 \x03(\v2\x1a.blockchain_api.LaneMapRowR\x04rows\"L\n" +
+	"\x04rows\x18\x01 \x03(\v2\x1a.blockchain_api.LaneMapRowR\x04rows\"k\n" +
 	" GetLaneMapRowsEndingAboveRequest\x12\x12\n" +
 	"\x04lane\x18\x01 \x01(\rR\x04lane\x12\x14\n" +
-	"\x05above\x18\x02 \x01(\x04R\x05above\"Z\n" +
+	"\x05above\x18\x02 \x01(\x04R\x05above\x12\x1d\n" +
+	"\n" +
+	"max_height\x18\x03 \x01(\rR\tmaxHeight\"Z\n" +
 	"\x0fLaneBlockMapRow\x12\x19\n" +
 	"\bblock_id\x18\x01 \x01(\rR\ablockId\x12,\n" +
 	"\x03row\x18\x02 \x01(\v2\x1a.blockchain_api.LaneMapRowR\x03row\"X\n" +
