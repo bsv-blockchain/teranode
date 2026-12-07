@@ -346,6 +346,75 @@ func TestForkLostDelta_LetGoWithTheSlot(t *testing.T) {
 	require.Error(t, stale.lost.ctx.Err())
 }
 
+// A probe past its memory gate can hold what it allocated until a GC, after it was cancelled. A take
+// or a let-go before it finishes charges its gate's bound: the reorg's gate and the fork gates see it.
+func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		charged func(f *forkFixture) uint64
+	}{
+		{"taken by the reorg", func(f *forkFixture) uint64 {
+			taken, _ := f.stp.takePreparedFork([]*model.Block{f.block})
+			return taken.keptLostBytes()
+		}},
+		{"let go with the slot", func(f *forkFixture) uint64 {
+			f.stp.releaseForkPrepared()
+			f.stp.preparedMu.Lock()
+			defer f.stp.preparedMu.Unlock()
+
+			return f.stp.retiredFork[0].lostBytes
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkFixture(t)
+			lost := f.child(t, model.GenesisBlockHeader.Hash())
+
+			// the probe reads the tip's block after the build: every store read from then on is held
+			var heldFrom atomic.Int32
+
+			heldFrom.Store(-1)
+
+			client := &blockchain.Mock{}
+			client.On("GetBlock", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+				heldFrom.Store(f.gated.reads.Load())
+				f.gated.hold()
+			}).Return(lost, nil)
+			f.stp.blockchainClient = client
+
+			defer f.gated.release()
+
+			f.stp.PrepareBlock(f.block)
+			competitor := waitForkDone(t, f.stp, 1)[0]
+			require.Eventually(t, func() bool { h := heldFrom.Load(); return h >= 0 && f.gated.reads.Load() > h }, 10*time.Second, 5*time.Millisecond)
+
+			bound := 3*lost.TransactionCount*forkLostNodeBytes + 4*competitor.txCount*32
+			require.Equal(t, bound, tc.charged(f))
+
+			f.gated.release()
+			waitLostDelta(t, competitor.lost)
+		})
+	}
+
+	t.Run("let go before its gate, it stops there", func(t *testing.T) {
+		f := newForkFixture(t)
+		lost := f.child(t, model.GenesisBlockHeader.Hash())
+
+		gate := make(chan struct{})
+		client := &blockchain.Mock{}
+		client.On("GetBlock", mock.Anything, mock.Anything).Run(func(mock.Arguments) { <-gate }).Return(lost, nil)
+		f.stp.blockchainClient = client
+
+		f.stp.PrepareBlock(f.block)
+		competitor := waitForkDone(t, f.stp, 1)[0]
+		f.stp.releaseForkPrepared()
+
+		close(gate)
+		waitLostDelta(t, competitor.lost)
+		require.ErrorContains(t, competitor.lost.err, "let go before its memory gate")
+		require.Zero(t, competitor.lost.gateBytes.Load())
+	})
+}
+
 // The gate charges append capacity, both copies of D2 and the competitor's set while the probe
 // runs, not only the exact-sized D1 copies or the kept result. The gate's rounding leaves 4 to 6
 // bytes of slack, so the boundary rows sit 7 bytes under and exactly at the full charge.

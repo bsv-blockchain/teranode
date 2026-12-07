@@ -38,9 +38,12 @@ type forkLostDelta struct {
 	ctx    context.Context
 	// refs is the entries holding it: it is cancelled when the last lets go
 	refs *atomic.Int32
-	// charged is set when the result is charged to the memory gate with the last entry that held it.
+	// charged is set when the probe is charged to the memory gate with the last entry that held it.
 	// preparedMu guards it.
 	charged bool
+	// gateBytes is the bound of what the probe allocates, set before its memory gate under preparedMu
+	// and cleared if the gate refuses: a probe let go before it finishes is charged this until a GC.
+	gateBytes atomic.Uint64
 
 	// done is closed when the fields below are set
 	done chan struct{}
@@ -138,7 +141,25 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
 	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
 	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
-	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil, nil)
+	alloc := 3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32
+
+	// Under the lock that lets the probe go: a let-go either charges this bound or stops the probe here.
+	stp.preparedMu.Lock()
+	letGo := l.charged
+	if !letGo {
+		l.gateBytes.Store(alloc)
+	}
+	stp.preparedMu.Unlock()
+
+	if letGo {
+		return errors.NewProcessingError("the probe was let go before its memory gate")
+	}
+
+	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+alloc, nil, nil)
+	if err != nil || !fits {
+		l.gateBytes.Store(0)
+	}
+
 	if err != nil {
 		return err
 	}
@@ -290,10 +311,15 @@ func deriveForkDelta(pre *reorgDelta, mask []atomic.Uint64, union *SortedHashSet
 	return delta
 }
 
-// keptLostBytes is what e keeps of the lost block's probe: its delta at capacity and the first-winner mask.
+// keptLostBytes is what e keeps of the lost block's probe: its delta at capacity and the first-winner mask,
+// or the bound of its gate while it is still running, as it can hold that until a GC once cancelled.
 func (e *forkPrepared) keptLostBytes() uint64 {
-	if e == nil || !e.lost.ready() {
+	if e == nil || e.lost == nil {
 		return 0
+	}
+
+	if !e.lost.ready() {
+		return e.lost.gateBytes.Load()
 	}
 
 	return uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
