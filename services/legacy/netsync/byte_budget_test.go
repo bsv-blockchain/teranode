@@ -58,6 +58,22 @@ func requested(recs ...*getDataRecorder) int {
 	return n
 }
 
+// requireOnlyTheChainsNextBlock asserts that over the backstop the pass asks for the block the
+// chain waits on, the first header after the anchor, and nothing further ahead.
+func requireOnlyTheChainsNextBlock(t *testing.T, next chainhash.Hash, recs ...*getDataRecorder) {
+	t.Helper()
+
+	require.True(t, WaitUntil(func() bool { return requested(recs...) == 1 }, 5*time.Second), "the block the chain waits on is asked for")
+	require.False(t, WaitUntil(func() bool { return requested(recs...) > 1 }, 300*time.Millisecond), "nothing further ahead is")
+
+	var got []chainhash.Hash
+	for _, rec := range recs {
+		got = append(got, rec.all()...)
+	}
+
+	require.Equal(t, []chainhash.Hash{next}, got)
+}
+
 // Every peer is kept at two requests while the bytes really held ahead of the chain, parked and
 // arriving, are under 100 GiB. The budget is a backstop for the disk, not a pacing rule.
 func TestEveryPeerHoldsTwoRequestsUnderTheBackstop(t *testing.T) {
@@ -81,12 +97,12 @@ func TestEveryPeerHoldsTwoRequestsUnderTheBackstop(t *testing.T) {
 	require.Equal(t, 2, bRec.count())
 }
 
-// At 100 GiB really held ahead of the chain, nothing further ahead is asked for.
+// At 100 GiB really held ahead of the chain, only the block the chain waits on is asked for.
 func TestTheBackstopStopsRequestsAtOneHundredGiBHeld(t *testing.T) {
 	var nonce uint32
 
 	anchor := chainhash.Hash{0xe1}
-	msg, _ := linkedHeaders(anchor, 10, &nonce)
+	msg, hashes := linkedHeaders(anchor, 10, &nonce)
 
 	sm, a, aRec, _, bRec := budgetManager(t)
 	recentBlocks(sm, 1<<30)
@@ -96,13 +112,14 @@ func TestTheBackstopStopsRequestsAtOneHundredGiBHeld(t *testing.T) {
 	seedFetchHeaders(t, sm, a, anchor, msg)
 	sm.fetchHeaderBlocks()
 
-	require.False(t, WaitUntil(func() bool { return requested(aRec, bRec) > 0 }, 300*time.Millisecond))
+	requireOnlyTheChainsNextBlock(t, hashes[0], aRec, bRec)
 }
 
 // A block only asked for is not held. On 2026-10-08 a new peer got the top block of the window,
 // which then counted as held for an hour, so each block below it counted as a gap and the
 // backstop never applied: the node could fetch the full window, far more than 100 GiB at 4 GB
-// blocks. Over the backstop, a request at the top of the window lets no block below it be asked.
+// blocks. Over the backstop, a request at the top of the window lets no block below it be asked
+// but the one the chain waits on.
 func TestARequestAtTheTopOfTheWindowDoesNotTurnOffTheBackstop(t *testing.T) {
 	var nonce uint32
 
@@ -121,7 +138,7 @@ func TestARequestAtTheTopOfTheWindowDoesNotTurnOffTheBackstop(t *testing.T) {
 
 	sm.fetchHeaderBlocks()
 
-	require.False(t, WaitUntil(func() bool { return requested(aRec, bRec) > 0 }, 300*time.Millisecond), "over the backstop with nothing parked, no block is asked for")
+	requireOnlyTheChainsNextBlock(t, hashes[0], aRec, bRec)
 }
 
 // A block asked for but not yet arriving holds no bytes, so it does not count, however large the
@@ -155,7 +172,7 @@ func TestAParkedBlockCountsAtItsWireSize(t *testing.T) {
 	var nonce uint32
 
 	anchor := chainhash.Hash{0xe3}
-	msg, _ := linkedHeaders(anchor, 10, &nonce)
+	msg, hashes := linkedHeaders(anchor, 10, &nonce)
 
 	sm, a, aRec, _, bRec := budgetManager(t)
 	recentBlocks(sm, 1<<30)
@@ -166,8 +183,8 @@ func TestAParkedBlockCountsAtItsWireSize(t *testing.T) {
 	seedFetchHeaders(t, sm, a, anchor, msg)
 	sm.fetchHeaderBlocks()
 
-	require.False(t, WaitUntil(func() bool { return requested(aRec, bRec) > 0 }, 300*time.Millisecond),
-		"the parked block's 101 GiB counts, not its record")
+	// The parked block's 101 GiB counts, not its record: only the block the chain waits on is asked.
+	requireOnlyTheChainsNextBlock(t, hashes[0], aRec, bRec)
 }
 
 func TestAPeerHoldsAtMostTwoLargeBlocks(t *testing.T) {

@@ -3565,6 +3565,8 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 	})
 
 	t.Run("strict, a skipped entry is not published and is no error", func(t *testing.T) {
+		initPrometheusMetrics()
+
 		producer := kafka.NewKafkaAsyncProducerMock()
 		strict.txmetaKafkaProducerClient = producer
 
@@ -3572,18 +3574,23 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		require.NoError(t, strict.sendTxMetaToKafka(data(lane.Pack(1, 1)), hash, nil, false))
 		require.Empty(t, producer.PublishChannel(), "nothing goes on the topic")
 
-		// Subtree validation's block-list path hands every created transaction to PublishTxMeta. With
-		// no txmeta producer nothing would be sent anyway, so nothing is counted.
+		// PublishTxMeta without parent positions is skipped the same way. With no txmeta producer
+		// nothing would be sent anyway, so nothing is counted.
 		before := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead)
 
 		strict.txmetaKafkaProducerClient = nil
-		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true)
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true, nil)
 		require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
 
 		strict.txmetaKafkaProducerClient = producer
-		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true)
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true, nil)
 		require.InDelta(t, before+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead), 0)
 		require.Empty(t, producer.PublishChannel())
+
+		// With every parent's position, as subtree validation's block-list path passes them, it goes out.
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true, good)
+		require.Len(t, producer.PublishChannel(), 1)
+		<-producer.PublishChannel()
 
 		// A created record without its own position is a fault there, logged, not a skip.
 		captured := &capturingLogger{}
@@ -3591,8 +3598,17 @@ func TestTxMetaPayloadCarriesLanePositionsAtShadow(t *testing.T) {
 		strict.logger = captured
 
 		t.Cleanup(func() { strict.logger = logger })
-		strict.PublishTxMeta(data(lane.None), hash, true)
+		strict.PublishTxMeta(data(lane.None), hash, true, good)
 		require.Contains(t, captured.joined(), "failed to serialize/enqueue txmeta")
+		require.Empty(t, producer.PublishChannel())
+
+		// So is a list with a parent the block-list path found no position for.
+		missingBefore := lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+		captured.lines = nil
+
+		strict.PublishTxMeta(data(lane.Pack(1, 1)), hash, true, []uint64{good[0], lane.None})
+		require.Contains(t, captured.joined(), "failed to serialize/enqueue txmeta")
+		require.InDelta(t, missingBefore+1, lane.StrictRefusals("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0)
 		require.Empty(t, producer.PublishChannel())
 	})
 }

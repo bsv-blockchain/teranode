@@ -190,6 +190,13 @@ func ShouldStoreOutputAsUTXO(output *bt.Output, blockHeight uint32, genesisActiv
 	if output.LockingScript != nil {
 		b = *output.LockingScript
 	}
+
+	return ShouldStoreScriptAsUTXO(b, blockHeight, genesisActivationHeight)
+}
+
+// ShouldStoreScriptAsUTXO is ShouldStoreOutputAsUTXO for an output's locking script bytes, for a
+// caller that holds the script without an Output to put it in.
+func ShouldStoreScriptAsUTXO(b []byte, blockHeight uint32, genesisActivationHeight uint32) bool {
 	// a nil/empty locking script matches no unspendable form, so it is stored
 
 	// OP_FALSE OP_RETURN is provably unspendable in every era.

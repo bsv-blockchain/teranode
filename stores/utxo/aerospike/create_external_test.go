@@ -351,7 +351,8 @@ func TestStoreExternallyWithLock_BatchOperateFails(t *testing.T) {
 
 	var teranodeErr *errors.Error
 	require.True(t, errors.As(err, &teranodeErr), "error should be a teranode errors.Error: %v", err)
-	require.True(t, teranodeErr.Is(errors.ErrProcessing), "error should be a ProcessingError: %v", err)
+	require.True(t, teranodeErr.Is(errors.ErrStorageError), "a failed records write is a store fault: %v", err)
+	require.True(t, errors.IsTransientLocalError(err), "legacy sync must keep the block for a retry: %v", err)
 	require.Contains(t, err.Error(), tx.TxIDChainHash().String(), "error should mention the tx hash")
 }
 
@@ -433,6 +434,7 @@ func TestStoreExternallyWithLock_MasterMayExistLeavesOutcomeUnknown(t *testing.T
 			err := bItem.RecvDone()
 			require.Error(t, err)
 			require.Equal(t, tc.wantUnknown, utxo.IsCreateOutcomeUnknown(err), "result: %v", err)
+			require.True(t, errors.IsTransientLocalError(err), "a failed records write is a store fault: %v", err)
 		})
 	}
 }

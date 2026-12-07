@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
@@ -20,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -889,6 +892,9 @@ type flakyTxStore struct {
 	fail      chainhash.Hash
 	spendOnly bool
 	failTimes atomic.Int32
+
+	// errs fails each transaction it names with that error, on every call.
+	errs map[chainhash.Hash]error
 }
 
 func (s *flakyTxStore) Unwrap() utxo.Store { return s.Store }
@@ -900,6 +906,10 @@ func (s *flakyTxStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, bl
 
 func (s *flakyTxStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32,
 	opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if err, ok := s.errs[*tx.TxIDChainHash()]; ok {
+		return nil, nil, err
+	}
+
 	if *tx.TxIDChainHash() == s.fail && (!s.spendOnly || parseCreateOptions(opts).SpendOnly) && s.failTimes.Add(-1) >= 0 {
 		return nil, nil, errors.NewStorageError("forced transient fault on %s", tx.TxIDChainHash())
 	}
@@ -978,17 +988,43 @@ func TestBatchList_RetryableFailureRetriesOnlyWhatFailed(t *testing.T) {
 // TestBatchList_RetryWithNoProgressGivesUp: a retry that fails as many transactions as the pass
 // before it makes no progress, and the batch fails then rather than after every retry.
 func TestBatchList_RetryWithNoProgressGivesUp(t *testing.T) {
-	bv, recorder, _, txs, cleanup := flakyListBatch(t, "list_no_progress", 1_000)
-	defer cleanup()
+	// The second row is a pass of block 823,045 on 2026-12-06 with Aerospike out of memory: spends
+	// refused by the store's open circuit breaker, and a large create refused at its lock write.
+	spendRefused := errors.NewUtxoError("error in aerospike spend (batched mode) - errors",
+		errors.JoinCapped(10, errors.NewServiceUnavailableError("[SPEND] circuit breaker open, rejecting request")))
+	lockFault := utxoaerospike.LockWriteFault(&aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR})
 
-	block := &model.Block{Height: 100, ID: 42}
-	batch := listBatchFor(t, bv, block, txs, true)
+	for i, tc := range []struct {
+		name string
+		errs func(a, c *bt.Tx) map[chainhash.Hash]error
+	}{
+		{name: "one transaction's storage fault"},
+		{
+			name: "a spend the open circuit breaker refused and a create the server had no memory for",
+			errs: func(a, c *bt.Tx) map[chainhash.Hash]error {
+				return map[chainhash.Hash]error{*a.TxIDChainHash(): spendRefused, *c.TxIDChainHash(): lockFault}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bv, recorder, _, txs, cleanup := flakyListBatch(t, fmt.Sprintf("list_no_progress_%d", i), 1_000)
+			defer cleanup()
 
-	recorder.reset()
-	err := bv.createAndSpendUTXOsForBatch(context.Background(), block, batch)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "no progress")
-	require.Len(t, recorder.recordedLists(), 2, "the first pass, then one retry that fails the same two")
+			if tc.errs != nil {
+				recorder.Store.(*flakyTxStore).errs = tc.errs(txs[0], txs[2])
+			}
+
+			block := &model.Block{Height: 100, ID: 42}
+			batch := listBatchFor(t, bv, block, txs, true)
+
+			recorder.reset()
+			err := bv.createAndSpendUTXOsForBatch(context.Background(), block, batch)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "no progress")
+			require.True(t, errors.IsTransientLocalError(err), "a give-up on store faults alone stays a local fault, which the legacy park keeps: %v", err)
+			require.Len(t, recorder.recordedLists(), 2, "the first pass, then one retry that fails the same ones")
+		})
+	}
 }
 
 // TestBatchList_GiveUpKeepsTheHardFailure: while one transaction keeps failing with a retryable

@@ -648,17 +648,15 @@ func TestStore_TwoPhaseCommit(t *testing.T) {
 	t.Logf("%v", txMeta)
 }
 
-// TestSpendAndCreateKeepsSpendsWhenCreateInDoubt runs a create whose write
-// lands on the server while the client reports it in doubt, as a timeout after
-// sending does. SpendAndCreate must keep the parent coin spent: the
-// transaction is stored, and unspending its input would let a second
-// transaction spend the coin while the first stands, which a repeat never
-// heals because a repeat drops a transaction whose record exists.
+// TestSpendAndCreateKeepsSpendsWhenCreateInDoubt keeps spends when the child
+// write lands, and releases a lock-only write after an in-doubt timeout so a
+// retry can safely create the child.
 func TestSpendAndCreateKeepsSpendsWhenCreateInDoubt(t *testing.T) {
 	t.Parallel()
 
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 4
 
 	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
@@ -708,6 +706,58 @@ func TestSpendAndCreateKeepsSpendsWhenCreateInDoubt(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp.SpendingData, "the parent coin must stay spent by the stored transaction")
 	require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+
+	t.Run("lock write lands before timeout", func(t *testing.T) {
+		root := uniqueTx(tests.Tx.Clone())
+		_, _, err := store.SpendAndCreate(ctx, root, 1000, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		in := root.Outputs[0]
+		child := uniqueTx(bt.NewTx())
+		require.NoError(t, child.From(root.TxIDChainHash().String(), 0, in.LockingScript.String(), in.Satoshis))
+		child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00, 0x48, 0x30, 0x45})
+		for i := 0; i < 5; i++ {
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", (in.Satoshis-1_000)/5))
+		}
+
+		var lockWrites atomic.Int32
+		var lockKey *aerospike.Key
+		store.SetLockPutFn(func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+			attempt := lockWrites.Add(1)
+			lockKey = key
+			err := client.PutBins(policy, key, bins...)
+			if err == nil && attempt == 1 {
+				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}
+			}
+			return err
+		})
+		t.Cleanup(func() { store.SetLockPutFn(nil) })
+
+		_, spends, err := store.SpendAndCreate(ctx, child, 1001, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 1001}))
+		require.Error(t, err)
+		require.True(t, errors.IsTransientLocalError(err), "the timeout remains a storage fault: %v", err)
+		require.True(t, errors.IsRetryableError(err), "quick validation retries the timeout: %v", err)
+		require.False(t, utxo.IsCreateOutcomeUnknown(err), "the lock alone cannot commit the child: %v", err)
+		require.Empty(t, spends, "the first attempt must unspend the parent")
+		require.NotNil(t, lockKey)
+		lockRec, getErr := client.Get(nil, lockKey)
+		require.Nil(t, lockRec, "the timed-out attempt's lock must be released")
+		require.Error(t, getErr)
+
+		_, spends, err = store.SpendAndCreate(ctx, child, 1001, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 1001}))
+		require.NoError(t, err, "the retry can acquire the released lock and create the child")
+		require.Len(t, spends, 1, "the successful retry keeps the parent spent")
+		require.Equal(t, int32(2), lockWrites.Load())
+
+		_, err = store.Get(ctx, child.TxIDChainHash())
+		require.NoError(t, err)
+		utxoHash, err := util.UTXOHashFromOutput(root.TxIDChainHash(), in, 0)
+		require.NoError(t, err)
+		resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+		require.NoError(t, err)
+		require.NotNil(t, resp.SpendingData, "the parent coin must be spent by the stored child")
+		require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+	})
 }
 
 // TestCreateMinedReportsCreatingNotCleared covers a paginated transaction
@@ -980,6 +1030,8 @@ func TestCreateMinedReportsCreatingNotCleared(t *testing.T) {
 		require.NotErrorIs(t, err, errors.ErrTxExists)
 		require.False(t, utxo.IsCreateOutcomeUnknown(err), "nothing was written, so the outcome is known: %v", err)
 		require.ErrorContains(t, err, "failed to acquire lock")
+		require.True(t, errors.IsRetryableError(err), "a lock write that timed out is retried: %v", err)
+		require.True(t, errors.IsTransientLocalError(err), "and is never a verdict on a block: %v", err)
 		require.NotNil(t, lockKey, "the lock write went through the hook")
 
 		lockRec, getErr := client.Get(nil, lockKey)

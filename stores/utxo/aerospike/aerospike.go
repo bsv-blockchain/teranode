@@ -257,6 +257,15 @@ type Store struct {
 	// txid and era, because the same parent rebuilt for each era keeps different outputs.
 	externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
 
+	// externalOutputsCache caches the outpoint batcher's form of an external parent
+	// (externalParentOutputs): its outputs as a pointer-free table and script slab.
+	// It is a third cache rather than a new value for externalOutpointsCache, whose
+	// readers want a *bt.Tx. It is bounded by the bytes it holds
+	// (utxostore_externalOutputsCacheMaxBytes), not by entry count: 1,024 entries of
+	// 238 KB parents were too few for a block spending 2,125 of them, and 1,024 of
+	// 5 MB parents would be 5 GB.
+	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
+
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
 	indexOnce        sync.Once     // Ensures index creation/wait is only done once per process
@@ -325,6 +334,9 @@ type Store struct {
 
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
+
+	// lockDeleteFn is a test-only override for the creation lock's s.client.Delete; nil means use the real client.
+	lockDeleteFn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)
 
 	// stuckFlagOperateFn is a test-only override for the stuck-flag clear's s.client.Operate; nil means
 	// use the real client.
@@ -402,6 +414,10 @@ func resolveBatcherMaxConcurrent(perBatcher, shared int) int {
 func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, aerospikeURL *url.URL) (*Store, error) {
 	InitPrometheusMetrics()
 
+	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
+		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
+
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
@@ -457,6 +473,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	var (
 		externalTxCache        *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
 		externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
+		externalOutputsCache   *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 	)
 
 	// Bounded: these hold whole transactions, external storage is the path taken by
@@ -466,6 +483,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
 		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
+		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
 	// Initialize external store semaphore if concurrency limit is set
@@ -487,6 +506,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:          utxoBatchSize,
 		externalTxCache:        externalTxCache,
 		externalOutpointsCache: externalOutpointsCache,
+		externalOutputsCache:   externalOutputsCache,
 		externalStoreSem:       externalStoreSem,
 		batcherWait:            batcherWaitTimeout(tSettings),
 	}
@@ -1018,6 +1038,11 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		if s.finalizeBatcher != nil {
 			s.finalizeBatcher.Close()
+		}
+
+		// The outpoint batcher has drained, so nothing reads this cache any more.
+		if s.externalOutputsCache != nil {
+			s.externalOutputsCache.Stop()
 		}
 
 		// Drains complete; close the external blob store (created in
