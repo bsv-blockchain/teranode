@@ -132,9 +132,14 @@ type ClientI interface {
 	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.
 	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error
 
-	// LaneFloors returns every lane floor whose anchor block is stored at minAnchorHeight or above,
-	// with its anchor, by lane and newest anchor first.
-	LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error)
+	// LaneFloorAnchors returns the lane and anchor of every lane floor whose anchor block is stored
+	// at minAnchorHeight or above, without the floors, by lane and newest anchor first. A reader
+	// picks each lane's floor from these and reads it with LaneFloor.
+	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
+
+	// LaneFloor returns a lane's floor at an anchor block, with its anchor, checked; nil when none is
+	// stored or its anchor block is not stored.
+	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 
 	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run

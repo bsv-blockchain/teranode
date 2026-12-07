@@ -36,6 +36,15 @@ type StoredFloor struct {
 	AnchorHash    chainhash.Hash
 }
 
+// FloorAnchor names a stored floor by its lane and anchor block, without the floor itself. A reader
+// picks each lane's floor from these, then reads that one floor with its listed positions.
+type FloorAnchor struct {
+	Lane          uint8
+	AnchorBlockID uint32
+	AnchorHeight  uint32
+	AnchorHash    chainhash.Hash
+}
+
 // MaxFloorListedBytes is the largest listed bitmap one floor holds, the limit one map row's hole
 // data has. A floor whose list passes it is refused, and readers keep using the floor before it.
 const MaxFloorListedBytes = MaxRowHoleDataBytes

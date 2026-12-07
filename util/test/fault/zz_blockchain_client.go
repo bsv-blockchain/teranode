@@ -831,14 +831,27 @@ func (w *BlockchainClient) LaneConversionFinished(p0 context.Context) (r0 bool, 
 	return r0, r1
 }
 
-func (w *BlockchainClient) LaneFloors(p0 context.Context, p1 uint32) (r0 []lane.StoredFloor, r1 error) {
-	c := w.plan.enter(p0, StoreBlockchain, "LaneFloors", true, p1)
+func (w *BlockchainClient) LaneFloor(p0 context.Context, p1 uint8, p2 uint32) (r0 *lane.StoredFloor, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneFloor", true, p1, p2)
 	if err := c.before(); err != nil {
 		r1 = c.after(err)
 		return r0, r1
 	}
 
-	r0, r1 = w.inner.LaneFloors(p0, p1)
+	r0, r1 = w.inner.LaneFloor(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *BlockchainClient) LaneFloorAnchors(p0 context.Context, p1 uint32) (r0 []lane.FloorAnchor, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneFloorAnchors", true, p1)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneFloorAnchors(p0, p1)
 	r1 = c.after(r1)
 
 	return r0, r1

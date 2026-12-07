@@ -145,8 +145,11 @@ service BlockchainAPI {
   // InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
   rpc InsertLaneFloors(InsertLaneFloorsRequest) returns (google.protobuf.Empty) {}
 
-  // GetLaneFloors returns, as parts on a stream, every lane floor whose anchor block is stored at a height or above, by lane and newest anchor first.
-  rpc GetLaneFloors(GetLaneFloorsRequest) returns (stream GetLaneFloorsResponse) {}
+  // GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
+  rpc GetLaneFloorAnchors(GetLaneFloorAnchorsRequest) returns (stream GetLaneFloorAnchorsResponse) {}
+
+  // GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
+  rpc GetLaneFloor(GetLaneFloorRequest) returns (GetLaneFloorResponse) {}
 
   // GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
   rpc GetLaneConversionFinished(google.protobuf.Empty) returns (GetLaneConversionFinishedResponse) {}
@@ -354,9 +357,9 @@ message LaneFloor {
   uint32 lane = 1;             // Lane number, 0 to 255
   uint64 floor = 2;            // The floor: no position at or above it is settled by this floor
   bytes listed = 3;            // The listed positions, a portable 64-bit Roaring bitmap; empty when none
-  uint32 anchor_block_id = 4;  // Set on GetLaneFloors only: the anchor block's ID
-  uint32 anchor_height = 5;    // Set on GetLaneFloors only: the anchor block's height
-  bytes anchor_hash = 6;       // Set on GetLaneFloors only: the anchor block's hash
+  uint32 anchor_block_id = 4;  // Set on GetLaneFloor only: the anchor block's ID
+  uint32 anchor_height = 5;    // Set on GetLaneFloor only: the anchor block's height
+  bytes anchor_hash = 6;       // Set on GetLaneFloor only: the anchor block's hash
 }
 
 // InsertLaneFloorsRequest is the floors computed at a stored anchor block, named by its hash.
@@ -365,14 +368,33 @@ message InsertLaneFloorsRequest {
   repeated LaneFloor floors = 2;  // At most one per lane; their anchor fields are ignored
 }
 
-// GetLaneFloorsRequest names the lowest anchor height wanted; 0 for every floor.
-message GetLaneFloorsRequest {
+// LaneFloorAnchor names a stored lane floor by its lane and anchor block, without the floor.
+message LaneFloorAnchor {
+  uint32 lane = 1;             // Lane number, 0 to 255
+  uint32 anchor_block_id = 2;  // The anchor block's ID
+  uint32 anchor_height = 3;    // The anchor block's height
+  bytes anchor_hash = 4;       // The anchor block's hash
+}
+
+// GetLaneFloorAnchorsRequest names the lowest anchor height wanted; 0 for every floor.
+message GetLaneFloorAnchorsRequest {
   uint32 min_anchor_height = 1;
 }
 
-// GetLaneFloorsResponse is one part of the floors.
-message GetLaneFloorsResponse {
-  repeated LaneFloor floors = 1;
+// GetLaneFloorAnchorsResponse is one part of the floor anchors.
+message GetLaneFloorAnchorsResponse {
+  repeated LaneFloorAnchor anchors = 1;
+}
+
+// GetLaneFloorRequest names one floor by lane and anchor block ID.
+message GetLaneFloorRequest {
+  uint32 lane = 1;
+  uint32 anchor_block_id = 2;
+}
+
+// GetLaneFloorResponse is the floor with its anchor fields set, absent when it is not stored.
+message GetLaneFloorResponse {
+  LaneFloor floor = 1;
 }
 
 // GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.

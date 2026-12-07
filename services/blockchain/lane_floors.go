@@ -16,9 +16,11 @@ import (
 )
 
 // Lane floors over the blockchain service, and the rows a reader loads with them: every row of a
-// lane whose range ends above a floor. A lane's floor is one listed bitmap of at most
-// lane.MaxFloorListedBytes, and rows ending above a floor can come from many blocks, so both are
-// read as parts on a stream within laneMapRowsPartBytes each. Floors are written in calls of at most
+// lane whose range ends above a floor. Floors accumulate, one per changed lane per anchor, so they
+// are listed without their listed bitmaps, and a reader reads only the floor it picks, one bitmap
+// of at most lane.MaxFloorListedBytes in one message. Rows ending above a floor can come from many
+// blocks, so they, and the floor anchors, are read as parts on a stream within laneMapRowsPartBytes
+// each. Floors are written in calls of at most
 // laneMapRowsPartBytes each: every lane's floor stands alone, so the floors of one anchor need not
 // go in one call.
 
@@ -33,22 +35,47 @@ func laneFloorsToProto(floors []lane.Floor) []*blockchain_api.LaneFloor {
 	return out
 }
 
-// storedLaneFloorsToProto encodes floors with their anchors for a GetLaneFloors part.
-func storedLaneFloorsToProto(floors []lane.StoredFloor) []*blockchain_api.LaneFloor {
-	out := make([]*blockchain_api.LaneFloor, len(floors))
+// storedLaneFloorToProto encodes a floor with its anchor for a GetLaneFloor response.
+func storedLaneFloorToProto(f *lane.StoredFloor) *blockchain_api.LaneFloor {
+	return &blockchain_api.LaneFloor{
+		Lane:          uint32(f.Lane),
+		Floor:         f.Position,
+		Listed:        f.Listed,
+		AnchorBlockId: f.AnchorBlockID,
+		AnchorHeight:  f.AnchorHeight,
+		AnchorHash:    f.AnchorHash[:],
+	}
+}
 
-	for i, f := range floors {
-		out[i] = &blockchain_api.LaneFloor{
-			Lane:          uint32(f.Lane),
-			Floor:         f.Position,
-			Listed:        f.Listed,
-			AnchorBlockId: f.AnchorBlockID,
-			AnchorHeight:  f.AnchorHeight,
-			AnchorHash:    f.AnchorHash[:],
-		}
+// laneFloorAnchorsToProto encodes floor anchors for a GetLaneFloorAnchors part.
+func laneFloorAnchorsToProto(anchors []lane.FloorAnchor) []*blockchain_api.LaneFloorAnchor {
+	out := make([]*blockchain_api.LaneFloorAnchor, len(anchors))
+
+	for i, a := range anchors {
+		out[i] = &blockchain_api.LaneFloorAnchor{Lane: uint32(a.Lane), AnchorBlockId: a.AnchorBlockID, AnchorHeight: a.AnchorHeight, AnchorHash: a.AnchorHash[:]}
 	}
 
 	return out
+}
+
+// laneFloorAnchorsFromProto decodes floor anchors from GetLaneFloorAnchors parts, each checked to fit.
+func laneFloorAnchorsFromProto(anchors []*blockchain_api.LaneFloorAnchor) ([]lane.FloorAnchor, error) {
+	out := make([]lane.FloorAnchor, 0, len(anchors))
+
+	for _, a := range anchors {
+		if a.GetLane() > lane.MaxLane {
+			return nil, errors.NewProcessingError("lane floor anchor lane %d is out of range", a.GetLane())
+		}
+
+		hash, err := chainhash.NewHash(a.GetAnchorHash())
+		if err != nil {
+			return nil, errors.NewProcessingError("lane %d floor's anchor hash", a.GetLane(), err)
+		}
+
+		out = append(out, lane.FloorAnchor{Lane: uint8(a.GetLane()), AnchorBlockID: a.GetAnchorBlockId(), AnchorHeight: a.GetAnchorHeight(), AnchorHash: *hash}) //nolint:gosec // checked above
+	}
+
+	return out, nil
 }
 
 // laneFloorFromProto decodes one floor's own fields. It checks only that each fits; the store
@@ -80,29 +107,23 @@ func laneFloorsFromProto(floors []*blockchain_api.LaneFloor) ([]lane.Floor, erro
 	return out, nil
 }
 
-// storedLaneFloorsFromProto decodes floors with their anchors from GetLaneFloors parts, each checked.
-func storedLaneFloorsFromProto(floors []*blockchain_api.LaneFloor) ([]lane.StoredFloor, error) {
-	out := make([]lane.StoredFloor, 0, len(floors))
-
-	for _, f := range floors {
-		own, err := laneFloorFromProto(f)
-		if err != nil {
-			return nil, err
-		}
-
-		if _, err = own.Check(); err != nil {
-			return nil, err
-		}
-
-		hash, err := chainhash.NewHash(f.GetAnchorHash())
-		if err != nil {
-			return nil, errors.NewProcessingError("lane %d floor's anchor hash", own.Lane, err)
-		}
-
-		out = append(out, lane.StoredFloor{Floor: own, AnchorBlockID: f.GetAnchorBlockId(), AnchorHeight: f.GetAnchorHeight(), AnchorHash: *hash})
+// storedLaneFloorFromProto decodes a floor with its anchor from a GetLaneFloor response, checked.
+func storedLaneFloorFromProto(f *blockchain_api.LaneFloor) (*lane.StoredFloor, error) {
+	own, err := laneFloorFromProto(f)
+	if err != nil {
+		return nil, err
 	}
 
-	return out, nil
+	if _, err = own.Check(); err != nil {
+		return nil, err
+	}
+
+	hash, err := chainhash.NewHash(f.GetAnchorHash())
+	if err != nil {
+		return nil, errors.NewProcessingError("lane %d floor's anchor hash", own.Lane, err)
+	}
+
+	return &lane.StoredFloor{Floor: own, AnchorBlockID: f.GetAnchorBlockId(), AnchorHeight: f.GetAnchorHeight(), AnchorHash: *hash}, nil
 }
 
 // blockMapRowsToProto encodes rows with their blocks for a GetLaneMapRowsEndingAbove part.
@@ -208,26 +229,51 @@ func (b *Blockchain) InsertLaneFloors(ctx context.Context, req *blockchain_api.I
 	return &emptypb.Empty{}, nil
 }
 
-// GetLaneFloors sends every floor whose anchor block is stored at the requested height or above,
-// with its anchor, as parts within laneMapRowsPartBytes. No floor sends no part.
-func (b *Blockchain) GetLaneFloors(req *blockchain_api.GetLaneFloorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneFloorsResponse]) error {
-	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneFloors",
+// GetLaneFloorAnchors sends the lane and anchor of every floor whose anchor block is stored at the
+// requested height or above, without the floors, as parts within laneMapRowsPartBytes. No floor
+// sends no part.
+func (b *Blockchain) GetLaneFloorAnchors(req *blockchain_api.GetLaneFloorAnchorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneFloorAnchorsResponse]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneFloorAnchors",
 		tracing.WithParentStat(b.stats),
 	)
 	defer deferFn()
 
-	floors, err := b.store.LaneFloors(ctx, req.GetMinAnchorHeight())
+	anchors, err := b.store.LaneFloorAnchors(ctx, req.GetMinAnchorHeight())
 	if err != nil {
 		return errors.WrapGRPC(err)
 	}
 
-	for _, part := range splitParts(storedLaneFloorsToProto(floors), laneMapRowsPartBytes) {
-		if err = stream.Send(&blockchain_api.GetLaneFloorsResponse{Floors: part}); err != nil {
+	for _, part := range splitParts(laneFloorAnchorsToProto(anchors), laneMapRowsPartBytes) {
+		if err = stream.Send(&blockchain_api.GetLaneFloorAnchorsResponse{Anchors: part}); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; no floor when none is
+// stored.
+func (b *Blockchain) GetLaneFloor(ctx context.Context, req *blockchain_api.GetLaneFloorRequest) (*blockchain_api.GetLaneFloorResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneFloor",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	if req.GetLane() > lane.MaxLane {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", req.GetLane()))
+	}
+
+	f, err := b.store.LaneFloor(ctx, uint8(req.GetLane()), req.GetAnchorBlockId()) //nolint:gosec // checked above
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if f == nil {
+		return &blockchain_api.GetLaneFloorResponse{}, nil
+	}
+
+	return &blockchain_api.GetLaneFloorResponse{Floor: storedLaneFloorToProto(f)}, nil
 }
 
 // readStream reads every part of a server stream that open starts, and returns what each part
@@ -303,17 +349,32 @@ func (c *Client) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Has
 	return nil
 }
 
-// LaneFloors returns every floor whose anchor block is stored at minAnchorHeight or above, with its
-// anchor, by lane and newest anchor first, each checked.
-func (c *Client) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
-	floors, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetLaneFloorsResponse], error) {
-		return c.client.GetLaneFloors(ctx, &blockchain_api.GetLaneFloorsRequest{MinAnchorHeight: minAnchorHeight})
-	}, (*blockchain_api.GetLaneFloorsResponse).GetFloors)
+// LaneFloorAnchors returns the lane and anchor of every floor whose anchor block is stored at
+// minAnchorHeight or above, without the floors, by lane and newest anchor first.
+func (c *Client) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	anchors, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetLaneFloorAnchorsResponse], error) {
+		return c.client.GetLaneFloorAnchors(ctx, &blockchain_api.GetLaneFloorAnchorsRequest{MinAnchorHeight: minAnchorHeight})
+	}, (*blockchain_api.GetLaneFloorAnchorsResponse).GetAnchors)
 	if err != nil {
 		return nil, err
 	}
 
-	return storedLaneFloorsFromProto(floors)
+	return laneFloorAnchorsFromProto(anchors)
+}
+
+// LaneFloor returns a lane's floor at an anchor block, with its anchor, checked; nil when none is
+// stored.
+func (c *Client) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	resp, err := c.client.GetLaneFloor(ctx, &blockchain_api.GetLaneFloorRequest{Lane: uint32(laneNum), AnchorBlockId: anchorBlockID})
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	if resp.GetFloor() == nil {
+		return nil, nil
+	}
+
+	return storedLaneFloorFromProto(resp.GetFloor())
 }
 
 func (c *LocalClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
@@ -324,6 +385,10 @@ func (c *LocalClient) InsertLaneFloors(ctx context.Context, anchorHash *chainhas
 	return insertStoredBlockLaneFloors(ctx, c.store, anchorHash, floors)
 }
 
-func (c *LocalClient) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
-	return c.store.LaneFloors(ctx, minAnchorHeight)
+func (c *LocalClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	return c.store.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (c *LocalClient) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	return c.store.LaneFloor(ctx, laneNum, anchorBlockID)
 }
