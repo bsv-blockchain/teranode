@@ -1822,7 +1822,8 @@ func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) 
 			err := stp.applyCoinbaseUtxos(ctx, block, true, true)
 
 			// a failed requeue asks for the reset whose reload puts the restored txs back
-			require.Equal(t, c.wantErr, stp.TakeResetRequested(), "reset requested")
+			require.Equal(t, c.wantErr, stp.TakeDrainResetRequested(), "reset requested")
+			require.False(t, stp.TakeResetRequested(), "not a storage-triggered reset")
 
 			if c.wantErr {
 				require.ErrorContains(t, err, first.TxIDChainHash().String())

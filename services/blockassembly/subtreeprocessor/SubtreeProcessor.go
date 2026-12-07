@@ -10820,12 +10820,13 @@ func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreep
 	return parents, stp.currentTxMap.Position(hash), found
 }
 
-// requestLaneReset asks block assembly for a reset (TakeResetRequested) after the strict lane
-// position read of a block's restored txs failed, so the reset's unmined reload requeues them.
+// requestLaneReset asks block assembly for a reset after the strict lane position read of a
+// block's restored txs failed, so the reset's unmined reload requeues them. It uses the failed
+// drain's request (TakeDrainResetRequested): txs left in no subtree, not a storage fault, so the
+// reset runs even while the disk tx map is degraded.
 func (stp *SubtreeProcessor) requestLaneReset(block *model.Block) {
-	if stp.diskTxMapResetRequested.CompareAndSwap(false, true) {
-		stp.logger.Warnf("[applyCoinbaseUtxos][%s] the lane positions of the txs restored for this block could not be read; requesting a block assembly reset so its unmined reload requeues them", block.String())
-	}
+	stp.logger.Warnf("[applyCoinbaseUtxos][%s] the lane positions of the txs restored for this block could not be read; requesting a block assembly reset so its unmined reload requeues them", block.String())
+	stp.drainResetRequested.Store(true)
 }
 
 // laneStrictService is the service label the processor counts its strict lane refusals under
