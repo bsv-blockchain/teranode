@@ -583,6 +583,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			DBTimeout:                               getDuration("utxostore_dbTimeoutDuration", 5*time.Second, alternativeContext...),
 			UseExternalTxCache:                      getBool("utxostore_useExternalTxCache", true, alternativeContext...),
 			ExternalTxCacheMaxItems:                 getInt("utxostore_externalTxCacheMaxItems", 1024, alternativeContext...),
+			ExternalOutputsCacheMaxBytes:            getInt64("utxostore_externalOutputsCacheMaxBytes", 256<<20, alternativeContext...),
 			ExternalizeAllTransactions:              getBool("utxostore_externalizeAllTransactions", false, alternativeContext...),
 			ExternalStoreConcurrency:                getInt("utxostore_externalStoreConcurrency", 16, alternativeContext...),
 			PostgresPool:                            getPostgresPoolSettings("utxostore", alternativeContext...),

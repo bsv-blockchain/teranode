@@ -361,24 +361,26 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 }
 
 // TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
-// over from GetOutpointsFromExternalStore: a parent with two or more live outputs is served from
-// the cache once read, one with fewer is not kept, and a refused blob is never kept.
+// over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from
+// the cache and a refused blob never is, plus the byte budget's: a parent larger than it is not kept.
 func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
 		name       string
 		outputs    int
+		budget     int64
 		wantCached bool
 	}{
-		{"two live outputs are kept", 2, true},
-		{"one live output is not kept", 1, false},
+		{"two live outputs are kept", 2, 1 << 20, true},
+		{"one live output is not kept", 1, 1 << 20, false},
+		{"a parent larger than the byte budget is not kept", 2, 64, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newExternalOutputsStore(t)
-			s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *externalOutputs](10*time.Second, 128)
+			s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, tt.budget, (*externalOutputs).heldBytes)
 			t.Cleanup(s.externalOutputsCache.Stop)
 
 			parent := fanOutParent(t, tt.outputs)

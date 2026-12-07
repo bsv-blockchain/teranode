@@ -9,6 +9,7 @@ type itemWrapper[V any] struct {
 	item    V
 	expiry  int64
 	addedAt int64
+	weight  int64
 }
 
 // ExpiringMap is a map that expires items after a given duration.
@@ -28,6 +29,11 @@ type ExpiringMap[K comparable, V any] struct {
 	// entry by insertion time, which scans every entry; true evicts whichever
 	// entry a map iteration yields first, one step whatever the size.
 	randomEviction bool
+
+	// maxWeight bounds weight, the summed weigh of every entry; 0 means no bound.
+	maxWeight int64
+	weigh     func(V) int64
+	weight    int64
 }
 
 // New creates a new ExpiringMap with the given expiry duration.
@@ -101,6 +107,32 @@ func (m *ExpiringMap[K, V]) WithMaxSize(n int) *ExpiringMap[K, V] {
 	return m
 }
 
+// WithMaxWeight bounds the summed weight of the entries to max, weigh giving
+// an entry's weight once, when it is set: the bytes it holds, for example.
+// Setting an entry that does not fit evicts entries under the configured
+// policy until it does. An entry heavier than max on its own is not kept, and
+// replaces nothing: any earlier value for its key is removed. If an eviction
+// function vetoes an eviction, the new entry is dropped, as for WithMaxSize. A
+// max of 0 disables the bound. It applies alongside WithMaxSize.
+func (m *ExpiringMap[K, V]) WithMaxWeight(maxWeight int64, weigh func(V) int64) *ExpiringMap[K, V] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.maxWeight = maxWeight
+	m.weigh = weigh
+
+	return m
+}
+
+// Weight returns the summed weight of the entries, expired ones the sweeper
+// has not removed included. It is 0 without WithMaxWeight.
+func (m *ExpiringMap[K, V]) Weight() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.weight
+}
+
 // WithRandomEviction makes a cap eviction remove whichever entry a map
 // iteration yields first instead of the oldest. Finding the oldest entry
 // scans the whole map on every insert at the cap, which is linear in the cap;
@@ -122,16 +154,62 @@ func (m *ExpiringMap[K, V]) Set(key K, value V) {
 	defer m.mu.Unlock()
 
 	now := time.Now()
-	if _, exists := m.items[key]; !exists && m.maxSize > 0 && len(m.items) >= m.maxSize {
-		if !m.evictOneLocked() {
-			return
-		}
+
+	weight, fits := m.makeRoomLocked(key, value)
+	if !fits {
+		return
 	}
 
 	m.items[key] = &itemWrapper[V]{
 		item:    value,
 		expiry:  now.Add(m.expiry).UnixNano(),
 		addedAt: now.UnixNano(),
+		weight:  weight,
+	}
+	m.weight += weight
+}
+
+// makeRoomLocked evicts what the size and weight caps need before key is set
+// to value, and returns value's weight. It returns false when value cannot be
+// kept: it is heavier than the weight cap, or the eviction function vetoed an
+// eviction. With a weigh function an existing entry for key is removed first,
+// so its weight is not counted twice. The caller must hold m.mu for writing.
+func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
+	var weight int64
+	if m.weigh != nil {
+		weight = m.weigh(value)
+	}
+
+	if m.weigh != nil {
+		if _, exists := m.items[key]; exists {
+			m.deleteLocked(key)
+		}
+	}
+
+	if m.maxWeight > 0 && weight > m.maxWeight {
+		return 0, false
+	}
+
+	if _, exists := m.items[key]; !exists && m.maxSize > 0 && len(m.items) >= m.maxSize {
+		if !m.evictOneLocked() {
+			return 0, false
+		}
+	}
+
+	for m.maxWeight > 0 && m.weight+weight > m.maxWeight {
+		if !m.evictOneLocked() {
+			return 0, false
+		}
+	}
+
+	return weight, true
+}
+
+// deleteLocked removes key and its weight. The caller must hold m.mu for writing.
+func (m *ExpiringMap[K, V]) deleteLocked(key K) {
+	if item, ok := m.items[key]; ok {
+		m.weight -= item.weight
+		delete(m.items, key)
 	}
 }
 
@@ -148,17 +226,20 @@ func (m *ExpiringMap[K, V]) SetIfAbsent(key K, value V) bool {
 
 	if item, exists := m.items[key]; exists && now.UnixNano() <= item.expiry {
 		return false
-	} else if !exists && m.maxSize > 0 && len(m.items) >= m.maxSize {
-		if !m.evictOneLocked() {
-			return false
-		}
+	}
+
+	weight, fits := m.makeRoomLocked(key, value)
+	if !fits {
+		return false
 	}
 
 	m.items[key] = &itemWrapper[V]{
 		item:    value,
 		expiry:  now.Add(m.expiry).UnixNano(),
 		addedAt: now.UnixNano(),
+		weight:  weight,
 	}
+	m.weight += weight
 
 	return true
 }
@@ -177,7 +258,7 @@ func (m *ExpiringMap[K, V]) evictOneLocked() bool {
 			return false
 		}
 
-		delete(m.items, key)
+		m.deleteLocked(key)
 
 		if m.evictionCh != nil {
 			select {
@@ -221,7 +302,7 @@ func (m *ExpiringMap[K, V]) evictOldestLocked() bool {
 		return false
 	}
 
-	delete(m.items, oldestKey)
+	m.deleteLocked(oldestKey)
 
 	if m.evictionCh != nil {
 		select {
@@ -283,7 +364,7 @@ func (m *ExpiringMap[K, V]) GetAndDelete(key K) (value V, ok bool) {
 		return
 	}
 
-	delete(m.items, key)
+	m.deleteLocked(key)
 
 	return item.item, true
 }
@@ -293,7 +374,7 @@ func (m *ExpiringMap[K, V]) Delete(key K) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	delete(m.items, key)
+	m.deleteLocked(key)
 }
 
 // Len returns the number of items in the map.
@@ -347,6 +428,7 @@ func (m *ExpiringMap[K, V]) Clear() {
 	defer m.mu.Unlock()
 
 	m.items = make(map[K]*itemWrapper[V])
+	m.weight = 0
 }
 
 func (m *ExpiringMap[K, V]) clean() {
@@ -367,7 +449,7 @@ func (m *ExpiringMap[K, V]) clean() {
 				expiredItems = append(expiredItems, item.item)
 			}
 
-			delete(m.items, key)
+			m.deleteLocked(key)
 		}
 	}
 

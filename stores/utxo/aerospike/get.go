@@ -239,11 +239,12 @@ func (it *batchGetItem) complete(data batchGetItemData) {
 // by batching multiple requests together to optimize database access.
 //
 // An item is one of two kinds. A decorate item (PreviousOutputsDecorate) sets
-// outpoint, and the batch writes the parent's value and script into that input.
-// A parent-output item (ParentOutputsForValidation) sets parent instead, and the
-// batch writes its answer into answer, touching nothing the caller holds.
+// outpoints, the inputs of one transaction that spend one parent, and the batch
+// writes the parent's values and scripts into those inputs. A parent-output item
+// (ParentOutputsForValidation) sets parent instead, and the batch writes its
+// answer into answer, touching nothing the caller holds.
 type batchOutpoint struct {
-	outpoint  *bt.Input         // decorate item: the input to fill from its previous output
+	outpoints []*bt.Input       // decorate item: one transaction's inputs that spend this parent, at least one
 	parent    *utxo.Outpoint    // parent-output item: the outpoint to answer
 	answer    utxo.ParentOutput // parent-output item: written before complete, read after the group wait
 	group     *completion.Group // Shared completion group for the submitting decorate call
@@ -257,7 +258,7 @@ func (it *batchOutpoint) parentTxID() chainhash.Hash {
 		return it.parent.TxID
 	}
 
-	return *it.outpoint.PreviousTxIDChainHash()
+	return *it.outpoints[0].PreviousTxIDChainHash()
 }
 
 // complete writes err into the item's result slot and marks the shared group's
@@ -1662,16 +1663,7 @@ func applyExtraRecordUTXOs(txID *chainhash.Hash, recordNum int, extraUtxos []int
 //   - Handles both internal and external storage
 //   - Returns locking scripts and amounts
 func (s *Store) PreviousOutputsDecorate(_ context.Context, tx *bt.Tx) error {
-	items := make([]*batchOutpoint, 0, len(tx.Inputs))
-
-	for _, input := range tx.Inputs {
-		if input.PreviousTxScript != nil {
-			// skip if the input already has a previous output script
-			continue
-		}
-
-		items = append(items, &batchOutpoint{outpoint: input})
-	}
+	items := decorateItems(tx)
 
 	group := completion.NewGroup(int32(len(items)))
 
@@ -1707,6 +1699,49 @@ func (s *Store) PreviousOutputsDecorate(_ context.Context, tx *bt.Tx) error {
 	}
 
 	return nil
+}
+
+// decorateItems returns one item per parent that tx's undecorated inputs spend, each holding
+// every such input. A batch reads a parent once per item it holds, and a consolidating
+// transaction spends thousands of one parent's outputs: as one item per input, its inputs were
+// spread over hundreds of batches, each reading the whole parent again.
+func decorateItems(tx *bt.Tx) []*batchOutpoint {
+	items := make([]*batchOutpoint, 0, 1)
+
+	// Built only once a second parent appears; most transactions spend one or two parents.
+	var byParent map[chainhash.Hash]*batchOutpoint
+
+	for _, input := range tx.Inputs {
+		if input.PreviousTxScript != nil {
+			// skip if the input already has a previous output script
+			continue
+		}
+
+		parent := *input.PreviousTxIDChainHash()
+
+		if n := len(items); n > 0 && items[n-1].parentTxID() == parent {
+			items[n-1].outpoints = append(items[n-1].outpoints, input)
+			continue
+		}
+
+		if item, ok := byParent[parent]; ok {
+			item.outpoints = append(item.outpoints, input)
+			continue
+		}
+
+		item := &batchOutpoint{outpoints: []*bt.Input{input}}
+		items = append(items, item)
+
+		if byParent == nil && len(items) == 2 {
+			byParent = map[chainhash.Hash]*batchOutpoint{items[0].parentTxID(): items[0]}
+		}
+
+		if byParent != nil {
+			byParent[parent] = item
+		}
+	}
+
+	return items
 }
 
 // BatchPreviousOutputsDecorate fetches previous output information for inputs across
@@ -1768,15 +1803,15 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, len(batch))
 	batchRecordHashes := make([]chainhash.Hash, 0, len(batch))
 
-	// we de-dupe the txs we need to lookup, since we may have multiple outpoints for the same tx
-	// this is done by using a map of txHashes
-	uniqueTxHashes := make(map[chainhash.Hash]struct{})
+	// One read per distinct parent, however many items spend it.
+	itemsByParent := make(map[chainhash.Hash][]*batchOutpoint)
 	for _, item := range batch {
-		uniqueTxHashes[item.parentTxID()] = struct{}{}
+		parentTxID := item.parentTxID()
+		itemsByParent[parentTxID] = append(itemsByParent[parentTxID], item)
 	}
 
 	// Create a batch of records to read from the txHashes
-	for txHash := range uniqueTxHashes {
+	for txHash := range itemsByParent {
 		key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 		if err != nil {
 			for _, item := range batch {
@@ -1813,8 +1848,6 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	}
 
 	txs := make(map[chainhash.Hash]*bt.Tx, len(batchRecords))
-	// External parents, kept as their outputs only: see externalParentOutputs.
-	externalTxs := make(map[chainhash.Hash]*externalOutputs)
 	txErrors := make(map[chainhash.Hash]error)
 	// Per parent: whether its output list came from an external blob, and the
 	// block heights recorded for it (nil when the bin could not be parsed; see
@@ -1888,13 +1921,13 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// million objects per decode, which on a block spending from many of them
 			// kept the garbage collector running back to back.
 			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
-			if readErr != nil {
-				txErrors[previousTxHash] = readErr
 
-				continue
-			}
-
-			externalTxs[previousTxHash] = outputs
+			// Its items are answered now and the parent dropped, so a batch holds at most one
+			// parent the cache does not. Held until the batch ended, every parent the cache had
+			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
+			// parents on mainnet-aero at block 823,236.
+			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, outputs, readErr,
+				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash])
 
 			continue
 		} else {
@@ -1909,18 +1942,18 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		txs[previousTxHash] = previousTx
 	}
 
-	// Now we have all the txs, we can decorate the outpoints
+	// Now we have all the txs, we can decorate the outpoints. An external parent's items were
+	// answered when it was read.
 	for _, batchItem := range batch {
 		parentTxID := batchItem.parentTxID()
 
+		if txExternal[parentTxID] {
+			continue
+		}
+
 		if batchItem.parent != nil {
-			if txExternal[parentTxID] {
-				batchItem.answer = externalParentOutputAnswer(batchItem.parent.Vout, externalTxs[parentTxID], txErrors[parentTxID],
-					txHeights[parentTxID], heightErrors[parentTxID])
-			} else {
-				batchItem.answer = parentOutputAnswer(batchItem.parent.Vout, txs[parentTxID], txErrors[parentTxID],
-					false, txHeights[parentTxID], heightErrors[parentTxID])
-			}
+			batchItem.answer = parentOutputAnswer(batchItem.parent.Vout, txs[parentTxID], txErrors[parentTxID],
+				false, txHeights[parentTxID], heightErrors[parentTxID])
 			if batchItem.answer.Err == nil {
 				batchItem.answer.LanePosition = txLanes[parentTxID]
 				batchItem.answer.IsCoinbase = txCoinbases[parentTxID]
@@ -1931,43 +1964,12 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			continue
 		}
 
-		outIdx := batchItem.outpoint.PreviousTxOutIndex
-
-		if txExternal[parentTxID] {
-			outputs := externalTxs[parentTxID]
-			if outputs == nil {
-				if err, ok := txErrors[parentTxID]; ok {
-					batchItem.complete(err)
-				} else {
-					batchItem.complete(errors.NewTxNotFoundError("previous tx not found: %v", batchItem.outpoint.PreviousTxID))
-				}
-
-				continue
-			}
-
-			// The same TxInvalid as the decoded parent's bounds and nil checks below.
-			// A full-transaction blob was re-hashed against its key; an outputs-only
-			// blob was checked only for the txid it declares, so a corrupt one that
-			// drops an output is still reported here as a missing index.
-			output := outputs.output(outIdx)
-			if output == nil {
-				batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
-				continue
-			}
-
-			batchItem.outpoint.PreviousTxSatoshis = output.Satoshis
-			batchItem.outpoint.PreviousTxScript = output.LockingScript
-			batchItem.complete(nil)
-
-			continue
-		}
-
 		previousTx := txs[parentTxID]
 		if previousTx == nil {
 			if err, ok := txErrors[parentTxID]; ok {
 				batchItem.complete(err)
 			} else {
-				batchItem.complete(errors.NewTxNotFoundError("previous tx not found: %v", batchItem.outpoint.PreviousTxID))
+				batchItem.complete(errors.NewTxNotFoundError("previous tx not found: %v", parentTxID))
 			}
 
 			continue
@@ -1990,18 +1992,73 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		// it. Here that read is the inline bins, which are not re-hashed, so
 		// corruption that yields a short output list still arrives here and is
 		// reported as a proven violation.
-		if int(outIdx) >= len(previousTx.Outputs) || previousTx.Outputs[outIdx] == nil {
-			batchItem.complete(errors.NewTxInvalidError("previous tx %s has no output at index %d", batchItem.outpoint.PreviousTxID, outIdx))
-			continue
-		}
+		batchItem.complete(decorateInputs(batchItem.outpoints, parentTxID, func(vout uint32) *bt.Output {
+			if int(vout) >= len(previousTx.Outputs) {
+				return nil
+			}
 
-		batchItem.outpoint.PreviousTxSatoshis = previousTx.Outputs[outIdx].Satoshis
-		batchItem.outpoint.PreviousTxScript = previousTx.Outputs[outIdx].LockingScript
-		batchItem.complete(nil)
+			return previousTx.Outputs[vout]
+		}))
 	}
 
 	prometheusTxMetaAerospikeMapGetMulti.Inc()
 	prometheusTxMetaAerospikeMapGetMultiN.Add(float64(len(batchRecords)))
+}
+
+// completeExternalItems answers every item of one external parent from its outputs, read once
+// for the whole batch. outputs is nil when the read failed with readErr. lane and coinbase are
+// the parent's own lane position and coinbase flag, for parent-output items.
+func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs *externalOutputs, readErr error,
+	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
+	for _, item := range items {
+		if item.parent != nil {
+			item.answer = externalParentOutputAnswer(item.parent.Vout, outputs, readErr, heights, heightsErr)
+			if item.answer.Err == nil {
+				item.answer.LanePosition = lane
+				item.answer.IsCoinbase = coinbase
+			}
+
+			item.complete(nil)
+
+			continue
+		}
+
+		switch {
+		case readErr != nil:
+			item.complete(readErr)
+		case outputs == nil:
+			item.complete(errors.NewTxNotFoundError("previous tx not found: %v", parentTxID))
+		default:
+			// The same TxInvalid as an inline parent's bounds and nil checks. A full-transaction
+			// blob was re-hashed against its key; an outputs-only blob was checked only for the
+			// txid it declares, so a corrupt one that drops an output is still reported here as
+			// a missing index.
+			item.complete(decorateInputs(item.outpoints, parentTxID, outputs.output))
+		}
+	}
+}
+
+// decorateInputs writes each input's previous value and script from outputAt, which returns nil
+// for an index the parent has no output at. Every input it can fill is filled, as when each
+// input was its own item, and the first missing index is returned as TxInvalid.
+func decorateInputs(inputs []*bt.Input, parentTxID chainhash.Hash, outputAt func(vout uint32) *bt.Output) error {
+	var firstErr error
+
+	for _, input := range inputs {
+		output := outputAt(input.PreviousTxOutIndex)
+		if output == nil {
+			if firstErr == nil {
+				firstErr = errors.NewTxInvalidError("previous tx %s has no output at index %d", parentTxID.String(), input.PreviousTxOutIndex)
+			}
+
+			continue
+		}
+
+		input.PreviousTxSatoshis = output.Satoshis
+		input.PreviousTxScript = output.LockingScript
+	}
+
+	return firstErr
 }
 
 // outpointsCacheKey keys externalOutpointsCache. preGenesis matches the era

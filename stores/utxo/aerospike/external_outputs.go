@@ -94,10 +94,45 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
 }
 
+// Sizes heldBytes counts: one table entry, a map entry for a large script, and the objects of a
+// decoded output (the Output, its script header and the pointer to it).
+const (
+	externalOutputSlotBytes  = 24
+	largeScriptEntryBytes    = 48
+	decodedOutputBytes       = 72
+	externalOutputsBaseBytes = 96
+)
+
+// heldBytes is about how many bytes e keeps live: what externalOutputsCache weighs it at.
+func (e *externalOutputs) heldBytes() int64 {
+	if e == nil {
+		return 0
+	}
+
+	held := int64(externalOutputsBaseBytes) + int64(cap(e.slots))*externalOutputSlotBytes + int64(cap(e.scripts))
+
+	for _, script := range e.large {
+		held += largeScriptEntryBytes + int64(cap(script))
+	}
+
+	if e.decoded != nil {
+		for _, out := range e.decoded.Outputs {
+			held += 8
+
+			if out != nil && out.LockingScript != nil {
+				held += decodedOutputBytes + int64(cap(*out.LockingScript))
+			}
+		}
+	}
+
+	return held
+}
+
 // externalParentOutputs returns the outputs of the external parent previousTxHash for outpoint
 // resolution. creationHeight selects the era rule, as in GetOutpointsFromExternalStore. Like
 // that reconstruction it is cached for ten seconds by txid and era, and a parent with fewer than
-// two live outputs is not cached, because nothing else will ask for it.
+// two live outputs is not cached, because nothing else will ask for it. The cache is bounded by
+// heldBytes, so a parent larger than its whole budget is returned and not kept.
 func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
 	if s.externalOutputsCache == nil {
 		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)

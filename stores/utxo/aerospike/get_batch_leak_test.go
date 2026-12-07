@@ -88,7 +88,7 @@ func TestSendOutpointBatch_NeverOrphans(t *testing.T) {
 			in := &bt.Input{PreviousTxOutIndex: 0}
 			h := chainhash.Hash{byte(i + 1)}
 			_ = in.PreviousTxIDAdd(&h)
-			b[i] = &batchOutpoint{outpoint: in, group: group}
+			b[i] = &batchOutpoint{outpoints: []*bt.Input{in}, group: group}
 		}
 		return b
 	}

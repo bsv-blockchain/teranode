@@ -465,3 +465,74 @@ func TestExpiringMap_Expiry(t *testing.T) {
 	m.mu.RUnlock()
 	require.True(t, stored, "precondition: the expired entry is still stored, so the expiry check is what answered")
 }
+
+// TestExpiringMap_WithMaxWeight pins the byte-style bound: the summed weight never passes the cap,
+// the oldest entries go first, an entry heavier than the cap is not kept, and every way out of the
+// map gives its weight back.
+func TestExpiringMap_WithMaxWeight(t *testing.T) {
+	weigh := func(v int) int64 { return int64(v) }
+
+	newMap := func() *ExpiringMap[string, int] {
+		m := New[string, int](time.Hour).WithMaxWeight(10, weigh)
+		t.Cleanup(m.Stop)
+
+		return m
+	}
+
+	t.Run("evicts the oldest until a new entry fits", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("c", 4)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, int64(8), m.Weight())
+		require.Equal(t, 2, m.Len())
+	})
+
+	t.Run("an entry heavier than the cap is not kept and removes the old value", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 3)
+		m.Set("a", 11)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, int64(0), m.Weight())
+		require.False(t, m.SetIfAbsent("b", 11))
+	})
+
+	t.Run("replacing a key counts its weight once", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 6)
+		m.Set("a", 7)
+		require.True(t, m.SetIfAbsent("b", 3))
+
+		require.Equal(t, int64(10), m.Weight())
+		require.Equal(t, 2, m.Len())
+	})
+
+	t.Run("delete, take, expiry and clear give the weight back", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 2)
+		m.Set("b", 3)
+		m.Set("c", 4)
+
+		m.Delete("a")
+		require.Equal(t, int64(7), m.Weight())
+
+		_, ok := m.GetAndDelete("b")
+		require.True(t, ok)
+		require.Equal(t, int64(4), m.Weight())
+
+		m.expiry = -time.Second
+		m.Set("d", 1) // expired at once; "c" still has an hour
+		m.clean()
+		require.Equal(t, int64(4), m.Weight())
+
+		m.expiry = time.Hour
+		m.Set("e", 5)
+		m.Clear()
+		require.Equal(t, int64(0), m.Weight())
+	})
+}
