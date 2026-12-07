@@ -639,6 +639,7 @@ func (sm *SyncManager) highestHeld(wanted []wantedBlock, backstop, unknown int64
 	)
 
 	probes := sm.farProbes.within(wanted)
+	arrivingSizes := sm.streams.arrivingSizes()
 
 	for _, block := range wanted {
 		if block.height > 0 && (lowest == 0 || block.height < lowest) {
@@ -649,7 +650,7 @@ func (sm *SyncManager) highestHeld(wanted []wantedBlock, backstop, unknown int64
 		// request for the top block of the window made each block below it a gap for an hour, so
 		// the backstop never applied.
 		parkedSize, parked := sm.blockPark.heldBytes(block.hash, unknown)
-		arrivingSize, arriving := sm.streams.arrivingSize(block.hash)
+		arrivingSize, arriving := arrivingSizes[block.hash]
 		if !parked && !arriving {
 			continue
 		}

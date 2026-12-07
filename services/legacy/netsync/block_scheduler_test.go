@@ -294,10 +294,9 @@ func offPathManager(t *testing.T, idx uint8, claimedHeight int32) (*SyncManager,
 	return sm, syncPeer, syncRec
 }
 
-// TestScheduler_OffPathSendsOneGetDataToTheSyncPeer pins the off path: one getdata, to the
-// sync peer, holding the first block-size-ladder's worth of headers in list order, with every
-// other peer left alone and the next header still a candidate. The park backstop applies here
-// too (TestScheduler_OffPathHonoursTheBackstop), so the off path is not the old download exactly.
+// TestScheduler_OffPathSendsOneGetDataToTheSyncPeer pins the off path: one getdata to the sync
+// peer with the first ladder's worth of headers in order, other peers untouched, the next header
+// still a candidate. The backstop applies too (TestScheduler_OffPathHonoursTheBackstop).
 func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 	var nonce uint32
 
