@@ -192,6 +192,7 @@ type PeerManager struct {
 	logger    ulogger.Logger
 	tSettings *settings.Settings
 	banList   *BanList
+	txBudget  *byteBudget
 
 	// maxBlockPayload is the node's excessiveblocksize, read once at
 	// construction and given to every stream this manager builds. Server.Init
@@ -335,6 +336,7 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		logger:          logger,
 		tSettings:       tSettings,
 		banList:         banList,
+		txBudget:        newByteBudget(txIngestBudgetBytes),
 		maxBlockPayload: BlockPayloadLimit(tSettings),
 		peers:           make(map[*Peer]*SyncPeer),
 		associations:    make(map[string]*transport.Association),
@@ -1110,7 +1112,9 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		// A bound method value, not manager state snapshotted under a lock:
 		// markTxKnown takes syncMu itself on each call, so there is nothing
 		// to read here ahead of time the way ingestor/fetcher/txIngestor are.
-		MarkTxKnown: m.markTxKnown,
+		MarkTxKnown:       m.markTxKnown,
+		TxBudget:          m.txBudget,
+		ForgetRequestedTx: m.forgetRequestedTx,
 	})
 
 	m.mu.Lock()
@@ -1740,6 +1744,19 @@ func (m *PeerManager) markTxKnown(syncPeer *SyncPeer, hash chainhash.Hash) {
 	m.syncMu.Lock()
 	syncPeer.State.knownTxs.mark(hash)
 	m.syncMu.Unlock()
+}
+
+// forgetRequestedTx clears both "already requested" dedup entries for a
+// transaction the node asked for and then had to drop, so the next inv for it
+// from any peer requests it again.
+func (m *PeerManager) forgetRequestedTx(syncPeer *SyncPeer, hash chainhash.Hash) {
+	if m.blockDownloader != nil && m.blockDownloader.requestedTxns != nil {
+		m.blockDownloader.requestedTxns.Delete(hash)
+	}
+
+	if syncPeer != nil && syncPeer.State != nil && syncPeer.State.requestedTxns != nil {
+		syncPeer.State.requestedTxns.Delete(hash)
+	}
 }
 
 // GetHeaders dispatches the NetMsgType::GETHEADERS event. The refusal is

@@ -379,6 +379,15 @@ type PeerConfig struct {
 	// counterpart of PeerManager.Inv's unconditional knownBlocks.mark for
 	// blocks. nil when sync is not wired; dispatchTx no-ops in that case.
 	MarkTxKnown func(sp *SyncPeer, hash chainhash.Hash)
+
+	// TxBudget is the node-wide byte budget for queued inbound transactions.
+	// Nil means no byte bound, which only tests that build a Peer directly use.
+	TxBudget *byteBudget
+
+	// ForgetRequestedTx clears the "already requested" dedup entries for a
+	// transaction this peer delivered but the queue refused, so the next inv
+	// for it from any peer asks for it again. Nil means nothing to clear.
+	ForgetRequestedTx func(sp *SyncPeer, hash chainhash.Hash)
 }
 
 type PeerSnapshot struct {
@@ -487,37 +496,11 @@ type Peer struct {
 // peer's slow validation cannot starve another's, at the cost of a bound
 // chosen per peer rather than once for the whole node.
 //
-// The bound is on message COUNT, not bytes (review round 1, Important 3):
-// each of the 100 slots retains a whole *wire.MsgTx, decoded, not a fixed-
-// size record, so "100 pointers, negligible" — this comment's own earlier,
-// incorrect claim — understated the real cost by ignoring what each
-// pointer keeps alive. The honest per-entry ceiling is whatever go-wire
-// currently allows one MsgTx to declare: MsgTx.MaxPayloadLength returns
-// MaxBlockPayload() (go-wire msg_tx.go), i.e. a tx has NO size limit of its
-// own distinct from a block's. That ceiling tracks the excessive-block-size
-// value passed to wire.SetLimits, which Server.Init takes from
-// BlockPayloadLimit: the configured excessiveblocksize, or 4,294,967,296
-// bytes (4 GiB) when that is unset or not positive — NOT go-wire's
-// own pre-SetLimits default of 32,000,000 (giving a 64 MiB maxMessagePayload
-// pre-check and a ~30.5 MiB per-tx mpl at that default; neither is the
-// figure that applies here). So the true worst case for THIS node is
-// excessiveblocksize per queued entry: 4 GiB at the fallback, and
-// 400 GiB (100 * 4 GiB) per peer at this bound — a ceiling that
-// predates this task (it governs every non-block message type, not
-// something Task 14 introduced) but whose blast radius this queue widens:
-// before, one such tx was decoded, validated-or-rejected, and released by a
-// single synchronous call; now up to 100 can be retained per peer at once.
-// In practice bandwidth and time to deliver that many maximal-size messages
-// bound this far below the theoretical figure, and the transport's own
-// Conn.Inbound() channel (128 deep, same byte-unboundedness) sits upstream
-// of this one with an identical property already — but the theoretical
-// number is the one a later reader should be able to trust, so it is
-// stated plainly here rather than rounded down to "negligible."
-//
-// Aggregate cost across N connected peers is N*txIngestQueueDepth entries
-// (not bytes, per above) — at a few hundred peers, still a smaller entry
-// count than legacy's own single 10,000-deep queue, and unlike that queue
-// this one only ever holds tx messages, not headers/blocks/invs as well.
+// This bound is on message count. The bytes a queued entry holds are bounded
+// separately, node-wide, by txIngestBudgetBytes (see byteBudget): a transaction
+// has no size limit below the block payload limit, so a count alone would let a
+// few peers hold gigabytes. A transaction the budget or this queue refuses is
+// dropped and its dedup entries cleared, so the next inv asks for it again.
 const txIngestQueueDepth = 100
 
 // ingestReport is one finished ingest, delivered to the Run goroutine so the
@@ -591,6 +574,9 @@ func (p *Peer) Run(ctx context.Context) error {
 	defer cancel()
 
 	defer p.goneOnce.Do(func() { close(p.gone) })
+	// Runs after Run's loop, the only caller of queueTx, has ended, so no
+	// transaction can be queued behind this drain.
+	defer p.drainTxQueue()
 
 	p.cfg.Conn.Start(ctx)
 
@@ -1397,12 +1383,35 @@ func (p *Peer) startIngestRequest(ctx context.Context, hash chainhash.Hash, req 
 // (PeerSnapshot.TxDropped) is the counter for the aggregate signal; see its
 // own doc comment for what it does and does not yet reach.
 func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
+	size := int64(msg.SerializeSize())
+
+	if p.cfg.TxBudget != nil && !p.cfg.TxBudget.tryCharge(size) {
+		p.dropTx(hash, "byte budget exhausted")
+
+		return
+	}
+
 	select {
 	case p.txMsgCh <- msg:
 	default:
-		p.txDropped.Add(1)
-		p.cfg.Logger.Warnf("[svp2p] tx ingest queue full for %s, dropping %s (%d dropped so far)",
-			p.cfg.Conn.RemoteAddr(), hash, p.txDropped.Load())
+		if p.cfg.TxBudget != nil {
+			p.cfg.TxBudget.release(size)
+		}
+
+		p.dropTx(hash, "queue full")
+	}
+}
+
+// dropTx counts and logs a refused inbound transaction and clears its dedup
+// entries, so a transaction this node asked for is asked for again on the next
+// inv instead of being lost until the entries expire.
+func (p *Peer) dropTx(hash chainhash.Hash, reason string) {
+	p.txDropped.Add(1)
+	p.cfg.Logger.Warnf("[svp2p] tx ingest %s for %s, dropping %s (%d dropped so far)",
+		reason, p.cfg.Conn.RemoteAddr(), hash, p.txDropped.Load())
+
+	if p.cfg.ForgetRequestedTx != nil {
+		p.cfg.ForgetRequestedTx(p.cfg.SyncPeer, hash)
 	}
 }
 
@@ -1413,13 +1422,36 @@ func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
 // capacity. It stops on ctx cancellation or p.gone, the same two shutdown
 // signals serveLoop uses.
 func (p *Peer) txIngestLoop(ctx context.Context) {
+	defer p.drainTxQueue()
+
 	for {
 		select {
 		case msg := <-p.txMsgCh:
 			p.ingestTx(ctx, msg)
+			p.releaseTx(msg)
 		case <-p.gone:
 			return
 		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// releaseTx returns a queued transaction's bytes to the node-wide budget.
+func (p *Peer) releaseTx(msg *wire.MsgTx) {
+	if p.cfg.TxBudget != nil {
+		p.cfg.TxBudget.release(int64(msg.SerializeSize()))
+	}
+}
+
+// drainTxQueue releases the budget held by transactions still queued when the
+// worker stops, so a departed peer never leaves bytes charged.
+func (p *Peer) drainTxQueue() {
+	for {
+		select {
+		case msg := <-p.txMsgCh:
+			p.releaseTx(msg)
+		default:
 			return
 		}
 	}
