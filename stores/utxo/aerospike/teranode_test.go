@@ -1,11 +1,10 @@
 package aerospike
 
 import (
-	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
-	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -123,6 +122,20 @@ func TestParseLuaMapResponse(t *testing.T) {
 			},
 		},
 		{
+			// The native dispatcher may encode the idempotent list as a typed
+			// integer slice, as it does blockIDs. A bare []interface{} assertion
+			// rejected it and failed every spend in the record.
+			name: "native response with a typed idempotent slice",
+			response: map[string]interface{}{
+				"status":     "OK",
+				"idempotent": []int64{0, 3},
+			},
+			expectError: false,
+			validateResult: func(t *testing.T, result *LuaMapResponse) {
+				assert.Equal(t, []int{0, 3}, result.Idempotent)
+			},
+		},
+		{
 			name: "minimal response with only status",
 			response: map[interface{}]interface{}{
 				"status": "ERROR",
@@ -182,7 +195,7 @@ func TestParseLuaMapResponse(t *testing.T) {
 				"blockIDs": []interface{}{100, "not an int", 102},
 			},
 			expectError:   true,
-			errorContains: "invalid blockID at index 1",
+			errorContains: "invalid blockIDs entry at index 1",
 		},
 		{
 			name: "invalid errors type",
@@ -418,22 +431,10 @@ func TestLuaDigest(t *testing.T) {
 
 func TestRegisterLuaIfNecessary_ReregistersChangedContent(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
-	ctx := context.Background()
 
-	container, err := runAerospikeTestContainer(ctx)
-	test.SkipIfContainerUnavailable(t, err)
+	srv := acquireOwnTestServerForInternalTests(t)
 
-	t.Cleanup(func() {
-		_ = container.Terminate(ctx)
-	})
-
-	host, err := container.Host(ctx)
-	require.NoError(t, err)
-
-	port, err := container.ServicePort(ctx)
-	require.NoError(t, err)
-
-	client, err := uaerospike.NewClient(host, port)
+	client, err := uaerospike.NewClient(srv.Host, srv.Port)
 	require.NoError(t, err)
 
 	t.Cleanup(client.Close)
@@ -479,4 +480,56 @@ func TestRegisterLuaIfNecessary_ReregistersChangedContent(t *testing.T) {
 	}
 
 	require.Equal(t, 1, count)
+}
+
+// A reply's lanePos is the spent record's position, 0 when the server says the record holds none,
+// and absent when the server says nothing; only 0 lets a spender treat the record as holding none.
+func TestParseLuaMapResponse_LanePosition(t *testing.T) {
+	s := &Store{}
+	position := lane.Pack(201, 7)
+
+	for _, tc := range []struct {
+		name          string
+		response      interface{}
+		has, noneSaid bool
+	}{
+		{"a position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(position))}, true, false},
+		{"none said", map[interface{}]interface{}{"status": "OK", "lanePos": 0}, false, true},
+		{"nothing said", map[interface{}]interface{}{"status": "OK"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := s.ParseLuaMapResponse(tc.response)
+			require.NoError(t, err)
+			require.Equal(t, tc.has, res.HasLanePosition)
+			require.Equal(t, tc.noneSaid, res.NoLanePosition)
+
+			if tc.has {
+				require.Equal(t, position, res.LanePosition)
+			}
+
+			res.Reset()
+			require.False(t, res.NoLanePosition)
+		})
+	}
+}
+
+// TestLuaMapResponseResetClearsIdempotent: responses are pooled, so Reset must
+// drop the idempotent indexes. A stale list would mark the next response's
+// fresh writes as idempotent matches, and a failed call would then leave those
+// writes in place, spent by a transaction the store does not hold.
+func TestLuaMapResponseResetClearsIdempotent(t *testing.T) {
+	s := &Store{}
+
+	res, err := s.ParseLuaMapResponse(map[interface{}]interface{}{
+		"status":            "OK",
+		"idempotent":        []interface{}{0, 2},
+		"idempotentHeights": map[interface{}]interface{}{0: 1200, 2: int64(1300)},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 2}, res.Idempotent, "fixture: the list is parsed")
+	require.Equal(t, map[int]uint32{0: 1200, 2: 1300}, res.IdempotentHeights, "fixture: the heights are parsed")
+
+	res.Reset()
+	require.Nil(t, res.Idempotent)
+	require.Nil(t, res.IdempotentHeights)
 }

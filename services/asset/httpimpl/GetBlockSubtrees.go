@@ -160,33 +160,38 @@ func (h *HTTP) getBlockSubtrees(c echo.Context, mode ReadMode) error {
 		numNodes    int
 	)
 
-	data := make([]SubtreeMeta, 0, limit)
+	// Cut the page out of the block's subtrees first, so the allocation is sized
+	// by subtrees that exist, not by the limit and offset from the query string.
+	var page []*chainhash.Hash
+	if offset < len(block.Subtrees) {
+		page = block.Subtrees[offset:]
+	}
 
-	if len(block.Subtrees) > 0 {
-		for i := offset; i < offset+limit; i++ {
-			if i >= len(block.Subtrees) {
-				break
-			}
+	if limit < len(page) {
+		page = page[:limit]
+	}
 
-			subtreeHash := block.Subtrees[i]
+	data := make([]SubtreeMeta, 0, len(page))
 
-			// do not check for error here, we will just return an empty row for the subtree
-			subtreeHead, numNodes, _ = h.repository.GetSubtreeHead(ctx, subtreeHash)
+	for j, subtreeHash := range page {
+		i := offset + j
 
-			if subtreeHead != nil {
-				data = append(data, SubtreeMeta{
-					Index:   i,
-					Hash:    subtreeHash.String(),
-					TxCount: numNodes,
-					Fee:     subtreeHead.Fees,
-					Size:    subtreeHead.SizeInBytes,
-				})
-			} else {
-				data = append(data, SubtreeMeta{
-					Index: i,
-					Hash:  subtreeHash.String(),
-				})
-			}
+		// do not check for error here, we will just return an empty row for the subtree
+		subtreeHead, numNodes, _ = h.repository.GetSubtreeHead(ctx, subtreeHash)
+
+		if subtreeHead != nil {
+			data = append(data, SubtreeMeta{
+				Index:   i,
+				Hash:    subtreeHash.String(),
+				TxCount: numNodes,
+				Fee:     subtreeHead.Fees,
+				Size:    subtreeHead.SizeInBytes,
+			})
+		} else {
+			data = append(data, SubtreeMeta{
+				Index: i,
+				Hash:  subtreeHash.String(),
+			})
 		}
 	}
 

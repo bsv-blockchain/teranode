@@ -2,8 +2,11 @@ package subtreevalidation
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,15 +23,25 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	testaerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,10 +58,18 @@ type countingStore struct {
 	// callers are the callers the lists named, in order.
 	mu      sync.Mutex
 	callers []utxo.Caller
+
+	// beforeFirstMulti, when set, runs once before the first list is written: another writer.
+	beforeFirstMulti func()
+	firstMulti       sync.Once
 }
 
 func (c *countingStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
 	c.multiCalls.Add(1)
+
+	if c.beforeFirstMulti != nil {
+		c.firstMulti.Do(c.beforeFirstMulti)
+	}
 
 	if options, err := utxo.ParseCreateOptions(opts...); err == nil {
 		c.mu.Lock()
@@ -67,12 +88,12 @@ type publishSpy struct {
 	published map[chainhash.Hash]bool
 }
 
-func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool) {
+func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, inBlock bool, parentLanes []uint64) {
 	p.mu.Lock()
 	p.published[*txHash] = inBlock
 	p.mu.Unlock()
 
-	p.Validator.PublishTxMeta(txMeta, txHash, inBlock)
+	p.Validator.PublishTxMeta(txMeta, txHash, inBlock, parentLanes)
 }
 
 // spyChecker records which transactions reached the script check.
@@ -102,22 +123,60 @@ type batchedFixture struct {
 // the test height so no median-time lookups are needed.
 func newBatchedFixture(t *testing.T, state blockchain.FSMStateType) *batchedFixture {
 	t.Helper()
+
+	return newBatchedFixtureWithParams(t, state, func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{})
+}
+
+// fixtureWraps lets a test wrap the server's blockchain client and validator before the server
+// starts, so its background goroutines never see the clients change. A nil field wraps nothing.
+type fixtureWraps struct {
+	client    func(blockchain.ClientI) blockchain.ClientI
+	validator func(*publishSpy) validator.Interface
+	// store builds the UTXO store in place of the sqlitememory one.
+	store func(t *testing.T) utxo.Store
+	// logger is every service's logger in place of a TestLogger.
+	logger ulogger.Logger
+	// settings adjusts the settings before any service is built.
+	settings func(*settings.Settings)
+}
+
+// newBatchedFixtureWithParams is newBatchedFixture with the regtest chain params adjusted by
+// adjust instead of only pushing CSV above the test height, and the clients wrapped by wraps.
+func newBatchedFixtureWithParams(t *testing.T, state blockchain.FSMStateType, adjust func(params *chaincfg.Params), wraps fixtureWraps) *batchedFixture {
+	t.Helper()
 	InitPrometheusMetrics()
 
 	ctx := newCancelCtx(t)
-	logger := ulogger.TestLogger{}
+
+	var logger ulogger.Logger = ulogger.TestLogger{}
+	if wraps.logger != nil {
+		logger = wraps.logger
+	}
 
 	tSettings := test.CreateBaseTestSettings(t)
 	params := *tSettings.ChainCfgParams
-	params.CSVHeight = 1_000_000
+	adjust(&params)
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.Disabled = true
 
-	storeURL, err := url.Parse("sqlitememory:///" + t.Name())
-	require.NoError(t, err)
+	if wraps.settings != nil {
+		wraps.settings(tSettings)
+	}
 
-	base, err := sql.New(ctx, logger, tSettings, storeURL)
-	require.NoError(t, err)
+	var base utxo.Store
+
+	if wraps.store != nil {
+		base = wraps.store(t)
+	} else {
+		storeURL, err := url.Parse("sqlitememory:///" + t.Name())
+		require.NoError(t, err)
+
+		sqlStore, err := sql.New(ctx, logger, tSettings, storeURL)
+		require.NoError(t, err)
+
+		base = sqlStore
+	}
+
 	require.NoError(t, base.SetBlockHeight(batchedTestHeight-1))
 	require.NoError(t, base.SetMedianBlockTime(uint32(time.Now().Unix()))) //nolint:gosec
 
@@ -128,7 +187,7 @@ func newBatchedFixture(t *testing.T, state blockchain.FSMStateType) *batchedFixt
 	localClient, err := blockchain.NewLocalClient(logger, tSettings, &blockchainstore.MockStore{}, subtreeStore, base)
 	require.NoError(t, err)
 
-	blockchainClient := &fsmStateOverrideClient{ClientI: localClient, state: state}
+	blockchainClient := &fsmStateOverrideClient{ClientI: localClient, state: state, tipHeight: batchedTestHeight - 1}
 
 	txmeta := kafka.NewKafkaAsyncProducerMockWithBuffer(10_000)
 
@@ -138,7 +197,20 @@ func newBatchedFixture(t *testing.T, state blockchain.FSMStateType) *batchedFixt
 	nilConsumer := &kafka.KafkaConsumerGroup{}
 	spy := &publishSpy{Validator: v.(*validator.Validator), published: map[chainhash.Hash]bool{}}
 
-	server, err := New(ctx, logger, tSettings, subtreeStore, blobmemory.New(), store, spy, blockchainClient, nilConsumer, nilConsumer, nil, nil)
+	var (
+		serverClient    blockchain.ClientI  = blockchainClient
+		serverValidator validator.Interface = spy
+	)
+
+	if wraps.client != nil {
+		serverClient = wraps.client(blockchainClient)
+	}
+
+	if wraps.validator != nil {
+		serverValidator = wraps.validator(spy)
+	}
+
+	server, err := New(ctx, logger, tSettings, subtreeStore, blobmemory.New(), store, serverValidator, serverClient, nilConsumer, nilConsumer, nil, nil)
 	require.NoError(t, err)
 
 	return &batchedFixture{server: server, store: store, txmeta: txmeta, validator: v.(*validator.Validator)}
@@ -177,6 +249,9 @@ func storedRoot(t *testing.T, f *batchedFixture, seed uint32, script *bscript.Sc
 
 	input := &bt.Input{PreviousTxOutIndex: 0, UnlockingScript: bscript.NewFromBytes([]byte{0x00}), SequenceNumber: 0xffffffff}
 	require.NoError(t, input.PreviousTxIDAdd(&chainhash.Hash{0xaa, byte(seed)}))
+	// The parent output it names is never read; a store that prices a create (Aerospike) needs it.
+	input.PreviousTxSatoshis = 3_000_000
+	input.PreviousTxScript = script
 	root.Inputs = append(root.Inputs, input)
 	root.AddOutput(&bt.Output{Satoshis: 1_000_000, LockingScript: script})
 	root.AddOutput(&bt.Output{Satoshis: 1_000_000, LockingScript: script})
@@ -346,32 +421,429 @@ func requireAbsent(t *testing.T, f *batchedFixture, txs []*bt.Tx) {
 	}
 }
 
-// The batch path: catch-up above the checkpoint writes the block through
-// SpendAndCreateMulti, creates every record unmined, publishes txmeta for each
-// and hands nothing to block assembly (the validator has no block assembly
-// client here, so a hand-off would fail the block).
+// Catch-up above the checkpoint writes the block through SpendAndCreateMulti, records unmined, with
+// no block assembly hand-off. With lane positions on, a parent without one costs its children's
+// txmeta entries their parent positions, or, under strict input, the block's batch path.
 func TestCheckBlockSubtreesBatched_WritesThroughSpendAndCreateMulti(t *testing.T) {
-	f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+	for _, tc := range []struct {
+		name   string
+		shadow bool
+		strict bool
+	}{
+		{name: "lane positions off"},
+		{name: "shadow, parents without positions", shadow: true},
+		{name: "strict, parents without positions", strict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
 
-	roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue), storedRoot(t, f, 3, opTrue), storedRoot(t, f, 4, opTrue)}
-	txs := chainedTxs(t, roots, 6)
+			var roots []*bt.Tx
+
+			for seed := uint32(1); seed <= 4; seed++ {
+				roots = append(roots, storedRoot(t, f, seed, opTrue))
+			}
+
+			txs := chainedTxs(t, roots, 6)
+
+			if tc.shadow {
+				// The roots were stored without positions; what the block creates gets one.
+				positions := make([]uint64, len(txs))
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
+
+				source := f.store.Store.(interface {
+					SetLanePositionSource(utxo.LanePositionSource)
+				})
+				source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+				t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "lenient shadow keeps the batch path")
+
+				rootHashes := map[chainhash.Hash]bool{}
+				for _, root := range roots {
+					rootHashes[*root.TxIDChainHash()] = true
+				}
+
+				published := publishedTxMeta(t, f, txs)
+
+				for i, tx := range txs {
+					want := txmetacache.WireActionADDLane
+
+					for _, in := range tx.Inputs {
+						if rootHashes[*in.PreviousTxIDChainHash()] {
+							want = txmetacache.WireActionADDOwn
+						}
+					}
+
+					require.Equal(t, want, published[*tx.TxIDChainHash()].action, "tx %d: own position only when a parent has none", i)
+				}
+
+				require.InDelta(t, refusedBefore, strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0, "nothing is refused while lane input is lenient")
+
+				return
+			}
+
+			if tc.strict {
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+				refusedBefore := strictParentRefusals(t)
+
+				require.Error(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Greater(t, strictParentRefusals(t), refusedBefore, "the per-transaction path's parent read refuses the positionless parent")
+				require.Zero(t, f.store.multiCalls.Load(), "no transaction with a positionless parent is written by the batch path")
+				requireAbsent(t, f, txs)
+
+				return
+			}
+
+			require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+			require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint must take the batch path")
+
+			f.store.mu.Lock()
+			for i, c := range f.store.callers {
+				require.Equal(t, utxo.CallerSubtreeValidation, c, "list %d names subtree validation for the burned lane position counter", i)
+			}
+			f.store.mu.Unlock()
+
+			requireCreatedUnmined(t, f, txs)
+
+			spy := f.server.validatorClient.(*publishSpy)
+			for i, tx := range txs {
+				inBlock, ok := spy.published[*tx.TxIDChainHash()]
+				require.True(t, ok, "txmeta must be published for created tx %d", i)
+				require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
+			}
+		})
+	}
+}
+
+// Under strict input a same-list parent another writer created after the pre-check has no position
+// the batch path knows, and on SQLite its child's spend answers none: the child is written, its
+// txmeta entry is refused, counted and not published.
+func TestCheckBlockSubtreesBatched_StrictRefusesAParentCreatedByAnotherWriter(t *testing.T) {
+	logger := &errorCaptureLogger{Logger: ulogger.TestLogger{}}
+	f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS,
+		func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{
+			logger: logger,
+			// No txmeta batcher: each entry is on the topic before PublishTxMeta returns.
+			settings: func(s *settings.Settings) { s.Validator.TxMetaKafkaBatchSize = 0 },
+		})
+
+	positions := make([]uint64, 64)
+	for i := range positions {
+		positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	source := f.store.Store.(interface {
+		SetLanePositionSource(utxo.LanePositionSource)
+	})
+	source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+	f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	f.server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	var roots []*bt.Tx
+	for seed := uint32(1); seed <= 4; seed++ {
+		roots = append(roots, storedRoot(t, f, seed, opTrue))
+	}
+
+	txs := chainedTxs(t, roots, 2)
+	parent := txs[0]
+
+	var children []*bt.Tx
+
+	for _, tx := range txs {
+		for _, in := range tx.Inputs {
+			if in.PreviousTxIDChainHash().IsEqual(parent.TxIDChainHash()) {
+				children = append(children, tx)
+				break
+			}
+		}
+	}
+
+	require.NotEmpty(t, children)
+
+	byHash := map[chainhash.Hash]*bt.Tx{}
+	for _, tx := range append(slices.Clone(roots), txs...) {
+		byHash[*tx.TxIDChainHash()] = tx
+	}
+
+	extended := parent.Clone()
+	for _, in := range extended.Inputs {
+		out := byHash[*in.PreviousTxIDChainHash()].Outputs[in.PreviousTxOutIndex]
+		in.PreviousTxSatoshis = out.Satoshis
+		in.PreviousTxScript = out.LockingScript
+	}
+
+	f.store.beforeFirstMulti = func() {
+		_, _, err := f.store.Store.SpendAndCreate(context.Background(), extended, batchedTestHeight, utxo.WithCreateOnly())
+		require.NoError(t, err)
+	}
+
+	refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
 
 	require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
-	require.Positive(t, f.store.multiCalls.Load(), "catch-up above the checkpoint must take the batch path")
+	require.Positive(t, f.store.multiCalls.Load(), "the block takes the batch path")
+	requireCreatedUnmined(t, f, children)
+	require.InDelta(t, refusedBefore+float64(len(children)), strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0, "each child's entry is refused once")
 
-	f.store.mu.Lock()
-	for i, c := range f.store.callers {
-		require.Equal(t, utxo.CallerSubtreeValidation, c, "list %d names subtree validation for the burned lane position counter", i)
+	var others []*bt.Tx
+
+	for _, tx := range txs[1:] {
+		if !slices.Contains(children, tx) {
+			others = append(others, tx)
+		}
 	}
-	f.store.mu.Unlock()
 
-	requireCreatedUnmined(t, f, txs)
+	published := map[chainhash.Hash]txmetaEntry{}
+	for len(f.txmeta.PublishChannel()) > 0 {
+		decodeTxMetaMessage(t, (<-f.txmeta.PublishChannel()).Value, published)
+	}
 
-	spy := f.server.validatorClient.(*publishSpy)
-	for i, tx := range txs {
-		inBlock, ok := spy.published[*tx.TxIDChainHash()]
-		require.True(t, ok, "txmeta must be published for created tx %d", i)
-		require.True(t, inBlock, "published as in-block, as the validator publishes block transactions")
+	for _, other := range others {
+		_, ok := published[*other.TxIDChainHash()]
+		require.True(t, ok, "an entry with every parent position is published")
+	}
+
+	for _, child := range children {
+		_, ok := published[*child.TxIDChainHash()]
+		require.False(t, ok, "a refused entry is not published")
+	}
+
+	refusedLogs := 0
+
+	for _, line := range logger.errorLines() {
+		for _, child := range children {
+			if strings.Contains(line, "failed to serialize/enqueue txmeta") && strings.Contains(line, child.TxIDChainHash().String()) {
+				refusedLogs++
+			}
+		}
+	}
+
+	require.Equal(t, len(children), refusedLogs, "each refused entry is logged once at error")
+}
+
+// At shadow and under strict lane input the batch path publishes each created transaction's txmeta
+// as ADDLane with every parent's position in TxInpoints order, whether the parent was read from the
+// store, created in this or an earlier list, or stored before the block.
+func TestCheckBlockSubtreesBatched_PublishesParentLanePositions(t *testing.T) {
+	for _, backend := range []struct {
+		name  string
+		store func(t *testing.T) utxo.Store
+	}{
+		{"sqlite", nil},
+		{"utxoset", batchedUtxosetStore},
+		{"aerospike", batchedAerospikeStore},
+	} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/strict=%t", backend.name, strict), func(t *testing.T) {
+				ctx := t.Context()
+
+				f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS,
+					func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 }, fixtureWraps{store: backend.store})
+
+				positions := make([]uint64, 256)
+				for i := range positions {
+					positions[i] = lane.Pack(2, uint64(i)+1) //nolint:gosec // i counts up from 0
+				}
+
+				source := f.store.Store.(interface {
+					SetLanePositionSource(utxo.LanePositionSource)
+				})
+				source.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+				t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+				f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				f.server.settings.UtxoStore.SetLaneConversionFinished(strict)
+				// Lists of 5, so a parent can come from an earlier list.
+				f.server.settings.SubtreeValidation.SpendAndCreateMultiMaxTxs = 5
+
+				var roots []*bt.Tx
+				for seed := uint32(1); seed <= 4; seed++ {
+					roots = append(roots, storedRoot(t, f, seed, opTrue))
+				}
+
+				txs := chainedTxs(t, roots, 4)
+				last := txs[len(txs)-1]
+				txs = append(txs, opTrueTx(t, 9_001, []*bt.Tx{last, last, roots[3]}, []uint32{0, 1, 1}))
+
+				// Stored before the block: the pre-check drops it, and its children name the position
+				// the pre-check read. It spends output 0 of roots[1].
+				stored := txs[1].Clone()
+				stored.Inputs[0].PreviousTxSatoshis = roots[1].Outputs[0].Satoshis
+				stored.Inputs[0].PreviousTxScript = roots[1].Outputs[0].LockingScript
+
+				_, _, err := f.store.SpendAndCreate(ctx, stored, batchedTestHeight, utxo.WithIgnoreLocked(true))
+				require.NoError(t, err)
+
+				refusedBefore := strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing)
+
+				require.NoError(t, checkBlock(t, f, storeBlock(t, f, txs, false)))
+				require.Positive(t, f.store.multiCalls.Load(), "parents with positions keep the batch path")
+				requireCreatedUnmined(t, f, txs)
+
+				created := append([]*bt.Tx{txs[0]}, txs[2:]...)
+				entries := publishedTxMeta(t, f, created)
+
+				for i, tx := range created {
+					entry := entries[*tx.TxIDChainHash()]
+					require.Equal(t, txmetacache.WireActionADDLane, entry.action, "tx %d goes out in the lane encoding", i)
+
+					var data meta.Data
+
+					parents, err := meta.NewDataFromLaneMetaBytes(entry.content, &data)
+					require.NoError(t, err)
+					require.Equal(t, storedLanePosition(t, f, tx.TxIDChainHash()), data.LanePosition, "tx %d names its own position", i)
+					require.Equal(t, storedParentPositions(t, f, tx), parents, "tx %d names each parent's position", i)
+				}
+
+				require.InDelta(t, refusedBefore, strictRefusals(t, "validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing), 0)
+			})
+		}
+	}
+}
+
+// batchedUtxosetStore is a utxoset store at shadow on a database with every lane column, as after
+// prepare-lane-schema and a restart, so a spend answers its parent's position.
+func batchedUtxosetStore(t *testing.T) utxo.Store {
+	t.Helper()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	ts := test.CreateBaseTestSettings(t)
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	prepare, err := utxoset.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+	require.NoError(t, prepare.PrepareLaneSchema(t.Context()))
+	require.NoError(t, prepare.Close(t.Context()))
+
+	s, err := utxoset.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	return s
+}
+
+// batchedAerospikeStore is an Aerospike store at shadow that keeps one output on the master record,
+// so every later output lives on a page record.
+func batchedAerospikeStore(t *testing.T) utxo.Store {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testaerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	ts := test.CreateBaseTestSettings(t)
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ts.UtxoStore.UtxoBatchSize = 1
+
+	s, err := utxoaerospike.New(t.Context(), ulogger.TestLogger{}, ts, u)
+	require.NoError(t, err)
+
+	return s
+}
+
+// storedLanePosition is the lane position the store holds for hash's record.
+func storedLanePosition(t *testing.T, f *batchedFixture, hash *chainhash.Hash) uint64 {
+	t.Helper()
+
+	data, err := f.store.Get(t.Context(), hash, fields.LanePosition)
+	require.NoError(t, err)
+	require.True(t, lane.Valid(data.LanePosition), "%s has a position", hash)
+
+	return data.LanePosition
+}
+
+// storedParentPositions is the stored lane position of each distinct parent of tx, in TxInpoints
+// order: the order its inputs first name them.
+func storedParentPositions(t *testing.T, f *batchedFixture, tx *bt.Tx) []uint64 {
+	t.Helper()
+
+	var (
+		seen      []chainhash.Hash
+		positions []uint64
+	)
+
+	for _, in := range tx.Inputs {
+		parent := *in.PreviousTxIDChainHash()
+		if slices.Contains(seen, parent) {
+			continue
+		}
+
+		seen = append(seen, parent)
+		positions = append(positions, storedLanePosition(t, f, &parent))
+	}
+
+	return positions
+}
+
+// publishedTxMeta reads the validator's txmeta messages, in the v1 batch format (txmetaMessage),
+// until there is an entry for every one of txs, and returns the last entry for each hash.
+func publishedTxMeta(t *testing.T, f *batchedFixture, txs []*bt.Tx) map[chainhash.Hash]txmetaEntry {
+	t.Helper()
+
+	entries := map[chainhash.Hash]txmetaEntry{}
+	deadline := time.After(10 * time.Second)
+
+	for {
+		missing := 0
+
+		for _, tx := range txs {
+			if _, ok := entries[*tx.TxIDChainHash()]; !ok {
+				missing++
+			}
+		}
+
+		if missing == 0 {
+			return entries
+		}
+
+		select {
+		case msg := <-f.txmeta.PublishChannel():
+			decodeTxMetaMessage(t, msg.Value, entries)
+		case <-deadline:
+			t.Fatalf("txmeta for %d of %d transactions was never published", missing, len(txs))
+		}
+	}
+}
+
+// decodeTxMetaMessage adds every entry of one v1 txmeta Kafka message to entries.
+func decodeTxMetaMessage(t *testing.T, b []byte, entries map[chainhash.Hash]txmetaEntry) {
+	t.Helper()
+	require.GreaterOrEqual(t, len(b), 4)
+
+	count := binary.LittleEndian.Uint32(b)
+	b = b[4:]
+
+	for range count {
+		require.GreaterOrEqual(t, len(b), 37)
+
+		hash := chainhash.Hash(b[:32])
+		action := b[32]
+		size := binary.LittleEndian.Uint32(b[33:37])
+		b = b[37:]
+
+		require.GreaterOrEqual(t, len(b), int(size))
+		entries[hash] = txmetaEntry{hash: hash, action: action, content: b[:size]}
+		b = b[size:]
 	}
 }
 
@@ -504,7 +976,7 @@ func TestProcessTransactionsBatched_ForgedExtensionFails(t *testing.T) {
 	checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
 	require.True(t, ok)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{forged}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{forged}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.ErrorIs(t, err, errors.ErrTxInvalid)
 	requireAbsent(t, f, []*bt.Tx{forged})
 }
@@ -527,7 +999,7 @@ func TestProcessTransactionsBatched_CoinbaseIsNeverAParent(t *testing.T) {
 
 	spy := &spyChecker{BlockBatchChecker: inner, checked: map[chainhash.Hash]bool{}}
 
-	_ = f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{coinbase, spender}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	_ = f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{coinbase, spender}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 
 	require.False(t, spy.checked[*spender.TxIDChainHash()], "a spend of the subtree data's coinbase must not reach the batch script check")
 	require.False(t, spy.checked[*coinbase.TxIDChainHash()])
@@ -546,11 +1018,11 @@ func TestProcessTransactionsBatched_InvalidBodiesFailBeforeWriting(t *testing.T)
 	a := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
 	b := opTrueTx(t, 2, []*bt.Tx{root}, []uint32{0})
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{a, b}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{a, b}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.ErrorIs(t, err, errors.ErrBlockInvalid)
 
 	child := opTrueTx(t, 3, []*bt.Tx{a}, []uint32{0})
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{child, a}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{child, a}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.ErrorIs(t, err, errors.ErrBlockInvalid)
 
 	require.Zero(t, f.store.multiCalls.Load())
@@ -577,7 +1049,7 @@ func TestProcessTransactionsBatched_FailedSpendGoesThroughTodaysPath(t *testing.
 	winner := opTrueTx(t, 2, []*bt.Tx{roots[1]}, []uint32{0})
 	child := opTrueTx(t, 3, []*bt.Tx{winner}, []uint32{0})
 
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.NoError(t, err)
 	require.Positive(t, f.store.multiCalls.Load())
 
@@ -600,7 +1072,7 @@ func TestProcessTransactionsBatched_CutsLists(t *testing.T) {
 	roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue), storedRoot(t, f, 3, opTrue)}
 	txs := chainedTxs(t, roots, 4)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), f.store.multiCalls.Load(), "12 transactions in lists of 4")
 	requireCreatedUnmined(t, f, txs)
@@ -739,7 +1211,7 @@ func TestProcessTransactionsBatched_StoreFaultIsRetryable(t *testing.T) {
 	checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
 	require.True(t, ok)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
 	require.ErrorIs(t, err, errors.ErrProcessing)
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
 	require.NotErrorIs(t, err, errors.ErrBlockInvalid)
@@ -796,7 +1268,7 @@ func TestProcessTransactionsBatched_StepMetricsSeparateReadsFromChecks(t *testin
 
 		resolveBefore, tailBefore := batchStepSum(t, "resolve"), batchStepSum(t, "check_after_reads")
 
-		require.NoError(t, f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{}))
+		require.NoError(t, f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}))
 
 		require.GreaterOrEqual(t, batchStepSum(t, "resolve")-resolveBefore, delay.Seconds(), "resolve covers the parent reads")
 		require.Less(t, batchStepSum(t, "check_after_reads")-tailBefore, delay.Seconds(), "a fast check leaves little after the reads")
@@ -812,8 +1284,330 @@ func TestProcessTransactionsBatched_StepMetricsSeparateReadsFromChecks(t *testin
 
 		tailBefore := batchStepSum(t, "check_after_reads")
 
-		require.NoError(t, f.server.processTransactionsBatched(context.Background(), &slowChecker{BlockBatchChecker: inner, delay: delay}, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, map[uint32]bool{}))
+		require.NoError(t, f.server.processTransactionsBatched(context.Background(), &slowChecker{BlockBatchChecker: inner, delay: delay}, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}))
 
 		require.GreaterOrEqual(t, batchStepSum(t, "check_after_reads")-tailBefore, delay.Seconds(), "a slow check shows after the reads")
 	})
+}
+
+// forkAnswerClient serves a candidate branch (headers newest first, ending at the parent) to the
+// header reads, reports metas from onChainFrom on as on the current chain, and passes other calls
+// on. A real store cannot cheaply hold a chain at the fixture's height of 20,000.
+type forkAnswerClient struct {
+	blockchain.ClientI
+	headers     []*model.BlockHeader
+	metas       []*model.BlockHeaderMeta
+	onChainFrom int
+	pageErr     error // when set, GetBlockHeadersByParentLinks fails with it
+}
+
+func (c *forkAnswerClient) index(hash *chainhash.Hash) int {
+	for i, h := range c.headers {
+		if h.Hash().IsEqual(hash) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func (c *forkAnswerClient) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if i := c.index(hash); i >= 0 {
+		return c.headers[i], c.metas[i], nil
+	}
+
+	return c.ClientI.GetBlockHeader(ctx, hash)
+}
+
+func (c *forkAnswerClient) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if i := c.index(hash); i >= 0 {
+		end := min(i+int(n), len(c.headers)) //nolint:gosec // test sizes are small
+
+		return c.headers[i:end], c.metas[i:end], nil
+	}
+
+	return c.ClientI.GetBlockHeaders(ctx, hash, n)
+}
+
+func (c *forkAnswerClient) GetBlockHeadersByParentLinks(ctx context.Context, hash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if c.pageErr != nil {
+		return nil, nil, c.pageErr
+	}
+
+	if i := c.index(hash); i >= 0 {
+		end := min(i+int(n), len(c.headers)) //nolint:gosec // test sizes are small
+
+		return c.headers[i:end], c.metas[i:end], nil
+	}
+
+	return c.ClientI.GetBlockHeadersByParentLinks(ctx, hash, n)
+}
+
+func (c *forkAnswerClient) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uint32) (bool, error) {
+	for _, id := range blockIDs {
+		if int(id) >= c.onChainFrom {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// forkOptionsRecorder records the options of every transaction check the block paths send to
+// the validator: ValidateWithOptions on the level path, CheckExtendedTransaction on the batch path.
+type forkOptionsRecorder struct {
+	*publishSpy
+
+	mu         sync.Mutex
+	seen       []*validator.Options
+	levelCalls int // ValidateWithOptions calls, the level path's
+}
+
+func (r *forkOptionsRecorder) record(opts *validator.Options) {
+	r.mu.Lock()
+	r.seen = append(r.seen, opts)
+	r.mu.Unlock()
+}
+
+func (r *forkOptionsRecorder) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts *validator.Options) (*meta.Data, error) {
+	r.record(opts)
+	r.mu.Lock()
+	r.levelCalls++
+	r.mu.Unlock()
+
+	return r.publishSpy.ValidateWithOptions(ctx, tx, blockHeight, opts)
+}
+
+func (r *forkOptionsRecorder) CheckExtendedTransaction(ctx context.Context, tx *bt.Tx, blockHeight uint32, utxoHeights []uint32, opts *validator.Options) error {
+	r.record(opts)
+
+	return r.publishSpy.CheckExtendedTransaction(ctx, tx, blockHeight, utxoHeights, opts)
+}
+
+// forkCandidateFixture is a batched fixture enforcing BIP68 at the test height, whose candidate's
+// parent and the two blocks below it are off the current chain, recording every transaction check.
+type forkCandidateFixture struct {
+	*batchedFixture
+	recorder *forkOptionsRecorder
+	client   *forkAnswerClient
+	parent   *chainhash.Hash
+	fork     candidateForkMTPs
+}
+
+func newForkCandidateFixture(t *testing.T, state blockchain.FSMStateType) *forkCandidateFixture {
+	t.Helper()
+
+	const n = 20
+
+	timestamps := make([]uint32, n)
+	metas := make([]*model.BlockHeaderMeta, n)
+
+	for i := range timestamps {
+		timestamps[i] = uint32(1_700_000_000 - 600*i)                                               //nolint:gosec // test data
+		metas[i] = &model.BlockHeaderMeta{ID: uint32(i), Height: batchedTestHeight - 1 - uint32(i)} //nolint:gosec // test data
+	}
+
+	headers := makeChain(t, n, timestamps)
+
+	var (
+		recorder *forkOptionsRecorder
+		client   *forkAnswerClient
+	)
+
+	f := newBatchedFixtureWithParams(t, state, func(params *chaincfg.Params) {
+		params.CSVHeight = 0
+		params.GenesisActivationHeight = batchedTestHeight + 1_000
+	}, fixtureWraps{
+		client: func(c blockchain.ClientI) blockchain.ClientI {
+			client = &forkAnswerClient{ClientI: c, headers: headers, metas: metas, onChainFrom: 3}
+
+			return client
+		},
+		validator: func(spy *publishSpy) validator.Interface {
+			recorder = &forkOptionsRecorder{publishSpy: spy}
+
+			return recorder
+		},
+	})
+
+	fork, err := f.server.fetchCandidateForkMTPs(context.Background(), headers[0].Hash(), batchedTestHeight)
+	require.NoError(t, err)
+	require.Equal(t, batchedTestHeight-3, fork.start)
+	require.Len(t, fork.mtps, 3)
+	require.Equal(t, metas[3].ID, fork.baseID)
+
+	return &forkCandidateFixture{batchedFixture: f, recorder: recorder, client: client, parent: headers[0].Hash(), fork: fork}
+}
+
+// requireBranchCoinTimes checks that transactions reached the validator and that every check
+// carried the branch's coin times.
+func (f *forkCandidateFixture) requireBranchCoinTimes(t *testing.T) {
+	t.Helper()
+
+	f.recorder.mu.Lock()
+	defer f.recorder.mu.Unlock()
+
+	require.NotEmpty(t, f.recorder.seen, "the block's transactions must reach the validator")
+
+	for _, opts := range f.recorder.seen {
+		require.Equal(t, f.fork.start, opts.CandidateForkStartHeight)
+		require.Equal(t, f.fork.mtps, opts.CandidateForkMTPs)
+		require.True(t, opts.CandidateBaseSet)
+		require.Equal(t, f.fork.baseID, opts.CandidateBaseID)
+	}
+}
+
+// TestCheckBlockSubtrees_ForkCandidateCarriesBranchCoinTimes checks that a block whose parent is
+// off the current chain reaches the validator with its branch's coin times, on the level path
+// (RUNNING) and on the batch path (catch-up).
+func TestCheckBlockSubtrees_ForkCandidateCarriesBranchCoinTimes(t *testing.T) {
+	for _, state := range []blockchain.FSMStateType{blockchain.FSMStateRUNNING, blockchain.FSMStateCATCHINGBLOCKS} {
+		t.Run(state.String(), func(t *testing.T) {
+			f := newForkCandidateFixture(t, state)
+
+			roots := []*bt.Tx{storedRoot(t, f.batchedFixture, 1, opTrue), storedRoot(t, f.batchedFixture, 2, opTrue)}
+			block := storeBlock(t, f.batchedFixture, chainedTxs(t, roots, 2), false)
+			block.Header.HashPrevBlock = f.parent
+
+			require.NoError(t, checkBlock(t, f.batchedFixture, block))
+			f.requireBranchCoinTimes(t)
+		})
+	}
+}
+
+// TestCheckSubtreeFromBlock_ForkCandidateCarriesBranchCoinTimes checks the same through the legacy
+// branch of CheckSubtreeFromBlock, whose options the peer branch shares.
+func TestCheckSubtreeFromBlock_ForkCandidateCarriesBranchCoinTimes(t *testing.T) {
+	// The peer row's transactions spend only stored roots: on this fixture a chain inside one
+	// subtree fails the peer branch with bad-txns-unconfirmed-input-in-block.
+	for _, tc := range []struct {
+		baseURL string
+		depth   int
+	}{{"legacy", 2}, {"http://peer.invalid", 1}} {
+		t.Run(tc.baseURL, func(t *testing.T) {
+			f := newForkCandidateFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+
+			roots := []*bt.Tx{storedRoot(t, f.batchedFixture, 1, opTrue), storedRoot(t, f.batchedFixture, 2, opTrue)}
+			block := storeBlock(t, f.batchedFixture, chainedTxs(t, roots, tc.depth), false)
+			block.Header.HashPrevBlock = f.parent
+
+			response, err := f.server.CheckSubtreeFromBlock(context.Background(), &subtreevalidation_api.CheckSubtreeFromBlockRequest{
+				Hash:              block.Subtrees[0][:],
+				BaseUrl:           tc.baseURL,
+				BlockHeight:       batchedTestHeight,
+				BlockHash:         block.Hash()[:],
+				PreviousBlockHash: f.parent[:],
+			})
+			require.NoError(t, err)
+			require.True(t, response.Blessed)
+			f.requireBranchCoinTimes(t)
+		})
+	}
+}
+
+// TestProcessTransactionsBatched_FallbackCarriesBranchCoinTimes checks that a transaction the
+// batch path hands back to the level path, after a failed spend, keeps the branch's coin times.
+func TestProcessTransactionsBatched_FallbackCarriesBranchCoinTimes(t *testing.T) {
+	f := newForkCandidateFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+
+	checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
+	require.True(t, ok)
+
+	roots := []*bt.Tx{storedRoot(t, f.batchedFixture, 1, opTrue), storedRoot(t, f.batchedFixture, 2, opTrue)}
+
+	// An unmined transaction spends root 0's output 0 first, so the loser falls back.
+	thief := opTrueTx(t, 99, []*bt.Tx{roots[0]}, []uint32{0})
+	_, err := f.validator.Validate(context.Background(), thief, batchedTestHeight)
+	require.NoError(t, err)
+
+	f.recorder.mu.Lock()
+	f.recorder.seen, f.recorder.levelCalls = nil, 0
+	f.recorder.mu.Unlock()
+
+	loser := opTrueTx(t, 1, []*bt.Tx{roots[0]}, []uint32{0})
+	winner := opTrueTx(t, 2, []*bt.Tx{roots[1]}, []uint32{0})
+
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner}, chainhash.Hash{}, batchedTestHeight, 1_700_000_000, 1_700_000_000, f.fork, map[uint32]bool{})
+	require.NoError(t, err)
+
+	f.recorder.mu.Lock()
+	levelCalls := f.recorder.levelCalls
+	f.recorder.mu.Unlock()
+	require.Positive(t, levelCalls, "the loser must go through the level path")
+	f.requireBranchCoinTimes(t)
+}
+
+// TestForkCandidateWalkErrorFailsTheBlock checks that a failed walk of the candidate's branch
+// fails the block on both entry points, rather than validating without the branch's coin times.
+func TestForkCandidateWalkErrorFailsTheBlock(t *testing.T) {
+	tests := []struct {
+		name  string
+		check func(t *testing.T, f *forkCandidateFixture, block *model.Block) error
+	}{
+		{name: "CheckBlockSubtrees", check: func(t *testing.T, f *forkCandidateFixture, block *model.Block) error {
+			return checkBlock(t, f.batchedFixture, block)
+		}},
+		{name: "CheckSubtreeFromBlock", check: func(_ *testing.T, f *forkCandidateFixture, block *model.Block) error {
+			_, err := f.server.CheckSubtreeFromBlock(context.Background(), &subtreevalidation_api.CheckSubtreeFromBlockRequest{
+				Hash:              block.Subtrees[0][:],
+				BaseUrl:           "legacy",
+				BlockHeight:       batchedTestHeight,
+				BlockHash:         block.Hash()[:],
+				PreviousBlockHash: f.parent[:],
+			})
+
+			return err
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newForkCandidateFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+
+			roots := []*bt.Tx{storedRoot(t, f.batchedFixture, 1, opTrue), storedRoot(t, f.batchedFixture, 2, opTrue)}
+			block := storeBlock(t, f.batchedFixture, chainedTxs(t, roots, 2), false)
+			block.Header.HashPrevBlock = f.parent
+
+			f.client.pageErr = errors.NewServiceError("header store down")
+
+			require.ErrorContains(t, tc.check(t, f, block), "candidate branch coin times")
+			f.recorder.mu.Lock()
+			defer f.recorder.mu.Unlock()
+			require.Empty(t, f.recorder.seen, "no transaction may be checked without the branch's coin times")
+		})
+	}
+}
+
+// strictParentRefusals reads teranode_lane_strict_refusals_total for the validator's parent reads.
+func strictParentRefusals(t *testing.T) float64 {
+	t.Helper()
+
+	return strictRefusals(t, "validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
+}
+
+// strictRefusals reads teranode_lane_strict_refusals_total{service, boundary, reason}.
+func strictRefusals(t *testing.T, service, boundary, reason string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_strict_refusals_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			if labels["service"] == service && labels["boundary"] == boundary && labels["reason"] == reason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return 0
 }

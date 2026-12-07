@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -30,7 +32,7 @@ import (
 // route, because it does not set the options that reach utxoset's netted write.
 // That write has its own test in stores/utxo/utxoset.
 //
-// Each workload here uses its own seed (0xd0 to 0xdf, 0xf0 to 0xf3) so the records do not
+// Each workload here uses its own seed (0xd0 to 0xdf, 0xf0 to 0xf4) so the records do not
 // collide with the other contract tests on a store shared between subtests.
 
 // widest is lane 255 at the highest position: every bit set, so a store that
@@ -117,6 +119,25 @@ func LanePositionSpendAndCreate(t *testing.T, db utxostore.Store) {
 
 	for i, tx := range w.Txs {
 		requireLanePosition(t, db, tx, want[i], "tx %d", i)
+	}
+}
+
+// LanePositionReturnedBySpendAndCreate: the metadata SpendAndCreate returns carries the created
+// record's lane position. The validator publishes it in the transaction's txmeta, and the txmeta
+// cache keeps it for the block gate's subtree lane bitmaps (lanes Phase 1, P2). Phase 1 covers
+// utxoset and Aerospike, which run it; the SQL store does not return the position yet.
+func LanePositionReturnedBySpendAndCreate(t *testing.T, db utxostore.Store) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xd9, 1, 2)
+	w.StoreRoots(t, db, 900)
+
+	want := []uint64{lane.Pack(7, 52_000), widest}
+
+	for i, tx := range w.Txs {
+		md, _, err := db.SpendAndCreate(ctx, tx, 901, utxostore.WithLanePosition(want[i]))
+		require.NoError(t, err, "tx %d", i)
+		require.Equal(t, want[i], md.LanePosition, "tx %d: the returned metadata", i)
 	}
 }
 
@@ -275,6 +296,37 @@ func LanePositionFromSource(t *testing.T, db utxostore.Store) {
 		require.Equal(t, 1, source.Remaining(), "the source is not asked")
 	})
 
+	t.Run("a coinbase takes its block's coinbase-lane position, and keeps it", func(t *testing.T) {
+		coinbase := bt.NewTx()
+		require.NoError(t, coinbase.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+		coinbase.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte("lanes coinbase lane contract"))
+		require.NoError(t, coinbase.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+		require.True(t, coinbase.IsCoinbase())
+
+		source := NewScriptedLanePositions(lanePositionsFrom(13, 1)...)
+		useLanePositionSource(t, db, source)
+
+		create := func(blockID uint32) error {
+			_, _, err := db.SpendAndCreate(ctx, coinbase, 930, utxostore.WithCreateOnly(),
+				utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: blockID, BlockHeight: 930, SubtreeIdx: 0}),
+				utxostore.WithLanePosition(lane.CoinbasePosition(blockID)), utxostore.WithCaller(utxostore.CallerBlockAssembly))
+
+			return err
+		}
+
+		require.NoError(t, create(77))
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
+
+		md, err := db.Get(ctx, coinbase.TxIDChainHash(), fields.IsCoinbase)
+		require.NoError(t, err)
+		require.True(t, md.IsCoinbase)
+
+		// A duplicate coinbase in a later block exists already: the record keeps its first position.
+		require.ErrorIs(t, create(78), errors.ErrTxExists)
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
+		require.Equal(t, 1, source.Remaining(), "the source is not asked")
+	})
+
 	t.Run("a create with no position fails and writes nothing", func(t *testing.T) {
 		w := BuildMultiWorkload(t, 0xf3, 1, 1)
 		useLanePositionSource(t, db, NewScriptedLanePositions())
@@ -419,6 +471,58 @@ func LanePositionAbsentWithoutOption(t *testing.T, db utxostore.Store) {
 	for i, tx := range append(w.Roots, w.Txs...) {
 		requireLanePosition(t, db, tx, lane.None, "record %d", i)
 	}
+}
+
+// LanePositionReturnedByMinedWrite: at shadow the mined write returns each record's own position
+// through route, or none, also on a repeat of the block as a retry makes it; unmarking returns nothing.
+func LanePositionReturnedByMinedWrite(t *testing.T, db utxostore.Store, route string) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xe0, 1, 3)
+
+	positions := []uint64{lane.Pack(5, 61_000), widest, lane.None}
+	hashes := make([]*chainhash.Hash, len(w.Roots))
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if positions[i] != lane.None {
+			opts = append(opts, utxostore.WithLanePosition(positions[i]))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 930, opts...)
+		require.NoError(t, err, "root %d", i)
+
+		hashes[i] = root.TxIDChainHash()
+	}
+
+	info := utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, OnLongestChain: true}
+
+	for _, attempt := range []string{"first write", "repeat of the block"} {
+		collected := utxostore.NewMinedLanePositions()
+		info.LanePositions = collected
+
+		_, err := db.SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err, attempt)
+
+		answers := collected.Routes()
+		require.Len(t, answers, 1, "%s: one route answered", attempt)
+
+		a, ok := answers[route]
+		require.True(t, ok, "%s: answered through %s, got %v", attempt, route, answers)
+		require.Equal(t, uint64(2), a.Positions, attempt)
+		require.Equal(t, uint64(1), a.NoPosition, "%s: the record created without a position", attempt)
+		require.Zero(t, a.Unanswered, attempt)
+
+		for _, p := range positions[:2] {
+			l, within := lane.Unpack(p)
+			require.True(t, a.Lanes[l] != nil && a.Lanes[l].Contains(within), "%s: position %#x returned", attempt, p)
+		}
+	}
+
+	collected := utxostore.NewMinedLanePositions()
+	_, err := db.SetMinedMulti(ctx, hashes, utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, UnsetMined: true, LanePositions: collected})
+	require.NoError(t, err)
+	require.Empty(t, collected.Routes(), "unmarking asks for no position")
 }
 
 // LanePositionContract runs every lane position contract test against db.
@@ -1044,4 +1148,60 @@ func LanePositionReturns(t *testing.T, db utxostore.Store, store string, rules L
 
 		requireReturned(t, db, count, source, store, before, "", nil, w.Txs[0])
 	})
+}
+
+// LanePositionInUnminedIterator: the unmined iterator block assembly reloads its pool from gives
+// each transaction its own lane position when the store runs at utxostore_laneMigration shadow,
+// and none at off, so block assembly's subtrees rebuilt after a restart keep complete lane bitmaps
+// (lanes Phase 1, P2b). shadow says which the store runs at. Phase 1 covers utxoset and Aerospike.
+func LanePositionInUnminedIterator(t *testing.T, db utxostore.Store, shadow bool) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xf4, 1, 3)
+
+	positions := []uint64{lane.Pack(7, 61_000), widest, lane.None}
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if positions[i] != lane.None {
+			opts = append(opts, utxostore.WithLanePosition(positions[i]))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 900, opts...)
+		require.NoError(t, err, "root %d", i)
+	}
+
+	it, err := db.GetUnminedTxIterator()
+	require.NoError(t, err)
+
+	defer func() { _ = it.Close() }()
+
+	got := make(map[[32]byte]uint64)
+
+	for {
+		batch, err := it.Next(ctx)
+		require.NoError(t, err)
+
+		if batch == nil {
+			break
+		}
+
+		for _, u := range batch {
+			if u.Node != nil {
+				got[u.Hash] = u.LanePosition
+			}
+		}
+	}
+
+	for i, root := range w.Roots {
+		position, ok := got[*root.TxIDChainHash()]
+		require.True(t, ok, "root %d is unmined", i)
+
+		want := positions[i]
+		if !shadow {
+			want = lane.None
+		}
+
+		require.Equal(t, want, position, "root %d", i)
+	}
 }

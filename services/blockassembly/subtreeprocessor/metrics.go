@@ -28,7 +28,17 @@ var (
 	prometheusSubtreeProcessorCreateTransactionMapDuration prometheus.Histogram
 	prometheusSubtreeProcessorRemoveTx                     prometheus.Histogram
 	prometheusSubtreeProcessorReset                        prometheus.Histogram
-	prometheusSubtreeProcessorDynamicSubtreeSize           prometheus.Gauge
+
+	// prometheusSubtreeProcessorReorgPhase is the wall time of each phase of a fork reorg
+	// (op="reorgBlocks") and of a reset (op="reset"); see phaseTimer.
+	prometheusSubtreeProcessorReorgPhase *prometheus.HistogramVec
+
+	// prometheusSubtreeProcessorReorgTipToStart is the time from the start of the block-announcement
+	// pass behind a fork reorg to the processor starting it, the processor's queue wait included. It is not a phase of reorg_phase_seconds: those add up to the reorg's total, and
+	// this wait comes before it.
+	prometheusSubtreeProcessorReorgTipToStart prometheus.Histogram
+
+	prometheusSubtreeProcessorDynamicSubtreeSize prometheus.Gauge
 
 	// prometheusSubtreeProcessorBlockMaxSizeResizes counts re-chunks of the queue because
 	// the first subtree exceeded blockmaxsize. A resize lasts for one block, so a steadily
@@ -47,6 +57,16 @@ var (
 	// permanently; admitting it lets the cap be transiently exceeded by one batch. A
 	// non-zero value means a client's batch size is above this pod's normalized cap.
 	prometheusSubtreeProcessorOversizeBatchAdmitted prometheus.Counter
+
+	// prometheusSubtreeProcessorTxEraDropped counts transactions kept out of the template
+	// because they were validated under other consensus rules than the next block's, or
+	// descend from one that was.
+	prometheusSubtreeProcessorTxEraDropped prometheus.Counter
+
+	// prometheusSubtreeProcessorLateMinedDropped counts handed-off transactions dropped, on arrival
+	// or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any
+	// double-spend window, already mined them.
+	prometheusSubtreeProcessorLateMinedDropped prometheus.Counter
 
 	// prometheusSubtreeProcessorDiskTxMapErrors counts disk tx map storage errors
 	// that surface after an operation's commit point, where the underlying state
@@ -208,6 +228,27 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusSubtreeProcessorReorgPhase = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_phase_seconds",
+			Help:      "Wall time of each phase of a fork reorg (op=reorgBlocks) or reset (op=reset)",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 25),
+		},
+		[]string{"op", "phase"},
+	)
+
+	prometheusSubtreeProcessorReorgTipToStart = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_tip_to_start_seconds",
+			Help:      "Time from the start of the block-announcement pass that leads to a fork reorg (a tip change or a best-tip replay) to the processor starting that reorg",
+			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 19),
+		},
+	)
+
 	prometheusSubtreeProcessorDynamicSubtreeSize = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "teranode",
@@ -287,6 +328,24 @@ func _initPrometheusMetrics() {
 			Subsystem: "subtreeprocessor",
 			Name:      "oversize_batch_admitted_total",
 			Help:      "Number of batches larger than the whole item cap admitted alone onto an empty ingest queue",
+		},
+	)
+
+	prometheusSubtreeProcessorLateMinedDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "late_mined_dropped_total",
+			Help:      "Number of handed-off transactions dropped, on arrival or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any double-spend window, already mined them",
+		},
+	)
+
+	prometheusSubtreeProcessorTxEraDropped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "tx_era_dropped_total",
+			Help:      "Number of transactions kept out of the template because they were validated under other consensus rules than the next block's, or because they descend from one that was",
 		},
 	)
 

@@ -18,6 +18,7 @@ Last modified: 21-October-2025
     - [Check Services Dashboard**](#check-services-dashboard)
 - [Recovery Procedures](#recovery-procedures)
     - [Third Party Component Failure](#third-party-component-failure)
+    - [A Spend Is Refused TX_LOCKED or TX_CREATING](#a-spend-is-refused-tx_locked-or-tx_creating)
 
 ## Health Checks and System Monitoring
 
@@ -170,6 +171,10 @@ Check your Grafana `TERANODE Service Overview` dashboard:
 Teranode is highly dependent on its third party dependencies. Postgres, Kafka and Aerospike are critical for Teranode operations, and the node cannot work without them.
 
 If a third party service fails, you must restore its functionality. Once it is back, please restart Teranode cleanly following the instructions in the [How to Start and Stop Teranode in Kubernetes](minersHowToStopStartKubernetesTeranode.md) guide.
+
+### A Spend Is Refused TX_LOCKED or TX_CREATING
+
+A transaction mined on the main chain whose outputs are refused with `TX_CREATING` (error 41) or `TX_LOCKED` (error 37) has a flag its create or its unlock failed to clear. Run `teranode-cli clear-stuck-flags --tx <txid> --check-only` in a Teranode pod, then again without `--check-only` to clear it, or `--block <hash>` for every transaction of a block. At `utxostore_laneMigration` `off` and `shadow`, a refusal of `not_mined` is correct: an unmined transaction keeps its flags. See "Clear Stuck Flags" in the [developer's CLI guide](../../developersHowToTeranodeCLI.md) for the other reasons. At `utxostore_laneMigration` `shadow`, the node checks the parent of a refused spend itself. A check that finds a flag the command would clear counts `outcome="would_clear"` in `teranode_utxo_stuck_flags_total`. A check can also fail or stop at its deadline, and the validator skips one (`outcome="skipped"`) when the same parent is being checked or was checked in the last 30 seconds. A check that panics is counted in `teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its stack.
 
 ------
 

@@ -86,11 +86,19 @@ const (
 	PreserveUntil FieldName = "preserveUntil"
 	// DeletedChildren map of child records that have been deleted
 	DeletedChildren FieldName = "deletedChildren"
+	// SpendHeights holds the block height of each output's spend, 4 little-endian bytes per output
+	// in output order; zero means none was recorded
+	SpendHeights FieldName = "spendHeights"
 	// LanePosition is the record's lane position (util/lane): written once at
 	// create, never updated. Absent on a record created with none (the lane
 	// migration off, before it existed, or a tool that opens its own store), and
 	// on utxoset unreadable once the row carrying it has aged out; see
 	// meta.Data.LanePosition. At shadow the daemon refuses unsupported stores.
+	// On Aerospike a page record gets the master's position in the write that
+	// clears its creating bin, from the create that wrote the master, so a spend
+	// on it can answer it. A page holds none when it was written before pages
+	// carried it, or when a retried create that found the master already stored,
+	// or the mined step, cleared its creating bin.
 	// Not part of utxo.MetaFields: a caller names it.
 	LanePosition FieldName = "lanePos"
 	// SpendingLanePositions is the slot lane-position bin: a byte string on the

@@ -9,10 +9,12 @@ it only when no configuration file sets the key. A node that runs on the
 repository configuration uses the base value in the committed `settings.conf`
 when that file sets the key, unless `settings_local.conf` or a context-specific
 key (`key.<context>`) sets another. `settings.conf` sets
-`blockvalidation_quick_validate_create_concurrency`,
-`blockvalidation_outpoint_only_below_checkpoint` and
-`blockvalidation_legacy_unified_below_checkpoint` to the same values as the
-loader (0, false and false), so for these keys the two agree. The
+`blockvalidation_quick_validate_create_concurrency` and
+`blockvalidation_outpoint_only_below_checkpoint` to the same values as the
+loader (0 and false), so for these keys the two agree.
+`blockvalidation_quick_validate_below_checkpoint` appears in `settings.conf` only
+as a comment, so that the key it replaced still takes effect where a
+configuration sets it. The
 `blockvalidation_isParentMined_retry_*` keys and
 `blockvalidation_catchup_prefetch_budget_bytes` have no line in `settings.conf`.
 
@@ -60,6 +62,7 @@ loader (0, false and false), so for these keys the two agree. The
 | SecretMiningThreshold | uint32 | 99 | blockvalidation_secret_mining_threshold | **CRITICAL** - Secret mining detection |
 | PreviousBlockHeaderCount | uint64 | 100 | blockvalidation_previous_block_header_count | **CRITICAL** - Header chain cache size. Floored at 11 (`settings.MedianTimeSpan`): the run is what median-time-past is measured over, so a lower value would compute the median over fewer blocks than consensus requires and accept blocks the rest of the network rejects. Anything below 11 is raised to it, with a warning on stderr |
 | CatchupMaxRetries | int | 3 | blockvalidation_catchup_max_retries | Catchup operation retries |
+| CatchupRetryBackoff | duration | 1s | blockvalidation_catchup_retry_backoff | Wait before the first catchup header-request retry; doubles per retry, up to 30s. 0 or less uses 1s; above 30s is capped at 30s |
 | CatchupIterationTimeout | int | 30 | blockvalidation_catchup_iteration_timeout | **CRITICAL** - Catchup iteration timeout |
 | CatchupOperationTimeout | int | 300 | blockvalidation_catchup_operation_timeout | **CRITICAL** - Catchup operation timeout |
 | CatchupMaxAccumulatedHeaders | int | 100000 | blockvalidation_max_accumulated_headers | **CRITICAL** - Memory protection during catchup. Not used on utxoset below the hardcoded checkpoint: each catch-up window there runs from where the node is to the next hardcoded checkpoint (at most one checkpoint gap plus any UTXO-store lag; testnet's largest gap, 100,010 blocks, is about 8 MB of headers). Block validation refuses to start there when `blockvalidation_catchup_checkpoint_hash` and `blockvalidation_catchup_checkpoint_height` are set |
@@ -87,9 +90,9 @@ loader (0, false and false), so for these keys the two agree. The
 | CatchupParallelFetchWorkers | int | 3 | blockvalidation_catchup_parallel_fetch_workers | Number of parallel fetch workers |
 | CatchupKeepBlockAssemblyMaxBlocks | int | 6 | blockvalidation_catchup_keep_block_assembly_max_blocks | Most blocks a catch-up from RUNNING may fetch and still hand transactions to block assembly |
 | QuickValidateCreateConcurrency | int | 0 | blockvalidation_quick_validate_create_concurrency | Callers allowed in flight at once in the first wave of a below-checkpoint list that quick validation hands the SQL and Aerospike UTXO stores; that wave creates every record and also spends the inputs of each transaction with no parent in the list. 0 derives it as max(min(utxostore_storeBatcherSize x utxostore_batcherMaxConcurrent, 16384), utxostore_storeBatcherSize x 8); an explicit value is not capped |
-| OutpointOnlyBelowCheckpoint | bool | false | blockvalidation_outpoint_only_below_checkpoint | Below the hardcoded checkpoint, quick validation spends by outpoint and skips parent reads, fees and the UTXO-hash checksum. Only on stores that support outpoint-only spends (SQL); Aerospike keeps reading parent outputs. No effect on utxoset, which always takes this route below the checkpoint |
+| OutpointOnlyBelowCheckpoint | bool | false | blockvalidation_outpoint_only_below_checkpoint | How quick validation spends below the hardcoded checkpoint on a store that supports outpoint-only spends (SQL). True spends by outpoint and skips parent reads, fees and the UTXO-hash checksum; false reads every parent output. Does not decide whether a block is quick-validated. No effect on utxoset, which always spends by outpoint there |
 | QuickValidateNetRange | int | 65536 | blockvalidation_quick_validate_net_range | Transactions per list that quick validation hands a store that nets below the checkpoint (utxoset): fixed ranges of transaction positions, the same lists whatever subtree size a block arrives with. Must be a power of two, otherwise the default is used. Do not change it while a block is partly applied |
-| LegacyUnifiedBelowCheckpoint | bool | false | blockvalidation_legacy_unified_below_checkpoint | Legacy below-checkpoint blocks are quick-validated through the native catchup path's machinery instead of fully validated. Requires the setting above, a store that supports outpoint-only spends and a header run proven to end at a pinned checkpoint; legacy and block validation must agree on both settings. Off, every legacy block is fully validated. No effect on utxoset: there legacy and block validation ignore this setting and the one above, and always take the route, because that store takes blocks below the checkpoint only through quick validation |
+| QuickValidateBelowCheckpoint | bool | true | blockvalidation_quick_validate_below_checkpoint | Blocks at or below the checkpoints, from legacy and p2p peers alike, may be quick-validated if their header is proven to a checkpoint hash; catch-up can still fully validate a block, for example when block assembly is not ready. False fully validates them, scripts included, as svnode does with -assumevalid=0; a quick validation already started is still finished by quick validation. Set the same value for the legacy and block validation services. No effect on utxoset, which takes those blocks only through quick validation. Replaces `blockvalidation_catchup_allow_quick_validation`, which is still read when this key is not set and prints a startup warning whenever it is set |
 
 ## Configuration Dependencies
 
