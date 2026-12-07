@@ -2,6 +2,7 @@ package packedsql
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -343,4 +344,57 @@ func TestUnspendOwnershipFence(t *testing.T) {
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT flags FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&flags))
 	require.NotZero(t, flags&flagLocked)
+}
+
+func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
+	store := newTestStore(t)
+
+	for i := 0; i < 6; i++ {
+		parent := newExtendedTx(t, int(store.pageSize)+2, 280_000+uint64(i)*1000)
+
+		_, err := store.Create(context.Background(), parent, 100,
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		page0 := make([]uint32, 0, store.pageSize)
+		for v := uint32(0); v < store.pageSize; v++ {
+			page0 = append(page0, v)
+		}
+
+		_, err = store.Spend(context.Background(), newSpendingTx(t, parent, page0...), 101)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+
+		errs := make([]error, 2)
+
+		for j := 0; j < 2; j++ {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, store.pageSize+uint32(j)), 101)
+				if err != nil {
+					errs[j] = err
+					return
+				}
+
+				errs[j] = spends[0].Err
+			}()
+		}
+
+		wg.Wait()
+		require.NoError(t, errs[0])
+		require.NoError(t, errs[1])
+
+		var pagesSpent, pagesTotal int
+
+		var dah *int64
+		require.NoError(t, store.pool.QueryRow(context.Background(),
+			`SELECT pages_spent, pages_total, delete_at_height FROM packed_txs WHERE hash = $1`,
+			parent.TxIDChainHash()[:]).Scan(&pagesSpent, &pagesTotal, &dah))
+		require.Equal(t, pagesTotal, pagesSpent, "a page must be counted exactly once")
+		require.NotNil(t, dah)
+	}
 }

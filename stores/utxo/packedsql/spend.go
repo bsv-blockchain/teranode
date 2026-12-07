@@ -298,6 +298,10 @@ WHERE p.hash = $%d AND p.page = $%d AND m.hash = p.hash
 		fmt.Fprintf(&sb, "\n  AND substring(%sspends FROM $%d FOR 36) = $%d::bytea", prefix, sp[i].off, zerosParam)
 	}
 
+	if page > 0 {
+		sb.WriteString("\nRETURNING (p.spent_count = p.spendable_count)")
+	}
+
 	sql := sb.String()
 
 	if skipOverridesBit {
@@ -343,35 +347,46 @@ func (s *Store) trySpendSlots(ctx context.Context, q pgxQuerier, g *parentSpendG
 		}
 	}
 
+	if g.page > 0 {
+		var completed bool
+
+		if err := q.QueryRow(ctx, sql, args...).Scan(&completed); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, nil
+			}
+
+			return false, errors.NewStorageError("packedsql: spend update failed for %s page %d", g.hash, g.page, err)
+		}
+
+		if completed {
+			if err := s.completePage(ctx, q, g, blockHeight); err != nil {
+				return true, err
+			}
+		}
+
+		return true, nil
+	}
+
 	ct, err := q.Exec(ctx, sql, args...)
 	if err != nil {
 		return false, errors.NewStorageError("packedsql: spend update failed for %s page %d", g.hash, g.page, err)
 	}
 
-	if ct.RowsAffected() == 0 {
-		return false, nil
-	}
-
-	if g.page > 0 {
-		if err = s.completePageIfSpent(ctx, q, g, blockHeight); err != nil {
-			return true, err
-		}
-	}
-
-	return true, nil
+	return ct.RowsAffected() > 0, nil
 }
 
-func (s *Store) completePageIfSpent(ctx context.Context, q pgxQuerier, g *parentSpendGroup, blockHeight uint32) error {
+// completePage counts a page as spent. It runs only when the page UPDATE of this very statement moved
+// spent_count to spendable_count, so two spends racing on one page cannot both count it.
+func (s *Store) completePage(ctx context.Context, q pgxQuerier, g *parentSpendGroup, blockHeight uint32) error {
 	_, err := q.Exec(ctx, `UPDATE packed_txs m SET
   pages_spent = m.pages_spent + 1,
   delete_at_height = CASE
-    WHEN $3::bigint IS NOT NULL AND m.spent_count >= m.page0_count AND m.pages_spent + 1 >= m.pages_total
+    WHEN $2::bigint IS NOT NULL AND m.spent_count >= m.page0_count AND m.pages_spent + 1 >= m.pages_total
          AND octet_length(coalesce(m.block_refs, ''::bytea)) > 0
          AND m.unmined_since IS NULL AND m.preserve_until IS NULL AND (m.flags & 4) = 0
-    THEN $3 ELSE m.delete_at_height END
-FROM packed_tx_pages p
-WHERE m.hash = $1 AND p.hash = $1 AND p.page = $2 AND p.spent_count = p.spendable_count`,
-		g.hash[:], g.page, s.dahParam(blockHeight))
+    THEN $2 ELSE m.delete_at_height END
+WHERE m.hash = $1`,
+		g.hash[:], s.dahParam(blockHeight))
 	if err != nil {
 		return errors.NewStorageError("packedsql: page completion update failed for %s page %d", g.hash, g.page, err)
 	}
@@ -510,20 +525,30 @@ func (s *Store) spendWithOverrides(ctx context.Context, q pgxQuerier, g *parentS
 
 	expected := packSpendingData(sl.spend.SpendingData)
 
-	var storedSpend []byte
+	var (
+		storedSpend            []byte
+		masterFlags            int16
+		coinbaseSpendingHeight int64
+	)
 
 	spendFrom := int(sl.slot)*slotSpendSize + 1
 
 	if g.page == 0 {
-		err = q.QueryRow(ctx, `SELECT substring(spends FROM $2 FOR 36) FROM packed_txs WHERE hash = $1`,
-			g.hash[:], spendFrom).Scan(&storedSpend)
+		err = q.QueryRow(ctx, `SELECT substring(spends FROM $2 FOR 36), flags, coinbase_spending_height FROM packed_txs WHERE hash = $1`,
+			g.hash[:], spendFrom).Scan(&storedSpend, &masterFlags, &coinbaseSpendingHeight)
 	} else {
-		err = q.QueryRow(ctx, `SELECT substring(spends FROM $3 FOR 36) FROM packed_tx_pages WHERE hash = $1 AND page = $2`,
-			g.hash[:], g.page, spendFrom).Scan(&storedSpend)
+		err = q.QueryRow(ctx, `SELECT substring(p.spends FROM $3 FOR 36), m.flags, m.coinbase_spending_height
+			 FROM packed_tx_pages p JOIN packed_txs m ON m.hash = p.hash WHERE p.hash = $1 AND p.page = $2`,
+			g.hash[:], g.page, spendFrom).Scan(&storedSpend, &masterFlags, &coinbaseSpendingHeight)
 	}
 
 	if err != nil {
 		return errors.NewStorageError("packedsql: override spend re-read failed for %s:%d", g.hash, vout, err)
+	}
+
+	if masterFlags&flagCoinbase != 0 && coinbaseSpendingHeight > int64(blockHeight) {
+		return errors.NewTxCoinbaseImmatureError("packedsql: coinbase %s not spendable until height %d (spending at %d)",
+			g.hash, coinbaseSpendingHeight, blockHeight)
 	}
 
 	if bytes.Equal(storedSpend, expected) {
