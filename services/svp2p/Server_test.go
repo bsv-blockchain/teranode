@@ -60,7 +60,7 @@ func newTestServer(t *testing.T) (*Server, string) {
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
@@ -227,7 +227,7 @@ func TestServerHydratesHeaderIndexFromBlockchain(t *testing.T) {
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
@@ -299,7 +299,7 @@ func TestServerHeaderIndexFollowsReorgAcrossPreviouslySyncedHeights(t *testing.T
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
@@ -383,7 +383,7 @@ func TestServerHydratesHeaderIndexAcrossMultipleBatches(t *testing.T) {
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
@@ -525,7 +525,7 @@ func TestServerReconcileWalkStopsAtDepthCap(t *testing.T) {
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)

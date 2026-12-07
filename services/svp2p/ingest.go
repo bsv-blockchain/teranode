@@ -120,15 +120,23 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 		// block back instead. TransientLocal stays set alongside it, because
 		// this IS our own fault and the delivering peer's stall clock must still
 		// be refreshed.
-		if b.retained != nil && b.retained.fits(hash, req.SizeBytes) {
-			if err := b.retained.Retain(ctx, req); err != nil {
+		if b.retained != nil {
+			retained, err := b.retained.Retain(ctx, req)
+
+			switch {
+			case err != nil:
 				b.logger.Warnf("[svp2p] block %s could not be retained, refusing it instead: %v", hash, err)
-			} else {
+			case retained:
 				b.logger.Debugf("[svp2p] block %s retained: its parent %s is not in our chain yet", hash, req.Header.PrevBlock)
 
-				b.replayIfParentLanded(ctx, req.Header)
-
-				return protocol.IngestOutcome{Retained: true}
+				// The parent-landed recheck must run after the scheduler has
+				// recorded this block as retained. Run first, a replay failure
+				// reaches the scheduler ahead of the Retained report, which
+				// then marks the failed block held again and stops its fetch.
+				return protocol.IngestOutcome{
+					Retained:    true,
+					AfterReport: func() { b.recheckRetainedParent(ctx, req.Header) },
+				}
 			}
 		}
 
@@ -191,18 +199,25 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 	return protocol.IngestOutcome{}
 }
 
-// replayIfParentLanded closes the window between the parent-missing verdict and
+// recheckRetainedParent closes the window between the parent-missing verdict and
 // the moment Retain indexes the block. A parent that completes inside that
 // window runs its own Replay before the block is indexed, finds nothing, and
 // nothing replays the block afterwards. The check runs after the block is
 // indexed, so either it sees the parent, or the parent's Replay sees the block.
-func (b *blockIngestor) replayIfParentLanded(ctx context.Context, header *wire.BlockHeader) {
+//
+// When the check itself fails the block can be neither replayed nor trusted to
+// be replayed by a parent event, so it is dropped and the scheduler fetches it
+// again.
+func (b *blockIngestor) recheckRetainedParent(ctx context.Context, header *wire.BlockHeader) {
 	preAdmitCtx, cancel := b.admission.PreAdmitContext(ctx)
 	defer cancel()
 
 	result, err := b.bridge.PreAdmit(preAdmitCtx, header)
 	if err != nil {
-		b.logger.Warnf("[svp2p] block %s: parent recheck after retention failed: %v", header.BlockHash(), err)
+		hash := header.BlockHash()
+
+		b.logger.Warnf("[svp2p] block %s: parent recheck after retention failed, fetching it again: %v", hash, err)
+		b.retained.abandon(ctx, hash, err)
 
 		return
 	}

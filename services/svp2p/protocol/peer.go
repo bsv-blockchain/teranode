@@ -125,6 +125,12 @@ type IngestOutcome struct {
 	// the ingestor re-drains — the whole payload every sync tick until the
 	// window elapses (measured live: ~5x a 4.63 GB block).
 	RetryAfter time.Duration
+
+	// AfterReport, when set, runs once on its own goroutine after the scheduler
+	// has recorded this outcome. It orders work that reports on its own behind
+	// this report: an ingestor that spooled a block must not let a replay of it
+	// reach the scheduler before the Retained report does.
+	AfterReport func()
 }
 
 // TxIngestor is this package's whole view of Teranode-side transaction
@@ -666,11 +672,19 @@ func (p *Peer) Run(ctx context.Context) error {
 			// waiting on us, unable to send anything else.
 			resetIdle()
 
+			if p.cfg.Sync == nil && report.outcome.AfterReport != nil {
+				go report.outcome.AfterReport()
+			}
+
 			if p.cfg.Sync != nil {
 				// A block the pipeline rejected is the peer's fault, and the
 				// dispatcher says so by returning an error. It also returns
 				// the misbehavior delta the reject earned.
 				delta, err := p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
+
+				if report.outcome.AfterReport != nil {
+					go report.outcome.AfterReport()
+				}
 
 				// Scored BEFORE the error is acted on, matching SVNode's own
 				// order and dispatchAddr's: BlockDownloadTracker::BlockChecked

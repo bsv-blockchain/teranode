@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-wire"
@@ -140,7 +141,9 @@ func TestRetainOverwritesAStaleSpoolEntry(t *testing.T) {
 	body := []byte("the bytes the peer actually sent")
 	req := testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)})
 
-	require.NoError(t, retained.Retain(context.Background(), req))
+	kept, err := retained.Retain(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, kept)
 
 	got, err := store.Get(context.Background(), childHash[:], fileformat.FileTypeBlock)
 	require.NoError(t, err)
@@ -212,7 +215,11 @@ func TestParentLandingWhileChildIsSpooledStillReplaysIt(t *testing.T) {
 	body := []byte("child block transactions")
 	outcome := ingestor.Ingest(context.Background(), testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)}))
 	require.True(t, outcome.Retained)
+	require.NotNil(t, outcome.AfterReport, "the recheck runs after the scheduler has the Retained report")
+	require.Equal(t, 1, ingestor.retained.Len(), "nothing may replay the child before that report")
+	require.Empty(t, br.ingestedBlocks())
 
+	outcome.AfterReport()
 	ingestor.retained.Wait()
 
 	require.Zero(t, ingestor.retained.Len(), "the child must not stay retained once its parent is in the chain")
@@ -255,8 +262,10 @@ func TestReplayOpenFailureReachesTheScheduler(t *testing.T) {
 			retained := newOrphanBlocks(ulogger.TestLogger{}, store, 1<<20)
 
 			body := []byte("child block transactions")
-			require.NoError(t, retained.Retain(context.Background(),
-				testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)})))
+			kept, err := retained.Retain(context.Background(),
+				testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)}))
+			require.NoError(t, err)
+			require.True(t, kept)
 
 			retained.store = failingOpenStore{Store: store, err: tt.openErr}
 
@@ -289,3 +298,145 @@ func TestReplayOpenFailureReachesTheScheduler(t *testing.T) {
 		})
 	}
 }
+
+// TestFailedParentRecheckDropsTheRetainedChildAndTellsTheScheduler: when the
+// recheck cannot learn whether the parent landed, the child has no guaranteed
+// replay, so it is dropped and reported for a fresh fetch.
+func TestFailedParentRecheckDropsTheRetainedChildAndTellsTheScheduler(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x06}, 0x207fffff, 2)
+	childHash := child.BlockHash()
+
+	br := &stubBridge{preAdmitFor: map[chainhash.Hash]bridge.PreAdmitResult{childHash: {ParentMissing: true}}}
+
+	ingestor, _ := newTestIngestor(t, br)
+	ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1<<20)
+
+	var (
+		mu       sync.Mutex
+		reported = map[chainhash.Hash]protocol.IngestOutcome{}
+	)
+
+	ingestor.retained.report = func(h chainhash.Hash, o protocol.IngestOutcome) {
+		mu.Lock()
+		reported[h] = o
+		mu.Unlock()
+	}
+
+	outcome := ingestor.Ingest(context.Background(), testIngestRequest(child, &countingStream{Reader: bytes.NewReader([]byte("child"))}))
+	require.True(t, outcome.Retained)
+
+	br.mu.Lock()
+	br.preAdmitErr = errors.New(errors.ERR_SERVICE_UNAVAILABLE, "blockchain lookup failed")
+	br.mu.Unlock()
+
+	outcome.AfterReport()
+
+	require.Zero(t, ingestor.retained.Len(), "a child nothing will replay must not stay held")
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	got, ok := reported[childHash]
+	require.True(t, ok, "the scheduler must hear that the child is gone")
+	require.Error(t, got.Err)
+	require.True(t, got.TransientLocal)
+}
+
+// TestRetainChargesItsBudgetBeforeSpooling: two children that each fit the
+// budget alone must not both be retained, and a stream longer than its
+// grant is refused instead of overrunning the budget.
+func TestRetainChargesItsBudgetBeforeSpooling(t *testing.T) {
+	newChild := func(b byte) (*wire.BlockHeader, chainhash.Hash) {
+		parent := testIngestHeader()
+		parentHash := parent.BlockHash()
+		child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{b}, 0x207fffff, 2)
+
+		return child, child.BlockHash()
+	}
+
+	t.Run("concurrent children share one budget", func(t *testing.T) {
+		retained := newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1024)
+
+		first, _ := newChild(0x10)
+		second, _ := newChild(0x11)
+
+		gate := make(chan struct{})
+		firstReq := testIngestRequest(first, &gatedStream{Reader: bytes.NewReader(make([]byte, 900)), gate: gate})
+		firstReq.SizeBytes = 900
+
+		type retainResult struct {
+			kept bool
+			err  error
+		}
+
+		done := make(chan retainResult, 1)
+
+		go func() {
+			kept, err := retained.Retain(context.Background(), firstReq)
+			done <- retainResult{kept, err}
+		}()
+
+		require.Eventually(t, func() bool {
+			retained.mu.Lock()
+			defer retained.mu.Unlock()
+
+			return retained.reserved == 900
+		}, 5*time.Second, time.Millisecond, "the first child must hold its grant while it spools")
+
+		secondReq := testIngestRequest(second, &countingStream{Reader: bytes.NewReader(make([]byte, 900))})
+		secondReq.SizeBytes = 900
+
+		kept, err := retained.Retain(context.Background(), secondReq)
+		require.NoError(t, err)
+		require.False(t, kept, "a second child that no longer fits must be refused")
+
+		close(gate)
+
+		res := <-done
+		require.NoError(t, res.err)
+		require.True(t, res.kept)
+		require.Equal(t, int64(900), retained.Bytes())
+		require.Equal(t, 1, retained.Len())
+	})
+
+	t.Run("an undeclared size cannot overrun the budget", func(t *testing.T) {
+		store := memory.New()
+		retained := newOrphanBlocks(ulogger.TestLogger{}, store, 1024)
+
+		child, childHash := newChild(0x12)
+		req := testIngestRequest(child, &countingStream{Reader: bytes.NewReader(make([]byte, 5000))})
+		req.SizeBytes = 0
+
+		kept, err := retained.Retain(context.Background(), req)
+		require.Error(t, err)
+		require.False(t, kept)
+		require.Zero(t, retained.Bytes())
+		require.Zero(t, retained.Len())
+
+		exists, existsErr := store.Exists(context.Background(), childHash[:], fileformat.FileTypeBlock)
+		require.NoError(t, existsErr)
+		require.False(t, exists, "the partial spool entry must be removed")
+
+		retained.mu.Lock()
+		require.Zero(t, retained.reserved, "the grant must be returned")
+		retained.mu.Unlock()
+	})
+}
+
+// gatedStream blocks its first read until gate closes.
+type gatedStream struct {
+	*bytes.Reader
+
+	gate chan struct{}
+	once sync.Once
+}
+
+func (g *gatedStream) Read(p []byte) (int, error) {
+	g.once.Do(func() { <-g.gate })
+
+	return g.Reader.Read(p)
+}
+
+func (g *gatedStream) Close() error { return nil }

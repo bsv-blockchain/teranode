@@ -32,7 +32,7 @@ func newIntegrationServer(t *testing.T, role string, connectTo []string) (*Serve
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
 	tSettings.Legacy.ConnectPeers = connectTo
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)

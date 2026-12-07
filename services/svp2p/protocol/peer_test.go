@@ -736,3 +736,45 @@ func TestPeerScoresAPeerFaultBlockBeforeDisconnecting(t *testing.T) {
 		})
 	}
 }
+
+// orderingDispatcher records the order BlockDone is called relative to an
+// outcome's AfterReport hook.
+type orderingDispatcher struct {
+	scoringDispatcher
+
+	events chan string
+}
+
+func (d *orderingDispatcher) BlockDone(*SyncPeer, chainhash.Hash, IngestOutcome) (int, error) {
+	d.events <- "reported"
+
+	return 0, nil
+}
+
+// TestPeerRunsAfterReportOnlyAfterTheSchedulerHasTheOutcome pins the order of a
+// retained block's report and the work it queued behind it: a replay failure
+// reaching the scheduler first would be undone by the late Retained report.
+func TestPeerRunsAfterReportOnlyAfterTheSchedulerHasTheOutcome(t *testing.T) {
+	events := make(chan string, 4)
+	ingestor := newCompletingIngestor(IngestOutcome{Retained: true, AfterReport: func() { events <- "after" }})
+
+	p, far := newIngestingTestPeer(t, time.Hour, time.Hour, ingestor)
+	p.cfg.Sync = &orderingDispatcher{events: events}
+
+	go func() { _ = p.Run(context.Background()) }()
+
+	defer p.Disconnect("test teardown")
+
+	completeHandshake(t, far)
+
+	far.writeAsync(blockFor(minedChild(syncGenesis(), testEasyBits, 40)))
+
+	for _, want := range []string{"reported", "after"} {
+		select {
+		case got := <-events:
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("event %q never arrived", want)
+		}
+	}
+}

@@ -27,7 +27,7 @@ func newMultistreamServer(t *testing.T, role string, connectTo []string, logger 
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
 	tSettings.Legacy.ConnectPeers = connectTo
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	require.True(t, tSettings.Legacy.AllowBlockPriority, "legacy_allowBlockPriority must default on")
 

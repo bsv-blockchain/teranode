@@ -82,7 +82,7 @@ func newShutdownFlushTestServer(t *testing.T) (*Server, *debugRecordingLogger) {
 	tSettings.Legacy.ListenAddresses = []string{"127.0.0.1:0"}
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 
 	store, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
 	require.NoError(t, err)
