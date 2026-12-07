@@ -7493,6 +7493,13 @@
 <td>Fail a fork reorg whose rebuilt subtrees are not stored within this time, before any longest-chain mark; 0 = wait for every store with no time limit; a subtree write that fails and is retried does not fail the reorg</td>
 </tr>
 <tr>
+<td>StoredPrefixTemplate</td>
+<td>bool</td>
+<td>false</td>
+<td>blockassembly_storedPrefixTemplate</td>
+<td>Cut the mining template at the first subtree not yet stored; startup only; false = build from every completed subtree</td>
+</tr>
+<tr>
 <td>LocalDAHCache</td>
 <td>string</td>
 <td>""</td>
