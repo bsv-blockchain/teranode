@@ -32,7 +32,7 @@ type repairChain struct {
 	headers   map[chainhash.Hash]*model.BlockHeaderMeta
 	mainChain map[uint32]bool
 	failIDs   map[uint32]bool
-	tip       uint32
+	tip       *uint32
 }
 
 func (c repairChain) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
@@ -61,7 +61,7 @@ func (c repairChain) CheckBlockIsInCurrentChain(_ context.Context, ids []uint32)
 }
 
 func (c repairChain) GetBestHeightAndTime(context.Context) (uint32, uint32, error) {
-	return c.tip, 0, nil
+	return *c.tip, 0, nil
 }
 
 // recordingRemover holds the transactions in held. RemoveTx releases a hash unless it is sticky, as a
@@ -187,6 +187,8 @@ var (
 )
 
 func newRepairChain() repairChain {
+	tip := uint32(1000)
+
 	return repairChain{
 		headers: map[chainhash.Hash]*model.BlockHeaderMeta{
 			repairMainBlock:    {ID: 5, Height: 101},
@@ -195,7 +197,7 @@ func newRepairChain() repairChain {
 		},
 		mainChain: map[uint32]bool{5: true, 7: true, 9: true},
 		failIDs:   map[uint32]bool{},
-		tip:       1000,
+		tip:       &tip,
 	}
 }
 
@@ -300,6 +302,20 @@ func TestApplyUnminedRepair(t *testing.T) {
 	require.NoError(t, applyUnminedRepair(ctx, chain, store, shallowRemover, []repairUnminedLine{{txID: shallowMined, blockHash: repairMainBlock}}, repairOpts, &out))
 	require.Contains(t, out.String(), "KEPT      "+shallowMined.String()+": none of its blocks is 100 blocks below the tip")
 	require.Empty(t, shallowRemover.removed)
+
+	// The depth rule counts from the tip as it is when each block is checked, not when the run began.
+	laterBlock := chainhash.Hash{0x77}
+	chain.headers[laterBlock] = &model.BlockHeaderMeta{ID: 11, Height: 120}
+	chain.mainChain[11] = true
+	first, second := newTx(11), newTx(12)
+	store.afterSetMined = func() { *chain.tip = 200 }
+
+	out.Reset()
+	require.Error(t, applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: first, blockHash: repairMainBlock}, {txID: second, blockHash: laterBlock}}, repairOpts, &out))
+	require.Contains(t, out.String(), "REFUSED   block "+laterBlock.String()+": height 120 is fewer than 100 blocks below the tip 200")
+
+	store.afterSetMined = nil
+	*chain.tip = 1000
 }
 
 // A failed mined write, a missing record, a block that leaves the main chain after its write and a
