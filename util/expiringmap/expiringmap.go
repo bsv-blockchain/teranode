@@ -248,10 +248,11 @@ func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 }
 
 // evictUntilLocked evicts entries under the configured policy until the summed
-// weight is at most target. The oldest-first policy takes them from order, so
-// each eviction is one step, not a scan of the map. It returns false when the
-// eviction function vetoes an eviction or nothing is left to evict. The caller
-// must hold m.mu for writing.
+// weight is at most target. The oldest-first policy takes them from the front
+// of order instead of scanning the map. Elements left stale by deletes, expiry
+// or a key set again are skipped on the way, each once, since the front only
+// moves forward. It returns false when the eviction function vetoes an
+// eviction or nothing is left to evict. The caller must hold m.mu for writing.
 func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
 	for m.weight > target {
 		if m.randomEviction {
