@@ -223,9 +223,10 @@ type ClientI interface {
 	GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, error)
 
 	// GetBlockAssemblyProcessedBlock retrieves the block block assembly last finished
-	// moving to. It never waits on the subtree-processor main loop, so block validation's
-	// readiness wait uses it rather than GetBlockAssemblyState, which queues behind a
-	// block move. During a reset it reports the block from before the reset, or, when the
+	// moving to. The server answers without waiting on the subtree-processor main loop, so
+	// block validation's readiness wait uses it rather than GetBlockAssemblyState, which
+	// queues behind a block move. Against a block assembly built before this call the
+	// client falls back to GetBlockAssemblyState, and waits as it does. During a reset it reports the block from before the reset, or, when the
 	// reset takes blocks off the chain from a block above their common ancestor, that
 	// ancestor.
 	//
