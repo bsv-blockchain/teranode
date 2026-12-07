@@ -439,8 +439,8 @@ func allocsUnderMarker(t testing.TB) int64 {
 	return count
 }
 
-// allocsInCall must count each object fn allocates on its own goroutine and none that another
-// goroutine allocates meanwhile.
+// allocsInCall must count each object fn allocates on its own goroutine within the 32 recorded
+// frames below allocMarker, and none that another goroutine allocates meanwhile.
 func TestAllocsInCall_CountsOnlyTheCallersObjects(t *testing.T) {
 	var stop atomic.Bool
 
