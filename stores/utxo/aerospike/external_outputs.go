@@ -155,7 +155,8 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 }
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
-// externalOutputs, with the live-output count. It reads the same blob as
+// externalOutputs, with the live-output count (0 for a decoded parent, which is never cached).
+// It reads the same blob as
 // readExternalTransaction, with the same fallback to the outputs-only file when the full
 // transaction is absent, and gives the same answers to the same faults: a full transaction is
 // re-hashed against its key, an outputs file must declare its key, and a blob that does not
@@ -232,15 +233,9 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 		return nil, 0, err
 	}
 
-	kept := 0
-
-	for _, out := range tx.Outputs {
-		if out != nil {
-			kept++
-		}
-	}
-
-	return &externalOutputs{decoded: tx}, kept, nil
+	// The live count only decides whether externalOutputsCache keeps a parent, and it never
+	// keeps a decoded one, so the outputs are not walked to count it.
+	return &externalOutputs{decoded: tx}, 0, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and

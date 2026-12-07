@@ -182,7 +182,11 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 						require.Equal(t, []byte(*want.LockingScript), []byte(*got.LockingScript), "output %d", vout)
 					}
 
-					require.Equal(t, wantLive, live)
+					if outputs.decoded != nil {
+						require.Zero(t, live, "a decoded parent is never cached, so its outputs are not counted")
+					} else {
+						require.Equal(t, wantLive, live)
+					}
 				})
 			}
 		}
