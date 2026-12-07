@@ -8585,7 +8585,7 @@
 <tr>
 <td><code>teranode_legacy_netsync_park_backstop_bytes</code></td>
 <td>Gauge</td>
-<td>The <code>bytes_ahead</code> figure at which no block further ahead is asked for until the chain catches up; a constant (100 GiB)</td>
+<td>The <code>bytes_ahead</code> figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): <code>legacy_parkBackstopBytes</code>, 100 GiB by default. Set when the download loop starts and on each report tick</td>
 </tr>
 <tr>
 <td><code>teranode_legacy_netsync_download_received_bytes_total</code></td>
