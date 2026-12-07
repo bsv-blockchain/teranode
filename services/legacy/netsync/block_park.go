@@ -383,6 +383,28 @@ func (p *blockPark) aheadBytes(unknown int64) int64 {
 	return total
 }
 
+// heldBytes is block h's wire size if it is parked, or unknown when it is parked with none recorded.
+// ok is false when h is not parked.
+func (p *blockPark) heldBytes(h chainhash.Hash, unknown int64) (int64, bool) {
+	if p == nil {
+		return 0, false
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	e, ok := p.entries[h]
+	if !ok {
+		return 0, false
+	}
+
+	if e.wireSize > 0 {
+		return e.wireSize, true
+	}
+
+	return unknown, true
+}
+
 // Len returns how many blocks are parked.
 func (p *blockPark) Len() int {
 	if p == nil {
