@@ -1787,7 +1787,8 @@ func (s *lanePositionAnsweringStore) BatchDecorate(ctx context.Context, items []
 }
 
 // At shadow, a restored tx that goes back into block assembly takes the lane position its
-// recreated record holds with it. Under strict lane input a record without one fails the requeue.
+// recreated record holds with it. Under strict lane input a record without one fails the requeue
+// and asks for a reset.
 func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1819,6 +1820,10 @@ func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) 
 			}}
 
 			err := stp.applyCoinbaseUtxos(ctx, block, true, true)
+
+			// a failed requeue asks for the reset whose reload puts the restored txs back
+			require.Equal(t, c.wantErr, stp.TakeResetRequested(), "reset requested")
+
 			if c.wantErr {
 				require.ErrorContains(t, err, first.TxIDChainHash().String())
 				require.False(t, stp.currentTxMap.Exists(*first.TxIDChainHash()), "not requeued without its position")

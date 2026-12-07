@@ -7145,6 +7145,10 @@ func (stp *SubtreeProcessor) applyCoinbaseUtxos(ctx context.Context, block *mode
 		}
 
 		if positions, err = stp.lanePositionsFromUtxoStore(ctx, block, hashes); err != nil {
+			// The restore has recreated the records and deleted its saved file, so a retry of this
+			// move restores nothing: only a reset's unmined reload puts them back in block assembly.
+			stp.requestLaneReset(block)
+
 			return err
 		}
 	}
@@ -10814,6 +10818,14 @@ func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreep
 	parents, found := stp.currentTxMap.Get(hash)
 
 	return parents, stp.currentTxMap.Position(hash), found
+}
+
+// requestLaneReset asks block assembly for a reset (TakeResetRequested) after the strict lane
+// position read of a block's restored txs failed, so the reset's unmined reload requeues them.
+func (stp *SubtreeProcessor) requestLaneReset(block *model.Block) {
+	if stp.diskTxMapResetRequested.CompareAndSwap(false, true) {
+		stp.logger.Warnf("[applyCoinbaseUtxos][%s] the lane positions of the txs restored for this block could not be read; requesting a block assembly reset so its unmined reload requeues them", block.String())
+	}
 }
 
 // laneStrictService is the service label the processor counts its strict lane refusals under
