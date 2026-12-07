@@ -133,7 +133,7 @@ func SpendAndCreateMultiWidthsFor(tSettings *settings.Settings) SpendAndCreateMu
 		Level:     tSettings.SubtreeValidation.SpendBatcherSize * 2,
 		Create:    belowCheckpointCreateWidth(&tSettings.BlockValidation, &tSettings.UtxoStore),
 		Spend:     tSettings.UtxoStore.SpendBatcherSize * tSettings.UtxoStore.SpendBatcherConcurrency * 2,
-		CallBound: tSettings.UtxoStore.SpendWaitTimeout + tSettings.UtxoStore.SpendRollbackTimeout,
+		CallBound: tSettings.UtxoStore.EffectiveSpendWaitTimeout() + tSettings.UtxoStore.EffectiveSpendRollbackTimeout(),
 	}
 }
 

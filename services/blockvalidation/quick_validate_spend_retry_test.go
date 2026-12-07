@@ -132,6 +132,35 @@ func newSpendRetryHarness(t *testing.T, spy *spendRetrySpyStore) (*BlockValidati
 	return u, block, txs
 }
 
+// A detached store call's bound is the spend wait plus the rollback as the stores resolve them, so
+// a timeout set to zero counts as its default (30 s wait, 120 s rollback), on the per-transaction,
+// grouped and list paths alike.
+func TestDetachedStoreCallBound(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		wait, rollback time.Duration
+		want           time.Duration
+	}{
+		{"zero wait takes the 30 s default", 0, 15 * time.Second, 45 * time.Second},
+		{"both zero take the defaults", 0, 0, 150 * time.Second},
+		{"set values add", 10 * time.Second, 20 * time.Second, 30 * time.Second},
+		{"zero rollback takes the 120 s default", 10 * time.Second, 0, 130 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.SpendWaitTimeout = tc.wait
+			tSettings.UtxoStore.SpendRollbackTimeout = tc.rollback
+
+			u := &BlockValidation{settings: tSettings}
+
+			require.Equal(t, tc.want, u.detachedStoreCallBound())
+			require.Equal(t, tc.want, utxo.SpendAndCreateMultiWidthsFor(tSettings).CallBound)
+		})
+	}
+
+	require.Equal(t, 150*time.Second, (&BlockValidation{}).detachedStoreCallBound(), "no settings")
+}
+
 // A hard failure must fail the wave without tearing down the store calls already running
 // beside it. errgroup.WithContext cancels its context on the first non-nil return, and that
 // context is the one the store call runs under; SpendAndCreate is not atomic on any backend,
@@ -359,8 +388,8 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		require.Equal(t, int64(1), spy.spendCalls.Load())
 		require.Len(t, spy.callCtxs, 1)
 
-		require.Positive(t, spy.callCtxs[0].remaining, "the grouped call has a deadline")
 		require.LessOrEqual(t, spy.callCtxs[0].remaining, u.detachedStoreCallBound())
+		require.GreaterOrEqual(t, spy.callCtxs[0].remaining, u.detachedStoreCallBound()-time.Second, "the grouped call gets the whole bound")
 		require.NoError(t, spy.callCtxs[0].err, "the cancel does not reach the call in flight")
 	})
 

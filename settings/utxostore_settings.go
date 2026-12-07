@@ -94,3 +94,30 @@ type UtxoStoreSettings struct {
 	// store's historical conversion record (SetLaneConversionFinished). See LaneStrict.
 	laneConversionFinished bool
 }
+
+// Defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout, which the UTXO stores
+// also use for a value of zero or less.
+const (
+	DefaultSpendWaitTimeout     = 30 * time.Second
+	DefaultSpendRollbackTimeout = 120 * time.Second
+)
+
+// EffectiveSpendWaitTimeout is how long a store waits for one batched spend: SpendWaitTimeout, or
+// 30 s when it is zero or less.
+func (u *UtxoStoreSettings) EffectiveSpendWaitTimeout() time.Duration {
+	if u.SpendWaitTimeout <= 0 {
+		return DefaultSpendWaitTimeout
+	}
+
+	return u.SpendWaitTimeout
+}
+
+// EffectiveSpendRollbackTimeout bounds a store's rollback of a failed spend's partial spends:
+// SpendRollbackTimeout, or 120 s when it is zero or less.
+func (u *UtxoStoreSettings) EffectiveSpendRollbackTimeout() time.Duration {
+	if u.SpendRollbackTimeout <= 0 {
+		return DefaultSpendRollbackTimeout
+	}
+
+	return u.SpendRollbackTimeout
+}
