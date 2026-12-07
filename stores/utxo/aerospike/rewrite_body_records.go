@@ -513,8 +513,8 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 	}
 
 	// On a cancel the worker stops waiting for the next record, but closing the recordset waits for
-	// the client's query to stop, which against a stalled server takes up to the query's socket
-	// timeout.
+	// the client's network read in progress to return: an idle socket gives up after the socket
+	// timeout (30 s by default), and a server sending a reply slowly can hold it longer.
 	defer func() { _ = recordset.Close() }()
 
 	results := recordset.Results()
