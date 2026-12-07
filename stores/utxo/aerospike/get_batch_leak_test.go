@@ -149,7 +149,7 @@ func TestSendOutpointBatch_ExternalParentAllocationsDoNotGrowWithOutputs(t *test
 			input := &bt.Input{PreviousTxOutIndex: vout}
 			require.NoError(t, input.PreviousTxIDAdd(&parentHash))
 
-			item := &batchOutpoint{outpoint: input}
+			item := &batchOutpoint{outpoints: []*bt.Input{input}}
 			s.sendOutpointBatch([]*batchOutpoint{item})
 			require.NoError(t, item.result)
 
