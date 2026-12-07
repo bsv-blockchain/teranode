@@ -2474,14 +2474,15 @@ const catchupBehindAfterFailureBlocks = 10
 // holds the catchup slot. When it expires the run asks for RUN, as it did before the read existed.
 const catchupTipReadTimeout = 10 * time.Second
 
-// catchupFailedBehindTarget reports whether a failed run left the tip more than
-// catchupBehindAfterFailureBlocks below the last header it fetched. Such a node is still catching
-// up: in RUNNING, subtree validation would send its next blocks through the per-transaction level
-// path, handing every transaction to block assembly, instead of the batch path. A successful run,
-// or a failed one whose last header is within catchupBehindAfterFailureBlocks of the tip, still asks
-// for RUN. A failed fetch of a fork that reaches further than that leaves the node in
-// CATCHINGBLOCKS until a later run succeeds or legacy sync promotes it. A tip that cannot be read in
-// catchupTipReadTimeout keeps the request, as before.
+// catchupFailedBehindTarget reports whether a failed run's last fetched header is more than
+// catchupBehindAfterFailureBlocks above the tip. It compares heights only: the headers passed their
+// proof-of-work checks, but their block bodies may be invalid or unavailable. When it returns true
+// the run skips RUN, so a syncing node keeps subtree validation's batch path instead of the
+// per-transaction level path that RUNNING selects. The node then stays in CATCHINGBLOCKS until a
+// later run reaches block fetching and succeeds, or legacy sync promotes it. That holds even for a
+// node at its valid tip that was offered a longer header chain whose blocks failed. A run that ends
+// early because its target is stored or its chain has less work never asks for RUN. A successful
+// run, a failed run within the threshold, and a tip unreadable in catchupTipReadTimeout ask for RUN.
 func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *CatchupContext) bool {
 	if catchupCtx.catchupError == nil || len(catchupCtx.blockHeaders) == 0 ||
 		(catchupCtx.firstBlockHeight == 0 && catchupCtx.commonAncestorMeta == nil) {
