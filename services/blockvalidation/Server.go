@@ -2148,13 +2148,13 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 
 	// Wait for block assembly to be ready before processing the block
 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, u.logger, u.blockAssemblyClient, block.Height, u.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
-		if u.legacyUnifiedEligible(block, baseURL) {
-			// A parked gate is a local condition for every eligible legacy block, proven or
-			// not, so this keys on eligibility rather than on the route taken: the wait
-			// returns a ProcessingError, which legacy sync's park reads as a rejection and
-			// answers by deleting its only copy of the block. Wrap so legacy sync neither
-			// rejects the block nor rotates the peer.
-			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d on the unified route", hash.String(), block.Height, err)
+		if baseURL == "legacy" {
+			// A parked gate is a local condition for every legacy block, on any route and
+			// proven or not: when the wait runs out of retries it returns a ProcessingError,
+			// which legacy sync's park reads as a rejection and answers by deleting its only
+			// copy of the block. Wrap every wait failure so legacy sync neither rejects the
+			// block nor rotates the peer. Other callers keep the wait's own error.
+			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d", hash.String(), block.Height, err)
 		}
 
 		// block-assembly is still behind, so we cannot process this block

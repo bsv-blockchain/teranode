@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -317,6 +318,12 @@ func TestSortedHashSet_FrozenContract(t *testing.T) {
 	require.Error(t, s.PutMultiBucket(0, []chainhash.Hash{h}), "PutMultiBucket after Freeze must fail")
 	require.Error(t, s.Freeze(1), "second Freeze must fail")
 	require.Equal(t, 1, s.Length())
+
+	// the position API must not answer before Freeze either
+	open := NewSortedHashSet(10)
+	require.Panics(t, func() { open.Find(h) })
+	require.Panics(t, func() { open.Positions() })
+	require.Panics(t, func() { open.IterPositions(1, func(int, uint64, *chainhash.Hash) {}) })
 }
 
 func TestSortedHashSet_EmptyAndSingle(t *testing.T) {
@@ -325,6 +332,12 @@ func TestSortedHashSet_EmptyAndSingle(t *testing.T) {
 	require.Equal(t, 0, s.Length())
 	require.False(t, s.Exists(chainhash.Hash{}))
 	require.Empty(t, collect(s))
+
+	pos, ok := s.Find(chainhash.Hash{1})
+	require.False(t, ok)
+	require.Zero(t, pos)
+	require.Zero(t, s.Positions())
+	s.IterPositions(2, func(int, uint64, *chainhash.Hash) { t.Fatal("empty set visited") })
 
 	h := randHashes(1, 3)[0]
 	s = buildSet(t, []chainhash.Hash{h}, 1, 1)
@@ -442,5 +455,148 @@ func FuzzSortedHashSet(f *testing.F) {
 		}
 
 		require.Equal(t, sortedDistinct(hashes), collect(s))
+
+		// Find answers Exists, at the first position of a run
+		pos := findReference(hashes)
+
+		for _, h := range hashes {
+			got, ok := s.Find(h)
+			require.True(t, ok)
+			require.Equal(t, pos[h], got)
+		}
 	})
+}
+
+// findReference is the position model of Find: the index of a hash's first
+// occurrence in the whole set laid out partition after partition, each sorted.
+// Partitions are the top bits of the hash, so that is the global sorted order.
+func findReference(hashes []chainhash.Hash) map[chainhash.Hash]uint64 {
+	all := append([]chainhash.Hash(nil), hashes...)
+	sort.Slice(all, func(i, j int) bool { return compareHash(&all[i], &all[j]) < 0 })
+
+	ref := make(map[chainhash.Hash]uint64, len(all))
+
+	for i, h := range all {
+		if _, ok := ref[h]; !ok {
+			ref[h] = uint64(i)
+		}
+	}
+
+	return ref
+}
+
+// TestSortedHashSet_Find pins the position contract: Find agrees with Exists, distinct
+// hashes get distinct positions, a duplicate maps to the first of its run, and
+// IterPositions visits each distinct hash once with the position Find returns.
+func TestSortedHashSet_Find(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		n, dupEach int // dupEach > 0: every dupEach-th hash is added a second time
+		capacity   int
+		shared     int // leading bytes forced equal: overloaded slots take the binary search
+	}{
+		{"single partition", 5000, 0, 100, 0},
+		{"many partitions", 300_000, 0, 300_000, 0},
+		{"duplicates", 100_000, 7, 100_000, 0},
+		{"duplicates in one partition", 3000, 3, 10, 0},
+		{"long slots", 3000, 0, 3000, 8},
+		{"long slots with duplicates", 3000, 3, 3000, 8},
+		{"long slots in many partitions", 20_000, 5, 20_000_000, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hashes := randHashes(tc.n, 31)
+
+			for i := range hashes {
+				for b := 0; b < tc.shared; b++ {
+					hashes[i][b] = 0xAB
+				}
+			}
+
+			for i := 0; tc.dupEach > 0 && i < tc.n; i += tc.dupEach {
+				hashes = append(hashes, hashes[i], hashes[i])
+			}
+
+			s := buildSet(t, hashes, tc.capacity, 4)
+			ref := findReference(hashes)
+
+			require.Equal(t, uint64(len(hashes)), s.Positions())
+
+			for _, h := range hashes {
+				pos, ok := s.Find(h)
+				require.True(t, ok)
+				require.Equal(t, ref[h], pos)
+			}
+
+			for _, h := range randHashes(5000, 4242) {
+				pos, ok := s.Find(h)
+				require.Equal(t, s.Exists(h), ok)
+
+				if !ok {
+					require.Zero(t, pos)
+				}
+			}
+
+			var (
+				mu     sync.Mutex
+				seen   = make(map[chainhash.Hash]uint64)
+				visits int
+			)
+
+			s.IterPositions(4, func(_ int, pos uint64, h *chainhash.Hash) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				seen[*h] = pos
+				visits++
+			})
+			require.Equal(t, len(ref), visits, "a hash was visited twice or not at all")
+			require.Equal(t, ref, seen)
+		})
+	}
+}
+
+// BenchmarkReorgSortedHashSetFind times Find on a frozen in-memory set, probing members
+// in random order: the cost of one probe with a warm directory.
+func BenchmarkReorgSortedHashSetFind(b *testing.B) {
+	sizes := []int{1 << 20, 1 << 22}
+	if testing.Short() {
+		sizes = sizes[:1] // CI runs these with -short and a budget for the whole filter
+	}
+
+	for _, n := range sizes {
+		// the benchmark function runs again for every b.N the framework tries: build once
+		var (
+			hashes []chainhash.Hash
+			set    *SortedHashSet
+		)
+
+		b.Run(fmt.Sprintf("n=%dM", n>>20), func(b *testing.B) {
+			if set == nil {
+				hashes = randHashes(n, 5)
+				set = buildSet(b, hashes, n, 4)
+
+				rand.New(rand.NewSource(6)).Shuffle(len(hashes), func(i, j int) { hashes[i], hashes[j] = hashes[j], hashes[i] }) //nolint:gosec // deterministic benchmark data
+			}
+
+			var sum uint64
+
+			b.ResetTimer()
+
+			for i := 0; i < b.N; i++ {
+				pos, ok := set.Find(hashes[i%n])
+				if !ok {
+					b.Fatal("member not found")
+				}
+
+				sum += pos
+			}
+
+			b.StopTimer()
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "probes/s")
+
+			if sum == 0 && b.N > 1 {
+				b.Fatal("positions all zero")
+			}
+		})
+	}
 }
