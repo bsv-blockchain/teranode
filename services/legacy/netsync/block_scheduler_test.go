@@ -294,12 +294,10 @@ func offPathManager(t *testing.T, idx uint8, claimedHeight int32) (*SyncManager,
 	return sm, syncPeer, syncRec
 }
 
-// TestScheduler_OffPathSendsOneGetDataToTheSyncPeer is the rollback lever. With
-// the master switch off the node has to behave exactly as it did before the
-// scheduler existed: one getdata, to the sync peer, holding the first
-// block-size-ladder's worth of headers in list order, with every other
-// connected peer left alone and the next header still a candidate rather than
-// lost.
+// TestScheduler_OffPathSendsOneGetDataToTheSyncPeer pins the off path: one getdata, to the
+// sync peer, holding the first block-size-ladder's worth of headers in list order, with every
+// other peer left alone and the next header still a candidate. The park backstop applies here
+// too (TestScheduler_OffPathHonoursTheBackstop), so the off path is not the old download exactly.
 func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 	var nonce uint32
 

@@ -85,6 +85,16 @@ func TestPublishDownloadMetrics_ReportsOwedCachedAndHeldAhead(t *testing.T) {
 
 	require.Equal(t, localBefore+float64(localNow), testutil.ToFloat64(prometheusLegacyNetsyncDownloadLocalFaultDrained),
 		"the same tick publishes the waste counters")
+
+	// The race loop sets the backstop gauge as it starts, so it is not 0 until the first report tick.
+	started := newRaceManager(t)
+	started.settings.Legacy.ParkBackstopBytes = 30 << 30
+	started.quit = make(chan struct{})
+	close(started.quit)
+	prometheusLegacyNetsyncParkBackstopBytes.Set(-1)
+	started.runFrontierRace()
+	require.Equal(t, float64(int64(30)<<30), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes),
+		"the backstop gauge is set before the first report tick")
 }
 
 // TestApplyParkDisposition_CountsByName follows two parked blocks through the

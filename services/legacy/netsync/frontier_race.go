@@ -1254,6 +1254,11 @@ func (sm *SyncManager) trackBlockStreams(inner func(chainhash.Hash, *wire.BlockH
 
 // runFrontierRace considers the race every raceCheckInterval until the manager quits.
 func (sm *SyncManager) runFrontierRace() {
+	// The backstop gauge reads the setting, so it is right before the first report tick.
+	if prometheusLegacyNetsyncParkBackstopBytes != nil {
+		prometheusLegacyNetsyncParkBackstopBytes.Set(float64(sm.parkBackstopBytes()))
+	}
+
 	ticker := time.NewTicker(raceCheckInterval)
 	defer ticker.Stop()
 
@@ -1558,7 +1563,8 @@ func (sm *SyncManager) logDownloadQueues() {
 
 // publishDownloadMetrics sets the download gauges, blocks owed, heights the header cache names,
 // bytes held ahead of the chain and the backstop they are measured against, and adds the waste counters' increase since the last call.
-// The report tick is its only production caller, so the gauges lag by up to 30 seconds.
+// The report tick is its only production caller, so the gauges lag by up to 30 seconds; the
+// backstop gauge is also set when the race loop starts.
 func (sm *SyncManager) publishDownloadMetrics() {
 	if prometheusLegacyNetsyncBlocksOwed == nil {
 		return
