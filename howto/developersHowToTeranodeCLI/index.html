@@ -1356,6 +1356,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#rewrite-body-records" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rewrite Body Records
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -7689,6 +7700,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#rewrite-body-records" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rewrite Body Records
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -8151,10 +8173,25 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <li><code>--check-only</code> - Report what would be cleared and clear nothing (default: false)</li>
 </ul>
 <p>Give exactly one of <code>--tx</code> and <code>--block</code>.</p>
+<h4 id="rewrite-body-records">Rewrite Body Records<a class="headerlink" href="#rewrite-body-records" title="Permanent link">&para;</a></h4>
+<p>Rewrite the Aerospike records written before <code>utxostore_skipTxBodyBelowCheckpoint</code> was on into the body-less shape it writes at create:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span>--dry-run
+</span><span id="__span-27-2"><a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span><span class="o">[</span>--from-partition<span class="w"> </span>&lt;n&gt;<span class="w"> </span>--partitions<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
+</span></code></pre></div>
+<p>The setting affects new creates only; this command is the backfill. It rewrites a record mined only on blocks at or below the highest hardcoded checkpoint the stored best chain holds, and on at least one block of that chain: the inputs bin goes and the outputs bin keeps only the outputs that have a utxo hash. <code>--help</code> lists the records it skips. Stop teranode first, and do not run it on a node that ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup_checkpoint_hash</code> and <code>_height</code>).</p>
+<p>Options:</p>
+<ul>
+<li><code>--dry-run</code> - Write nothing; print what a run would save</li>
+<li><code>--from-partition</code>, <code>--partitions</code> - The range of the 4,096 partitions to scan (default: all)</li>
+<li><code>--workers</code> - Partitions scanned at once (default: 16, at most 1024)</li>
+<li><code>--start-avail-pct</code> - Refuse to start below this <code>data_avail_pct</code> (default: 14)</li>
+<li><code>--min-avail-pct</code> - Pause writes below this <code>data_avail_pct</code> (default: 8)</li>
+<li><code>--pause-timeout</code> - Stop after writes have paused this long (default: 10m)</li>
+</ul>
 <h3 id="benchmarking-tools">Benchmarking Tools<a class="headerlink" href="#benchmarking-tools" title="Permanent link">&para;</a></h3>
 <p>Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.</p>
 <h4 id="subtree-benchmark">Subtree Benchmark<a class="headerlink" href="#subtree-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8166,7 +8203,7 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>mem.prof</code>)</li>
 </ul>
 <h4 id="load-unmined-benchmark">Load Unmined Benchmark<a class="headerlink" href="#load-unmined-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8177,7 +8214,7 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>loadunmined_mem.prof</code>)</li>
 </ul>
 <h4 id="transaction-map-benchmark">Transaction Map Benchmark<a class="headerlink" href="#transaction-map-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8187,7 +8224,7 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>createtransactionmap_mem.prof</code>)</li>
 </ul>
 <h4 id="remainder-benchmark">Remainder Benchmark<a class="headerlink" href="#remainder-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8200,7 +8237,7 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <p>The CLI includes two TUI (Terminal User Interface) tools for real-time monitoring and debugging.</p>
 <h4 id="log-viewer">Log Viewer<a class="headerlink" href="#log-viewer" title="Permanent link">&para;</a></h4>
 <p>View and filter logs in real-time with the interactive log viewer:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>logs
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>logs
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8219,7 +8256,7 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <p>Press <code>?</code> for full keyboard shortcuts or <code>q</code> to quit.</p>
 <h4 id="node-monitor">Node Monitor<a class="headerlink" href="#node-monitor" title="Permanent link">&para;</a></h4>
 <p>Monitor node status with a live dashboard:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>monitor
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>monitor
 </span></code></pre></div>
 <p>The monitor displays:</p>
 <ul>
@@ -8242,22 +8279,22 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <ol>
 <li>
 <p>Start your Teranode node:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>go<span class="w"> </span>run<span class="w"> </span>.
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>go<span class="w"> </span>run<span class="w"> </span>.
 </span></code></pre></div>
 </li>
 <li>
 <p>Check the initial FSM state:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
 </span></code></pre></div>
 </li>
 <li>
 <p>Transition to RUNNING state:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>setfsmstate<span class="w"> </span>--fsmstate<span class="w"> </span>running
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>setfsmstate<span class="w"> </span>--fsmstate<span class="w"> </span>running
 </span></code></pre></div>
 </li>
 <li>
 <p>Verify the FSM state change:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
 </span></code></pre></div>
 </li>
 </ol>
