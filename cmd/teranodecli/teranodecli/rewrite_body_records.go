@@ -35,7 +35,10 @@ It skips external, conflicting, locked, mid-create, reassigned, unmined and page
 records already marked for deletion, and records none of whose block IDs is on the best chain. Before each write it checks every kept output against the
 utxo hash the record holds for it, and a record that fails is left alone and counted as an error.
 Each record is one write that fails if the record changed since it was read, so the run can be
-stopped at any point and run again: rewritten records are not read a second time.
+stopped at any point and run again: rewritten records are not read a second time. Each write
+sets the record's last-update time to the run's time, so after the next restart block assembly's
+lane-migration shadow read, which picks records by last-update time, reads every rewritten record
+until the run falls out of its window; that read only measures, so it costs time, not correctness.
 
 The run writes new copies before Aerospike's defrag frees the old ones, so it watches the
 namespace's data_avail_pct. It refuses to start below --start-avail-pct. Below --min-avail-pct it
@@ -74,7 +77,7 @@ func registerRewriteBodyRecordsFlags(fs *flag.FlagSet) *rewriteBodyRecordsFlags 
 		dryRun:        fs.Bool("dry-run", false, "Read every record and print what a run would save, writing nothing"),
 		fromPartition: fs.Int("from-partition", 0, "First of the 4,096 partitions to scan; a stopped run prints where to resume"),
 		partitions:    fs.Int("partitions", 0, "How many partitions to scan from --from-partition (0 = to the last)"),
-		workers:       fs.Int("workers", 16, "Partitions scanned at once"),
+		workers:       fs.Int("workers", 16, "Partitions scanned at once, at most 1024"),
 		minAvailPct:   fs.Int("min-avail-pct", 8, "Pause writes while the namespace's data_avail_pct is below this"),
 		startAvailPct: fs.Int("start-avail-pct", 14, "Refuse to start a run below this data_avail_pct"),
 		pauseTimeout:  fs.Duration("pause-timeout", 10*time.Minute, "Stop after writes have paused this long"),
@@ -197,8 +200,9 @@ func partitionRange(first, count int) ([]int, error) {
 		count = 4096 - first
 	}
 
-	if first < 0 || count < 1 || first+count > 4096 {
-		return nil, errors.NewInvalidArgumentError("partitions %d to %d are not within 0 to 4095", first, first+count-1)
+	// count is compared with the room left, not added to first, so a huge --partitions cannot wrap.
+	if first < 0 || first > 4095 || count < 1 || count > 4096-first {
+		return nil, errors.NewInvalidArgumentError("%d partitions from %d are not within 0 to 4095", count, first)
 	}
 
 	partitions := make([]int, count)

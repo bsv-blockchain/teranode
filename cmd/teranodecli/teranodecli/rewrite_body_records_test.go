@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"math"
 	"net/url"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestPartitionRange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int{4093, 4094, 4095}, partitions)
 
-	for _, bad := range [][2]int{{-1, 2}, {4096, 0}, {4095, 2}, {0, -1}} {
+	for _, bad := range [][2]int{{-1, 2}, {4096, 0}, {4095, 2}, {0, -1}, {1, math.MaxInt}} {
 		_, err := partitionRange(bad[0], bad[1])
 		require.Error(t, err, "%v", bad)
 	}

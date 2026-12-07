@@ -107,6 +107,9 @@ func TestPlanBodyRewrite(t *testing.T) {
 		{"malformed block heights", func(b aerospike.BinMap) { b[fields.BlockHeights.String()] = "500" }, nil, "", true},
 		{"malformed block IDs", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = []interface{}{"x"} }, nil, "", true},
 		{"a block IDs bin that is not a list", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = "10500" }, nil, "", true},
+		{"block heights and block IDs of different lengths", func(b aerospike.BinMap) {
+			b[fields.BlockIDs.String()] = []interface{}{10_500, 99}
+		}, nil, "", true},
 		{"one block above the checkpoint", func(b aerospike.BinMap) {
 			b[fields.BlockHeights.String()] = []interface{}{500, bodyTestCheckpoint + 1}
 		}, nil, BodyRewriteAboveCheckpoint, false},
@@ -244,6 +247,9 @@ func TestSpaceGuard(t *testing.T) {
 		tiny := func() (int64, error) { return 1 << 30, nil }
 		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, Workers: 16, AvailPct: readings(50), TotalBytes: tiny, Partitions: []int{0}})
 		require.ErrorContains(t, err, "less than twice")
+
+		_, err = store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, Workers: maxRewriteWorkers + 1, AvailPct: readings(50), TotalBytes: tiny, Partitions: []int{0}})
+		require.ErrorContains(t, err, "more than the 1024", "a worker count that could overflow the unseen bytes is refused")
 	})
 
 	t.Run("a floor of exactly twice the unseen writes starts", func(t *testing.T) {

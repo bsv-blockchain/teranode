@@ -198,6 +198,12 @@ func bodyRewriteSkip(bins aerospike.BinMap, limits BodyRewriteLimits) (bool, Bod
 		return false, "", err
 	}
 
+	// The two lists are written together, one entry per block, so lists of different lengths are
+	// malformed. A record with no block IDs is judged off the best chain below.
+	if len(blockIDs) > 0 && len(blockIDs) != len(heights) {
+		return false, "", errors.NewProcessingError("the record has %d block heights and %d block IDs", len(heights), len(blockIDs))
+	}
+
 	for _, blockID := range blockIDs {
 		if _, ok := limits.OnChain[blockID]; ok {
 			return false, "", nil
@@ -375,6 +381,10 @@ func (t *BodyRewriteTotals) copy() BodyRewriteTotals {
 // second run skips the rewritten ones. Stop teranode first.
 func (s *Store) RewriteBodyRecords(ctx context.Context, opts BodyRewriteOptions) (BodyRewriteTotals, error) {
 	totals := BodyRewriteTotals{Outcomes: map[BodyRewriteOutcome]int64{}}
+
+	if opts.Workers > maxRewriteWorkers {
+		return totals, errors.NewConfigurationError("%d workers is more than the %d a run allows", opts.Workers, maxRewriteWorkers)
+	}
 
 	var guard *spaceGuard
 
@@ -576,6 +586,10 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 // maxRecordBytes bounds one record's write: Aerospike refuses a record larger than its write block,
 // at most 8 MiB.
 const maxRecordBytes = 8 << 20
+
+// maxRewriteWorkers bounds --workers, so the bytes a run can write unseen (one record per worker)
+// cannot overflow.
+const maxRewriteWorkers = 1024
 
 // recordOverheadBytes covers a record's header, its bin headers and rounding, for the dozen bins a
 // transaction record holds.
