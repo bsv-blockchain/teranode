@@ -157,6 +157,7 @@ type Service struct {
 	removalCommitLevel aerospike.CommitLevel
 
 	partitionWorkerFn func(ctx context.Context, blockHeight uint32, partitionStart int, partitionCount int) (int64, int64, error)
+	beforeRawQueryFn  func() // tests only: runs after the node precheck
 
 	// Cached field names (avoid repeated String() allocations in hot paths)
 	fieldTxID, fieldUtxos, fieldInputs, fieldExternal                              string
@@ -476,7 +477,6 @@ func (s *Service) partitionWorker(
 
 	// Each worker creates its own policy for complete independence (no shared state)
 	policy := *s.queryPolicy
-	policy.RecordQueueSize = s.chunkSize // Optimal: buffer = 1x chunk size for good pipelining
 
 	// Create statement with delete_at_height filter
 	stmt := aerospike.NewStatement(s.namespace, s.set)
@@ -496,72 +496,18 @@ func (s *Service) partitionWorker(
 	// Create partition filter for this worker's range
 	partitionFilter := aerospike.NewPartitionFilterByRange(partitionStart, partitionCount)
 
-	// Query this partition range
-	recordset, err := s.client.QueryPartitions(&policy, stmt, partitionFilter)
-	if err != nil {
+	// An empty cluster fails the prune, as QueryPartitions' own check did. A partition that
+	// becomes unowned while the cluster remains available is counted instead.
+	if len(s.client.GetNodes()) == 0 {
 		s.logger.Errorf("[partitionWorker] Aerospike partition query failed (partitions %d-%d): %v",
-			partitionStart, partitionStart+partitionCount-1, err)
-		return 0, 0, err
+			partitionStart, partitionStart+partitionCount-1, aerospike.ErrClusterIsEmpty)
+
+		return 0, 0, aerospike.ErrClusterIsEmpty
 	}
-	defer recordset.Close()
-
-	// Two-stage pipeline: reader registers TXIDs in shared set before processor handles them
-	// Derive read-ahead buffer size from chunkSize with a conservative cap so memory scales predictably.
-	readAheadBase := s.chunkSize
-	if readAheadBase <= 0 {
-		readAheadBase = 1000 // fall back to default chunk size if unset
+	if s.beforeRawQueryFn != nil {
+		s.beforeRawQueryFn()
 	}
-	// Allow modest read-ahead, but cap to avoid excessive buffered records.
-	readAheadBuffer := min(readAheadBase*2, 10000)
-	if readAheadBuffer < 1 {
-		readAheadBuffer = 1
-	}
-	pipeline := make(chan *aerospike.Result, readAheadBuffer)
 
-	// Stage 1: Reader — streams from Aerospike, registers TXIDs, forwards to pipeline
-	var readerErr error
-	var readerDone sync.WaitGroup
-	readerDone.Add(1)
-	go func() {
-		defer readerDone.Done()
-		defer close(pipeline)
-		for {
-			// Read from Aerospike with cancellation support to avoid blocking on stalled recordsets
-			var rec *aerospike.Result
-			select {
-			case <-ctx.Done():
-				return
-			case r, ok := <-recordset.Results():
-				if !ok || r == nil {
-					return
-				}
-				rec = r
-			}
-
-			// Check for timeout/network errors
-			if rec.Err != nil {
-				var asErr aerospike.Error
-				if errors.As(rec.Err, &asErr) {
-					if asErr.Matches(types.TIMEOUT, types.NETWORK_ERROR, types.NO_RESPONSE, types.SERVER_NOT_AVAILABLE) {
-						s.logger.Infof("Partition range [%d-%d] hit timeout/network error, stopping reader: %v",
-							partitionStart, partitionStart+partitionCount-1, rec.Err)
-						readerErr = &TimeoutError{cause: rec.Err}
-						return
-					}
-				}
-			}
-
-			// Send to pipeline with cancellation support to avoid deadlock on shutdown
-			select {
-			case pipeline <- rec:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	// Stage 2: Processor — reads from pipeline, chunks, and processes
-	chunk := make([]*aerospike.Result, 0, s.chunkSize)
 	var totalProcessed, totalSkipped int64
 	var mu sync.Mutex
 
@@ -594,39 +540,80 @@ func (s *Service) partitionWorker(
 		})
 	}
 
-	for rec := range pipeline {
-		select {
-		case <-ctx.Done():
-			// Close recordset to unblock the reader from recordset.Results()
-			recordset.Close()
-			readerDone.Wait()
-			return 0, 0, ctx.Err()
-		default:
-		}
+	// The query hands each record to a handler in the goroutine of the node command that read it, and
+	// the handler submits full chunks there, so there is no per-record channel. A full chunk group
+	// blocks that goroutine, which slows the wire read.
+	handlers := newRawRecordHandlerSet(ctx, s.namespace, s.set, stmt.BinNames, s.chunkSize, submitChunk)
 
-		chunk = append(chunk, rec)
-		if len(chunk) >= s.chunkSize {
-			submitChunk(chunk)
-			chunk = make([]*aerospike.Result, 0, s.chunkSize)
-		}
+	queryDone := make(chan error, 1)
+
+	go func() {
+		queryDone <- s.client.QueryPartitionsRawContext(ctx, &policy, stmt, partitionFilter, handlers.newHandler)
+	}()
+
+	var queryErr error
+
+	select {
+	case queryErr = <-queryDone:
+	case <-ctx.Done():
+		// The query sees the cancellation at its next record, or only at SocketTimeout when a node
+		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for.
+		// A handler checks ctx before each submit, but not atomically with it, so a chunk can still
+		// be handed over just after the cancellation.
 	}
 
-	if len(chunk) > 0 {
-		submitChunk(chunk)
-	}
-
-	if err := chunkGroup.Wait(); err != nil {
-		readerDone.Wait()
+	// A query the cancellation stopped can return before the select sees ctx done, so ctx decides.
+	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 
-	// Check if reader hit a timeout
-	readerDone.Wait()
-	if readerErr != nil {
-		return totalProcessed, totalSkipped, readerErr
+	// The records read before a query error are pruned, as they were when the record stream stopped.
+	// From here the worker waits for the chunks it has started, as it did once the record stream
+	// ended, and a cancellation does not cut that wait short. A flush the cancellation stopped leaves
+	// records unsubmitted, so the worker then fails rather than report the range pruned.
+	if err := handlers.finish(chunkGroup.Wait); err != nil {
+		return 0, 0, err
+	}
+
+	// The raw query can see an empty cluster after the precheck and before assigning any
+	// partitions. Compare the exact client error here: errors.Is also matches other
+	// INVALID_NODE_ERRORs, including a partition that becomes unowned mid-query.
+	if queryErr != nil && queryErr.Error() == aerospike.ErrClusterIsEmpty.Error() {
+		return totalProcessed, totalSkipped, queryErr
+	}
+
+	if err := s.queryErrorOutcome(queryErr, partitionStart, partitionCount); err != nil {
+		return totalProcessed, totalSkipped, err
 	}
 
 	return totalProcessed, totalSkipped, nil
+}
+
+// queryErrorOutcome is what a partition worker returns for the error its query returned. A timeout or
+// network error becomes a TimeoutError, so PruneWithPartitions retries the range. The client has
+// already retried it itself, so it means the client's own retries ran out. Any other error counts as
+// a record error and the range is not retried, as when the record stream delivered it; the records it
+// missed keep their deleteAtHeight for the next pass.
+func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCount int) error {
+	if queryErr == nil {
+		return nil
+	}
+
+	var asErr aerospike.Error
+	if errors.As(queryErr, &asErr) {
+		if asErr.Matches(types.TIMEOUT, types.NETWORK_ERROR, types.NO_RESPONSE, types.SERVER_NOT_AVAILABLE) {
+			s.logger.Infof("Partition range [%d-%d] hit timeout/network error, stopping reader: %v",
+				partitionStart, partitionStart+partitionCount-1, queryErr)
+
+			return &TimeoutError{cause: queryErr}
+		}
+	}
+
+	prometheusUtxoRecordErrors.Inc()
+	s.logger.Errorf("Aerospike record errors in partition range [%d-%d]: query failed: %v",
+		partitionStart, partitionStart+partitionCount-1, queryErr)
+
+	return nil
 }
 
 // queryBinNames is the bins the delete-at-height query reads; when the process has a lane reader, at

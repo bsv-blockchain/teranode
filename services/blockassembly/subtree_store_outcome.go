@@ -122,7 +122,7 @@ func (o *subtreeStoreOutcome) abort(err error) {
 	}
 }
 
-// cancel settles a part as cancelled by shutdown.
+// cancel settles a part as cancelled: by shutdown, or because a reset superseded its request.
 func (o *subtreeStoreOutcome) cancel(err error) {
 	o.settle(func(r *subtreeprocessor.StoreResult) {
 		r.Cancelled = true
@@ -189,7 +189,7 @@ func (ba *BlockAssembly) buildSubtreeMetaWithRetry(ctx context.Context, request 
 
 		// Only a read error of the disk tx map can clear, so a build that hit none fails at once. A
 		// build that hit a read error is retried, even when what stopped it was a missing parent.
-		if !readErr || attempt == metaBuildRetries {
+		if !readErr || attempt == metaBuildRetries || request.Superseded() {
 			return nil, false
 		}
 
