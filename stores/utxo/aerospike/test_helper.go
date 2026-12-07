@@ -65,6 +65,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
@@ -84,6 +85,12 @@ func (s *Store) SetBatchOperateFn(fn func(*aerospike.BatchPolicy, []aerospike.Ba
 // that fails for a reason other than the lock already being held.
 func (s *Store) SetLockPutFn(fn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error) {
 	s.lockPutFn = fn
+}
+
+// SetLockDeleteFn was implemented to facilitate testing of the creation lock's
+// release without a client.
+func (s *Store) SetLockDeleteFn(fn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)) {
+	s.lockDeleteFn = fn
 }
 
 // GetSettings was implemented to facilitate testing
@@ -209,7 +216,8 @@ func (i *BatchStoreItem) RecvDone() error {
 
 // LockWriteFault runs the large-transaction create with its lock write failing with lockErr,
 // and returns the error the store hands its caller. It lets a test in another package classify
-// the store's real error rather than one built by hand.
+// the store's real error rather than one built by hand. The store has no client, so an in-doubt
+// lock write's release finds no lock to delete.
 func LockWriteFault(lockErr aerospike.Error) error {
 	tx := bt.NewTx()
 	if err := tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000); err != nil {
@@ -222,8 +230,12 @@ func LockWriteFault(lockErr aerospike.Error) error {
 	store := &Store{}
 	store.SetSettings(tSettings)
 	store.SetNamespace("test")
+	store.SetLogger(ulogger.TestLogger{})
 	store.SetLockPutFn(func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error {
 		return lockErr
+	})
+	store.SetLockDeleteFn(func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error) {
+		return false, nil
 	})
 
 	item := NewBatchStoreItem(tx.TxIDChainHash(), false, tx, 1, []uint32{1}, 0, completion.NewGroup(1))

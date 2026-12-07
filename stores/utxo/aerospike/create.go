@@ -1616,7 +1616,17 @@ func (s *Store) releaseLock(lockKey *aerospike.Key, token string) error {
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.FilterExpression = aerospike.ExpEq(aerospike.ExpStringBin("lock_token"), aerospike.ExpStringVal(token))
 
-	existed, err := s.client.Delete(policy, lockKey)
+	var (
+		existed bool
+		err     aerospike.Error
+	)
+
+	if s.lockDeleteFn != nil {
+		existed, err = s.lockDeleteFn(policy, lockKey)
+	} else {
+		existed, err = s.client.Delete(policy, lockKey)
+	}
+
 	if err != nil {
 		if isFilteredOut(err) {
 			s.logger.Debugf("[releaseLock] Lock record for key %v is now held by a different token; not ours to delete", lockKey)
