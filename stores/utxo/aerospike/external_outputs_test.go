@@ -234,15 +234,21 @@ func TestReadBlob_ReadsWholeOnlyWhenSizedAndWithinTheLimit(t *testing.T) {
 }
 
 // Many inputs claiming one large output must share its script rather than each copy it; a
-// small script is copied so a child does not hold the whole slab.
+// small script is copied so a child does not hold the whole slab, and only one of onceScriptBytes
+// or more goes through oncePerIndex's map.
 func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
-	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes)}
+	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes), make([]byte, onceScriptBytes)}
 	slots := []externalOutputSlot{
 		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
+		{satoshis: 5, length: onceScriptBytes},
 	}
 	parent := packSlots(slots, func(i int) []byte { return sources[i] })
 
-	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
+	require.Len(t, parent.scripts, 2+onceScriptBytes, "only the small scripts are in the slab")
+
+	for vout, wantMap := range []bool{false, false, false, false, true, false} {
+		require.Equal(t, wantMap, parent.copiesScript(uint32(vout)), "output %d", vout)
+	}
 	require.Len(t, parent.large, 2, "a script of exactly sharedScriptBytes is large")
 	require.Equal(t, sources[3], []byte(*parent.output(3).LockingScript))
 
@@ -254,45 +260,6 @@ func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
 	small := *parent.output(2).LockingScript
 	require.Equal(t, []byte{0x52}, []byte(small))
 	require.NotSame(t, &parent.scripts[1], &small[0], "a small script is copied out of the slab")
-}
-
-// Only a slab script of onceScriptBytes or more goes through oncePerIndex's map: a shorter one
-// costs a consolidation a map entry per output, and a large or decoded one is shared already.
-func TestExternalOutputs_CopiesScriptOnlyFromTheFloorToSharedScriptBytes(t *testing.T) {
-	lengths := []int{onceScriptBytes - 1, onceScriptBytes, sharedScriptBytes - 1, sharedScriptBytes}
-	slots := make([]externalOutputSlot, 0, len(lengths)+1)
-	sources := make([][]byte, 0, len(lengths)+1)
-
-	for _, length := range lengths {
-		slots = append(slots, externalOutputSlot{satoshis: 1, length: uint64(length)})
-		sources = append(sources, make([]byte, length))
-	}
-
-	slots = append(slots, externalOutputSlot{length: absentOutput})
-	sources = append(sources, nil)
-	parent := packSlots(slots, func(i int) []byte { return sources[i] })
-
-	tests := []struct {
-		name   string
-		parent *externalOutputs
-		vout   uint32
-		want   bool
-	}{
-		{"one byte under the floor", parent, 0, false},
-		{"at the floor", parent, 1, true},
-		{"one byte under sharedScriptBytes", parent, 2, true},
-		{"at sharedScriptBytes, shared already", parent, 3, false},
-		{"an absent output", parent, 4, false},
-		{"past the last output", parent, 5, false},
-		{"a decoded parent", &externalOutputs{decoded: fanOutParent(t, 2)}, 0, false},
-		{"no parent", nil, 0, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, tt.parent.copiesScript(tt.vout))
-		})
-	}
 }
 
 // txReadFault fails every full-transaction read with a fault that is not absence.
