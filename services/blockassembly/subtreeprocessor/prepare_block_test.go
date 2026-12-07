@@ -33,7 +33,7 @@ type gatedStore struct {
 	gate  atomic.Pointer[chan struct{}]
 	reads atomic.Int32
 	from  atomic.Int32 // with hold, the first read that is held; 0 holds every read
-	read  sync.Map // key -> *atomic.Int64, the bytes read through its readers
+	read  sync.Map     // key -> *atomic.Int64, the bytes read through its readers
 }
 
 func (g *gatedStore) hold() {

@@ -454,6 +454,11 @@ type SubtreeProcessor struct {
 
 	// retiredFork holds discarded sets until a later GC sample includes their allocation.
 	retiredFork []*retiredForkSet
+	// forkReserved is what the fork builds past their memory gate are about to allocate, and
+	// reorgReserved what the reorg past its gate is: each gate charges the other's, as both sample the
+	// same heap. Guarded by preparedMu.
+	forkReserved  uint64
+	reorgReserved uint64
 
 	// subtreeStore provides persistent storage for subtrees
 	subtreeStore blob.Store

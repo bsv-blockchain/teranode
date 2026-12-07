@@ -990,6 +990,15 @@ func TestReorgFastPath_MemoryGateChargesAPreparedSetToo(t *testing.T) {
 
 	require.NoError(t, recordingFastPath(&rec)(t, prepared))
 	require.Equal(t, []string{"memory"}, rec.reasons, "prepared, the set is charged all the same")
+
+	// a reorg that passed the gate ends its reservation with the reorg
+	reorgMemoryStats = func() (uint64, int64) { return live, 1 << 40 }
+	applied := newReorgScenario(t, smallScenarioConfig())
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, applied))
+	require.True(t, rec.applied, "declined: %v", rec.reasons)
+	require.Zero(t, applied.stp.reorgReserved, "the reorg's reservation ended with it")
 }
 
 // A canceled build can leave its partial set allocated until GC, so a replacement build must
