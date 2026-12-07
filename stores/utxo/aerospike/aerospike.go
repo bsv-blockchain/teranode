@@ -248,18 +248,11 @@ type Store struct {
 	// them with meta.Data.TxIsSerializable, not by which cache they read.
 	externalTxCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
 
-	// externalOutpointsCache caches the outpoint-resolution reconstruction, as
-	// returned by GetOutpointsFromExternalStore. It MUST stay separate from
-	// externalTxCache: that reconstruction has its inputs stripped and its
-	// era-unspendable outputs nil'd, so sharing one cache under the txid key lets
-	// whichever reader arrives first hand the other the wrong shape. It is keyed by
-	// txid and era, because the same parent rebuilt for each era keeps different outputs.
-	externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
-
-	// externalOutputsCache caches the outpoint batcher's form of an external parent
-	// (externalParentOutputs): its outputs as a pointer-free table and script slab.
-	// It is a third cache rather than a new value for externalOutpointsCache, whose
-	// readers want a *bt.Tx. It is bounded by the bytes it holds
+	// externalOutputsCache caches the outpoint lookups' form of an external parent
+	// (externalParentOutputs): its outputs as a pointer-free table and script slab,
+	// keyed by txid and era, because the same parent read for each era keeps
+	// different outputs. It is separate from externalTxCache, whose value is the
+	// whole transaction. It is bounded by the bytes it holds
 	// (utxostore_externalOutputsCacheMaxBytes), not by entry count: 1,024 entries of
 	// 238 KB parents were too few for a block spending 2,125 of them, and 1,024 of
 	// 5 MB parents would be 5 GB.
@@ -436,23 +429,20 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// the store. Transactions with lots of outputs, being spent at the same time, benefit greatly from this cache,
 	// since external cache takes care of concurrent reads to the same transaction.
 	//
-	// Two separate instances, keyed the same way but never shared: the full
-	// transaction and the outpoint-resolution reconstruction are different shapes
-	// for the same txid, and one cache would let either reader receive the other's
-	// value. See the field comments on Store.
+	// Two separate instances, never shared: the full transaction and the outpoint
+	// lookups' outputs are different shapes for the same txid. See the field
+	// comments on Store.
 	var (
-		externalTxCache        *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
-		externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
-		externalOutputsCache   *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
+		externalTxCache      *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+		externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 	)
 
-	// Bounded: these hold whole transactions, external storage is the path taken by
-	// the largest ones, and the two instances hold separate copies of the same
-	// output vector. An eviction costs a refetch, not correctness.
+	// Bounded: external storage is the path taken by the largest transactions. The
+	// full-transaction cache is bounded by entry count, the outputs cache by bytes.
+	// An eviction costs a refetch, not correctness.
 	if tSettings.UtxoStore.UseExternalTxCache {
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
-		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
 		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
 			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
@@ -471,14 +461,13 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		setName:   setName,
 		logger:    logger,
 
-		settings:               tSettings,
-		externalStore:          externalStore,
-		utxoBatchSize:          utxoBatchSize,
-		externalTxCache:        externalTxCache,
-		externalOutpointsCache: externalOutpointsCache,
-		externalOutputsCache:   externalOutputsCache,
-		externalStoreSem:       externalStoreSem,
-		batcherWait:            batcherWaitTimeout(tSettings),
+		settings:             tSettings,
+		externalStore:        externalStore,
+		utxoBatchSize:        utxoBatchSize,
+		externalTxCache:      externalTxCache,
+		externalOutputsCache: externalOutputsCache,
+		externalStoreSem:     externalStoreSem,
+		batcherWait:          batcherWaitTimeout(tSettings),
 	}
 
 	s.NameLaneBurns(laneStoreName)

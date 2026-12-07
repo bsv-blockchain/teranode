@@ -2156,7 +2156,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedParents, inputLanes)
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes)
 	if err != nil {
 		span.RecordError(err)
 		return nil, nil, allParentsMissing, err
@@ -2475,9 +2475,9 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 
 // getUtxoBlockHeightsAndExtendTx returns the block height of each input's parent
 // and extends every input from the parent's stored output. prefetched, when
-// non-nil, supplies parent metadata already read in bulk; those parents are not
-// read again (see Options.PrefetchedParents). Every other input is resolved with
-// one ParentOutputsForValidation call for the whole transaction.
+// non-nil, supplies answers already read in bulk; those outpoints are not read
+// again (see Options.PrefetchedOutputs). Every other input is resolved with one
+// ParentOutputsForValidation call for the whole transaction.
 //
 // Heights: a parent with recorded blocks gives the lowest recorded height; a
 // parent with none gives the unconfirmedParentHeight sentinel, which is later
@@ -2492,7 +2492,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // submitter's extended fields let a forged (OP_TRUE, inflated-value) pair spend a
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
-func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data) ([]uint32, error) {
+func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
 	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil)
 
 	return utxoHeights, err
@@ -2500,14 +2500,15 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 
 // resolveParentOutputs is getUtxoBlockHeightsAndExtendTx that also reports
 // whether the store found none of the parents. The flag is true only with an
-// ErrTxMissingParent error, when no parent came from prefetched and every
-// store answer is ParentOutputTxNotFound.
+// ErrTxMissingParent error, when every input's answer is ParentOutputTxNotFound.
+// A prefetched answer is used exactly as the store's own answer would be, so the
+// verdict does not depend on which inputs were prefetched.
 //
 // inputLanes, when not nil, has one entry per input and receives each input's
-// parent's lane position from the same reads: the store's answer, or the
-// prefetched parent's record. No read is added for it.
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data, inputLanes []uint64) ([]uint32, bool, error) {
+// parent's lane position from the same answers. No read is added for it.
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes []uint64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
+	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
 	var (
 		storeIdxs []int
@@ -2521,69 +2522,55 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		laneRefusal error
 	)
 
-	if inputLanes != nil {
-		shadow.reader = lanereader.Current()
-		shadow.view = shadow.reader.MainView()
-	}
-
 	for inputIdx, input := range tx.Inputs {
-		parentTxHash := *input.PreviousTxIDChainHash()
+		outpoint := utxo.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}
 
-		// Use a bulk-prefetched parent if the caller supplied one that carries
-		// its outputs. A missing parent or nil Data.Tx is read from the store.
-		if pf, ok := prefetched[parentTxHash]; ok && pf != nil && pf.Tx != nil {
-			if err := extendInputFromPrefetchedParent(tx, inputIdx, pf, utxoHeights); err != nil {
-				return nil, false, err
-			}
-
-			if inputLanes != nil {
-				if laneRefusal == nil {
-					laneRefusal = v.checkParentLanePosition(txID, parentTxHash, pf.LanePosition)
-				}
-
-				inputLanes[inputIdx] = pf.LanePosition
-				shadow.compareBlocks(lanereader.ReaderSubtreePrefetch, parentTxHash, pf.LanePosition, pf.IsCoinbase, pf.BlockIDs)
-			}
+		if answer, ok := prefetched[outpoint]; ok {
+			answers[inputIdx] = answer
 
 			continue
 		}
 
 		storeIdxs = append(storeIdxs, inputIdx)
-		outpoints = append(outpoints, utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex})
+		outpoints = append(outpoints, outpoint)
 	}
 
-	if len(outpoints) == 0 {
-		return finishParentLanes(utxoHeights, laneRefusal)
-	}
+	if len(outpoints) > 0 {
+		stored, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
+		if err != nil {
+			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent outputs", txID, err)
+		}
 
-	answers, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
-	if err != nil {
-		return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent outputs", txID, err)
-	}
+		if len(stored) != len(outpoints) {
+			return nil, false, errors.NewProcessingError("[Validate][%s] store returned %d parent outputs for %d outpoints", txID, len(stored), len(outpoints))
+		}
 
-	if len(answers) != len(outpoints) {
-		return nil, false, errors.NewProcessingError("[Validate][%s] store returned %d parent outputs for %d outpoints", txID, len(answers), len(outpoints))
+		for i, answer := range stored {
+			answers[storeIdxs[i]] = answer
+		}
 	}
 
 	// A read fault outranks every verdict below. Found in input order instead, it
 	// would surface as a missing parent whenever an earlier parent is absent.
-	for i, answer := range answers {
+	for inputIdx, answer := range answers {
 		if answer.Err != nil {
-			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, outpoints[i].TxID, answer.Err)
+			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, tx.Inputs[inputIdx].PreviousTxIDChainHash(), answer.Err)
 		}
 	}
 
-	for i, answer := range answers {
-		inputIdx := storeIdxs[i]
-		parentTxHash := outpoints[i].TxID
+	if inputLanes != nil {
+		shadow.reader = lanereader.Current()
+	}
+
+	for inputIdx, answer := range answers {
+		input := tx.Inputs[inputIdx]
+		parentTxHash := *input.PreviousTxIDChainHash()
 
 		switch answer.Status {
 		case utxo.ParentOutputTxNotFound:
-			allParentsMissing := len(storeIdxs) == len(tx.Inputs) && everyParentNotFound(answers)
-
-			return nil, allParentsMissing, errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
+			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
 		case utxo.ParentOutputNoSuchIndex:
-			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, outpoints[i].Vout)
+			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, input.PreviousTxOutIndex)
 		case utxo.ParentOutputMined:
 			utxoHeights[inputIdx] = answer.Height
 		case utxo.ParentOutputNotMined:
@@ -2592,16 +2579,21 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
-		tx.Inputs[inputIdx].PreviousTxSatoshis = answer.Satoshis
-		tx.Inputs[inputIdx].PreviousTxScript = answer.LockingScript
+		input.PreviousTxSatoshis = answer.Satoshis
+		input.PreviousTxScript = answer.LockingScript
 
 		if inputLanes != nil {
 			if laneRefusal == nil {
 				laneRefusal = v.checkParentLanePosition(txID, parentTxHash, answer.LanePosition)
 			}
 
+			reader := lanereader.ReaderValidator
+			if _, ok := prefetched[utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex}]; ok {
+				reader = lanereader.ReaderSubtreePrefetch
+			}
+
 			inputLanes[inputIdx] = answer.LanePosition
-			shadow.compare(lanereader.ReaderValidator, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+			shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
 
@@ -2641,39 +2633,6 @@ func everyParentNotFound(answers []utxo.ParentOutput) bool {
 	}
 
 	return true
-}
-
-// extendInputFromPrefetchedParent writes one input's height and previous output
-// from a prefetched parent. The parent's height is its lowest recorded height,
-// matching ParentOutputsForValidation.
-func extendInputFromPrefetchedParent(tx *bt.Tx, inputIdx int, parent *meta.Data, utxoHeights []uint32) error {
-	if len(parent.BlockHeights) == 0 {
-		utxoHeights[inputIdx] = unconfirmedParentHeight
-	} else {
-		lowest := parent.BlockHeights[0]
-		for _, h := range parent.BlockHeights[1:] {
-			lowest = min(lowest, h)
-		}
-
-		utxoHeights[inputIdx] = lowest
-	}
-
-	// PreviousTxOutIndex comes from the (untrusted) child transaction, so bound
-	// it against the parent's output count before indexing.
-	// A parent with no output at that index is the same verdict the store path
-	// gives for NoSuchIndex: the child is invalid, not the read. Reported as a
-	// processing error, a block spending a nonexistent output was retried for
-	// ever on the level path and its peer never penalised.
-	vout := tx.Inputs[inputIdx].PreviousTxOutIndex
-	if parent.Tx.Outputs == nil || int(vout) >= len(parent.Tx.Outputs) || parent.Tx.Outputs[vout] == nil {
-		return errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d",
-			tx.TxIDChainHash().String(), tx.Inputs[inputIdx].PreviousTxIDChainHash().String(), vout)
-	}
-
-	tx.Inputs[inputIdx].PreviousTxSatoshis = parent.Tx.Outputs[vout].Satoshis
-	tx.Inputs[inputIdx].PreviousTxScript = parent.Tx.Outputs[vout].LockingScript
-
-	return nil
 }
 
 func (v *Validator) TriggerBatcher() {

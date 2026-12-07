@@ -441,16 +441,13 @@ func TestClassifyRecordError(t *testing.T) {
 	})
 }
 
-// TestGetOutpointsFromExternalStoreNeverCachesMismatch mirrors the "never
-// cached" subtest above against the other entry point.
-//
-// GetOutpointsFromExternalStore has its own cache (externalOutpointsCache,
-// deliberately separate from externalTxCache because the value shape differs)
-// and its own second caching rule: a reconstruction with fewer than two active
-// outputs is returned but not retained. Both entry points funnel through
-// getExternalTransaction, so the rejection is shared, but "the rejected read is
-// not memoized" is a property of each cache and was only pinned on one of them.
-func TestGetOutpointsFromExternalStoreNeverCachesMismatch(t *testing.T) {
+// TestExternalParentOutputsNeverCachesMismatch mirrors the "never cached"
+// subtest above against the outpoint lookups' read, through the decoding reader
+// the memory store's unsized reads take. It has its own cache
+// (externalOutputsCache) and its own second caching rule: a parent with fewer
+// than two live outputs is returned but not retained. "The rejected read is not
+// memoized" is a property of each cache.
+func TestExternalParentOutputsNeverCachesMismatch(t *testing.T) {
 	ctx := context.Background()
 
 	// Two outputs, because the caching rule refuses to retain a reconstruction
@@ -470,18 +467,18 @@ func TestGetOutpointsFromExternalStoreNeverCachesMismatch(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
 	s := &Store{
-		logger:                 ulogger.TestLogger{},
-		settings:               tSettings,
-		externalStore:          memory.New(),
-		externalOutpointsCache: util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, 128),
+		logger:               ulogger.TestLogger{},
+		settings:             tSettings,
+		externalStore:        memory.New(),
+		externalOutputsCache: util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](10 * time.Second),
 	}
-	t.Cleanup(s.externalOutpointsCache.Stop)
+	t.Cleanup(s.externalOutputsCache.Stop)
 
 	height := tSettings.ChainCfgParams.GenesisActivationHeight + 1
 
 	require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, other.ExtendedBytes()))
 
-	_, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
+	_, err := s.externalParentOutputs(ctx, parentHash, height)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrStorageError))
 
@@ -489,9 +486,9 @@ func TestGetOutpointsFromExternalStoreNeverCachesMismatch(t *testing.T) {
 	// fail — the cache is keyed on the txid alone.
 	require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes(), options.WithAllowOverwrite(true)))
 
-	got, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
+	got, err := s.externalParentOutputs(ctx, parentHash, height)
 	require.NoError(t, err)
-	require.Equal(t, uint64(1000), got.Outputs[0].Satoshis)
+	require.Equal(t, uint64(1000), got.output(0).Satoshis)
 
 	// Positive control: deleting the blob leaves the store unable to serve a
 	// fresh read, so a second success can only have come from the cache. Without
@@ -499,9 +496,9 @@ func TestGetOutpointsFromExternalStoreNeverCachesMismatch(t *testing.T) {
 	// would prove nothing about the rejected read.
 	require.NoError(t, s.externalStore.Del(ctx, parentHash[:], fileformat.FileTypeTx))
 
-	got, err = s.GetOutpointsFromExternalStore(ctx, parentHash, height)
-	require.NoError(t, err, "a successful reconstruction must be retained by a live cache")
-	require.Equal(t, uint64(1000), got.Outputs[0].Satoshis)
+	got, err = s.externalParentOutputs(ctx, parentHash, height)
+	require.NoError(t, err, "a successful read must be retained by a live cache")
+	require.Equal(t, uint64(1000), got.output(0).Satoshis)
 }
 
 // TestGetExternalTransactionBoundsOutputIndex pins that a corrupt output index

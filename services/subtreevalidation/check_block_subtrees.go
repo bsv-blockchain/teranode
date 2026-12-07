@@ -2,9 +2,12 @@ package subtreevalidation
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -22,7 +25,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
@@ -1816,15 +1818,15 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 			}
 		}
 
-		// Bulk-read this level's distinct parent transactions once, so the
-		// validator resolves each input's height/outputs from the prefetch instead
-		// of issuing a per-parent Get for every child (the fan-out dedup win).
-		// Built per level AFTER the previous level's transactions were created, so
-		// an in-block parent from an earlier level is seen exactly as a per-parent
-		// Get would see it (empty BlockHeights → unconfirmed sentinel). Parents the
-		// store does not resolve are omitted, so the validator falls back to a Get
-		// and the existing missing-parent handling is preserved.
-		prefetchedParents, prefetchErr := u.prefetchLevelParents(ctx, levelTxs)
+		// Bulk-read the outputs this level's transactions spend once, so the
+		// validator resolves each input from the prefetch instead of reading the
+		// parent again for every child (the fan-out dedup win). Built per level
+		// AFTER the previous level's transactions were created, so an in-block
+		// parent from an earlier level is answered exactly as the validator's own
+		// read would answer it (not mined: the unconfirmed sentinel). Outpoints whose
+		// parent the store does not hold are omitted, so the validator reads them
+		// itself and the existing missing-parent handling is preserved.
+		prefetchedOutputs, prefetchErr := u.prefetchLevelParents(ctx, levelTxs)
 		if prefetchErr != nil {
 			logFailureSummary()
 
@@ -1832,7 +1834,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		}
 
 		levelValidatorOptions := *processedValidatorOptions
-		levelValidatorOptions.PrefetchedParents = prefetchedParents
+		levelValidatorOptions.PrefetchedOutputs = prefetchedOutputs
 
 		// Process all transactions at this level in parallel
 		g, gCtx := errgroup.WithContext(ctx)
@@ -1977,42 +1979,25 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	return nil
 }
 
-// prefetchParentBaseFields are the metadata fields a bulk parent read always
-// fetches to stand in for the validator's per-parent Get: block IDs/heights, for
-// the unconfirmed-parent sentinel + height resolution. The parent outputs
-// (fields.Outputs) are appended unconditionally — see prefetchLevelParents.
-var prefetchParentBaseFields = []fields.FieldName{fields.BlockIDs, fields.BlockHeights}
-
-// prefetchLevelParents bulk-reads the distinct parent transactions referenced by
-// a level's transactions and returns them keyed by parent hash, for
-// validator.Options.PrefetchedParents.
+// prefetchLevelParents reads, through ParentOutputsForValidation, every distinct
+// outpoint a level's transactions spend, and returns the answers keyed by outpoint
+// for validator.Options.PrefetchedOutputs.
 //
-// It deduplicates shared parents — a fan-out level (one funding tx, many
-// children) reads that parent ONCE instead of once per child — and batches the
-// reads. Parents the store reports as not-found (ErrTxNotFound) are omitted: the
-// validator falls back to a per-parent Get for them, which preserves the existing
-// missing-parent → deferred-revalidation handling. Any other per-item read error
-// — or a function-level error from BatchDecorate — aborts: the bulk read is an
-// optimization, never an authority, but a DB failure must halt, not be silently
-// downgraded to a fallback Get that masks it.
-func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx) (map[chainhash.Hash]*meta.Data, error) {
-	distinct := make(map[chainhash.Hash]struct{})
+// It deduplicates shared parents: a fan-out level (one funding tx, many children)
+// reads that parent once per chunk instead of once per child. The outpoints are
+// sorted, so one parent's outpoints fill as few chunks as they can. Like the
+// validator's own read, it keeps only the outputs the level spends: an external
+// parent is never decoded whole, and a data carrier's payload is never held.
+//
+// An outpoint whose parent the store does not hold (ParentOutputTxNotFound) is
+// omitted: the parent may live in a later batch (cross-subtree), and the validator
+// reads it itself, which preserves the missing-parent and deferred-revalidation
+// handling. Any other per-outpoint fault, or a failed call, aborts the level: the
+// prefetch is an optimisation, never an authority, but a store failure must halt,
+// not be downgraded to a fallback read that masks it.
+func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx) (map[utxostore.Outpoint]utxostore.ParentOutput, error) {
+	distinct := make(map[utxostore.Outpoint]struct{})
 
-	// Parent outputs are always fetched. This used to mirror the validator's
-	// per-tx `extend := !tx.IsExtended()` decision and skip them for a
-	// fully-extended level, but the validator now re-extends every transaction
-	// from the store regardless (GHSA-v76m-6vc7-g7c7). Skipping them would leave
-	// every parent on such a level failing the validator's prefetch guard, which
-	// requires Data.Tx, and falling back to an individual per-parent Get.
-	//
-	// fields.Outputs skips the inputs bin for inline Aerospike parents. An
-	// external parent has no outputs bin, so Aerospike decodes its blob, drops
-	// the inputs and the outputs it classes as provably unspendable (an OP_FALSE
-	// OP_RETURN payload among them), and keeps the rest, spent ones included.
-	// The class follows the parent's earliest recorded mined height, or
-	// post-Genesis, which keeps more outputs, when no height is recorded. SQL
-	// adds an outputs query. The prefetch retains every distinct parent's kept
-	// outputs for the level, including outputs no transaction in it references.
 	for _, mTx := range levelTxs {
 		if mTx.tx == nil {
 			continue
@@ -2024,7 +2009,7 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 				continue
 			}
 
-			distinct[parentHash] = struct{}{}
+			distinct[utxostore.Outpoint{TxID: parentHash, Vout: in.PreviousTxOutIndex}] = struct{}{}
 		}
 	}
 
@@ -2032,64 +2017,59 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 		return nil, nil
 	}
 
-	prefetchFields := append(append([]fields.FieldName(nil), prefetchParentBaseFields...), fields.Outputs)
-
-	// With lane positions on, the same read also gives each parent's own lane position, which the
-	// validator copies onto the child (validator.Options.PrefetchedParents), and whether it is a
-	// coinbase, which the validator's lanes shadow counts apart.
-	if u.settings.UtxoStore.LaneMigration.Stamps() {
-		prefetchFields = append(prefetchFields, fields.LanePosition, fields.IsCoinbase)
+	outpoints := make([]utxostore.Outpoint, 0, len(distinct))
+	for outpoint := range distinct {
+		outpoints = append(outpoints, outpoint)
 	}
 
-	items := make([]*utxostore.UnresolvedMetaData, 0, len(distinct))
-	for parentHash := range distinct {
-		parentHash := parentHash
-		items = append(items, &utxostore.UnresolvedMetaData{Hash: parentHash})
-	}
+	slices.SortFunc(outpoints, func(a, b utxostore.Outpoint) int {
+		if c := bytes.Compare(a.TxID[:], b.TxID[:]); c != 0 {
+			return c
+		}
 
-	batchSize := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize
-	if batchSize <= 0 {
-		batchSize = 1024
-	}
+		return cmp.Compare(a.Vout, b.Vout)
+	})
+
+	answers := make([]utxostore.ParentOutput, len(outpoints))
 
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
 
-	for i := 0; i < len(items); i += batchSize {
-		i := i
+	for chunkStart := 0; chunkStart < len(outpoints); chunkStart += parentOutputsChunkSize {
+		chunkEnd := min(chunkStart+parentOutputsChunkSize, len(outpoints))
 
 		g.Go(func() error {
-			end := subtreepkg.Min(i+batchSize, len(items))
-			return u.utxoStore.BatchDecorate(gCtx, items[i:end], prefetchFields...)
+			chunk, err := u.utxoStore.ParentOutputsForValidation(gCtx, outpoints[chunkStart:chunkEnd])
+			if err != nil {
+				return err
+			}
+
+			if len(chunk) != chunkEnd-chunkStart {
+				return errors.NewProcessingError("store returned %d parent outputs for %d outpoints", len(chunk), chunkEnd-chunkStart)
+			}
+
+			copy(answers[chunkStart:chunkEnd], chunk)
+
+			return nil
 		})
 	}
 
 	if err := g.Wait(); err != nil {
-		return nil, errors.NewStorageError("[prefetchLevelParents] failed to bulk-read level parents", err)
+		return nil, errors.NewStorageError("[prefetchLevelParents] failed to bulk-read level parent outputs", err)
 	}
 
-	result := make(map[chainhash.Hash]*meta.Data, len(items))
+	result := make(map[utxostore.Outpoint]utxostore.ParentOutput, len(outpoints))
 
-	for _, item := range items {
-		if item.Err != nil {
-			// BatchDecorate reports per-record failures on item.Err while returning
-			// a nil function error (the Aerospike contract). A genuine not-found is
-			// expected — the parent lives in a later batch (cross-subtree) — so we
-			// omit it and let the validator fall back to a per-parent Get, preserving
-			// the missing-parent / deferred-revalidation path. Any OTHER per-item
-			// error (store timeout, external-store read failure, decode error) is a
-			// real DB failure: it must halt the level, never be silently downgraded
-			// to a fallback Get that would mask the failure and amplify reads.
-			if errors.Is(item.Err, errors.ErrTxNotFound) {
-				continue
-			}
-
-			return nil, errors.NewStorageError("[prefetchLevelParents] failed to read parent %s", item.Hash, item.Err)
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, errors.NewStorageError("[prefetchLevelParents] failed to read parent %s output %d", outpoints[i].TxID, outpoints[i].Vout, answer.Err)
 		}
 
-		if item.Data != nil {
-			result[item.Hash] = item.Data
+		if answer.Status == utxostore.ParentOutputTxNotFound {
+			continue
 		}
+
+		result[outpoints[i]] = answer
 	}
 
 	return result, nil

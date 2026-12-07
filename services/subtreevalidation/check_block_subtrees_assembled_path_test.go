@@ -295,6 +295,18 @@ func TestCheckBlockSubtrees_AssembledPath_SkipLevelAndMixedParent(t *testing.T) 
 			}
 		}).
 		Return(nil).Maybe()
+	// The level prefetch's read answers the same way: Gext mined at 99, the rest not in the store.
+	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).
+		Return(func(outpoints []utxo.Outpoint) []utxo.ParentOutput {
+			answers := parentsNotFound(outpoints)
+			for i, outpoint := range outpoints {
+				if outpoint.TxID.Equal(gextHash) {
+					answers[i] = utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: 99, Satoshis: 1000, LockingScript: bscript.NewFromBytes([]byte{0x51})}
+				}
+			}
+
+			return answers
+		}, nil).Maybe()
 
 	// Recording validator client — captures the resolved Options per tx
 	// so the test can inspect UnconfirmedParentsAtCandidateHeight after

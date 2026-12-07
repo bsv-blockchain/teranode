@@ -207,8 +207,7 @@ func TestGetUtxoBlockHeightsAndExtendTx_ParentOutputFailures(t *testing.T) {
 	}
 }
 
-// Prefetched parents are read from the map and never sent to the store; they
-// report the lowest recorded height, as the store does.
+// Prefetched outpoints are read from the map and never sent to the store.
 func TestGetUtxoBlockHeightsAndExtendTx_PrefetchedAndStoreMix(t *testing.T) {
 	ctx := context.Background()
 	base := parentOutputsStore(t)
@@ -224,7 +223,7 @@ func TestGetUtxoBlockHeightsAndExtendTx_PrefetchedAndStoreMix(t *testing.T) {
 
 	store := &countingParentStore{Store: base}
 
-	heights, err := parentOutputsValidator(t, store).getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetched)
+	heights, err := parentOutputsValidator(t, store).getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetchedOutputs(tx, prefetched))
 	require.NoError(t, err)
 	require.Equal(t, []uint32{125, 90}, heights)
 	require.Equal(t, uint64(1000), tx.Inputs[0].PreviousTxSatoshis)

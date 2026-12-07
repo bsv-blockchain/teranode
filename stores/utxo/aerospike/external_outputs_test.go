@@ -113,10 +113,10 @@ func outputsBlob(tx *bt.Tx, skip map[int]bool) []byte {
 	return wrapper.Bytes()
 }
 
-// TestReadExternalOutputs_MatchesDecodedReconstruction pins that the outputs-only read gives,
-// for every index, exactly the output the decoded reconstruction (GetOutpointsFromExternalStore)
-// gives, in both eras and for each blob the store writes.
-func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
+// TestReadExternalOutputs_MatchesDecodingReader pins that the outputs-only read gives, for every
+// index, exactly the output go-bt's decoding reader (decodedExternalOutputs) gives, in both eras,
+// for each blob the store writes and whichever way the read takes.
+func TestReadExternalOutputs_MatchesDecodingReader(t *testing.T) {
 	ctx := context.Background()
 	parent := mixedParent(t)
 	parentHash := *parent.TxIDChainHash()
@@ -155,7 +155,7 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 					}
 					require.NoError(t, s.externalStore.Set(ctx, parentHash[:], b.fileType, b.blob))
 
-					decoded, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
+					decoded, decodedLive, err := s.decodedExternalOutputs(ctx, parentHash, height)
 					require.NoError(t, err)
 
 					outputs, live, err := s.readExternalOutputs(ctx, parentHash, height)
@@ -163,12 +163,8 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 
 					wantLive := 0
 
-					for vout := 0; vout < len(decoded.Outputs)+2; vout++ {
-						var want *bt.Output
-						if vout < len(decoded.Outputs) {
-							want = decoded.Outputs[vout]
-						}
-
+					for vout := 0; vout < len(parent.Outputs)+2; vout++ {
+						want := decoded.output(uint32(vout))
 						got := outputs.output(uint32(vout))
 						if want == nil {
 							require.Nil(t, got, "output %d", vout)
@@ -182,11 +178,8 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 						require.Equal(t, []byte(*want.LockingScript), []byte(*got.LockingScript), "output %d", vout)
 					}
 
-					if outputs.decoded != nil {
-						require.Zero(t, live, "a decoded parent is never cached, so its outputs are not counted")
-					} else {
-						require.Equal(t, wantLive, live)
-					}
+					require.Equal(t, wantLive, live)
+					require.Equal(t, wantLive, decodedLive)
 				})
 			}
 		}
@@ -240,7 +233,12 @@ func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
 	slots := []externalOutputSlot{
 		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
 	}
-	parent := packSlots(slots, func(i int) []byte { return sources[i] })
+	parent := packSlots(slots, func(i int) []byte { return sources[i] }, false)
+	require.NotSame(t, &sources[0][0], &parent.large[0][0], "a large script read from a blob is copied out of it")
+
+	owned := packSlots(slots, func(i int) []byte { return sources[i] }, true)
+	require.Same(t, &sources[0][0], &owned.large[0][0], "an owned large script is kept, not copied")
+	require.Equal(t, len(sources[0]), cap(owned.large[0]), "an append to it cannot write past it")
 
 	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
 	require.Len(t, parent.large, 2, "a script of exactly sharedScriptBytes is large")
@@ -364,26 +362,33 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 	require.Less(t, large-small, 200.0, "a lookup allocated %.0f objects for a 20,000-output parent and %.0f for a 10-output one", large, small)
 }
 
-// TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
-// over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from
-// the cache and a refused blob never is, plus the byte budget's: a parent larger than it is not kept.
-func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T) {
+// TestExternalParentOutputs_Caches pins the cache rules: a parent with two or more live outputs is
+// served from the cache and a refused blob never is, a parent larger than the byte budget is not
+// kept, and a parent read through a reader that cannot report its size is kept like any other.
+func TestExternalParentOutputs_Caches(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
 		name       string
 		outputs    int
 		budget     int64
+		unsized    bool
 		wantCached bool
 	}{
-		{"two live outputs are kept", 2, 1 << 20, true},
-		{"one live output is not kept", 1, 1 << 20, false},
-		{"a parent larger than the byte budget is not kept", 2, 64, false},
+		{"two live outputs are kept", 2, 1 << 20, false, true},
+		{"one live output is not kept", 1, 1 << 20, false, false},
+		{"a parent larger than the byte budget is not kept", 2, 64, false, false},
+		{"a decoded parent with two live outputs is kept", 2, 1 << 20, true, true},
+		{"a decoded parent larger than the byte budget is not kept", 2, 64, true, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newExternalOutputsStore(t)
+			if tt.unsized {
+				s.externalStore = s.externalStore.(sizedReads).Store
+			}
+
 			s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, tt.budget, (*externalOutputs).heldBytes)
 			t.Cleanup(s.externalOutputsCache.Stop)
 
@@ -418,8 +423,8 @@ func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T)
 	}
 }
 
-// BenchmarkExternalParentLookup compares the decoded reconstruction with the outputs-only read,
-// for one hot parent that every lookup hits in the cache and for parents read once each.
+// BenchmarkExternalParentLookup times the outputs-only read of one 180,000-output parent, for a
+// hot parent every lookup finds in the cache and for one read again on every lookup.
 func BenchmarkExternalParentLookup(b *testing.B) {
 	ctx := context.Background()
 
@@ -430,12 +435,6 @@ func BenchmarkExternalParentLookup(b *testing.B) {
 	blob := parent.ExtendedBytes()
 
 	lookups := map[string]func(s *Store, vout uint32) *bt.Output{
-		"decoded": func(s *Store, vout uint32) *bt.Output {
-			tx, err := s.GetOutpointsFromExternalStore(ctx, parentHash, postGenesisHeight)
-			require.NoError(b, err)
-
-			return tx.Outputs[vout]
-		},
 		"outputs only": func(s *Store, vout uint32) *bt.Output {
 			parentOutputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
 			require.NoError(b, err)
@@ -451,7 +450,6 @@ func BenchmarkExternalParentLookup(b *testing.B) {
 				require.NoError(b, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, blob))
 
 				if cached {
-					s.SetExternalOutpointsCache(time.Hour)
 					s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](time.Hour)
 				}
 

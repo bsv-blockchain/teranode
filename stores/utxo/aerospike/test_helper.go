@@ -162,12 +162,17 @@ func (s *Store) SetExternalTxCache(c *util.ExpiringConcurrentCache[chainhash.Has
 	s.externalTxCache = c
 }
 
-// SetExternalOutpointsCache gives the store a cache for the outpoint-resolution
-// reconstruction, with entries kept for ttl. It is deliberately separate from the
-// full-transaction cache (see the field comments on Store), so tests that
-// exercise both readers must wire both.
-func (s *Store) SetExternalOutpointsCache(ttl time.Duration) {
-	s.externalOutpointsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *bt.Tx](ttl)
+// ResetExternalCaches replaces the external-transaction caches with empty ones built from the
+// store's settings, as New builds them, so a benchmark can read every parent cold again.
+func (s *Store) ResetExternalCaches() {
+	if !s.settings.UtxoStore.UseExternalTxCache {
+		return
+	}
+
+	maxItems := s.settings.UtxoStore.ExternalTxCacheMaxItems
+	s.externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
+	s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+		s.settings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 }
 
 // //////////////////////////////////////////////////////////////////////////////////////////////
