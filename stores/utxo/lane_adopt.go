@@ -34,17 +34,20 @@ type SlotLaneRewrite struct {
 
 	// From is the spender position the slot was answered holding.
 	From uint64
+
+	// To is the position the slot is moved to.
+	To uint64
 }
 
 // SlotLaneRewriter is a store that keeps a spender's lane position in each parent output's slot and
 // can rewrite it.
 type SlotLaneRewriter interface {
-	// RewriteSlotLanePositions sets each rewrite's slot to to, one conditional write per slot on the
-	// record that holds the output. A write applies only while the output is still spent by the same
-	// spender (its hash and input index) and its slot holds From or already holds to, so a repeat
-	// changes nothing and a slot naming another spender is never touched; those are counted, not
-	// failed. It returns an error when any write failed or its outcome is unknown.
-	RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite, to uint64) error
+	// RewriteSlotLanePositions sets each rewrite's slot to its To, one conditional write per slot on
+	// the record that holds the output, all in one batch. A write applies only while the output is
+	// still spent by the same spender (its hash and input index) and its slot holds From or already
+	// holds To, so a repeat changes nothing and a slot naming another spender is never touched; those
+	// are counted, not failed. It returns an error when any write failed or its outcome is unknown.
+	RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) error
 }
 
 // LanePositionReader is a store that can read one record's own lane position.
@@ -99,7 +102,7 @@ func AdoptedLanePosition(spends []*Spend, proposed uint64) (adopted uint64, rewr
 		}
 
 		if p := slot(sp); lane.Valid(p) && p != adopted {
-			rewrites = append(rewrites, SlotLaneRewrite{Spend: sp, From: p})
+			rewrites = append(rewrites, SlotLaneRewrite{Spend: sp, From: p, To: adopted})
 		}
 	}
 
@@ -125,11 +128,15 @@ func adoptLanePosition(spends []*Spend, proposed uint64, caller Caller) uint64 {
 // keeps no slot positions answers no repeat, so it is asked only when a fresh spend's slot differs,
 // which happens only after an adoption; it then fails.
 func moveSlotLanePositions(ctx context.Context, store any, spends []*Spend, proposed, to uint64) error {
-	if !lane.Valid(to) {
-		return nil
-	}
+	return SendSlotLaneRewrites(ctx, store, AppendSlotLaneRewrites(nil, spends, proposed, to))
+}
 
-	var rewrites []SlotLaneRewrite
+// AppendSlotLaneRewrites appends to dst a rewrite to to for every slot of spends, which carried
+// proposed, that holds another real position. It appends nothing when to is not a real position.
+func AppendSlotLaneRewrites(dst []SlotLaneRewrite, spends []*Spend, proposed, to uint64) []SlotLaneRewrite {
+	if !lane.Valid(to) {
+		return dst
+	}
 
 	for _, sp := range spends {
 		if sp == nil {
@@ -142,21 +149,27 @@ func moveSlotLanePositions(ctx context.Context, store any, spends []*Spend, prop
 		}
 
 		if lane.Valid(slot) && slot != to {
-			rewrites = append(rewrites, SlotLaneRewrite{Spend: sp, From: slot})
+			dst = append(dst, SlotLaneRewrite{Spend: sp, From: slot, To: to})
 		}
 	}
 
+	return dst
+}
+
+// SendSlotLaneRewrites sends rewrites to store in one call, nothing when there are none. A store that
+// cannot rewrite fails.
+func SendSlotLaneRewrites(ctx context.Context, store any, rewrites []SlotLaneRewrite) error {
 	if len(rewrites) == 0 {
 		return nil
 	}
 
 	rewriter, ok := store.(SlotLaneRewriter)
 	if !ok {
-		return errors.NewProcessingError("[moveSlotLanePositions] %d slots name another position and the store cannot rewrite them", len(rewrites))
+		return errors.NewProcessingError("[SendSlotLaneRewrites] %d slots name another position and the store cannot rewrite them", len(rewrites))
 	}
 
-	if err := rewriter.RewriteSlotLanePositions(ctx, rewrites, to); err != nil {
-		return errors.NewStorageError("[moveSlotLanePositions] rewriting %d slots to lane position %#x", len(rewrites), to, err)
+	if err := rewriter.RewriteSlotLanePositions(ctx, rewrites); err != nil {
+		return errors.NewStorageError("[SendSlotLaneRewrites] rewriting %d slots", len(rewrites), err)
 	}
 
 	return nil

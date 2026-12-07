@@ -15,30 +15,25 @@ import (
 )
 
 // RewriteSlotLanePositions implements utxo.SlotLaneRewriter. Each rewrite is one write with a
-// filter, on the record that holds the output (a page for an output past the first utxoBatchSize):
-// it sets the output's eight bytes of the spendLanePos bin to to, only while the utxos entry at the
-// output's offset is the output's hash followed by the spender's spending data (its hash and input
-// index) and the slot holds from or to. So a repeat writes the same bytes, and a slot naming
+// filter, on the record that holds the output (a page for an output past the first utxoBatchSize),
+// all in one batch: it sets the output's eight bytes of the spendLanePos bin to To, only while the
+// utxos entry at the output's offset is the output's hash followed by the spender's spending data
+// (its hash and input index) and the slot holds From or To. So a repeat writes the same bytes, and a slot naming
 // another spender, or a third position, is filtered out and left as it is. It is a plain operate
 // with a filter, not a UDF, so the Lua and native routes take the same write and a server needs
 // nothing new. The writes are update-only and keep the record's expiry. The batch is cut to ctx's
 // deadline and not sent once it has passed.
-func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite, to uint64) error {
+func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
 	if len(rewrites) == 0 {
 		return nil
 	}
 
-	if !lane.Valid(to) {
-		return errors.NewInvalidArgumentError("[RewriteSlotLanePositions] %#x is not a lane position", to)
-	}
-
-	toBytes := slotLaneBytes(to)
 	records := make([]aerospike.BatchRecordIfc, 0, len(rewrites))
 
 	for _, r := range rewrites {
 		sp := r.Spend
-		if sp == nil || sp.TxID == nil || sp.UTXOHash == nil || sp.SpendingData == nil || !lane.Valid(r.From) {
-			return errors.NewInvalidArgumentError("[RewriteSlotLanePositions] a rewrite without its spend or position")
+		if sp == nil || sp.TxID == nil || sp.UTXOHash == nil || sp.SpendingData == nil || !lane.Valid(r.From) || !lane.Valid(r.To) {
+			return errors.NewInvalidArgumentError("[RewriteSlotLanePositions] a rewrite without its spend or positions")
 		}
 
 		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(sp.TxID, sp.Vout, s.utxoBatchSize))
@@ -55,10 +50,10 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 		policy := aerospike.NewBatchWritePolicy()
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
 		policy.Expiration = aerospike.TTLDontUpdate
-		policy.FilterExpression = slotNamesSpender(offset, spent, r.From, to)
+		policy.FilterExpression = slotNamesSpender(offset, spent, r.From, r.To)
 
 		records = append(records, aerospike.NewBatchWrite(policy, key,
-			aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendingLanePositions.String(), offset*slotLanePositionSize*8, slotLanePositionSize*8, toBytes)))
+			aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendingLanePositions.String(), offset*slotLanePositionSize*8, slotLanePositionSize*8, slotLaneBytes(r.To))))
 	}
 
 	batchPolicy, err := s.deadlineBatchPolicy(ctx)

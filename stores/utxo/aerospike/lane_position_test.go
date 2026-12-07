@@ -1681,7 +1681,7 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		spends, err := utxo.GetSpends(child)
 		require.NoError(t, err)
 
-		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{{Spend: spends[1], From: otherPosition}}, pod3),
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{{Spend: spends[1], From: otherPosition, To: pod3}}),
 			"a filtered rewrite is skipped, not failed")
 
 		v, _ = recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
@@ -1769,6 +1769,34 @@ func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
 	v1, _ = recordBin(t, client, store, q1, 0, fields.SpendingLanePositions)
 	v2, _ = recordBin(t, client, store, q2, 1, fields.SpendingLanePositions)
 	require.Equal(t, [2]uint64{storedOwn, storedOwn}, [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]})
+
+	// A chained child is created in the first wave and spent in the second: an input another
+	// validator spent first follows the child's record position.
+	grandparent := laneParent(t, 76, 1)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 95)))
+	_, _, err = store.SpendAndCreate(ctx, grandparent, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	parent := laneChild(t, grandparent, 0)
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 92)))
+	_, _, err = store.SpendAndCreate(ctx, parent, 100)
+	require.NoError(t, err)
+
+	chained := laneChild(t, parent, 1)
+	_, err = store.SpendInputsWithLanePosition(ctx, chained, 101, pod9, 0)
+	require.NoError(t, err)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 93), lane.Pack(202, 94)))
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{parent, chained}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[1].Status)
+
+	v, ok = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, results[1].Meta.LanePosition, slotLanes(t, v)[1], "the second wave moved the slot to the child's record position")
 }
 
 // The expression spend route writes no slot position, and a repeat it hands to Lua answers an empty
@@ -2003,12 +2031,12 @@ func (g *gatedStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, 
 	return g.Store.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite, to uint64) error {
+func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
 	if g.beforeRewrite != nil {
 		g.beforeRewrite()
 	}
 
-	return g.Store.RewriteSlotLanePositions(ctx, rewrites, to)
+	return g.Store.RewriteSlotLanePositions(ctx, rewrites)
 }
 
 // gate returns a pause that signals reached and waits for release, once.

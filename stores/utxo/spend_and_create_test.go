@@ -561,10 +561,10 @@ func (a *adoptingStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return a.fakeSequentialStore.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []SlotLaneRewrite, to uint64) error {
+func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []SlotLaneRewrite) error {
 	a.calls = append(a.calls, "rewrite")
 	a.rewrites = append(a.rewrites, rewrites)
-	a.rewrittenTo = append(a.rewrittenTo, to)
+	a.rewrittenTo = append(a.rewrittenTo, rewrites[0].To)
 
 	return a.rewriteErr
 }
@@ -621,7 +621,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.NoError(t, err)
 		require.Equal(t, other, a.createOptions.LanePosition, "the create carries the first input's slot position")
 		require.Equal(t, []uint64{other}, a.rewrittenTo)
-		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: proposed}}, a.rewrites[0])
+		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: proposed, To: other}}, a.rewrites[0])
 		require.Equal(t, []string{"create", "rewrite"}, a.calls, "the rewrite never holds the create")
 		require.Zero(t, a.reads, "the create wrote the record, so nothing is read")
 		require.Equal(t, burned+1, burnCount("adopttest", LaneBurnAdopted, CallerUnknown), "the proposal burns as adopted")
@@ -634,7 +634,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
 		require.NoError(t, err)
 		require.Equal(t, proposed, a.createOptions.LanePosition, "this validator's own position")
-		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: other}}, a.rewrites[0])
+		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: other, To: proposed}}, a.rewrites[0])
 		require.Equal(t, []uint64{proposed}, a.rewrittenTo)
 	})
 
@@ -679,7 +679,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.NoError(t, err)
 		require.Zero(t, a.createCalls)
 		require.Equal(t, []uint64{recordOwn}, a.rewrittenTo)
-		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other}}, a.rewrites[0])
+		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other, To: recordOwn}}, a.rewrites[0])
 	})
 
 	t.Run("a spend-only call with fresh spends or the checkpoint marker rewrites nothing", func(t *testing.T) {
@@ -705,7 +705,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "rewrite"}, a.calls)
 		require.Equal(t, []uint64{record}, a.rewrittenTo)
-		require.Equal(t, []SlotLaneRewrite{{Spend: a.spends[0], From: other}, {Spend: a.spends[1], From: proposed}}, a.rewrites[0],
+		require.Equal(t, []SlotLaneRewrite{{Spend: a.spends[0], From: other, To: record}, {Spend: a.spends[1], From: proposed, To: record}}, a.rewrites[0],
 			"every slot follows the record, from what it holds")
 	})
 

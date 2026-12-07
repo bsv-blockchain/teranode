@@ -374,8 +374,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	// The slots that name the transaction at another position follow the record just written. It runs
-	// after the create, so it never holds the create or spends its deadline; a slot it misses keeps its
-	// old position, as before this rule, and the store counts it failed.
+	// after the create, so it never holds the create or spends time the create needed; it still runs
+	// within the caller's remaining deadline. A slot it misses keeps its old position, as before this
+	// rule, and the store counts it failed.
 	if spentWithLane && proposal {
 		if moveErr := moveSlotLanePositions(ctx, s, spends, proposed, spender); moveErr != nil {
 			logger.Warnf("[SpendAndCreate][%s] slot lane positions not all moved to the record's: %v", tx.TxIDChainHash(), moveErr)
