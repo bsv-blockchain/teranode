@@ -150,6 +150,17 @@ func TestSetupHTTPServerTrustedProxies(t *testing.T) {
 		require.Equal(t, "198.51.100.7", e.NewContext(req, httptest.NewRecorder()).RealIP())
 	})
 
+	t.Run("direct ignores X-Forwarded-For from a private peer", func(t *testing.T) {
+		e, err := newServer("direct").setupHTTPServer()
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.RemoteAddr = "10.0.0.5:1111"
+		req.Header.Set(echo.HeaderXForwardedFor, "198.51.100.7")
+
+		require.Equal(t, "10.0.0.5", e.NewContext(req, httptest.NewRecorder()).RealIP())
+	})
+
 	t.Run("invalid value fails and names the setting", func(t *testing.T) {
 		_, err := newServer("not-a-cidr").setupHTTPServer()
 		require.Error(t, err)

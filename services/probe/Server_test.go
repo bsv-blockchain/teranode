@@ -198,7 +198,10 @@ func TestStartRejectsInvalidTrustedProxies(t *testing.T) {
 	srv := newTestServer(t, testToken)
 	srv.settings.HTTPTrustedProxies = "not-a-cidr"
 
-	err := srv.Start(context.Background(), make(chan struct{}))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := srv.Start(ctx, make(chan struct{}))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "http_trustedProxies")
 }

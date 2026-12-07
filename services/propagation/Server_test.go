@@ -686,6 +686,7 @@ func TestStartHTTPServerBanListKey(t *testing.T) {
 		remoteAddr     string
 		xff            string
 		wantCode       int
+		wantErr        string
 	}{
 		{name: "default: banned public client spoofing X-Forwarded-For stays banned", remoteAddr: banned + ":1111", xff: "198.51.100.7", wantCode: http.StatusForbidden},
 		{name: "default: public client cannot borrow a banned IP", remoteAddr: "198.51.100.7:1111", xff: banned, wantCode: http.StatusOK},
@@ -694,6 +695,7 @@ func TestStartHTTPServerBanListKey(t *testing.T) {
 		{name: "CIDRs: listed public proxy forwarding a banned client", trustedProxies: "203.0.113.0/24", remoteAddr: "203.0.113.5:1111", xff: banned, wantCode: http.StatusForbidden},
 		{name: "CIDRs: unlisted private proxy is the client", trustedProxies: "203.0.113.0/24", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
 		{name: "direct: private proxy is the client", trustedProxies: "direct", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "invalid value fails startup and names the setting", trustedProxies: "10.0.0.0/8|not-a-cidr", wantErr: "http_trustedProxies"},
 	}
 
 	for _, tt := range tests {
@@ -711,7 +713,13 @@ func TestStartHTTPServerBanListKey(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			require.NoError(t, ps.startHTTPServer(ctx, ""))
+			err := ps.startHTTPServer(ctx, "")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
 
 			req := httptest.NewRequest(http.MethodGet, "/health", nil)
 			req.RemoteAddr = tt.remoteAddr

@@ -768,3 +768,18 @@ func TestAddHTTPHandler(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "Test response", rec.Body.String())
 }
+
+// TestClientIPWithoutExtractor: an HTTP built without New has no IPExtractor;
+// ClientIP must then return the connection peer, never a forwarding header.
+func TestClientIPWithoutExtractor(t *testing.T) {
+	for name, h := range map[string]*HTTP{"no echo": {}, "echo without extractor": {e: echo.New()}} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "10.0.0.5:1111"
+			req.Header.Set(echo.HeaderXForwardedFor, "198.51.100.7")
+			req.Header.Set(echo.HeaderXRealIP, "198.51.100.8")
+
+			require.Equal(t, "10.0.0.5", h.ClientIP(req))
+		})
+	}
+}

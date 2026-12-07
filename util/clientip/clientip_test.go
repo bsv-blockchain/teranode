@@ -31,6 +31,7 @@ func TestConfigure(t *testing.T) {
 		{name: "CIDRs: listed public proxy is trusted", value: "203.0.113.0/24|2001:db8::/32", remoteAddr: "203.0.113.5:1234", xff: "198.51.100.7", wantIP: "198.51.100.7", wantScheme: "https"},
 		{name: "CIDRs: listed IPv6 proxy is trusted", value: "203.0.113.0/24|2001:db8::/32", remoteAddr: "[2001:db8::1]:1234", xff: "198.51.100.7", wantIP: "198.51.100.7", wantScheme: "https"},
 		{name: "CIDRs: unlisted private proxy is not trusted", value: "203.0.113.0/24", remoteAddr: "10.0.0.5:1234", xff: "198.51.100.7", wantIP: "10.0.0.5", wantScheme: "http"},
+		{name: "CIDRs: unlisted link-local proxy is not trusted", value: "203.0.113.0/24", remoteAddr: "169.254.1.1:1234", xff: "198.51.100.7", wantIP: "169.254.1.1", wantScheme: "http"},
 		{name: "CIDRs: loopback stays trusted", value: "203.0.113.0/24", remoteAddr: "127.0.0.1:1234", xff: "198.51.100.7", wantIP: "198.51.100.7", wantScheme: "https"},
 	}
 

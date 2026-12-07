@@ -800,6 +800,15 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 		return errors.NewConfigurationError("[Miner] No blockchain_httpListenAddress specified")
 	}
 
+	e := echo.New()
+	e.HideBanner = true
+	e.HidePort = true
+
+	// Before the listener, so a bad value leaves nothing bound.
+	if err := clientip.Configure(e, b.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Blockchain] invalid trusted proxy configuration", err)
+	}
+
 	// Get listener using util.GetListener
 	listener, address, _, err := util.GetListener(b.settings.Context, "blockchain", "http://", httpAddress)
 	if err != nil {
@@ -807,16 +816,6 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 	}
 
 	b.logger.Infof("[Blockchain] HTTP server listening on %s", address)
-
-	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
-
-	if err := clientip.Configure(e, b.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
-		_ = listener.Close()
-
-		return errors.NewConfigurationError("[Blockchain] invalid trusted proxy configuration", err)
-	}
 
 	e.Use(middleware.Recover())
 
