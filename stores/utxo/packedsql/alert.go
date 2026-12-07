@@ -3,6 +3,7 @@ package packedsql
 import (
 	"context"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -17,6 +18,9 @@ type overrideState struct {
 	spentBy        []byte
 }
 
+// readOverrideState reads the slot and flags under a row lock (FOR UPDATE on the row holding the slot),
+// so a spend committing between this read and the caller's override write cannot be missed. q must be a
+// transaction.
 func (s *Store) readOverrideState(ctx context.Context, q pgxQuerier, sp *utxo.Spend) (*overrideState, error) {
 	page := pageOfVout(sp.Vout, s.pageSize)
 	slot := slotOfVout(sp.Vout, s.pageSize)
@@ -32,13 +36,13 @@ func (s *Store) readOverrideState(ctx context.Context, q pgxQuerier, sp *utxo.Sp
 
 	if page == 0 {
 		err = q.QueryRow(ctx,
-			`SELECT substring(spends FROM $2 FOR 36), flags FROM packed_txs WHERE hash = $1`,
+			`SELECT substring(spends FROM $2 FOR 36), flags FROM packed_txs WHERE hash = $1 FOR UPDATE`,
 			sp.TxID[:], spendFrom).Scan(&storedSpend, &flags)
 	} else {
 		err = q.QueryRow(ctx,
 			`SELECT substring(p.spends FROM $3 FOR 36), m.flags
 			 FROM packed_tx_pages p JOIN packed_txs m ON m.hash = p.hash
-			 WHERE p.hash = $1 AND p.page = $2`,
+			 WHERE p.hash = $1 AND p.page = $2 FOR UPDATE OF p`,
 			sp.TxID[:], page, spendFrom).Scan(&storedSpend, &flags)
 	}
 
@@ -90,7 +94,12 @@ func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings
 
 		if st.spentBy != nil {
 			spendingData := unpackSpendingData(st.spentBy)
-			return errors.NewUtxoSpentError(*sp.TxID, sp.Vout, *sp.UTXOHash, spendingData)
+			var uh chainhash.Hash
+			if sp.UTXOHash != nil {
+				uh = *sp.UTXOHash
+			}
+
+			return errors.NewUtxoSpentError(*sp.TxID, sp.Vout, uh, spendingData)
 		}
 
 		if st.frozen {
@@ -183,12 +192,7 @@ func (s *Store) ReAssignUTXO(ctx context.Context, oldUtxo *utxo.Spend, newUtxo *
 		return errors.NewUtxoFrozenError("packedsql: transaction %s:%d is not frozen", oldUtxo.TxID, oldUtxo.Vout)
 	}
 
-	reassignBlocks := uint32(utxo.ReAssignedUtxoSpendableAfterBlocks)
-	if tSettings != nil && tSettings.UtxoStore.ReAssignedUtxoSpendableAfterBlocks > 0 {
-		reassignBlocks = tSettings.UtxoStore.ReAssignedUtxoSpendableAfterBlocks
-	}
-
-	spendableIn := int64(s.GetBlockHeight()) + int64(reassignBlocks)
+	spendableIn := int64(s.GetBlockHeight()) + int64(utxo.ReassignedSpendableBlocks(tSettings))
 
 	if _, err = dbTx.Exec(ctx,
 		`INSERT INTO utxo_overrides (hash, vout, frozen, spendable_in, reassigned_hash) VALUES ($1, $2, FALSE, $3, $4)

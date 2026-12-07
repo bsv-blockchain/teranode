@@ -2,6 +2,7 @@ package packedsql
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -101,4 +102,74 @@ func TestReassign(t *testing.T) {
 	spends, err = store.Spend(context.Background(), spenderTx, spendableAt, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
+}
+
+func TestFreezeSpentUTXOWithoutHashReturnsSpentError(t *testing.T) {
+	store := newTestStore(t)
+
+	parent := newExtendedTx(t, 1, 710_000)
+	_, err := store.Create(context.Background(), parent, 100)
+	require.NoError(t, err)
+
+	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	require.NoError(t, err)
+	require.NoError(t, spends[0].Err)
+
+	require.NotPanics(t, func() {
+		err = store.FreezeUTXOs(context.Background(), []*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: 0}}, store.settings)
+	})
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrSpent), "got %v", err)
+}
+
+func TestFreezeRacingSpendNeverLeavesFrozenOverSpender(t *testing.T) {
+	store := newTestStore(t)
+
+	for i := 0; i < 8; i++ {
+		parent := newExtendedTx(t, 1, 720_000+uint64(i)*1000)
+		_, err := store.Create(context.Background(), parent, 100)
+		require.NoError(t, err)
+
+		uh, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+
+		var spendErr, freezeErr error
+
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+
+			spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+			if err != nil {
+				spendErr = err
+				return
+			}
+
+			spendErr = spends[0].Err
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			freezeErr = store.FreezeUTXOs(context.Background(),
+				[]*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: uh}}, store.settings)
+		}()
+
+		wg.Wait()
+
+		require.True(t, (spendErr == nil) != (freezeErr == nil),
+			"exactly one of spend and freeze must win: spend=%v freeze=%v", spendErr, freezeErr)
+
+		resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: uh})
+		require.NoError(t, err)
+
+		if spendErr == nil {
+			require.Equal(t, int(utxo.Status_SPENT), resp.Status)
+		} else {
+			require.Equal(t, int(utxo.Status_FROZEN), resp.Status)
+		}
+	}
 }
