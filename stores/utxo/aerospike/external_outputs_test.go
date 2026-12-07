@@ -373,9 +373,10 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 	require.Less(t, large-small, 200.0, "a lookup allocated %.0f objects for a 20,000-output parent and %.0f for a 10-output one", large, small)
 }
 
-// allocsInCall is testing.AllocsPerRun counting only what fn allocates, not what other goroutines
-// allocate meanwhile. AllocsPerRun reads the process-wide count, and goroutines left by the
-// package's earlier tests added over a thousand objects to it in CI.
+// allocsInCall is testing.AllocsPerRun counting only allocations whose recorded stack, at most 32
+// frames, still holds fn's caller. A goroutine fn starts is not counted, so fn must do its work on
+// its own goroutine. AllocsPerRun reads the process-wide count, which other goroutines pushed past
+// the tests' limits in CI.
 func allocsInCall(t testing.TB, runs int, fn func()) float64 {
 	t.Helper()
 
