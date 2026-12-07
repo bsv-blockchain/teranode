@@ -8,11 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
-	"github.com/bsv-blockchain/teranode/settings"
-	"github.com/bsv-blockchain/teranode/stores/blob/memory"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
@@ -27,18 +23,8 @@ import (
 func newCachedExternalStore(t *testing.T) (*Store, *bt.Tx, uint32) {
 	t.Helper()
 
-	chainParams := chaincfg.RegressionNetParams
-	tSettings := &settings.Settings{}
-	tSettings.ChainCfgParams = &chainParams
-
-	mem := memory.New()
-
-	s := &Store{
-		ctx:           context.Background(),
-		externalStore: mem,
-		settings:      tSettings,
-		logger:        ulogger.TestLogger{},
-	}
+	s := newExternalOutputsStore(t)
+	mem := s.externalStore
 	s.SetExternalTxCache(util.NewExpiringConcurrentCache[chainhash.Hash, *bt.Tx](10 * time.Second))
 	s.SetExternalOutpointsCache(10 * time.Second)
 

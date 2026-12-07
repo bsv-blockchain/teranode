@@ -2,6 +2,7 @@ package netsync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -59,8 +60,11 @@ func TestPublishDownloadMetrics_ReportsOwedCachedAndHeldAhead(t *testing.T) {
 	localBefore := testutil.ToFloat64(prometheusLegacyNetsyncDownloadLocalFaultDrained)
 	localNow := h.sm.waste.localFaultDrained.Add(2)
 
+	h.sm.settings.Legacy.ParkBackstopBytes = 40 << 30
+
 	for _, g := range []interface{ Set(float64) }{
 		prometheusLegacyNetsyncBlocksOwed, prometheusLegacyNetsyncHeaderCacheHeights, prometheusLegacyNetsyncBytesAhead,
+		prometheusLegacyNetsyncParkBackstopBytes,
 	} {
 		g.Set(-1)
 	}
@@ -77,10 +81,21 @@ func TestPublishDownloadMetrics_ReportsOwedCachedAndHeldAhead(t *testing.T) {
 	require.Positive(t, ahead, "sanity: the parked block carries its wire size")
 	require.Equal(t, float64(ahead), testutil.ToFloat64(prometheusLegacyNetsyncBytesAhead))
 
-	require.Equal(t, float64(parkBackstopBytes), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes))
+	require.Equal(t, float64(int64(40)<<30), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes),
+		"the gauge is legacy_parkBackstopBytes")
 
 	require.Equal(t, localBefore+float64(localNow), testutil.ToFloat64(prometheusLegacyNetsyncDownloadLocalFaultDrained),
 		"the same tick publishes the waste counters")
+
+	// The race loop sets the backstop gauge as it starts, so it is not 0 until the first report tick.
+	started := newRaceManager(t)
+	started.settings.Legacy.ParkBackstopBytes = 30 << 30
+	started.quit = make(chan struct{})
+	close(started.quit)
+	prometheusLegacyNetsyncParkBackstopBytes.Set(-1)
+	started.runFrontierRace()
+	require.Equal(t, float64(int64(30)<<30), testutil.ToFloat64(prometheusLegacyNetsyncParkBackstopBytes),
+		"the backstop gauge is set before the first report tick")
 }
 
 // TestApplyParkDisposition_CountsByName follows two parked blocks through the
@@ -109,6 +124,15 @@ func TestApplyParkDisposition_CountsByName(t *testing.T) {
 	require.Equal(t, 1, h.sm.blockPark.Len(), "the child must be kept after a store fault")
 	require.Equal(t, committedBefore+1, testutil.ToFloat64(committed), "the parent's commit is one committed disposition")
 	require.Equal(t, retryBefore+1, testutil.ToFloat64(retryLater), "the child's store fault is one retry-later disposition")
+
+	// Inside its store-fault backoff the drain passes the child over.
+	h.sm.drainParkedDescendants(parent)
+	require.Equal(t, 1, h.sm.blockPark.Len(), "the child waits out its store-fault backoff")
+	require.Equal(t, committedBefore+1, testutil.ToFloat64(committed))
+
+	h.sm.blockPark.mu.Lock()
+	h.sm.blockPark.entries[child].storeFaultAt = time.Now().Add(-storeFaultRetryFirst)
+	h.sm.blockPark.mu.Unlock()
 
 	h.sm.drainParkedDescendants(parent)
 

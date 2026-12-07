@@ -344,6 +344,26 @@ Options:
 
 Give exactly one of `--tx` and `--block`.
 
+#### Rewrite Body Records
+
+Rewrite the Aerospike records written before `utxostore_skipTxBodyBelowCheckpoint` was on into the body-less shape it writes at create:
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli rewrite-body-records --dry-run
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli rewrite-body-records [--from-partition <n> --partitions <n>]
+```
+
+The setting affects new creates only; this command is the backfill. It rewrites a record mined only on blocks at or below the highest hardcoded checkpoint the stored best chain holds, and on at least one block of that chain: the inputs bin goes and the outputs bin keeps only the outputs that have a utxo hash. `--help` lists the records it skips. Stop teranode first, and do not run it on a node that ever synced with the catch-up checkpoint override (`blockvalidation_catchup_checkpoint_hash` and `_height`).
+
+Options:
+
+- `--dry-run` - Write nothing; print what a run would save
+- `--from-partition`, `--partitions` - The range of the 4,096 partitions to scan (default: all)
+- `--workers` - Partitions scanned at once (default: 16, at most 1024)
+- `--start-avail-pct` - Refuse to start below this `data_avail_pct` (default: 14)
+- `--min-avail-pct` - Pause writes below this `data_avail_pct` (default: 8)
+- `--pause-timeout` - Stop after writes have paused this long (default: 10m)
+
 ### Benchmarking Tools
 
 Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.
