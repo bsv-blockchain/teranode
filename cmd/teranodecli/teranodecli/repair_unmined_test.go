@@ -51,10 +51,20 @@ func (repairChain) GetBestHeightAndTime(context.Context) (uint32, uint32, error)
 	return 200, 0, nil
 }
 
-// recordingRemover records each RemoveTx and fails the hashes in fail.
+// recordingRemover holds the transactions in held, records each RemoveTx and fails the hashes in fail.
 type recordingRemover struct {
+	held    []chainhash.Hash
 	removed []chainhash.Hash
 	fail    map[chainhash.Hash]bool
+}
+
+func (r *recordingRemover) GetTransactionHashes(context.Context) ([]string, error) {
+	held := make([]string, len(r.held))
+	for i := range r.held {
+		held[i] = r.held[i].String()
+	}
+
+	return held, nil
 }
 
 func (r *recordingRemover) RemoveTx(_ context.Context, hash *chainhash.Hash) error {
@@ -139,14 +149,16 @@ func TestApplyUnminedRepair(t *testing.T) {
 	require.Empty(t, meta.BlockIDs, "check-only writes nothing")
 	require.NotZero(t, meta.UnminedSince)
 
-	remover := &recordingRemover{fail: map[chainhash.Hash]bool{stale2: true}}
+	other := chainhash.Hash{0xcd}
+	remover := &recordingRemover{held: []chainhash.Hash{stale, stale2, mined, other}, fail: map[chainhash.Hash]bool{stale2: true}}
 
 	out.Reset()
 
 	err = applyUnminedRepair(ctx, chain, store, remover, lines[:4], false, 1000, &out)
 	require.ErrorContains(t, err, "1 removal(s) failed")
-	require.Contains(t, out.String(), "4 line(s): 2 marked, 1 already mined, 1 not found, 0 in a refused block, 0 failed; 1 removed from block assembly, 1 removals failed")
-	require.Equal(t, []chainhash.Hash{stale}, remover.removed, "only marked transactions are removed")
+	require.Contains(t, out.String(), "BLOCKASM  holds 4 transaction(s), 3 of them mined per the file")
+	require.Contains(t, out.String(), "4 line(s): 2 marked, 1 already mined, 1 not found, 0 in a refused block, 0 failed; 3 held by block assembly, 2 removed, 1 removals failed")
+	require.Equal(t, []chainhash.Hash{mined, stale}, remover.removed, "the file's mined transactions block assembly holds, and nothing else")
 
 	for _, hash := range []chainhash.Hash{stale, stale2} {
 		meta, err = store.Get(ctx, &hash)
@@ -162,8 +174,11 @@ func TestApplyUnminedRepair(t *testing.T) {
 
 	// A second run finds nothing left to mark and succeeds.
 	out.Reset()
-	require.NoError(t, applyUnminedRepair(ctx, chain, store, nil, lines[:3], false, 1000, &out))
+	remover = &recordingRemover{held: []chainhash.Hash{stale2}}
+
+	require.NoError(t, applyUnminedRepair(ctx, chain, store, remover, lines[:3], false, 1000, &out))
 	require.Contains(t, out.String(), "3 line(s): 0 marked, 3 already mined")
+	require.Equal(t, []chainhash.Hash{stale2}, remover.removed, "a rerun removes what an earlier run marked")
 
 	// A cancelled run stops before its first block.
 	cancelled, cancel := context.WithCancel(ctx)

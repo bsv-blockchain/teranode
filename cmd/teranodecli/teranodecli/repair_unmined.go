@@ -54,8 +54,9 @@ index is written as 0, as the seeder does, because the block's subtree files are
 the time this is needed. With --check-only it reports and writes nothing.
 
 --remove-from-block-assembly, with --apply, then asks the running block assembly to drop each
-transaction it marked (RemoveTx), at most --remove-rate a second, since a marked record is no longer
-read by block assembly's reload but stays in the memory of the one already running.
+transaction of the file that is now mined in a main-chain block and that block assembly still holds
+(RemoveTx), at most --remove-rate a second. A marked record is no longer read by block assembly's
+reload, but stays in the memory of the one already running.
 
 The command runs beside a running node. It exits 1 when a line it was given could not be applied.`
 
@@ -112,6 +113,7 @@ type repairUnminedChain interface {
 
 // txRemover is the part of the block assembly client the command calls.
 type txRemover interface {
+	GetTransactionHashes(ctx context.Context) ([]string, error)
 	RemoveTx(ctx context.Context, hash *chainhash.Hash) error
 }
 
@@ -128,6 +130,7 @@ type repairUnminedResult struct {
 	NotFound     int // the store has no record
 	BlockRefused int // the block is unknown or not on the main chain
 	Failed       int // a read or write failed
+	Held         int // marked or already mined, and held by block assembly
 	Removed      int // dropped from block assembly
 	RemoveFailed int
 }
@@ -515,7 +518,9 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 
 	result := &repairUnminedResult{}
 
-	var marked []chainhash.Hash
+	// mined holds every transaction of a main-chain block whose record is now mined: those marked
+	// here and those found already mined. Block assembly should hold none of them.
+	var mined []chainhash.Hash
 
 	for _, blockHash := range order {
 		if err := ctx.Err(); err != nil {
@@ -548,6 +553,7 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 					result.NotFound++
 				} else {
 					result.AlreadyMined++
+					mined = append(mined, txID)
 				}
 
 				_, _ = fmt.Fprintf(out, "SKIPPED   %s: %s\n", txID, state)
@@ -579,19 +585,21 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 			result.Marked += len(chunk)
 
 			for _, hash := range chunk {
-				marked = append(marked, *hash)
+				mined = append(mined, *hash)
 			}
 		}
 
 		_, _ = fmt.Fprintf(out, "BLOCK     %s height %d id %d: %d of %d transaction(s) %s\n", blockHash, info.BlockHeight, info.BlockID, len(toMark), len(txIDs), markVerb(checkOnly))
 	}
 
-	if remover != nil && len(marked) > 0 {
-		removeFromBlockAssembly(ctx, remover, marked, removeRate, result, out)
+	if remover != nil && !checkOnly && len(mined) > 0 {
+		if err := removeFromBlockAssembly(ctx, remover, mined, removeRate, result, out); err != nil {
+			return err
+		}
 	}
 
-	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed; %d removed from block assembly, %d removals failed\n",
-		len(lines), result.Marked, markVerb(checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Removed, result.RemoveFailed)
+	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed; %d held by block assembly, %d removed, %d removals failed\n",
+		len(lines), result.Marked, markVerb(checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Held, result.Removed, result.RemoveFailed)
 
 	if result.Failed > 0 || result.BlockRefused > 0 || result.RemoveFailed > 0 {
 		return errors.NewProcessingError("%d line(s) failed, %d in a refused block, %d removal(s) failed", result.Failed, result.BlockRefused, result.RemoveFailed)
@@ -656,8 +664,35 @@ func unminedRecordState(ctx context.Context, store utxostore.Store, txID *chainh
 	return "", nil
 }
 
-// removeFromBlockAssembly asks block assembly to drop each hash, at most rate a second.
-func removeFromBlockAssembly(ctx context.Context, remover txRemover, hashes []chainhash.Hash, rate int, result *repairUnminedResult, out io.Writer) {
+// removeFromBlockAssembly asks block assembly to drop each of mined that it holds, at most rate a
+// second. Asking only for held transactions keeps block assembly's remove list from collecting
+// entries no block will ever clear.
+func removeFromBlockAssembly(ctx context.Context, remover txRemover, mined []chainhash.Hash, rate int, result *repairUnminedResult, out io.Writer) error {
+	callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
+	heldList, err := remover.GetTransactionHashes(callCtx)
+
+	cancel()
+
+	if err != nil {
+		return errors.NewServiceError("failed to read block assembly's transactions", err)
+	}
+
+	held := make(map[string]struct{}, len(heldList))
+	for _, hash := range heldList {
+		held[hash] = struct{}{}
+	}
+
+	hashes := make([]chainhash.Hash, 0)
+
+	for _, hash := range mined {
+		if _, ok := held[hash.String()]; ok {
+			hashes = append(hashes, hash)
+		}
+	}
+
+	result.Held = len(hashes)
+	_, _ = fmt.Fprintf(out, "BLOCKASM  holds %d transaction(s), %d of them mined per the file\n", len(heldList), len(hashes))
+
 	ticker := time.NewTicker(time.Second / time.Duration(rate))
 	defer ticker.Stop()
 
@@ -665,7 +700,7 @@ func removeFromBlockAssembly(ctx context.Context, remover txRemover, hashes []ch
 		select {
 		case <-ctx.Done():
 			_, _ = fmt.Fprintf(out, "STOPPED   removal after %d of %d\n", i, len(hashes))
-			return
+			return nil
 		case <-ticker.C:
 		}
 
@@ -683,4 +718,6 @@ func removeFromBlockAssembly(ctx context.Context, remover txRemover, hashes []ch
 
 		result.Removed++
 	}
+
+	return nil
 }
