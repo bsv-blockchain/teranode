@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -503,6 +504,7 @@ func TestTrimExternalTx(t *testing.T) {
 				require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
 				require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
 				require.Zero(t, writes.sets[0].DAH, ".outputs lives as long as the record")
+				requireCallOrder(t, writes.calls, "set "+fileformat.FileTypeOutputs.String(), "get "+fileformat.FileTypeOutputs.String(), "del "+fileformat.FileTypeTx.String())
 
 				outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
 				require.NoError(t, err)
@@ -861,16 +863,32 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 	})
 }
 
-// optionsRecordingStore records the options of each .outputs write it passes on. When set,
-// outputsRead answers a read of .outputs and delErr answers a delete.
+// requireCallOrder checks that each call in want was made, after the one before it.
+func requireCallOrder(t *testing.T, calls []string, want ...string) {
+	t.Helper()
+
+	from := 0
+
+	for _, call := range want {
+		at := slices.Index(calls[from:], call)
+		require.GreaterOrEqual(t, at, 0, "%q after %v in %v", call, want, calls)
+		from += at + 1
+	}
+}
+
+// optionsRecordingStore records the options of each .outputs write it passes on, and each Set, Get
+// and Del in order. When set, outputsRead answers a read of .outputs and delErr answers a delete.
 type optionsRecordingStore struct {
 	blob.Store
 	sets        []*options.Options
+	calls       []string
 	outputsRead []byte
 	delErr      error
 }
 
 func (s *optionsRecordingStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	s.calls = append(s.calls, "del "+fileType.String())
+
 	if s.delErr != nil {
 		return s.delErr
 	}
@@ -879,6 +897,8 @@ func (s *optionsRecordingStore) Del(ctx context.Context, key []byte, fileType fi
 }
 
 func (s *optionsRecordingStore) Get(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) ([]byte, error) {
+	s.calls = append(s.calls, "get "+fileType.String())
+
 	if fileType == fileformat.FileTypeOutputs && s.outputsRead != nil {
 		return s.outputsRead, nil
 	}
@@ -887,6 +907,8 @@ func (s *optionsRecordingStore) Get(ctx context.Context, key []byte, fileType fi
 }
 
 func (s *optionsRecordingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	s.calls = append(s.calls, "set "+fileType.String())
+
 	if fileType == fileformat.FileTypeOutputs {
 		s.sets = append(s.sets, options.NewFileOptions(opts...))
 	}
