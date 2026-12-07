@@ -58,6 +58,7 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_block_assembler_get_mining_candidate` | Counter   | Number of calls to GetMiningCandidate in the block assembler                     |
 | `teranode_blockassembly_block_assembler_candidate_time_clock_skew` | Counter | Mining-candidate polls refused because the parent's median-time-past floor is above the two-hour future bound, so no valid block timestamp exists; a non-zero rate means the local clock is far behind the network and block production has stopped |
 | `teranode_blockassembly_subtree_stored`                       | Histogram | Histogram of subtree stored duration in block assembler                          |
+| `teranode_blockassembly_subtree_store_failed_total`           | Counter   | Subtree stores reported failed, whatever the cause; a request counts once         |
 | `teranode_blockassembly_transactions`                         | Gauge     | Number of transactions currently in the block assembler subtree processor        |
 | `teranode_blockassembly_queued_transactions`                  | Gauge     | Number of transactions currently queued in the block assembler subtree processor |
 | `teranode_blockassembly_subtrees`                             | Gauge     | Number of subtrees currently in the block assembler subtree processor            |
@@ -449,6 +450,8 @@ The metered blob store wrapper records these metrics for each store. The `store`
 | `teranode_blob_errors_total` | CounterVec | Number of blob store calls that failed, by `store`. Not-found results, cancelled calls and blobs that already exist are not counted |
 | `teranode_blob_read_duration_seconds` | HistogramVec | Duration of blob store read calls in seconds, by `store`. `GetIoReader` measures the time to open the reader |
 | `teranode_blob_write_duration_seconds` | HistogramVec | Duration of blob store write calls in seconds, by `store`. `SetFromReader` includes the time to read the source |
+| `teranode_blob_file_stale_temp_files_removed_total` | Counter | Temp files older than an hour removed by the file blob store's sweep at open |
+| `teranode_blob_file_stale_temp_bytes_removed_total` | Counter | Bytes of temp files older than an hour removed by the file blob store's sweep at open |
 
 ## Aerospike Service Metrics
 

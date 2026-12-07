@@ -765,6 +765,40 @@ func TestRawUnminedHandler_MissingExternalFileFailsWithoutOptIn(t *testing.T) {
 	require.Zero(t, it.missingExternalSkipped.Load())
 }
 
+// A record with no inputs bin is left out of block assembly's load only with the body-skipped marker
+// (utxostore_skipTxBodyBelowCheckpoint); without it the record is damaged and fails the scan.
+func TestRawUnminedHandler_MissingInputsSkipsOnlyWithMarker(t *testing.T) {
+	InitPrometheusMetrics()
+
+	withoutInputs := rawMainRecordBins(1)[:5]
+	require.NotContains(t, withoutInputs, rawInputsBin(1), "fixture: no inputs bin")
+
+	for _, tc := range []struct {
+		name    string
+		bins    []rawBin
+		skipped bool
+	}{
+		{"with the marker", append(append([]rawBin{}, withoutInputs...), rawBin{binBodySkipped, particle_type.BOOL, encBool(true)}), true},
+		{"without the marker", withoutInputs, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, h := newRawTestHandler(t)
+			it.skipMissingExternal = true
+
+			err := feed(t, h, tc.bins)
+			if tc.skipped {
+				require.NoError(t, err)
+				require.Equal(t, int64(1), it.bodylessSkipped.Load())
+
+				return
+			}
+
+			require.Error(t, err)
+			require.Zero(t, it.bodylessSkipped.Load())
+		})
+	}
+}
+
 // Any other external store failure may pass, so it still fails the scan
 // rather than dropping a transaction that could be read on the next attempt.
 func TestRawUnminedHandler_ExternalStoreErrorStillFails(t *testing.T) {

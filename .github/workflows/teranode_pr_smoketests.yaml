@@ -23,6 +23,8 @@ jobs:
   smoketest:
     name: smoketest (shard ${{ matrix.shard }})
     runs-on: bsva-aws-x64-8
+    # go test's own -timeout is 20m; this caps a hung instance (job p95 ~7 min).
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -66,11 +68,17 @@ jobs:
           path: /tmp/teranode-test-results/smoketest-results.txt
           retention-days: 2
 
-  prunertest:
-    name: prunertest
-    # arm64: TestPruner/TestBlobDeletion use aerospike (8.1, arm64) but no
-    # SV-node, so this moves to arm unlike smoketest/legacy-sync/sequential.
+  pruner-chainintegrity:
+    name: prunertest + chainintegrity
+    # One arm64 runner for both: they use the same e2e cache and are short
+    # (test steps ~180 s and ~70 s), so a second instance cost more in boot and
+    # setup than in tests. arm64: neither needs the SV node; aerospike 8.1,
+    # postgres, redpanda and the teranode image are all arm64-capable.
     runs-on: bsva-aws-arm64-8
+    # chainintegrity's go test -timeout is 35m and prunertest's 15m; this lets
+    # chainintegrity's own timeout fire and dump goroutines after a normal
+    # prunertest (job p95 ~7 min).
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -95,7 +103,13 @@ jobs:
 
       - name: Run Pruner tests
         run: make prunertest
-        continue-on-error: false
+        env:
+          settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
+
+      # Runs after a failed prunertest too, so one push reports both suites.
+      - name: Run Chain Integrity tests
+        if: ${{ !cancelled() }}
+        run: make chainintegrity
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 
@@ -111,9 +125,20 @@ jobs:
           path: /tmp/teranode-test-results/prunertest-results.txt
           retention-days: 2
 
+      - name: Upload chainintegrity results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chainintegrity-results
+          path: /tmp/teranode-test-results/chainintegrity-results.txt
+          retention-days: 2
+
   legacy-sync:
     name: legacy-sync
     runs-on: bsva-aws-x64-8
+    # Each of the 4 test processes has go test -timeout 15m; this caps a hung
+    # instance (job p95 ~8 min).
+    timeout-minutes: 25
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -157,58 +182,20 @@ jobs:
             /tmp/teranode-test-results/legacy-sync-group-*
           retention-days: 2
 
-  chainintegrity:
-    name: chainintegrity
-    # arm64: no SV-node; images all arm64-capable (teranode multi-arch,
-    # aerospike-server:8.1 arm64, postgres + redpanda arm64).
-    runs-on: bsva-aws-arm64-8
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
-
-      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
-      - name: Use the CI image mirror
-        uses: ./.github/actions/ci-image-mirror
-
-      - name: Set up Go
-        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: "false"
-
-      # The e2e -race cache built on main for this runner's architecture; the
-      # unit job's cache (ARM, with coverage) misses every teranode package here.
-      - name: Restore Go caches
-        uses: ./.github/actions/go-cache
-        with:
-          build_cache: 'false'
-          e2e_build_cache: 'true'
-
-      - name: Run Chain Integrity tests
-        run: make chainintegrity
-        continue-on-error: false
-        env:
-          settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
-
-      - name: Check no image came from Docker Hub
-        if: always()
-        run: .github/scripts/check-no-docker-hub-images.sh
-
-      - name: Upload chainintegrity results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: chainintegrity-results
-          path: /tmp/teranode-test-results/chainintegrity-results.txt
-          retention-days: 2
-
   sequential:
     name: sequential (shard ${{ matrix.shard }})
     runs-on: bsva-aws-x64-8
+    # ~430 s of tests per shard; specs time out at 120 s and are retried, so
+    # this leaves room for several retries and caps a hung instance.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
+      # 5 shards of ~430 s of tests each (durations.tsv). Each shard also pays an
+      # instance boot and ~90 s of setup, and smoke already finishes before the
+      # required `test` check, so more shards cost instances without an earlier
+      # merge. 4 shards would land level with that check.
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [0, 1, 2, 3, 4]
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -235,10 +222,10 @@ jobs:
       # matrix's shard count and at two shards with a known-answer fixture.
       - name: Check the sequential shard split
         if: matrix.shard == 0
-        run: test/scripts/shard_selftest_test.sh && test/scripts/shard_selftest.sh 10 && test/scripts/shard_selftest.sh 2
+        run: test/scripts/shard_selftest_test.sh && test/scripts/shard_selftest.sh 5 && test/scripts/shard_selftest.sh 2
 
       - name: Run sequential shard
-        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=10
+        run: make sequentialtest-shard SHARD=${{ matrix.shard }} TOTAL=5
         env:
           settings_context: ${{ env.SETTINGS_CONTEXT_DEFAULT }}
 

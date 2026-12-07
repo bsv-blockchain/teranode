@@ -19,7 +19,7 @@ const (
 	// LaneMissOwn: the record has no valid lane position of its own.
 	LaneMissOwn = "own_missing"
 	// LaneMissParentsNotRead: the caller read no parent positions for a transaction that has
-	// parents, as on the list path, which reads parents itself, and an outpoint-only spend.
+	// parents, as on an outpoint-only spend.
 	LaneMissParentsNotRead = "parents_not_read"
 	// LaneMissParent: a parent read gave no valid position, as for a parent created before lane
 	// positions were on.
@@ -111,7 +111,7 @@ func LaneMetaContent(content []byte) ([]byte, error) {
 	return legacy, nil
 }
 
-// StrictLaneMetaContent is LaneMetaContent with the checks of meta.CheckLaneMetaBytes, that no
+// StrictLaneMetaContent is LaneMetaContent with the checks of meta.StrictLaneMetaBytesView, that no
 // parent is listed twice, in one walk of the entry. Legacy relay decodes a lane entry with it under
 // strict lane input.
 func StrictLaneMetaContent(content []byte) ([]byte, error) {

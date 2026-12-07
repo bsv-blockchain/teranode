@@ -3,6 +3,7 @@ package subtreevalidation
 import (
 	"context"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -166,6 +167,15 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		fallback: make([]bool, len(allTransactions)),
 	}
 
+	if u.laneShadow() {
+		b.storeLanes = make([][]uint64, len(allTransactions))
+		b.own = make([]uint64, len(allTransactions))
+
+		for i := range txMetaSlice {
+			b.own[i] = txMetaSlice[i].lanePosition
+		}
+	}
+
 	for i, tx := range allTransactions {
 		if tx.IsCoinbase() {
 			// The coinbase that arrives with the subtree data is never a parent.
@@ -246,6 +256,105 @@ type batchState struct {
 	heights  [][]uint32             // per missing transaction, each input's parent height
 	parents  [][]int                // per missing transaction, its parents' positions in the batch
 	fallback []bool                 // sent through the per-transaction path instead
+
+	// With lane positions on (utxostore_laneMigration shadow and later), the positions this path
+	// publishes as each created transaction's parents' (parentLanes); both nil otherwise.
+	// storeLanes holds, per missing transaction and input, the lane position the store's read of
+	// that input's parent answered; zero for a parent in the batch. own holds each transaction's
+	// own position: the pre-check's for one already stored, the create's for one this path
+	// created, and zero for any other.
+	storeLanes [][]uint64
+	own        []uint64
+}
+
+// parentLanes is the lane position of each distinct parent of created transaction i, in
+// TxInpoints parent order (utxo.ParentLanePositions), for its txmeta entry; nil with lane positions
+// off. Each input takes the position its spend answered (utxo.Spend.ParentLanePosition), from which
+// the store writes the child's copy of its parents' positions. When the spend answered none, as a
+// spend of an output on an Aerospike page record may, it takes the position this path already
+// holds: the store read's answer for a parent outside the batch, or the own position of a parent in
+// it. A parent none of them gives a position for stays zero, so the entry is refused under strict
+// lane input as a parent without one, and goes out with the own position only before that.
+func (b *batchState) parentLanes(i int, spends []*utxo.Spend) []uint64 {
+	if b.own == nil {
+		return nil
+	}
+
+	tx := b.txs[i]
+	if len(tx.Inputs) == 0 {
+		return nil
+	}
+
+	// One entry per distinct parent, in TxInpoints order, as utxo.ParentLanePositions builds it. A
+	// parent spent by several inputs takes a spend's answer from any of them, then any fallback.
+	positions := make([]uint64, 0, len(tx.Inputs))
+	fromSpend := make([]bool, 0, len(tx.Inputs))
+	wide := len(tx.Inputs) > parentLanesLinearMax
+
+	var (
+		parents []chainhash.Hash
+		index   map[chainhash.Hash]int
+	)
+
+	if wide {
+		index = make(map[chainhash.Hash]int, len(tx.Inputs))
+	} else {
+		parents = make([]chainhash.Hash, 0, len(tx.Inputs))
+	}
+
+	for k, in := range tx.Inputs {
+		parent := *in.PreviousTxIDChainHash()
+		position, spent := b.inputLane(i, k, parent, spends)
+
+		at := -1
+		if wide {
+			if j, seen := index[parent]; seen {
+				at = j
+			} else {
+				index[parent] = len(positions)
+			}
+		} else if j := slices.Index(parents, parent); j >= 0 {
+			at = j
+		} else {
+			parents = append(parents, parent)
+		}
+
+		if at < 0 {
+			positions = append(positions, position)
+			fromSpend = append(fromSpend, spent)
+
+			continue
+		}
+
+		if lane.Valid(position) && (!lane.Valid(positions[at]) || (spent && !fromSpend[at])) {
+			positions[at] = position
+			fromSpend[at] = spent
+		}
+	}
+
+	return positions
+}
+
+// parentLanesLinearMax is the input count up to which parentLanes finds repeated parents by a
+// linear scan rather than a map.
+const parentLanesLinearMax = 16
+
+// inputLane is the position this path holds for input k of transaction i's parent, and whether it
+// came from that input's spend.
+func (b *batchState) inputLane(i, k int, parent chainhash.Hash, spends []*utxo.Spend) (uint64, bool) {
+	if k < len(spends) && spends[k] != nil && lane.Valid(spends[k].ParentLanePosition) {
+		return spends[k].ParentLanePosition, true
+	}
+
+	if p, inBatch := b.position[parent]; inBatch {
+		return b.own[p], false
+	}
+
+	if b.storeLanes[i] != nil {
+		return b.storeLanes[i][k], false
+	}
+
+	return lane.None, false
 }
 
 // markDescendantsFallback sends every missing transaction with a parent in the
@@ -435,6 +544,10 @@ func resolveFromMemory(b *batchState, blockHeight uint32) ([]storeInputRef, []ut
 		tx := b.txs[i]
 		b.heights[i] = make([]uint32, len(tx.Inputs))
 
+		if b.storeLanes != nil {
+			b.storeLanes[i] = make([]uint64, len(tx.Inputs))
+		}
+
 		for k, in := range tx.Inputs {
 			// Never check a transaction with previous-output fields a peer
 			// supplied (GHSA-v76m-6vc7-g7c7).
@@ -510,10 +623,15 @@ func applyParentOutput(b *batchState, ref storeInputRef, op utxo.Outpoint, answe
 	}
 
 	// Under strict lane input a parent without a position goes to the per-transaction path, whose
-	// parent read refuses it before any spend.
+	// parent read refuses it before any spend, so a parent without one never reaches the bulk write.
 	if strict && !lane.Valid(answer.LanePosition) {
 		sentBack[ref.tx].Store(true)
 		return nil
+	}
+
+	// Kept for the child's txmeta entry, for when its spend answers no position (parentLanes).
+	if b.storeLanes != nil {
+		b.storeLanes[ref.tx][ref.input] = answer.LanePosition
 	}
 
 	in.PreviousTxSatoshis = answer.Satoshis
@@ -552,8 +670,9 @@ func (u *Server) checkOne(ctx context.Context, checker validator.BlockBatchCheck
 // subtreevalidation_spendAndCreateMultiMaxTxs (step 3). The default cap covers a
 // whole load batch, so a batch is normally one list, and the store writes each
 // dependency level exactly as wide as subtree validation writes it today.
-// Created records have their txmeta published, as the validator publishes them;
-// every other outcome falls back.
+// Created records have their txmeta published, as the validator publishes them,
+// with their parents' lane positions (batchState.parentLanes); every other
+// outcome falls back.
 func (u *Server) writeBatch(ctx context.Context, checker validator.BlockBatchChecker, b *batchState, blockHeight uint32) error {
 	maxTxs := max(1, u.settings.SubtreeValidation.SpendAndCreateMultiMaxTxs)
 
@@ -639,23 +758,21 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 
 	created := 0
 
-	// Under strict lane input the validator refuses a txmeta entry without its parents' positions,
-	// which this path does not yet send, so it skips the entry and counts it here once per list
-	// instead of an error line per transaction.
-	strict := u.laneStrict()
-	unpublished := 0
+	// Every created record's own position first: a parent and its child can be created in the same
+	// list, and the child's entry names the parent's.
+	if b.own != nil {
+		for n, r := range results {
+			if r.Status == utxo.MultiTxCreated && r.Meta != nil {
+				b.own[list[n]] = r.Meta.LanePosition
+			}
+		}
+	}
 
 	for n, r := range results {
 		if r.Status == utxo.MultiTxCreated {
 			created++
 
-			if strict {
-				unpublished++
-
-				continue
-			}
-
-			checker.PublishTxMeta(r.Meta, &txids[n], true)
+			checker.PublishTxMeta(r.Meta, &txids[n], true, b.parentLanes(list[n], r.Spends))
 
 			continue
 		}
@@ -663,11 +780,6 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 		// Existed, failed or parent failed: today's path decides, including the
 		// already-mined-on-our-chain and conflicting checks.
 		b.fallback[list[n]] = true
-	}
-
-	if unpublished > 0 {
-		lane.CountStrictRefusal("subtreevalidation", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, unpublished)
-		u.logger.Warnf("[processTransactionsBatched] strict lane input: published no txmeta for %d created transactions, whose parent lane positions this path does not send", unpublished)
 	}
 
 	prometheusSubtreeValidationBatchTxs.WithLabelValues("created").Add(float64(created))
