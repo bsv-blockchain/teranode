@@ -867,13 +867,13 @@ func (sc *reorgScenario) prepareForwardSetWithLostDelta(t testing.TB, n int) {
 		return
 	}
 
-	sc.stp.releaseForkPrepared()
-
+	// as the child's build does: it holds the probe before its competitor leaves the slot
 	sc.prepareForwardSet(t, n)
 
-	child := forkEntries(sc.stp)[0]
+	child := forkEntries(sc.stp)[1]
 	child.lost = first.lost
 	child.firstMask, _ = markFirstSet(context.Background(), first.txMap, child.txMap, forkPrepareWorkers())
+	sc.stp.removeFork(first)
 }
 
 // With the winning blocks' set prepared, the fast path uses it: the winners' subtrees are not read
