@@ -254,7 +254,7 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 **BA-OBSERVABILITY-004.** `GetBlockAssemblyState` MUST be safe to call from any operational state, including `Idle`. It MUST NOT mutate state and MUST NOT block.
 
-**BA-OBSERVABILITY-004a.** The service SHALL expose `GetBlockAssemblyProcessedBlock`, returning the height and hash of the block it has finished moving to, coinbase outputs included. It MUST answer without waiting on the subtree processor's main loop, so a caller is never held behind a block move. During a reset it MUST report the block from before the reset until the reset completes: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009). Before block assembly has any block it MUST return an error, not height zero. Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads this call, not `GetBlockAssemblyState`, which waits up to 1s on the main loop for the subtree hashes. A client talking to a block assembly without the call falls back to `GetBlockAssemblyState`.
+**BA-OBSERVABILITY-004a.** The service SHALL expose `GetBlockAssemblyProcessedBlock`, returning the height and hash of the highest block whose coinbase outputs, and those of every block below it on the current chain, exist. It MUST answer without waiting on the subtree processor's main loop, so a caller is never held behind a block move. The block MUST rise only when a move, catch-up, reorg or reset succeeds: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009). Before a reorg or reset takes blocks off the chain it MUST drop to their common ancestor, because their coinbases are removed before the new chain's are created; a failed move leaves it there. Until `Start` has run the startup coinbase check it MUST return an error, not height zero. Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads this call, not `GetBlockAssemblyState`, which waits up to 1s on the main loop for the subtree hashes. A client talking to a block assembly without the call falls back to `GetBlockAssemblyState`.
 
 **BA-OBSERVABILITY-005.** `HealthGRPC` SHALL return liveness status. It MUST be safe to call from any operational state.
 
@@ -459,8 +459,8 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Operation** | `GetBlockAssemblyProcessedBlock` |
 | **Valid states** | All states including `Idle` |
 | **Request validation** | None |
-| **Success effect** | Returns the height and hash of the block block assembly has finished moving to |
-| **Error responses** | Service unavailable before block assembly has any block |
+| **Success effect** | Returns the height and hash of the highest block whose coinbases, and those below it, exist |
+| **Error responses** | Service unavailable until `Start` has run the startup coinbase check |
 | **Idempotency** | Yes |
 | **Concurrency** | Safe; reads one atomic value, never waits on the subtree processor's main loop |
 | **Persistence** | None |
@@ -568,7 +568,7 @@ stateDiagram-v2
 |---|---|---|---|---|---|---|---|
 | `HealthGRPC` | accept | accept | accept | accept | accept | accept | accept |
 | `GetBlockAssemblyState` | accept | accept | accept | accept | accept | accept | accept |
-| `GetBlockAssemblyProcessedBlock` | accept | accept | accept | accept (block before the reset) | accept | accept | accept |
+| `GetBlockAssemblyProcessedBlock` | accept | accept | accept | accept (block before the reset, or the common ancestor) | accept | accept | accept |
 | `AddTx` / `AddTxBatch` / `AddTxBatchColumnar` | reject (not ready) | reject (not ready) | accept (enqueue) | accept (enqueue); with the in-memory limit set, non-block batches are refused as held while the reset reloads | accept (enqueue) | accept (enqueue) | reject (idle) |
 | `RemoveTx` | reject (not ready) | reject (not ready) | accept | accept | accept | accept | reject (idle) |
 | `GetMiningCandidate` | reject (not ready) | reject (not ready) | accept | accept (stale data) | accept (stale data) | accept (stale data) | reject (idle) |

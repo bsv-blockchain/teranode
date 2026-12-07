@@ -174,11 +174,14 @@ type BlockAssembler struct {
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
 
-	// processedBlock is the block block assembly has finished moving to, coinbase
-	// outputs included. Only setBestBlockHeader writes it. A reset stores its target in
-	// bestBlock before the subtree processor creates that range's coinbases, so this
-	// value, not bestBlock, is the one block validation's readiness wait may trust.
-	processedBlock atomic.Pointer[BestBlockInfo]
+	// processedBlock is the highest block whose coinbase outputs, and those of every
+	// block below it on the current chain, block assembly knows exist. Block
+	// validation's readiness wait reads it without queueing on the subtree processor.
+	// It is raised only when a move, catch-up, reorg or reset succeeds, and at the end
+	// of Start, after the startup coinbase check. A move that takes blocks off the
+	// chain lowers it to their common ancestor first, because it removes their
+	// coinbases before it creates the new chain's. It is nil until Start publishes it.
+	processedBlock atomic.Pointer[processedTip]
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
@@ -388,6 +391,12 @@ type BestBlockInfo struct {
 type blockHeaderWithMeta struct {
 	header *model.BlockHeader
 	meta   *model.BlockHeaderMeta
+}
+
+// processedTip is the hash and height of the processed block (see processedBlock).
+type processedTip struct {
+	hash   chainhash.Hash
+	height uint32
 }
 
 type blockWithMeta struct {
@@ -1227,6 +1236,8 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 		return resp, b.haltForDeepReorg(ctx, bestBlockchainBlockHeader, targetHeight, movedBack, len(moveForwardBlocksWithMeta))
 	}
 
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
+
 	// Fast-forward reset is safe when the whole forward range is at/below the
 	// highest checkpoint: these are the genuine historical blocks, whose
 	// canonicality is guaranteed by PoW plus upstream checkpoint enforcement
@@ -1457,6 +1468,7 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, currentHeight)
+	b.setProcessedBlock(bestBlockchainBlockHeader, currentHeight)
 
 	if err = b.SetState(ctx); err != nil {
 		return resp, errors.NewProcessingError("[Reset] error setting state", err)
@@ -1789,6 +1801,7 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
+	b.setProcessedBlock(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
 
 	// The move itself succeeded, so a failed settle does not fail it: settleTemplate logs and
 	// counts its own failure, keeps candidates empty and queues the retry.
@@ -1856,13 +1869,10 @@ func (b *BlockAssembler) resetAfterRefusedMove(ctx context.Context, header *mode
 func (b *BlockAssembler) setBestBlockHeader(bestBlockchainBlockHeader *model.BlockHeader, height uint32) {
 	b.logger.Infof("[BlockAssembler][%s] setting best block header to height %d", bestBlockchainBlockHeader.Hash(), height)
 
-	info := &BestBlockInfo{
+	b.bestBlock.Store(&BestBlockInfo{
 		Header: bestBlockchainBlockHeader,
 		Height: height,
-	}
-
-	b.bestBlock.Store(info)
-	b.processedBlock.Store(info)
+	})
 
 	if b.subtreeProcessor != nil {
 		b.subtreeProcessor.SetTxEra(height + 1)
@@ -2196,6 +2206,12 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	// loudly (and surfaced via the "escalated" metric) rather than failing
 	// Start, since crash-looping the process would not help an operator.
 	b.checkCoinbaseDivergenceOnStart(ctx)
+
+	// Block validation's readiness wait may trust the tip only from here: the check above
+	// has repaired any coinbase a prior unclean shutdown left missing below it.
+	if header, height := b.CurrentBlock(); header != nil {
+		b.setProcessedBlock(header, height)
+	}
 
 	if err = b.startChannelListeners(ctx); err != nil {
 		return errors.NewProcessingError("[BlockAssembler] failed to start channel listeners: %v", err)
@@ -2860,16 +2876,50 @@ func (b *BlockAssembler) CurrentBlock() (*model.BlockHeader, uint32) {
 	return info.Header, info.Height
 }
 
-// ProcessedBlock returns the block block assembly has finished moving to, with its
-// height, or nil and 0 before the first one. It differs from CurrentBlock only while
-// a reset runs: CurrentBlock already reports the reset's target, ProcessedBlock still
-// reports the block from before it, because the target's coinbases may not exist yet.
-func (b *BlockAssembler) ProcessedBlock() (*model.BlockHeader, uint32) {
-	info := b.processedBlock.Load()
-	if info == nil {
+// ProcessedBlock returns the hash and height of the processed block (see the
+// processedBlock field), or nil and 0 before Start has published it.
+func (b *BlockAssembler) ProcessedBlock() (*chainhash.Hash, uint32) {
+	tip := b.processedBlock.Load()
+	if tip == nil {
 		return nil, 0
 	}
-	return info.Header, info.Height
+
+	hash := tip.hash
+
+	return &hash, tip.height
+}
+
+// setProcessedBlock raises the processed block to a block whose move has succeeded.
+func (b *BlockAssembler) setProcessedBlock(header *model.BlockHeader, height uint32) {
+	b.processedBlock.Store(&processedTip{hash: *header.Hash(), height: height})
+}
+
+// lowerProcessedBlockBelow lowers the processed block to the common ancestor of
+// moveBack, the blocks a reorg or reset is about to take off the chain, before the
+// subtree processor removes their coinbases. Only a success raises it again, so a
+// failed move leaves it at the ancestor. Before Start has published it, it stays unset.
+func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
+	if len(moveBack) == 0 {
+		return
+	}
+
+	lowest := moveBack[0]
+	for _, candidate := range moveBack[1:] {
+		if candidate.meta.Height < lowest.meta.Height {
+			lowest = candidate
+		}
+	}
+
+	if lowest.meta.Height == 0 {
+		return
+	}
+
+	current := b.processedBlock.Load()
+	if current == nil || current.height < lowest.meta.Height {
+		return
+	}
+
+	b.processedBlock.Store(&processedTip{hash: *lowest.block.Header.HashPrevBlock, height: lowest.meta.Height - 1})
 }
 
 // AddTxBatchBounded offers a batch under the configured bounds and reports which bound refused
@@ -3510,6 +3560,8 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		// return an error to indicate we reset due to a large reorg
 		return errors.NewBlockAssemblyResetError("large reorg, moveBackBlocks: %d, moveForwardBlocks: %d, resetting block assembly", len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta))
 	}
+
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
 
 	hasInvalidBlock := false
 

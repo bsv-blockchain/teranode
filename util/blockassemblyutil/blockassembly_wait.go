@@ -25,9 +25,9 @@ import (
 // It reads block assembly's height through GetBlockAssemblyProcessedBlock, which does
 // not wait on block assembly's subtree-processor main loop. GetBlockAssemblyState also
 // fetches the subtree hashes through that loop, so the check for block N+1 queued
-// behind block assembly's move to block N. The processed height is published only after
-// a move or reset has finished, coinbases included, so the check never sees a height
-// whose coinbases are still being created.
+// behind block assembly's move to block N. Block assembly raises the processed height
+// only when a move succeeds, and lowers it before a reorg or reset removes coinbases,
+// so the check never counts a coinbase that is missing.
 //
 // Parameters:
 //   - ctx: Context for cancellation

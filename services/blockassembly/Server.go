@@ -3386,9 +3386,10 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 // through GetBlockAssemblyState it queued behind block assembly's move to the previous
 // block.
 //
-// The height comes from BlockAssembler.ProcessedBlock, not CurrentBlock: during a
-// reset CurrentBlock already reports the target, before the target range's coinbases
-// exist, and the readiness wait must not let block validation run ahead of those.
+// The height comes from BlockAssembler.ProcessedBlock, not CurrentBlock: a reset
+// reports its target as CurrentBlock before the target range's coinbases exist, and
+// a reorg removes coinbases before CurrentBlock moves. The readiness wait must not let
+// block validation run ahead of coinbases that are missing.
 //
 // Parameters:
 //   - ctx: Context for cancellation
@@ -3396,16 +3397,16 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 //
 // Returns:
 //   - *blockassembly_api.ProcessedBlockMessage: Height and hash of the processed block
-//   - error: A service-unavailable error before block assembly has processed any block
+//   - error: A service-unavailable error until block assembly's Start has published the block
 func (ba *BlockAssembly) GetBlockAssemblyProcessedBlock(_ context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.ProcessedBlockMessage, error) {
-	header, height := ba.blockAssembler.ProcessedBlock()
-	if header == nil {
-		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[GetBlockAssemblyProcessedBlock] block assembly has not processed a block yet"))
+	hash, height := ba.blockAssembler.ProcessedBlock()
+	if hash == nil {
+		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[GetBlockAssemblyProcessedBlock] block assembly has not finished starting"))
 	}
 
 	return &blockassembly_api.ProcessedBlockMessage{
 		Height: height,
-		Hash:   header.Hash().CloneBytes(),
+		Hash:   hash.CloneBytes(),
 	}, nil
 }
 
