@@ -1787,24 +1787,50 @@ func (s *lanePositionAnsweringStore) BatchDecorate(ctx context.Context, items []
 }
 
 // At shadow, a restored tx that goes back into block assembly takes the lane position its
-// recreated record holds with it.
+// recreated record holds with it. Under strict lane input a record without one fails the requeue.
 func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) {
-	ctx := context.Background()
-	stp, block := newMoveForwardCommitBoundaryProcessor(t)
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	cases := []struct {
+		name     string
+		strict   bool
+		position uint64
+		wantErr  bool
+	}{
+		{name: "shadow", position: lane.Pack(13, 900)},
+		{name: "shadow, record without a position", position: lane.None},
+		{name: "strict", strict: true, position: lane.Pack(13, 900)},
+		{name: "strict, record without a position", strict: true, position: lane.None, wantErr: true},
+	}
 
-	first, _ := createCoinbaseChain(t, ctx, stp, block)
-	addToAssembly(t, stp, first)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			stp, block := newMoveForwardCommitBoundaryProcessor(t)
+			stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			stp.settings.UtxoStore.SetLaneConversionFinished(c.strict)
 
-	require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+			first, second := createCoinbaseChain(t, ctx, stp, block)
+			addToAssembly(t, stp, first)
 
-	position := lane.Pack(13, 900)
-	stp.utxoStore = &lanePositionAnsweringStore{Store: stp.utxoStore, positions: map[chainhash.Hash]uint64{*first.TxIDChainHash(): position}}
+			require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
 
-	require.NoError(t, stp.applyCoinbaseUtxos(ctx, block, true, true))
+			stp.utxoStore = &lanePositionAnsweringStore{Store: stp.utxoStore, positions: map[chainhash.Hash]uint64{
+				*first.TxIDChainHash():  c.position,
+				*second.TxIDChainHash(): lane.Pack(13, 901),
+			}}
 
-	require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
-	require.Equal(t, position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+			err := stp.applyCoinbaseUtxos(ctx, block, true, true)
+			if c.wantErr {
+				require.ErrorContains(t, err, first.TxIDChainHash().String())
+				require.False(t, stp.currentTxMap.Exists(*first.TxIDChainHash()), "not requeued without its position")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
+			require.Equal(t, c.position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+		})
+	}
 }
 
 // countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.

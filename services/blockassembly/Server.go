@@ -1629,8 +1629,14 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 			positions = []uint64{req.GetLanePosition()}
 		}
 
+		nodes := []subtreepkg.Node{{Hash: chainhash.Hash(req.Txid), Fee: req.Fee, SizeInBytes: req.Size}}
+
+		if err = ba.refuseUnpositioned("AddTx", nodes, positions); err != nil {
+			return nil, err
+		}
+
 		if err = ba.addTxBatchWithBackpressure(ctx,
-			[]subtreepkg.Node{{Hash: chainhash.Hash(req.Txid), Fee: req.Fee, SizeInBytes: req.Size}},
+			nodes,
 			[]*subtreepkg.TxInpoints{&txInpoints},
 			req.GetInBlock(),
 			[]uint32{req.ValidatedHeight},
@@ -1942,6 +1948,10 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 
 	// Add entire batch in one call
 	if !ba.settings.BlockAssembly.Disabled {
+		if err := ba.refuseUnpositioned("AddTxBatch", nodes, positions); err != nil {
+			return nil, err
+		}
+
 		if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, batch.GetInBlock(), validatedHeights, positions); err != nil {
 			return nil, err
 		}
@@ -2123,6 +2133,10 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 		txInpointsList[i] = &txInpointsArr[i]
 	}
 
+	if err := ba.refuseUnpositioned("AddTxBatchColumnar", nodes, req.GetLanePositions()); err != nil {
+		return nil, err
+	}
+
 	if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, req.GetInBlock(), req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)); err != nil {
 		return nil, err
 	}
@@ -2142,11 +2156,66 @@ func (ba *BlockAssembly) keepsLanePositions() bool {
 	return ba.settings != nil && ba.settings.UtxoStore.LaneMigration.Stamps()
 }
 
+// laneService is the service label block assembly counts its strict lane refusals under
+// (lane.CountStrictRefusal).
+const laneService = "blockassembly"
+
+// laneStrict reports whether block assembly refuses a transaction without a valid lane position:
+// strict lane input (settings.UtxoStoreSettings.LaneStrict), at rows and lanes, and at shadow once
+// the historical conversion has finished.
+func (ba *BlockAssembly) laneStrict() bool {
+	return ba.settings != nil && ba.settings.UtxoStore.LaneStrict()
+}
+
+// refuseUnpositioned refuses a handed-over batch under strict lane input when any of its
+// transactions lacks a valid own lane position, or when positions, one per node or nil for none,
+// does not have one per transaction. A transaction without one would leave the lane bitmaps of the
+// subtree it lands in short, and the mined step refuses a block whose rows miss a member, so our
+// own block would never be marked mined. The whole batch is refused, since a batch has one answer:
+// the validator leaves each of its records locked, as for any failed handoff, and the unmined
+// reload reads them again. Below strict it refuses nothing.
+func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.Node, positions []uint64) error {
+	if !ba.laneStrict() || len(nodes) == 0 {
+		return nil
+	}
+
+	if positions != nil && len(positions) != len(nodes) {
+		lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed, len(nodes))
+		ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions carrying %d lane positions", handler, len(nodes), len(positions))
+
+		return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: a batch of %d transactions carries %d lane positions", handler, len(nodes), len(positions)))
+	}
+
+	missing := 0
+	first := -1
+
+	for i := range nodes {
+		if positions != nil && lane.Valid(positions[i]) {
+			continue
+		}
+
+		missing++
+
+		if first < 0 {
+			first = i
+		}
+	}
+
+	if missing == 0 {
+		return nil
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing, missing)
+	ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions: %d have no valid lane position, the first %s", handler, len(nodes), missing, nodes[first].Hash.String())
+
+	return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: %d of %d transactions have no valid lane position, the first %s", handler, missing, len(nodes), nodes[first].Hash.String()))
+}
+
 // columnarLanePositions returns a columnar batch's lane positions, or nil when block assembly
 // keeps none or the batch carries none. A column that does not have one position per transaction
-// is dropped with a warning: at shadow nothing about lanes may refuse a transaction, so the batch
-// is admitted without positions, and its transactions are counted as without position when their
-// subtree is sealed.
+// is dropped with a warning: below strict lane input nothing about lanes refuses a transaction, so
+// the batch is admitted without positions, and its transactions are counted as without position
+// when their subtree is sealed. Under strict lane input refuseUnpositioned has refused it already.
 func (ba *BlockAssembly) columnarLanePositions(positions []uint64, txCount int) []uint64 {
 	if len(positions) == 0 || !ba.keepsLanePositions() {
 		return nil

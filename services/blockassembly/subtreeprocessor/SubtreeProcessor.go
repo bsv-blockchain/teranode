@@ -6892,7 +6892,10 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	if len(flatHashes) > 0 {
 		// At utxostore_laneMigration shadow the block's txs come back with the lane positions
 		// their records hold, so the subtrees rebuilt from them get complete lane bitmaps.
-		positions := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
+		positions, err := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
+		if err != nil {
+			return nil, nil, err
+		}
 
 		wasSet := make([]bool, len(flatHashes))
 		if splitMap, ok := stp.currentTxMap.(*SplitTxInpointsMap); ok {
@@ -7058,7 +7061,9 @@ func (stp *SubtreeProcessor) applyCoinbaseUtxos(ctx context.Context, block *mode
 			hashes[i] = *tx.TxIDChainHash()
 		}
 
-		positions = stp.lanePositionsFromUtxoStore(ctx, block, hashes)
+		if positions, err = stp.lanePositionsFromUtxoStore(ctx, block, hashes); err != nil {
+			return err
+		}
 	}
 
 	for i, tx := range restored {
@@ -7341,14 +7346,20 @@ func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes 
 // comes back from carry no positions, so at shadow this reads the store, one read per tx, in the
 // batches the parent-link read uses, run concurrently up to blockassembly_moveBackBlockConcurrency.
 // Each batch allocates its own read entries and drops them once its positions are copied, so the
-// memory held is the batches in flight, not the block. A failed batch call is logged; an entry
-// that fails on its own (a missing record, a per-record error) also leaves its position 0. At
-// shadow a lanes read never stops a reorg: the txs are counted as without position when their
-// subtree is stored.
-func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) []uint64 {
+// memory held is the batches in flight, not the block.
+//
+// Below strict lane input a lanes read never stops a reorg: a failed batch call is logged, and an
+// entry that fails on its own (a missing record, a per-record error) leaves its position 0, counted
+// as without position when its subtree is stored. Under strict lane input
+// (settings.UtxoStoreSettings.LaneStrict) any of these, or a record without a valid position, is
+// an error, as a failed parent-link read is, so no tx returns to the pool without its position: our
+// next block's rows would miss it and the mined step would refuse that block.
+func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) ([]uint64, error) {
 	if !stp.keepsLanePositions() || stp.utxoStore == nil || len(hashes) == 0 {
-		return nil
+		return nil, nil
 	}
+
+	strict := stp.laneStrict()
 
 	positions := make([]uint64, len(hashes))
 
@@ -7366,7 +7377,12 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 			}
 
 			if err := stp.utxoStore.BatchDecorate(ctx, unresolved, fields.LanePosition); err != nil {
+				if strict {
+					return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: the lane positions of %d txs could not be read", block.String(), end-start, err)
+				}
+
 				stp.logger.Warnf("[moveBackBlock][%s] returning %d txs to block assembly without lane positions, which could not be read: %v", block.String(), end-start, err)
+
 				return nil
 			}
 
@@ -7375,15 +7391,29 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 				if item.Err == nil && item.Data != nil {
 					positions[item.Idx] = item.Data.LanePosition
 				}
+
+				if !strict || lane.Valid(positions[item.Idx]) {
+					continue
+				}
+
+				if item.Err != nil {
+					return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: the lane position of tx %s could not be read", block.String(), item.Hash.String(), item.Err)
+				}
+
+				lane.CountStrictRefusal(laneStrictService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+				return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: tx %s has no valid lane position in the UTXO store", block.String(), item.Hash.String())
 			}
 
 			return nil
 		})
 	}
 
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
 
-	return positions
+	return positions, nil
 }
 
 func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, []chainhash.Hash, error) {
@@ -10701,6 +10731,17 @@ func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreep
 	parents, found := stp.currentTxMap.Get(hash)
 
 	return parents, stp.currentTxMap.Position(hash), found
+}
+
+// laneStrictService is the service label the processor counts its strict lane refusals under
+// (lane.CountStrictRefusal).
+const laneStrictService = "blockassembly"
+
+// laneStrict reports whether lane input is strict (settings.UtxoStoreSettings.LaneStrict): at rows
+// and lanes, and at shadow once the historical conversion has finished. A tx then never enters the
+// pool without a valid lane position.
+func (stp *SubtreeProcessor) laneStrict() bool {
+	return stp.settings != nil && stp.settings.UtxoStore.LaneStrict()
 }
 
 // keepsLanePositions reports whether the pool keeps each transaction's own lane position (util/lane)

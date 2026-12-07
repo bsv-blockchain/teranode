@@ -2777,9 +2777,9 @@ func TestIngestKeepsParentLinksWithSubtreeMetaOff(t *testing.T) {
 	})
 }
 
-// At utxostore_laneMigration shadow every ingest path hands the subtree processor each tx's own
-// lane position; at off, or for a columnar batch whose positions column does not have one per tx,
-// the batch goes as it does without lanes.
+// At shadow every ingest path hands the subtree processor each tx's own lane position; at off, or
+// for a columnar column without one per tx, the batch goes as without lanes. Under strict lane
+// input a batch with a tx lacking a valid position is refused whole and nothing is handed on.
 func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 	parentHash := chainhash.Hash{0x06}
 	parentLinks := inpointsForParents(t, []chainhash.Hash{parentHash}, [][]uint32{{0}})
@@ -2789,26 +2789,43 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 
 	position := lane.Pack(5, 77)
 
-	// handedPositions runs add on block assembly at shadow or off and returns the positions the
-	// subtree processor got, nil when the batch went without any.
-	handedPositions := func(t *testing.T, shadow bool, add func(ba *BlockAssembly) error) []uint64 {
+	// ingest runs add on block assembly at off, shadow or strict (shadow after the conversion) and
+	// returns the positions the subtree processor got, nil when the batch went without any, whether
+	// the processor was handed the batch at all, and add's error.
+	ingest := func(t *testing.T, shadow, strict bool, add func(ba *BlockAssembly) error) ([]uint64, bool, error) {
 		t.Helper()
 
-		var handed []uint64
+		var (
+			handed []uint64
+			called bool
+		)
 
 		stp := &subtreeprocessor.MockSubtreeProcessor{}
-		stp.On("AddBatchBounded", mock.Anything, mock.Anything, mock.Anything).Return(subtreeprocessor.Admitted).Maybe()
+		stp.On("AddBatchBounded", mock.Anything, mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+			called = true
+		}).Return(subtreeprocessor.Admitted).Maybe()
 		stp.On("AddPositionedBatchBounded", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			called = true
 			handed = args.Get(2).([]uint64)
 		}).Return(subtreeprocessor.Admitted).Maybe()
 
 		ba := baWithProcessor(t, func(s *settings.Settings) {
 			if shadow {
 				s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				s.UtxoStore.SetLaneConversionFinished(strict)
 			}
 		}, stp)
 
-		require.NoError(t, add(ba))
+		err := add(ba)
+
+		return handed, called, err
+	}
+
+	handedPositions := func(t *testing.T, shadow bool, add func(ba *BlockAssembly) error) []uint64 {
+		t.Helper()
+
+		handed, _, err := ingest(t, shadow, false, add)
+		require.NoError(t, err)
 
 		return handed
 	}
@@ -2830,25 +2847,83 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 		}
 	}
 
-	unary := func(ba *BlockAssembly) error {
-		_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: position})
-		return err
+	unaryAt := func(p uint64) func(ba *BlockAssembly) error {
+		return func(ba *BlockAssembly) error {
+			_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p})
+			return err
+		}
 	}
 
-	batch := func(ba *BlockAssembly) error {
-		_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{
-			TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: position}},
-		})
+	batchAt := func(p uint64) func(ba *BlockAssembly) error {
+		return func(ba *BlockAssembly) error {
+			_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{
+				TxRequests: []*blockassembly_api.AddTxRequest{{Txid: txid, Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p}},
+			})
 
-		return err
+			return err
+		}
 	}
 
-	for name, add := range map[string]func(ba *BlockAssembly) error{"AddTx": unary, "AddTxBatch": batch, "AddTxBatchColumnar": columnar([]uint64{position})} {
+	columnarAt := func(p uint64) func(ba *BlockAssembly) error {
+		if p == lane.None {
+			return columnar(nil)
+		}
+
+		return columnar([]uint64{p})
+	}
+
+	handlers := map[string]func(p uint64) func(ba *BlockAssembly) error{"AddTx": unaryAt, "AddTxBatch": batchAt, "AddTxBatchColumnar": columnarAt}
+
+	for name, at := range handlers {
 		t.Run(name, func(t *testing.T) {
-			require.Equal(t, []uint64{position}, handedPositions(t, true, add), "at shadow")
-			require.Nil(t, handedPositions(t, false, add), "at off")
+			require.Equal(t, []uint64{position}, handedPositions(t, true, at(position)), "at shadow")
+			require.Nil(t, handedPositions(t, false, at(position)), "at off")
+
+			handed, _, err := ingest(t, true, true, at(position))
+			require.NoError(t, err)
+			require.Equal(t, []uint64{position}, handed, "strict hands a valid position on")
+
+			for _, bad := range []uint64{lane.None, lane.CheckpointSpender} {
+				refusedBefore := lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing)
+
+				_, called, err := ingest(t, true, true, at(bad))
+				require.ErrorContains(t, err, "no valid lane position", "position %#x", bad)
+				require.ErrorContains(t, err, chainhash.Hash(txid).String())
+				require.False(t, called, "a refused batch never reaches the subtree processor")
+				require.Equal(t, float64(1), lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing)-refusedBefore)
+
+				_, _, err = ingest(t, true, false, at(bad))
+				require.NoError(t, err, "below strict a tx without a position is admitted")
+			}
 		})
 	}
+
+	t.Run("strict refuses a columnar positions column of the wrong length", func(t *testing.T) {
+		refusedBefore := lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed)
+
+		_, called, err := ingest(t, true, true, columnar([]uint64{position, position}))
+		require.ErrorContains(t, err, "carries 2 lane positions")
+		require.False(t, called)
+		require.Equal(t, float64(1), lane.StrictRefusals(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed)-refusedBefore)
+	})
+
+	t.Run("strict refuses a whole AddTxBatch when one tx has no position", func(t *testing.T) {
+		requests := make([]*blockassembly_api.AddTxRequest, 3)
+		hashes := make([]chainhash.Hash, 3)
+
+		for i, p := range []uint64{lane.Pack(2, 40), lane.None, lane.Pack(3, 42)} {
+			hashes[i] = chainhash.HashH([]byte{byte(i), 0x5b})
+			requests[i] = &blockassembly_api.AddTxRequest{Txid: hashes[i][:], Fee: 1, Size: 100, TxInpoints: parentLinks, LanePosition: p}
+		}
+
+		_, called, err := ingest(t, true, true, func(ba *BlockAssembly) error {
+			_, err := ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: requests})
+			return err
+		})
+		require.ErrorContains(t, err, "1 of 3 transactions")
+		require.ErrorContains(t, err, hashes[1].String())
+		require.False(t, called)
+	})
 
 	t.Run("AddTxBatchColumnar with a positions column of the wrong length", func(t *testing.T) {
 		require.Nil(t, handedPositions(t, true, columnar([]uint64{position, position})))

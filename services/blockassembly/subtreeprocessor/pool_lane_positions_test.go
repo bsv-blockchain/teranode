@@ -502,7 +502,9 @@ func TestMoveBackReadsLanePositionsInConcurrentBatches(t *testing.T) {
 		hashes[i] = createWithLanePosition(t, store, byte(30+i), want[i])
 	}
 
-	require.Equal(t, want, stp.lanePositionsFromUtxoStore(context.Background(), &model.Block{Header: prevBlockHeader}, hashes))
+	got, err := stp.lanePositionsFromUtxoStore(context.Background(), &model.Block{Header: prevBlockHeader}, hashes)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 	require.False(t, probe.timedOut, "the first batches ran at the same time")
 	require.Equal(t, limit, probe.maxSeen, "no more batches at once than the limit")
 }
@@ -568,28 +570,96 @@ func (s failingBatchStore) BatchDecorate(ctx context.Context, unresolved []*utxo
 	return s.Store.BatchDecorate(ctx, unresolved, fieldsToRead...)
 }
 
-// TestMoveBackKeepsTxsWhoseLanePositionReadFails: a move-back's position batch that the UTXO store
-// refuses leaves its txs without positions, and the other batches keep theirs; a lanes read never
-// stops a reorg.
-func TestMoveBackKeepsTxsWhoseLanePositionReadFails(t *testing.T) {
-	stp, store := lanePoolProcessor(t, false, true)
-
+// TestMoveBackLanePositionReads: below strict lane input a move-back's position read that fails,
+// a missing record or one without a position leaves that tx at 0 and never stops the reorg. Under
+// strict lane input each fails the move-back, before the block's txs enter the pool.
+func TestMoveBackLanePositionReads(t *testing.T) {
 	previous := moveBackStoreReadBatchSize
 	moveBackStoreReadBatchSize = 1
 
 	t.Cleanup(func() { moveBackStoreReadBatchSize = previous })
 
-	hashes := make([]chainhash.Hash, 3)
-	positions := make([]uint64, 3)
+	const (
+		readFails = iota
+		recordGone
+		noPosition
+		allPositioned
+	)
 
-	for i := range hashes {
-		positions[i] = lane.Pack(uint8(40+i), uint64(i+1))
-		hashes[i] = createWithLanePosition(t, store, byte(60+i), positions[i])
+	cases := []struct {
+		name     string
+		strict   bool
+		fault    int
+		want     []int // the case's positions by index, -1 for 0
+		wantErr  string
+		refusals float64
+	}{
+		{name: "shadow, a batch read fails", fault: readFails, want: []int{0, -1, 2}},
+		{name: "shadow, a record is gone", fault: recordGone, want: []int{0, -1, 2}},
+		{name: "shadow, a record has no position", fault: noPosition, want: []int{0, -1, 2}},
+		{name: "strict, every record has its position", strict: true, fault: allPositioned, want: []int{0, 1, 2}},
+		{name: "strict, a batch read fails", strict: true, fault: readFails, wantErr: "could not be read"},
+		{name: "strict, a record is gone", strict: true, fault: recordGone, wantErr: "could not be read"},
+		{name: "strict, a record has no position", strict: true, fault: noPosition, wantErr: "has no valid lane position", refusals: 1},
 	}
 
-	stp.utxoStore = failingBatchStore{Store: store, failHash: hashes[1]}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stp, store := lanePoolProcessor(t, false, true)
+			stp.settings.UtxoStore.SetLaneConversionFinished(c.strict)
 
-	require.Equal(t, []uint64{positions[0], 0, positions[2]}, stp.lanePositionsFromUtxoStore(context.Background(), &model.Block{Header: prevBlockHeader}, hashes))
+			hashes := make([]chainhash.Hash, 3)
+			positions := make([]uint64, 3)
+
+			for i := range hashes {
+				positions[i] = lane.Pack(uint8(40+i), uint64(i+1))
+
+				switch {
+				case i == 1 && c.fault == recordGone:
+					hashes[i] = lanePoolTxHash(600) // in no store
+				case i == 1 && c.fault == noPosition:
+					hashes[i] = createWithLanePosition(t, store, byte(60+i), lane.None)
+				default:
+					hashes[i] = createWithLanePosition(t, store, byte(60+i), positions[i])
+				}
+			}
+
+			if c.fault == readFails {
+				stp.utxoStore = failingBatchStore{Store: store, failHash: hashes[1]}
+			}
+
+			refusedBefore := lane.StrictRefusals(laneStrictService, lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+			got, err := stp.lanePositionsFromUtxoStore(context.Background(), &model.Block{Header: prevBlockHeader}, hashes)
+			require.Equal(t, c.refusals, lane.StrictRefusals(laneStrictService, lane.StrictStoreRead, lane.StrictReasonOwnMissing)-refusedBefore)
+
+			if c.wantErr != "" {
+				require.ErrorContains(t, err, c.wantErr)
+				require.Nil(t, got)
+
+				// The move-back stops before any of the block's txs enters the pool.
+				block, nodes, inpoints := laneMoveBackBlock(t, stp, hashes)
+				_, _, err = stp.moveBackBlockBulkBuild(context.Background(), block, true, nil, nil, nodes, inpoints, nil)
+				require.ErrorContains(t, err, c.wantErr)
+
+				for _, hash := range hashes {
+					require.False(t, stp.currentTxMap.Exists(hash), "tx %s", hash)
+				}
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			want := make([]uint64, len(c.want))
+			for i, idx := range c.want {
+				if idx >= 0 {
+					want[i] = positions[idx]
+				}
+			}
+
+			require.Equal(t, want, got)
+		})
+	}
 }
 
 // TestDrainedPositionsKeepsEachBatchsOffset: the positions of several drained batches land at each
