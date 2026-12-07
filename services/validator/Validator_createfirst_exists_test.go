@@ -36,6 +36,7 @@ type creatingExistsShim struct {
 	childHash           chainhash.Hash
 	rollForwardComplete bool
 	locked              bool
+	metaErr             error
 	notCreating         bool
 	events              *[]string
 
@@ -93,6 +94,10 @@ func (s *creatingExistsShim) Unspend(ctx context.Context, spends []*utxostore.Sp
 
 func (s *creatingExistsShim) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	if hash != nil && *hash == s.childHash {
+		if s.metaErr != nil {
+			return s.metaErr
+		}
+
 		// The record exists but is still mid create-first flight.
 		data.Creating = !s.notCreating
 		data.Locked = s.locked
@@ -326,6 +331,20 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 		require.Equal(t, []string{"store", "setLocked(false)"}, *shim.events, "block assembly must receive the tx before the record is unlocked")
 		require.False(t, md.Creating)
 		require.False(t, md.Locked, "the deferred unlock clears Locked after the hand-off")
+	})
+
+	t.Run("rolled forward tx whose record cannot be read still reaches block assembly then unlocks", func(t *testing.T) {
+		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_handoff_unread", true)
+		shim.locked = true
+		shim.metaErr = errors.NewStorageError("read boom")
+		ba := withEventBlockAssembly(v, shim)
+
+		md, err := v.ValidateWithOptions(ctx, childTx, 500, creatingExistsOpts())
+
+		require.NoError(t, err)
+		require.Equal(t, []chainhash.Hash{*childTx.TxIDChainHash()}, ba.stored)
+		require.Equal(t, []string{"store", "setLocked(false)"}, *shim.events, "this call is the only one that still owes the hand-off and the unlock")
+		require.False(t, md.Locked)
 	})
 
 	t.Run("without block assembly there is no store and no unlock", func(t *testing.T) {
