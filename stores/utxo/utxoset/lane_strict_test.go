@@ -239,7 +239,7 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 1, tag.RowsAffected())
 
-		// An outside parent whose record has aged out still passes on its spent coin's position.
+		// An outside parent whose record has aged out passes: no row is left that says it holds none.
 		for _, table := range []string{"tx_ident", "tx_mined"} {
 			_, err = full.pool.Exec(ctx, "DELETE FROM "+table+" WHERE txid = $1", root.TxIDChainHash()[:])
 			require.NoError(t, err, table)
@@ -250,6 +250,35 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		for _, result := range results {
 			require.NoError(t, result.Err)
 			require.Equal(t, utxo.MultiTxExisted, result.Status)
+		}
+	})
+
+	t.Run("repeat of a netted child whose outside parent has no position", func(t *testing.T) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+
+		const height = 833
+		root := tests.BuildMultiWorkload(t, 0xef, 1, 1).Roots[0]
+		_, _, err := full.SpendAndCreate(ctx, root, height-1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		// The netted write deletes root's coin and writes no journal row, so only root's record can say.
+		list := outpointOnly([]*bt.Tx{childOf(t, root, 0)})
+		results, err := full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+		require.NoError(t, err)
+		require.Equal(t, utxo.MultiTxCreated, results[0].Status)
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err = full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+			if err == nil {
+				err = results[0].Err
+			}
+
+			require.True(t, utxo.IsLaneParentMissing(err), "attempt %d: results=%+v err=%v", attempt, results, err)
+			require.Contains(t, err.Error(), root.TxIDChainHash().String()+":0 ")
 		}
 	})
 

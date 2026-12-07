@@ -4,7 +4,6 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -74,8 +73,9 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 }
 
 // checkIdentityLanes checks the spends of transactions already stored before a netted chunk.
-// Identity-route spends have coin or journal rows. A previously netted mined transaction's
-// netted inputs have neither, so those parents' own records are checked.
+// Identity-route spends have coin or journal rows. A previously netted mined transaction's spends
+// have neither, since the netted write deletes coins without a journal row, so its parents' own
+// records are checked instead (storedParentLanesSQL).
 func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool) error {
 	var spends, minedSpends []*utxo.Spend
 
@@ -84,13 +84,11 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 			continue
 		}
 
-		for vin, in := range it.tx.Inputs {
+		for _, in := range it.tx.Inputs {
 			sp := &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex}
 			spends = append(spends, sp)
-			// Only an input netted against a parent in the list has no coin or journal row. That
-			// parent is mined in the same block, so its record is still there; an outside parent's
-			// record may have aged out while its coin and journal rows keep their positions.
-			if !it.ident && it.netted != nil && it.netted[vin] {
+
+			if !it.ident {
 				minedSpends = append(minedSpends, sp)
 			}
 		}
@@ -106,40 +104,47 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 
 	leaves := make([]int16, len(minedSpends))
 	txids := make([][]byte, len(minedSpends))
+
 	for i, sp := range minedSpends {
 		leaves[i] = LeafFor(sp.TxID[:])
 		txids[i] = sp.TxID[:]
 	}
 
-	rows, err := dbTx.Query(ctx, lanePositionsSQL, leaves, txids)
-	if err != nil {
+	var n int64
+
+	err := dbTx.QueryRow(ctx, storedParentLanesSQL, leaves, txids).Scan(&n)
+
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil
+	case err != nil:
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading stored parents' lane positions", err)
-	}
-	defer rows.Close()
-
-	positions := make(map[chainhash.Hash]*int64, len(minedSpends))
-	for rows.Next() {
-		var id []byte
-		var position *int64
-		if err := rows.Scan(&id, &position); err != nil {
-			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] scanning stored parents' lane positions", err)
-		}
-		var hash chainhash.Hash
-		copy(hash[:], id)
-		positions[hash] = position
-	}
-	if err := rows.Err(); err != nil {
-		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading stored parents' lane positions", err)
+	case n < 1 || int(n) > len(minedSpends):
+		return errors.NewProcessingError("[utxoset][SpendAndCreateMulti] the check named place %d of %d parents", n, len(minedSpends))
 	}
 
-	for _, sp := range minedSpends {
-		if !validLanePosition(positions[*sp.TxID]) {
-			return utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
-		}
-	}
+	sp := minedSpends[n-1]
 
-	return nil
+	return utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 }
+
+// storedParentLanesSQL is the 1-based place in its arrays of the first parent that has a record, in
+// tx_ident, tx_mined or preserved_parent, none of whose rows holds a valid lane position (lane.Valid).
+// A parent with no record passes: its record may have aged out of tx_mined, or a sibling chunk of a
+// retried list may be writing it, uncommitted and so not yet visible.
+var storedParentLanesSQL = `SELECT k.n
+  FROM unnest($1::smallint[], $2::bytea[]) WITH ORDINALITY AS k(leaf, txid, n)
+ WHERE (EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = k.leaf AND x.txid = k.txid)
+        OR EXISTS (SELECT 1 FROM tx_mined x WHERE x.txid = k.txid)
+        OR EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid))
+   AND NOT EXISTS (SELECT 1 FROM tx_ident x WHERE x.leaf = k.leaf AND x.txid = k.txid
+                      AND (x.lane_position & ` + laneMask + `) <> 0)
+   AND NOT EXISTS (SELECT 1 FROM tx_mined x WHERE x.txid = k.txid
+                      AND (x.lane_position & ` + laneMask + `) <> 0)
+   AND NOT EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid
+                      AND (x.lane_position & ` + laneMask + `) <> 0)
+ ORDER BY k.n
+ LIMIT 1`
 
 // rowQuerier is a pool or a database transaction.
 type rowQuerier interface {
