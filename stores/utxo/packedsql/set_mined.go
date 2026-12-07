@@ -7,7 +7,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const setMinedChunkSize = 400
@@ -111,12 +110,12 @@ func (s *Store) setMinedChunk(ctx context.Context, hashes []*chainhash.Hash, inf
 
 		if info.UnsetMined {
 			newRefs = removeBlockRef(newRefs, info.BlockID)
-			newDAHValue = nil
 
-			if len(newRefs) == 0 {
-				h := int64(s.GetBlockHeight()) + 1
-				newUnmined = &h
+			if len(newRefs) == 0 && newUnmined == nil {
+				newUnmined = s.backdatedUnminedSince()
 			}
+
+			newDAHValue = s.keptDAHWhileMined(st.deleteAtHeight, newUnmined, newRefs)
 		} else {
 			newRefs = appendBlockRef(newRefs, info)
 
@@ -135,7 +134,7 @@ func (s *Store) setMinedChunk(ctx context.Context, hashes []*chainhash.Hash, inf
 					}
 				}
 			} else {
-				newDAHValue = nil
+				newDAHValue = s.keptDAHWhileMined(st.deleteAtHeight, newUnmined, newRefs)
 			}
 		}
 
@@ -157,6 +156,74 @@ func (s *Store) setMinedChunk(ctx context.Context, hashes []*chainhash.Hash, inf
 	return nil
 }
 
+func (s *Store) backdatedUnminedSince() *int64 {
+	v := int64(utxo.BackdatedUnminedSince(s.GetBlockHeight(), s.settings.UtxoStore.UnminedTxRetention))
+
+	return &v
+}
+
+// keptDAHWhileMined keeps an existing delete_at_height only while the row is still mined on the main
+// chain (it has block refs and no unmined_since). Anything else loses it.
+func (s *Store) keptDAHWhileMined(existing, unmined *int64, refs []byte) *int64 {
+	if existing != nil && unmined == nil && len(refs) > 0 {
+		return existing
+	}
+
+	return nil
+}
+
+func maxRefHeight(refs []byte) int64 {
+	_, heights, _ := unpackBlockRefs(refs)
+
+	var maxH int64
+
+	for _, h := range heights {
+		if int64(h) > maxH {
+			maxH = int64(h)
+		}
+	}
+
+	return maxH
+}
+
+// restampedDAH re-evaluates delete_at_height for a row brought onto the longest chain. There is no mined
+// block in the call, so the stamp is max(store height + 1, highest block height) + retention. It follows
+// the same rules as the sql store: a preserved row is left alone, a conflicting row gets a DAH if it has
+// none (raised to the mined floor if lower), any other row gets one when it is mined and fully spent, and
+// a stale DAH is cleared otherwise.
+func restampedDAH(st *minedRowState, height, retention int64) *int64 {
+	if st.preserveUntil != nil {
+		return st.deleteAtHeight
+	}
+
+	floor := maxRefHeight(st.blockRefs) + retention
+	stamp := height + 1 + retention
+
+	if floor > stamp {
+		stamp = floor
+	}
+
+	switch {
+	case st.flags&flagConflicting != 0:
+		switch {
+		case st.deleteAtHeight == nil:
+			return &stamp
+		case *st.deleteAtHeight < floor:
+			return &floor
+		}
+
+		return st.deleteAtHeight
+	case len(st.blockRefs) > 0 && st.spentCount >= st.page0Count && st.pagesSpent >= st.pagesTotal:
+		if st.deleteAtHeight == nil || *st.deleteAtHeight < stamp {
+			return &stamp
+		}
+
+		return st.deleteAtHeight
+	}
+
+	return nil
+}
+
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
 	for start := 0; start < len(txHashes); start += setMinedChunkSize {
 		end := min(start+setMinedChunkSize, len(txHashes))
@@ -167,20 +234,17 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			hashBytes[i] = chunk[i][:]
 		}
 
-		var (
-			ct  pgconn.CommandTag
-			err error
-		)
-
 		if onLongestChain {
-			ct, err = s.pool.Exec(ctx,
-				`UPDATE packed_txs SET unmined_since = NULL WHERE hash = ANY($1::bytea[])`, hashBytes)
-		} else {
-			ct, err = s.pool.Exec(ctx,
-				`UPDATE packed_txs SET unmined_since = $2 WHERE hash = ANY($1::bytea[])`,
-				hashBytes, int64(s.GetBlockHeight()))
+			if err := s.markOnLongestChain(ctx, hashBytes); err != nil {
+				return err
+			}
+
+			continue
 		}
 
+		ct, err := s.pool.Exec(ctx,
+			`UPDATE packed_txs SET unmined_since = COALESCE(unmined_since, $2) WHERE hash = ANY($1::bytea[])`,
+			hashBytes, *s.backdatedUnminedSince())
 		if err != nil {
 			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed", err)
 		}
@@ -189,6 +253,83 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			return errors.NewProcessingError("packedsql: MarkTransactionsOnLongestChain matched %d of %d transactions",
 				ct.RowsAffected(), len(chunk))
 		}
+	}
+
+	return nil
+}
+
+func (s *Store) markOnLongestChain(ctx context.Context, hashBytes [][]byte) error {
+	retention := int64(s.settings.GetUtxoStoreBlockHeightRetention())
+
+	if retention == 0 {
+		ct, err := s.pool.Exec(ctx,
+			`UPDATE packed_txs SET unmined_since = NULL WHERE hash = ANY($1::bytea[])`, hashBytes)
+		if err != nil {
+			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed", err)
+		}
+
+		if int(ct.RowsAffected()) != len(hashBytes) {
+			return errors.NewProcessingError("packedsql: MarkTransactionsOnLongestChain matched %d of %d transactions",
+				ct.RowsAffected(), len(hashBytes))
+		}
+
+		return nil
+	}
+
+	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return errors.NewStorageError("packedsql: failed to begin MarkTransactionsOnLongestChain transaction", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	rows, err := dbTx.Query(ctx,
+		`SELECT hash, flags, block_refs, spent_count, page0_count, pages_spent, pages_total,
+		        preserve_until, delete_at_height, unmined_since
+		 FROM packed_txs WHERE hash = ANY($1::bytea[]) ORDER BY hash FOR UPDATE`, hashBytes)
+	if err != nil {
+		return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain select failed", err)
+	}
+
+	var states []*minedRowState
+
+	for rows.Next() {
+		st := &minedRowState{}
+
+		var hb []byte
+		if err = rows.Scan(&hb, &st.flags, &st.blockRefs, &st.spentCount, &st.page0Count,
+			&st.pagesSpent, &st.pagesTotal, &st.preserveUntil, &st.deleteAtHeight, &st.unminedSince); err != nil {
+			rows.Close()
+			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain scan failed", err)
+		}
+
+		st.hash = chainhash.Hash(hb)
+		states = append(states, st)
+	}
+
+	rows.Close()
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain rows failed", err)
+	}
+
+	if len(states) != len(hashBytes) {
+		return errors.NewProcessingError("packedsql: MarkTransactionsOnLongestChain matched %d of %d transactions",
+			len(states), len(hashBytes))
+	}
+
+	height := int64(s.GetBlockHeight())
+
+	for _, st := range states {
+		if _, err = dbTx.Exec(ctx,
+			`UPDATE packed_txs SET unmined_since = NULL, delete_at_height = $2 WHERE hash = $1`,
+			st.hash[:], restampedDAH(st, height, retention)); err != nil {
+			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed for %s", st.hash, err)
+		}
+	}
+
+	if err = dbTx.Commit(ctx); err != nil {
+		return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain commit failed", err)
 	}
 
 	return nil
