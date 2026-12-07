@@ -44,10 +44,9 @@ func RunPostgresTestContainer(ctx context.Context, testID string) (*PostgresTest
 		WithStartupTimeout(30 * time.Second)
 
 	// SQL query check
-	waitForSQL := wait.ForSQL("5432/tcp", "postgres", func(host string, port string) string {
-		p := network.MustParsePort(port)
+	waitForSQL := wait.ForSQL("5432/tcp", "postgres", func(host string, port network.Port) string {
 		return fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
-			postgresUser, postgresPassword, host, p.Port(), postgresDB)
+			postgresUser, postgresPassword, host, port.Port(), postgresDB)
 	}).WithQuery("SELECT 1").WithStartupTimeout(30 * time.Second)
 
 	// Combine the strategies

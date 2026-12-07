@@ -298,6 +298,46 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		})
 	}
 
+	// A store that spends many transactions at once gets the pass in one call; a transaction that
+	// fails there goes through the per-transaction path, retries included.
+	for _, tc := range []struct {
+		name           string
+		fail           func(spy *spendRetrySpyStore, txs []*bt.Tx)
+		wantSpendCalls int64
+	}{
+		{"clean: one grouped call, nothing after", func(*spendRetrySpyStore, []*bt.Tx) {}, 3},
+		{"a failure in the grouped call is spent again on its own", func(spy *spendRetrySpyStore, txs []*bt.Tx) {
+			spy.failuresLeft[*txs[1].TxIDChainHash()] = 1
+			spy.failErr[*txs[1].TxIDChainHash()] = errors.NewStorageError("transient device overload")
+		}, 4},
+	} {
+		t.Run("grouped store: "+tc.name, func(t *testing.T) {
+			spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+			u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+			u.utxoStore = spy
+			tc.fail(spy.spendRetrySpyStore, txs)
+
+			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+			require.Equal(t, [][]*bt.Tx{txs}, spy.multiCalls)
+			require.Equal(t, tc.wantSpendCalls, spy.spendCalls.Load())
+		})
+	}
+
+	t.Run("grouped store: a cancel during the grouped call fails the pass though every spend succeeded", func(t *testing.T) {
+		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+		u.utxoStore = spy
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		spy.during = cancel
+
+		err := u.spendBatchWithRetry(ctx, block, txs, false)
+		require.True(t, errors.Is(err, errors.ErrContextCanceled), "got %v", err)
+		require.Equal(t, int64(3), spy.spendCalls.Load(), "nothing is spent again")
+	})
+
 	t.Run("no progress: permanently-retryable tx gives up with error", func(t *testing.T) {
 		spy := &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}
 		u, block, txs := newSpendRetryHarness(t, spy)
@@ -312,6 +352,31 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		// 3 first-attempt calls + 1 retry call = 4
 		require.Equal(t, int64(4), spy.spendCalls.Load())
 	})
+}
+
+// groupedSpendSpyStore is the spy for a store that spends many transactions in one call. Its
+// SpendMulti spends each through the spy's own SpendAndCreate and keeps the transactions of each call.
+type groupedSpendSpyStore struct {
+	*spendRetrySpyStore
+	multiCalls [][]*bt.Tx
+	// during runs inside each SpendMulti, before its spends.
+	during func()
+}
+
+func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, _ []uint64, opts ...utxo.CreateOption) []utxo.SpendMultiResult {
+	s.multiCalls = append(s.multiCalls, txs)
+
+	if s.during != nil {
+		s.during()
+	}
+
+	results := make([]utxo.SpendMultiResult, len(txs))
+	for i, tx := range txs {
+		_, spends, err := s.SpendAndCreate(ctx, tx, blockHeight, opts...)
+		results[i] = utxo.SpendMultiResult{Spends: spends, Err: err}
+	}
+
+	return results
 }
 
 // spyFailure is one answer the spy store gives before its usual ones.
