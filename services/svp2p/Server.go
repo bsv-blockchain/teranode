@@ -482,8 +482,9 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	authOptions := &util.AuthOptions{
 		APIKey: apiKey,
 		ProtectedMethods: map[string]bool{
-			"/peer_api.PeerService/BanPeer":   true,
-			"/peer_api.PeerService/UnbanPeer": true,
+			"/peer_api.PeerService/BanPeer":     true,
+			"/peer_api.PeerService/UnbanPeer":   true,
+			"/peer_api.PeerService/ClearBanned": true,
 		},
 	}
 

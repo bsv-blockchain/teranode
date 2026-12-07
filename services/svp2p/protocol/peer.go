@@ -495,13 +495,14 @@ type Peer struct {
 // currently allows one MsgTx to declare: MsgTx.MaxPayloadLength returns
 // MaxBlockPayload() (go-wire msg_tx.go), i.e. a tx has NO size limit of its
 // own distinct from a block's. That ceiling tracks the excessive-block-size
-// value passed to wire.SetLimits, which for every node running this
-// package is 4,000,000,000 (Server.Init, unconditional) — NOT go-wire's
+// value passed to wire.SetLimits, which Server.Init takes from
+// BlockPayloadLimit: the configured excessiveblocksize, or 4,294,967,296
+// bytes (4 GiB) when that is unset or not positive — NOT go-wire's
 // own pre-SetLimits default of 32,000,000 (giving a 64 MiB maxMessagePayload
 // pre-check and a ~30.5 MiB per-tx mpl at that default; neither is the
 // figure that applies here). So the true worst case for THIS node is
-// ~3.73 GiB (4,000,000,000 bytes) per queued entry, and
-// ~373 GiB (100 * 3.73 GiB) per peer at this bound — a ceiling that
+// excessiveblocksize per queued entry: 4 GiB at the fallback, and
+// 400 GiB (100 * 4 GiB) per peer at this bound — a ceiling that
 // predates this task (it governs every non-block message type, not
 // something Task 14 introduced) but whose blast radius this queue widens:
 // before, one such tx was decoded, validated-or-rejected, and released by a

@@ -25,7 +25,9 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -149,7 +151,7 @@ func TestServerBanUnbanRoundTrip(t *testing.T) {
 }
 
 func TestServerClearBanned(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, grpcAddr := newTestServer(t)
 
 	cancel := startServer(t, srv)
 	defer cancel()
@@ -161,10 +163,18 @@ func TestServerClearBanned(t *testing.T) {
 	_, err := srv.BanPeer(ctx, &peer_api.BanPeerRequest{Addr: "10.0.0.0/8", Until: time.Now().Add(time.Hour).Unix()})
 	require.NoError(t, err)
 
+	// Over gRPC without the admin key, clearing the ban list is refused like BanPeer and UnbanPeer.
+	_, err = dialPeerAPI(t, grpcAddr).ClearBanned(ctx, &emptypb.Empty{})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	list, err := srv.ListBanned(ctx, &emptypb.Empty{})
+	require.NoError(t, err)
+	require.Contains(t, list.Banned, "10.0.0.0/8")
+
 	_, err = srv.ClearBanned(ctx, &emptypb.Empty{})
 	require.NoError(t, err)
 
-	list, err := srv.ListBanned(ctx, &emptypb.Empty{})
+	list, err = srv.ListBanned(ctx, &emptypb.Empty{})
 	require.NoError(t, err)
 	require.Empty(t, list.Banned)
 }
