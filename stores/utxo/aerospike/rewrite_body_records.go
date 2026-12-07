@@ -32,15 +32,19 @@ const (
 	BodyRewritePendingDelete   BodyRewriteOutcome = "pending-delete"
 	BodyRewriteNotMined        BodyRewriteOutcome = "not-mined"
 	BodyRewriteAboveCheckpoint BodyRewriteOutcome = "above-checkpoint"
+	BodyRewriteOffChain        BodyRewriteOutcome = "off-chain"
 	BodyRewritePaged           BodyRewriteOutcome = "paged"
 	BodyRewriteChanged         BodyRewriteOutcome = "changed-during-run"
 )
 
 // BodyRewriteLimits are the heights the rewrite may act below. ProvenHeight is the highest
 // hardcoded checkpoint the stored best chain holds with its pinned hash: a record mined on any
-// block above it keeps its body.
+// block above it keeps its body. OnChain holds the IDs of the best chain's blocks from genesis to
+// that checkpoint: a height alone does not prove a record is on the checkpointed chain, so a record
+// none of whose block IDs is in OnChain keeps its body.
 type BodyRewriteLimits struct {
 	ProvenHeight uint32
+	OnChain      map[uint32]struct{}
 }
 
 // BodyRewriteSaving is the payload one record gives up, and keeps, in bytes. The sizes are of the
@@ -74,7 +78,12 @@ func planBodyRewrite(bins aerospike.BinMap, limits BodyRewriteLimits) ([]interfa
 		return nil, saving, BodyRewriteAlreadyBodyless, nil
 	}
 
-	if skip, outcome := bodyRewriteSkip(bins, limits.ProvenHeight); skip {
+	skip, outcome, err := bodyRewriteSkip(bins, limits)
+	if err != nil {
+		return nil, BodyRewriteSaving{}, "", err
+	}
+
+	if skip {
 		return nil, saving, outcome, nil
 	}
 
@@ -130,7 +139,7 @@ func planBodyRewrite(bins aerospike.BinMap, limits BodyRewriteLimits) ([]interfa
 
 // bodyRewriteSkip reports why a record keeps its body: the conditions skipsTxBodyAtCreate puts on
 // a create, read from the record, and a record the pruner is about to delete.
-func bodyRewriteSkip(bins aerospike.BinMap, provenHeight uint32) (bool, BodyRewriteOutcome) {
+func bodyRewriteSkip(bins aerospike.BinMap, limits BodyRewriteLimits) (bool, BodyRewriteOutcome, error) {
 	flags := []struct {
 		field   fields.FieldName
 		outcome BodyRewriteOutcome
@@ -143,34 +152,53 @@ func bodyRewriteSkip(bins aerospike.BinMap, provenHeight uint32) (bool, BodyRewr
 
 	for _, flag := range flags {
 		if set, _ := bins[flag.field.String()].(bool); set {
-			return true, flag.outcome
+			return true, flag.outcome, nil
 		}
 	}
 
 	if bins[fields.Reassignments.String()] != nil {
-		return true, BodyRewriteReassigned
+		return true, BodyRewriteReassigned, nil
 	}
 
 	if bins[fields.DeleteAtHeight.String()] != nil {
-		return true, BodyRewritePendingDelete
+		return true, BodyRewritePendingDelete, nil
 	}
 
 	if pages, _ := bins[fields.TotalExtraRecs.String()].(int); pages != 0 {
-		return true, BodyRewritePaged
+		return true, BodyRewritePaged, nil
+	}
+
+	if bins[fields.UnminedSince.String()] != nil || bins[fields.BlockHeights.String()] == nil {
+		return true, BodyRewriteNotMined, nil
 	}
 
 	heights, err := processBlockHeights(bins)
-	if err != nil || bins[fields.UnminedSince.String()] != nil || len(heights) == 0 {
-		return true, BodyRewriteNotMined
+	if err != nil {
+		return false, "", err
+	}
+
+	if len(heights) == 0 {
+		return true, BodyRewriteNotMined, nil
 	}
 
 	for _, height := range heights {
-		if height > provenHeight {
-			return true, BodyRewriteAboveCheckpoint
+		if height > limits.ProvenHeight {
+			return true, BodyRewriteAboveCheckpoint, nil
 		}
 	}
 
-	return false, ""
+	blockIDs, err := processBlockIDs(bins)
+	if err != nil {
+		return false, "", err
+	}
+
+	for _, blockID := range blockIDs {
+		if _, ok := limits.OnChain[blockID]; ok {
+			return false, "", nil
+		}
+	}
+
+	return true, BodyRewriteOffChain, nil
 }
 
 // checkOutputHash fails unless output, as the outputs bin holds it, hashes to the record's utxo
@@ -481,6 +509,10 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 	defer func() { _ = recordset.Close() }()
 
 	for result := range recordset.Results() {
+		if err := ctx.Err(); err != nil {
+			return totals, err
+		}
+
 		if result.Err != nil {
 			return totals, errors.NewStorageError("scan of partition %d failed", partition, result.Err)
 		}
@@ -563,6 +595,10 @@ func (g *spaceGuard) wait(ctx context.Context, size int64) error {
 	var lowSince time.Time
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		if time.Since(g.checked) >= g.every || g.last < g.min || g.written+size > g.budget {
 			pct, err := g.avail()
 			if err != nil {
@@ -575,7 +611,12 @@ func (g *spaceGuard) wait(ctx context.Context, size int64) error {
 		}
 
 		if g.last >= g.min {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
 			g.written += size
+
 			return nil
 		}
 

@@ -17,7 +17,7 @@ import (
 )
 
 // rewriteTestLimits act on records mined at or below bodyTestCheckpoint.
-var rewriteTestLimits = BodyRewriteLimits{ProvenHeight: bodyTestCheckpoint}
+var rewriteTestLimits = BodyRewriteLimits{ProvenHeight: bodyTestCheckpoint, OnChain: map[uint32]struct{}{10_500: {}}}
 
 // bodyBins is the bins a create below the checkpoint wrote with the body for bodyTestTx's shape:
 // outputs 0 and 2 spendable, output 1 a data output with no utxo hash, mined at 500.
@@ -47,6 +47,7 @@ func bodyBins(t *testing.T, tx *bt.Tx) aerospike.BinMap {
 		fields.Outputs.String():        outputs,
 		fields.Utxos.String():          utxos,
 		fields.BlockHeights.String():   []interface{}{500},
+		fields.BlockIDs.String():       []interface{}{10_500},
 		fields.TotalExtraRecs.String(): 0,
 	}
 }
@@ -96,6 +97,15 @@ func TestPlanBodyRewrite(t *testing.T) {
 		{"paged", func(b aerospike.BinMap) { b[fields.TotalExtraRecs.String()] = 1 }, nil, BodyRewritePaged, false},
 		{"unmined", func(b aerospike.BinMap) { b[fields.UnminedSince.String()] = 400 }, nil, BodyRewriteNotMined, false},
 		{"no blocks", func(b aerospike.BinMap) { b[fields.BlockHeights.String()] = []interface{}{} }, nil, BodyRewriteNotMined, false},
+		{"no block heights bin", func(b aerospike.BinMap) { delete(b, fields.BlockHeights.String()) }, nil, BodyRewriteNotMined, false},
+		{"a block off the best chain", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = []interface{}{99} }, nil, BodyRewriteOffChain, false},
+		{"no block IDs", func(b aerospike.BinMap) { delete(b, fields.BlockIDs.String()) }, nil, BodyRewriteOffChain, false},
+		{"one block on the best chain, one off it", func(b aerospike.BinMap) {
+			b[fields.BlockIDs.String()] = []interface{}{99, 10_500}
+			b[fields.BlockHeights.String()] = []interface{}{500, 500}
+		}, []bool{true, false, true}, "", false},
+		{"malformed block heights", func(b aerospike.BinMap) { b[fields.BlockHeights.String()] = "500" }, nil, "", true},
+		{"malformed block IDs", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = []interface{}{"x"} }, nil, "", true},
 		{"one block above the checkpoint", func(b aerospike.BinMap) {
 			b[fields.BlockHeights.String()] = []interface{}{500, bodyTestCheckpoint + 1}
 		}, nil, BodyRewriteAboveCheckpoint, false},
@@ -317,12 +327,13 @@ func TestRewriteBodyRecords(t *testing.T) {
 	spendOutput(recent, 0, 950)
 
 	above := create(bodyTestCheckpoint+1, minedAt(bodyTestCheckpoint+1))
+	offChain := create(500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 500, OnLongestChain: true}), utxo.WithCheckpointProven())
 	conflicting := create(500, minedAt(500), utxo.WithConflicting(true))
 
 	seen := map[int]bool{}
 	var partitions []int
 
-	for _, tx := range []*bt.Tx{old, recent, above, conflicting} {
+	for _, tx := range []*bt.Tx{old, recent, above, conflicting, offChain} {
 		if p := partitionOf(t, store, tx.TxIDChainHash()); !seen[p] {
 			seen[p] = true
 			partitions = append(partitions, p)
@@ -357,7 +368,7 @@ func TestRewriteBodyRecords(t *testing.T) {
 	require.GreaterOrEqual(t, totals.Outcomes[BodyRewriteWouldRewrite], int64(2))
 	require.Positive(t, totals.Saving.Inputs)
 
-	for _, tx := range []*bt.Tx{old, recent, above, conflicting} {
+	for _, tx := range []*bt.Tx{old, recent, above, conflicting, offChain} {
 		bodyKept(tx)
 	}
 
@@ -368,6 +379,8 @@ func TestRewriteBodyRecords(t *testing.T) {
 
 	bodyKept(above)
 	bodyKept(conflicting)
+	bodyKept(offChain)
+	require.Positive(t, totals.Outcomes[BodyRewriteOffChain])
 
 	oldBins := rawBins(t, store, old.TxIDChainHash())
 	require.Nil(t, oldBins[fields.Inputs.String()])
@@ -407,6 +420,41 @@ func TestRewriteBodyRecords(t *testing.T) {
 
 	totals, err = store.RewriteBodyRecords(ctx, opts)
 	require.NoError(t, err)
+	require.Zero(t, totals.Outcomes[BodyRewriteRewritten])
+}
+
+// TestRewriteBodyRecordsStopsOnCancel pins that a cancelled run writes nothing more, rather than
+// finishing the partitions its workers hold.
+func TestRewriteBodyRecordsStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := newBodyTestStore(t, false)
+
+	var partitions []int
+
+	for range 6 {
+		tx := bodyTestTx(t)
+		_, err := store.Create(ctx, tx, 500, minedAt(500))
+		require.NoError(t, err)
+
+		partitions = append(partitions, partitionOf(t, store, tx.TxIDChainHash()))
+	}
+
+	reads := 0
+	totals, err := store.RewriteBodyRecords(ctx, BodyRewriteOptions{
+		Limits: rewriteTestLimits, Partitions: partitions, Workers: 1, CheckBytes: 1,
+		MinAvailPct: 8, StartAvailPct: 14, TotalBytes: func() (int64, error) { return 1 << 40, nil },
+		AvailPct: func() (int, error) {
+			reads++
+			if reads == 2 { // the first write's reading: the run is cancelled before it writes
+				cancel()
+			}
+
+			return 50, nil
+		},
+	})
+	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, totals.Outcomes[BodyRewriteRewritten])
 }
 

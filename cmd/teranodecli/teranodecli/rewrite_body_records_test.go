@@ -20,10 +20,26 @@ import (
 type fakeBestChain struct {
 	height    uint32
 	ancestors map[uint32]*chainhash.Hash
+	idCount   uint64 // how many block IDs GetBlockHeaderIDs can answer; 0 means as many as asked
 }
 
 func (c *fakeBestChain) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	return &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, &model.BlockHeaderMeta{Height: c.height}, nil
+}
+
+// GetBlockHeaderIDs answers up to n block IDs, using each block's height as its ID.
+func (c *fakeBestChain) GetBlockHeaderIDs(_ context.Context, _ *chainhash.Hash, n uint64) ([]uint32, error) {
+	limit := n
+	if c.idCount > 0 {
+		limit = min(n, c.idCount)
+	}
+
+	ids := make([]uint32, 0, limit)
+	for id := uint32(0); uint64(id) < limit; id++ {
+		ids = append(ids, id)
+	}
+
+	return ids, nil
 }
 
 func (c *fakeBestChain) GetHashOfAncestorBlock(_ context.Context, _ *chainhash.Hash, depth int) (*chainhash.Hash, error) {
@@ -47,6 +63,7 @@ func TestRewriteLimits(t *testing.T) {
 		{"another block at the higher checkpoint", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: low, 850: other}}, 800, false},
 		{"another block at both", &fakeBestChain{height: 900, ancestors: map[uint32]*chainhash.Hash{800: other, 850: other}}, 0, true},
 		{"no checkpoint reached", &fakeBestChain{height: 700}, 0, true},
+		{"the chain's block IDs fall short of the checkpoint", &fakeBestChain{height: 823, ancestors: map[uint32]*chainhash.Hash{800: low}, idCount: 500}, 0, true},
 	}
 
 	for _, tc := range cases {
@@ -58,7 +75,8 @@ func TestRewriteLimits(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			require.Equal(t, aerospike.BodyRewriteLimits{ProvenHeight: tc.want}, limits)
+			require.Equal(t, tc.want, limits.ProvenHeight)
+			require.Len(t, limits.OnChain, int(tc.want)+1)
 			require.Equal(t, tc.chain.height, best)
 		})
 	}
@@ -181,7 +199,8 @@ func TestRewriteBodyRecordsExecute(t *testing.T) {
 
 			require.NoError(t, err)
 			require.NotNil(t, rewriter.opts)
-			require.Equal(t, aerospike.BodyRewriteLimits{ProvenHeight: 800}, rewriter.opts.Limits)
+			require.Equal(t, uint32(800), rewriter.opts.Limits.ProvenHeight)
+			require.Len(t, rewriter.opts.Limits.OnChain, 801)
 			require.True(t, rewriter.opts.DryRun)
 			require.Len(t, rewriter.opts.Partitions, 96)
 			require.Contains(t, out.String(), "checkpoint 800")

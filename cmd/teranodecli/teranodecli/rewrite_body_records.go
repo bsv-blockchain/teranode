@@ -26,13 +26,13 @@ import (
 const rewriteBodyRecordsLongHelp = `Rewrites the Aerospike UTXO store's records written with their transaction body into the
 body-less shape utxostore_skipTxBodyBelowCheckpoint writes at create, for transactions mined
 only on blocks at or below the highest hardcoded checkpoint that the node's stored best chain
-holds with its pinned hash. It is the backfill for that setting, which only affects new creates:
+holds with its pinned hash, and on at least one block of that chain. It is the backfill for that setting, which only affects new creates:
 the inputs bin goes, the outputs bin keeps only the outputs that have a utxo hash, and the record
 gets the body-skipped marker. Spent outputs keep their bytes, as at create: a spend can be undone,
 and the output must then be readable again.
 
-It skips external, conflicting, locked, mid-create, reassigned, unmined and paged records, and
-records already marked for deletion. Before each write it checks every kept output against the
+It skips external, conflicting, locked, mid-create, reassigned, unmined and paged records,
+records already marked for deletion, and records none of whose block IDs is on the best chain. Before each write it checks every kept output against the
 utxo hash the record holds for it, and a record that fails is left alone and counted as an error.
 Each record is one write that fails if the record changed since it was read, so the run can be
 stopped at any point and run again: rewritten records are not read a second time.
@@ -91,6 +91,7 @@ type bodyRewriter interface {
 type bestChain interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	GetHashOfAncestorBlock(ctx context.Context, blockHash *chainhash.Hash, depth int) (*chainhash.Hash, error)
+	GetBlockHeaderIDs(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]uint32, error)
 }
 
 var openRewriteChain = func(logger ulogger.Logger, tSettings *settings.Settings) (bestChain, error) {
@@ -127,7 +128,25 @@ func rewriteLimits(ctx context.Context, chain bestChain, checkpoints []chaincfg.
 			continue
 		}
 
-		return aerospike.BodyRewriteLimits{ProvenHeight: uint32(checkpoint.Height)}, bestMeta.Height, nil
+		// Every best-chain block from the checkpoint back to genesis: a record is rewritten only
+		// when one of its block IDs is among them.
+		proven := uint32(checkpoint.Height)
+
+		ids, err := chain.GetBlockHeaderIDs(ctx, checkpoint.Hash, uint64(proven)+1)
+		if err != nil {
+			return aerospike.BodyRewriteLimits{}, 0, errors.NewStorageError("could not read the best chain's block IDs up to checkpoint %d", proven, err)
+		}
+
+		if len(ids) != int(proven)+1 {
+			return aerospike.BodyRewriteLimits{}, 0, errors.NewProcessingError("the best chain up to checkpoint %d has %d block IDs, not %d; nothing rewritten", proven, len(ids), proven+1)
+		}
+
+		onChain := make(map[uint32]struct{}, len(ids))
+		for _, id := range ids {
+			onChain[id] = struct{}{}
+		}
+
+		return aerospike.BodyRewriteLimits{ProvenHeight: proven, OnChain: onChain}, bestMeta.Height, nil
 	}
 
 	return aerospike.BodyRewriteLimits{}, bestMeta.Height, errors.NewProcessingError("the stored best chain, at height %d, holds none of the hardcoded checkpoints yet, so no record can be rewritten", bestMeta.Height)
