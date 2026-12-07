@@ -66,9 +66,10 @@ SELECT c.relispartition,
 //
 // A peer that does not take the lock, an older binary during a rolling upgrade, can still create
 // the table between this state read and the CREATE. PostgreSQL reports that as a unique violation
-// on a catalog index (23505), or as duplicate_table (42P07). Either is treated as "already
-// created": the transaction is rolled back, the state is read again, and an attached partition
-// is success. Anything else returns the original error.
+// on a catalog index (23505), as duplicate_table (42P07), or as duplicate_object (42710) when the
+// table's row type is found before the table. Each is treated as "maybe already created": the
+// transaction is rolled back, the state is read again, and an attached partition is success.
+// Anything else, a standalone table of the name included, returns the original error.
 func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -153,15 +154,20 @@ func partitionLockKey2(child string) int32 {
 }
 
 // isConcurrentCreate reports whether err is what a CREATE reports when another transaction
-// created a relation or type of the same name first: a unique violation on a catalog index, or
-// duplicate_table.
+// created a relation or type of the same name first: a unique violation on a catalog index,
+// duplicate_table, or duplicate_object.
 func isConcurrentCreate(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return false
 	}
 
-	return pgErr.Code == usql.PgErrUniqueViolation || pgErr.Code == usql.PgErrDuplicateTable
+	switch pgErr.Code {
+	case usql.PgErrUniqueViolation, usql.PgErrDuplicateTable, usql.PgErrDuplicateObject:
+		return true
+	default:
+		return false
+	}
 }
 
 // partitionAttached reports whether spec's partition is attached to its parent with no detach

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/usql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,10 +182,73 @@ func TestPartitionCreationIsSafeAcrossStores(t *testing.T) {
 	}
 }
 
+// waitingOn reports whether a backend of s's database is waiting on a lock of the given kind.
+func waitingOn(s *Store, ctx context.Context, event string) bool {
+	var waiting int
+	_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+		WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = $1`, event).Scan(&waiting)
+
+	return waiting > 0
+}
+
+// awaitEnsure fails the test unless the ensure delivers its result within ten seconds.
+func awaitEnsure(t *testing.T, done <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ensure did not return")
+		return nil
+	}
+}
+
+// TestPartitionCreationWaitsForTheAdvisoryLock: the lock is what keeps a second store from
+// running DDL at all. While another session holds the partition's key, the ensure must wait
+// before its state read, and once the key is released it must create and attach the partition.
+func TestPartitionCreationWaitsForTheAdvisoryLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	const height = 700_000
+
+	child := fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks)
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(child))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
+
+	require.Eventually(t, func() bool { return waitingOn(s, ctx, "advisory") }, 10*time.Second, 10*time.Millisecond,
+		"the ensure must wait for the partition's advisory lock")
+
+	var exists bool
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, child).Scan(&exists))
+	require.False(t, exists, "no DDL may run while another session holds the partition's lock")
+
+	select {
+	case err := <-done:
+		t.Fatalf("the ensure returned while the lock was held: %v", err)
+	default:
+	}
+
+	require.NoError(t, holder.Rollback(ctx))
+	require.NoError(t, awaitEnsure(t, done))
+	requireAttached(t, s, ctx, "tx_body", child)
+}
+
 // TestPartitionCreationToleratesAPeerWithoutTheLock: during a rolling upgrade an older binary
 // creates partitions without the advisory lock. When its creation commits while ours is in the
-// CREATE, ours fails with a catalog unique violation or with duplicate_table; both mean "already
-// created".
+// CREATE, ours fails with a catalog unique violation or with duplicate_table. A partition the
+// peer attached is success; a standalone table it left is refused, as it is at the state read.
 func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -193,10 +258,13 @@ func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 		// before it looks the name up, then finds the committed table: 42P07. Without it the
 		// CREATE inserts its catalog rows and waits on the peer's: 23505.
 		lockParent bool
-		waitEvent  string
+		// attach has the peer attach the table it creates; without it the table stays standalone.
+		attach    bool
+		waitEvent string
 	}{
-		{"unique violation on the catalog", false, "transactionid"},
-		{"duplicate table", true, "relation"},
+		{"unique violation on the catalog", false, true, "transactionid"},
+		{"duplicate table", true, true, "relation"},
+		{"standalone table is refused", false, false, "transactionid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx := newTestStore(t)
@@ -205,9 +273,12 @@ func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 
 			window := uint32(height / TxBodyPartitionBlocks)
 			child := fmt.Sprintf("tx_body_w%d", window)
-			ddl := fmt.Sprintf(`CREATE TABLE %[1]s (LIKE tx_body INCLUDING ALL);
-				ALTER TABLE tx_body ATTACH PARTITION %[1]s FOR VALUES FROM (%[2]d) TO (%[3]d)`,
-				child, window*TxBodyPartitionBlocks, (window+1)*TxBodyPartitionBlocks)
+
+			ddl := fmt.Sprintf(`CREATE TABLE %s (LIKE tx_body INCLUDING ALL)`, child)
+			if tc.attach {
+				ddl += fmt.Sprintf(`; ALTER TABLE tx_body ATTACH PARTITION %s FOR VALUES FROM (%d) TO (%d)`,
+					child, window*TxBodyPartitionBlocks, (window+1)*TxBodyPartitionBlocks)
+			}
 
 			peer, err := s.pool.Begin(ctx)
 			require.NoError(t, err)
@@ -225,13 +296,8 @@ func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 
 			go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
 
-			require.Eventually(t, func() bool {
-				var waiting int
-				_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-					WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = $1`, tc.waitEvent).Scan(&waiting)
-
-				return waiting > 0
-			}, 10*time.Second, 10*time.Millisecond, "the ensure must reach the CREATE and wait on the peer")
+			require.Eventually(t, func() bool { return waitingOn(s, ctx, tc.waitEvent) }, 10*time.Second, 10*time.Millisecond,
+				"the ensure must reach the CREATE and wait on the peer")
 
 			if tc.lockParent {
 				_, err = peer.Exec(ctx, ddl)
@@ -240,14 +306,58 @@ func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 
 			require.NoError(t, peer.Commit(ctx))
 
-			select {
-			case err := <-done:
-				require.NoError(t, err, "a partition the peer created and attached first is success")
-			case <-time.After(10 * time.Second):
-				t.Fatal("the ensure did not return after the peer committed")
+			err = awaitEnsure(t, done)
+
+			if !tc.attach {
+				require.Error(t, err, "a standalone table the peer left must not be adopted")
+
+				var isPartition bool
+				require.NoError(t, s.pool.QueryRow(ctx,
+					`SELECT relispartition FROM pg_class WHERE oid = to_regclass($1)`, child).Scan(&isPartition))
+				require.False(t, isPartition, "the peer's table must be left as it was")
+
+				return
 			}
 
+			require.NoError(t, err, "a partition the peer created and attached first is success")
 			requireAttached(t, s, ctx, "tx_body", child)
+		})
+	}
+}
+
+// TestIsConcurrentCreate: each SQLSTATE a CREATE can report when another session created the
+// name first sends the ensure to re-read the state; any other error does not. The errors are
+// raised by PostgreSQL, so the codes are the ones the server really sends.
+func TestIsConcurrentCreate(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	_, err := s.pool.Exec(ctx, `CREATE TYPE concurrent_create_probe AS ENUM ('x');
+		CREATE TABLE concurrent_create_table (k int PRIMARY KEY);
+		INSERT INTO concurrent_create_table VALUES (1)`)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+		code string
+		want bool
+	}{
+		// A table's row type colliding with a type that has no relation of its own: what an
+		// unlocked peer's committed table produces when its row type is seen before its relation.
+		{"duplicate object", `CREATE TABLE concurrent_create_probe (x int)`, usql.PgErrDuplicateObject, true},
+		{"duplicate table", `CREATE TABLE concurrent_create_table (k int)`, usql.PgErrDuplicateTable, true},
+		{"unique violation", `INSERT INTO concurrent_create_table VALUES (1)`, usql.PgErrUniqueViolation, true},
+		{"anything else", `SELECT 1/0`, "22012", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.pool.Exec(ctx, tc.sql)
+
+			var pgErr *pgconn.PgError
+			require.ErrorAs(t, err, &pgErr)
+			require.Equal(t, tc.code, pgErr.Code, "%v", err)
+			require.Equal(t, tc.want, isConcurrentCreate(err), "%v", err)
 		})
 	}
 }
