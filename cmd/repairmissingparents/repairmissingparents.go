@@ -180,6 +180,29 @@ type Repairer struct {
 	// localSpends maps each absent parent to the local unmined children that spend
 	// its outputs: parent -> vout -> children. A rebuild must agree with them.
 	localSpends map[chainhash.Hash]map[uint32][]chainhash.Hash
+	// settleWait bounds how long a create whose outcome is unknown is given to land
+	// before it is rolled back. It matches the store's own batcher wait, the longest
+	// the store can hold a queued write before committing it.
+	settleWait time.Duration
+	// settlePoll is the interval between existence checks while a create settles.
+	settlePoll time.Duration
+}
+
+const defaultSettlePoll = 500 * time.Millisecond
+
+// settleWaitFor mirrors the store's batcher wait: the batch policy's total timeout,
+// the overload retry budget and a grace period.
+func settleWaitFor(tSettings *settings.Settings) time.Duration {
+	d := util.GetAerospikeBatchPolicy(tSettings).TotalTimeout
+	if d <= 0 {
+		d = 2 * time.Minute
+	}
+
+	if tSettings.Aerospike.OverloadRetryMaxElapsed > 0 {
+		d += tSettings.Aerospike.OverloadRetryMaxElapsed
+	}
+
+	return d + 30*time.Second
 }
 
 // NewRepairer wires the dependencies. Run builds them from settings; tests inject mocks.
@@ -197,6 +220,8 @@ func NewRepairer(logger ulogger.Logger, tSettings *settings.Settings, store utxo
 		genesisHeight: tSettings.ChainCfgParams.GenesisActivationHeight,
 
 		preserveBlocks: tSettings.UtxoStore.ParentPreservationBlocks,
+		settleWait:     settleWaitFor(tSettings),
+		settlePoll:     defaultSettlePoll,
 	}
 }
 
@@ -657,6 +682,11 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 			return res
 		}
 
+		if utxo.IsCreateOutcomeUnknown(err) {
+			res.Outcome, res.Detail = OutcomeFailed, fmt.Sprintf("create: %v", err)
+			return r.rollbackUnknownCreate(ctx, res, len(p.tx.Outputs))
+		}
+
 		return fail(OutcomeFailed, "create: %v", err)
 	}
 
@@ -735,6 +765,64 @@ func (r *Repairer) rollback(ctx context.Context, res Result, outputs int) Result
 	}
 
 	res.Detail = joinDetail(res.Detail, "record rolled back")
+
+	return res
+}
+
+// settleCreate waits until the record for parent exists or settleWait has passed. A
+// create that returns an unknown outcome (a cancelled context, a batcher-wait
+// timeout) leaves its write queued in the store, which commits it later. It returns
+// whether the record was seen and the last lookup error, if the last lookup failed.
+func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.settleWait)
+	defer cancel()
+
+	ticker := time.NewTicker(r.settlePoll)
+	defer ticker.Stop()
+
+	for {
+		found, err := r.exists(ctx, parent)
+		if err == nil && found {
+			return true, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, err
+		case <-ticker.C:
+		}
+	}
+}
+
+// rollbackUnknownCreate rolls back a parent whose create returned with an unknown
+// outcome. The rollback waits for the queued write to land first, because a delete
+// that runs before the write finds nothing, and the record then appears afterwards
+// with every output unspent. It confirms the record is gone before reporting success.
+func (r *Repairer) rollbackUnknownCreate(ctx context.Context, res Result, outputs int) Result {
+	fmt.Fprintf(r.opts.Stdout, "create of %s has an unknown outcome; waiting up to %s for the write to settle\n", res.Parent.String(), r.settleWait)
+
+	landed, lookupErr := r.settleCreate(ctx, res.Parent)
+
+	res = r.rollback(ctx, res, outputs)
+	if strings.Contains(res.Detail, "ROLLBACK FAILED") {
+		return res
+	}
+
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+
+	found, err := r.exists(checkCtx, res.Parent)
+
+	switch {
+	case err != nil:
+		res.Detail = strings.Replace(res.Detail, "record rolled back", "rollback not confirmed", 1)
+		res.Detail = joinDetail(res.Detail, fmt.Sprintf("ROLLBACK UNCONFIRMED, could not check the record after the delete: %v; rerun with --txids to check", err))
+	case found:
+		res.Detail = strings.Replace(res.Detail, "record rolled back", "rollback incomplete", 1)
+		res.Detail = joinDetail(res.Detail, "ROLLBACK FAILED, record present after the delete; rerun with --txids to check")
+	case !landed && lookupErr != nil:
+		res.Detail = joinDetail(res.Detail, fmt.Sprintf("the create was not seen to land and lookups failed (%v); rerun with --txids to confirm no record is left", lookupErr))
+	}
 
 	return res
 }

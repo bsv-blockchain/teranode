@@ -1236,27 +1236,104 @@ func TestLocalChildCompetingSpenderIsRefused(t *testing.T) {
 	assertNoWrites(t, store)
 }
 
-// A create error other than ErrTxExists may still have landed the write, so the record
-// is rolled back, on a context that the caller's cancellation does not reach.
+// A cancelled create stays queued in the store and commits later. The rollback waits
+// until the record is seen, deletes it, and confirms it is gone. A delete that ran
+// before the write landed would find nothing and leave the record behind.
 func TestCreateErrorRollsBack(t *testing.T) {
 	f := newFixture(t)
 	parentHash := *f.parent.TxIDChainHash()
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	var events []string
+
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
 		Run(func(mock.Arguments) { cancel() }).
 		Return(nil, nil, context.Canceled).Once()
-	store.On("DeleteComplete", mock.MatchedBy(func(c context.Context) bool { return c.Err() == nil }), hashPtr(parentHash)).Return(nil).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+		Run(func(mock.Arguments) { events = append(events, "poll-absent") }).
+		Return(nil, errors.NewTxNotFoundError("not found")).Twice()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+		Run(func(mock.Arguments) { events = append(events, "landed") }).
+		Return(&meta.Data{}, nil).Once()
+	store.On("DeleteComplete", mock.MatchedBy(func(c context.Context) bool { return c.Err() == nil }), hashPtr(parentHash)).
+		Run(func(mock.Arguments) { events = append(events, "delete") }).
+		Return(nil).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+		Run(func(mock.Arguments) { events = append(events, "confirm-absent") }).
+		Return(nil, errors.NewTxNotFoundError("not found")).Once()
 
 	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+	r.settlePoll = time.Millisecond
 
 	report, err := r.Run(ctx)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeFailed, report.Results[0].Outcome)
 	require.Contains(t, report.Results[0].Detail, "create: ")
 	require.Contains(t, report.Results[0].Detail, "record rolled back")
+	require.Equal(t, []string{"poll-absent", "poll-absent", "landed", "delete", "confirm-absent"}, events)
+	store.AssertExpectations(t)
+}
+
+// A create that never lands inside the settle window is still rolled back, so that
+// pagination records it left are removed, and the report says so.
+func TestCreateOutcomeUnknownNeverLandsStillRollsBack(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	store := missingParentStore(f)
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
+		Return(nil, nil, context.DeadlineExceeded).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Return(nil).Once()
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+	r.settlePoll = time.Millisecond
+	r.settleWait = 20 * time.Millisecond
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeFailed, res.Outcome)
+	require.Contains(t, res.Detail, "record rolled back")
+	store.AssertCalled(t, "DeleteComplete", mock.Anything, hashPtr(parentHash))
+}
+
+// A record that is still present after the delete is reported as a failed rollback.
+func TestCreateOutcomeUnknownRecordSurvivesDelete(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	store := missingParentStore(f)
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
+		Return(nil, nil, context.DeadlineExceeded).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(&meta.Data{}, nil)
+	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Return(nil).Once()
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+	r.settlePoll = time.Millisecond
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeFailed, res.Outcome)
+	require.Contains(t, res.Detail, "ROLLBACK FAILED, record present after the delete")
+	require.NotContains(t, res.Detail, "record rolled back")
+}
+
+// A create error that leaves no queued write is rolled back at once, without waiting.
+func TestCreateKnownErrorRollsBackWithoutWaiting(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	store := missingParentStore(f)
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
+		Return(nil, nil, errors.NewStorageError("write refused")).Once()
+	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Return(nil).Once()
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+	r.settleWait = time.Hour
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeFailed, res.Outcome)
+	require.Contains(t, res.Detail, "record rolled back")
 	store.AssertExpectations(t)
 }
 
