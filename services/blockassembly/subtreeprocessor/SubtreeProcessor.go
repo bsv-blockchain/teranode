@@ -236,6 +236,10 @@ type SubtreeProcessor struct {
 	droppedTxs   map[chainhash.Hash]struct{}
 	droppedCount atomic.Int64
 
+	// strandedHeld is the held-back transactions a move-back dropped because their parent was not
+	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
+	strandedHeld []chainhash.Hash
+
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
 	// of them mined stays out. See recent_mined_sets.go.
@@ -6238,6 +6242,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		stp.reverseCascadedConflictingSet = nil
 	}()
 
+	stp.clearStrandedHeld()
+	defer stp.clearStrandedHeld()
+
 	var reversedBlocks []chainhash.Hash
 
 	for _, block := range moveBackBlocks {
@@ -6587,6 +6594,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// blockHeightRetention-unminedTxRetention window in which parents were pruned from
 	// under live children.
 	movedBackAssemblyHashes := movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
+
+	// A held-back transaction the move-back dropped is out of the tx map, but no less a moved-back
+	// transaction the winners may not mine: its record is still marked mined.
+	movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
 
 	movedBackBlockTxMap = nil // free up memory
 
@@ -7161,6 +7172,9 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	}
 	stp.droppedMu.Unlock()
 
+	// held is nil, and costs nothing below, unless a block transaction is already pending.
+	var held *heldChildren
+
 	if len(flatHashes) > 0 {
 		// At utxostore_laneMigration shadow the block's txs come back with the lane positions
 		// their records hold, so the subtrees rebuilt from them get complete lane bitmaps.
@@ -7180,9 +7194,22 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			}
 		}
 		for i, set := range wasSet {
-			if set {
-				allNodes = append(allNodes, flatNodes[i])
+			if !set {
+				// Already pending: it keeps its pending position, and a child of it waits there.
+				if held == nil {
+					held = newHeldChildren()
+				}
+
+				held.keep(flatHashes[i])
+
+				continue
 			}
+
+			if held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
+				continue
+			}
+
+			allNodes = append(allNodes, flatNodes[i])
 		}
 	}
 
@@ -7197,6 +7224,10 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
 				continue
 			}
+			if held != nil {
+				allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
+				continue
+			}
 			allNodes = append(allNodes, node)
 		}
 	}
@@ -7205,8 +7236,15 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
 				continue
 			}
+			if held != nil {
+				allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
+				continue
+			}
 			allNodes = append(allNodes, node)
 		}
+	}
+	if held != nil {
+		stp.dropStrandedHeld(block, held.stranded())
 	}
 
 	// Step 5: Determine subtree size

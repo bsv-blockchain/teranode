@@ -315,6 +315,35 @@ Options:
 - `--vout` - Output index in the parent (default: 0)
 - `--spender` - Transaction id the output names as its spender (required)
 
+#### Clear Stuck Flags
+
+Clear the `locked` and `creating` flags left on the UTXO records of a transaction that is already mined on the main chain:
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli clear-stuck-flags --tx <txid> [--check-only]
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli clear-stuck-flags --block <block hash> [--check-only]
+```
+
+The two flags are normally cleared by the path that set them: the unlock after block assembly takes a transaction, and the last step of a multi-record create. When that step fails (a full disk, a process killed at the wrong moment), the flag stays. A record left `creating` refuses every spend of its outputs with `TX_CREATING` (error 41), block validation's included. A record left `locked` refuses this node's own mempool and legacy-relay spends with `TX_LOCKED` (error 37). Before this command, the next block that mined the transaction again was the only repair.
+
+For each transaction the command clears both flags on every record that has one, pages first and the master last, only when the transaction is mined on the main chain, no process holds its creation lock and, on SQL, no conflict resolution owns the lock. It judges "mined on the main chain" by the `utxostore_laneMigration` step: from the record's mined block list at `off` and `shadow`, from the lane rows at `rows` and `lanes`, which this build refuses at start, for the node and for this command alike. At `rows` and `lanes` the command's lane index loads the last 288 blocks and no older history, so a transaction mined before them is refused `not_mined`. On Aerospike each record's write expects the generation the check read, the master's write expects the block list and lane position it judged, and each page write follows a read of the master that checks them, and on SQL and utxoset the check and the clear run in one database transaction. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from its locked read to its write, so a lock written then (a coinbase move-back, conflict resolution) lands after the clear. On Aerospike a flagged record's write fails when its generation differs from the check's read, and the clear reads and judges the transaction again, so a new lock on it is cleared if the transaction is still judged mined. An Aerospike transaction of one record, deleted and created again locked with the same block list and lane position, looks unchanged to the write, because its generation starts again and its bins match. It can run beside a running node. On SQLite the check of a locked transaction holds the database's write lock while it asks the blockchain service about the transaction's blocks, for at most 4 s: a node write waits for it, within SQLite's 5 s busy timeout, and a check that takes longer fails.
+
+It warns, without refusing the clear, about a page record the master counts that does not exist, and about an externally stored transaction whose raw data is missing from the blob store. It never finishes a create: a missing page stays missing, and a spend of its outputs fails as not found. Clearing `creating` on the master also removes the mark subtree validation reads as an unfinished create, so a retried create no longer rebuilds the page. For a create killed partway after it wrote its block onto the master, a retry repairs the page today, and nothing does after the clear. On the SQL store the clear is the store's own unlock, which also recomputes the row's delete-at height.
+
+The node runs the same check on its own when a spend is refused for a parent's flag: the validator (mempool, legacy relay and the transactions subtree validation sends it) once its `TX_LOCKED` and `TX_CREATING` retries (`validator_txlocked_maxRetries`) are spent, or at once when other failed inputs hide the refusal from the error it returns, and block validation's quick path on a `TX_CREATING` refusal. What it does follows `utxostore_laneMigration`: at `off` nothing; at `shadow` and `rows` a check that clears nothing and counts `would_clear` in `teranode_utxo_stuck_flags_total` for a flag the clear would take off; at `lanes` a clear, then the spend once more. The check runs only on a store that can clear flags (Aerospike, SQL and utxoset), has a 10 second deadline (the spend stops waiting at it; a PostgreSQL call stops there too, while an Aerospike call, or a SQLite one waiting on another connection's lock, runs on until it ends), and in the validator checks a given parent at most once every 30 seconds, except that at `lanes` a transaction from a block is checked every time; a check skipped for that counts as `outcome="skipped"`. Until `lanes`, the command stays the repair.
+
+Each transaction prints one line: `CLEARED`, `WOULD` (with `--check-only`), `REFUSED` with its reason, or `ERROR`, and a transaction with no flag prints nothing. A `WARNING` line comes first when the check reports a warning, even for a transaction with no flag. A summary line follows. The reasons are `not_mined`, `creation_lock_held` (try again once the lock's TTL, at most 300 s, has passed; with `aerospike_useDefaultPolicies` on, the lock has no TTL and does not expire), `conflict_lock_held` (on SQL, conflict resolution has locked the transaction), `not_found`, `no_position` and `not_ready` (at `rows` and `lanes`), and `changed` (a record kept changing between the check and the clear). Exit code 1 when any transaction was refused, not found or failed.
+
+The printed lines are the command's record. Its process also counts each flag in `teranode_utxo_stuck_flags_total` and each warning in `teranode_utxo_stuck_flag_warnings_total`, but exits before anything scrapes them.
+
+Options:
+
+- `--tx` - Transaction id to check and clear
+- `--block` - Block hash: check and clear the coinbase and every transaction of the block's subtrees, a batch of a subtree at a time; a subtree that cannot be read stops the run after the ones before it, and a block whose coinbase and subtrees do not add up to its transaction count fails after checking them
+- `--check-only` - Report what would be cleared and clear nothing (default: false)
+
+Give exactly one of `--tx` and `--block`.
+
 ### Benchmarking Tools
 
 Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.

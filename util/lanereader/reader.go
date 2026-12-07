@@ -234,6 +234,27 @@ func (r *Reader) MainView() *lane.ChainView {
 	return nil
 }
 
+// MinedOnMainChain answers whether lane position pos is mined on the main chain, from a row or a floor
+// of the newest snapshot. When it is not, reason names why: "not_ready" while the index has no tip
+// (and on a nil Reader), "no_position" for an invalid position, "not_mined" otherwise. The stuck-flag
+// check judges by it at rows and lanes (utxo.RowJudge).
+func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
+	v := r.MainView()
+	if v == nil {
+		return false, "not_ready"
+	}
+
+	if !lane.Valid(pos) {
+		return false, "no_position"
+	}
+
+	if !v.Lookup(pos).Mined {
+		return false, "not_mined"
+	}
+
+	return true, ""
+}
+
 // follow builds the index, then keeps its tip on the main chain's until ctx ends.
 func (r *Reader) follow(ctx context.Context) {
 	var tip chainhash.Hash
