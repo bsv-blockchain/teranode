@@ -42,6 +42,16 @@ one (pages first, the master last), or names what blocked the clear:
                       be running; try again once the lock's TTL (at most 300 s) has passed. With
                       aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
   conflict_lock_held  on SQL, conflict resolution has locked the transaction
+  create_first        on Aerospike, the record is creating with an attempt token, or rolling back.
+                      Its inputs may be unspent, and its creating flag is what keeps its outputs
+                      from being spent beside them, so this command is not the repair for it. The
+                      mined write's pre-flight and the pruner's creating sweep are, and both need
+                      the chain to advance: the pre-flight runs on a mined write, and the sweep is
+                      notified per block and refuses a height it has already processed. A
+                      transaction whose block keeps failing to connect therefore stalls the tip and
+                      neither runs. A retry of the transaction in block context settles the attempt
+                      without the chain advancing, so that is the route left when a node cannot get
+                      past a transaction
   not_found           the store has no record of the transaction
   no_position, not_ready
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
@@ -55,6 +65,10 @@ loads the last 288 blocks and no older history, so a transaction mined before th
 not_mined. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
 its locked read to its write. On Aerospike each flagged record's write expects the generation the
 check read; a write that finds another fails, and the clear reads and judges the transaction again.
+
+A creating record with no attempt token was not written by a create-first attempt, so no healer of
+one reaches it, and this command does clear it. The create_first refusal above is about the tokened
+record of an attempt that has not ended.
 
 It also warns, without refusing the clear, about a page record the master counts that does not exist
 and about an externally stored transaction whose raw data is missing from the blob store. It never

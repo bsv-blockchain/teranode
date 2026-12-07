@@ -506,6 +506,20 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
 
 The healers (setMined pre-flight and pruner sweep) are not gated on the flag.
 
+`teranode-cli clear-stuck-flags` refuses a record of this shape, with the `create_first` reason,
+rather than clearing its `creating` bin: clearing it would make the outputs spendable while the
+attempt's inputs may be unspent, which is the double spend the gate exists to prevent. A creating
+record with **no** `attempt` token is still cleared, because no create-first healer reaches such a
+record and this command is its repair.
+
+That leaves the two healers above as the repair for a tokened record, and both need the chain to
+advance: the pre-flight runs on a mined write, and the sweep is notified per block and `shouldPrune`
+refuses a height it has already processed (`services/pruner/worker.go`). A transaction whose block
+keeps failing to connect therefore stalls the tip and neither healer runs. The route left is a retry
+of the transaction in block context, which settles the attempt in the validator's own call
+(`utxo.SettleTentativeInTheWay`, `services/validator/Validator.go`) under the block's ignore flags,
+and so needs no chain advance.
+
 ### Spend lease
 
 A hold carries no transaction, so nothing can reverse a spend that lands after the rollback has
