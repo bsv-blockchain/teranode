@@ -313,3 +313,24 @@ func TestFinishProcessedBlock_LocalCorruptBlobIsNotRequeued(t *testing.T) {
 	server.finishProcessedBlock(0, processBlockFound{hash: network}, errors.NewNetworkError("connection reset"))
 	require.True(t, server.blockPriorityQueue.Contains(*network), "control: a network failure is requeued")
 }
+
+func TestFinishProcessedBlock_TransientIncompleteIsRetriedWithinBudget(t *testing.T) {
+	initPrometheusMetrics()
+
+	server := newRetryTestServer(t, 1)
+	server.forkManager = NewForkManager(ulogger.TestLogger{}, server.settings)
+	server.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
+	err := errors.NewServiceError("failed block validation BlockFound", errors.NewBlockIncompleteTransientError("block assembly may have removed the parent"))
+	require.True(t, errors.IsTransientBlockIncomplete(err), "precondition: the worker receives the wrapped transient result")
+
+	retried := &chainhash.Hash{0xc3}
+	server.finishProcessedBlock(0, processBlockFound{hash: retried, baseURL: "http://peer", priority: PriorityNearFork}, err)
+	require.True(t, server.blockPriorityQueue.Contains(*retried), "the worker must retain the block for a delayed retry")
+	item := server.blockPriorityQueue.hashIndex[*retried]
+	require.WithinDuration(t, item.lastRetryTime.Add(blockFetchRetryDelay), item.notBefore, time.Second)
+
+	exhausted := &chainhash.Hash{0xc4}
+	server.blockRetryAttempts.Set(*exhausted, 1, ttlcache.DefaultTTL)
+	server.finishProcessedBlock(0, processBlockFound{hash: exhausted, baseURL: "http://peer"}, err)
+	require.False(t, server.blockPriorityQueue.Contains(*exhausted), "the worker must stop after MaxRetries")
+}
