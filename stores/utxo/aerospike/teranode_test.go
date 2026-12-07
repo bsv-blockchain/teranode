@@ -2,7 +2,9 @@ package aerospike
 
 import (
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -427,6 +429,129 @@ func TestParseLuaMapResponse_Conflicting(t *testing.T) {
 func TestLuaDigest(t *testing.T) {
 	require.Equal(t, "da39a3ee5e6b4b0d3255bfef95601890afd80709", luaDigest(nil))
 	require.Equal(t, "a9993e364706816aba3e25717850c26c9cd0d89d", luaDigest([]byte("abc")))
+}
+
+// A UDF counts as registered only when every node holds the embedded body, so one stale node
+// must force a re-register and hold the post-register wait until it catches up.
+func TestUDFOnEveryNode(t *testing.T) {
+	want := []byte("fresh")
+	readErr := errors.NewProcessingError("read failed")
+
+	tests := []struct {
+		name      string
+		bodies    map[string][]byte
+		nodes     []string
+		wantMatch bool
+		wantBody  []byte
+		wantErr   bool
+	}{
+		{name: "all nodes fresh", nodes: []string{"a", "b"}, bodies: map[string][]byte{"a": want, "b": want}, wantMatch: true},
+		{name: "one node stale", nodes: []string{"a", "b"}, bodies: map[string][]byte{"a": want, "b": []byte("stale")}, wantBody: []byte("stale")},
+		{name: "read error", nodes: []string{"a", "b"}, bodies: map[string][]byte{"a": want}, wantErr: true},
+		{name: "no nodes", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			read := func(node string) ([]byte, error) {
+				body, ok := tt.bodies[node]
+				if !ok {
+					return nil, readErr
+				}
+
+				return body, nil
+			}
+
+			match, body, err := udfOnEveryNode(tt.nodes, want, read)
+			require.Equal(t, tt.wantMatch, match)
+			require.Equal(t, tt.wantBody, body)
+			require.Equal(t, tt.wantErr, err != nil)
+		})
+	}
+
+	t.Run("wait returns once the stale node catches up", func(t *testing.T) {
+		reads := 0
+		read := func(node string) ([]byte, error) {
+			reads++
+			if node == "b" && reads < 6 {
+				return []byte("stale"), nil
+			}
+
+			return want, nil
+		}
+
+		nodes := func() []string { return []string{"a", "b"} }
+		require.NoError(t, waitForUDFOnEveryNode(nodes, want, read, time.Second, time.Millisecond))
+		require.GreaterOrEqual(t, reads, 6)
+	})
+
+	t.Run("wait fails when a node never catches up", func(t *testing.T) {
+		read := func(node string) ([]byte, error) {
+			if node == "b" {
+				return []byte("stale"), nil
+			}
+
+			return want, nil
+		}
+
+		nodes := func() []string { return []string{"a", "b"} }
+		require.Error(t, waitForUDFOnEveryNode(nodes, want, read, 20*time.Millisecond, time.Millisecond))
+	})
+}
+
+// Registration must catch a stale body on any node, not only the first, and must not return
+// until the registered body has reached every node.
+func TestEnsureUDFBody(t *testing.T) {
+	fresh, stale := []byte("fresh"), []byte("stale")
+
+	tests := []struct {
+		name          string
+		listed        bool
+		before        []byte // second node's body before registering; nil reads as an error
+		after         []byte // second node's body once registered
+		wantRegisters int
+		wantErr       bool
+	}{
+		{name: "every node fresh", listed: true, before: fresh, after: fresh, wantRegisters: 0},
+		{name: "second node stale", listed: true, before: stale, after: fresh, wantRegisters: 1},
+		{name: "not listed", listed: false, before: stale, after: fresh, wantRegisters: 1},
+		{name: "second node read fails", listed: true, before: nil, after: fresh, wantRegisters: 1},
+		{name: "second node never catches up", listed: true, before: stale, after: stale, wantRegisters: 1, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			second := tt.before
+			registers := 0
+
+			cluster := udfCluster[string]{
+				nodes: func() []string { return []string{"first", "second"} },
+				read: func(node string) ([]byte, error) {
+					if node == "second" {
+						if second == nil {
+							return nil, errors.NewProcessingError("read failed")
+						}
+
+						return second, nil
+					}
+
+					return fresh, nil
+				},
+				register: func() error {
+					registers++
+					second = tt.after
+
+					return nil
+				},
+				timeout: 20 * time.Millisecond,
+				poll:    time.Millisecond,
+			}
+
+			err := ensureUDFBody(ulogger.TestLogger{}, tt.listed, "", "pkg", fresh, cluster)
+			require.Equal(t, tt.wantErr, err != nil, "err: %v", err)
+			require.Equal(t, tt.wantRegisters, registers)
+		})
+	}
 }
 
 func TestRegisterLuaIfNecessary_ReregistersChangedContent(t *testing.T) {
