@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
@@ -333,6 +334,30 @@ func TestComputeFloorsRefusesHeadersOfAnotherChain(t *testing.T) {
 
 	_, _, err = FloorAnchor(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash, 2)
 	require.ErrorContains(t, err, "do not form a chain")
+
+	_, _, err = FloorAnchor(ctx, splicedHeaders{c.store, tip.hash, other.hash}, tip.hash, 2)
+	require.ErrorContains(t, err, "do not form a chain")
+}
+
+// splicedHeaders answers a header read from one hash with that block's header followed by
+// another chain's older headers.
+type splicedHeaders struct {
+	FloorSource
+	from, other chainhash.Hash
+}
+
+func (s splicedHeaders) GetBlockHeaders(ctx context.Context, h *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	headers, metas, err := s.FloorSource.GetBlockHeaders(ctx, h, n)
+	if err != nil || *h != s.from {
+		return headers, metas, err
+	}
+
+	others, otherMetas, err := s.FloorSource.GetBlockHeaders(ctx, &s.other, n)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return append(headers[:1], others[1:]...), append(metas[:1], otherMetas[1:]...), nil
 }
 
 // countingRowReads records which blocks' rows were read.
@@ -374,4 +399,55 @@ func TestComputeFloorsWalksDownOnlyToAForkRowsHeight(t *testing.T) {
 		require.True(t, src.read[b2.id])
 		require.False(t, src.read[b1.id])
 	})
+}
+
+// inFlightRows records the most row reads running at once.
+type inFlightRows struct {
+	FloorSource
+	mu       sync.Mutex
+	now, max int
+}
+
+func (s *inFlightRows) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
+	s.mu.Lock()
+	s.now++
+	s.max = max(s.max, s.now)
+	s.mu.Unlock()
+
+	time.Sleep(20 * time.Millisecond)
+
+	s.mu.Lock()
+	s.now--
+	s.mu.Unlock()
+
+	return s.FloorSource.LaneMapRows(ctx, id)
+}
+
+// Blocks whose estimated rows reach the read budget are read one at a time; small ones together.
+func TestComputeFloorsReadsBlocksOverTheBudgetAlone(t *testing.T) {
+	c := newChain(t, newStore(t, "sqlite"))
+	ctx := context.Background()
+
+	small := c.minedLine(nil, 6)
+
+	src := &inFlightRows{FloorSource: c.store}
+	_, err := ComputeFloors(ctx, src, small.hash)
+	require.NoError(t, err)
+	require.Greater(t, src.max, 1)
+
+	big := small
+	for range 6 {
+		big = c.addBlock(big, floorReadBudget/64)
+		require.NoError(t, c.store.SetBlockMinedSet(ctx, &big.hash, nil))
+	}
+
+	require.Equal(t, int64(floorReadBudget), rowBytesEstimate(floorReadBudget/64))
+
+	// A floor anchored at the last small block keeps the walk to the big blocks.
+	require.NoError(t, c.store.InsertLaneFloors(ctx, small.id, []lane.Floor{{Lane: 7, Position: 1}}))
+
+	src = &inFlightRows{FloorSource: c.store}
+	_, err = ComputeFloors(ctx, src, big.hash)
+	require.NoError(t, err)
+	require.Equal(t, 1, src.max)
 }
