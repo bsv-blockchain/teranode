@@ -247,7 +247,7 @@ func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
 }
 
 // A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
-// outpoints, each asked once, so a fan-out parent's outpoints share as few calls as they can.
+// outpoints, each asked once, with each parent's outpoints grouped.
 func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()

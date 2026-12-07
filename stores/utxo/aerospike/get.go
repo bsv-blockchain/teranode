@@ -2459,8 +2459,8 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 // resident. For a fan-out the per-script read was already exact, so there the
 // sized decode allocates more than it did, transiently.
 // A caller that drops some scripts and keeps a large one must copy the large one
-// out, or it keeps the dropped bytes alive; decodedExternalOutputs copies every
-// kept script out.
+// out, or it keeps the dropped bytes alive; decodedExternalOutputs copies a kept
+// script that sits in the decode's arena and keeps a large one the decode owns.
 func decodeOwnTxBlob(tx *bt.Tx, r io.Reader, blobLen int, blobLenKnown bool) error {
 	if ownBlobArenaLen(blobLen, blobLenKnown) == 0 {
 		_, err := tx.ReadFrom(r)
