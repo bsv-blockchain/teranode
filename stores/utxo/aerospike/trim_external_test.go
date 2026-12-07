@@ -218,9 +218,25 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 
 	metadata := &meta.Data{}
 	require.NoError(t, store.GetMeta(ctx, hash, metadata))
+
+	inpointsOnly, err := store.Get(ctx, hash, fields.TxInpoints)
+	require.NoError(t, err)
+
+	bins := rawBins(t, store, hash)
+	if len(tx.Inputs) > store.trimInputLimit() {
+		require.True(t, bodyNotRetained(bins), "past the reference limit: no inputs bin, and the marker")
+		require.Empty(t, metadata.TxInpoints.GetParentTxHashes(), "past the reference limit the parents are not kept")
+		require.Empty(t, inpointsOnly.TxInpoints.GetParentTxHashes())
+
+		return
+	}
+
+	require.Nil(t, bins[binBodySkipped], "within the reference limit there is no marker")
+
 	wantInpoints, err := subtree.NewTxInpointsFromTx(tx)
 	require.NoError(t, err)
 	require.Equal(t, wantInpoints.GetTxInpoints(), metadata.TxInpoints.GetTxInpoints(), "trimmed metadata keeps the parents needed by DAH grace")
+	require.Equal(t, wantInpoints.GetTxInpoints(), inpointsOnly.TxInpoints.GetTxInpoints())
 }
 
 func createMined(t *testing.T, store *Store, outputs []trimOutput, height uint32) *bt.Tx {
@@ -241,32 +257,71 @@ var trimGuardCases = []struct {
 	name    string
 	adjust  []func(*settings.Settings)
 	bound   uint64
-	inputs  int
 	outcome TrimExternalOutcome
 }{
 	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) {
 		s.BlockValidation.CatchupCheckpointHash = "00"
 		s.BlockValidation.CatchupCheckpointHeight = 5
-	}}, 0, 0, TrimExternalOverridden},
-	{"a kept output index at the reader bound", nil, 1, 0, TrimExternalBeyondReadBound},
-	{"more inputs than the record keeps references for", nil, 0, -1, TrimExternalTooManyInputs},
+	}}, 0, TrimExternalOverridden},
+	{"a kept output index at the reader bound", nil, 1, TrimExternalBeyondReadBound},
 }
 
 func TestTrimExternalAtCreate(t *testing.T) {
 	t.Parallel()
 
+	// Limit 1: the transaction's one input is exactly at the limit and keeps its reference.
+	// Limit 0: past it, the record gets the marker instead.
 	for _, layout := range trimLayouts {
-		t.Run("trims: "+layout.name, func(t *testing.T) {
+		for _, limit := range []int{1, -1} {
+			t.Run(fmt.Sprintf("trims: %s, input limit %d", layout.name, max(limit, 0)), func(t *testing.T) {
+				store := newTrimTestStore(t, true)
+				store.trimInputLimitForTest = limit
+				if layout.pageOf > 0 {
+					store.utxoBatchSize = layout.pageOf
+				}
+
+				tx := createMined(t, store, layout.outputs, layout.height)
+
+				requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
+				requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+			})
+		}
+	}
+
+	// The real limit: 1,024 inputs keep their references, 1,025 get the marker.
+	for _, inputs := range []int{maxTrimmedInputReferences, maxTrimmedInputReferences + 1} {
+		t.Run(fmt.Sprintf("trims: %d inputs", inputs), func(t *testing.T) {
 			store := newTrimTestStore(t, true)
-			store.trimInputLimitForTest = 1 // the transaction's one input is exactly at the limit
-			if layout.pageOf > 0 {
-				store.utxoBatchSize = layout.pageOf
+			tx := largeTx(t, []trimOutput{dataOutput, payOutput})
+
+			for i := 1; i < inputs; i++ {
+				require.NoError(t, tx.From(fmt.Sprintf("%064x", i), 0, "76a914000000000000000000000000000000000000000088ac", 100000))
 			}
 
-			tx := createMined(t, store, layout.outputs, layout.height)
+			_, err := store.Create(context.Background(), tx, 500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 500}), utxo.WithCheckpointProven())
+			require.NoError(t, err)
 
 			requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
-			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+			requireTrimmedShape(t, store, tx, 500, []int{1})
+		})
+	}
+
+	// Past the reference limit the checkpoint bound is unchanged: at the checkpoint the record
+	// gets the marker, one block above it keeps .tx.
+	for _, height := range []uint32{trimTestCheckpoint, trimTestCheckpoint + 1} {
+		t.Run(fmt.Sprintf("input limit 0, mined at %d", height), func(t *testing.T) {
+			store := newTrimTestStore(t, true)
+			store.trimInputLimitForTest = -1
+			tx := createMined(t, store, []trimOutput{payOutput, dataOutput}, height)
+
+			trimmed := height <= trimTestCheckpoint
+			requireExternalFiles(t, store, tx.TxIDChainHash(), !trimmed, trimmed)
+
+			if trimmed {
+				requireTrimmedShape(t, store, tx, height, []int{0})
+			} else {
+				require.Nil(t, rawBins(t, store, tx.TxIDChainHash())[binBodySkipped])
+			}
 		})
 	}
 
@@ -336,7 +391,6 @@ func TestTrimExternalAtCreate(t *testing.T) {
 		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
 			store := newTrimTestStore(t, true, tc.adjust...)
 			store.trimOutputBoundForTest = tc.bound
-			store.trimInputLimitForTest = tc.inputs
 			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
 
 			requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
@@ -420,38 +474,66 @@ func TestTrimExternalTx(t *testing.T) {
 	ctx := context.Background()
 
 	for _, layout := range trimLayouts {
-		t.Run("converts: "+layout.name, func(t *testing.T) {
+		for _, limit := range []int{1, -1} {
+			t.Run(fmt.Sprintf("converts: %s, input limit %d", layout.name, max(limit, 0)), func(t *testing.T) {
+				store := newTrimTestStore(t, false)
+				store.trimInputLimitForTest = limit
+				if layout.pageOf > 0 {
+					store.utxoBatchSize = layout.pageOf
+				}
+
+				tx := createMined(t, store, layout.outputs, layout.height)
+				hash := tx.TxIDChainHash()
+				requireExternalFiles(t, store, hash, true, false)
+
+				outcome, err := store.TrimExternalTx(ctx, hash, trimTestCheckpoints, true)
+				require.NoError(t, err)
+				require.Equal(t, TrimExternalWouldTrim, outcome)
+				requireExternalFiles(t, store, hash, true, false)
+
+				writes := &optionsRecordingStore{Store: store.externalStore}
+				store.externalStore = writes
+
+				outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
+				require.NoError(t, err)
+				require.Equal(t, TrimExternalTrimmed, outcome)
+				requireExternalFiles(t, store, hash, false, true)
+				requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+				require.Len(t, writes.sets, 1)
+				require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
+				require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
+				require.Zero(t, writes.sets[0].DAH, ".outputs lives as long as the record")
+
+				outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
+				require.NoError(t, err)
+				require.Equal(t, TrimExternalAlreadyTrimmed, outcome)
+			})
+		}
+	}
+
+	// Past the reference limit the checkpoint bound is unchanged: at the checkpoint the converter
+	// writes the marker, one block above it keeps .tx.
+	for _, height := range []uint32{trimTestCheckpoint, trimTestCheckpoint + 1} {
+		t.Run(fmt.Sprintf("input limit 0, mined at %d", height), func(t *testing.T) {
 			store := newTrimTestStore(t, false)
-			store.trimInputLimitForTest = 1 // the transaction's one input is exactly at the limit
-			if layout.pageOf > 0 {
-				store.utxoBatchSize = layout.pageOf
+			store.trimInputLimitForTest = -1
+			tx := createMined(t, store, []trimOutput{payOutput, dataOutput}, height)
+			hash := tx.TxIDChainHash()
+
+			outcome, err := store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
+			require.NoError(t, err)
+
+			if height > trimTestCheckpoint {
+				require.Equal(t, TrimExternalAboveCheckpoint, outcome)
+				requireExternalFiles(t, store, hash, true, false)
+				require.Nil(t, rawBins(t, store, hash)[binBodySkipped])
+
+				return
 			}
 
-			tx := createMined(t, store, layout.outputs, layout.height)
-			hash := tx.TxIDChainHash()
-			requireExternalFiles(t, store, hash, true, false)
-
-			outcome, err := store.TrimExternalTx(ctx, hash, trimTestCheckpoints, true)
-			require.NoError(t, err)
-			require.Equal(t, TrimExternalWouldTrim, outcome)
-			requireExternalFiles(t, store, hash, true, false)
-
-			writes := &optionsRecordingStore{Store: store.externalStore}
-			store.externalStore = writes
-
-			outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
-			require.NoError(t, err)
 			require.Equal(t, TrimExternalTrimmed, outcome)
 			requireExternalFiles(t, store, hash, false, true)
-			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
-			require.Len(t, writes.sets, 1)
-			require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
-			require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
-			require.Zero(t, writes.sets[0].DAH, ".outputs lives as long as the record")
-
-			outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
-			require.NoError(t, err)
-			require.Equal(t, TrimExternalAlreadyTrimmed, outcome)
+			requireTrimmedShape(t, store, tx, height, []int{0})
 		})
 	}
 
@@ -459,7 +541,6 @@ func TestTrimExternalTx(t *testing.T) {
 		t.Run("keeps .tx: "+tc.name, func(t *testing.T) {
 			store := newTrimTestStore(t, false, tc.adjust...)
 			store.trimOutputBoundForTest = tc.bound
-			store.trimInputLimitForTest = tc.inputs
 			tx := createMined(t, store, []trimOutput{dataOutput, payOutput}, 500)
 			hash := tx.TxIDChainHash()
 
@@ -710,6 +791,12 @@ func TestTrimExternalRecordChecks(t *testing.T) {
 		require.False(t, sameInputReferences([]interface{}{[]byte{1, 2}}, want), "one missing")
 		require.False(t, sameInputReferences([]interface{}{[]byte{1, 2}, []byte{4}}, want), "one changed")
 		require.False(t, sameInputReferences(nil, want), "no bin")
+
+		require.True(t, sameTrimmedBin(true, true), "the marker")
+		require.False(t, sameTrimmedBin(nil, true), "no marker")
+		require.False(t, sameTrimmedBin(false, true), "the marker unset")
+		require.True(t, sameTrimmedBin([]interface{}{[]byte{1, 2}, []byte{3}}, want), "references")
+		require.False(t, sameTrimmedBin(true, want), "the marker where references were written")
 	})
 
 	t.Run("utxo slots", func(t *testing.T) {

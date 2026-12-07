@@ -256,6 +256,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.IsCoinbase.String(),
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 	default:
 		// Non-pruner mode: always apply unmined filter (index-based query)
@@ -669,9 +670,10 @@ func (it *unminedTxIterator) processPrunerRecord(ctx context.Context, bins map[s
 
 	txInpoints, err := it.processTransactionInpoints(ctx, &transactionData{hash: hash, unminedSince: unminedSince}, bins)
 	if err != nil {
-		if external, _ := bins[fields.External.String()].(bool); !external && bodyNotRetained(bins) {
-			// Stored without its body below the checkpoint (utxostore_skipTxBodyBelowCheckpoint)
-			// and since un-mined: its parents are unknown, so they cannot be preserved.
+		if bodyNotRetained(bins) {
+			// Stored without its inputs below the checkpoint (utxostore_skipTxBodyBelowCheckpoint,
+			// or trimmed with more inputs than it keeps references for) and since un-mined: its
+			// parents are unknown, so they cannot be preserved.
 			it.store.logger.Warnf("[unminedTxIterator][%s] unmined transaction stored without its inputs: its parents cannot be preserved", hash.String())
 		}
 
@@ -857,6 +859,11 @@ func (it *unminedTxIterator) processTransactionInpoints(ctx context.Context, txD
 	// A record trimmed below the checkpoint keeps its parents in the inputs bin; .outputs has none.
 	if bins[fields.Inputs.String()] != nil {
 		return trimmedTxInpoints(bins)
+	}
+
+	// Trimmed with more inputs than it keeps references for: its parents are not recorded anywhere.
+	if bodyNotRetained(bins) {
+		return subtree.TxInpoints{}, errors.NewProcessingError("[unminedTxIterator][%s] the record holds no inputs, so its parents cannot be resolved", txData.hash.String())
 	}
 
 	return it.processExternalTransactionInpoints(ctx, &txData.hash)

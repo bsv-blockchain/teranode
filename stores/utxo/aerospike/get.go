@@ -882,8 +882,10 @@ NEXT_BATCH_RECORD:
 
 		// A record created below the checkpoint with utxostore_skipTxBodyBelowCheckpoint on holds no
 		// inputs and carries the marker. It answers like a utxoset record without a body: Tx nil and
-		// no inpoints, no error. A missing inputs bin without the marker reads as before: an inpoints
-		// read fails, and fields.Tx answers a transaction with no inputs.
+		// no inpoints, no error. An external record trimmed with more inputs than it keeps references
+		// for carries the marker too: no inpoints, and fields.Tx answers the outputs-only transaction.
+		// A missing inputs bin without the marker reads as before: an inpoints read fails, and
+		// fields.Tx answers a transaction with no inputs.
 		bodyless := bodyNotRetained(bins)
 
 		if ok && external {

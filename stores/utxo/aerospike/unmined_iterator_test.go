@@ -264,6 +264,17 @@ func Test_processTransactionInpoints(t *testing.T) {
 		require.Equal(t, []chainhash.Hash{parent}, txInpoints.GetParentTxHashes())
 		require.Equal(t, uint32(2), txInpoints.GetTxInpoints()[0].Index)
 	})
+
+	// Trimmed with more inputs than it keeps references for: no parents anywhere, so no file is read.
+	t.Run("TrimmedExternalTransactionWithoutReferences", func(t *testing.T) {
+		bins := map[string]interface{}{
+			fields.External.String(): true,
+			binBodySkipped:           true,
+		}
+
+		_, err := it.processTransactionInpoints(ctx, txData, bins)
+		require.ErrorContains(t, err, "the record holds no inputs")
+	})
 }
 
 // Test_GetUnminedTxIterator tests the GetUnminedTxIterator method

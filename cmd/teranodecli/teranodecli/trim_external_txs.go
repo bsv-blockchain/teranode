@@ -41,10 +41,11 @@ For each file the command reads the transaction's record and skips it unless the
 external, mined only on blocks at or below the checkpoint, not conflicting and not mid-create. It
 re-hashes the .tx file against its txid and checks every kept output against the utxo hash the
 record holds for it. Only then does it write the .outputs file, syncing it and its directory to
-disk whatever the store's fsyncMode, read it back, add the parent of each input to the record and
+disk whatever the store's fsyncMode, read it back, add the parent of each input to the record (for
+a transaction with more than 1,024 inputs, a marker that its inputs are not kept instead) and
 delete the .tx file. A file that fails a check is left as it is and counted as an error. A file
 whose .outputs file would not be smaller than the transaction is left as it is and counted as
-no-saving, and one whose transaction has more than 1,024 inputs as too-many-inputs.
+no-saving.
 
 Afterwards a request for the full transaction gets the kept outputs with no inputs, as for a
 record seeded from a UTXO snapshot. Files are taken largest first, so a full disk gains space quickly.

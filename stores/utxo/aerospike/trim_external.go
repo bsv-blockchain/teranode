@@ -51,7 +51,7 @@ func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 // hash, judged at the same height, so the outputs file and the record agree slot for slot. A
 // transaction whose .outputs file would not be smaller than the transaction keeps .tx.
 func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileType) {
-	if !s.trimsExternalAtCreate(bItem) || len(bItem.tx.Inputs) > s.trimInputLimit() {
+	if !s.trimsExternalAtCreate(bItem) {
 		return bItem.tx.ExtendedBytes(), fileformat.FileTypeTx
 	}
 
@@ -90,17 +90,27 @@ func externalFileOverwrite(fileType fileformat.FileType) []options.FileOption {
 }
 
 // Keep the reference bin small enough to fit alongside the master record's other bins.
-// Transactions with more inputs retain their full .tx file.
+// A trimmed transaction with more inputs keeps no references: its record gets binBodySkipped.
 const maxTrimmedInputReferences = 1024
 
-// trimInputLimit is the most inputs a trimmed transaction may have: maxTrimmedInputReferences,
-// or trimInputLimitForTest when set, a negative value meaning none.
+// trimInputLimit is the most inputs a trimmed transaction keeps references for:
+// maxTrimmedInputReferences, or trimInputLimitForTest when set, a negative value meaning none.
 func (s *Store) trimInputLimit() int {
 	if s.trimInputLimitForTest != 0 {
 		return max(s.trimInputLimitForTest, 0)
 	}
 
 	return maxTrimmedInputReferences
+}
+
+// trimmedRecordBin is the bin a record gets beside its .outputs file: the parent of each input, or,
+// past trimInputLimit, binBodySkipped, which readers take as a record stored without its inputs.
+func (s *Store) trimmedRecordBin(inputs []*bt.Input) *aerospike.Bin {
+	if len(inputs) > s.trimInputLimit() {
+		return aerospike.NewBin(binBodySkipped, true)
+	}
+
+	return aerospike.NewBin(fields.Inputs.String(), trimmedInputReferences(inputs))
 }
 
 func trimmedInputReferences(inputs []*bt.Input) []interface{} {
@@ -158,7 +168,6 @@ const (
 	TrimExternalAboveCheckpoint TrimExternalOutcome = "above-checkpoint"
 	TrimExternalBeyondReadBound TrimExternalOutcome = "beyond-read-bound"
 	TrimExternalOverridden      TrimExternalOutcome = "checkpoint-override"
-	TrimExternalTooManyInputs   TrimExternalOutcome = "too-many-inputs"
 )
 
 var trimExternalBins = []string{
@@ -177,7 +186,8 @@ var trimExternalBins = []string{
 // The kept outputs come from the record: an output is kept when its utxos slot holds a hash, and
 // that hash must equal the one computed from the re-hashed .tx, or nothing is written. The
 // .outputs file is written durably (the file and its directory synced, or the write fails) and
-// read back, and the parent of each input is added to the record and read back, before .tx is deleted. With
+// read back, and the parent of each input (past trimInputLimit, binBodySkipped instead) is added to
+// the record and read back, before .tx is deleted. With
 // dryRun it checks everything and writes nothing.
 func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, provenCheckpoints []chaincfg.Checkpoint, dryRun bool) (TrimExternalOutcome, error) {
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, txHash[:])
@@ -241,12 +251,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, prov
 		return "", err
 	}
 
-	// As at create: a transaction with more inputs than the record keeps references for, or
-	// whose .outputs file would not be smaller, keeps .tx.
-	if len(tx.Inputs) > s.trimInputLimit() {
-		return TrimExternalTooManyInputs, nil
-	}
-
+	// As at create: a transaction whose .outputs file would not be smaller keeps .tx.
 	blob := wrapper.Bytes()
 	if len(blob) >= tx.Size() {
 		return TrimExternalNoSaving, nil
@@ -275,23 +280,24 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, prov
 		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
 	}
 
-	// Publish parent references before removing .tx, so GetMeta remains complete.
+	// Publish parent references, or the marker past trimInputLimit, before removing .tx, so
+	// GetMeta remains complete.
 	writePolicy := util.GetAerospikeWritePolicy(s.settings, 0)
 	writePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 	writePolicy.Expiration = aerospike.TTLDontUpdate
-	references := trimmedInputReferences(tx.Inputs)
-	if err = s.client.Put(writePolicy, key, aerospike.BinMap{fields.Inputs.String(): references}); err != nil {
-		return "", errors.NewStorageError("[TrimExternalTx][%s] could not store input references; .tx kept", txHash.String(), err)
+	bin := s.trimmedRecordBin(tx.Inputs)
+	if err = s.client.PutBins(writePolicy, key, bin); err != nil {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not store the %s bin; .tx kept", txHash.String(), bin.Name, err)
 	}
 
-	// Read the references back, as the .outputs file is, before .tx goes.
-	stored, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Inputs.String())
+	// Read the bin back, as the .outputs file is, before .tx goes.
+	stored, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, bin.Name)
 	if aErr != nil {
-		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the input references back; .tx kept", txHash.String(), aErr)
+		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the %s bin back; .tx kept", txHash.String(), bin.Name, aErr)
 	}
 
-	if !sameInputReferences(stored.Bins[fields.Inputs.String()], references) {
-		return "", errors.NewStorageError("[TrimExternalTx][%s] the record holds other input references than .tx; .tx kept", txHash.String())
+	if !sameTrimmedBin(stored.Bins[bin.Name], bin.Value.GetObject()) {
+		return "", errors.NewStorageError("[TrimExternalTx][%s] the record's %s bin holds other values than were written; .tx kept", txHash.String(), bin.Name)
 	}
 
 	if err = s.externalStore.Del(ctx, txHash[:], fileformat.FileTypeTx); err != nil {
@@ -321,6 +327,19 @@ func outputsFileReadable(wrapper *utxopersister.UTXOWrapper, bound uint64) bool 
 	}
 
 	return true
+}
+
+// sameTrimmedBin reports whether value, a bin read back from the record, holds exactly want: the
+// marker or the input references trimmedRecordBin wrote.
+func sameTrimmedBin(value, want interface{}) bool {
+	if marker, ok := want.(bool); ok {
+		got, isBool := value.(bool)
+		return isBool && got == marker
+	}
+
+	wantRefs, _ := want.([]interface{})
+
+	return sameInputReferences(value, wantRefs)
 }
 
 // sameInputReferences reports whether value, an inputs bin read from the record, holds exactly want.
