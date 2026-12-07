@@ -10,7 +10,9 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
@@ -111,6 +113,43 @@ func TestSendOutpointBatch_NeverOrphans(t *testing.T) {
 			requireGroupCompleted(t, group, 2*time.Second)
 		})
 	}
+}
+
+// The production batch must read an external parent's outputs without decoding
+// every output into a separate object as the parent grows.
+func TestSendOutpointBatch_ExternalParentAllocationsDoNotGrowWithOutputs(t *testing.T) {
+	s := newExternalOutputsStore(t)
+	InitPrometheusMetrics()
+	s.namespace = "test-ns"
+	s.setName = "test-set"
+	s.settings.Aerospike.UseDefaultPolicies = true
+	s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			record.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+				fields.External.String():     true,
+				fields.BlockHeights.String(): []interface{}{},
+			}}
+		}
+
+		return nil
+	}
+
+	allocsFor := func(outputs int) float64 {
+		parent := fanOutParent(t, outputs)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(s.ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		return testing.AllocsPerRun(3, func() {
+			item := &batchOutpoint{parent: &utxo.Outpoint{TxID: parentHash, Vout: uint32(outputs - 1)}}
+			s.sendOutpointBatch([]*batchOutpoint{item})
+			require.NoError(t, item.result)
+			require.NoError(t, item.answer.Err)
+			require.Equal(t, uint64(1000+outputs-1), item.answer.Satoshis)
+		})
+	}
+
+	small, large := allocsFor(10), allocsFor(20000)
+	require.Less(t, large-small, 200.0, "batch lookup allocated %.0f objects for a 20,000-output parent and %.0f for a 10-output one", large, small)
 }
 
 // TestGet_BoundedWaitWhenBatcherWedged verifies the keystone guarantee: when the
