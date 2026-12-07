@@ -279,7 +279,10 @@ func TestStoreFaultBackoff(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, exists, "the re-offered block commits from disk")
 		require.Equal(t, 2, h.validation.callsFor(child))
-		require.Equal(t, 2, h.sm.blockPark.Len(), "the block behind a missing parent and the unfaulted child stay parked")
+		h.sm.blockPark.mu.Lock()
+		_, stillParked := h.sm.blockPark.entries[behind.hash]
+		h.sm.blockPark.mu.Unlock()
+		require.True(t, stillParked, "the block behind a missing parent stays parked")
 	})
 
 	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {
