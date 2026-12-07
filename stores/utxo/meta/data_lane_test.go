@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -147,6 +148,14 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 	_, err := NewDataFromLaneMetaBytes(dup, &got)
 	require.Error(t, err, "a parent listed twice")
 
+	_, err = LaneMetaBytesView(dup)
+	require.NoError(t, err, "the view does not look for a parent listed twice")
+	_, err = AppendCacheFromStrictLaneMetaBytes(nil, dup)
+	require.Error(t, err, "the strict conversion does")
+
+	_, err = StrictLaneMetaBytesView(dup)
+	require.Error(t, err, "and so does the strict view")
+
 	// The parent count promises one parent and the buffer ends there.
 	cut := laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpoints(), nil)
 	cut = append(cut[:laneMetaHeader], 1, 0, 0, 0)
@@ -245,4 +254,308 @@ func FuzzNewDataFromLaneMetaBytes(f *testing.F) {
 		require.NoError(t, err)
 		require.Equal(t, data, again)
 	})
+}
+
+func TestCacheBytesCarryTheOwnPositionAfterTheMetaBytes(t *testing.T) {
+	d, parents := laneSample()
+
+	legacy, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	cached, err := d.CacheBytes()
+	require.NoError(t, err)
+	require.Equal(t, append(append([]byte(nil), legacy...), lane.AppendPosition(nil, d.LanePosition)...), cached)
+	require.Equal(t, d.LanePosition, CachedLanePosition(cached[len(legacy):]))
+
+	// A reader that ignores what follows the inpoints reads the entry as before.
+	var back Data
+	require.NoError(t, NewMetaDataFromBytes(cached, &back))
+	require.Equal(t, d.Fee, back.Fee)
+	require.Equal(t, d.TxInpoints.ParentTxHashes, back.TxInpoints.ParentTxHashes)
+
+	// The lane encoding gives the same cache form.
+	content, err := d.LaneMetaBytesInto(nil, parents)
+	require.NoError(t, err)
+
+	fromLane, err := AppendCacheFromLaneMetaBytes(nil, content)
+	require.NoError(t, err)
+	require.Equal(t, cached, fromLane)
+}
+
+func TestCacheBytesWithoutAPositionAreTheMetaBytes(t *testing.T) {
+	d, _ := laneSample()
+	d.LanePosition = lane.Pack(9, 0) // a lane but no position
+
+	legacy, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	cached, err := d.CacheBytes()
+	require.NoError(t, err)
+	require.Equal(t, legacy, cached)
+
+	require.Zero(t, CachedLanePosition(nil))
+	require.Zero(t, CachedLanePosition([]byte{1, 2, 3}), "only exactly eight bytes are a position")
+}
+
+// CachedPositionOf reads the own position only from a cache form that checks out; plain MetaBytes
+// and anything malformed read as none, so a caller never takes a bad position for a real one.
+func TestCachedPositionOf(t *testing.T) {
+	d, _ := laneSample()
+
+	valid, err := d.CacheBytes()
+	require.NoError(t, err)
+
+	plain, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	unknownFlags := append([]byte(nil), valid...)
+	unknownFlags[metaBytesHeader-1] |= 0b1000_0000
+
+	// Cut two bytes into the first parent's vout count, so the walk runs out partway through it.
+	parentCount := int(binary.LittleEndian.Uint32(valid[metaBytesHeader:]))
+	require.Positive(t, parentCount, "the sample has parents")
+
+	cutInVouts := valid[:metaBytesHeader+4+parentCount*chainhash.HashSize+2]
+
+	tests := []struct {
+		name string
+		in   []byte
+		want uint64
+		// missing: OwnCachePositionMissing, plain MetaBytes as against a malformed value.
+		missing bool
+	}{
+		{"cache form", valid, d.LanePosition, false},
+		{"plain MetaBytes", plain, 0, true},
+		{"empty", nil, 0, false},
+		{"truncated", valid[:len(valid)-3], 0, false},
+		{"trailing byte after the position", append(append([]byte(nil), valid...), 0), 0, false},
+		{"position without a position part", append(append([]byte(nil), plain...), lane.AppendPosition(nil, lane.Pack(9, 0))...), 0, false},
+		{"unknown flag bits", unknownFlags, 0, false},
+		{"cut inside a vout count", cutInVouts, 0, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, CachedPositionOf(tc.in))
+			require.Equal(t, tc.missing, OwnCachePositionMissing(tc.in))
+
+			// OwnCacheBytesView judges by the same walk: it accepts exactly what has a position.
+			_, own, err := OwnCacheBytesView(tc.in)
+			require.Equal(t, tc.want == 0, err != nil)
+			require.Equal(t, tc.want, own)
+		})
+	}
+
+	// Every cache hit runs it, on plain entries when lane positions are off.
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = CachedPositionOf(plain) }))
+}
+
+func TestAppendCacheFromLaneMetaBytesRefusesWithoutChangingDst(t *testing.T) {
+	d, parents := laneSample()
+
+	content, err := d.LaneMetaBytesInto(nil, parents)
+	require.NoError(t, err)
+
+	// An own position with a lane and no position is refused, as is a truncated entry.
+	bad := append([]byte(nil), content...)
+	copy(bad[2:10], lane.AppendPosition(nil, lane.Pack(4, 0)))
+
+	dst := []byte{0xAA}
+
+	got, err := AppendCacheFromLaneMetaBytes(dst, bad)
+	require.Error(t, err)
+	require.Equal(t, []byte{0xAA}, got)
+
+	got, err = AppendCacheFromLaneMetaBytes(dst, content[:len(content)-1])
+	require.Error(t, err)
+	require.Equal(t, []byte{0xAA}, got)
+}
+
+func TestCacheBytesReportAMetaBytesError(t *testing.T) {
+	// Two parents and a single vout word, fewer than one count word per parent: the inpoints
+	// cannot serialize.
+	d := &Data{LanePosition: lane.Pack(3, 9), TxInpoints: subtree.NewTxInpointsFromPacked([]chainhash.Hash{*hash3, *hash4}, []uint32{0})}
+
+	_, wantErr := d.MetaBytes()
+	require.Error(t, wantErr, "the fixture really fails to serialize")
+
+	_, err := d.CacheBytes()
+	require.Error(t, err)
+}
+
+func TestCacheBytesIntoReuseTheCallersBuffer(t *testing.T) {
+	d, _ := laneSample()
+
+	dst := make([]byte, 0, 4096)
+
+	got, err := d.CacheBytesInto(dst)
+	require.NoError(t, err)
+	require.Same(t, &dst[:1][0], &got[0], "written into dst's backing array")
+}
+
+func TestCachedLanePositionReadsExactlyEightBytes(t *testing.T) {
+	nine := lane.AppendPosition(nil, lane.Pack(2, 5))
+	require.Equal(t, lane.Pack(2, 5), CachedLanePosition(nine))
+	require.Zero(t, CachedLanePosition(append(nine, 0)), "nine bytes are not a position")
+}
+
+func TestAppendCacheFromLaneMetaBytesRefusesShortInput(t *testing.T) {
+	for n := 0; n < 12; n++ {
+		_, err := AppendCacheFromLaneMetaBytes(nil, make([]byte, n))
+		require.Error(t, err, "%d bytes", n)
+	}
+}
+
+// A WireActionADDOwn entry's content is the cache form, and the view gives back its MetaBytes,
+// without a copy, and its own position.
+func TestOwnCacheBytesViewReadsTheCacheForm(t *testing.T) {
+	d, _ := laneSample()
+
+	content, err := d.CacheBytes()
+	require.NoError(t, err)
+
+	legacy, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	got, own, err := OwnCacheBytesView(content)
+	require.NoError(t, err)
+	require.Equal(t, legacy, got)
+	require.Equal(t, d.LanePosition, own)
+	require.Equal(t, len(got), cap(got), "an append to the MetaBytes cannot write into the position")
+	require.Same(t, &content[0], &got[0], "nothing is copied")
+
+	// A record with no parents, a coinbase's shape, has a position straight after the header.
+	coinbase := &Data{Fee: 1, SizeInBytes: 2, IsCoinbase: true, LanePosition: lane.Pack(0, 1)}
+
+	content, err = coinbase.CacheBytes()
+	require.NoError(t, err)
+
+	_, own, err = OwnCacheBytesView(content)
+	require.NoError(t, err)
+	require.Equal(t, lane.Pack(0, 1), own)
+}
+
+func TestOwnCacheBytesViewRefusesWhatCacheBytesWouldNotWrite(t *testing.T) {
+	d, parents := laneSample()
+
+	content, err := d.CacheBytes()
+	require.NoError(t, err)
+
+	legacy, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	laneContent, err := d.LaneMetaBytesInto(nil, parents)
+	require.NoError(t, err)
+
+	withPosition := func(v uint64) []byte {
+		return lane.AppendPosition(append([]byte(nil), legacy...), v)
+	}
+
+	for name, bad := range map[string][]byte{
+		"MetaBytes alone":        legacy,
+		"one byte short":         content[:len(content)-1],
+		"one byte extra":         append(append([]byte(nil), content...), 0),
+		"zero position":          withPosition(lane.None),
+		"a lane and no position": withPosition(lane.Pack(4, 0)),
+		"the lane encoding":      laneContent,
+		"an unknown flag bit":    func() []byte { f := append([]byte(nil), content...); f[16] |= 0b100000; return f }(),
+		"empty":                  nil,
+	} {
+		_, _, err := OwnCacheBytesView(bad)
+		require.Error(t, err, name)
+	}
+
+	for n := 0; n < 29; n++ {
+		_, _, err := OwnCacheBytesView(make([]byte, n))
+		require.Error(t, err, "%d zero bytes", n)
+	}
+}
+
+// Whatever the view accepts is MetaBytes and one valid position, and it never panics.
+func FuzzOwnCacheBytesView(f *testing.F) {
+	d, _ := laneSample()
+
+	content, err := d.CacheBytes()
+	require.NoError(f, err)
+
+	f.Add(content)
+	f.Add(content[:len(content)-1])
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		legacy, own, err := OwnCacheBytesView(b)
+		if err != nil {
+			return
+		}
+
+		require.Len(t, legacy, len(b)-lane.PositionSize)
+		require.True(t, lane.Valid(own))
+
+		var back Data
+		require.NoError(t, NewMetaDataFromBytes(legacy, &back))
+	})
+}
+
+// StrictLaneMetaBytesView finds a parent listed twice among few parents and among many, and
+// allocates nothing for a few, since strict lane input runs it on every txmeta entry.
+func TestStrictLaneMetaBytesView(t *testing.T) {
+	entry := func(parents int, dupAt int) []byte {
+		hashes := make([]chainhash.Hash, parents)
+		vouts := make([]uint32, 0, 2*parents)
+		positions := make([]uint64, parents)
+
+		for i := range hashes {
+			hashes[i] = chainhash.Hash{byte(i), byte(i >> 8), 0xcc}
+			vouts = append(vouts, 1, 0)
+			positions[i] = lane.Pack(1, uint64(i)+2) //nolint:gosec // i counts up from 0
+		}
+
+		if dupAt > 0 {
+			hashes[dupAt] = hashes[0]
+		}
+
+		return laneMetaByHand(t, lane.Pack(1, 1), 0, subtree.NewTxInpointsFromPacked(hashes, vouts), positions)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		parents int
+		dupAt   int
+		wantErr bool
+	}{
+		{name: "two parents", parents: 2},
+		{name: "two parents, one twice", parents: 2, dupAt: 1, wantErr: true},
+		{name: "forty parents", parents: 40},
+		{name: "forty parents, the last repeats the first", parents: 40, dupAt: 39, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := entry(tc.parents, tc.dupAt)
+
+			_, err := AppendCacheFromLaneMetaBytes(nil, e)
+			require.NoError(t, err, "the lenient conversion does not look for a parent listed twice")
+
+			view, viewErr := StrictLaneMetaBytesView(e)
+			_, strictAppendErr := AppendCacheFromStrictLaneMetaBytes(nil, e)
+
+			if tc.wantErr {
+				require.Error(t, viewErr)
+				require.Error(t, strictAppendErr)
+
+				return
+			}
+
+			require.NoError(t, strictAppendErr)
+			require.NoError(t, viewErr)
+
+			legacy, err := LaneMetaBytesView(e)
+			require.NoError(t, err)
+			require.Equal(t, legacy, view, "the strict view is the lenient one's MetaBytes")
+		})
+	}
+
+	few := entry(2, 0)
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = StrictLaneMetaBytesView(few) }))
+
+	_, err := StrictLaneMetaBytesView(few[:len(few)-lane.PositionSize])
+	require.Error(t, err, "an entry the view refuses, here one parent position short")
 }

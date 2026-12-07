@@ -57,6 +57,7 @@ package aerospike
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
@@ -154,12 +155,12 @@ func (s *Store) SetExternalTxCache(c *util.ExpiringConcurrentCache[chainhash.Has
 	s.externalTxCache = c
 }
 
-// SetExternalOutpointsCache sets the cache for the outpoint-resolution
-// reconstruction. It is deliberately separate from the full-transaction cache —
-// see the field comments on Store — so tests that exercise both readers must wire
-// both.
-func (s *Store) SetExternalOutpointsCache(c *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]) {
-	s.externalOutpointsCache = c
+// SetExternalOutpointsCache gives the store a cache for the outpoint-resolution
+// reconstruction, with entries kept for ttl. It is deliberately separate from the
+// full-transaction cache (see the field comments on Store), so tests that
+// exercise both readers must wire both.
+func (s *Store) SetExternalOutpointsCache(ttl time.Duration) {
+	s.externalOutpointsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *bt.Tx](ttl)
 }
 
 // //////////////////////////////////////////////////////////////////////////////////////////////

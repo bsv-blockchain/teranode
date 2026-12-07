@@ -55,6 +55,10 @@ type Store struct {
 	// count lane position coverage.
 	laneShadow bool
 
+	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
+	// retries a failed drop does not count them twice (lane_prune.go).
+	laneJudgedLeaves sync.Map
+
 	logger   ulogger.Logger
 	settings *settings.Settings
 	pool     *pgxpool.Pool
@@ -184,6 +188,10 @@ type Store struct {
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
 
+	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
+	// Tests only.
+	stuckFlagReadHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -262,7 +270,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	dsn := *storeURL
-	if dsn.Scheme == "utxoset" {
+	if dsn.Scheme == utxo.NettingStoreScheme {
 		dsn.Scheme = "postgres"
 	}
 

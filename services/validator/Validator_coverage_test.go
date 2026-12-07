@@ -15,15 +15,18 @@ import (
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -462,65 +465,137 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 }
 
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
-	ctx := context.Background()
-	logger := ulogger.TestLogger{}
-	mockStore := &utxo.MockUtxostore{}
-	settings := test.CreateBaseTestSettings(t)
+	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
+	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
+	// this path reads none.
+	for _, tc := range []struct {
+		name   string
+		strict bool
+	}{
+		{name: "lane positions off"},
+		{name: "strict lane input", strict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			logger := ulogger.TestLogger{}
+			mockStore := &utxo.MockUtxostore{}
+			tSettings := test.CreateBaseTestSettings(t)
 
-	validator, err := New(ctx, logger, settings, mockStore, nil, nil, nil, nil, nil)
-	require.NoError(t, err)
-	v := validator.(*Validator)
+			if tc.strict {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+			}
 
-	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
-	coinbaseTx := transactions.Create(t,
-		transactions.WithCoinbaseData(100, "/Test miner/"),
-		transactions.WithP2PKHOutputs(1, 50e8, publicKey),
-	)
-	tx := transactions.Create(t,
-		transactions.WithPrivateKey(privateKey),
-		transactions.WithInput(coinbaseTx, 0),
-		transactions.WithP2PKHOutputs(1, 1000),
-		transactions.WithChangeOutput(),
-	)
+			validator, err := New(ctx, logger, tSettings, mockStore, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+			v := validator.(*Validator)
 
-	testHash, _ := chainhash.NewHashFromStr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-	// Spent by a different transaction, which every store names: aerospike and sql fill
-	// ConflictingTxID from the spend record, and utxoset from its journal. A bare ErrSpent with
-	// no spender is utxoset's shape for coins this transaction may have taken itself, which the
-	// resubmission check answers instead (TestValidate_ResubmissionIsRecognisedByItsOwnTxid).
-	winner := chainhash.Hash{0x0b}
-	spends := []*utxo.Spend{
-		{TxID: testHash, Vout: 0, Err: errors.ErrSpent, ConflictingTxID: &winner},
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t,
+				transactions.WithCoinbaseData(100, "/Test miner/"),
+				transactions.WithP2PKHOutputs(1, 50e8, publicKey),
+			)
+			tx := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(coinbaseTx, 0),
+				transactions.WithP2PKHOutputs(1, 1000),
+				transactions.WithChangeOutput(),
+			)
+
+			testHash, _ := chainhash.NewHashFromStr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+			// Spent by a different transaction, which every store names: aerospike and sql fill
+			// ConflictingTxID from the spend record, and utxoset from its journal. A bare ErrSpent with
+			// no spender is utxoset's shape for coins this transaction may have taken itself, which the
+			// resubmission check answers instead (TestValidate_ResubmissionIsRecognisedByItsOwnTxid).
+			winner := chainhash.Hash{0x0b}
+			spends := []*utxo.Spend{
+				{TxID: testHash, Vout: 0, Err: errors.ErrSpent, ConflictingTxID: &winner},
+			}
+
+			// The store knows the real parent: the validator re-extends from the
+			// parent's own outputs rather than trusting the supplied ones
+			// (GHSA-v76m-6vc7-g7c7), so a synthetic parent would fail script or value
+			// checks against a genuinely signed child.
+			parents := parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined)
+			parents[0].LanePosition = lane.Pack(4, 1)
+
+			mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parents, nil)
+			mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
+			spentParentIsNotACoinbase(mockStore)
+			// The main spend-and-create fails with a spend-phase utxo error (Once so the
+			// conflicting-fallback create below matches the second expectation).
+			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(nil, spends, errors.NewUtxoError("utxo error", errors.ErrUtxoError)).Once()
+
+			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
+			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists"))
+
+			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
+			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			// SetConflicting is called to mark the existing tx as conflicting
+			mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+
+			options := &Options{CreateConflicting: true}
+			_, err = v.validateInternal(ctx, tx, 100, options)
+
+			// Should return ErrTxConflicting, not a ProcessingError
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
+
+			mockStore.AssertExpectations(t)
+		})
 	}
+}
 
-	// The store knows the real parent: the validator re-extends from the
-	// parent's own outputs rather than trusting the supplied ones
-	// (GHSA-v76m-6vc7-g7c7), so a synthetic parent would fail script or value
-	// checks against a genuinely signed child.
-	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
-	mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
-	spentParentIsNotACoinbase(mockStore)
-	// The main spend-and-create fails with a spend-phase utxo error (Once so the
-	// conflicting-fallback create below matches the second expectation).
-	mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(nil, spends, errors.NewUtxoError("utxo error", errors.ErrUtxoError)).Once()
+// On a real store, a transaction already held is marked conflicting with its spending child, also
+// under strict lane input when its record has no lane position.
+func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict %t", strict), func(t *testing.T) {
+			ctx := context.Background()
+			store := parentOutputsStore(t)
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
 
-	// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
-	mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists"))
+			lockingScript, err := bscript.NewP2PKHFromPubKeyBytes(publicKey.Compressed())
+			require.NoError(t, err)
 
-	// GetMeta succeeds — tx exists in store (not yet marked conflicting)
-	mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			// The parent has a lane position, so strict input reads it; nothing created after it does.
+			store.SetLanePositionSource(utxotests.NewScriptedLanePositions(lane.Pack(6, 1)))
+			parent := storedParent(t, store, 0xc0, 150, lockingScript)
+			store.SetLanePositionSource(nil)
 
-	// SetConflicting is called to mark the existing tx as conflicting
-	mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+			tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 10, publicKey))
+			winner := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 20, publicKey))
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0), transactions.WithP2PKHOutputs(1, 5, publicKey))
 
-	options := &Options{CreateConflicting: true}
-	_, err = v.validateInternal(ctx, tx, 100, options)
+			// tx is held but did not take the parent's output; winner did, and child spends tx.
+			_, err = store.Create(ctx, tx, 0)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, winner, 200)
+			require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, child, 200)
+			require.NoError(t, err)
 
-	// Should return ErrTxConflicting, not a ProcessingError
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+			tSettings := test.CreateBaseTestSettings(t)
+			if strict {
+				tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				tSettings.UtxoStore.SetLaneConversionFinished(true)
+			}
 
-	mockStore.AssertExpectations(t)
+			validator, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = validator.(*Validator).validateInternal(ctx, tx, 201, &Options{CreateConflicting: true, SkipPolicyChecks: true})
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+			for name, hash := range map[string]*chainhash.Hash{"tx": tx.TxIDChainHash(), "child": child.TxIDChainHash()} {
+				got, err := store.Get(ctx, hash, fields.Conflicting)
+				require.NoError(t, err, name)
+				require.True(t, got.Conflicting, "%s is marked conflicting in the store", name)
+			}
+		})
+	}
 }
 
 // TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta pins
@@ -1149,7 +1224,7 @@ func TestSendTxMetaDeletesToKafka_BoundsAndSplitsCascades(t *testing.T) {
 					keys[string(msg.Key)] = true
 					require.LessOrEqual(t, len(value), maxRecord, "a record must fit Kafka's default message size")
 
-					isV2 := value[0] == txmetacache.WireV2Magic && value[1] == txmetacache.WireV2Version && value[2] == 0 && value[3] == 0
+					isV2 := hasV2HeaderSignature(value)
 					require.Equal(t, format == "v2", isV2, "a v1 record must never start with the v2 header signature")
 
 					count, offset := int(binary.LittleEndian.Uint32(value[:4])), 4
@@ -1206,7 +1281,7 @@ func TestSendTxMetaBatch_NeverSendsAV2LookalikeV1Record(t *testing.T) {
 
 	for len(producer.PublishChannel()) > 0 {
 		value := (<-producer.PublishChannel()).Value
-		require.False(t, value[0] == txmetacache.WireV2Magic && value[1] == txmetacache.WireV2Version && value[2] == 0 && value[3] == 0,
+		require.False(t, hasV2HeaderSignature(value),
 			"a v1 record must never start with the v2 header signature")
 
 		total += int(binary.LittleEndian.Uint32(value[:4]))
@@ -1276,7 +1351,7 @@ func TestSendTxMetaDeletesToKafka_BatchedRecordsStayBounded(t *testing.T) {
 				require.LessOrEqual(t, len(value), maxRecord, "a record must fit Kafka's default message size")
 
 				if format == "v1" {
-					require.False(t, value[0] == txmetacache.WireV2Magic && value[1] == txmetacache.WireV2Version && value[2] == 0 && value[3] == 0)
+					require.False(t, hasV2HeaderSignature(value))
 				}
 			}
 		})
@@ -1340,4 +1415,16 @@ func TestSplitTxMetaBatch(t *testing.T) {
 // double spend and nothing else.
 func spentParentIsNotACoinbase(mockStore *utxo.MockUtxostore) {
 	mockStore.On("Get", mock.Anything, mock.Anything, []fields.FieldName{fields.IsCoinbase, fields.BlockHeights}).Return(&meta.Data{BlockHeights: []uint32{1}}, nil)
+}
+
+// hasV2HeaderSignature mirrors the receivers' header test: magic, version and a
+// zero or power-of-two BucketsCount in bytes 2:4.
+func hasV2HeaderSignature(value []byte) bool {
+	if len(value) < txmetacache.WireV2HeaderLen || value[0] != txmetacache.WireV2Magic || value[1] != txmetacache.WireV2Version {
+		return false
+	}
+
+	buckets := binary.LittleEndian.Uint16(value[txmetacache.WireV2BucketsOffset:])
+
+	return buckets == 0 || buckets&(buckets-1) == 0
 }

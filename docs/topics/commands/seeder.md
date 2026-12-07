@@ -7,6 +7,7 @@
     - [2.1 Command Initialization](#21-command-initialization)
     - [2.2 Processing Headers](#22-processing-headers)
     - [2.3 Processing UTXOs](#23-processing-utxos)
+    - [2.4 Lane positions at `utxostore_laneMigration=shadow`](#24-lane-positions-at-utxostore_lanemigrationshadow)
 3. [Data Model](#3-data-model)
 4. [Technology](#4-technology)
 5. [Directory Structure and Main Files](#5-directory-structure-and-main-files)
@@ -75,6 +76,47 @@ If UTXO processing is not skipped:
     - The transaction is stored in the UTXO store.
 6. Each pass counts every transaction and UTXO in the file and checks the
    totals against the file's footer, so a truncated file fails the import.
+
+### 2.4 Lane positions at `utxostore_laneMigration=shadow`
+
+At `off` the seeder writes no lane positions. At `shadow` it also:
+
+1. Reads the UTXO file once more to count its records by block height. A
+   snapshot is sorted by transaction ID, so this lets each block's records
+   take one run of positions.
+2. Takes one grant of positions from the blockchain store, sized to the
+   file's record count, and records it under the snapshot's tip hash. A
+   re-run of the same snapshot reuses it, so each record gets the same
+   position again. The grant is handed out at height 0 under the holder
+   `seeder@<host>`, which the blockchain service refuses to any other
+   process. Block assembly's restart leaves such a grant out of its cap
+   grants, so it never sets where the restart window starts. Its records
+   count as capped while their lane holds no other grant, or once the lane's
+   cap grant is above them.
+3. Gives each record the next position of its height; coinbases take the
+   positions after every height.
+4. After the import and the header pass, and before the BlockAssembler
+   checkpoint, writes one seeded lane map row for each block that has a record
+   other than its coinbase in the snapshot. The row covers exactly those
+   records, so it leaves out the block's fully spent transactions, and a block
+   with no such record gets no row.
+
+Taking a new grant needs a blockchain database that has never handed out a
+lane position. A re-run of the same snapshot reuses its recorded grant, and
+one that follows an attempt stopped before it recorded its grant may take a
+new one while every earlier grant is at height 0, where seeds record theirs, and
+no other snapshot's seed has opened a lease since. A seed
+at `shadow` also refuses a named pipe as its snapshot, because it reads the
+file more than once, and a snapshot whose tip height is above 2^24. A
+compressed set is decompressed again on each of those reads.
+A plain re-run that finishes an imported seed's rows keeps a BlockAssembler
+checkpoint already above the snapshot's tip. It refuses unless the seeder's
+imported-tip record names the snapshot's tip, and unless the UTXO store holds
+at least one of the snapshot's first 16 records, each it holds at this seed's
+position. At `shadow` a plain re-run of a completed seed, a done one included,
+reads the snapshot's first records from the UTXO store, so the UTXO store must
+be up; at `off` such a re-run never opens it. On utxoset, run `teranode-cli prepare-lane-schema`
+first.
 
 ## 3. Data Model
 
@@ -150,7 +192,7 @@ teranode-cli seeder -inputDir <folder> -hash <hash> [-skipHeaders] [-skipUTXOs] 
 
 Options:
 
-- `-inputDir`: Specifies the input directory containing UTXO set and headers files.
+- `-inputDir`: Specifies the input directory containing UTXO set and headers files. The UTXO set is `<hash>.utxo-set`, or `<hash>.utxo-set.zst` compressed with zstd: one file, or a directory of `*.zst` pieces read in name order, whose names must all have the same length (`piece_000000.zst`, `piece_000001.zst`, ...). A zstd frame whose window is at most 512 MiB is accepted, which every `zstd` level and `--long` up to 29 stay within; a frame with a larger window is refused.
 - `-hash`: Hash of the UTXO set / headers to process.
 - `-skipHeaders`: (Optional) Skip processing of headers.
 - `-skipUTXOs`: (Optional) Skip processing of UTXOs.
@@ -183,10 +225,26 @@ itself runs.
 Verification reads each file in full (7m38s for a 569 GB mainnet UTXO set).
 A caller that has already verified the same files, such as a fetch script
 that checks the sidecars after download, can pass `-skipChecksum` to avoid
-reading them twice; the seeder logs a warning when it does. Checking during
-the import instead is not offered: a mismatch found partway through would
-leave corrupt records in the UTXO store that a re-run keeps as already
-present.
+reading them twice; the seeder logs a warning when it does.
+
+A compressed UTXO set (`<hash>.utxo-set.zst`) is the exception. Its sidecar is
+still `<hash>.utxo-set.sha256` and covers the uncompressed bytes, but it is
+checked during the import rather than first, so the set is not decompressed an
+extra time before the import. Each import pass still decompresses it, which is
+twice at the default `utxostore_utxoBatchSize` of 128. A mismatch fails the seed before `lastProcessed.dat` is written. Records
+stored by then may be corrupt, and a re-run keeps a record that already exists,
+so the seeder records in the block store that the import started
+(`seederImportIncomplete.dat`) and clears it once every pass has read the whole
+set, checking the sidecar's checksum when there is one.
+While that record exists, a plain re-run refuses: wipe the UTXO store, then
+re-run with `-force`. When an import fails before any pass has handed a record to
+its workers, its error asks for no wipe and the seeder deletes the record if this
+run wrote it; a `-force` run keeps a record an earlier failed import left.
+
+With a sidecar and without `-skipChecksum`, a plain set is hashed once, before the
+import, and each import pass then compares only its tip, while each pass over a
+compressed set hashes the bytes it reads and compares them with the sidecar. With `-skipChecksum` or no sidecar, the passes compare only the
+tip. Do not replace the set while a seed runs.
 
 This check is a defense against transfer/storage corruption, not tampering:
 the sidecar itself is unauthenticated, so it cannot detect a snapshot and its
@@ -210,9 +268,12 @@ The Seeder uses various configuration options, which can be set through a config
 - `seeder_externalStoreFsyncMode`: fsync mode for a `file://` external store whose
   URL does not set `fsyncMode` (default: `data`). See `cmd/seeder/README.md` for
   the durability trade-off of `none`.
-- `skipStore`: Boolean flag to skip storing UTXOs (for testing purposes).
+- `skipStore`: Boolean flag to skip storing UTXOs (for testing purposes); refused at
+  `utxostore_laneMigration=shadow`.
+- `utxostore_laneMigration`: At `shadow` the seeder writes lane positions and rows
+  (see 2.4); `rows` and `lanes` are refused.
 
-`cmd/seeder/README.md` has the same settings with more detail.
+`cmd/seeder/README.md` has the worker-count and external-store settings with more detail. Lane migration is in section 2.4.
 
 ## 8. Known Limitations
 
