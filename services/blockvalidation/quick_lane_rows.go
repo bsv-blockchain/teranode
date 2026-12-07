@@ -22,13 +22,16 @@ import (
 // saved beside each subtree (laneRows). Quick validation runs no subtree validation, so it builds
 // them from the records it writes itself. A record utxoset or Aerospike creates for the block comes
 // back with the lane position it was written with; one that comes back without a valid position, as
-// a SQL-store create does, is left out and counted. A record that already existed, written by an
-// earlier attempt of the block or stored unmined before it, is read back for its position, because
-// the position the store took for this attempt was burned, not written. The rows are the ones P2
-// builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with the
-// coinbase left out, since block assembly creates it. A redone block reads back every record the
-// first attempt wrote, so on utxoset and Aerospike it gets the same rows, and no record takes a
-// second position.
+// a SQL-store create does, is left out and counted. A record the list found already written, by an
+// earlier attempt of the block or before it, is read back for its position, because the position
+// the store took for this attempt was burned, not written. A transaction skipped as unspendable is
+// looked up only in a batch that found records already written, as for the restamp with the
+// block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are
+// the ones P2 builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with
+// the coinbase left out, since block assembly creates it. A redone block reads back every record its
+// list finds already written, so no record takes a second position; a skipped transaction's record
+// is read back only when that list found one. Its rows can also hold a skipped transaction stored
+// before the block that the first attempt did not look for.
 
 // quickLanePendingMax is how many positions a block's collection holds unsorted, at 8 bytes each,
 // before it adds them to its per-lane bitmaps. The bitmaps' own size depends on how the positions
@@ -65,9 +68,10 @@ type quickLanePositions struct {
 	// unpositioned counts records stored with no valid position: written before shadow, or by a
 	// store that returned none.
 	unpositioned int
-	// noRecord counts transactions the block stores no record for: those whose create is skipped
-	// as unspendable (shouldSkipUnspendableCreate) and that were not stored before. They take no
-	// position, and nothing spends them.
+	// noRecord counts transactions whose create is skipped as unspendable
+	// (shouldSkipUnspendableCreate) and that their batch did not find a record for. A batch that
+	// found no records already written does not look, so one stored before the block counts here
+	// though its record holds a position; the rows leave it out either way.
 	noRecord int
 	// failed is the first read of existing records that failed; the collection is then incomplete.
 	failed error
@@ -248,21 +252,12 @@ func (q *quickLanePositions) subtreeBitmaps(n int) []lane.LaneBitmaps {
 // without a valid position, counts as unpositioned. A read that fails, whole or for one record, is
 // recorded in q (fail).
 func (u *BlockValidation) readExistingLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash) {
-	u.readLanePositions(ctx, q, subtreeIdx, hashes, false)
+	u.readLanePositions(ctx, q, subtreeIdx, hashes)
 }
 
-// readSkippedLanePositions is readExistingLanePositions for transactions whose create was skipped as
-// unspendable: one stored before, by an earlier attempt or while the skip was off, keeps its record
-// and position, and one not found has no record (addNoRecord).
-func (u *BlockValidation) readSkippedLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash) {
-	u.readLanePositions(ctx, q, subtreeIdx, hashes, true)
-}
-
-// laneChunkRead is one chunk's read-back: the positions read, the records not found when those
-// count as none, and the read's error.
+// laneChunkRead is one chunk's read-back: the positions read and the read's error.
 type laneChunkRead struct {
 	positions []uint64
-	missing   int
 	err       error
 }
 
@@ -270,9 +265,8 @@ type laneChunkRead struct {
 // quickLaneReadTimeout, or when ctx ends, whether or not every read has. It does not wait for a
 // read past the deadline, because the Aerospike client does not follow its context: such a read
 // keeps its goroutine and its slot of the pool every block shares (quickLaneReadSlots) until the
-// store answers, its answer is dropped, and the read counts as failed. notFoundIsNoRecord counts
-// a record not found as none rather than as one without a position.
-func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash, notFoundIsNoRecord bool) {
+// store answers, its answer is dropped, and the read counts as failed.
+func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePositions, subtreeIdx int, hashes []*chainhash.Hash) {
 	// Once a read has failed the collection is incomplete, so nothing more is read for it.
 	if q == nil || len(hashes) == 0 || q.hasFailed() {
 		return
@@ -286,7 +280,7 @@ func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePos
 	// Room for every chunk, so a read that answers after this call returned never blocks.
 	results := make(chan laneChunkRead, chunks)
 
-	go u.dispatchLaneReads(readCtx, hashes, notFoundIsNoRecord, results)
+	go u.dispatchLaneReads(readCtx, hashes, results)
 
 	for got := 0; got < chunks; got++ {
 		select {
@@ -299,12 +293,15 @@ func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePos
 			}
 
 			q.add(subtreeIdx, r.positions...)
-			q.addNoRecord(r.missing)
 
 			if r.err != nil {
 				q.fail(r.err)
 
 				return
+			}
+
+			if quickLanePositionsFrom(ctx) == q {
+				countQuickLaneRecords(quickLaneReadBack, len(r.positions))
 			}
 		case <-readCtx.Done():
 			q.fail(readCtx.Err())
@@ -330,7 +327,7 @@ func (u *BlockValidation) quickLaneReadSlots() chan struct{} {
 // takes a failed read's slot never reaches the store, whether or not the collector has received the
 // failure yet. Once failed is set, only reads that had already passed that check can still reach the
 // store, at most one per other slot.
-func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, notFoundIsNoRecord bool, results chan<- laneChunkRead) {
+func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*chainhash.Hash, results chan<- laneChunkRead) {
 	slots := u.quickLaneReadSlots()
 
 	var failed atomic.Bool
@@ -358,7 +355,7 @@ func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*c
 				return
 			}
 
-			r := u.readLaneChunk(readCtx, chunk, notFoundIsNoRecord)
+			r := u.readLaneChunk(readCtx, chunk)
 			results <- r
 
 			if r.err != nil {
@@ -369,7 +366,7 @@ func (u *BlockValidation) dispatchLaneReads(readCtx context.Context, hashes []*c
 }
 
 // readLaneChunk reads one chunk's positions.
-func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainhash.Hash, notFoundIsNoRecord bool) laneChunkRead {
+func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainhash.Hash) laneChunkRead {
 	items := make([]*utxo.UnresolvedMetaData, 0, len(chunk))
 	for i, h := range chunk {
 		items = append(items, &utxo.UnresolvedMetaData{Hash: *h, Idx: i})
@@ -387,8 +384,6 @@ func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainh
 			if r.err == nil {
 				r.err = it.Err
 			}
-		case it.Err != nil && notFoundIsNoRecord:
-			r.missing++
 		case it.Err == nil && it.Data != nil:
 			r.positions = append(r.positions, it.Data.LanePosition)
 		default:

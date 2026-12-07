@@ -1,6 +1,7 @@
 package expiringmap
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -464,4 +465,203 @@ func TestExpiringMap_Expiry(t *testing.T) {
 	_, stored := m.items["a"]
 	m.mu.RUnlock()
 	require.True(t, stored, "precondition: the expired entry is still stored, so the expiry check is what answered")
+}
+
+// TestExpiringMap_WithMaxWeight pins the byte-style bound: an insertion never takes the summed weight
+// past the cap, the oldest entries go first, an entry heavier than the cap is not kept, and every
+// way out of the map gives its weight back. A vetoed eviction can leave a later cap exceeded.
+func TestExpiringMap_WithMaxWeight(t *testing.T) {
+	weigh := func(v int) int64 { return int64(v) }
+
+	newMap := func() *ExpiringMap[string, int] {
+		m := New[string, int](time.Hour).WithMaxWeight(10, weigh)
+		t.Cleanup(m.Stop)
+
+		return m
+	}
+
+	t.Run("evicts the oldest until a new entry fits", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("c", 4)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, int64(8), m.Weight())
+		require.Equal(t, 2, m.Len())
+	})
+
+	t.Run("an entry heavier than the cap is not kept and removes the old value", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 3)
+		m.Set("a", 11)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, int64(0), m.Weight())
+		require.False(t, m.SetIfAbsent("b", 11))
+
+		m.Set("c", 3)
+		m.Set("d", 11)
+		_, ok = m.Get("c")
+		require.True(t, ok, "an oversized value evicts nothing else")
+	})
+
+	t.Run("a key set again counts as new for the oldest-first order", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 4)
+		m.Set("c", 4)
+
+		_, ok := m.Get("b")
+		require.False(t, ok, "b is now the oldest")
+		_, ok = m.Get("a")
+		require.True(t, ok)
+	})
+
+	t.Run("a vetoed eviction on a re-Set keeps the old value", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithEvictionFunction(func(string, int) bool { return false }).WithMaxWeight(10, weigh)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 8)
+
+		value, ok := m.Get("a")
+		require.True(t, ok)
+		require.Equal(t, 4, value)
+		require.Equal(t, int64(8), m.Weight())
+	})
+
+	t.Run("a re-Set whose own old entry was evicted before a veto leaves neither", func(t *testing.T) {
+		var evicted []string
+
+		m := New[string, int](time.Hour).WithEvictionFunction(func(key string, _ int) bool {
+			evicted = append(evicted, key)
+			return key != "b"
+		}).WithMaxWeight(10, weigh)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 4)
+		m.Set("b", 4)
+		m.Set("a", 8)
+
+		_, ok := m.Get("a")
+		require.False(t, ok)
+		require.Equal(t, []string{"a", "b"}, evicted, "the eviction function allowed a and was asked about b")
+		require.Equal(t, int64(4), m.Weight())
+	})
+
+	t.Run("a re-Set counts only the new weight", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 6)
+		m.Set("b", 3)
+		m.Set("a", 7)
+
+		_, ok := m.Get("b")
+		require.True(t, ok, "replacing a frees its old weight, so b need not go")
+		require.Equal(t, int64(10), m.Weight())
+	})
+
+	t.Run("an eviction veto leaves entries above a bound set later", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithEvictionFunction(func(string, int) bool { return false })
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(16), m.Weight())
+		m.Set("c", 1)
+		_, ok := m.Get("c")
+		require.False(t, ok, "a vetoed eviction drops the new entry")
+	})
+
+	t.Run("the insertion order stays within about twice the map", func(t *testing.T) {
+		m := New[string, int](time.Hour).WithMaxWeight(1<<40, weigh)
+		t.Cleanup(m.Stop)
+
+		for i := 0; i < 10000; i++ {
+			m.Set("same", 1)
+		}
+
+		require.LessOrEqual(t, len(m.order), 2*m.Len()+65)
+
+		for i := 0; i < 10000; i++ {
+			m.Set(fmt.Sprint(i), 1)
+		}
+
+		for i := 0; i < 10000; i++ {
+			m.Delete(fmt.Sprint(i))
+		}
+
+		m.Set("next", 1)
+		require.LessOrEqual(t, len(m.order), 2*m.Len()+65, "the next insertion drops what deletes left behind")
+	})
+
+	t.Run("replacing a key counts its weight once", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 6)
+		m.Set("a", 7)
+		require.True(t, m.SetIfAbsent("b", 3))
+
+		require.Equal(t, int64(10), m.Weight())
+		require.Equal(t, 2, m.Len())
+	})
+
+	t.Run("one heavy entry evicts as many of the oldest as it needs", func(t *testing.T) {
+		m := newMap()
+		for _, key := range []string{"a", "b", "c", "d", "e"} {
+			m.Set(key, 2)
+			time.Sleep(time.Millisecond) // distinct insertion times
+		}
+
+		m.Set("f", 7)
+
+		require.Equal(t, int64(9), m.Weight())
+		_, ok := m.Get("e")
+		require.True(t, ok, "the newest light entry stays")
+		_, ok = m.Get("d")
+		require.False(t, ok)
+	})
+
+	t.Run("entries set before the bound are weighed and bounded by it", func(t *testing.T) {
+		m := New[string, int](time.Hour)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		time.Sleep(time.Millisecond)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(8), m.Weight())
+		_, ok := m.Get("b")
+		require.True(t, ok)
+	})
+
+	t.Run("delete, take, expiry and clear give the weight back", func(t *testing.T) {
+		m := newMap()
+		m.Set("a", 2)
+		m.Set("b", 3)
+		m.Set("c", 4)
+
+		m.Delete("a")
+		require.Equal(t, int64(7), m.Weight())
+
+		_, ok := m.GetAndDelete("b")
+		require.True(t, ok)
+		require.Equal(t, int64(4), m.Weight())
+
+		m.expiry = -time.Second
+		m.Set("d", 1) // expired at once; "c" still has an hour
+		m.clean()
+		require.Equal(t, int64(4), m.Weight())
+
+		m.expiry = time.Hour
+		m.Set("e", 5)
+		m.Clear()
+		require.Equal(t, int64(0), m.Weight())
+	})
 }
