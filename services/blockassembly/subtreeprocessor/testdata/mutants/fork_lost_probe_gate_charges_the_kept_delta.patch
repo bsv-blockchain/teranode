@@ -1,14 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
-index c060465e6..db736c0fa 100644
+index 3e25a62bb..607ddd53e 100644
 --- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
 +++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
-@@ -134,7 +134,8 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
+@@ -138,7 +138,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
  	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
  	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
  	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
--	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil)
-+	// mutant: the gate charges only the kept delta, not the peak while it is built
-+	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+lost.TransactionCount*forkLostNodeBytes+e.txCount*32, nil)
+-	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+3*lost.TransactionCount*forkLostNodeBytes+4*e.txCount*32, nil, nil)
++	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+lost.TransactionCount*forkLostNodeBytes+e.txCount*32, nil, nil)
  	if err != nil {
  		return err
  	}
