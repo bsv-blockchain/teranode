@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	aeropruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -1832,6 +1833,319 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		require.NoError(t, <-a, "pod 3's late rewrite writes the same bytes")
 		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
 	})
+
+	t.Run("a pod killed before its last slot move", func(t *testing.T) {
+		killedPodRepairs(t, ctx, logger, client, store, batch)
+	})
+}
+
+// killedPodRepairs kills pod 3 at each point between its create and its last slot move, then lets
+// each repairer find what it left. T spends P1, P2 (a page) and P3; pod 9 spent P2 and P3 first, so
+// pod 3 creates T at its own 41,000 with inputs 1 and 2 owed. Every repairer leaves every slot at
+// 41,000; the debt goes once every listed slot is answered.
+func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, client *uaerospike.Client, store *teranodeaerospike.Store,
+	batch int) {
+	pod3, pod9, third := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
+
+	type race struct {
+		parents [3]*bt.Tx
+		child   *bt.Tx
+	}
+
+	newRace := func(t *testing.T, seed uint32) race {
+		p1, p2, child := laneRaceParents(t, ctx, store, seed, batch)
+
+		p3 := laneParent(t, seed+2, 1)
+		_, err := store.Create(ctx, p3, 100, utxo.WithLanePosition(lane.Pack(2, uint64(seed+2))))
+		require.NoError(t, err)
+
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: p3.TxIDChainHash(), Vout: 0, LockingScript: p3.Outputs[0].LockingScript,
+			Satoshis: p3.Outputs[0].Satoshis}))
+
+		return race{parents: [3]*bt.Tx{p1, p2, p3}, child: child}
+	}
+
+	// Each input's parent record and the output's offset in it: P2's output is on its first page.
+	where := [3]struct{ record, offset uint32 }{{0, 0}, {1, 1}, {0, 0}}
+
+	slots := func(t *testing.T, r race) [3]uint64 {
+		t.Helper()
+
+		var out [3]uint64
+
+		for i, p := range r.parents {
+			v, ok := recordBin(t, client, store, p, where[i].record, fields.SpendingLanePositions)
+			require.True(t, ok)
+			out[i] = slotLanes(t, v)[where[i].offset]
+		}
+
+		return out
+	}
+
+	owed := func(t *testing.T, r race) []uint32 {
+		t.Helper()
+
+		v, ok := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
+		if !ok {
+			return nil
+		}
+
+		list, isList := v.([]interface{})
+		require.True(t, isList, "the owed bin is a list, got %T", v)
+
+		out := make([]uint32, len(list))
+		for i, e := range list {
+			out[i] = uint32(e.(int)) //nolint:gosec,forcetypeassert // a test's small input index
+		}
+
+		return out
+	}
+
+	// pruner moves each listed slot that names another position, as checkUnminedSlots finds it: from
+	// the parent's utxos entry, the slot it judged and the record's own position. A slot already moved
+	// is never revisited, so its index stays listed.
+	pruner := func(t *testing.T, r race) {
+		t.Helper()
+
+		var slotsOwed []aeropruner.OwedSlot
+
+		for _, in := range owed(t, r) {
+			if got := slots(t, r)[in]; got != pod3 {
+				v, ok := recordBin(t, client, store, r.parents[in], where[in].record, fields.Utxos)
+				require.True(t, ok)
+
+				entry, isEntry := v.([]interface{})[where[in].offset].([]byte)
+				require.True(t, isEntry)
+
+				slotsOwed = append(slotsOwed, aeropruner.OwedSlot{Parent: *r.parents[in].TxIDChainHash(),
+					Output: r.child.Inputs[in].PreviousTxOutIndex, Entry: entry, From: got, To: pod3})
+			}
+		}
+
+		require.NoError(t, store.MoveOwedSlots(ctx, slotsOwed))
+	}
+
+	scripted := func(t *testing.T, positions ...uint64) {
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+	}
+
+	repairers := []struct {
+		name   string
+		repair func(t *testing.T, r race)
+		// lingers is whether a listed index whose slot was already moved stays listed.
+		lingers bool
+	}{
+		{name: "a later validation", repair: func(t *testing.T, r race) {
+			scripted(t, third)
+
+			_, _, err := store.SpendAndCreate(ctx, r.child, 101)
+			if err != nil {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
+		}},
+		{name: "a below-checkpoint list's repeat", repair: func(t *testing.T, r race) {
+			scripted(t, third)
+
+			results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{r.child}, 101, utxo.WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Contains(t, []utxo.SpendAndCreateMultiStatus{utxo.MultiTxCreated, utxo.MultiTxExisted}, results[0].Status, results[0].Err)
+		}},
+		{name: "two later validations at once", repair: func(t *testing.T, r race) {
+			scripted(t, third, lane.Pack(22, 78))
+
+			var wg sync.WaitGroup
+
+			errs := make([]error, 2)
+
+			for i := range errs {
+				wg.Add(1)
+
+				go func() {
+					defer wg.Done()
+
+					_, _, errs[i] = store.SpendAndCreate(ctx, r.child, 101)
+				}()
+			}
+
+			wg.Wait()
+
+			for _, err := range errs {
+				if err != nil {
+					require.ErrorIs(t, err, errors.ErrTxExists)
+				}
+			}
+		}},
+		{name: "the pruner", repair: pruner, lingers: true},
+	}
+
+	for k, kill := range []struct {
+		name string
+		// moves and settles are how many of pod 3's slot moves and settled indexes land before it
+		// dies, -1 for all; spendsOnly is a pod that dies before its create.
+		moves, settles int
+		spendsOnly     bool
+		// leftSlots and leftOwed are what the kill leaves.
+		leftSlots [3]uint64
+		leftOwed  []uint32
+	}{
+		{name: "before its create", spendsOnly: true, leftSlots: [3]uint64{pod3, pod9, pod9}},
+		{name: "after its create, before its moves", leftSlots: [3]uint64{pod3, pod9, pod9}, leftOwed: []uint32{1, 2}},
+		{name: "partway through its moves", moves: 1, leftSlots: [3]uint64{pod3, pod3, pod9}, leftOwed: []uint32{1, 2}},
+		{name: "after its moves, before it settles", moves: -1, leftSlots: [3]uint64{pod3, pod3, pod3}, leftOwed: []uint32{1, 2}},
+		{name: "partway through its settle", moves: -1, settles: 1, leftSlots: [3]uint64{pod3, pod3, pod3}, leftOwed: []uint32{2}},
+		{name: "never, the control", moves: -1, settles: -1, leftSlots: [3]uint64{pod3, pod3, pod3}},
+	} {
+		for j, repairer := range repairers {
+			if kill.spendsOnly && repairer.lingers {
+				continue // no record: nothing for the pruner to read
+			}
+
+			t.Run(kill.name+", then "+repairer.name, func(t *testing.T) {
+				r := newRace(t, uint32(400+40*k+4*j)) //nolint:gosec // small indexes
+
+				_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+				require.NoError(t, err)
+
+				if kill.spendsOnly {
+					_, err = store.SpendInputsWithLanePosition(ctx, r.child, 101, pod3, 0)
+				} else {
+					_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store, moves: kill.moves, settles: kill.settles}, r.child, 101,
+						utxo.WithProposedLanePosition(pod3))
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, kill.leftSlots, slots(t, r), "what the kill leaves in the slots")
+
+				if !kill.spendsOnly {
+					require.Equal(t, kill.leftOwed, owed(t, r), "what the kill leaves owed")
+				}
+
+				repairer.repair(t, r)
+
+				md, err := store.Get(ctx, r.child.TxIDChainHash(), fields.LanePosition)
+				require.NoError(t, err)
+				require.Equal(t, pod3, md.LanePosition)
+				require.Equal(t, [3]uint64{pod3, pod3, pod3}, slots(t, r), "every slot names T at its record's position")
+
+				var stillOwed []uint32
+
+				if repairer.lingers {
+					for _, in := range kill.leftOwed {
+						if kill.leftSlots[in] == pod3 {
+							stillOwed = append(stillOwed, in)
+						}
+					}
+				}
+
+				require.Equal(t, stillOwed, owed(t, r), "the debt goes once its slots are answered")
+			})
+		}
+	}
+
+	// The pruner never brings back a parent today's rule deleted: the move finds no record, and the
+	// debt is settled, since the slot is gone with it.
+	t.Run("the pruner's move on a deleted parent writes nothing", func(t *testing.T) {
+		r := newRace(t, 700)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry, isEntry := v.([]interface{})[0].([]byte)
+		require.True(t, isEntry)
+
+		p3Key, kErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(r.parents[2].TxIDChainHash(), 0))
+		require.NoError(t, kErr)
+
+		_, kErr = client.Delete(nil, p3Key)
+		require.NoError(t, kErr)
+
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: pod9, To: pod3}}))
+
+		exists, kErr := client.Exists(nil, p3Key)
+		require.NoError(t, kErr)
+		require.False(t, exists, "the deleted parent stays deleted")
+		require.Equal(t, []uint32{1}, owed(t, r), "the deleted parent's slot is settled, P2's is still owed")
+	})
+
+	// A settle names the position the moves went to; a record holding another, as one deleted and
+	// created again, keeps its list.
+	t.Run("a settle for another position leaves the list", func(t *testing.T) {
+		r := newRace(t, 720)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod9, []uint32{1, 2}))
+		require.Equal(t, []uint32{1, 2}, owed(t, r))
+
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, []uint32{2, 5}))
+		require.Equal(t, []uint32{1}, owed(t, r), "an index it does not hold is ignored")
+	})
+
+	// A move whose entry names another spender, as a slot reused after T's spend was undone, is
+	// filtered out and its slot left as it is.
+	t.Run("the pruner leaves a slot another spender holds", func(t *testing.T) {
+		r := newRace(t, 710)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry := slices.Clone(v.([]interface{})[0].([]byte)) //nolint:forcetypeassert // the spent entry
+		entry[2*chainhash.HashSize] ^= 1                     // another input index
+
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: pod9, To: pod3}}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r), "nothing moved")
+		require.Equal(t, []uint32{1, 2}, owed(t, r))
+	})
+}
+
+// errKilled is what a killed pod's store calls answer: nothing it would send from there reaches the
+// store.
+var errKilled = errors.NewServiceUnavailableError("the pod was killed")
+
+// killedStore is a validator pod that dies between its create and its last slot move: moves of its
+// slot moves land, then it dies; or it makes all of them (-1) and settles settles indexes (-1: all)
+// first. The zero value dies right after its create.
+type killedStore struct {
+	*teranodeaerospike.Store
+	moves, settles int
+}
+
+func (k *killedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
+	if k.moves < 0 {
+		return k.Store.RewriteSlotLanePositions(ctx, rewrites)
+	}
+
+	if k.moves > 0 {
+		_ = k.Store.RewriteSlotLanePositions(ctx, rewrites[:min(k.moves, len(rewrites))])
+	}
+
+	return errKilled
+}
+
+func (k *killedStore) SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, inputs []uint32) error {
+	if k.settles < 0 {
+		return k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs)
+	}
+
+	if k.settles > 0 {
+		_ = k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs[:min(k.settles, len(inputs))])
+	}
+
+	return errKilled
 }
 
 // A below-checkpoint list's combined call proposes its bulk-taken position: another validator's

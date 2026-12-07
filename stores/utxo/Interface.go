@@ -368,6 +368,14 @@ type CreateOptions struct {
 	// count, and leaves a list too long for the record off. The SQL column is installed and not
 	// written in this build. A store never reads a parent to fill it.
 	ParentLanePositions []uint64
+
+	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a
+	// lane position other than the one the create carries, which the create records on the record
+	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
+	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// Aerospike writes it; a list ignores it.
+	SlotMovesOwed *[]uint32
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -435,6 +443,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
 		copy(c.MinedBlockInfos, o.MinedBlockInfos)
@@ -525,6 +534,14 @@ func WithProposedLanePosition(position uint64) CreateOption {
 func WithParentLanePositions(positions []uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.ParentLanePositions = positions
+	}
+}
+
+// WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
+// CreateOptions.SlotMovesOwed.
+func WithSlotMovesOwed(inputs []uint32) CreateOption {
+	return func(o *CreateOptions) {
+		o.SlotMovesOwed = &inputs
 	}
 }
 

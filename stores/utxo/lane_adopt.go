@@ -25,6 +25,14 @@ import (
 //
 // A record that already exists wins: when a lane spend's create answers ErrTxExists, the record's
 // own position is read once and T's slots are rewritten to it.
+//
+// A pod can die between its create and its rewrites, which would leave a slot naming a position
+// no record holds and keep its parent from being pruned for good. So a create that has slots to
+// move records their input indexes on T's own record, in the same write (fields.SlotMovesOwed),
+// and whoever moves a listed slot to T's position removes its index: the pod itself after its
+// rewrites, a later validation of T that finds the record (keepRecordLanePosition), which a
+// below-checkpoint list's repeat makes too, or the pruner when it keeps a parent for a slot T's
+// record lists. With no race nothing is recorded and nothing extra is read or sent.
 
 // SlotLaneRewrite is one parent output's slot to move to an adopted position.
 type SlotLaneRewrite struct {
@@ -48,12 +56,18 @@ type SlotLaneRewriter interface {
 	// holds To, so a repeat changes nothing and a slot naming another spender is never touched; those
 	// are counted, not failed. It returns an error when any write failed or its outcome is unknown.
 	RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) error
+
+	// SettleSlotLaneMoves removes inputs from the slot moves txid's record owes
+	// (fields.SlotMovesOwed), only while the record holds position, and removes the list with its
+	// last index. A record without the list, with another position, or gone, is left as it is.
+	SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, inputs []uint32) error
 }
 
-// LanePositionReader is a store that can read one record's own lane position.
-type LanePositionReader interface {
-	// ReadLanePosition returns txid's own lane position, lane.None when its record holds none.
-	ReadLanePosition(ctx context.Context, txid *chainhash.Hash) (uint64, error)
+// RecordLaneReader is a store that can read what one record holds of the lane rule.
+type RecordLaneReader interface {
+	// ReadRecordLanes returns txid's own lane position, lane.None when its record holds none, and the
+	// input indexes whose slot moves its create recorded as owed, nil for none.
+	ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (position uint64, owed []uint32, err error)
 }
 
 // AdoptedLanePosition applies the first-input rule to one transaction's spends, which carried
@@ -156,6 +170,49 @@ func AppendSlotLaneRewrites(dst []SlotLaneRewrite, spends []*Spend, proposed, to
 	return dst
 }
 
+// SlotMoveInputs is the input index of each rewrite's spend, which a create records as owed. A
+// rewrite without its spending data names no input; the store refuses to send it.
+func SlotMoveInputs(rewrites []SlotLaneRewrite) []uint32 {
+	inputs := make([]uint32, 0, len(rewrites))
+
+	for _, r := range rewrites {
+		if r.Spend != nil && r.Spend.SpendingData != nil {
+			inputs = append(inputs, uint32(r.Spend.SpendingData.Vin)) //nolint:gosec // an input index fits
+		}
+	}
+
+	return inputs
+}
+
+// repaySlotLaneMoves sends rewrites, which txid's record at position lists as owed, and once every
+// one has landed or found nothing to move, removes them from the record's list. A rewrite that
+// failed leaves the whole list for a later repair, which is safe to repeat.
+func repaySlotLaneMoves(ctx context.Context, store any, txid *chainhash.Hash, position uint64, rewrites []SlotLaneRewrite) error {
+	if err := SendSlotLaneRewrites(ctx, store, rewrites); err != nil {
+		return err
+	}
+
+	return settleSlotLaneMoves(ctx, store, txid, position, SlotMoveInputs(rewrites))
+}
+
+// settleSlotLaneMoves removes inputs from txid's owed slot moves; nothing when there are none.
+func settleSlotLaneMoves(ctx context.Context, store any, txid *chainhash.Hash, position uint64, inputs []uint32) error {
+	if len(inputs) == 0 {
+		return nil
+	}
+
+	rewriter, ok := store.(SlotLaneRewriter)
+	if !ok {
+		return errors.NewProcessingError("[settleSlotLaneMoves] %s owes %d slot moves and the store cannot settle them", txid, len(inputs))
+	}
+
+	if err := rewriter.SettleSlotLaneMoves(ctx, txid, position, inputs); err != nil {
+		return errors.NewStorageError("[settleSlotLaneMoves] settling %d slot moves of %s", len(inputs), txid, err)
+	}
+
+	return nil
+}
+
 // SendSlotLaneRewrites sends rewrites to store in one call, nothing when there are none. A store that
 // cannot rewrite fails.
 func SendSlotLaneRewrites(ctx context.Context, store any, rewrites []SlotLaneRewrite) error {
@@ -181,24 +238,64 @@ func SendSlotLaneRewrites(ctx context.Context, store any, rewrites []SlotLaneRew
 // call created without spending first (a below-checkpoint list's first wave), or slots written before
 // this rule, can disagree with adopted. The read runs only on ErrTxExists, never on a create that
 // wrote its record.
+//
+// The same read gives the slot moves the record's create recorded as owed, left by a pod that died
+// before it made them. Each spend here that repeated an earlier one answered what its slot holds, so
+// once the moves land every owed input among them names the record's position, and it is settled.
 func keepRecordLanePosition(ctx context.Context, s SequentialStore, txid *chainhash.Hash, spends []*Spend, proposed, adopted uint64,
 	caller Caller) error {
 	target := adopted
 
-	if reader, ok := s.(LanePositionReader); ok {
-		recordPosition, err := reader.ReadLanePosition(ctx, txid)
+	var owed []uint32
+
+	if reader, ok := s.(RecordLaneReader); ok {
+		recordPosition, recordOwed, err := reader.ReadRecordLanes(ctx, txid)
 		if err != nil {
 			return errors.NewStorageError("[keepRecordLanePosition] reading %s's lane position", txid, err)
 		}
 
-		if lane.Valid(recordPosition) && recordPosition != adopted {
-			target = recordPosition
+		if lane.Valid(recordPosition) {
+			owed = recordOwed
 
-			prometheusLaneAdoptions.WithLabelValues(caller.String(), laneAdoptRecord).Inc()
+			if recordPosition != adopted {
+				target = recordPosition
+
+				prometheusLaneAdoptions.WithLabelValues(caller.String(), laneAdoptRecord).Inc()
+			}
 		}
 	}
 
-	return moveSlotLanePositions(ctx, s, spends, proposed, target)
+	if err := moveSlotLanePositions(ctx, s, spends, proposed, target); err != nil {
+		return err
+	}
+
+	return settleSlotLaneMoves(ctx, s, txid, target, answeredInputs(spends, owed))
+}
+
+// answeredInputs is the inputs of owed whose spend repeated an earlier one and answered what its slot
+// holds (Spend.SlotLaneHeld), in owed's order; nil when owed is empty.
+func answeredInputs(spends []*Spend, owed []uint32) []uint32 {
+	if len(owed) == 0 {
+		return nil
+	}
+
+	answered := make(map[uint32]bool, len(spends))
+
+	for _, sp := range spends {
+		if sp != nil && sp.SlotLaneHeld && sp.SpendingData != nil {
+			answered[uint32(sp.SpendingData.Vin)] = true //nolint:gosec // an input index fits
+		}
+	}
+
+	var inputs []uint32
+
+	for _, in := range owed {
+		if answered[in] {
+			inputs = append(inputs, in)
+		}
+	}
+
+	return inputs
 }
 
 // FollowRecordLanePosition moves the slots of a spend-only call to position, the position of the

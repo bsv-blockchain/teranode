@@ -1546,6 +1546,84 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 		})
 	}
 
+	// A mismatch is moved only when the spender's record lists the slot's input as owed, and then to
+	// the record's own position, within a bound, unless the pass's budget is spent.
+	own := lane.Pack(9, 1000)
+
+	for _, tc := range []struct {
+		name    string
+		owed    interface{} // the spender record's slotMovesOwed bin, nil for none
+		spend   bool        // the record read spends the pass's budget
+		moveErr error
+		want    string
+		moved   bool
+	}{
+		{name: "the record lists the input", owed: []interface{}{3, 0}, want: lanereader.SlotCheckOwed, moved: true},
+		{name: "the record lists another input", owed: []interface{}{1}, want: lanereader.SlotCheckMismatch},
+		{name: "the record lists nothing", want: lanereader.SlotCheckMismatch},
+		{name: "the budget runs out before the move", owed: []interface{}{0}, spend: true, want: lanereader.SlotCheckOwed},
+		{name: "a failed move waits for a later pass", owed: []interface{}{0}, moveErr: aerospike.ErrTimeout, want: lanereader.SlotCheckOwed, moved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService(t)
+			calls := 0
+
+			svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+				calls++
+
+				br := records[0].BatchRec()
+
+				if calls == 1 {
+					br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{svc.fieldUtxos: spentUtxo("e", stale)}}
+
+					return nil
+				}
+
+				require.True(t, bytesEqualDigest(br.Key, stale), "the spender's master record")
+
+				bins := aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(own))}
+				if tc.owed != nil {
+					bins[fields.SlotMovesOwed.String()] = tc.owed
+				}
+
+				br.Record = &aerospike.Record{Key: br.Key, Bins: bins}
+
+				if tc.spend {
+					spent := time.Now().Add(-time.Second)
+					svc.laneJudgeDeadline.Store(&spent)
+				}
+
+				return nil
+			}
+
+			var moved []OwedSlot
+
+			svc.moveOwedSlots = func(ctx context.Context, owed []OwedSlot) error {
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded, "the move is bounded")
+
+				moved = owed
+
+				return tc.moveErr
+			}
+
+			before := slotChecks(tc.want)
+
+			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+			l.checkUnminedSlots([]laneSlotCheck{{parent: parent, output: 4, pos: laneUnmined}})
+			l.judge.Done()
+
+			require.Equal(t, 2, calls, "the two reads the check always made, and no other")
+			require.Equal(t, before+1, slotChecks(tc.want))
+
+			if tc.moved {
+				require.Equal(t, []OwedSlot{{Parent: parent, Output: 4, Entry: spentUtxo("e", stale), From: laneUnmined, To: own}}, moved)
+			} else {
+				require.Nil(t, moved, "nothing moved")
+			}
+		})
+	}
+
 	t.Run("nothing to check reads nothing", func(t *testing.T) {
 		svc := newTestService(t)
 		svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
@@ -1582,13 +1660,14 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 		l := &laneShadow{s: svc}
 		rec := &aerospike.Result{Record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUtxos: []interface{}{spentUtxo("e", stale), make([]byte, 32)}}}}
 
-		require.Equal(t, &stale, l.spenderFromBins(rec, 0))
-		require.Nil(t, l.spenderFromBins(rec, 1), "unspent")
-		require.Nil(t, l.spenderFromBins(rec, 2), "past the list")
-		require.Nil(t, l.spenderFromBins(rec, uint32(svc.utxoBatchSize)), "on a page") //nolint:gosec // a test batch size
+		require.Equal(t, spentUtxo("e", stale), l.entryFromBins(rec, 0))
+		require.Equal(t, &stale, spenderOfEntry(l.entryFromBins(rec, 0)))
+		require.Nil(t, l.entryFromBins(rec, 1), "unspent")
+		require.Nil(t, l.entryFromBins(rec, 2), "past the list")
+		require.Nil(t, l.entryFromBins(rec, uint32(svc.utxoBatchSize)), "on a page") //nolint:gosec // a test batch size
 
 		delete(rec.Record.Bins, svc.fieldUtxos)
-		require.Nil(t, l.spenderFromBins(rec, 0), "the query did not carry the bin")
+		require.Nil(t, l.entryFromBins(rec, 0), "the query did not carry the bin")
 	})
 }
 

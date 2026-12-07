@@ -3,12 +3,14 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"math"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	aeropruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -28,54 +30,87 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 		return nil
 	}
 
-	records := make([]aerospike.BatchRecordIfc, 0, len(rewrites))
+	moves := make([]slotMove, len(rewrites))
 
-	for _, r := range rewrites {
+	for i, r := range rewrites {
 		sp := r.Spend
-		if sp == nil || sp.TxID == nil || sp.UTXOHash == nil || sp.SpendingData == nil || !lane.Valid(r.From) || !lane.Valid(r.To) {
+		if sp == nil || sp.TxID == nil || sp.UTXOHash == nil || sp.SpendingData == nil {
 			return errors.NewInvalidArgumentError("[RewriteSlotLanePositions] a rewrite without its spend or positions")
 		}
-
-		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(sp.TxID, sp.Vout, s.utxoBatchSize))
-		if err != nil {
-			return errors.NewProcessingError("[RewriteSlotLanePositions][%s:%d] key", sp.TxID, sp.Vout, err)
-		}
-
-		offset := int(s.calculateOffsetForOutput(sp.Vout))
 
 		spent := make([]byte, 0, chainhash.HashSize+36)
 		spent = append(spent, sp.UTXOHash[:]...)
 		spent = append(spent, sp.SpendingData.Bytes()...)
 
+		moves[i] = slotMove{parent: sp.TxID, vout: sp.Vout, spent: spent, from: r.From, to: r.To}
+	}
+
+	_, err := s.moveSlots(ctx, moves)
+
+	return err
+}
+
+// slotMove is one parent output's slot to move: the output (parent, vout), its utxos entry while
+// spent by the spender (spent: the output's hash, the spender's txid and input index), and the
+// positions the slot may hold (from) and is moved to (to).
+type slotMove struct {
+	parent *chainhash.Hash
+	vout   uint32
+	spent  []byte
+	from   uint64
+	to     uint64
+}
+
+// moveSlots sends moves in one batch (RewriteSlotLanePositions) and counts each outcome. landed[i] is
+// whether move i's slot now holds its to or is not its spender's to move: written, filtered out or
+// its record gone. It returns an error when any write failed or its outcome is unknown.
+func (s *Store) moveSlots(ctx context.Context, moves []slotMove) (landed []bool, err error) {
+	records := make([]aerospike.BatchRecordIfc, 0, len(moves))
+
+	for _, m := range moves {
+		if m.parent == nil || len(m.spent) != 2*chainhash.HashSize+4 || !lane.Valid(m.from) || !lane.Valid(m.to) {
+			return nil, errors.NewInvalidArgumentError("[RewriteSlotLanePositions] a rewrite without its spend or positions")
+		}
+
+		key, kErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(m.parent, m.vout, s.utxoBatchSize))
+		if kErr != nil {
+			return nil, errors.NewProcessingError("[RewriteSlotLanePositions][%s:%d] key", m.parent, m.vout, kErr)
+		}
+
+		offset := int(s.calculateOffsetForOutput(m.vout))
+
 		policy := aerospike.NewBatchWritePolicy()
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
 		policy.Expiration = aerospike.TTLDontUpdate
-		policy.FilterExpression = slotNamesSpender(offset, spent, r.From, r.To)
+		policy.FilterExpression = slotNamesSpender(offset, m.spent, m.from, m.to)
 
 		records = append(records, aerospike.NewBatchWrite(policy, key,
-			aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendingLanePositions.String(), offset*slotLanePositionSize*8, slotLanePositionSize*8, slotLaneBytes(r.To))))
+			aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendingLanePositions.String(), offset*slotLanePositionSize*8, slotLanePositionSize*8, slotLaneBytes(m.to))))
 	}
 
 	batchPolicy, err := s.deadlineBatchPolicy(ctx)
 	if err != nil {
 		utxo.CountLaneSlotRewrites(laneStoreName, utxo.LaneSlotRewriteFailed, len(records))
-		return errors.NewContextCanceledError("[RewriteSlotLanePositions] no time left for %d slot rewrites", len(records), err)
+		return nil, errors.NewContextCanceledError("[RewriteSlotLanePositions] no time left for %d slot rewrites", len(records), err)
 	}
 
 	err = s.batchOperate(batchPolicy, records)
 
+	landed = make([]bool, len(records))
 	written, skipped, failed := 0, 0, 0
 
-	for _, r := range records {
+	for i, r := range records {
 		var aErr aerospike.Error
 
 		switch recErr := r.BatchRec().Err; {
 		case err == nil && recErr == nil:
 			written++
+			landed[i] = true
 		case err == nil && errors.As(recErr, &aErr) && aErr.Matches(types.FILTERED_OUT, types.KEY_NOT_FOUND_ERROR):
 			// The output is no longer spent by this spender at either position, or its record is
 			// gone: the slot is not this transaction's to move.
 			skipped++
+			landed[i] = true
 		default:
 			failed++
 		}
@@ -86,14 +121,14 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 	utxo.CountLaneSlotRewrites(laneStoreName, utxo.LaneSlotRewriteFailed, failed)
 
 	if err != nil {
-		return errors.NewStorageError("[RewriteSlotLanePositions] %d slot rewrites", len(records), err)
+		return landed, errors.NewStorageError("[RewriteSlotLanePositions] %d slot rewrites", len(records), err)
 	}
 
 	if failed > 0 {
-		return errors.NewStorageError("[RewriteSlotLanePositions] %d of %d slot rewrites not written", failed, len(records))
+		return landed, errors.NewStorageError("[RewriteSlotLanePositions] %d of %d slot rewrites not written", failed, len(records))
 	}
 
-	return nil
+	return landed, nil
 }
 
 // slotNamesSpender passes a record while the utxos entry at offset is spent (the output's hash and
@@ -124,17 +159,166 @@ func slotLaneBytes(position uint64) []byte {
 	return b
 }
 
-// ReadLanePosition implements utxo.LanePositionReader: the master record's own lane position.
-func (s *Store) ReadLanePosition(ctx context.Context, txid *chainhash.Hash) (uint64, error) {
-	md, err := s.Get(ctx, txid, fields.LanePosition)
-	if err != nil {
-		return lane.None, err
+// SettleSlotLaneMoves implements utxo.SlotLaneRewriter: one write on txid's master record that
+// removes inputs from its slotMovesOwed list and deletes the bin once the list is empty, applied only
+// while the record holds position and the bin. It is update-only and keeps the record's expiry, so a
+// record that is gone is not written again, and the batch is cut to ctx's deadline.
+func (s *Store) SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, inputs []uint32) error {
+	if len(inputs) == 0 {
+		return nil
 	}
 
-	return md.LanePosition, nil
+	key, kErr := aerospike.NewKey(s.namespace, s.setName, txid.CloneBytes())
+	if kErr != nil {
+		return errors.NewProcessingError("[SettleSlotLaneMoves][%s] key", txid, kErr)
+	}
+
+	values := make([]any, len(inputs))
+	for i, in := range inputs {
+		values[i] = int(in)
+	}
+
+	bin := fields.SlotMovesOwed.String()
+
+	policy := aerospike.NewBatchWritePolicy()
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.Expiration = aerospike.TTLDontUpdate
+	policy.FilterExpression = aerospike.ExpAnd(ownLanePosition(position), aerospike.ExpBinExists(bin))
+
+	record := aerospike.NewBatchWrite(policy, key,
+		aerospike.ListRemoveByValueListOp(bin, values, aerospike.ListReturnTypeNone),
+		// Deletes the bin when the removal emptied it, and writes nothing otherwise.
+		aerospike.ExpWriteOp(bin, aerospike.ExpCond(
+			aerospike.ExpEq(aerospike.ExpListSize(aerospike.ExpListBin(bin)), aerospike.ExpIntVal(0)), aerospike.ExpNilValue(),
+			aerospike.ExpUnknown(),
+		), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail),
+	)
+
+	batchPolicy, err := s.deadlineBatchPolicy(ctx)
+	if err != nil {
+		return errors.NewContextCanceledError("[SettleSlotLaneMoves] no time left to settle %d slot moves of %s", len(inputs), txid, err)
+	}
+
+	if err := s.batchOperate(batchPolicy, []aerospike.BatchRecordIfc{record}); err != nil {
+		return errors.NewStorageError("[SettleSlotLaneMoves] settling %d slot moves of %s", len(inputs), txid, err)
+	}
+
+	var aErr aerospike.Error
+
+	switch recErr := record.BatchRec().Err; {
+	case recErr == nil:
+	case errors.As(recErr, &aErr) && aErr.Matches(types.FILTERED_OUT, types.KEY_NOT_FOUND_ERROR):
+		// No list to settle, another position, or no record: nothing is owed here.
+	default:
+		return errors.NewStorageError("[SettleSlotLaneMoves] settling %d slot moves of %s", len(inputs), txid, recErr)
+	}
+
+	return nil
+}
+
+// slotMovesOwedBin is the slotMovesOwed bin a create writes: one integer input index per owed move.
+func slotMovesOwedBin(owed []uint32) *aerospike.Bin {
+	list := make([]int, len(owed))
+	for i, in := range owed {
+		list[i] = int(in)
+	}
+
+	return aerospike.NewBin(fields.SlotMovesOwed.String(), list)
+}
+
+// decodeSlotMovesOwed decodes a slotMovesOwed bin, nil when absent or malformed.
+func decodeSlotMovesOwed(v interface{}) []uint32 {
+	list, ok := v.([]interface{})
+	if !ok || len(list) == 0 {
+		return nil
+	}
+
+	owed := make([]uint32, len(list))
+
+	for i, e := range list {
+		in, ok := e.(int)
+		if !ok || in < 0 || int64(in) > math.MaxUint32 {
+			return nil
+		}
+
+		owed[i] = uint32(in) //nolint:gosec // checked above
+	}
+
+	return owed
+}
+
+// ReadRecordLanes implements utxo.RecordLaneReader: one read of the master record's lanePos and
+// slotMovesOwed bins, under ctx's deadline.
+func (s *Store) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, []uint32, error) {
+	key, kErr := aerospike.NewKey(s.namespace, s.setName, txid.CloneBytes())
+	if kErr != nil {
+		return lane.None, nil, errors.NewProcessingError("[ReadRecordLanes][%s] key", txid, kErr)
+	}
+
+	record := aerospike.NewBatchRead(aerospike.NewBatchReadPolicy(), key, []string{fields.LanePosition.String(), fields.SlotMovesOwed.String()})
+
+	policy, err := s.deadlineBatchPolicy(ctx)
+	if err != nil {
+		return lane.None, nil, errors.NewContextCanceledError("[ReadRecordLanes] no time left to read %s", txid, err)
+	}
+
+	if err := s.batchOperate(policy, []aerospike.BatchRecordIfc{record}); err != nil {
+		return lane.None, nil, errors.NewStorageError("[ReadRecordLanes] reading %s", txid, err)
+	}
+
+	rec := record.BatchRec()
+
+	var aErr aerospike.Error
+
+	switch {
+	case rec.Err != nil && errors.As(rec.Err, &aErr) && aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+		return lane.None, nil, errors.NewTxNotFoundError("[ReadRecordLanes] %s not found", txid)
+	case rec.Err != nil:
+		return lane.None, nil, errors.NewStorageError("[ReadRecordLanes] reading %s", txid, rec.Err)
+	case rec.Record == nil:
+		return lane.None, nil, errors.NewTxNotFoundError("[ReadRecordLanes] %s not found", txid)
+	}
+
+	position := lane.None
+	if p, ok := rec.Record.Bins[fields.LanePosition.String()].(int); ok {
+		position = lane.FromSigned(int64(p))
+	}
+
+	return position, decodeSlotMovesOwed(rec.Record.Bins[fields.SlotMovesOwed.String()]), nil
+}
+
+// MoveOwedSlots is the pruner's repair of the slot moves a spender's record lists as owed
+// (aeropruner.Options.MoveOwedSlots): each slot is moved as RewriteSlotLanePositions moves one, and
+// each move that landed is settled on its spender's record. It returns the first error.
+func (s *Store) MoveOwedSlots(ctx context.Context, owed []aeropruner.OwedSlot) error {
+	if len(owed) == 0 {
+		return nil
+	}
+
+	moves := make([]slotMove, len(owed))
+	for i := range owed {
+		moves[i] = slotMove{parent: &owed[i].Parent, vout: owed[i].Output, spent: owed[i].Entry, from: owed[i].From, to: owed[i].To}
+	}
+
+	landed, err := s.moveSlots(ctx, moves)
+
+	for i, ok := range landed {
+		if !ok {
+			continue
+		}
+
+		spender := chainhash.Hash(owed[i].Entry[chainhash.HashSize : 2*chainhash.HashSize])
+		input := binary.LittleEndian.Uint32(owed[i].Entry[2*chainhash.HashSize:])
+
+		if settleErr := s.SettleSlotLaneMoves(ctx, &spender, owed[i].To, []uint32{input}); settleErr != nil && err == nil {
+			err = settleErr
+		}
+	}
+
+	return err
 }
 
 var (
-	_ utxo.SlotLaneRewriter   = (*Store)(nil)
-	_ utxo.LanePositionReader = (*Store)(nil)
+	_ utxo.SlotLaneRewriter = (*Store)(nil)
+	_ utxo.RecordLaneReader = (*Store)(nil)
 )

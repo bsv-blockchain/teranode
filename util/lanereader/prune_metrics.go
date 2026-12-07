@@ -59,7 +59,7 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "slot_checks_total",
-			Help:      "Slots of a spender that kept its parent as spender_unmined, checked against the spender's own record, by store and outcome (match; mismatch, a slot naming a position its spender burned when two validators raced, which keeps the parent for good and is counted, never repaired; no_position, a spender record written before lane positions; no_record; unread; parent_deleted, a parent today's rule deleted before the check, whose spender is not read). Only spender_unmined verdicts are checked, so a settled parent costs no read",
+			Help:      "Slots of a spender that kept its parent as spender_unmined, checked against the spender's own record, by store and outcome (match; mismatch, a slot naming a position its spender burned when two validators raced, which keeps the parent for good and is counted, never repaired; owed, such a slot whose spender's record lists its move as owed, which the pruner moves to the record's position; no_position, a spender record written before lane positions; no_record; unread; parent_deleted, a parent today's rule deleted before the check, whose spender is not read). Only spender_unmined verdicts are checked, so a settled parent costs no read",
 		}, []string{"store", "outcome"})
 	})
 }

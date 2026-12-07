@@ -449,8 +449,12 @@ const (
 	// SlotCheckMatch: the spender's record holds the position its slot names.
 	SlotCheckMatch = "match"
 	// SlotCheckMismatch: the spender's record holds another position, so the slot names one its
-	// spender burned. Counted, never repaired.
+	// spender burned, and lists no owed move for it. Counted, never repaired.
 	SlotCheckMismatch = "mismatch"
+	// SlotCheckOwed: the spender's record holds another position and lists the slot's input among
+	// the slot moves its create recorded as owed, so the pruner moves the slot to the record's
+	// position.
+	SlotCheckOwed = "owed"
 	// SlotCheckNoRecord: the slot's spender has no record.
 	SlotCheckNoRecord = "no_record"
 	// SlotCheckNoPosition: the spender's record holds no position, as one written before lane
