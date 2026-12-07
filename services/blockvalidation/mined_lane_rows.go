@@ -168,9 +168,10 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
-	// From the higher of the block's height and the current one, as the subtree file's writers count
-	// it: an older block's subtree file, validated during catch-up, is kept from the current height.
-	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + u.subtreeBlockHeightRetention
+	// From the higher of the block's height and the current one, and with the longer of the two
+	// retentions the subtree file's writers use: an older block's subtree file, validated during
+	// catch-up, is kept from the current height, and block assembly keeps its own for the global one.
+	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
 
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
 		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {

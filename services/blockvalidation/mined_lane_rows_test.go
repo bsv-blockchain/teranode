@@ -1413,7 +1413,8 @@ func (extendFailsChain) ExtendBlobDeletion(context.Context, []byte, string, stor
 }
 
 // A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
-// the block persister made the subtree file permanent, and otherwise kept from the current height.
+// the block persister made the subtree file permanent, and otherwise kept from the current height
+// for the longer retention.
 func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 	ctx := context.Background()
 
@@ -1435,6 +1436,8 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSetMinedFixture(t, 2)
+			// Subtree validation's retention shorter than the global one block assembly uses.
+			f.bv.subtreeBlockHeightRetention = 5
 			store := &bitmapsDAHStore{Store: f.subtreeStore}
 			f.bv.subtreeStore = store
 			require.NoError(t, f.utxoStore.SetBlockHeight(tip))
@@ -1477,7 +1480,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 			if tc.permanent {
 				require.Zero(t, store.dah)
 			} else {
-				require.Equal(t, tip+f.bv.subtreeBlockHeightRetention, store.dah)
+				require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
 			}
 
 			// The check leaves the subtree file's own deletion where it was.
