@@ -691,6 +691,10 @@ func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) 
 
 			require.Equal(t, tc.invalidated, tracker.invalidateWasCalled())
 
+			_, meta, err := localClient.GetBlockHeader(context.Background(), block.Hash())
+			require.NoError(t, err)
+			require.Equal(t, tc.invalidated, meta.Invalid, "the block's stored status")
+
 			if tc.invalidated {
 				return
 			}

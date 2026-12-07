@@ -117,9 +117,10 @@ type BlockAssemblyAPIClient interface {
 	// coinbase check has run), with a generation. It reads one atomic value and
 	// never waits on the subtree-processor main loop, so a caller that needs only
 	// the height (block validation's readiness wait) is not held behind a block
-	// move. During a forward move or reset it reports the block from before; a
-	// reorg or reset that takes blocks off the chain reports their common
-	// ancestor and a new generation before it removes their coinbases.
+	// move. During a forward move or reset it reports the block from before. A
+	// reorg or reset that takes blocks off the chain changes the generation and,
+	// if the reported block was above their common ancestor, lowers it to that
+	// ancestor, before it removes their coinbases.
 	GetBlockAssemblyProcessedBlock(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.
@@ -432,9 +433,10 @@ type BlockAssemblyAPIServer interface {
 	// coinbase check has run), with a generation. It reads one atomic value and
 	// never waits on the subtree-processor main loop, so a caller that needs only
 	// the height (block validation's readiness wait) is not held behind a block
-	// move. During a forward move or reset it reports the block from before; a
-	// reorg or reset that takes blocks off the chain reports their common
-	// ancestor and a new generation before it removes their coinbases.
+	// move. During a forward move or reset it reports the block from before. A
+	// reorg or reset that takes blocks off the chain changes the generation and,
+	// if the reported block was above their common ancestor, lowers it to that
+	// ancestor, before it removes their coinbases.
 	GetBlockAssemblyProcessedBlock(context.Context, *EmptyMessage) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.
