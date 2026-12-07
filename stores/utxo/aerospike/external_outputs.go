@@ -1,0 +1,542 @@
+package aerospike
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash"
+	"io"
+	"math"
+
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+)
+
+// externalOutputs is an external parent's outputs in the form the outpoint lookups read them:
+// one table entry per output index and one slab holding the kept locking scripts back to back,
+// except that a script of sharedScriptBytes or more has its own allocation in large.
+// Neither the table nor the slab holds a pointer, so a cached parent costs the garbage collector
+// those two objects plus one per large script to mark,
+// where a decoded *bt.Tx costs about three per output (the Output, its script header and the
+// script). A fan-out parent of 180,000 outputs was about half a million objects per decode.
+//
+// It answers exactly what the decoded reconstruction did: an index past the end, or one whose
+// output the parent's era rule drops as provably unspendable, has no output.
+type externalOutputs struct {
+	slots   []externalOutputSlot
+	scripts []byte
+	large   map[int][]byte
+
+	// decoded, when set, is the decoding reader's reconstruction, answered from directly and
+	// shared with externalOutpointsCache instead of copied; slots, scripts and large are unused.
+	decoded *bt.Tx
+}
+
+// externalOutputSlot is one output: its value and where its script sits in the slab (start is
+// unused for a script in large).
+// length is absentOutput for an output the store never held.
+type externalOutputSlot struct {
+	satoshis uint64
+	start    uint64
+	length   uint64
+}
+
+const absentOutput = math.MaxUint64
+
+// sharedScriptBytes is the script length from which a script gets its own allocation, which every
+// lookup of it shares.
+const sharedScriptBytes = 64 << 10
+
+// maxExternalBlobRead is the largest blob read whole. Above it, or when the reader cannot say
+// how much is left, a lookup takes the decoding reader instead, so neither a corrupt reported
+// size nor trailing bytes in an unsized stream make one buffer of that size. The largest external
+// transaction on mainnet-aero on 2026-12-06 was 176 MB.
+var maxExternalBlobRead = 1 << 30
+
+// output returns output vout, or nil when the parent has no such output. A script in the slab is
+// copied, so a child holding it does not hold the slab. A large script is shared, so many inputs
+// claiming one large output do not each copy it, and a child holding it holds nothing else of
+// the parent. Its capacity ends at its length, so an append cannot write into it.
+func (e *externalOutputs) output(vout uint32) *bt.Output {
+	if e != nil && e.decoded != nil {
+		if uint64(vout) >= uint64(len(e.decoded.Outputs)) || e.decoded.Outputs[vout] == nil {
+			return nil
+		}
+
+		out := e.decoded.Outputs[vout]
+
+		return &bt.Output{Satoshis: out.Satoshis, LockingScript: out.LockingScript}
+	}
+
+	if e == nil || uint64(vout) >= uint64(len(e.slots)) {
+		return nil
+	}
+
+	slot := e.slots[vout]
+	if slot.length == absentOutput {
+		return nil
+	}
+
+	var script bscript.Script
+
+	if slot.length >= sharedScriptBytes {
+		shared := e.large[int(vout)]
+		script = shared[:len(shared):len(shared)]
+	} else {
+		script = bytes.Clone(e.scripts[slot.start : slot.start+slot.length])
+	}
+
+	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
+}
+
+// externalParentOutputs returns the outputs of the external parent previousTxHash for outpoint
+// resolution. creationHeight selects the era rule, as in GetOutpointsFromExternalStore. Like
+// that reconstruction it is cached for ten seconds by txid and era, and a parent with fewer than
+// two live outputs is not cached, because nothing else will ask for it.
+func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
+	if s.externalOutputsCache == nil {
+		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
+
+		return outputs, err
+	}
+
+	key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
+
+	return s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
+		outputs, live, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
+		if err != nil {
+			return nil, false, err
+		}
+
+		return outputs, live >= 2, nil
+	})
+}
+
+// readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
+// externalOutputs, with the live-output count. It reads the same blob as
+// readExternalTransaction, with the same fallback to the outputs-only file when the full
+// transaction is absent, and gives the same answers to the same faults: a full transaction is
+// re-hashed against its key, an outputs file must declare its key, and a blob that does not
+// parse is a storage fault. When the reader reports a size within maxExternalBlobRead, nothing
+// is decoded into objects: the blob is read into one buffer and parsed in place, and a full
+// transaction is hashed as it is parsed. Otherwise the lookup takes the decoding reader
+// (decodedExternalOutputs).
+func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
+	fileType := fileformat.FileTypeTx
+
+	reader, err := s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
+	if err != nil {
+		// Only absence falls back, for the reason given in readExternalTransaction.
+		if !errors.Is(err, errors.ErrNotFound) {
+			return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from external store", previousTxHash.String(), err)
+		}
+
+		fileType = fileformat.FileTypeOutputs
+
+		reader, err = s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
+		if err != nil {
+			return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not get tx from external store", previousTxHash.String(), err)
+		}
+	}
+	blob, decode, err := readBlob(reader, maxExternalBlobRead)
+
+	// Closed before the decoding reader opens the blob again, so a lookup never holds two
+	// of the blob store's read permits.
+	_ = reader.Close()
+
+	if err != nil {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream", previousTxHash.String(), err)
+	}
+
+	if decode {
+		return s.decodedExternalOutputs(ctx, previousTxHash, creationHeight)
+	}
+
+	genesisHeight := s.settings.ChainCfgParams.GenesisActivationHeight
+
+	if fileType == fileformat.FileTypeTx {
+		return txBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight)
+	}
+
+	return outputsBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight, maxExternalOutputCount(s.settings))
+}
+
+// readBlob reads the rest of r into one buffer sized from how much r says is left. It reads
+// nothing and reports decode when r cannot say, or says more than limit.
+func readBlob(r io.Reader, limit int) (blob []byte, decode bool, err error) {
+	n, known, err := remainingBlobBytes(r)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if !known || n > limit {
+		return nil, true, nil
+	}
+
+	blob = make([]byte, n)
+	if _, err = io.ReadFull(r, blob); err != nil {
+		return nil, false, err
+	}
+
+	return blob, false, nil
+}
+
+// decodedExternalOutputs answers through GetOutpointsFromExternalStore, the decoding reader every
+// lookup took before, and its cache, which subtree validation's prefetch fills too. The result
+// refers to the reconstruction that call returns rather than copying it.
+func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
+	tx, err := s.GetOutpointsFromExternalStore(ctx, previousTxHash, creationHeight)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	kept := 0
+
+	for _, out := range tx.Outputs {
+		if out != nil {
+			kept++
+		}
+	}
+
+	return &externalOutputs{decoded: tx}, kept, nil
+}
+
+// blobCursor reads fields out of a blob held in memory. A read past the end sets short and
+// returns nothing, so a parse runs to its end and checks short once.
+type blobCursor struct {
+	blob  []byte
+	pos   int
+	short bool
+}
+
+func (c *blobCursor) take(n uint64) []byte {
+	if c.short || n > uint64(len(c.blob)-c.pos) {
+		c.short = true
+
+		return nil
+	}
+
+	start := c.pos
+	c.pos += int(n)
+
+	return c.blob[start:c.pos]
+}
+
+func (c *blobCursor) varInt() uint64 {
+	prefix := c.take(1)
+	if prefix == nil {
+		return 0
+	}
+
+	switch prefix[0] {
+	case 0xfd:
+		if b := c.take(2); b != nil {
+			return uint64(binary.LittleEndian.Uint16(b))
+		}
+	case 0xfe:
+		if b := c.take(4); b != nil {
+			return uint64(binary.LittleEndian.Uint32(b))
+		}
+	case 0xff:
+		if b := c.take(8); b != nil {
+			return binary.LittleEndian.Uint64(b)
+		}
+	default:
+		return uint64(prefix[0])
+	}
+
+	return 0
+}
+
+func (c *blobCursor) remaining() uint64 {
+	return uint64(len(c.blob) - c.pos)
+}
+
+// txHasher hashes a transaction's standard serialisation as a blob is parsed. buf lives in the
+// struct, allocated once, because a stack buffer passed to hash.Hash.Write escapes, and that
+// was one allocation per output.
+type txHasher struct {
+	h   hash.Hash
+	buf [9]byte
+}
+
+func (t *txHasher) write(b []byte) {
+	_, _ = t.h.Write(b)
+}
+
+// writeVarInt hashes n in its minimal encoding, which is what bt.Tx.Bytes writes, so the hash
+// matches the re-serialising re-hash of readExternalTransaction byte for byte.
+func (t *txHasher) writeVarInt(n uint64) {
+	buf := &t.buf
+
+	switch {
+	case n < 0xfd:
+		buf[0] = byte(n)
+		t.write(buf[:1])
+	case n <= math.MaxUint16:
+		buf[0] = 0xfd
+		binary.LittleEndian.PutUint16(buf[1:], uint16(n))
+		t.write(buf[:3])
+	case n <= math.MaxUint32:
+		buf[0] = 0xfe
+		binary.LittleEndian.PutUint32(buf[1:], uint32(n))
+		t.write(buf[:5])
+	default:
+		buf[0] = 0xff
+		binary.LittleEndian.PutUint64(buf[1:], n)
+		t.write(buf[:9])
+	}
+}
+
+// minOutputBytes is the smallest serialised output: eight bytes of value and a one-byte length.
+const minOutputBytes = 9
+
+// txBlobOutputs parses a full transaction blob, standard or extended, the way bt.Tx.ReadFrom
+// does, and hashes its standard serialisation as it goes. A blob that does not hash to key is
+// refused: see readExternalTransaction for why that is a storage fault and never a transaction
+// fault.
+func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeight uint32) (*externalOutputs, int, error) {
+	c := &blobCursor{blob: blob}
+	h := &txHasher{h: sha256.New()}
+
+	h.write(c.take(4))
+
+	inputCount := c.varInt()
+	extended := false
+
+	var (
+		outputCount     uint64
+		haveOutputCount bool
+	)
+
+	if inputCount == 0 && !c.short {
+		outputCount = c.varInt()
+		haveOutputCount = true
+
+		if outputCount == 0 && !c.short {
+			lockTime := c.take(4)
+			if lockTime != nil && binary.BigEndian.Uint32(lockTime) != 0xEF {
+				// A transaction with neither inputs nor outputs.
+				h.writeVarInt(0)
+				h.writeVarInt(0)
+				h.write(lockTime)
+
+				return finishTxBlob(key, h, c, nil, nil, 0)
+			}
+
+			extended = true
+			haveOutputCount = false
+			inputCount = c.varInt()
+		}
+	}
+
+	h.writeVarInt(inputCount)
+
+	for i := uint64(0); i < inputCount && !c.short; i++ {
+		h.write(c.take(36))
+
+		unlockingLen := c.varInt()
+		h.writeVarInt(unlockingLen)
+		h.write(c.take(unlockingLen))
+		h.write(c.take(4))
+
+		if extended {
+			c.take(8)
+			c.take(c.varInt())
+		}
+	}
+
+	if !haveOutputCount {
+		outputCount = c.varInt()
+	}
+
+	if c.short || outputCount > c.remaining()/minOutputBytes {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob ends before its outputs", key.String())
+	}
+
+	h.writeVarInt(outputCount)
+
+	slots := make([]externalOutputSlot, outputCount)
+
+	kept := 0
+
+	for i := range slots {
+		satoshis := c.take(8)
+		scriptLen := c.varInt()
+		start := c.pos
+		script := c.take(scriptLen)
+
+		if c.short {
+			break
+		}
+
+		h.write(satoshis)
+		h.writeVarInt(scriptLen)
+		h.write(script)
+
+		slots[i] = keptSlot(binary.LittleEndian.Uint64(satoshis), script, start, creationHeight, genesisHeight)
+		if slots[i].length != absentOutput {
+			kept++
+		}
+	}
+
+	h.write(c.take(4))
+
+	return finishTxBlob(key, h, c, slots, blob, kept)
+}
+
+// finishTxBlob checks the parse ran to the locktime and the hash matches key, then moves the
+// kept scripts out of blob, so the blob is garbage once this returns.
+func finishTxBlob(key chainhash.Hash, h *txHasher, c *blobCursor, slots []externalOutputSlot, blob []byte, kept int) (*externalOutputs, int, error) {
+	if c.short {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob is truncated", key.String())
+	}
+
+	first := h.h.Sum(nil)
+	if txid := chainhash.Hash(sha256.Sum256(first)); txid != key {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] external tx does not hash to the key it was stored under (got %s) — stale, rotted or mis-keyed blob", key.String(), txid.String())
+	}
+
+	return packSlots(slots, blobScripts(slots, blob)), kept, nil
+}
+
+// keptSlot applies the era rule create used (utxo.ShouldStoreOutputAsUTXO) to one output whose
+// script sits at start in the blob, and returns its slot with start still a blob offset.
+func keptSlot(satoshis uint64, script []byte, start int, creationHeight, genesisHeight uint32) externalOutputSlot {
+	if !utxo.ShouldStoreScriptAsUTXO(script, creationHeight, genesisHeight) {
+		return externalOutputSlot{length: absentOutput}
+	}
+
+	return externalOutputSlot{satoshis: satoshis, start: uint64(start), length: uint64(len(script))} //nolint:gosec // start is a slice offset, never negative
+}
+
+// blobScripts returns, for packSlots, the script of slot i while its start is still an offset
+// into blob.
+func blobScripts(slots []externalOutputSlot, blob []byte) func(i int) []byte {
+	return func(i int) []byte { return blob[slots[i].start : slots[i].start+slots[i].length] }
+}
+
+// packSlots copies each kept script, read through scriptOf, into one exactly sized slab, or into
+// its own allocation when it is sharedScriptBytes or more, and points the slots at the copies.
+func packSlots(slots []externalOutputSlot, scriptOf func(i int) []byte) *externalOutputs {
+	var slabBytes uint64
+
+	for _, slot := range slots {
+		if slot.length != absentOutput && slot.length < sharedScriptBytes {
+			slabBytes += slot.length
+		}
+	}
+
+	parent := &externalOutputs{slots: slots, scripts: make([]byte, 0, slabBytes)}
+
+	for i := range slots {
+		if slots[i].length == absentOutput {
+			continue
+		}
+
+		script := scriptOf(i)
+
+		if slots[i].length >= sharedScriptBytes {
+			if parent.large == nil {
+				parent.large = make(map[int][]byte)
+			}
+
+			parent.large[i] = bytes.Clone(script)
+
+			continue
+		}
+
+		slots[i].start = uint64(len(parent.scripts))
+		parent.scripts = append(parent.scripts, script...)
+	}
+
+	return parent
+}
+
+// outputsRecordBytes is the fixed part of one record in an outputs-only blob: a four-byte
+// index, an eight-byte value and a four-byte script length (utxopersister.UTXO).
+const outputsRecordBytes = 16
+
+// outputsBlobOutputs parses an outputs-only blob (utxopersister.UTXOWrapper: txid, height,
+// record count, then the records). It cannot be re-hashed; it must declare key as its txid, the
+// same check readExternalTransaction makes. As there, the table is sized from the highest index
+// and refused at or beyond bound, so a flipped bit in an index cannot force a huge allocation.
+func outputsBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeight uint32, bound uint64) (*externalOutputs, int, error) {
+	c := &blobCursor{blob: blob}
+
+	declared := c.take(32)
+	c.take(4) // height and coinbase flag
+	countBytes := c.take(4)
+
+	if c.short {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read outputs from reader: blob is truncated", key.String())
+	}
+
+	if txid := chainhash.Hash(declared); txid != key {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] external outputs blob declares a different txid (got %s) — stale, rotted or mis-keyed blob", key.String(), txid.String())
+	}
+
+	count := uint64(binary.LittleEndian.Uint32(countBytes))
+	if count > c.remaining()/outputsRecordBytes {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read outputs from reader: blob ends before its %d records", key.String(), count)
+	}
+
+	recordsStart := c.pos
+
+	var maxIndex uint32
+
+	for i := uint64(0); i < count && !c.short; i++ {
+		record := c.take(outputsRecordBytes)
+		if record == nil {
+			break
+		}
+
+		if index := binary.LittleEndian.Uint32(record[0:4]); index > maxIndex {
+			maxIndex = index
+		}
+
+		c.take(uint64(binary.LittleEndian.Uint32(record[12:16])))
+	}
+
+	if c.short {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read outputs from reader: blob is truncated", key.String())
+	}
+
+	if uint64(maxIndex) >= bound {
+		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] external outputs blob declares output index %d, at or beyond the %d-slot reconstruction bound — rotted blob, or a parent larger than this node will rebuild", key.String(), maxIndex, bound)
+	}
+
+	// maxIndex+1 slots even for an empty list, as readExternalTransaction sizes it.
+	slots := make([]externalOutputSlot, int(maxIndex)+1)
+	for i := range slots {
+		slots[i].length = absentOutput
+	}
+
+	c.pos = recordsStart
+
+	kept := 0
+
+	for i := uint64(0); i < count; i++ {
+		record := c.take(outputsRecordBytes)
+		start := c.pos
+		script := c.take(uint64(binary.LittleEndian.Uint32(record[12:16])))
+		index := binary.LittleEndian.Uint32(record[0:4])
+
+		if previous := slots[index]; previous.length != absentOutput {
+			// A repeated index: the later record wins, as it does when the records are decoded.
+			kept--
+		}
+
+		slots[index] = keptSlot(binary.LittleEndian.Uint64(record[4:12]), script, start, creationHeight, genesisHeight)
+		if slots[index].length != absentOutput {
+			kept++
+		}
+	}
+
+	return packSlots(slots, blobScripts(slots, blob)), kept, nil
+}
