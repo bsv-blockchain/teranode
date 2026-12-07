@@ -1572,6 +1572,13 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 		if isKeyExists(err) {
 			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
 		}
+		if isInDoubt(err) {
+			// The lock may have been written before the timeout. The token fence
+			// removes only this attempt's lock, so a retry can create the records.
+			if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
+				s.logger.Warnf("[acquireLock] Failed to release uncertain lock: %v", releaseErr)
+			}
+		}
 
 		// Any other failure is this node's store not answering (a permit wait, a
 		// timeout, an overloaded server), never a judgement on the transaction. A
