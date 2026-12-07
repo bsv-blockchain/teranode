@@ -493,6 +493,15 @@ func TestTrimExternalTx(t *testing.T) {
 				requireExternalFiles(t, store, hash, true, false)
 
 				writes := &optionsRecordingStore{Store: store.externalStore}
+				writes.beforeDel = func(fileType fileformat.FileType) {
+					key, keyErr := aerospike.NewKey(store.namespace, store.setName, hash[:])
+					require.NoError(t, keyErr)
+
+					rec, aErr := store.client.Get(util.GetAerospikeReadPolicy(store.settings), key, fields.Inputs.String(), binBodySkipped)
+					require.NoError(t, aErr)
+					require.True(t, rec.Bins[fields.Inputs.String()] != nil || rec.Bins[binBodySkipped] != nil,
+						"parent references or the marker are stored before %s is deleted", fileType)
+				}
 				store.externalStore = writes
 
 				outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
@@ -877,17 +886,23 @@ func requireCallOrder(t *testing.T, calls []string, want ...string) {
 }
 
 // optionsRecordingStore records the options of each .outputs write it passes on, and each Set, Get
-// and Del in order. When set, outputsRead answers a read of .outputs and delErr answers a delete.
+// and Del in order. When set, outputsRead answers a read of .outputs, beforeDel runs before a
+// delete and delErr answers it.
 type optionsRecordingStore struct {
 	blob.Store
 	sets        []*options.Options
 	calls       []string
+	beforeDel   func(fileType fileformat.FileType)
 	outputsRead []byte
 	delErr      error
 }
 
 func (s *optionsRecordingStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
 	s.calls = append(s.calls, "del "+fileType.String())
+
+	if s.beforeDel != nil {
+		s.beforeDel(fileType)
+	}
 
 	if s.delErr != nil {
 		return s.delErr
