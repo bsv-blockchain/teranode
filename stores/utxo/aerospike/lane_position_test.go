@@ -1747,3 +1747,69 @@ func TestTwoValidatorsOnTheExpressionSpendRoute(t *testing.T) {
 	_, ok = recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
 	require.False(t, ok, "nothing was rewritten")
 }
+
+// BenchmarkSpendAndCreateMultiBelowCheckpointLanePosition is one below-checkpoint list of 16
+// transactions per op at shadow, each spending a fresh parent output, with no race: the list's
+// positions are proposals that no slot contradicts, so the list path must cost what it did.
+func BenchmarkSpendAndCreateMultiBelowCheckpointLanePosition(b *testing.B) {
+	const listSize = 16
+
+	tSettings := test.CreateBaseTestSettings(b)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	store, ctx, deferFn := initAerospikeBench(b, tSettings, ulogger.NewErrorTestLogger(b))
+	defer deferFn()
+
+	positions := make([]uint64, b.N*listSize)
+	for i := range positions {
+		positions[i] = lane.Pack(9, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	defer store.SetLanePositionSource(nil)
+
+	lists := make([][]*bt.Tx, b.N)
+
+	for i := range lists {
+		lists[i] = make([]*bt.Tx, listSize)
+
+		for k := range listSize {
+			n := i*listSize + k
+
+			parent := bt.NewTx()
+			parent.LockTime = teranodeaerospike.NextUniqueLockTime()
+			require.NoError(b, parent.From("00000000000000000000000000000000000000000000000000000000000000ac", uint32(n), //nolint:gosec // a small count
+				"76a914000000000000000000000000000000000000000088ac", 1_000_000))
+			require.NoError(b, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000))
+
+			_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(8, uint64(n)+1))) //nolint:gosec // a small count
+			require.NoError(b, err)
+
+			child := bt.NewTx()
+			require.NoError(b, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          0,
+				LockingScript: parent.Outputs[0].LockingScript,
+				Satoshis:      parent.Outputs[0].Satoshis,
+			}))
+			require.NoError(b, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+			lists[i][k] = child
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := range lists {
+		results, err := store.SpendAndCreateMulti(ctx, lists[i], 101, utxo.WithBelowCheckpoint())
+		if err != nil {
+			b.Fatalf("list %d: %v", i, err)
+		}
+
+		for _, r := range results {
+			if r.Err != nil {
+				b.Fatalf("list %d: %v", i, r.Err)
+			}
+		}
+	}
+}
