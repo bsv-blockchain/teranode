@@ -104,9 +104,8 @@ type SpendAndCreateMultiWidths struct {
 }
 
 // defaultSpendAndCreateMultiCallBound is CallBound when none is set: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and
-// utxostore_spendRollbackTimeout (120s).
-const defaultSpendAndCreateMultiCallBound = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const defaultSpendAndCreateMultiCallBound = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // UniformSpendAndCreateMultiWidths returns widths that bound every level and
 // every wave to n calls.
