@@ -7507,7 +7507,14 @@
 <td>int</td>
 <td>1024</td>
 <td>utxostore_externalTxCacheMaxItems</td>
-<td>Max entries in each external transaction cache (0 = unbounded)</td>
+<td>Max entries in each of the two decoded external transaction caches (0 = unbounded)</td>
+</tr>
+<tr>
+<td>ExternalOutputsCacheMaxBytes</td>
+<td>int64</td>
+<td>268435456</td>
+<td>utxostore_externalOutputsCacheMaxBytes</td>
+<td>Byte budget of the Aerospike cache of external parents' outputs for outpoint lookups (0 = no byte bound)</td>
 </tr>
 <tr>
 <td>ExternalizeAllTransactions</td>
