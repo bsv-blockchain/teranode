@@ -306,15 +306,18 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 
 	staleSpender := spenderRecord("stale spender", lane.Pack(9, 1000))
 	agreeingSpender := spenderRecord("agreeing spender", laneUnmined)
-	// A pod killed before its last slot move: the spender's record lists input 0 as owed.
-	owingSpender := spenderRecord("owing spender", lane.Pack(9, 1001), 0)
+	// A pod killed before its last slot move: the spender's record lists input 3 as owed, the input
+	// the owed slot's entry names.
+	owingSpender := spenderRecord("owing spender", lane.Pack(9, 1001), 3)
+	owedEntry := spentUtxo("os0", owingSpender)
+	binary.LittleEndian.PutUint32(owedEntry[2*chainhash.HashSize:], 3)
 
 	put("stale-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("ss0", staleSpender)}, slots: slotPositions(laneUnmined)})
 	put("agreeing-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("as0", agreeingSpender)}, slots: slotPositions(laneUnmined)})
 	put("owed-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
-		utxos: []interface{}{spentUtxo("os0", owingSpender)}, slots: slotPositions(laneUnmined)})
+		utxos: []interface{}{owedEntry}, slots: slotPositions(laneUnmined)})
 
 	slotChecks := func(outcome string) float64 {
 		return laneMetric(t, "teranode_lane_pruner_slot_checks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "outcome": outcome})
@@ -365,7 +368,7 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	// Only the owed slot is handed over, from the slot's position to its spender record's; the stale
 	// slot its spender's record does not list stays as it is.
 	movesMu.Lock()
-	require.Equal(t, []OwedSlot{{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: spentUtxo("os0", owingSpender),
+	require.Equal(t, []OwedSlot{{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: owedEntry,
 		From: laneUnmined, To: lane.Pack(9, 1001)}}, moves)
 	movesMu.Unlock()
 
