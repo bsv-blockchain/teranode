@@ -618,6 +618,7 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	// behaviour without kept sets and never drops a transaction wrongly. The earlier blocks get no
 	// entry: this call also prunes the expired sets, as each step's does.
 	stp.keepMinedSet(moveForwardBlocks[len(moveForwardBlocks)-1], plan.winners)
+	stp.protectQueuedReorgWinners(plan.winners)
 
 	stp.currentBlockHeader.Store(moveForwardBlocks[len(moveForwardBlocks)-1].Header)
 	stp.updatePrecomputedMiningData()

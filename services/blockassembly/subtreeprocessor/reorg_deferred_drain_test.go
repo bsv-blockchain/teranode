@@ -24,6 +24,21 @@ type settableClock struct{ nanos atomic.Int64 }
 func (c *settableClock) set(t time.Time) { c.nanos.Store(t.UnixNano()) }
 func (c *settableClock) Now() time.Time  { return time.Unix(0, c.nanos.Load()) }
 
+// drainCutoffClock advances after the phase timer and drain have sampled their start time.
+type drainCutoffClock struct {
+	base  time.Time
+	reads int
+}
+
+func (c *drainCutoffClock) Now() time.Time {
+	c.reads++
+	if c.reads <= 2 {
+		return c.base
+	}
+
+	return c.base.Add(16 * time.Second)
+}
+
 // queueScenarioTxs puts the scenario's transactions in the processor's queue as one batch.
 func queueScenarioTxs(t testing.TB, sc *reorgScenario, ids []scenarioID) {
 	t.Helper()
@@ -210,6 +225,52 @@ func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testi
 
 	require.NoError(t, sc.stp.reset(sc.forward[len(sc.forward)-1].Header, nil, nil, false, func() error { return nil }))
 	require.Zero(t, sc.stp.keptMinedSetCount(), "the reset discards the queue, and with it the kept set")
+}
+
+// A batch queued before the winners' set was kept stays protected when a long drain leaves it behind.
+func TestReorgScenario_FastPathKeepsWindowHeldWinnersAfterALongDrain(t *testing.T) {
+	sc, _ := newDeferredDrainScenario(t)
+	sc.stp.settings.BlockAssembly.DoubleSpendWindow = 5 * time.Second
+	sc.stp.settings.BlockAssembly.MinedTxSetRetention = 10 * time.Second
+
+	base := time.Now()
+	clk := &settableClock{}
+	clk.set(base)
+	sc.stp.clock, sc.stp.queue.clock = clk, clk
+
+	mined := firstBlockWinnerOnly(t, sc, 1)
+	var fresh []scenarioID
+	onFirstFastBeat(sc, func() {
+		queueScenarioTxs(t, sc, mined)
+		fresh = queueIntake(t, sc, 0, 1)
+	})
+
+	require.NoError(t, sc.runWithoutDrain(t))
+	require.EqualValues(t, 2, sc.stp.QueueLength())
+
+	sc.stp.clock = &drainCutoffClock{base: base}
+	sc.stp.runDeferredReorgDrain(context.Background())
+	require.EqualValues(t, 2, sc.stp.QueueLength(), "the fixed window cutoff leaves both batches queued")
+
+	validFromMillis := sc.stp.clock.Now().Add(-sc.stp.settings.BlockAssembly.DoubleSpendWindow).UnixMilli()
+	batch, found := sc.stp.queue.dequeueBatch(validFromMillis)
+	require.True(t, found, "the ordinary dequeue can now take the held batch")
+	require.Equal(t, sc.hash(mined[0]), batch.nodes[0].Hash)
+
+	sc.stp.pruneMinedSets()
+	sc.stp.filterRecentlyMined([]*TxBatch{batch}, nil)
+	require.Empty(t, batch.nodes, "the winner must be filtered before its protection expires")
+
+	sc.stp.pruneMinedSets()
+	require.Equal(t, 1, sc.stp.keptMinedSetCount(), "the set stays until the last held batch is checked")
+
+	batch, found = sc.stp.queue.dequeueBatch(validFromMillis)
+	require.True(t, found)
+	sc.stp.filterRecentlyMined([]*TxBatch{batch}, nil)
+	require.Equal(t, []chainhash.Hash{sc.hash(fresh[0])}, txHashes(batch.nodes))
+
+	sc.stp.pruneMinedSets()
+	require.Zero(t, sc.stp.keptMinedSetCount(), "the set expires once the held batches are checked")
 }
 
 // A reorg that fails leaves no drain behind.
