@@ -21,8 +21,9 @@ import (
 // A multi-record transaction has a master record (index 0) and pages (1 to totalExtraRecs). A spend
 // checks the flags of the record it addresses, so a page can refuse a spend while its master does
 // not. The clear writes each flagged record on its own, pages first and the master last, as
-// clearCreatingFlag does, and each write expects the generation the decision was read at, so a lock
-// written after the read makes the write fail and the check run again rather than undo it.
+// clearCreatingFlag does. Each write expects the generation the decision was read at and, on the
+// master, the bins judged (masterDecisionFence); a write that finds either different fails, and the
+// check runs again. A record read clean is not written.
 //
 // A create of more than one record holds the transaction's creation lock record while it writes; a
 // single-record create takes none. The clear takes the same lock before it reads and judges and keeps
@@ -116,6 +117,14 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			continue
 		}
 
+		// The master's recheck first, bounded by the margin, so the margin check below also covers the
+		// time the recheck took.
+		if record.Index != 0 {
+			if err = s.checkStuckMasterFence(ctx, hash, fence, lockExpiry.Add(-stuckFlagLockMargin)); err != nil {
+				return state, cleared, err
+			}
+		}
+
 		if time.Until(lockExpiry) < stuckFlagLockMargin {
 			return state, cleared, errors.NewProcessingError("[StuckFlags][%s] the creation lock expires before record %d could be cleared", hash.String(), record.Index)
 		}
@@ -133,6 +142,57 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 	}
 
 	return state, cleared, nil
+}
+
+// checkStuckMasterFence revalidates the mined basis before each page write: only the master's own
+// write applies the decision fence, and it comes after the pages.
+func (s *Store) checkStuckMasterFence(ctx context.Context, hash chainhash.Hash, fence *aerospike.Expression, lockExpiry time.Time) error {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, 0))
+	if err != nil {
+		return errors.NewProcessingError("[StuckFlags][%s] master key", hash.String(), err)
+	}
+
+	policy, policyErr := s.stuckMasterRecheckPolicy(ctx, hash, fence, lockExpiry)
+	if policyErr != nil {
+		return policyErr
+	}
+
+	get := s.client.Get
+	if s.stuckFlagRecheckFn != nil {
+		get = s.stuckFlagRecheckFn
+	}
+
+	_, aErr := get(policy, key, fields.BlockIDs.String(), fields.LanePosition.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
+			return &utxo.StuckFlagsChangedError{TxHash: hash, Index: 0}
+		}
+
+		return errors.NewStorageError("[StuckFlags][%s] rechecking the master record", hash.String(), aErr)
+	}
+
+	return nil
+}
+
+// stuckMasterRecheckPolicy is checkStuckMasterFence's read policy: the fence as its filter, and a total
+// timeout that ends by lockExpiry (the caller passes the expiry less stuckFlagLockMargin) or the
+// caller's deadline, whichever comes first. A read with no time
+// left is refused, since a zero timeout would turn the client's deadline off.
+func (s *Store) stuckMasterRecheckPolicy(ctx context.Context, hash chainhash.Hash, fence *aerospike.Expression, lockExpiry time.Time) (*aerospike.BasePolicy, error) {
+	remaining := time.Until(lockExpiry)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < remaining {
+		remaining = time.Until(deadline)
+	}
+
+	if remaining <= 0 {
+		return nil, errors.NewProcessingError("[StuckFlags][%s] no time left to recheck the master before a page write", hash.String())
+	}
+
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	policy.FilterExpression = fence
+	policy.TotalTimeout = boundedWriteTimeout(policy.TotalTimeout, remaining)
+
+	return policy, nil
 }
 
 // readStuckFlags reads the master, then each page it counts, the creation lock when checkLock is set
@@ -175,6 +235,10 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 		// As the mined write's follow-up (readExtraRecordCounts) refuses it: without a count, clearing
 		// the master could mark a transaction complete with pages nobody checked.
 		return nil, nil, errors.NewStorageError("[StuckFlags][%s] the master has creating but no extra record count", hash.String())
+	}
+
+	if pages < 0 {
+		return nil, nil, errors.NewStorageError("[StuckFlags][%s] the master has a negative extra record count %d", hash.String(), pages)
 	}
 
 	if pages > 0 {
@@ -323,8 +387,8 @@ func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, 
 
 // clearStuckRecord clears the flags record had when read: locked is set false, as SetLocked(false)
 // leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
-// that read and, when fence is set, a record it matches; a record changed or deleted since returns
-// *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
+// that read and, when fence is set, a record it matches; a write that finds another generation, a
+// record the fence rejects or no record returns *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
 func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time, fence *aerospike.Expression) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
 	if err != nil {
