@@ -238,6 +238,10 @@ func TestStoreFaultBackoff(t *testing.T) {
 		behind := parkedBlock{hash: chainhash.Hash{0x77}, prevBlock: chainhash.Hash{0x66}, size: 1024, parkedAt: time.Now()}
 		require.True(t, h.sm.blockPark.AdoptWritten(behind))
 
+		// A child of the tip with no store fault is the drain's to offer, not the tick's.
+		unfaulted := parkedBlock{hash: chainhash.Hash{0x78}, prevBlock: parent, size: 1024, parkedAt: time.Now()}
+		require.True(t, h.sm.blockPark.AdoptWritten(unfaulted))
+
 		h.sm.reofferParkedBlocksAfterStoreFault(time.Now())
 		require.Empty(t, h.sm.parkCommits, "inside the backoff the tick leaves the block parked")
 
@@ -268,14 +272,14 @@ func TestStoreFaultBackoff(t *testing.T) {
 		close(h.sm.quit)
 		<-done
 
-		require.Len(t, h.sm.parkCommits, 1, "only the tip's child is offered")
+		require.Len(t, h.sm.parkCommits, 1, "only the tip's faulted child is offered")
 		h.drainOneParkCommit(t)
 
 		exists, err := h.chain.GetBlockExists(h.sm.ctx, &child)
 		require.NoError(t, err)
 		require.True(t, exists, "the re-offered block commits from disk")
 		require.Equal(t, 2, h.validation.callsFor(child))
-		require.Equal(t, 1, h.sm.blockPark.Len(), "the block behind a missing parent stays parked")
+		require.Equal(t, 2, h.sm.blockPark.Len(), "the block behind a missing parent and the unfaulted child stay parked")
 	})
 
 	t.Run("each fault doubles the wait, up to two minutes", func(t *testing.T) {
