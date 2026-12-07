@@ -365,6 +365,10 @@ func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendRespon
 		return nil, errors.NewStorageError("packedsql: failed to read spend %s:%d", sp.TxID, sp.Vout, err)
 	}
 
+	if len(storedHash) < slotHashSize {
+		return &utxo.SpendResponse{Status: int(utxo.Status_NOT_FOUND)}, nil
+	}
+
 	frozen := flags&flagFrozen != 0
 	effectiveHash := storedHash
 

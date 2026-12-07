@@ -71,3 +71,21 @@ func TestPageMath(t *testing.T) {
 	require.Equal(t, uint32(63), slotOfVout(63, 64))
 	require.Equal(t, uint32(0), slotOfVout(64, 64))
 }
+
+func TestOffsetBlobRangeRejectsCorruptCount(t *testing.T) {
+	blob := packOffsetBlob([][]byte{{1, 2, 3}, {4, 5}})
+
+	start, length, err := offsetBlobRange(blob, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(len(blob)-2+1), start)
+	require.Equal(t, uint32(2), length)
+
+	corrupt := append([]byte{}, blob...)
+	corrupt[0], corrupt[1], corrupt[2], corrupt[3] = 0xff, 0xff, 0xff, 0x7f
+
+	_, _, err = offsetBlobRange(corrupt, 5)
+	require.Error(t, err)
+
+	_, _, err = offsetBlobRange(corrupt, 0)
+	require.Error(t, err)
+}

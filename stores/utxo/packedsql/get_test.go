@@ -105,3 +105,19 @@ func TestGetSpendStates(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
 }
+
+func TestGetSpendNonexistentVoutIsNotFound(t *testing.T) {
+	store := newTestStore(t)
+	tx := newExtendedTx(t, 2, 95_000)
+
+	_, err := store.Create(context.Background(), tx, 100)
+	require.NoError(t, err)
+
+	resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 40})
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
+
+	resp, err = store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: store.pageSize + 5})
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
+}

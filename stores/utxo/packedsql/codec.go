@@ -100,6 +100,11 @@ func offsetBlobCount(blob []byte) int {
 
 func offsetBlobRange(blob []byte, i int) (uint32, uint32, error) {
 	n := offsetBlobCount(blob)
+
+	if n < 0 || n > (len(blob)-4)/4-1 {
+		return 0, 0, errors.NewProcessingError("offset blob corrupt: header count %d does not fit blob length %d", n, len(blob))
+	}
+
 	if i < 0 || i >= n {
 		return 0, 0, errors.NewProcessingError("offset blob index %d out of range (count %d)", i, n)
 	}
