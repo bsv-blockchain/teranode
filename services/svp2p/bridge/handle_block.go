@@ -323,6 +323,7 @@ type TxMapWrapper struct {
 	Tx                 *bt.Tx
 	SomeParentsInBlock bool
 	ChildLevelInBlock  uint32
+	SubtreeIdx         int
 }
 
 // blockIdent carries the scalar identity of a block through the pipeline
@@ -1119,7 +1120,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// BlockIDs and fail descendant blocks with "has no block IDs".
 	var (
 		existingTxsMu    sync.Mutex
-		existingTxHashes []*chainhash.Hash
+		existingTxHashes = map[int][]*chainhash.Hash{}
 	)
 
 	// create all the utxos first
@@ -1136,7 +1137,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{
 					BlockID:     blockID,
 					BlockHeight: blockHeightUint32,
-					SubtreeIdx:  0, // legacy path produces a single subtree at index 0
+					SubtreeIdx:  txWrapper.SubtreeIdx,
 				}),
 				utxo.WithCreateOnly(),
 			)
@@ -1144,7 +1145,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 			if _, _, err := sm.utxoStore.SpendAndCreate(gCtx, txWrapper.Tx, blockHeightUint32, createOpts...); err != nil {
 				if errors.Is(err, errors.ErrTxExists) {
 					existingTxsMu.Lock()
-					existingTxHashes = append(existingTxHashes, &txHash)
+					existingTxHashes[txWrapper.SubtreeIdx] = append(existingTxHashes[txWrapper.SubtreeIdx], &txHash)
 					existingTxsMu.Unlock()
 					return nil
 				}
@@ -1166,15 +1167,22 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// Chunked via the shared helper (issue 936): a single SetMinedMulti call with every
 	// existing tx in the block overruns the aerospike client connection pool on fat
 	// blocks (e.g. mainnet 755880 = 2.87M txs).
-	if len(existingTxHashes) > 0 {
+	subtreeIdxs := make([]int, 0, len(existingTxHashes))
+	for idx := range existingTxHashes {
+		subtreeIdxs = append(subtreeIdxs, idx)
+	}
+
+	sort.Ints(subtreeIdxs)
+
+	for _, idx := range subtreeIdxs {
 		minedBlockInfo := utxo.MinedBlockInfo{
 			BlockID:        blockID,
 			BlockHeight:    blockHeightUint32,
-			SubtreeIdx:     0,
+			SubtreeIdx:     idx,
 			OnLongestChain: true,
 		}
 
-		if err = utxo.SetMinedMultiChunked(ctx, sm.logger, sm.utxoStore, existingTxHashes, minedBlockInfo,
+		if err = utxo.SetMinedMultiChunked(ctx, sm.logger, sm.utxoStore, existingTxHashes[idx], minedBlockInfo,
 			sm.settings.UtxoStore.MaxMinedBatchSize, sm.settings.UtxoStore.MaxMinedRoutines); err != nil {
 			return err
 		}
@@ -1758,6 +1766,8 @@ func (sm *svp2pBridge) createSubtrees(ctx context.Context, bi blockIdent, txOrde
 		if currentSubtreeIdx >= len(subtreeSlices) {
 			return errors.NewSubtreeError("[createSubtrees] no subtree slot remaining for tx %s", txHash.String())
 		}
+
+		txWrapper.SubtreeIdx = currentSubtreeIdx
 
 		subtree := subtreeSlices[currentSubtreeIdx]
 		subtreeData := subtreeDatas[currentSubtreeIdx]
