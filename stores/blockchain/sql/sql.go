@@ -14,6 +14,29 @@
 //
 // The SQL store can be configured with different caching strategies and
 // performance settings based on the deployment requirements.
+// Package sql implements the ledger store on a SQL database.
+//
+// Three mechanisms in this package are written for a topology no deployment
+// in this repository currently runs - more than one Blockchain process
+// against one database:
+//
+//   - the durable block-ID reservation table (assign_block_id.go), whose
+//     entries "survive ttlcache TTL expiry, restart, and a second instance";
+//   - the fixed advisory lock serialising schema creation (createPostgresSchema,
+//     a number two processes must agree on);
+//   - the catalog-probe fast path that keeps a concurrent instance's
+//     on_main_chain rebuild from queuing every reader behind DDL locks
+//     (the cascade described at createPostgresSchema, rebuilt from an incident).
+//
+// They are not speculative. The in-process halves of the same races are
+// real in a single instance - two ingestion paths (legacy netsync and
+// catch-up) can bring the same block in during IBD, and reservations must
+// survive a restart to keep promised ids honest across it - so the table
+// and the probe pay their way even where only one process runs. What they
+// additionally buy is readiness for multi-instance operation; whether that
+// topology is actually coming is open question 59 (reconciliation notes
+// section 83), and if the answer is no, the cross-process layers can be
+// simplified - deliberately, with this comment removed.
 package sql
 
 import (
@@ -58,15 +81,15 @@ const errCouldNotCreateBlocksTable = "could not create blocks table"
 // survives in the in-memory L1 cache without a commit. Reservations are normally
 // cleared on commit; the TTL only reclaims L1 entries for blocks that are fetched
 // but never committed. The durable L2 table (block_id_reservations) outlives this
-// TTL and is reclaimed by the age-based sweep below.
+// TTL; the sweep below reclaims a row only once its block is stored.
 const blockIDReservationTTL = 10 * time.Minute
 
-// staleReservationSweepAge bounds how long a durable block-id reservation
-// (block_id_reservations) survives without a commit before reservationSweepLoop
-// sweeps it. Set well above any plausible single-block processing time (and above
-// blockIDReservationTTL) so an in-flight block is never swept mid-processing; only
-// genuinely abandoned reservations (fetched but never committed — e.g. a block
-// that failed validation) are reclaimed, bounding table growth.
+// staleReservationSweepAge is how old a durable block-id reservation (block_id_reservations)
+// must be before reservationSweepLoop may reclaim it, and it reclaims one only when its block is
+// stored. A reservation of a block that is not stored is kept however old it is: quick validation
+// takes it before it writes any of the block's records, so it marks a run that may have stopped
+// part way. While it exists StoreBlock refuses a non-genesis block stored without an id, valid or
+// invalid; a store that passes the reserved id, and a block already stored, still go through.
 const staleReservationSweepAge = 1 * time.Hour
 
 // rebuildOffChainSetTimeout bounds the duration of rebuildOffChainSet calls made with
@@ -112,6 +135,14 @@ type SQL struct {
 	// transaction once it has read the best block, so a test can hold a walk at its
 	// snapshot while another writer commits. Always nil in production.
 	rebuildSnapshotHook func(full bool)
+	// forkBestReadHook, when set by a test, runs on StoreBlock's fork path after the best
+	// height is read and before the transaction takes the chain write lock, so a test can move
+	// the best chain from another process in between. Always nil in production.
+	forkBestReadHook func()
+	// storedHook, when set by a test, runs in StoreBlock once the block's row is committed and
+	// before the reservation is dropped, so a test can read the attempt's state after its INSERT.
+	// Always nil in production.
+	storedHook func()
 	// unlockedFullRepair is true when the background on_main_chain repair runs its full
 	// walk without slowPathMu. Only PostgreSQL, which lets other writers in while the walk
 	// runs; see attemptOnMainChainRepair.
@@ -130,6 +161,10 @@ type SQL struct {
 	cacheTTL time.Duration
 	// chainParams contains the blockchain network parameters (mainnet, testnet, etc.)
 	chainParams *chaincfg.Params
+
+	// catchupCheckpointHeight is catch-up's checkpoint override height when both its height and hash
+	// are set (blockvalidation_catchup_checkpoint_height and _hash), or 0.
+	catchupCheckpointHeight uint32
 	// rawMinerTag controls whether miner tags are returned raw (true) or sanitized (false)
 	rawMinerTag bool
 	// offChainBlockIDs holds the set of block IDs known to NOT be on the main chain
@@ -173,6 +208,10 @@ type SQL struct {
 	lastSuccessfulRebuild atomic.Int64
 	// backgroundDone signals the background refresh goroutine to stop.
 	backgroundDone chan struct{}
+	// background holds the goroutines New starts, which use the logger and the database. Close
+	// waits for them until its context's deadline, so none logs or queries the closed database
+	// after Close returns unless that deadline passed first.
+	background sync.WaitGroup
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
 	// Read once at construction from settings; not changed at runtime.
@@ -233,10 +272,13 @@ type SQL struct {
 	// The fast extend path (parent == preBest, atomic INSERT, won the
 	// maxBlockID CAS) does NOT take this mutex.
 	slowPathMu sync.Mutex
-	// blockTimestampCache is a sliding-window cache of recent block timestamps,
-	// eliminating per-block SQL queries in calculateMedianTimePastForHeight during
-	// sequential block processing (seeder, catchup). Cleared on fork detection/invalidation.
+	// blockTimestampCache holds recent blocks' timestamps by block ID, each with its parent's
+	// ID, so calculateMedianTimePastForHeight follows parent links in memory instead of
+	// querying SQL for every stored block during sync.
 	blockTimestampCache *blockTimestampCache
+	// parentWalkQueries counts the median-time parent walks that went to SQL because the cache
+	// missed. Exposed for tests that check stored blocks read the cache.
+	parentWalkQueries atomic.Uint64
 	// bestBlockIDQueries counts how many times getBestBlockID has hit the database
 	// (cache misses only). Exposed for tests to catch regressions that reintroduce
 	// unnecessary per-block Postgres round-trips in the StoreBlock hot path.
@@ -332,6 +374,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		responseCache:           NewGenerationalCache(tSettings.BlockChain.GenerationalCacheCapacity),
 		cacheTTL:                2 * time.Minute,
 		chainParams:             tSettings.ChainCfgParams,
+		catchupCheckpointHeight: catchupCheckpointHeight(tSettings),
 		rawMinerTag:             tSettings.BlockChain.RawMinerTag,
 		useInMemoryChainCheck:   useInMemory,
 		chainCheckShadowCompare: tSettings.BlockChain.ChainCheckShadowCompare,
@@ -403,7 +446,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 	// asynchronously so startup is not blocked. The first rebuild after the column is
 	// added (migration) walks the whole chain; subsequent starts walk only the last
 	// 10×CoinbaseMaturity blocks.
-	go func() {
+	s.background.Go(func() {
 		defer s.mainChainRebuilding.Add(-1) // release the guard held by New()
 
 		// Detection is a COUNT comparison — always fast, so the standard bounded
@@ -465,22 +508,24 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 				s.lastSuccessfulRebuild.Store(time.Now().Unix())
 			}
 		}
-	}()
+	})
 
 	if useInMemory {
 		// Start periodic background refresh of the off-chain set as a safety net.
 		// This catches any missed rebuilds (e.g. due to transient DB errors during
 		// event-driven rebuilds) without requiring a process restart.
-		go s.backgroundRefreshLoop()
+		refreshInterval := offChainRefreshInterval
+		s.background.Go(func() { s.backgroundRefreshLoop(refreshInterval) })
 	}
 
-	// Always reclaim abandoned durable block-id reservations: the table is written
-	// regardless of useInMemoryChainCheck, so its sweep must run regardless too.
-	go s.reservationSweepLoop(reservationSweepInterval)
+	// Always run the reservation sweep, which reclaims an old reservation beside a stored block: the
+	// table is written regardless of useInMemoryChainCheck, so its sweep must run regardless too.
+	sweepInterval := reservationSweepInterval
+	s.background.Go(func() { s.reservationSweepLoop(sweepInterval) })
 
 	// Every node reads on_main_chain, so the repair of a failed write to it runs on
 	// every node too. Started last so the error returns above leak nothing.
-	go s.onMainChainRepairLoop()
+	s.background.Go(s.onMainChainRepairLoop)
 
 	return s, nil
 }
@@ -503,7 +548,11 @@ func (s *SQL) GetDBEngine() util.SQLEngine {
 	return s.engine
 }
 
-func (s *SQL) Close(_ context.Context) error {
+// Close stops the goroutines New started and waits for them before it closes the database, so none
+// logs or queries after Close returns. A deadline on ctx bounds the wait: past it Close closes the
+// database with them still running. A cancel without a deadline does not end the wait, because a
+// caller's cleanup often runs on a context it has already cancelled.
+func (s *SQL) Close(ctx context.Context) error {
 	// Signal the background refresh goroutine to stop.
 	if s.backgroundDone != nil {
 		select {
@@ -513,6 +562,11 @@ func (s *SQL) Close(_ context.Context) error {
 			close(s.backgroundDone)
 		}
 	}
+	// The goroutines New started stop on backgroundDone; one left running would log through a
+	// logger whose owner is gone, or query the database closed below.
+	if !s.waitForBackground(ctx) {
+		s.logger.Warnf("[blockchain store] closing the database at the close deadline with background goroutines still running")
+	}
 	s.responseCache.Stop()
 	if s.chainWalkCache != nil {
 		s.chainWalkCache.Stop()
@@ -521,6 +575,34 @@ func (s *SQL) Close(_ context.Context) error {
 		s.blockIDReservations.Stop()
 	}
 	return s.db.Close()
+}
+
+// waitForBackground waits for the goroutines New started, until ctx's deadline if it has one. It
+// reports whether they all finished.
+func (s *SQL) waitForBackground(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		s.background.Wait()
+
+		return true
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		s.background.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // Advisory lock IDs for schema creation serialization across pods.
@@ -551,6 +633,8 @@ func createPostgresSchema(logger ulogger.Logger, db *usql.DB, withIndexes bool) 
 		if err := createPostgresLaneTables(db); err != nil {
 			return err
 		}
+
+		setLaneMapHoleDataStorage(logger, db)
 
 		current, err := isBlockchainSchemaCurrent(db, withIndexes)
 		if err != nil {
@@ -823,7 +907,7 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 	// block_id_reservations durably backs the in-memory AssignBlockID cache so a
 	// reservation survives the cache TTL, a restart, and a second instance. No FK
 	// to blocks: a reservation exists BEFORE the block row does. Cleared on commit
-	// (StoreBlock) and swept by age (reservationSweepLoop).
+	// (StoreBlock); reservationSweepLoop reclaims an old row only once its block is stored.
 	if _, err := db.Exec(`
       CREATE TABLE IF NOT EXISTS block_id_reservations (
         hash         BYTEA   NOT NULL PRIMARY KEY
@@ -1079,8 +1163,8 @@ func createPostgresSchemaUnlocked(db *usql.DB, withIndexes bool) error {
 	return nil
 }
 
-// createPostgresLaneTables creates the lane tables: lane_handout, lane_lease and lane_close, and
-// the lease columns on a lane_handout from before the lease. It touches no other table, so
+// createPostgresLaneTables creates the lane tables: lane_handout, lane_lease and lane_close, the
+// map, floor, gap and conversion tables of lane_map.go, and the lease columns on a lane_handout from before the lease. It touches no other table, so
 // createPostgresSchema runs it ahead of the fast-path probe: a database from before the lane tables
 // gains them without taking the full DDL path, whose peer_id ALTER takes ACCESS EXCLUSIVE on blocks.
 //
@@ -1124,6 +1208,9 @@ func createPostgresLaneTables(db *usql.DB) error {
 			);`},
 	}
 
+	// The map, floor, gap and conversion tables, and the map's index, go behind the same check.
+	tables = append(tables, laneMapPostgresTables...)
+
 	for _, table := range tables {
 		var exists bool
 		if err := db.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table.name).Scan(&exists); err != nil {
@@ -1135,7 +1222,7 @@ func createPostgresLaneTables(db *usql.DB) error {
 		}
 
 		if _, err := db.Exec(table.ddl); err != nil {
-			return errors.NewStorageError("could not create %s table", table.name, err)
+			return errors.NewStorageError("could not create %s", table.name, err)
 		}
 	}
 
@@ -1162,6 +1249,61 @@ func createPostgresLaneTables(db *usql.DB) error {
 	}
 
 	return nil
+}
+
+// laneMapStorageLockTimeout bounds how long startup waits for the lock that setting
+// lane_map.hole_data's storage needs, so a session holding lane_map cannot stall startup while it
+// holds the blockchain schema lock.
+const laneMapStorageLockTimeout = 2 * time.Second
+
+// laneMapStorageLockTimeoutSQL sets laneMapStorageLockTimeout for the ALTER's transaction. It is a
+// literal so the statement is never built at run time; a test keeps the two in step.
+const laneMapStorageLockTimeoutSQL = `SET LOCAL lock_timeout = '2000ms'`
+
+// setLaneMapHoleDataStorage asks Postgres to store lane_map.hole_data out of line without trying
+// to compress it, once a row is large enough to be moved out of line at all. Hole data is a Roaring
+// bitmap, already compact, so the default compression attempt costs CPU at commit for little or no
+// saving. Small hole data stays inline whatever the setting, and changing it rewrites no stored
+// value: it applies to later writes.
+//
+// It is a performance setting only, so it never stops startup. A current schema runs no DDL: the
+// catalog check comes first. Otherwise the ALTER waits at most laneMapStorageLockTimeout for its
+// lock, and a timeout, or a role that does not own lane_map, is logged as a warning and the store
+// starts with the default storage; the table's owner can run the ALTER by hand.
+func setLaneMapHoleDataStorage(logger ulogger.Logger, db *usql.DB) {
+	var storage string
+	if err := db.QueryRow(
+		`SELECT a.attstorage::text FROM pg_attribute a WHERE a.attrelid = 'lane_map'::regclass AND a.attname = 'hole_data' AND NOT a.attisdropped`,
+	).Scan(&storage); err != nil {
+		logger.Warnf("[blockchain schema] could not read lane_map.hole_data storage, leaving it as it is: %v", err)
+		return
+	}
+
+	if storage == "e" {
+		return
+	}
+
+	err := func() error {
+		tx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err = tx.Exec(laneMapStorageLockTimeoutSQL); err != nil {
+			return err
+		}
+
+		if _, err = tx.Exec(`ALTER TABLE lane_map ALTER COLUMN hole_data SET STORAGE EXTERNAL`); err != nil {
+			return err
+		}
+
+		return tx.Commit()
+	}()
+	if err != nil {
+		logger.Warnf("[blockchain schema] lane_map.hole_data keeps its default storage; the table owner can run ALTER TABLE lane_map ALTER COLUMN hole_data SET STORAGE EXTERNAL: %v", err)
+	}
 }
 
 // addMinedSetGenColumn adds the mined_set_gen column to blocks when probeQuery, which must
@@ -1527,6 +1669,10 @@ func createSqliteLaneTables(db *usql.DB) error {
 		return errors.NewStorageError("could not create lane_close table", err)
 	}
 
+	if _, err := db.Exec(laneMapSqliteDDL); err != nil {
+		return errors.NewStorageError("could not create the lane map tables", err)
+	}
+
 	return nil
 }
 
@@ -1738,11 +1884,11 @@ const rebuildGroupKey = "rebuild"
 // expires or when Close() is called (s.backgroundDone is closed). Callers must call
 // the returned cancel function to release resources.
 //
-// One goroutine is spawned per call. This is intentionally unbounded because
-// shutdownAwareContext is only called from startup and Close paths, and from the
-// on_main_chain repair loop once per attempt, so lifetime calls stay small. The
-// spawned goroutine is always bounded by ctx.Done (via timeout or caller cancel)
-// or backgroundDone close, so it cannot leak past Close().
+// One goroutine is spawned per call. Callers are the startup goroutine, the
+// on_main_chain repair loop once per attempt, and the off-chain refresh and
+// reservation sweep loops once per tick, so calls stay few. The spawned goroutine
+// ends on ctx.Done (via timeout or caller cancel) or backgroundDone close, so it
+// cannot leak past Close().
 func (s *SQL) shutdownAwareContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	go func() {
@@ -2571,12 +2717,17 @@ func (s *SQL) updateMaxBlockID(newID uint64) {
 	}
 }
 
+// offChainRefreshInterval is how often backgroundRefreshLoop rebuilds the off-chain set. A var
+// (not const) only so tests can shorten it; production never reassigns it.
+var offChainRefreshInterval = 2 * time.Minute
+
 // backgroundRefreshLoop periodically rebuilds the off-chain set as a safety net.
 // This catches cases where an event-driven rebuild failed (DB timeout, transient error)
 // and the off-chain set became stale. The interval is 2 minutes — cheap because the
-// rebuild is deduplicated via singleflight and the off-chain set is tiny.
-func (s *SQL) backgroundRefreshLoop() {
-	ticker := time.NewTicker(2 * time.Minute)
+// rebuild is deduplicated via singleflight and the off-chain set is tiny. New reads the
+// interval and passes it in, as it does for reservationSweepLoop.
+func (s *SQL) backgroundRefreshLoop(interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -2584,7 +2735,7 @@ func (s *SQL) backgroundRefreshLoop() {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
 			if err := s.triggerRebuildOffChainSet(ctx); err != nil {
 				s.logger.Errorf("background rebuildOffChainSet: %v", err)
 			} else {
@@ -2630,24 +2781,19 @@ func (s *SQL) logShadowCompareTotals() {
 		checks, s.chainCheckShadowAcceptChecks.Load(), shadowRejectSampleRate, s.chainCheckShadowRejectChecks.Load(), s.chainCheckShadowMismatches.Load(), failures)
 }
 
-// reservationSweepInterval is how often reservationSweepLoop reclaims abandoned
-// durable block-id reservations. Frequent relative to staleReservationSweepAge
+// reservationSweepInterval is how often reservationSweepLoop reclaims durable block-id
+// reservations left beside a stored block. Frequent relative to staleReservationSweepAge
 // (1h) is fine — the table is tiny and each sweep is a single indexed DELETE. A
 // var (not const) only so tests can shorten it; production never reassigns it.
 var reservationSweepInterval = 10 * time.Minute
 
-// reservationSweepLoop periodically reclaims abandoned durable block-id
-// reservations. It runs INDEPENDENTLY of blockchain_use_in_memory_chain_check:
-// block_id_reservations is written by AssignBlockID on every ingestion path
-// regardless of that toggle, so its sweep must run regardless too. (The
-// off-chain-set backgroundRefreshLoop is toggle-gated because the off-chain set
-// only matters when the toggle is on; that gating must not also disable this
-// sweep, or a toggle-off node would never reclaim reservations for blocks that get
-// an id but never commit — failed validation, crash-before-commit, abandoned
-// forks — letting the table grow unbounded.)
+// reservationSweepLoop periodically reclaims durable block-id reservations left beside a stored
+// block (SweepStaleReservations). It runs INDEPENDENTLY of blockchain_use_in_memory_chain_check:
+// block_id_reservations is written by AssignBlockID regardless of that toggle, so its sweep must
+// run regardless too.
 //
-// The interval is passed as a parameter (evaluated synchronously at the go
-// statement in New) rather than read from the reservationSweepInterval global,
+// The interval is passed as a parameter (read synchronously in New, before the
+// goroutine starts) rather than read from the reservationSweepInterval global,
 // so a test reassigning the global cannot race with a loop goroutine from a
 // previously created store.
 func (s *SQL) reservationSweepLoop(interval time.Duration) {
@@ -2659,20 +2805,20 @@ func (s *SQL) reservationSweepLoop(interval time.Duration) {
 		case <-s.backgroundDone:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
-			s.sweepStaleReservations(ctx)
+			ctx, cancel := s.shutdownAwareContext(rebuildOffChainSetTimeout)
+			s.SweepStaleReservations(ctx)
 			cancel()
 		}
 	}
 }
 
-// sweepStaleReservations deletes durable block-id reservations older than
-// staleReservationSweepAge. Reservations for committed blocks are already removed
-// by StoreBlock; this reclaims rows for blocks that were fetched but never
-// committed (e.g. failed validation, crash before commit), bounding table growth.
-// Best-effort: a failure is logged and retried on the next tick. Uses each
-// engine's own clock and native timestamp format to avoid Go/DB time-format skew.
-func (s *SQL) sweepStaleReservations(ctx context.Context) {
+// SweepStaleReservations deletes durable block-id reservations older than
+// staleReservationSweepAge whose block is stored. StoreBlock removes the reservation of the block
+// it commits; this reclaims one left beside a stored block, which a store racing AssignBlockID can
+// leave. A reservation of a block that is not stored is kept, whatever its age: see
+// staleReservationSweepAge. Best-effort: a failure is logged and retried on the next tick. Uses
+// each engine's own clock and native timestamp format to avoid Go/DB time-format skew.
+func (s *SQL) SweepStaleReservations(ctx context.Context) {
 	mins := int(staleReservationSweepAge / time.Minute)
 
 	var (
@@ -2681,10 +2827,10 @@ func (s *SQL) sweepStaleReservations(ctx context.Context) {
 	)
 
 	if s.engine == util.Postgres {
-		q = `DELETE FROM block_id_reservations WHERE reserved_at < NOW() - make_interval(mins => $1)`
+		q = `DELETE FROM block_id_reservations WHERE reserved_at < NOW() - make_interval(mins => $1) AND EXISTS (SELECT 1 FROM blocks WHERE blocks.hash = block_id_reservations.hash)`
 		arg = mins
 	} else {
-		q = `DELETE FROM block_id_reservations WHERE reserved_at < datetime('now', $1)`
+		q = `DELETE FROM block_id_reservations WHERE reserved_at < datetime('now', $1) AND EXISTS (SELECT 1 FROM blocks WHERE blocks.hash = block_id_reservations.hash)`
 		arg = fmt.Sprintf("-%d minutes", mins)
 	}
 
@@ -2860,4 +3006,26 @@ func (s *SQL) ImportBlockchainCSV(ctx context.Context, filePath string) error {
 	}
 
 	return nil
+}
+
+// catchupCheckpointHeight is catch-up's checkpoint override height, which catch-up uses only with its
+// hash (Server.catchup), or 0.
+func catchupCheckpointHeight(tSettings *settings.Settings) uint32 {
+	if tSettings == nil || tSettings.BlockValidation.CatchupCheckpointHash == "" || tSettings.BlockValidation.CatchupCheckpointHeight <= 0 {
+		return 0
+	}
+
+	return uint32(tSettings.BlockValidation.CatchupCheckpointHeight)
+}
+
+// quickValidationTopHeight is the highest height quick validation runs at, so the highest a block can
+// be whose reservation quick validation took: the highest hardcoded checkpoint, or catch-up's
+// checkpoint override when it is higher.
+func (s *SQL) quickValidationTopHeight() uint32 {
+	var top uint32
+	if s.chainParams != nil {
+		top = model.HighestCheckpointHeight(s.chainParams.Checkpoints)
+	}
+
+	return max(top, s.catchupCheckpointHeight)
 }

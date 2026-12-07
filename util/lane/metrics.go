@@ -12,8 +12,10 @@ var (
 	prometheusLanePositions     prometheus.Counter
 	prometheusLaneGrants        prometheus.Counter
 	prometheusLaneWaits         prometheus.Counter
+	prometheusLaneWaitSeconds   *prometheus.HistogramVec
 	prometheusLaneTakeFailures  prometheus.Counter
 	prometheusLaneRefusedGrants prometheus.Counter
+	prometheusLaneReused        prometheus.Counter
 
 	prometheusMetricsInitOnce sync.Once
 )
@@ -30,7 +32,7 @@ func initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "positions_total",
-			Help:      "Lane positions this process handed to new records",
+			Help:      "Lane positions this process handed to new records, a returned position handed out again counted each time; minus teranode_lane_positions_reused_total, the new positions it used",
 		})
 		prometheusLaneGrants = promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -44,6 +46,13 @@ func initPrometheusMetrics() {
 			Name:      "waits_total",
 			Help:      "Takes of a lane position that had to wait because none was in hand",
 		})
+		prometheusLaneWaitSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "wait_seconds",
+			Help:      "How long each take counted in teranode_lane_waits_total waited, until it got a position or failed. reason is why none was in hand: used_up, the grant's last position was taken with no next grant held; no_lease, no lease is held or its last good renewal is older than blockchain_laneLeaseStopAfter",
+			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+		}, []string{"reason"})
 		prometheusLaneTakeFailures = promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane",
@@ -55,6 +64,12 @@ func initPrometheusMetrics() {
 			Subsystem: "lane",
 			Name:      "refused_grants_total",
 			Help:      "Grants refused because they did not start above a position this process already gave out in that lane",
+		})
+		prometheusLaneReused = promauto.NewCounter(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "positions_reused_total",
+			Help:      "Lane positions handed to a new record a second time, after a store returned them because no record carried them. Each is also counted in positions_total",
 		})
 	})
 }

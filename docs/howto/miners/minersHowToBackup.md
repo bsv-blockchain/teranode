@@ -1,6 +1,6 @@
 # How to Back Up and Restore Teranode Data
 
-Last modified: 19-October-2026
+Last modified: 03-December-2026
 
 ## Scope
 
@@ -34,6 +34,14 @@ A Teranode node state is made of these parts. Capture all of them together:
 The UTXO store, the blockchain store and the blob stores must come from the
 same point in time. A set that mixes points in time is not a valid node state.
 Block validation can then reject blocks that the rest of the network accepts.
+
+Lane data needs nothing more. At `utxostore_laneMigration=shadow`, the
+blockchain store holds the lane grants (the ranges of lane positions it hands
+to each process) and the lane map rows. A subtree's lane bitmaps file, where it
+has one, lives in the subtree blob store. So the same-point rule covers them. A record's lane
+position, like the block IDs it carries, comes from the blockchain store. A
+blockchain store from an earlier point than the UTXO store hands both out
+again, to other records.
 
 Teranode does not support a hot backup. Stop all Teranode services before you
 take the backup, and keep them stopped until every part is captured.
@@ -107,6 +115,55 @@ The seeder does not check the UTXO set against the chain, and it does not check
 the headers file and the UTXO set against each other. Seed only from files that
 you exported yourself or from an operator that you trust. See the trust
 boundary in [Why Seeding Instead of Full IBD](docker/minersHowToSyncTheNode.md#why-seeding-instead-of-full-ibd).
+
+## Blockchain Database Failover
+
+A failover to a PostgreSQL standby that had not received every commit takes
+the blockchain store back to an earlier point than the UTXO store and the blob
+stores. That is a set that mixes points in time. Stop all Teranode services,
+then restore a full backup set or reset the node. Teranode does not detect this
+case.
+
+Synchronous replication prevents it, because the primary confirms a commit only
+after a synchronous standby has it. Name one standby in
+`synchronous_standby_names` and keep `synchronous_commit` at `on`. On
+CloudNativePG, set `.spec.postgresql.synchronous` with `method: any`,
+`number: 1` and `dataDurability: required`. With `required`, writes stop
+while no synchronous standby is up, so run three instances. With `preferred`,
+a failover while the standby was down is again a set that mixes points in time.
+
+With three instances and `number: 1`, only the standby that confirmed a commit
+is sure to have it. Promote only a standby that holds every confirmed commit.
+If none survives, any promotion is a set that mixes points in time.
+
+`synchronous_commit` matters with one instance too. With it `off`, a crash
+can lose commits that PostgreSQL had already confirmed, which takes the
+blockchain store back on its own. Keep `fsync` and `full_page_writes` at
+`on`, the defaults, on the primary and on every standby, on storage that
+honours flush requests. With either `off`, a crash can lose or corrupt
+committed data.
+
+To check the setup, connect to the blockchain database as the role that
+Teranode uses, so that role and database settings apply, and run:
+
+```sql
+SHOW synchronous_commit;
+SHOW fsync;
+SHOW full_page_writes;
+```
+
+All three must return `on`. Run the last two on every standby too. With
+standbys, also run this on the primary, as a monitoring role with
+`pg_read_all_stats`. A single instance has no standby to check:
+
+```sql
+SELECT application_name, sync_state FROM pg_stat_replication;
+```
+
+It must return a row with `sync_state` `sync` or `quorum`. Without
+`pg_read_all_stats`, a role sees those columns empty for standbys it does not
+own. The query shows that a synchronous standby is chosen, not that commits
+wait for it, so every check is needed. Alert when any fails.
 
 ## Backups and Upgrades
 

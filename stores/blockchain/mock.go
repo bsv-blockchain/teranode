@@ -697,7 +697,7 @@ func (m *MockStore) OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen
 	panic(implementMe)
 }
 
-func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, error) {
+func (m *MockStore) RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (lane.Grant, bool, bool, bool, error) {
 	panic(implementMe)
 }
 
@@ -706,6 +706,50 @@ func (m *MockStore) ReleaseLaneLease(ctx context.Context, req options.LaneLeaseR
 }
 
 func (m *MockStore) CloseStaleLaneLeases(ctx context.Context, closeAfter time.Duration) (int, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneConversionBlocks(ctx context.Context, segment uint32) ([]lane.ConversionBlock, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneConversionComplete(ctx context.Context, segment uint32) (bool, error) {
 	panic(implementMe)
 }
 

@@ -37,6 +37,7 @@ var (
 
 	// Additional metrics for block assembler operations
 	prometheusBlockAssemblerGetMiningCandidate          prometheus.Counter
+	prometheusBlockAssemblerLastMiningCandidateTime     prometheus.Gauge
 	prometheusBlockAssemblerCandidateTimeClockSkew      prometheus.Counter
 	prometheusBlockAssemblerSubtreeCreated              prometheus.Counter
 	prometheusBlockAssemblerTransactions                prometheus.Gauge
@@ -81,6 +82,15 @@ var (
 	// prometheusBlockAssemblyQueueShed counts transactions shed because the ingest queue was full past the bounded wait
 	prometheusBlockAssemblyQueueShed prometheus.Counter
 
+	// prometheusBlockAssemblySubtreeStoreStep times the steps of a subtree store that
+	// subtree_stored does not: subtree_stored ends when the writes start. See storeSubtreeData.
+	prometheusBlockAssemblySubtreeStoreStep *prometheus.HistogramVec
+
+	// prometheusBlockAssemblySubtreeStoreFailed counts subtree stores reported failed, whatever the
+	// cause: a write still failing after the last retry, a meta that could not be built, a subtree
+	// that could not be serialized or whose delete-at-height could not be updated.
+	prometheusBlockAssemblySubtreeStoreFailed prometheus.Counter
+
 	// prometheusBlockAssemblyHeldShed counts the subset of those sheds caused by the in-memory transaction limit rather than the ingest queue bound
 	prometheusBlockAssemblyHeldShed prometheus.Counter
 
@@ -96,6 +106,10 @@ var (
 	// Storage-triggered resets are suspended while it is 1; any reset that
 	// completes without a storage error clears it.
 	prometheusBlockAssemblyDiskTxMapDegraded prometheus.Gauge
+
+	// prometheusBlockAssemblyDeepReorgHalted is 1 while block assembly is halted on a reorg
+	// deeper than the UTXO retention and waits for an operator reset, and 0 otherwise.
+	prometheusBlockAssemblyDeepReorgHalted prometheus.Gauge
 
 	// prometheusBlockAssemblerLivenessHeartbeatAge tracks how long since the main select loop last beat
 	prometheusBlockAssemblerLivenessHeartbeatAge prometheus.Gauge
@@ -191,6 +205,15 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusBlockAssemblerLastMiningCandidateTime = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "last_mining_candidate_timestamp_seconds",
+			Help:      "Unix time at which block assembly last served a mining candidate",
+		},
+	)
+
 	prometheusBlockAssemblerCandidateTimeClockSkew = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -207,6 +230,26 @@ func _initPrometheusMetrics() {
 			Name:      "subtree_stored",
 			Help:      "Histogram of subtree stored duration in block assembler",
 			Buckets:   util.MetricsBucketsMilliSeconds,
+		},
+	)
+
+	prometheusBlockAssemblySubtreeStoreStep = promauto.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "subtree_store_step_seconds",
+			Help:      "Wall time of each step of storing a subtree: meta_build, meta_write, subtree_write",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 16),
+		},
+		[]string{"step"},
+	)
+
+	prometheusBlockAssemblySubtreeStoreFailed = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "subtree_store_failed_total",
+			Help:      "Subtree stores reported failed, whatever the cause",
 		},
 	)
 
@@ -612,6 +655,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "blockassembly",
 			Name:      "disk_tx_map_degraded",
 			Help:      "1 while auto-reset on a disk tx map storage error is suspended because a storage-triggered reset hit a storage error again (a disk fault a rotation can't cure), 0 otherwise. Any reset that completes without a storage error clears it.",
+		},
+	)
+
+	prometheusBlockAssemblyDeepReorgHalted = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "deep_reorg_halted",
+			Help:      "1 while block assembly is halted on a reorg that moves back at least the UTXO retention and serves no mining candidates until an operator runs resetblockassembly, 0 otherwise.",
 		},
 	)
 

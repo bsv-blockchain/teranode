@@ -3,10 +3,12 @@ package subtreeprocessor
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -16,13 +18,21 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -316,10 +326,14 @@ func TestReorgDeletedTxsEncodingRoundTripsMinedState(t *testing.T) {
 	neverMined := spendingTx(t, unminedTx, 0, 6000)
 
 	entries := []*reorgDeletedTx{
-		{tx: mined, mined: []utxostore.MinedBlockInfo{{BlockID: 7, BlockHeight: 101, SubtreeIdx: 2, OnLongestChain: true}, {BlockID: 9, BlockHeight: 103, SubtreeIdx: 0, OnLongestChain: true}}},
-		{tx: unminedTx, unmined: true, mined: []utxostore.MinedBlockInfo{{BlockID: 8, BlockHeight: 102, SubtreeIdx: 1}}},
+		{tx: mined, lanePosition: lane.Pack(3, 77), mined: []utxostore.MinedBlockInfo{{BlockID: 7, BlockHeight: 101, SubtreeIdx: 2, OnLongestChain: true}, {BlockID: 9, BlockHeight: 103, SubtreeIdx: 0, OnLongestChain: true}}},
+		{tx: unminedTx, unmined: true, lanePosition: lane.CoinbasePosition(4), mined: []utxostore.MinedBlockInfo{{BlockID: 8, BlockHeight: 102, SubtreeIdx: 1}}},
 		{tx: neverMined, unmined: true},
 	}
+
+	// An entry with no position is written as before positions were saved, so a file from then reads
+	// back the same.
+	require.Equal(t, []byte{reorgDeletedUnmined, 0, 0, 0, 0}, encodeReorgDeletedTxs(entries[2:])[:5])
 
 	got, err := decodeReorgDeletedTxs(encodeReorgDeletedTxs(entries))
 	require.NoError(t, err)
@@ -328,6 +342,7 @@ func TestReorgDeletedTxsEncodingRoundTripsMinedState(t *testing.T) {
 	for i := range entries {
 		require.Equal(t, entries[i].tx.TxIDChainHash().String(), got[i].tx.TxIDChainHash().String())
 		require.Equal(t, entries[i].unmined, got[i].unmined)
+		require.Equal(t, entries[i].lanePosition, got[i].lanePosition)
 
 		if len(entries[i].mined) == 0 {
 			require.Empty(t, got[i].mined)
@@ -343,6 +358,9 @@ func TestDecodeReorgDeletedTxsRejectsTruncatedData(t *testing.T) {
 
 	_, err = decodeReorgDeletedTxs([]byte{0, 1})
 	require.Error(t, err, "a header cut short is truncated")
+
+	_, err = decodeReorgDeletedTxs([]byte{reorgDeletedHasPosition, 0, 0, 0, 0, 1, 2, 3})
+	require.Error(t, err, "an entry that claims a lane position the data does not hold is truncated")
 }
 
 // A tx that was mined when it was deleted must come back with its block IDs and without unmined_since,
@@ -1691,4 +1709,314 @@ func TestRemoveCoinbaseUtxosTakesAVanishedTxOutOfBlockAssembly(t *testing.T) {
 		foundIndex, _, _ := stp.locateTxInSubtrees(*tx.TxIDChainHash())
 		require.Equal(t, -1, foundIndex, "%s must not be in any subtree", name)
 	}
+}
+
+// callerRecorder remembers the caller each SpendAndCreate names, by transaction, then forwards it.
+type callerRecorder struct {
+	utxostore.Store
+
+	mu      sync.Mutex
+	callers map[chainhash.Hash][]utxostore.Caller
+}
+
+func (r *callerRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32,
+	opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
+	options := &utxostore.CreateOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
+
+	r.mu.Lock()
+	r.callers[*tx.TxIDChainHash()] = append(r.callers[*tx.TxIDChainHash()], options.Caller)
+	r.mu.Unlock()
+
+	return r.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+}
+
+// Block assembly names itself on the creates it makes, the coinbase and the transactions a reorg
+// re-creates, so a lane position either of them burns is counted under block_assembly.
+func TestBlockAssemblyCreatesNameBlockAssembly(t *testing.T) {
+	ctx := context.Background()
+	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+
+	first, second := createCoinbaseChain(t, ctx, stp, block)
+
+	require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+	recorder := &callerRecorder{Store: stp.utxoStore, callers: map[chainhash.Hash][]utxostore.Caller{}}
+	stp.utxoStore = recorder
+
+	_, _, err := stp.moveForwardBlock(ctx, block, true, map[chainhash.Hash]struct{}{}, false, true)
+	require.NoError(t, err)
+
+	for name, tx := range map[string]*bt.Tx{"coinbase": block.CoinbaseTx, "first": first, "second": second} {
+		callers := recorder.callers[*tx.TxIDChainHash()]
+		require.NotEmpty(t, callers, "%s was created by the move forward", name)
+
+		for _, c := range callers {
+			require.Equal(t, utxostore.CallerBlockAssembly, c, name)
+		}
+	}
+}
+
+// lanePositionAnsweringStore answers a read of fields.LanePosition with the position it is given
+// for a tx, as utxoset and Aerospike do for a record created at utxostore_laneMigration shadow.
+type lanePositionAnsweringStore struct {
+	utxostore.Store
+	positions map[chainhash.Hash]uint64
+}
+
+func (s *lanePositionAnsweringStore) BatchDecorate(ctx context.Context, items []*utxostore.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	for _, f := range fieldNames {
+		if f != fields.LanePosition {
+			continue
+		}
+
+		for _, item := range items {
+			if item.Data != nil {
+				item.Data.LanePosition = s.positions[item.Hash]
+			}
+		}
+	}
+
+	return nil
+}
+
+// At shadow, a restored tx that goes back into block assembly takes the lane position its
+// recreated record holds with it.
+func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) {
+	ctx := context.Background()
+	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	first, _ := createCoinbaseChain(t, ctx, stp, block)
+	addToAssembly(t, stp, first)
+
+	require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+	position := lane.Pack(13, 900)
+	stp.utxoStore = &lanePositionAnsweringStore{Store: stp.utxoStore, positions: map[chainhash.Hash]uint64{*first.TxIDChainHash(): position}}
+
+	require.NoError(t, stp.applyCoinbaseUtxos(ctx, block, true, true))
+
+	require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
+	require.Equal(t, position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+}
+
+// countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.
+type countingLaneSource struct{ taken uint64 }
+
+func (s *countingLaneSource) Next(context.Context) (uint64, error) {
+	s.taken++
+
+	return lane.Pack(3, s.taken), nil
+}
+
+// A reorg's move back and forward gives a coinbase and its children back the positions their rows
+// list, taking none from the lease; at off, or for block ID 0's coinbase, nothing changes from
+// before the coinbase lane.
+func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
+	shadow, off := settings.LaneMigrationShadow, settings.LaneMigrationOff
+	cb, none := lane.CoinbasePosition(42), lane.None
+
+	cases := []struct {
+		name string
+		// create, back and forward are the lane setting when the chain is created, moved back and
+		// moved forward again.
+		create, back, forward settings.LaneMigration
+		blockID               uint32
+		apply                 bool
+		before, after         []uint64
+	}{
+		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "shadow, reorg apply", create: shadow, back: shadow, forward: shadow, blockID: 42, apply: true,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "shadow, block ID 0", create: shadow, back: shadow, forward: shadow,
+			before: []uint64{lane.Pack(3, 1), lane.Pack(3, 2), lane.Pack(3, 3)}, after: []uint64{lane.Pack(3, 4), lane.Pack(3, 2), lane.Pack(3, 3)}},
+		{name: "off", create: off, back: off, forward: off, blockID: 42,
+			before: []uint64{none, none, none}, after: []uint64{none, none, none}},
+		{name: "created at off, reorged at shadow", create: off, back: shadow, forward: shadow, blockID: 42,
+			before: []uint64{none, none, none}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
+		{name: "saved at shadow, moved forward at off", create: shadow, back: shadow, forward: off, blockID: 42,
+			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{none, none, none}},
+	}
+
+	for _, store := range reorgLaneStores(t) {
+		for _, c := range cases {
+			t.Run(store.name+"/"+c.name, func(t *testing.T) {
+				ctx := context.Background()
+
+				tSettings := test.CreateBaseTestSettings(t)
+				stp, block := newMoveForwardCommitBoundaryProcessor(t, commitBoundaryStore{settings: tSettings, store: store.open(t, tSettings)})
+				block.ID = c.blockID
+
+				taker, ok := utxostore.As[utxostore.LanePositionTaker](stp.utxoStore)
+				require.True(t, ok)
+
+				source := &countingLaneSource{}
+
+				// A store at shadow takes positions from its lease; one at off has no source.
+				setMode := func(mode settings.LaneMigration) {
+					stp.settings.UtxoStore.LaneMigration = mode
+
+					if mode.Stamps() {
+						taker.SetLanePositionSource(source)
+					} else {
+						taker.SetLanePositionSource(nil)
+					}
+				}
+
+				txs := make([]*bt.Tx, 0, 3)
+				txs = append(txs, block.CoinbaseTx)
+				positions := func() []uint64 {
+					out := make([]uint64, len(txs))
+
+					for i, tx := range txs {
+						md, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+						require.NoError(t, err)
+
+						out[i] = md.LanePosition
+					}
+
+					return out
+				}
+
+				setMode(c.create)
+
+				first, second := createCoinbaseChain(t, ctx, stp, block)
+				txs = append(txs, first, second)
+
+				require.Equal(t, c.before, positions())
+
+				setMode(c.back)
+
+				noID := coinbasesWithoutBlockID(t)
+
+				require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+
+				setMode(c.forward)
+
+				if c.apply {
+					require.NoError(t, stp.applyCoinbaseUtxos(ctx, block, false, true))
+				} else {
+					_, _, err := stp.moveForwardBlock(ctx, block, true, map[chainhash.Hash]struct{}{}, false, true)
+					require.NoError(t, err)
+				}
+
+				requireRecreatedChain(t, ctx, stp, first, second)
+				require.Equal(t, c.after, positions())
+
+				wantNoID := noID
+				if c.blockID == 0 && c.forward.Stamps() {
+					wantNoID++
+				}
+
+				require.Equal(t, wantNoID, coinbasesWithoutBlockID(t), "a coinbase recreated with block ID 0 is counted")
+			})
+		}
+	}
+}
+
+// reorgLaneStore opens a fresh UTXO store of one kind, with the given settings.
+type reorgLaneStore struct {
+	name string
+	open func(t *testing.T, tSettings *settings.Settings) utxostore.Store
+}
+
+// reorgLaneStores are SQLite and Aerospike, each Aerospike case on its own set of one container.
+// utxoset is not here: its move back cannot save a coinbase's children at any lane setting, since the
+// spent coinbase output it decorates them from is no longer in its UTXO set.
+func reorgLaneStores(t *testing.T) []reorgLaneStore {
+	t.Helper()
+
+	var (
+		aerospikeOnce sync.Once
+		aerospikeURL  *url.URL
+		aerospikeErr  error
+		aerospikeSets int
+		stopAerospike func() error
+	)
+
+	t.Cleanup(func() {
+		if stopAerospike != nil {
+			_ = stopAerospike()
+		}
+	})
+
+	return []reorgLaneStore{
+		{name: "sqlite", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			u, err := url.Parse("sqlitememory:///test")
+			require.NoError(t, err)
+
+			s, err := sql.New(context.Background(), ulogger.TestLogger{}, tSettings, u)
+			require.NoError(t, err)
+
+			return s
+		}},
+		{name: "aerospike", open: func(t *testing.T, tSettings *settings.Settings) utxostore.Store {
+			aerospikeOnce.Do(func() {
+				var raw string
+
+				raw, stopAerospike, aerospikeErr = testAerospike.InitAerospikeContainer()
+				if aerospikeErr == nil {
+					aerospikeURL, aerospikeErr = url.Parse(raw)
+				}
+			})
+
+			test.SkipIfContainerUnavailable(t, aerospikeErr)
+			require.NoError(t, aerospikeErr)
+
+			aerospikeSets++
+
+			u := *aerospikeURL
+			q := u.Query()
+			q.Set("set", fmt.Sprintf("reorglane%d", aerospikeSets))
+			u.RawQuery = q.Encode()
+
+			var (
+				s   *utxoaerospike.Store
+				err error
+			)
+
+			// The namespace can refuse writes for a few seconds after the port opens.
+			require.Eventually(t, func() bool {
+				s, err = utxoaerospike.New(t.Context(), ulogger.TestLogger{}, tSettings, &u)
+
+				return err == nil
+			}, time.Minute, 250*time.Millisecond, "open the aerospike store: %v", err)
+
+			s.SetExternalStore(blob_memory.New())
+
+			return s
+		}},
+	}
+}
+
+// coinbasesWithoutBlockID reads block assembly's teranode_lane_coinbase_without_block_id_total.
+func coinbasesWithoutBlockID(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_coinbase_without_block_id_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "service" && l.GetValue() == "blockassembly" {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
 }

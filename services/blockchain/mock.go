@@ -689,6 +689,38 @@ func (m *Mock) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, erro
 	return args.Bool(0), args.Error(1)
 }
 
+// LaneMapRows mocks the LaneMapRows method
+func (m *Mock) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	args := m.Called(ctx, blockID)
+
+	rows, _ := args.Get(0).([]lane.MapRow)
+
+	return rows, args.Error(1)
+}
+
+// InsertLaneMapRows mocks the InsertLaneMapRows method
+func (m *Mock) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	args := m.Called(ctx, blockHash, rows)
+
+	return args.Error(0)
+}
+
+// LaneConversionFinished mocks the LaneConversionFinished method
+func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
+	args := m.Called(ctx)
+
+	return args.Bool(0), args.Error(1)
+}
+
+// LaneCapGrants mocks the LaneCapGrants method
+func (m *Mock) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+	args := m.Called(ctx, height)
+
+	grants, _ := args.Get(0).([]lane.CapGrant)
+
+	return grants, args.Error(1)
+}
+
 type emptyStoreGetBlockHeader struct {
 	blockchain_store.MockStore
 }
@@ -1367,6 +1399,12 @@ func (m *Mock) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 // CancelBlobDeletion mocks the CancelBlobDeletion method
 func (m *Mock) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
 	args := m.Called(ctx, blobKey, fileType, storeType)
+	return args.Bool(0), args.Error(1)
+}
+
+// ExtendBlobDeletion mocks the ExtendBlobDeletion method
+func (m *Mock) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	args := m.Called(ctx, blobKey, fileType, storeType, deleteAtHeight)
 	return args.Bool(0), args.Error(1)
 }
 
