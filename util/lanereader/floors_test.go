@@ -5,36 +5,18 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
-// boundedRowsSource bounds the store's rows-ending-above read by block height, as the service
-// call does, and drops rows whose block is no longer stored.
-type boundedRowsSource struct{ blockchainstore.Store }
-
-func (s boundedRowsSource) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
-	rows, err := s.Store.LaneMapRowsEndingAbove(ctx, laneNum, above)
-	if err != nil {
-		return nil, err
-	}
-
-	var out []lane.BlockMapRow
-
-	for _, r := range rows {
-		blk, err := s.GetBlockByID(ctx, uint64(r.BlockID))
-		if err != nil {
-			continue
-		}
-
-		if blk.Height <= maxHeight {
-			out = append(out, r)
-		}
-	}
-
-	return out, nil
-}
+// The floor calculator reads the blockchain client or the blockchain store, and through them no
+// lease, hand-out, close or restore-gap data.
+var (
+	_ FloorSource = blockchain.ClientI(nil)
+	_ FloorSource = blockchainstore.Store(nil)
+)
 
 // floorChain is a chain of mined blocks for floor tests.
 type floorChain struct {
@@ -43,7 +25,7 @@ type floorChain struct {
 }
 
 func newFloorChain(t *testing.T, store blockchainstore.Store) *floorChain {
-	return &floorChain{chain: newChain(t, store), src: boundedRowsSource{store}}
+	return &floorChain{chain: newChain(t, store), src: store}
 }
 
 // mined stores a block on parent with rows and finishes its mined step.
@@ -122,8 +104,6 @@ func span(first, last uint64) []uint64 {
 type noFloors struct{ FloorSource }
 
 func (noFloors) LaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) { return nil, nil }
-
-var _ FloorSource = boundedRowsSource{}
 
 // A transaction mined late below the floor leaves the list once its block is folded; a conflict
 // loser, which no main-chain row takes, stays listed. The fold from no floor gives the same floor.
