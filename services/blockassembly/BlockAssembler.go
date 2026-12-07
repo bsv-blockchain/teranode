@@ -3792,7 +3792,9 @@ func (b *BlockAssembler) getNextNbits(baBestBlockHeader *model.BlockHeader, next
 //   - bestBlockHeaderIDsMap: Map of block IDs on the best chain
 //
 // Returns:
-//   - []*utxo.UnminedTransaction: List of transactions (filtered if OnRestartRemoveInvalidParentChainTxs is enabled)
+//   - []*utxo.UnminedTransaction: List of transactions. Invalid parent chains are filtered only if
+//     OnRestartRemoveInvalidParentChainTxs is enabled; a tx dropped for ordering, and its descendants,
+//     are removed whether or not it is.
 //   - error: Context cancellation error if cancelled, nil otherwise
 func (b *BlockAssembler) validateParentChain(
 	ctx context.Context,
@@ -3810,12 +3812,15 @@ func (b *BlockAssembler) validateParentChain(
 
 	// Cascade tracking: when a parent is conflicting (or descended from a conflicting
 	// tx via this run), we must reject the child AND propagate the conflicting flag.
-	// The sort order (createdAt) processes parents before children, so by the time we
-	// reach a child, any rejected ancestor in our list is already in these maps.
+	// The sort order (createdAt) normally processes parents before children, so by the
+	// time we reach a child, any rejected ancestor in our list is already in these maps.
+	// It does not always: a child created before its parent sorts first, and is dropped
+	// for ordering (orderingDropped below).
 	//   - conflictingDescendants: cascade triggered by a conflicting ancestor; gets
 	//     propagated to the UTXO store via MarkConflictingRecursively at end of run
-	//   - rejectedHashes: superset — any tx filtered for any reason; used purely
-	//     in-memory to cascade-filter descendants
+	//   - rejectedHashes: every tx filtered for an invalid parent chain, and only when
+	//     filtering is enabled (not txs dropped for ordering, see orderingDropped); used
+	//     purely in-memory to cascade-filter descendants
 	conflictingDescendants := make(map[chainhash.Hash]struct{})
 	rejectedHashes := make(map[chainhash.Hash]struct{})
 
@@ -3957,17 +3962,23 @@ func (b *BlockAssembler) validateParentChain(
 			parentHashes := tx.TxInpoints.GetParentTxHashes()
 			unminedParents := make([]chainhash.Hash, 0) // Track which parents are unmined
 
+			// A parent dropped for ordering earlier in this run drops this tx too. Look at every
+			// parent for it, before the checks below stop at the first bad one, so the verdict
+			// does not depend on the order of the parents. The checks below still run in full,
+			// so what they record (conflicting marks, the drop set) is as if there were no
+			// ordering drop.
 			parentOrderingDropped := false
 
 			for _, parentTxID := range parentHashes {
-				// Cascade: parent was dropped for ordering earlier in this run.
 				if _, dropped := orderingDropped[parentTxID]; dropped {
 					parentOrderingDropped = true
 					b.logger.Warnf("[BlockAssembler][validateParentChain] Skipping tx %s: parent tx %s was dropped for ordering (cascade)", tx.Hash.String(), parentTxID.String())
 
 					break
 				}
+			}
 
+			for _, parentTxID := range parentHashes {
 				// Cascade: parent was filtered earlier in this run as conflicting (or
 				// descendant of conflicting). Reject this child too AND propagate the
 				// conflicting flag — the parent's store metadata may not yet reflect
@@ -4070,6 +4081,12 @@ func (b *BlockAssembler) validateParentChain(
 			if parentOrderingDropped {
 				orderingDropped[tx.Hash] = struct{}{}
 				skippedCount++
+
+				// Same drop-set bookkeeping as the invalid-parent branch below, so a queued
+				// copy of a child of a skipped parent is dropped whatever the order of the parents.
+				if filteringEnabled && !allParentsValid && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+					b.unminedDropHashes[tx.Hash] = struct{}{}
+				}
 
 				continue
 			}

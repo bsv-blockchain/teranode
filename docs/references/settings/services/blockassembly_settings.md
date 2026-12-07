@@ -248,6 +248,7 @@ operator that the UTXO state needs manual intervention.
 - `ParentValidationBatchSize`: Controls batch processing size (default: 1000)
 - `OnRestartRemoveInvalidParentChainTxs = true` (default): Filters out transactions with invalid parent chains
 - `OnRestartRemoveInvalidParentChainTxs = false`: Keeps transactions despite invalid parents
+- Whatever `OnRestartRemoveInvalidParentChainTxs` is, a transaction that sorts before its unmined parent (CreatedAt order) is dropped on reload, and so are all its descendants
 
 ## Service Dependencies
 
