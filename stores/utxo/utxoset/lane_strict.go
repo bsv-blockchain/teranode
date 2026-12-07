@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -72,25 +73,69 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 	return s.checkSpendLanes(ctx, s.pool, spends)
 }
 
-// checkIdentityLanes is the strict check of the transactions of a netted chunk stored before it
-// (the identity route), which the chunk does not spend again: each spend such a transaction made is
-// checked as a repeat of it is on every other route. That includes an input netted against a parent
-// in the list, since a parent stored before the list holds that coin, in the spend journal once the
-// stored child took it; a parent the list writes holds none, and the check finds nothing.
-func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx) error {
-	var spends []*utxo.Spend
+// checkIdentityLanes checks the spends of transactions already stored before a netted chunk.
+// Identity-route spends have coin or journal rows. A previously netted mined transaction may
+// have neither, so its parents' own records must also be checked.
+func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool) error {
+	var spends, minedSpends []*utxo.Spend
 
 	for _, it := range chunk {
-		if !it.ident {
+		if !it.ident && claimed[string(it.txid[:])] {
 			continue
 		}
 
 		for _, in := range it.tx.Inputs {
-			spends = append(spends, &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+			sp := &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex}
+			spends = append(spends, sp)
+			if !it.ident {
+				minedSpends = append(minedSpends, sp)
+			}
 		}
 	}
 
-	return s.checkSpendLanes(ctx, dbTx, spends)
+	if err := s.checkSpendLanes(ctx, dbTx, spends); err != nil {
+		return err
+	}
+
+	if len(minedSpends) == 0 {
+		return nil
+	}
+
+	leaves := make([]int16, len(minedSpends))
+	txids := make([][]byte, len(minedSpends))
+	for i, sp := range minedSpends {
+		leaves[i] = LeafFor(sp.TxID[:])
+		txids[i] = sp.TxID[:]
+	}
+
+	rows, err := dbTx.Query(ctx, lanePositionsSQL, leaves, txids)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading stored parents' lane positions", err)
+	}
+	defer rows.Close()
+
+	positions := make(map[chainhash.Hash]*int64, len(minedSpends))
+	for rows.Next() {
+		var id []byte
+		var position *int64
+		if err := rows.Scan(&id, &position); err != nil {
+			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] scanning stored parents' lane positions", err)
+		}
+		var hash chainhash.Hash
+		copy(hash[:], id)
+		positions[hash] = position
+	}
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading stored parents' lane positions", err)
+	}
+
+	for _, sp := range minedSpends {
+		if !validLanePosition(positions[*sp.TxID]) {
+			return utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
+		}
+	}
+
+	return nil
 }
 
 // rowQuerier is a pool or a database transaction.

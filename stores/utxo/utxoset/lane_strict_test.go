@@ -200,6 +200,53 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.NoError(t, results[0].Err)
 	})
 
+	t.Run("repeat of a netted child whose parent has no position", func(t *testing.T) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+
+		const height = 831
+		root := tests.BuildMultiWorkload(t, 0xee, 1, 1).Roots[0]
+		_, _, err := full.SpendAndCreate(ctx, root, height-1, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(5, 64_000)))
+		require.NoError(t, err)
+
+		parent := childOf(t, root, 0)
+		child := childOf(t, parent, 0)
+		list := outpointOnly([]*bt.Tx{parent, child})
+		results, err := full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+		require.NoError(t, err)
+		for _, result := range results {
+			require.NoError(t, result.Err)
+			require.Equal(t, utxo.MultiTxCreated, result.Status)
+		}
+
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		results, err = full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+		if err == nil {
+			for _, result := range results {
+				if result.Err != nil {
+					err = result.Err
+					break
+				}
+			}
+		}
+		require.True(t, utxo.IsLaneParentMissing(err), "strict repeat accepted a spend of a netted parent without a position: results=%+v err=%v", results, err)
+		require.Contains(t, err.Error(), parent.TxIDChainHash().String()+":0 ")
+
+		tag, err := full.pool.Exec(ctx, `UPDATE tx_mined SET lane_position = $1 WHERE txid = $2`,
+			lane.ToSigned(lane.Pack(5, 64_001)), parent.TxIDChainHash()[:])
+		require.NoError(t, err)
+		require.EqualValues(t, 1, tag.RowsAffected())
+
+		results, err = full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+		require.NoError(t, err)
+		for _, result := range results {
+			require.NoError(t, result.Err)
+			require.Equal(t, utxo.MultiTxExisted, result.Status)
+		}
+	})
+
 	t.Run("no lane column on the coin rows", func(t *testing.T) {
 		s, ctx := newLaneStore(t)
 		require.False(t, s.laneCoinColumn)

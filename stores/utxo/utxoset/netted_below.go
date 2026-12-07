@@ -733,7 +733,7 @@ func (s *Store) netBelowClaim(ctx context.Context, dbTx pgx.Tx, p *createPlan) (
 func (s *Store) netBelowDeletes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool,
 	flags utxo.IgnoreFlags, blockHeight uint32) error {
 	if s.laneStrict() {
-		if err := s.checkIdentityLanes(ctx, dbTx, chunk); err != nil {
+		if err := s.checkIdentityLanes(ctx, dbTx, chunk, claimed); err != nil {
 			return err
 		}
 	}
