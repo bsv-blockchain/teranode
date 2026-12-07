@@ -106,6 +106,7 @@ func TestPlanBodyRewrite(t *testing.T) {
 		}, []bool{true, false, true}, "", false},
 		{"malformed block heights", func(b aerospike.BinMap) { b[fields.BlockHeights.String()] = "500" }, nil, "", true},
 		{"malformed block IDs", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = []interface{}{"x"} }, nil, "", true},
+		{"a block IDs bin that is not a list", func(b aerospike.BinMap) { b[fields.BlockIDs.String()] = "10500" }, nil, "", true},
 		{"one block above the checkpoint", func(b aerospike.BinMap) {
 			b[fields.BlockHeights.String()] = []interface{}{500, bodyTestCheckpoint + 1}
 		}, nil, BodyRewriteAboveCheckpoint, false},
@@ -431,13 +432,17 @@ func TestRewriteBodyRecordsStopsOnCancel(t *testing.T) {
 
 	store := newBodyTestStore(t, false)
 
-	var partitions []int
+	var (
+		partitions []int
+		txs        []*bt.Tx
+	)
 
 	for range 6 {
 		tx := bodyTestTx(t)
 		_, err := store.Create(ctx, tx, 500, minedAt(500))
 		require.NoError(t, err)
 
+		txs = append(txs, tx)
 		partitions = append(partitions, partitionOf(t, store, tx.TxIDChainHash()))
 	}
 
@@ -456,6 +461,10 @@ func TestRewriteBodyRecordsStopsOnCancel(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, totals.Outcomes[BodyRewriteRewritten])
+
+	for _, tx := range txs {
+		require.NotNil(t, rawBins(t, store, tx.TxIDChainHash())[fields.Inputs.String()], "no record was written")
+	}
 }
 
 // TestRewriteBodyRecordWriteIsGuarded pins the single write: it is lost to a record that changed

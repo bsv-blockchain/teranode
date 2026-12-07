@@ -187,6 +187,12 @@ func bodyRewriteSkip(bins aerospike.BinMap, limits BodyRewriteLimits) (bool, Bod
 		}
 	}
 
+	if raw, present := bins[fields.BlockIDs.String()]; present && raw != nil {
+		if _, isList := raw.([]interface{}); !isList {
+			return false, "", errors.NewProcessingError("the blockIDs bin is a %T, not a list", raw)
+		}
+	}
+
 	blockIDs, err := processBlockIDs(bins)
 	if err != nil {
 		return false, "", err
@@ -508,7 +514,22 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 
 	defer func() { _ = recordset.Close() }()
 
-	for result := range recordset.Results() {
+	results := recordset.Results()
+
+	for {
+		var result *aerospike.Result
+
+		select {
+		case <-ctx.Done():
+			return totals, ctx.Err()
+		case next, ok := <-results:
+			if !ok {
+				return totals, ctx.Err()
+			}
+
+			result = next
+		}
+
 		if err := ctx.Err(); err != nil {
 			return totals, err
 		}
@@ -547,8 +568,6 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 
 		totals.Outcomes[outcome]++
 	}
-
-	return totals, ctx.Err()
 }
 
 // maxRecordBytes bounds one record's write: Aerospike refuses a record larger than its write block,
