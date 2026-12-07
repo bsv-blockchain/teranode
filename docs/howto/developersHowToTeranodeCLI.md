@@ -364,6 +364,31 @@ Options:
 - `--min-avail-pct` - Pause writes below this `data_avail_pct` (default: 8)
 - `--pause-timeout` - Stop after writes have paused this long (default: 10m)
 
+#### Trim External Transactions
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli trim-external-txs --dry-run
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli trim-external-txs [--workers <n>] [--limit <n>]
+```
+
+Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
+store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
+highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
+affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
+`--help` lists the records it skips.
+
+Stop teranode first. The command opens the blockchain store (`blockchain_store`) to find the
+checkpoint, and stops with an error when the stored chain holds none. Do not run it on a node that
+ever synced with the catch-up checkpoint override (`blockvalidation_catchup_checkpoint_hash` and
+`_height`); while the override is set it trims nothing. Files are taken largest first.
+
+Options:
+
+- `--dry-run` - Check every file and report what would be converted, writing nothing
+- `--workers` - Files converted at once (default: 8)
+- `--limit` - Stop after this many files (default: 0, all)
+
 ### Benchmarking Tools
 
 Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.
