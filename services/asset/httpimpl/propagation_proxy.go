@@ -13,14 +13,23 @@ import (
 // submissions to the propagation service. The backendPath parameter specifies
 // the path on the propagation service to proxy to (e.g. "/tx" or "/txs").
 // The target URL must be pre-validated by the caller.
+//
+// X-Forwarded-For carries one address, the client IP Asset itself resolved
+// (the key its own ban list and rate limits use), replacing any incoming chain.
+// Propagation trusts Asset as a proxy, so it keys on that client whatever sits
+// in front of Asset, and a client cannot strip or forge hops on the way.
 func (h *HTTP) ProxyPropagationTx(target *url.URL, backendPath string) echo.HandlerFunc {
 	proxy := &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = target.Scheme
-			req.URL.Host = target.Host
-			req.URL.Path = backendPath
-			req.URL.RawQuery = ""
-			req.Host = target.Host
+		// Rewrite, unlike Director, drops the incoming X-Forwarded-* headers and
+		// runs after hop-by-hop removal, so the value set here always arrives.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme = target.Scheme
+			pr.Out.URL.Host = target.Host
+			pr.Out.URL.Path = backendPath
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = ""
+			pr.Out.Host = target.Host
+			pr.Out.Header.Set(echo.HeaderXForwardedFor, h.ClientIP(pr.In))
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			h.logger.Errorf("[Asset] propagation proxy error: %v", err)
