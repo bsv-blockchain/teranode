@@ -44,8 +44,9 @@ The command has two steps.
 unmined_since, block_ids (space separated), locked, external, conflicting, total_utxos,
 spent_utxos and delete_at_height. On Aerospike it runs one query on the unmined index that reads
 only those bins, so it never opens an external transaction's file and lists a record whose file is
-gone. Other stores use the store's unmined iterator, which has no external, conflicting, count or
-delete-height fields, so those columns are left empty. Apart from opening the store, which can
+gone. SQL scans every record with a non-NULL unmined stamp, including conflicting and coinbase
+records. Other stores use the store's unmined iterator. These paths have no external, conflicting,
+count or delete-height fields, so those columns are left empty. Apart from opening the store, which can
 create or migrate an SQL store's schema, --list and --check-only write nothing.
 
 --apply <file> reads CSV lines of txid and block hash, which the operator has established from a
@@ -284,6 +285,11 @@ type aerospikeRecords interface {
 	GetSet() string
 }
 
+// unminedRecords is a store that can scan the unmined index without block assembly's filters.
+type unminedRecords interface {
+	ScanUnminedRecords(context.Context, func(*utxostore.UnminedTransaction) error) error
+}
+
 // innermostStore unwraps a store the factory wrapped, such as the logging store.
 func innermostStore(store utxostore.Store) utxostore.Store {
 	for {
@@ -320,6 +326,10 @@ func listUnmined(ctx context.Context, store utxostore.Store, w io.Writer) (int, 
 
 	if records, ok := innermostStore(store).(aerospikeRecords); ok && records.GetClient() != nil {
 		err = scanAerospikeUnmined(ctx, records, emit)
+	} else if records, ok := innermostStore(store).(unminedRecords); ok {
+		err = records.ScanUnminedRecords(ctx, func(tx *utxostore.UnminedTransaction) error {
+			return emit(unminedListRow{txID: tx.Node.Hash, unminedSince: tx.UnminedSince, blockIDs: tx.BlockIDs, locked: tx.Locked})
+		})
 	} else {
 		err = iterateUnmined(ctx, store, emit)
 	}

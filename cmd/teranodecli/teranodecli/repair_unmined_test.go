@@ -454,25 +454,62 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 func TestListUnmined(t *testing.T) {
 	ctx := context.Background()
 	store, newTx := newRepairStore(t, "list_unmined")
-
-	unmined, mined := newTx(1), newTx(2)
-
-	_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{&mined}, utxostore.MinedBlockInfo{BlockID: 5, BlockHeight: 101, OnLongestChain: true})
-	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close(ctx)) })
 
 	var out bytes.Buffer
 
 	n, err := listUnmined(ctx, store, &out)
 	require.NoError(t, err)
-	require.Equal(t, 1, n)
-
+	require.Zero(t, n)
 	rows, err := csv.NewReader(&out).ReadAll()
 	require.NoError(t, err)
+	require.Equal(t, [][]string{unminedListHeader}, rows)
+
+	unmined, mined := newTx(1), newTx(2)
+	wantRows := [][]string{{unmined.String(), "100", "7 9", "true", "", "", "", "", ""}}
+
+	for i, tc := range []struct {
+		name string
+		opts []utxostore.CreateOption
+	}{
+		{name: "conflicting", opts: []utxostore.CreateOption{utxostore.WithConflicting(true)}},
+		{name: "coinbase", opts: []utxostore.CreateOption{utxostore.WithSetCoinbase(true)}},
+	} {
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(unmined.String(), uint32(i), "51", 10_000))
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 9_000))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+
+		_, err := store.Create(ctx, tx, 100, tc.opts...)
+		require.NoError(t, err, tc.name)
+
+		data, err := store.Get(ctx, tx.TxIDChainHash(), fields.UnminedSince, fields.IsCoinbase, fields.Conflicting)
+		require.NoError(t, err, tc.name)
+		require.EqualValues(t, 100, data.UnminedSince, tc.name)
+		require.Equal(t, tc.name == "coinbase", data.IsCoinbase)
+		require.Equal(t, tc.name == "conflicting", data.Conflicting)
+		wantRows = append(wantRows, []string{tx.TxIDChainHash().String(), "100", "", "false", "", "", "", "", ""})
+	}
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&mined}, utxostore.MinedBlockInfo{BlockID: 5, BlockHeight: 101, OnLongestChain: true})
+	require.NoError(t, err)
+
+	for _, id := range []uint32{9, 7} {
+		_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&unmined}, utxostore.MinedBlockInfo{BlockID: id, BlockHeight: 101})
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{unmined}, true))
+	out.Reset()
+
+	n, err = listUnmined(ctx, store, &out)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+
+	rows, err = csv.NewReader(&out).ReadAll()
+	require.NoError(t, err)
 	require.Equal(t, unminedListHeader, rows[0])
-	require.Len(t, rows, 2)
-	require.Equal(t, unmined.String(), rows[1][0])
-	require.Equal(t, "100", rows[1][1])
-	require.Equal(t, []string{"", "false", "", "", "", "", ""}, rows[1][2:], "the iterator has no flag or count fields")
+	require.ElementsMatch(t, wantRows, rows[1:], "list every indexed record, including conflicting and coinbase records")
 }
 
 // An Aerospike record's bins become a list row, whatever integer and bool types the client returns.
