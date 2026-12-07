@@ -869,11 +869,11 @@ func (sm *SyncManager) sweepParkedBlocks(now time.Time) {
 
 // reofferParkedBlocksAfterStoreFault hands the blocks parked directly behind the
 // committed tip whose store-fault backoff has passed back to the block-queue
-// consumer, as reofferParkedBlocksProvenBy does once a proof arrives. Nothing else
-// offers such a block again: the drain dropped its parent's request while the
-// backoff held, and the sweep looks at a block only after parkStuckThreshold and
-// within a per-tick budget that slow parent lookups can use up. Only the tip's
-// children are re-offered, since a block behind anything else cannot commit yet.
+// consumer, as reofferParkedBlocksProvenBy does once a proof arrives. The drain
+// dropped its parent's request while the backoff held, so otherwise only the sweep
+// would offer it, after parkStuckThreshold and within a per-tick budget that slow
+// parent lookups can use up. Only the tip's children are re-offered: a faulted
+// block whose parent another branch has overtaken is left to the sweep.
 // One chain lookup per tick, and no parent lookups, since the tip is the parent.
 // It runs on the sweep's goroutine, so it posts through submitParkCommit.
 func (sm *SyncManager) reofferParkedBlocksAfterStoreFault(now time.Time) {

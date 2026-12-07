@@ -1574,7 +1574,9 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 		}
 		if isInDoubt(err) {
 			// The lock may have been written before the timeout. The token fence
-			// removes only this attempt's lock, so a retry can create the records.
+			// removes only this attempt's lock, so a retry can usually create the
+			// records. A write the server applies after this delete leaves the lock
+			// until its TTL, as a failed release does.
 			if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
 				s.logger.Warnf("[acquireLock] Failed to release uncertain lock: %v", releaseErr)
 			}
