@@ -349,10 +349,10 @@ message GetLaneMapRowsEndingAboveResponse {
   repeated LaneBlockMapRow rows = 1;
 }
 
-// LaneFloor is one lane's floor (util/lane Floor): every position from 1 to one below floor is mined in a main-chain block at least 100 deep on every chain holding the anchor block, except the listed positions.
+// LaneFloor is one lane's floor (util/lane Floor): every position from 1 to one below floor was mined in the anchor block or one of its ancestors, except the listed positions.
 message LaneFloor {
   uint32 lane = 1;             // Lane number, 0 to 255
-  uint64 floor = 2;            // The lowest position the floor does not settle
+  uint64 floor = 2;            // The floor: no position at or above it is settled by this floor
   bytes listed = 3;            // The listed positions, a portable 64-bit Roaring bitmap; empty when none
   uint32 anchor_block_id = 4;  // Set on GetLaneFloors only: the anchor block's ID
   uint32 anchor_height = 5;    // Set on GetLaneFloors only: the anchor block's height

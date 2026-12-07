@@ -725,11 +725,11 @@ func (x *GetLaneMapRowsEndingAboveResponse) GetRows() []*LaneBlockMapRow {
 	return nil
 }
 
-// LaneFloor is one lane's floor (util/lane Floor): every position from 1 to one below floor is mined in a main-chain block at least 100 deep on every chain holding the anchor block, except the listed positions.
+// LaneFloor is one lane's floor (util/lane Floor): every position from 1 to one below floor was mined in the anchor block or one of its ancestors, except the listed positions.
 type LaneFloor struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`                                          // Lane number, 0 to 255
-	Floor         uint64                 `protobuf:"varint,2,opt,name=floor,proto3" json:"floor,omitempty"`                                        // The lowest position the floor does not settle
+	Floor         uint64                 `protobuf:"varint,2,opt,name=floor,proto3" json:"floor,omitempty"`                                        // The floor: no position at or above it is settled by this floor
 	Listed        []byte                 `protobuf:"bytes,3,opt,name=listed,proto3" json:"listed,omitempty"`                                       // The listed positions, a portable 64-bit Roaring bitmap; empty when none
 	AnchorBlockId uint32                 `protobuf:"varint,4,opt,name=anchor_block_id,json=anchorBlockId,proto3" json:"anchor_block_id,omitempty"` // Set on GetLaneFloors only: the anchor block's ID
 	AnchorHeight  uint32                 `protobuf:"varint,5,opt,name=anchor_height,json=anchorHeight,proto3" json:"anchor_height,omitempty"`      // Set on GetLaneFloors only: the anchor block's height
