@@ -259,7 +259,10 @@ type Store struct {
 	// externalOutputsCache caches the outpoint batcher's form of an external parent
 	// (externalParentOutputs): its outputs as a pointer-free table and script slab.
 	// It is a third cache rather than a new value for externalOutpointsCache, whose
-	// readers want a *bt.Tx.
+	// readers want a *bt.Tx. It is bounded by the bytes it holds
+	// (utxostore_externalOutputsCacheMaxBytes), not by entry count: 1,024 entries of
+	// 238 KB parents were too few for a block spending 2,125 of them, and 1,024 of
+	// 5 MB parents would be 5 GB.
 	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
@@ -381,6 +384,10 @@ func resolveBatcherMaxConcurrent(perBatcher, shared int) int {
 func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, aerospikeURL *url.URL) (*Store, error) {
 	InitPrometheusMetrics()
 
+	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
+		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
+
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
@@ -446,7 +453,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
 		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
-		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *externalOutputs](10*time.Second, maxItems)
+		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
 	// Initialize external store semaphore if concurrency limit is set

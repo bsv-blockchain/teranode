@@ -35,6 +35,10 @@ type externalOutputs struct {
 	// decoded, when set, is the decoding reader's reconstruction, answered from directly and
 	// shared with externalOutpointsCache instead of copied; slots, scripts and large are unused.
 	decoded *bt.Tx
+
+	// held is measureHeldBytes, taken once when the outputs are built, so the cache weighs an
+	// entry without walking its outputs under its locks.
+	held int64
 }
 
 // externalOutputSlot is one output: its value and where its script sits in the slab (start is
@@ -94,10 +98,41 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
 }
 
+// Sizes heldBytes counts: one table entry and a map entry for a large script.
+const (
+	externalOutputSlotBytes  = 24
+	largeScriptEntryBytes    = 48
+	externalOutputsBaseBytes = 96
+)
+
+// heldBytes is about how many bytes e keeps live: what externalOutputsCache weighs it at.
+func (e *externalOutputs) heldBytes() int64 {
+	if e == nil {
+		return 0
+	}
+
+	return e.held
+}
+
+// measureHeldBytes counts what heldBytes reports. A decoded parent is not weighed: it is
+// never kept in externalOutputsCache (see externalParentOutputs).
+func (e *externalOutputs) measureHeldBytes() int64 {
+	held := int64(externalOutputsBaseBytes) + int64(cap(e.slots))*externalOutputSlotBytes + int64(cap(e.scripts))
+
+	for _, script := range e.large {
+		held += largeScriptEntryBytes + int64(cap(script))
+	}
+
+	return held
+}
+
 // externalParentOutputs returns the outputs of the external parent previousTxHash for outpoint
 // resolution. creationHeight selects the era rule, as in GetOutpointsFromExternalStore. Like
 // that reconstruction it is cached for ten seconds by txid and era, and a parent with fewer than
-// two live outputs is not cached, because nothing else will ask for it.
+// two live outputs is not cached, because nothing else will ask for it. The cache is bounded by
+// heldBytes, so a parent larger than its whole budget is returned and not kept here. A parent
+// read through a reader that cannot report its size is decoded instead and not kept here: its
+// decoded copy stays in the entry-count-bounded externalOutpointsCache as before.
 func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
 	if s.externalOutputsCache == nil {
 		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
@@ -113,12 +148,15 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 			return nil, false, err
 		}
 
-		return outputs, live >= 2, nil
+		// A decoded parent is already kept by externalOutpointsCache, which the decoding reader
+		// fills, so keeping it here too would only charge this budget for that cache's memory.
+		return outputs, live >= 2 && outputs.decoded == nil, nil
 	})
 }
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
-// externalOutputs, with the live-output count. It reads the same blob as
+// externalOutputs, with the live-output count (0 for a decoded parent, which is never cached).
+// It reads the same blob as
 // readExternalTransaction, with the same fallback to the outputs-only file when the full
 // transaction is absent, and gives the same answers to the same faults: a full transaction is
 // re-hashed against its key, an outputs file must declare its key, and a blob that does not
@@ -195,15 +233,9 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 		return nil, 0, err
 	}
 
-	kept := 0
-
-	for _, out := range tx.Outputs {
-		if out != nil {
-			kept++
-		}
-	}
-
-	return &externalOutputs{decoded: tx}, kept, nil
+	// The live count only decides whether externalOutputsCache keeps a parent, and it never
+	// keeps a decoded one, so the outputs are not walked to count it.
+	return &externalOutputs{decoded: tx}, 0, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and
@@ -454,6 +486,8 @@ func packSlots(slots []externalOutputSlot, scriptOf func(i int) []byte) *externa
 		slots[i].start = uint64(len(parent.scripts))
 		parent.scripts = append(parent.scripts, script...)
 	}
+
+	parent.held = parent.measureHeldBytes()
 
 	return parent
 }

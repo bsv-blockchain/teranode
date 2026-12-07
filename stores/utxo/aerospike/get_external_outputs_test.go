@@ -3,17 +3,25 @@ package aerospike
 import (
 	"context"
 	"io"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-batcher/v2"
+	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -270,5 +278,248 @@ func TestGetExternalTransaction_FallsBackOnlyOnNotFound(t *testing.T) {
 		// ours stops being retried.
 		require.True(t, errors.Is(err, errors.ErrNotFound),
 			"the chain carries the store's not-found cause, so consumers must test transient first, got %v", err)
+	})
+}
+
+// newExternalBatchStore is newExternalOutputsStore with what sendOutpointBatch touches: an
+// Aerospike stand-in that answers every parent record as external and mined at
+// postGenesisHeight, and the outpoint batcher, batchSize outpoints per batch.
+func newExternalBatchStore(t *testing.T, batchSize int) *Store {
+	t.Helper()
+
+	InitPrometheusMetrics()
+
+	s := newExternalOutputsStore(t)
+	s.namespace, s.setName = "test-ns", "test-set"
+	s.settings.Aerospike.UseDefaultPolicies = true
+	s.settings.UtxoStore.OutpointBatcherSize = 4096
+	s.batcherWait = 10 * time.Second
+	s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			record.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+				fields.External.String():     true,
+				fields.BlockHeights.String(): []interface{}{postGenesisHeight},
+			}}
+		}
+
+		return nil
+	}
+
+	outpoints := batcher.NewWithPool[batchOutpoint](batchSize, time.Millisecond, s.sendOutpointBatch, false)
+	t.Cleanup(outpoints.Close)
+	s.outpointBatcher = outpoints
+
+	return s
+}
+
+// consolidation spends every output of parent, as the wave blocks from 823,236 do.
+func consolidation(parent *bt.Tx) *bt.Tx {
+	tx := bt.NewTx()
+
+	for vout := range parent.Outputs {
+		input := &bt.Input{PreviousTxOutIndex: uint32(vout)}
+		_ = input.PreviousTxIDAdd(parent.TxIDChainHash())
+		tx.Inputs = append(tx.Inputs, input)
+	}
+
+	return tx
+}
+
+// TestBatchPreviousOutputsDecorate_ReadsEachConsolidatedParentOnce pins the mainnet-aero stall at
+// 823,236 and 823,258: consolidations of more external parents than the cache holds, decorated
+// together, each read their parent once, not once per batch their inputs fell into.
+func TestBatchPreviousOutputsDecorate_ReadsEachConsolidatedParentOnce(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		parents = 24
+		outputs = 300
+	)
+
+	s := newExternalBatchStore(t, 16)
+	reads := &recordingReadStore{Store: s.externalStore}
+	s.externalStore = reads
+
+	// Room for about two parents, so the cache cannot hold the working set.
+	s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](time.Minute, 2*outputs*40, (*externalOutputs).heldBytes)
+	t.Cleanup(s.externalOutputsCache.Stop)
+
+	txs := make([]*bt.Tx, parents)
+
+	for i := range txs {
+		parent := fanOutParent(t, outputs)
+		parent.Inputs[0].PreviousTxOutIndex = uint32(i) // a distinct parent each time
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		txs[i] = consolidation(parent)
+	}
+
+	require.NoError(t, s.BatchPreviousOutputsDecorate(ctx, txs))
+
+	for _, tx := range txs {
+		for vout, input := range tx.Inputs {
+			require.NotNil(t, input.PreviousTxScript, "input %d not decorated", vout)
+			require.Equal(t, uint64(1000+vout), input.PreviousTxSatoshis)
+		}
+	}
+
+	require.Equal(t, parents, reads.counts[fileformat.FileTypeTx], "one read per consolidated parent")
+}
+
+// heapAtRead runs a garbage collection when each blob is opened and records the live heap, so a
+// test can see what a batch still holds from the parents it read before.
+type heapAtRead struct {
+	blob.Store
+
+	live []uint64
+}
+
+func (h *heapAtRead) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	var stats runtime.MemStats
+
+	runtime.GC()
+	runtime.ReadMemStats(&stats)
+	h.live = append(h.live, stats.HeapAlloc)
+
+	return h.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// TestSendOutpointBatch_HoldsOneUncachedExternalParent pins the other half of the stall: a batch
+// kept every external parent it read until all its items were answered, so with the cache full
+// it held one private copy per parent, about 12,000 parents of 250 KB at 823,236.
+func TestSendOutpointBatch_HoldsOneUncachedExternalParent(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		parents = 16
+		outputs = 20000
+	)
+
+	s := newExternalBatchStore(t, 16)
+	heap := &heapAtRead{Store: s.externalStore}
+	s.externalStore = heap
+
+	var (
+		batch      []*batchOutpoint
+		parentSize int64
+	)
+
+	group := completion.NewGroup(parents)
+
+	for i := 0; i < parents; i++ {
+		parent := fanOutParent(t, outputs)
+		parent.Inputs[0].PreviousTxOutIndex = uint32(i)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		if i == 0 {
+			parentOutputs, err := s.readExternalOutputsForTest(ctx, parentHash)
+			require.NoError(t, err)
+
+			parentSize = parentOutputs.heldBytes()
+			heap.live = nil
+		}
+
+		// One input per parent, so the decorated children hold almost nothing.
+		child := bt.NewTx()
+		input := &bt.Input{PreviousTxOutIndex: 7}
+		_ = input.PreviousTxIDAdd(&parentHash)
+		child.Inputs = append(child.Inputs, input)
+
+		childItems, err := decorateItems(child)
+		require.NoError(t, err)
+
+		for _, item := range childItems {
+			item.group = group
+			batch = append(batch, item)
+		}
+	}
+
+	s.sendOutpointBatch(batch)
+	requireGroupCompleted(t, group, 5*time.Second)
+
+	for _, item := range batch {
+		require.NoError(t, item.result)
+		require.NotNil(t, item.outpoints[0].PreviousTxScript)
+	}
+
+	require.Len(t, heap.live, parents)
+
+	// By the last read, every earlier parent has been answered. Holding them all would add
+	// about fifteen parents' worth.
+	grown := int64(heap.live[parents-1]) - int64(heap.live[0])
+	require.Less(t, grown, 2*parentSize, "the batch held %d bytes more at its last read than its first; one parent is %d", grown, parentSize)
+}
+
+// readExternalOutputsForTest reads one parent's outputs without the cache, to size it.
+func (s *Store) readExternalOutputsForTest(ctx context.Context, parentHash chainhash.Hash) (*externalOutputs, error) {
+	outputs, _, err := s.readExternalOutputs(ctx, parentHash, postGenesisHeight)
+
+	return outputs, err
+}
+
+// TestDecorateItems_GroupsInputsByParent pins that a transaction's inputs become one item per
+// parent wherever they sit in the input list, skipping those already decorated.
+func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
+	parentA, parentB, parentC := chainhash.Hash{0xa}, chainhash.Hash{0xb}, chainhash.Hash{0xc}
+
+	input := func(parent chainhash.Hash, vout uint32, decorated bool) *bt.Input {
+		in := &bt.Input{PreviousTxOutIndex: vout}
+		_ = in.PreviousTxIDAdd(&parent)
+
+		if decorated {
+			in.PreviousTxScript = &bscript.Script{}
+		}
+
+		return in
+	}
+
+	tests := []struct {
+		name   string
+		inputs []*bt.Input
+		want   map[chainhash.Hash][]uint32
+	}{
+		{"adjacent inputs of one parent", []*bt.Input{input(parentA, 0, false), input(parentA, 1, false)},
+			map[chainhash.Hash][]uint32{parentA: {0, 1}}},
+		{"inputs of one parent apart", []*bt.Input{input(parentA, 0, false), input(parentB, 0, false), input(parentA, 2, false), input(parentC, 1, false), input(parentB, 3, false)},
+			map[chainhash.Hash][]uint32{parentA: {0, 2}, parentB: {0, 3}, parentC: {1}}},
+		{"decorated inputs are left out", []*bt.Input{input(parentA, 0, true), input(parentB, 0, false), input(parentA, 1, false)},
+			map[chainhash.Hash][]uint32{parentA: {1}, parentB: {0}}},
+		{"nothing to decorate", []*bt.Input{input(parentA, 0, true)}, map[chainhash.Hash][]uint32{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx := bt.NewTx()
+			tx.Inputs = tt.inputs
+
+			got := map[chainhash.Hash][]uint32{}
+
+			items, err := decorateItems(tx)
+			require.NoError(t, err)
+
+			for _, item := range items {
+				_, seen := got[item.parentTxID()]
+				require.False(t, seen, "parent %s has two items", item.parentTxID())
+
+				for _, in := range item.outpoints {
+					require.Equal(t, item.parentTxID(), *in.PreviousTxIDChainHash())
+					got[item.parentTxID()] = append(got[item.parentTxID()], in.PreviousTxOutIndex)
+				}
+			}
+
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("an input with no previous txid is refused, not a panic", func(t *testing.T) {
+		tx := bt.NewTx()
+		tx.Inputs = []*bt.Input{input(parentA, 0, false), {PreviousTxOutIndex: 1}}
+
+		items, err := decorateItems(tx)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid))
+		require.Nil(t, items)
 	})
 }
