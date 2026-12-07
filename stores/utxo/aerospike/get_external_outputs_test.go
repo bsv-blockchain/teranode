@@ -455,3 +455,55 @@ func (s *Store) readExternalOutputsForTest(ctx context.Context, parentHash chain
 
 	return outputs, err
 }
+
+// TestDecorateItems_GroupsInputsByParent pins that a transaction's inputs become one item per
+// parent wherever they sit in the input list, skipping those already decorated.
+func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
+	parentA, parentB, parentC := chainhash.Hash{0xa}, chainhash.Hash{0xb}, chainhash.Hash{0xc}
+
+	input := func(parent chainhash.Hash, vout uint32, decorated bool) *bt.Input {
+		in := &bt.Input{PreviousTxOutIndex: vout}
+		_ = in.PreviousTxIDAdd(&parent)
+
+		if decorated {
+			in.PreviousTxScript = &bscript.Script{}
+		}
+
+		return in
+	}
+
+	tests := []struct {
+		name   string
+		inputs []*bt.Input
+		want   map[chainhash.Hash][]uint32
+	}{
+		{"adjacent inputs of one parent", []*bt.Input{input(parentA, 0, false), input(parentA, 1, false)},
+			map[chainhash.Hash][]uint32{parentA: {0, 1}}},
+		{"inputs of one parent apart", []*bt.Input{input(parentA, 0, false), input(parentB, 0, false), input(parentA, 2, false), input(parentC, 1, false), input(parentB, 3, false)},
+			map[chainhash.Hash][]uint32{parentA: {0, 2}, parentB: {0, 3}, parentC: {1}}},
+		{"decorated inputs are left out", []*bt.Input{input(parentA, 0, true), input(parentB, 0, false), input(parentA, 1, false)},
+			map[chainhash.Hash][]uint32{parentA: {1}, parentB: {0}}},
+		{"nothing to decorate", []*bt.Input{input(parentA, 0, true)}, map[chainhash.Hash][]uint32{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx := bt.NewTx()
+			tx.Inputs = tt.inputs
+
+			got := map[chainhash.Hash][]uint32{}
+
+			for _, item := range decorateItems(tx) {
+				_, seen := got[item.parentTxID()]
+				require.False(t, seen, "parent %s has two items", item.parentTxID())
+
+				for _, in := range item.outpoints {
+					require.Equal(t, item.parentTxID(), *in.PreviousTxIDChainHash())
+					got[item.parentTxID()] = append(got[item.parentTxID()], in.PreviousTxOutIndex)
+				}
+			}
+
+			require.Equal(t, tt.want, got)
+		})
+	}
+}

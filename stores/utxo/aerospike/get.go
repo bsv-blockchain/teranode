@@ -1923,7 +1923,9 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
 
 			// Its items are answered now and the parent dropped, so a batch holds at most one
-			// parent the cache does not. Held until the batch ended, every parent the cache had
+			// parent the cache does not, beyond the scripts its answers hand to the inputs (a
+			// script of 64 KiB or more is shared with the parent's allocation, so it lives as
+			// long as the input holding it). Held until the batch ended, every parent the cache had
 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
 			// parents on mainnet-aero at block 823,236.
 			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, outputs, readErr,

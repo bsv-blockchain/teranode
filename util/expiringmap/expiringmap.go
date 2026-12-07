@@ -1,6 +1,7 @@
 package expiringmap
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -113,13 +114,29 @@ func (m *ExpiringMap[K, V]) WithMaxSize(n int) *ExpiringMap[K, V] {
 // policy until it does. An entry heavier than max on its own is not kept, and
 // replaces nothing: any earlier value for its key is removed. If an eviction
 // function vetoes an eviction, the new entry is dropped, as for WithMaxSize. A
-// max of 0 disables the bound. It applies alongside WithMaxSize.
+// max of 0 disables the bound. It applies alongside WithMaxSize. Entries
+// already in the map are weighed again with weigh, and evicted oldest first
+// until they fit.
 func (m *ExpiringMap[K, V]) WithMaxWeight(maxWeight int64, weigh func(V) int64) *ExpiringMap[K, V] {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.maxWeight = maxWeight
 	m.weigh = weigh
+	m.weight = 0
+
+	for _, item := range m.items {
+		item.weight = 0
+		if weigh != nil {
+			item.weight = weigh(item.item)
+		}
+
+		m.weight += item.weight
+	}
+
+	if maxWeight > 0 && m.weight > maxWeight {
+		_ = m.evictUntilLocked(maxWeight)
+	}
 
 	return m
 }
@@ -196,13 +213,63 @@ func (m *ExpiringMap[K, V]) makeRoomLocked(key K, value V) (int64, bool) {
 		}
 	}
 
-	for m.maxWeight > 0 && m.weight+weight > m.maxWeight {
-		if !m.evictOneLocked() {
-			return 0, false
-		}
+	if m.maxWeight > 0 && m.weight+weight > m.maxWeight && !m.evictUntilLocked(m.maxWeight-weight) {
+		return 0, false
 	}
 
 	return weight, true
+}
+
+// evictUntilLocked evicts entries under the configured policy until the summed
+// weight is at most target. The oldest-first policy orders the entries once, so
+// making room for one heavy entry costs one scan and a sort, not one scan per
+// evicted entry. It returns false when the eviction function vetoes an eviction
+// or nothing is left to evict. The caller must hold m.mu for writing.
+func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
+	if m.randomEviction {
+		for m.weight > target {
+			if !m.evictOneLocked() {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	type aged struct {
+		key     K
+		addedAt int64
+	}
+
+	order := make([]aged, 0, len(m.items))
+	for key, item := range m.items {
+		order = append(order, aged{key: key, addedAt: item.addedAt})
+	}
+
+	sort.Slice(order, func(i, j int) bool { return order[i].addedAt < order[j].addedAt })
+
+	for _, entry := range order {
+		if m.weight <= target {
+			return true
+		}
+
+		item := m.items[entry.key]
+
+		if m.evictionFn != nil && !m.evictionFn(entry.key, item.item) {
+			return false
+		}
+
+		m.deleteLocked(entry.key)
+
+		if m.evictionCh != nil {
+			select {
+			case m.evictionCh <- []V{item.item}:
+			default:
+			}
+		}
+	}
+
+	return m.weight <= target
 }
 
 // deleteLocked removes key and its weight. The caller must hold m.mu for writing.

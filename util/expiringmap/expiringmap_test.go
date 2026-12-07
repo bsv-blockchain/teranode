@@ -512,6 +512,36 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 		require.Equal(t, 2, m.Len())
 	})
 
+	t.Run("one heavy entry evicts as many of the oldest as it needs", func(t *testing.T) {
+		m := newMap()
+		for _, key := range []string{"a", "b", "c", "d", "e"} {
+			m.Set(key, 2)
+			time.Sleep(time.Millisecond) // distinct insertion times
+		}
+
+		m.Set("f", 7)
+
+		require.Equal(t, int64(9), m.Weight())
+		_, ok := m.Get("e")
+		require.True(t, ok, "the newest light entry stays")
+		_, ok = m.Get("d")
+		require.False(t, ok)
+	})
+
+	t.Run("entries set before the bound are weighed and bounded by it", func(t *testing.T) {
+		m := New[string, int](time.Hour)
+		t.Cleanup(m.Stop)
+
+		m.Set("a", 8)
+		time.Sleep(time.Millisecond)
+		m.Set("b", 8)
+		m.WithMaxWeight(10, weigh)
+
+		require.Equal(t, int64(8), m.Weight())
+		_, ok := m.Get("b")
+		require.True(t, ok)
+	})
+
 	t.Run("delete, take, expiry and clear give the weight back", func(t *testing.T) {
 		m := newMap()
 		m.Set("a", 2)
