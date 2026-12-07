@@ -301,25 +301,38 @@ func TestSpendBatchWithRetry(t *testing.T) {
 	// A store that spends many transactions at once gets the pass in one call; a transaction that
 	// fails there goes through the per-transaction path, retries included.
 	for _, tc := range []struct {
-		name           string
-		fail           func(spy *spendRetrySpyStore, txs []*bt.Tx)
-		wantSpendCalls int64
+		name            string
+		fail            func(spy *spendRetrySpyStore, txs []*bt.Tx)
+		wantSpendCalls  int64
+		waitTimeout     time.Duration
+		rollbackTimeout time.Duration
+		minCallBudget   time.Duration
 	}{
-		{"clean: one grouped call, nothing after", func(*spendRetrySpyStore, []*bt.Tx) {}, 3},
+		{"clean: one grouped call, nothing after", func(*spendRetrySpyStore, []*bt.Tx) {}, 3, 0, 0, 0},
 		{"a failure in the grouped call is spent again on its own", func(spy *spendRetrySpyStore, txs []*bt.Tx) {
 			spy.failuresLeft[*txs[1].TxIDChainHash()] = 1
 			spy.failErr[*txs[1].TxIDChainHash()] = errors.NewStorageError("transient device overload")
-		}, 4},
+		}, 4, 0, 0, 0},
+		{"zero spend wait uses the store default", func(*spendRetrySpyStore, []*bt.Tx) {}, 3, 0, 15 * time.Second, 45 * time.Second},
+		{"zero rollback uses the store default", func(*spendRetrySpyStore, []*bt.Tx) {}, 3, 15 * time.Second, 0, 135 * time.Second},
 	} {
 		t.Run("grouped store: "+tc.name, func(t *testing.T) {
 			spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
 			u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
 			u.utxoStore = spy
+			if tc.minCallBudget > 0 {
+				u.settings.UtxoStore.SpendWaitTimeout = tc.waitTimeout
+				u.settings.UtxoStore.SpendRollbackTimeout = tc.rollbackTimeout
+			}
 			tc.fail(spy.spendRetrySpyStore, txs)
 
 			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
 			require.Equal(t, [][]*bt.Tx{txs}, spy.multiCalls)
 			require.Equal(t, tc.wantSpendCalls, spy.spendCalls.Load())
+			if tc.minCallBudget > 0 {
+				require.Len(t, spy.callCtxs, 1)
+				require.GreaterOrEqual(t, spy.callCtxs[0].remaining, tc.minCallBudget-time.Second)
+			}
 		})
 	}
 

@@ -2872,12 +2872,17 @@ func (u *BlockValidation) detachedStoreCallBound() time.Duration {
 		return detachedStoreCallBoundDefault
 	}
 
-	bound := u.settings.UtxoStore.SpendWaitTimeout + u.settings.UtxoStore.SpendRollbackTimeout
-	if bound <= 0 {
-		return detachedStoreCallBoundDefault
+	spendWait := u.settings.UtxoStore.SpendWaitTimeout
+	if spendWait <= 0 {
+		spendWait = 30 * time.Second
 	}
 
-	return bound
+	spendRollback := u.settings.UtxoStore.SpendRollbackTimeout
+	if spendRollback <= 0 {
+		spendRollback = 120 * time.Second
+	}
+
+	return spendWait + spendRollback
 }
 
 // spendRetryBackoffDefault is the pause between spend retry attempts. Matches the
