@@ -527,10 +527,11 @@ const maxRecordBytes = 8 << 20
 // transaction record holds.
 const recordOverheadBytes = 256
 
-// writeBytes bounds the bytes Aerospike writes for a record whose bin values come to kept. Each list
-// element carries at most 6 bytes of header, and each element that is not nil holds at least 9 (an
-// output's satoshis and script length; a utxo slot's 32-byte hash), so doubling kept covers the
-// element headers; recordOverheadBytes covers the rest.
+// writeBytes bounds the bytes Aerospike writes for a record whose bin values come to kept. In the
+// outputs and utxos lists, which grow with the transaction, each element carries at most 6 bytes of
+// header and each that is not nil holds at least 9 (an output's satoshis and script length; a utxo
+// slot's 32-byte hash), so doubling kept covers their element headers. recordOverheadBytes covers
+// the rest: record and bin headers, rounding, and the few integers of the block-heights lists.
 func writeBytes(kept int64) int64 {
 	return 2*kept + recordOverheadBytes
 }
