@@ -158,7 +158,8 @@ func insertStoredBlockLaneFloors(ctx context.Context, store blockchain_store.Sto
 }
 
 // GetLaneMapRowsEndingAbove sends every lane map row of a lane whose range ends above a position,
-// from every block, as parts within laneMapRowsPartBytes. No row sends no part.
+// from every stored block at the requested height or below, as parts within laneMapRowsPartBytes.
+// No row sends no part.
 func (b *Blockchain) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRowsEndingAboveRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsEndingAboveResponse]) error {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneMapRowsEndingAbove",
 		tracing.WithParentStat(b.stats),
@@ -169,7 +170,7 @@ func (b *Blockchain) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRow
 		return errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", req.GetLane()))
 	}
 
-	rows, err := b.store.LaneMapRowsEndingAbove(ctx, uint8(req.GetLane()), req.GetAbove()) //nolint:gosec // checked above
+	rows, err := b.store.LaneMapRowsEndingAbove(ctx, uint8(req.GetLane()), req.GetAbove(), req.GetMaxHeight()) //nolint:gosec // checked above
 	if err != nil {
 		return errors.WrapGRPC(err)
 	}
@@ -267,10 +268,10 @@ func readStream[Part any, Item any](ctx context.Context, c *Client, open func(co
 }
 
 // LaneMapRowsEndingAbove returns every lane map row of a lane whose range ends above a position,
-// from every block, by block and first position, each checked.
-func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
+// from every stored block at maxHeight or below, by block and first position, each checked.
+func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
 	rows, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetLaneMapRowsEndingAboveResponse], error) {
-		return c.client.GetLaneMapRowsEndingAbove(ctx, &blockchain_api.GetLaneMapRowsEndingAboveRequest{Lane: uint32(laneNum), Above: above})
+		return c.client.GetLaneMapRowsEndingAbove(ctx, &blockchain_api.GetLaneMapRowsEndingAboveRequest{Lane: uint32(laneNum), Above: above, MaxHeight: maxHeight})
 	}, (*blockchain_api.GetLaneMapRowsEndingAboveResponse).GetRows)
 	if err != nil {
 		return nil, err
@@ -280,10 +281,20 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 }
 
 // InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only, in
-// calls of at most laneMapRowsPartBytes each. A call that fails leaves the floors of the calls
-// before it stored; the insert is insert-only, so the caller's retry settles the rest.
+// calls of at most laneMapRowsPartBytes each, after checking them all with lane.CheckFloors. No
+// floor is still one call, so the server checks the anchor. A call that fails leaves the floors of
+// the calls before it stored; the insert is insert-only, so the caller's retry settles the rest.
 func (c *Client) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
-	for _, part := range splitParts(laneFloorsToProto(floors), laneMapRowsPartBytes) {
+	if err := lane.CheckFloors(floors); err != nil {
+		return err
+	}
+
+	parts := splitParts(laneFloorsToProto(floors), laneMapRowsPartBytes)
+	if len(parts) == 0 {
+		parts = [][]*blockchain_api.LaneFloor{nil}
+	}
+
+	for _, part := range parts {
 		if _, err := c.client.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: anchorHash[:], Floors: part}); err != nil {
 			return errors.UnwrapGRPC(err)
 		}
@@ -305,8 +316,8 @@ func (c *Client) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane
 	return storedLaneFloorsFromProto(floors)
 }
 
-func (c *LocalClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
-	return c.store.LaneMapRowsEndingAbove(ctx, laneNum, above)
+func (c *LocalClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	return c.store.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
 }
 
 func (c *LocalClient) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {

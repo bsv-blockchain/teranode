@@ -28,6 +28,28 @@ func floorListed(t *testing.T, positions ...uint64) []byte {
 	return out
 }
 
+// spreadLaneRows is count rows of lane laneNum, each taking every other position of its own
+// 131,072, 200,000 apart, so each row's hole data is about 16 KB.
+func spreadLaneRows(t *testing.T, laneNum uint8, count int) []lane.MapRow {
+	t.Helper()
+
+	var rows []lane.MapRow
+
+	for k := uint64(0); k < uint64(count); k++ { //nolint:gosec // count is small
+		taken := roaring64.New()
+		for p := k*200_000 + 1; p <= k*200_000+2*65_536; p += 2 {
+			taken.Add(p)
+		}
+
+		built, err := lane.BuildMapRows(laneNum, taken)
+		require.NoError(t, err)
+
+		rows = append(rows, built...)
+	}
+
+	return rows
+}
+
 // largeFloors is one floor per lane for lanes 1 to lanes, each listing every other position of the
 // lane's first 131,072, so each list is two plain Roaring containers, about 16 KB.
 func largeFloors(t *testing.T, lanes int) []lane.Floor {
@@ -75,6 +97,7 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			}
 
 			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "an anchor not stored takes no floor")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), nil), "an anchor not stored is refused with no floor too")
 
 			_, _, err := tc.server.store.StoreBlock(ctx, blk, "peer")
 			require.NoError(t, err)
@@ -153,6 +176,15 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	_, err := c.client.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: blk.Hash()[:], Floors: laneFloorsToProto(floors)})
 	require.Equal(t, codes.ResourceExhausted, status.Code(err), "one message cannot carry the floors")
 
+	// The whole list is checked before the first part goes: a second floor of lane 1, or a bad
+	// floor, in the last part stores nothing.
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), floors[0])))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
+
+	stored, err := c.LaneFloors(ctx, 0)
+	require.NoError(t, err)
+	require.Empty(t, stored)
+
 	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
 
 	got, err := c.LaneFloors(ctx, 0)
@@ -164,26 +196,33 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 		require.Equal(t, id, f.AnchorBlockID)
 	}
 
-	// Lane 1's rows over 4 blocks: each ends above 0, so all four come back, by block.
-	rows := largeLaneRows(t, 1)
-	blockIDs := []uint32{id, id + 100, id + 101, id + 102}
+	// Six rows of lane 1 in the block, each about 16 KB: all end above 0, so all come back in parts.
+	rows := spreadLaneRows(t, 1, 6)
+	require.NoError(t, tc.server.store.InsertLaneMapRows(ctx, id, rows))
 
-	for _, b := range blockIDs {
-		require.NoError(t, tc.server.store.InsertLaneMapRows(ctx, b, rows))
+	blockRows := make([]lane.BlockMapRow, len(rows))
+	for i, r := range rows {
+		blockRows[i] = lane.BlockMapRow{BlockID: id, MapRow: r}
 	}
 
-	above, err := c.LaneMapRowsEndingAbove(ctx, 1, 0)
+	require.GreaterOrEqual(t, len(splitParts(blockMapRowsToProto(blockRows), laneMapRowsPartBytes)), 3)
+
+	above, err := c.LaneMapRowsEndingAbove(ctx, 1, 0, 1)
 	require.NoError(t, err)
-	require.Len(t, above, len(blockIDs))
+	require.Len(t, above, len(rows))
 
 	for i, r := range above {
-		require.Equal(t, blockIDs[i], r.BlockID)
-		require.Equal(t, rows[0], r.MapRow)
+		require.Equal(t, id, r.BlockID)
+		require.Equal(t, rows[i], r.MapRow)
 	}
 
-	none, err := c.LaneMapRowsEndingAbove(ctx, 1, rows[0].Last)
+	none, err := c.LaneMapRowsEndingAbove(ctx, 1, rows[len(rows)-1].Last, 1)
 	require.NoError(t, err)
-	require.Empty(t, none)
+	require.Empty(t, none, "no row ends above the last")
+
+	none, err = c.LaneMapRowsEndingAbove(ctx, 1, 0, 0)
+	require.NoError(t, err)
+	require.Empty(t, none, "the block is above height 0")
 }
 
 // laneFloorsFlakyServer fails its first failures floor and rows-ending-above reads with
@@ -260,16 +299,17 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 		s.server.settings.GRPCRetryBackoff = time.Millisecond
 
 		ctx := context.Background()
+		_, id := storedLaneRowsBlock(t, s)
 		rows := []lane.MapRow{{Lane: 7, First: 1, Last: 9, Tag: lane.RowTagRange}}
-		require.NoError(t, s.server.store.InsertLaneMapRows(ctx, 42, rows))
+		require.NoError(t, s.server.store.InsertLaneMapRows(ctx, id, rows))
 
 		srv := &laneFloorsFlakyServer{Blockchain: s.server, failures: 1}
 		client := laneRowsClient(t, s, srv, 1<<20)
 
-		got, err := client.LaneMapRowsEndingAbove(ctx, 7, 0)
+		got, err := client.LaneMapRowsEndingAbove(ctx, 7, 0, 1)
 		require.NoError(t, err)
 		require.Equal(t, 2, srv.calls)
-		require.Equal(t, []lane.BlockMapRow{{BlockID: 42, MapRow: rows[0]}}, got)
+		require.Equal(t, []lane.BlockMapRow{{BlockID: id, MapRow: rows[0]}}, got)
 	})
 }
 
@@ -296,7 +336,7 @@ func TestLaneFloorsFromProtoRefuseWhatDoesNotFit(t *testing.T) {
 	}
 
 	_, err = blockMapRowsFromProto([]*blockchain_api.LaneBlockMapRow{{BlockId: 5}})
-	require.Error(t, err, "a row entry without its row")
+	require.ErrorContains(t, err, "is missing", "a row entry without its row")
 
 	_, err = blockMapRowsFromProto([]*blockchain_api.LaneBlockMapRow{{BlockId: 5, Row: &blockchain_api.LaneMapRow{Lane: 7, First: 10, Last: 9}}})
 	require.Error(t, err, "a row that does not check")
@@ -305,8 +345,9 @@ func TestLaneFloorsFromProtoRefuseWhatDoesNotFit(t *testing.T) {
 	require.Error(t, err, "a lane past a byte")
 }
 
-// The server refuses a lane past a byte before it reads the store.
-func TestGetLaneMapRowsEndingAboveRefusesALanePastAByte(t *testing.T) {
+// The server refuses a lane past a byte before it reads the store, and a position past the largest
+// floor; the largest floor itself has no row ending above it.
+func TestGetLaneMapRowsEndingAboveRefusesWhatDoesNotFit(t *testing.T) {
 	tc := setup(t)
 	c := laneRowsClient(t, tc, tc.server, 1<<20)
 
@@ -316,6 +357,10 @@ func TestGetLaneMapRowsEndingAboveRefusesALanePastAByte(t *testing.T) {
 	_, err = stream.Recv()
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
 
-	_, err = c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1)
-	require.Error(t, err, "a position wider than seven bytes")
+	got, err := c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1, 1)
+	require.NoError(t, err, "the largest floor")
+	require.Empty(t, got)
+
+	_, err = c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+2, 1)
+	require.Error(t, err, "a position past the largest floor")
 }

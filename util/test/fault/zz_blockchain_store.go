@@ -817,14 +817,14 @@ func (w *BlockchainStore) LaneMapRows(p0 context.Context, p1 uint32) (r0 []lane.
 	return r0, r1
 }
 
-func (w *BlockchainStore) LaneMapRowsEndingAbove(p0 context.Context, p1 uint8, p2 uint64) (r0 []lane.BlockMapRow, r1 error) {
-	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRowsEndingAbove", true, p1, p2)
+func (w *BlockchainStore) LaneMapRowsEndingAbove(p0 context.Context, p1 uint8, p2 uint64, p3 uint32) (r0 []lane.BlockMapRow, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRowsEndingAbove", true, p1, p2, p3)
 	if err := c.before(); err != nil {
 		r1 = c.after(err)
 		return r0, r1
 	}
 
-	r0, r1 = w.inner.LaneMapRowsEndingAbove(p0, p1, p2)
+	r0, r1 = w.inner.LaneMapRowsEndingAbove(p0, p1, p2, p3)
 	r1 = c.after(r1)
 
 	return r0, r1

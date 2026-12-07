@@ -717,7 +717,7 @@ func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.Map
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
+func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
 	panic(implementMe)
 }
 

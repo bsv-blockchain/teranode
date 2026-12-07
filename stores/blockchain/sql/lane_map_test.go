@@ -194,29 +194,49 @@ func TestLaneMapRowsRefuseInvalidRows(t *testing.T) {
 	})
 }
 
-// The reader query for a floor: rows of a lane ending above a position, from every block.
+// The reader query for a floor: rows of a lane ending above a position, from every stored block at
+// a height or below. Both bounds cut, and rows of a block not stored never come back.
 func TestLaneMapRowsEndingAbove(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	runLaneHandoutTests(t, "ending above", func(t *testing.T, s *SQL) {
 		ctx := t.Context()
 
-		require.NoError(t, s.InsertLaneMapRows(ctx, 10, []lane.MapRow{{Lane: 7, First: 1, Last: 1_000, Tag: lane.RowTagRange}}))
-		require.NoError(t, s.InsertLaneMapRows(ctx, 11, []lane.MapRow{{Lane: 7, First: 1_001, Last: 2_000, Tag: lane.RowTagRange}, {Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}}))
-		// A late-mined transaction below the floor: its row covers only position 600.
-		require.NoError(t, s.InsertLaneMapRows(ctx, 12, []lane.MapRow{{Lane: 7, First: 600, Last: 600, Tag: lane.RowTagRange}}))
-
-		got, err := s.LaneMapRowsEndingAbove(ctx, 7, 999)
+		id1, _, err := s.StoreBlock(ctx, block1, "")
 		require.NoError(t, err)
-		require.Len(t, got, 2)
-		require.Equal(t, uint32(10), got[0].BlockID)
-		require.Equal(t, uint32(11), got[1].BlockID)
-
-		got, err = s.LaneMapRowsEndingAbove(ctx, 7, 500)
+		id2, _, err := s.StoreBlock(ctx, block2, "")
 		require.NoError(t, err)
-		require.Len(t, got, 3)
 
-		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+1)
+		at1, at2 := uint32(id1), uint32(id2) //nolint:gosec // test block IDs
+
+		// Block 1, height 1, takes lane 7's 1 to 1,000. Block 2, height 2, takes 70,001 to 71,000 and
+		// position 600, a late-mined transaction below the floor. Block 99 is not stored.
+		row1 := lane.MapRow{Lane: 7, First: 1, Last: 1_000, Tag: lane.RowTagRange}
+		late := lane.MapRow{Lane: 7, First: 600, Last: 600, Tag: lane.RowTagRange}
+		row2 := lane.MapRow{Lane: 7, First: 70_001, Last: 71_000, Tag: lane.RowTagRange}
+		require.NoError(t, s.InsertLaneMapRows(ctx, at1, []lane.MapRow{row1}))
+		require.NoError(t, s.InsertLaneMapRows(ctx, at2, []lane.MapRow{late, row2, {Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}}))
+		require.NoError(t, s.InsertLaneMapRows(ctx, 99, []lane.MapRow{{Lane: 7, First: 1, Last: 3_000, Tag: lane.RowTagRange}}))
+
+		for _, c := range []struct {
+			name      string
+			above     uint64
+			maxHeight uint32
+			want      []lane.BlockMapRow
+		}{
+			{"above 999 to height 2", 999, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: row2}}},
+			{"above 500 to height 2", 500, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: late}, {BlockID: at2, MapRow: row2}}},
+			{"above 500 to height 1", 500, 1, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}}},
+			{"above 1,000 to height 1", 1_000, 1, nil},
+			{"to height 0, genesis", 0, 0, nil},
+			{"the largest floor", lane.MaxPosition + 1, 2, nil},
+		} {
+			got, err := s.LaneMapRowsEndingAbove(ctx, 7, c.above, c.maxHeight)
+			require.NoError(t, err, c.name)
+			require.Equal(t, c.want, got, c.name)
+		}
+
+		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+2, 2)
 		require.Error(t, err)
 	})
 }
@@ -463,11 +483,22 @@ func TestLaneReadersRefuseOutOfRangeStoredValues(t *testing.T) {
 			require.ErrorContains(t, err, "out-of-range values", name)
 		}
 
-		// A block ID out of range cannot be asked for by block, so it is read by lane.
+		// A block ID out of range cannot be asked for by block, so it is read by lane, from a stored
+		// block given that ID.
+		blockID1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		storedID := int64(blockID1) //nolint:gosec // a test block ID
+
 		for name, blockID := range map[string]int64{"block below 0": -1, "block above 2^32-1": tooWide} {
+			_, err = s.db.ExecContext(ctx, `UPDATE blocks SET id = $1 WHERE id = $2`, blockID, storedID)
+			require.NoError(t, err)
+
+			storedID = blockID
+
 			mapRow(blockID, 1, 1, 10, 0, 0)
 
-			_, err := s.LaneMapRowsEndingAbove(ctx, 1, 0)
+			_, err := s.LaneMapRowsEndingAbove(ctx, 1, 0, 1)
 			require.ErrorContains(t, err, "out-of-range values", name)
 		}
 

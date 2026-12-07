@@ -706,8 +706,8 @@ func (m *Mock) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash,
 }
 
 // LaneMapRowsEndingAbove mocks the LaneMapRowsEndingAbove method
-func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
-	args := m.Called(ctx, laneNum, above)
+func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, laneNum, above, maxHeight)
 
 	rows, _ := args.Get(0).([]lane.BlockMapRow)
 

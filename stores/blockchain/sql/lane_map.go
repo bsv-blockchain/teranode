@@ -360,15 +360,17 @@ func (s *SQL) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, e
 	return rows, nil
 }
 
-// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position,
-// from every block, by block and first position, each checked. A reader loads these with a floor:
-// rows below the floor's position that a late-mined transaction left are still needed.
-func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error) {
-	if above > lane.MaxPosition {
-		return nil, errors.NewProcessingError("position %d is wider than seven bytes", above)
+// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position, from
+// every stored block at maxHeight or below, by block and first position, each checked. A reader
+// loads these with a floor: rows below the floor's position that a late-mined transaction left are
+// still needed. above may be a floor's position, so MaxPosition+1 is allowed, and no row ends above
+// it. Rows of a block that is not stored are not returned.
+func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	if above > lane.MaxPosition+1 {
+		return nil, errors.NewProcessingError("position %d is past the largest floor, %d", above, uint64(lane.MaxPosition)+1)
 	}
 
-	return queryLaneMapRows(ctx, s.db, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE lane = $1 AND last > $2 ORDER BY block_id, first`, int(laneNum), positionArg(above))
+	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND m.last > $2 AND b.height <= $3 ORDER BY m.block_id, m.first`, int(laneNum), positionArg(above), int64(maxHeight))
 }
 
 // InsertLaneFloors records the floors computed at one anchor block, one per lane that has one.
