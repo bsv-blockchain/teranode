@@ -1274,12 +1274,12 @@ func TestClient_GetBlockAssemblyProcessedBlock(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "height, hash and lowerings survive the conversion",
+			name: "height, hash and generation survive the conversion",
 			setup: func(m *mockBlockAssemblyAPIClient) {
 				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(&blockassembly_api.ProcessedBlockMessage{Height: 844418, Hash: hash.CloneBytes(), Lowerings: 7}, nil)
+					Return(&blockassembly_api.ProcessedBlockMessage{Height: 844418, Hash: hash.CloneBytes(), Generation: 7}, nil)
 			},
-			want: ProcessedBlock{Hash: hash, Height: 844418, Lowerings: 7},
+			want: ProcessedBlock{Hash: hash, Height: 844418, Generation: 7, GenerationKnown: true},
 		},
 		{
 			name: "an older block assembly answers through GetBlockAssemblyState",

@@ -76,10 +76,14 @@ type ProcessedBlock struct {
 	// Height is the height of the block.
 	Height uint32
 
-	// Lowerings counts the reorgs and resets that took blocks off block assembly's chain
-	// since it started. Two reads with different counts mean coinbases were removed between
-	// them. A block assembly without GetBlockAssemblyProcessedBlock always reports 0.
-	Lowerings uint64
+	// Generation changes whenever a reorg or reset takes blocks off block assembly's chain,
+	// and starts at a random value each time block assembly starts. Two reads with different
+	// generations mean coinbases may have been removed between them.
+	Generation uint64
+
+	// GenerationKnown is false when the answer came from a block assembly built before
+	// GetBlockAssemblyProcessedBlock, which has no generation.
+	GenerationKnown bool
 }
 
 // ClientI defines the interface for block assembly client operations.

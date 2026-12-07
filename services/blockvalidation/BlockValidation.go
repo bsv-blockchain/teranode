@@ -203,6 +203,16 @@ type revalidateBlockData struct {
 	// delay between checks, where a failed attempt is retried at once.
 	parentNotMinedRetries int
 
+	// floaterWithheldRetries counts the re-queues taken because a caught-up floater's verdict was
+	// withheld (floaterVerdictWithheldError). It has its own budget and delay, like
+	// parentNotMinedRetries, so block assembly can finish a reorg before the block is checked again.
+	floaterWithheldRetries int
+
+	// floaterVerdictForced makes reValidateBlock apply the floater verdict without asking block
+	// assembly, once floaterWithheldRetries is spent. The verdict is then what it was before
+	// block validation checked block assembly.
+	floaterVerdictForced bool
+
 	// useFullValidation sends the worker back through ValidateBlockWithOptions instead of
 	// reValidateBlock. Needed whenever the retry must reach a step reValidateBlock does not
 	// perform: AddBlock for a block that failed before it was stored, and the invalid-flag
@@ -1129,6 +1139,30 @@ func (u *BlockValidation) processRevalidation(ctx context.Context, blockData rev
 		}
 
 		go u.requeueRevalidationWhenGateFree(ctx, blockData, delay)
+
+		return
+	}
+
+	// reValidateBlock withheld a caught-up floater's verdict because block assembly may have removed
+	// a parent coinbase. Check again after a delay, from a goroutine, so block assembly can finish
+	// its reorg. Once the budget is spent, revalidate once more with the verdict forced.
+	var withheld *floaterVerdictWithheldError
+	if !blockData.useFullValidation && errors.As(err, &withheld) {
+		if blockData.floaterWithheldRetries >= u.revalidateParentNotMinedMaxRetries {
+			u.logger.Errorf("[BlockValidation:start][%s] block assembly did not settle on the block's chain after %d checks, applying the floater verdict: %s", blockData.block.String(), blockData.floaterWithheldRetries+1, err)
+
+			blockData.floaterVerdictForced = true
+
+			go u.requeueRevalidationAfter(ctx, blockData, 0)
+
+			return
+		}
+
+		blockData.floaterWithheldRetries++
+
+		u.logger.Warnf("[BlockValidation:start][%s] floater verdict withheld, checking again in %s (%d/%d)", blockData.block.String(), u.revalidateParentNotMinedDelay, blockData.floaterWithheldRetries, u.revalidateParentNotMinedMaxRetries)
+
+		go u.requeueRevalidationAfter(ctx, blockData, u.revalidateParentNotMinedDelay)
 
 		return
 	}
@@ -3724,9 +3758,11 @@ func (u *BlockValidation) markBlockAssembly(ctx context.Context) blockAssemblyMa
 
 // missingParentIsTheBlocks reports whether a parent found missing while caught up can be blamed
 // on the block (a floater) rather than on block assembly. Block assembly creates coinbases and a
-// reorg deletes them, so the verdict stands only when, from before until now, block assembly
-// was on the block's chain no lower than the coinbase maturity allows, and removed no coinbase.
-// Without a block assembly client the verdict stands, as it did before.
+// reorg deletes them, and the block can spend only coinbases at or below its height minus the
+// coinbase maturity. So the verdict stands when block assembly's generation did not change
+// between the two reads and its block was at or above that height, on the block's chain there.
+// Without a block assembly client, or with one too old to report a generation, the verdict
+// stands as it did before.
 func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *model.Block, before blockAssemblyMark) bool {
 	if u.blockAssemblyClient == nil {
 		return true
@@ -3736,8 +3772,12 @@ func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *m
 		return false
 	}
 
+	if !before.processed.GenerationKnown {
+		return true
+	}
+
 	now, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
-	if err != nil || now.Lowerings != before.processed.Lowerings {
+	if err != nil || !now.GenerationKnown || now.Generation != before.processed.Generation {
 		return false
 	}
 
@@ -3746,24 +3786,49 @@ func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *m
 		return false
 	}
 
-	// The block's coinbase spends reach down to its height minus the maturity. Block assembly
-	// must share the block's chain at or above that height.
-	shared := min(before.processed.Height, parentMeta.Height)
-	if uint64(shared)+uint64(u.settings.ChainCfgParams.CoinbaseMaturity) < uint64(parentMeta.Height)+1 {
+	blockHeight := uint64(parentMeta.Height) + 1
+	maturity := uint64(u.settings.ChainCfgParams.CoinbaseMaturity)
+
+	// No coinbase above genesis is spendable yet, and genesis's never is.
+	if blockHeight <= maturity {
+		return true
+	}
+
+	// A maturity of 0 would put the window above the parent, whose coinbase is the highest the
+	// UTXO store can hold.
+	window := min(uint32(blockHeight-maturity), parentMeta.Height)
+	if before.processed.Height < window {
 		return false
 	}
 
-	onBlockChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, block.Header.HashPrevBlock, int(parentMeta.Height-shared))
+	onBlockChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, block.Header.HashPrevBlock, int(parentMeta.Height-window))
 	if err != nil {
 		return false
 	}
 
-	onBlockAssemblyChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, &before.processed.Hash, int(before.processed.Height-shared))
+	onBlockAssemblyChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, &before.processed.Hash, int(before.processed.Height-window))
 	if err != nil {
 		return false
 	}
 
 	return onBlockChain.IsEqual(onBlockAssemblyChain)
+}
+
+// floaterVerdictWithheldError marks a revalidation whose block failed as a caught-up floater
+// while missingParentIsTheBlocks could not blame the block. The worker checks it again later.
+type floaterVerdictWithheldError struct{}
+
+func (*floaterVerdictWithheldError) Error() string {
+	return "floater verdict withheld: block assembly may have removed a parent coinbase"
+}
+
+// newFloaterVerdictWithheldError returns a ServiceError that errors.As finds as a
+// *floaterVerdictWithheldError.
+func newFloaterVerdictWithheldError(hash *chainhash.Hash, cause error) error {
+	err := errors.NewServiceError("[reValidateBlock][%s] floater verdict withheld, block assembly may have removed a parent coinbase: %v", hash.String(), cause)
+	err.SetWrappedErr(&floaterVerdictWithheldError{})
+
+	return err
 }
 
 func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.Block, reason string, peerID string, peerURL string) error {
@@ -4757,11 +4822,21 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		// converges to rollback in RUNNING instead of silently exhausting its
 		// bounded retries with the block left optimistically accepted. In sync
 		// states isCaughtUp is false, so it stays the #1031 retry/exhaust path.
-		floater := errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore)
+		// A caught-up floater whose missing parent may be a coinbase block assembly removed is
+		// handed back to the worker, which checks it again later and, once its budget is spent,
+		// forces the verdict (floaterVerdictForced).
+		caughtUpIncomplete := errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx)
+		floater := caughtUpIncomplete && (blockData.floaterVerdictForced || u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore))
 		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
 			}
+
+			return err
+		}
+
+		if caughtUpIncomplete {
+			return newFloaterVerdictWithheldError(blockData.block.Hash(), err)
 		}
 
 		return err

@@ -904,7 +904,7 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 //   - ctx: Context for cancellation
 //
 // Returns:
-//   - ProcessedBlock: Hash and height of the processed block
+//   - ProcessedBlock: Hash, height and generation of the processed block
 //   - error: Any error encountered during retrieval
 func (s *Client) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error) {
 	resp, err := s.client.GetBlockAssemblyProcessedBlock(ctx, &blockassembly_api.EmptyMessage{})
@@ -921,12 +921,12 @@ func (s *Client) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedB
 		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in response", err)
 	}
 
-	return ProcessedBlock{Hash: *hash, Height: resp.Height, Lowerings: resp.Lowerings}, nil
+	return ProcessedBlock{Hash: *hash, Height: resp.Height, Generation: resp.Generation, GenerationKnown: true}, nil
 }
 
 // processedBlockFromState reads the processed block from GetBlockAssemblyState, for a
-// block assembly that does not have GetBlockAssemblyProcessedBlock. It has no count of
-// lowerings, so Lowerings stays 0.
+// block assembly that does not have GetBlockAssemblyProcessedBlock. It has no generation,
+// so GenerationKnown is false.
 func (s *Client) processedBlockFromState(ctx context.Context) (ProcessedBlock, error) {
 	state, err := s.GetBlockAssemblyState(ctx)
 	if err != nil {

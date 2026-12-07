@@ -4,6 +4,7 @@ package blockassembly
 import (
 	"cmp"
 	"context"
+	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -175,18 +176,13 @@ type BlockAssembler struct {
 	bestBlock atomic.Pointer[BestBlockInfo]
 
 	// processedBlock is the block block assembly last finished moving to, or after a start
-	// the saved tip it resumed from. Block validation's readiness wait reads it without queueing on
-	// the subtree processor. Only a successful move, catch-up, reorg or reset raises
-	// it, and Start publishes it after the startup coinbase check. A reorg or reset
-	// that takes blocks off the chain lowers it to their common ancestor first, because
-	// it removes their coinbases before it creates the new chain's. It is nil until
+	// the saved tip it resumed from, with its generation. Block validation reads it without
+	// queueing on the subtree processor. Only a successful move, catch-up, reorg or reset
+	// raises it, and Start publishes it after the startup coinbase check. A reorg or reset
+	// that takes blocks off the chain lowers it to their common ancestor and changes the
+	// generation in the same store, before it removes their coinbases. It is nil until
 	// Start publishes it.
 	processedBlock atomic.Pointer[processedTip]
-
-	// processedLowerings counts the reorgs and resets that took blocks off the chain since
-	// this block assembly started. It is raised before processedBlock is lowered, so block
-	// validation can tell that coinbases were removed while it validated a block.
-	processedLowerings atomic.Uint64
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
@@ -398,10 +394,12 @@ type blockHeaderWithMeta struct {
 	meta   *model.BlockHeaderMeta
 }
 
-// processedTip is the hash and height of the processed block (see processedBlock).
+// processedTip is the processed block (see processedBlock). generation changes whenever
+// blocks leave the chain, and starts at a random value on each start.
 type processedTip struct {
-	hash   chainhash.Hash
-	height uint32
+	hash       chainhash.Hash
+	height     uint32
+	generation uint64
 }
 
 type blockWithMeta struct {
@@ -2882,39 +2880,55 @@ func (b *BlockAssembler) CurrentBlock() (*model.BlockHeader, uint32) {
 	return info.Header, info.Height
 }
 
-// ProcessedBlock returns the hash and height of the processed block (see the
-// processedBlock field), or nil and 0 before Start has published it.
-func (b *BlockAssembler) ProcessedBlock() (*chainhash.Hash, uint32) {
+// ProcessedBlock returns the processed block (see the processedBlock field), and false
+// before Start has published it.
+func (b *BlockAssembler) ProcessedBlock() (ProcessedBlock, bool) {
 	tip := b.processedBlock.Load()
 	if tip == nil {
-		return nil, 0
+		return ProcessedBlock{}, false
 	}
 
-	hash := tip.hash
-
-	return &hash, tip.height
+	return ProcessedBlock{Hash: tip.hash, Height: tip.height, Generation: tip.generation}, true
 }
 
-// ProcessedLowerings returns the processedLowerings count.
-func (b *BlockAssembler) ProcessedLowerings() uint64 {
-	return b.processedLowerings.Load()
-}
-
-// setProcessedBlock raises the processed block to a block whose move has succeeded.
+// setProcessedBlock raises the processed block to a block whose move has succeeded and keeps
+// its generation. The first one after a start draws a random generation, so a reader holding
+// one from before a restart sees it change.
 func (b *BlockAssembler) setProcessedBlock(header *model.BlockHeader, height uint32) {
-	b.processedBlock.Store(&processedTip{hash: *header.Hash(), height: height})
+	for {
+		current := b.processedBlock.Load()
+
+		next := &processedTip{hash: *header.Hash(), height: height}
+		if current == nil {
+			next.generation = randomGeneration()
+		} else {
+			next.generation = current.generation
+		}
+
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// randomGeneration draws the first generation of a block assembly process.
+func randomGeneration() uint64 {
+	var seed [8]byte
+
+	_, _ = cryptorand.Read(seed[:])
+
+	return binary.LittleEndian.Uint64(seed[:])
 }
 
 // lowerProcessedBlockBelow lowers the processed block to the common ancestor of
-// moveBack, the blocks a reorg or reset is about to take off the chain, before the
-// subtree processor removes their coinbases. Only a success raises it again, so a
-// failed move leaves it at the ancestor. Before Start has published it, it stays unset.
+// moveBack, the blocks a reorg or reset is about to take off the chain, and changes its
+// generation, before the subtree processor removes their coinbases. Only a success raises
+// it again, so a failed move leaves it at the ancestor. Before Start has published it, it
+// stays unset.
 func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
 	if len(moveBack) == 0 {
 		return
 	}
-
-	b.processedLowerings.Add(1)
 
 	lowest := moveBack[0]
 	for _, candidate := range moveBack[1:] {
@@ -2923,16 +2937,23 @@ func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
 		}
 	}
 
-	if lowest.meta.Height == 0 {
-		return
-	}
+	for {
+		current := b.processedBlock.Load()
+		if current == nil {
+			return
+		}
 
-	current := b.processedBlock.Load()
-	if current == nil || current.height < lowest.meta.Height {
-		return
-	}
+		// The generation changes even when the block is already at or below the ancestor:
+		// coinbases are about to be removed either way.
+		next := &processedTip{hash: current.hash, height: current.height, generation: current.generation + 1}
+		if lowest.meta.Height > 0 && current.height >= lowest.meta.Height {
+			next.hash, next.height = *lowest.block.Header.HashPrevBlock, lowest.meta.Height-1
+		}
 
-	b.processedBlock.Store(&processedTip{hash: *lowest.block.Header.HashPrevBlock, height: lowest.meta.Height - 1})
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
 }
 
 // AddTxBatchBounded offers a batch under the configured bounds and reports which bound refused

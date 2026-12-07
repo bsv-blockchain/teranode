@@ -3380,7 +3380,7 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 }
 
 // GetBlockAssemblyProcessedBlock returns the block block assembly last finished moving
-// to, with its count of lowerings. It reads atomic values, so unlike
+// to, with its generation. It reads one atomic value, so unlike
 // GetBlockAssemblyState it never waits on the subtree-processor main loop. Block
 // validation's readiness wait calls it before every block and needs only the height;
 // through GetBlockAssemblyState it queued behind block assembly's move to the previous
@@ -3398,15 +3398,15 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 //   - *blockassembly_api.ProcessedBlockMessage: Height and hash of the processed block
 //   - error: A service-unavailable error until block assembly's Start has published the block
 func (ba *BlockAssembly) GetBlockAssemblyProcessedBlock(_ context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.ProcessedBlockMessage, error) {
-	hash, height := ba.blockAssembler.ProcessedBlock()
-	if hash == nil {
+	processed, ok := ba.blockAssembler.ProcessedBlock()
+	if !ok {
 		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[GetBlockAssemblyProcessedBlock] block assembly has not finished starting"))
 	}
 
 	return &blockassembly_api.ProcessedBlockMessage{
-		Height:    height,
-		Hash:      hash.CloneBytes(),
-		Lowerings: ba.blockAssembler.ProcessedLowerings(),
+		Height:     processed.Height,
+		Hash:       processed.Hash.CloneBytes(),
+		Generation: processed.Generation,
 	}, nil
 }
 

@@ -166,7 +166,7 @@ func TestBlockValidation_OptimisticFloaterInvalidatedWhenCaughtUp(t *testing.T) 
 		{name: "without a block assembly client"},
 		{
 			name:     "block assembly removed coinbases while the block was validated",
-			reads:    []blockAssemblyRead{{height: 0, lowerings: 3}, {height: 0, lowerings: 4}},
+			reads:    []blockAssemblyRead{{height: 0, generation: 3}, {height: 0, generation: 4}},
 			requeued: true,
 		},
 	} {
@@ -323,44 +323,33 @@ func TestBlockValidation_OptimisticFloaterRetriedDuringCatchup(t *testing.T) {
 // absent-parent (ErrTxNotFound) variant. In RUNNING the block must surface
 // BLOCK_INVALID and be persisted invalid via storeInvalidBlock.
 func TestBlockValidation_NonOptimisticFloaterInvalidatedWhenCaughtUp(t *testing.T) {
-	otherBranch := chainhash.Hash{0x0b}
-
 	for _, tc := range []struct {
 		name string
 		// reads are block assembly's answers, before the block is validated and at the
 		// verdict. No reads means block validation runs without a block assembly client.
-		reads []blockAssemblyRead
-		// ancestor is what block assembly's block has at the block's parent height,
-		// genesis when unset.
-		ancestor *chainhash.Hash
-		// maturity overrides the coinbase maturity when set.
-		maturity *uint16
-		invalid  bool
+		// The floater's parent is genesis, so it has no coinbase to spend and the coinbase
+		// window never withholds the verdict here (TestMissingParentIsTheBlocks_CoinbaseWindow).
+		reads   []blockAssemblyRead
+		invalid bool
 	}{
 		{name: "without a block assembly client the verdict stands", invalid: true},
 		{
-			name:    "block assembly level with the block's parent, nothing removed",
-			reads:   []blockAssemblyRead{{height: 0, lowerings: 3}, {height: 0, lowerings: 3}},
+			name:    "block assembly's generation unchanged",
+			reads:   []blockAssemblyRead{{height: 5, generation: 3}, {height: 6, generation: 3}},
 			invalid: true,
 		},
 		{
-			name:    "block assembly ahead on the block's chain",
-			reads:   []blockAssemblyRead{{height: 5}, {height: 6}},
+			name:    "block assembly too old to report a generation",
+			reads:   []blockAssemblyRead{{height: 5, unknown: true}},
 			invalid: true,
 		},
 		{
 			name:  "block assembly removed coinbases while the block was validated",
-			reads: []blockAssemblyRead{{height: 0, lowerings: 3}, {height: 0, lowerings: 4}},
+			reads: []blockAssemblyRead{{height: 0, generation: 3}, {height: 0, generation: 4}},
 		},
 		{
-			name:     "block assembly on another branch",
-			reads:    []blockAssemblyRead{{height: 5}, {height: 5}},
-			ancestor: &otherBranch,
-		},
-		{
-			name:     "block assembly below the block's coinbase maturity window",
-			reads:    []blockAssemblyRead{{height: 0}, {height: 0}},
-			maturity: new(uint16),
+			name:  "block assembly restarted into a build without the generation",
+			reads: []blockAssemblyRead{{height: 0}, {height: 0, unknown: true}},
 		},
 		{
 			name:  "block assembly unreachable before the block was validated",
@@ -383,12 +372,6 @@ func TestBlockValidation_NonOptimisticFloaterInvalidatedWhenCaughtUp(t *testing.
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.BlockValidation.OptimisticMining = false // synchronous block.Valid path
 
-			if tc.maturity != nil {
-				params := *tSettings.ChainCfgParams
-				params.CoinbaseMaturity = *tc.maturity
-				tSettings.ChainCfgParams = &params
-			}
-
 			blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
 			require.NoError(t, err)
 			localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
@@ -401,13 +384,7 @@ func TestBlockValidation_NonOptimisticFloaterInvalidatedWhenCaughtUp(t *testing.
 
 			var opts []interface{}
 			if tc.reads != nil {
-				ancestor := tSettings.ChainCfgParams.GenesisHash
-				if tc.ancestor != nil {
-					ancestor = tc.ancestor
-				}
-
 				opts = append(opts, floaterBlockAssembly(t, *tSettings.ChainCfgParams.GenesisHash, tc.reads))
-				localClient = &blockAssemblyBranchClient{ClientI: localClient, blockAssemblyHash: blockAssemblyHash, ancestor: *ancestor}
 			}
 
 			blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, localClient, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient, opts...)
@@ -432,15 +409,79 @@ func TestBlockValidation_NonOptimisticFloaterInvalidatedWhenCaughtUp(t *testing.
 	}
 }
 
+// TestMissingParentIsTheBlocks_CoinbaseWindow pins where block assembly's chain is compared with
+// the block's: at the bottom of the block's coinbase window, its height minus the maturity.
+func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.CoinbaseMaturity = 2
+	tSettings.ChainCfgParams = &params
+
+	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+	localClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
+	require.NoError(t, err)
+
+	chain := make([]*model.Block, 0, 3)
+	parent := tSettings.ChainCfgParams.GenesisHash
+
+	for height := uint32(1); height <= 3; height++ {
+		next := quickLaneChainBlock(t, parent, height, &model.Block{TransactionCount: 1})
+		require.NoError(t, localClient.AddBlock(ctx, next, "peer"))
+
+		chain = append(chain, next)
+		parent = next.Hash()
+	}
+
+	// A block at height 4 can spend coinbases at height 2 and below.
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: chain[2].Hash()}}
+	otherBranch := chainhash.Hash{0x0b}
+
+	for _, tc := range []struct {
+		name     string
+		hash     chainhash.Hash
+		height   uint32
+		ancestor *chainhash.Hash // block assembly's block at the window's bottom, for blockAssemblyHash
+		want     bool
+	}{
+		{name: "level with the block's parent", hash: *chain[2].Hash(), height: 3, want: true},
+		{name: "on a branch that forks above the window", hash: blockAssemblyHash, height: 5, ancestor: chain[1].Hash(), want: true},
+		{name: "on a branch that forks below the window", hash: blockAssemblyHash, height: 5, ancestor: &otherBranch},
+		{name: "below the window", hash: blockAssemblyHash, height: 1, ancestor: chain[1].Hash()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processed := blockassembly.ProcessedBlock{Hash: tc.hash, Height: tc.height, Generation: 9, GenerationKnown: true}
+
+			blockAssembly := blockassembly.NewMock()
+			blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(processed, nil).Once()
+			t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
+
+			var client blockchain.ClientI = localClient
+			if tc.ancestor != nil {
+				client = &blockAssemblyBranchClient{ClientI: localClient, blockAssemblyHash: blockAssemblyHash, ancestor: *tc.ancestor}
+			}
+
+			blockValidation := &BlockValidation{settings: tSettings, blockchainClient: client, blockAssemblyClient: blockAssembly}
+
+			got := blockValidation.missingParentIsTheBlocks(ctx, block, blockAssemblyMark{processed: processed, ok: true})
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // blockAssemblyHash stands for block assembly's block when it is not genesis.
 var blockAssemblyHash = chainhash.Hash{0xba}
 
 // blockAssemblyRead is one answer of block assembly's GetBlockAssemblyProcessedBlock: genesis at
 // height 0, blockAssemblyHash above it.
 type blockAssemblyRead struct {
-	height    uint32
-	lowerings uint64
-	err       error
+	height     uint32
+	generation uint64
+	// unknown answers as a block assembly built before the generation.
+	unknown bool
+	err     error
 }
 
 // floaterBlockAssembly is a block assembly that answers reads in order, each exactly once.
@@ -460,7 +501,7 @@ func floaterBlockAssembly(t *testing.T, genesis chainhash.Hash, reads []blockAss
 			hash = blockAssemblyHash
 		}
 
-		blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Hash: hash, Height: read.height, Lowerings: read.lowerings}, nil).Once()
+		blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Hash: hash, Height: read.height, Generation: read.generation, GenerationKnown: !read.unknown}, nil).Once()
 	}
 
 	t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
@@ -568,17 +609,37 @@ func TestBlockValidation_NonOptimisticFloaterFSMErrorFailsSafe(t *testing.T) {
 		"FSM-error fail-safe: must not invalidate when FSM state is unknown")
 }
 
-// TestReValidateBlock_CaughtUpFloaterInvalidatedOnlyWhenBlockAssemblyHeld pins the revalidation
-// worker's floater verdict: an optimistically added floater is invalidated, unless block assembly
-// removed coinbases while it was revalidated, when the parent may be one it deleted.
-func TestReValidateBlock_CaughtUpFloaterInvalidatedOnlyWhenBlockAssemblyHeld(t *testing.T) {
+// TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly pins the revalidation worker on a
+// caught-up floater: invalidated when block assembly held the block's chain, re-checked after a
+// delay when it may have removed a coinbase, and invalidated as before once that budget is spent.
+func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		reads       []blockAssemblyRead
+		name     string
+		reads    []blockAssemblyRead
+		withheld int  // floaterWithheldRetries already spent; -1 is the whole budget, here and in requeued
+		forced   bool // floaterVerdictForced
+		// invalidated: the block is invalidated. Otherwise it is re-queued with requeued.
 		invalidated bool
+		requeued    revalidateBlockData
 	}{
 		{name: "without a block assembly client", invalidated: true},
-		{name: "block assembly removed coinbases while the block was revalidated", reads: []blockAssemblyRead{{height: 0, lowerings: 1}, {height: 0, lowerings: 2}}},
+		{
+			name:     "block assembly removed coinbases while the block was revalidated",
+			reads:    []blockAssemblyRead{{height: 0, generation: 1}, {height: 0, generation: 2}},
+			requeued: revalidateBlockData{floaterWithheldRetries: 1},
+		},
+		{
+			name:     "budget spent, the verdict is forced on the next pass",
+			reads:    []blockAssemblyRead{{height: 0, generation: 1}, {height: 0, generation: 2}},
+			withheld: -1,
+			requeued: revalidateBlockData{floaterWithheldRetries: -1, floaterVerdictForced: true},
+		},
+		{
+			name:        "forced verdict invalidates without asking block assembly again",
+			reads:       []blockAssemblyRead{{height: 0, generation: 1}},
+			forced:      true,
+			invalidated: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initPrometheusMetrics()
@@ -610,11 +671,44 @@ func TestReValidateBlock_CaughtUpFloaterInvalidatedOnlyWhenBlockAssemblyHeld(t *
 			lifecycleCancel()
 
 			blockValidation := NewBlockValidation(lifecycleCtx, ulogger.TestLogger{}, tSettings, tracker, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient, opts...)
+			blockValidation.revalidateParentNotMinedDelay = time.Millisecond
 
-			err = blockValidation.reValidateBlock(context.Background(), revalidateBlockData{block: block, baseURL: "http://localhost", optimisticallyAdded: true})
-			require.Error(t, err)
-			require.True(t, errors.Is(err, errors.ErrBlockIncomplete), "precondition: the floater fails as incomplete, got: %v", err)
+			withheld := tc.withheld
+			if withheld < 0 {
+				withheld = blockValidation.revalidateParentNotMinedMaxRetries
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			blockValidation.processRevalidation(ctx, revalidateBlockData{
+				block:                  block,
+				baseURL:                "http://localhost",
+				optimisticallyAdded:    true,
+				floaterWithheldRetries: withheld,
+				floaterVerdictForced:   tc.forced,
+			})
+
 			require.Equal(t, tc.invalidated, tracker.invalidateWasCalled())
+
+			if tc.invalidated {
+				return
+			}
+
+			select {
+			case requeued := <-blockValidation.revalidateBlockChan:
+				wantWithheld := tc.requeued.floaterWithheldRetries
+				if wantWithheld < 0 {
+					wantWithheld = blockValidation.revalidateParentNotMinedMaxRetries
+				}
+
+				require.Equal(t, wantWithheld, requeued.floaterWithheldRetries)
+				require.Equal(t, tc.requeued.floaterVerdictForced, requeued.floaterVerdictForced)
+				require.Zero(t, requeued.retries, "a withheld verdict must not spend the ordinary retry budget")
+				require.True(t, requeued.optimisticallyAdded, "the re-queue must keep the block's flags")
+			case <-time.After(5 * time.Second):
+				t.Fatal("a withheld floater was never re-queued")
+			}
 		})
 	}
 }

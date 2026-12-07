@@ -112,11 +112,14 @@ type BlockAssemblyAPIClient interface {
 	// so it never blocks on the subtree-processor main loop the way
 	// GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
 	GetBlockAssemblyQueueStats(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*QueueStatsMessage, error)
-	// GetBlockAssemblyProcessedBlock returns the block block assembly has finished
-	// moving to, coinbase outputs included. It reads one atomic value and never
-	// waits on the subtree-processor main loop, so a caller that needs only the
-	// height (block validation's readiness wait) is not held behind a block move.
-	// During a reset it still reports the block from before the reset.
+	// GetBlockAssemblyProcessedBlock returns the block block assembly last finished
+	// moving to (after a start, the saved tip it resumed from, once the startup
+	// coinbase check has run), with a generation. It reads one atomic value and
+	// never waits on the subtree-processor main loop, so a caller that needs only
+	// the height (block validation's readiness wait) is not held behind a block
+	// move. During a forward move or reset it reports the block from before; a
+	// reorg or reset that takes blocks off the chain reports their common
+	// ancestor and a new generation before it removes their coinbases.
 	GetBlockAssemblyProcessedBlock(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.
@@ -424,11 +427,14 @@ type BlockAssemblyAPIServer interface {
 	// so it never blocks on the subtree-processor main loop the way
 	// GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
 	GetBlockAssemblyQueueStats(context.Context, *EmptyMessage) (*QueueStatsMessage, error)
-	// GetBlockAssemblyProcessedBlock returns the block block assembly has finished
-	// moving to, coinbase outputs included. It reads one atomic value and never
-	// waits on the subtree-processor main loop, so a caller that needs only the
-	// height (block validation's readiness wait) is not held behind a block move.
-	// During a reset it still reports the block from before the reset.
+	// GetBlockAssemblyProcessedBlock returns the block block assembly last finished
+	// moving to (after a start, the saved tip it resumed from, once the startup
+	// coinbase check has run), with a generation. It reads one atomic value and
+	// never waits on the subtree-processor main loop, so a caller that needs only
+	// the height (block validation's readiness wait) is not held behind a block
+	// move. During a forward move or reset it reports the block from before; a
+	// reorg or reset that takes blocks off the chain reports their common
+	// ancestor and a new generation before it removes their coinbases.
 	GetBlockAssemblyProcessedBlock(context.Context, *EmptyMessage) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.

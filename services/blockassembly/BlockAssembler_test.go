@@ -366,8 +366,8 @@ func TestBlockAssembly_Start(t *testing.T) {
 		probed := false
 		blockchainClient.On("GetBlockByHeight", mock.Anything, uint32(1)).Return(nil, errors.ErrNotFound).Run(func(mock.Arguments) {
 			probed = true
-			hash, _ := blockAssembler.ProcessedBlock()
-			assert.Nil(t, hash, "the processed block is published only after the startup coinbase check")
+			_, published := blockAssembler.ProcessedBlock()
+			assert.False(t, published, "the processed block is published only after the startup coinbase check")
 		})
 
 		blockAssembler, err = NewBlockAssembler(t.Context(), ulogger.TestLogger{}, tSettings, stats, utxoStore, nil, blockchainClient, nil)
@@ -384,10 +384,10 @@ func TestBlockAssembly_Start(t *testing.T) {
 
 		require.True(t, probed, "precondition: Start ran the coinbase check")
 
-		processedHash, processedHeight := blockAssembler.ProcessedBlock()
-		require.NotNil(t, processedHash, "Start publishes the processed block")
-		assert.Equal(t, uint32(1), processedHeight)
-		assert.Equal(t, bestBlockHeader.Hash(), processedHash)
+		processed, published := blockAssembler.ProcessedBlock()
+		require.True(t, published, "Start publishes the processed block")
+		assert.Equal(t, uint32(1), processed.Height)
+		assert.Equal(t, *bestBlockHeader.Hash(), processed.Hash)
 	})
 
 	t.Run("Start with cleanup service enabled", func(t *testing.T) {
@@ -3784,6 +3784,7 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 
 			items.blockAssembler.setBestBlockHeader(from, fromHeight)
 			items.blockAssembler.setProcessedBlock(from, fromHeight)
+			startProcessed, _ := items.blockAssembler.ProcessedBlock()
 
 			entered := make(chan struct{})
 			release := make(chan struct{})
@@ -3815,13 +3816,14 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 				t.Fatal("the subtree processor was never asked to move")
 			}
 
-			// A move that takes blocks off the chain counts once, before it removes any coinbase.
-			var lowerings uint64
+			// A move that takes blocks off the chain changes the generation, before it removes any
+			// coinbase; a raise keeps it.
+			generation := startProcessed.Generation
 			if tc.fork {
-				lowerings = 1
+				generation++
 			}
 
-			requireProcessedHeight(t, server, 1, covered, lowerings)
+			requireProcessedHeight(t, server, 1, covered, generation)
 			stp.AssertNotCalled(t, "GetSubtreeHashes", mock.Anything)
 
 			if tc.currentInside != 0 {
@@ -3832,18 +3834,18 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 			<-done
 
 			if tc.failed {
-				requireProcessedHeight(t, server, 1, covered, lowerings)
+				requireProcessedHeight(t, server, 1, covered, generation)
 				return
 			}
 
-			requireProcessedHeight(t, server, targetHeight, target, lowerings)
+			requireProcessedHeight(t, server, targetHeight, target, generation)
 		})
 	}
 }
 
 // requireProcessedHeight calls GetBlockAssemblyProcessedBlock and fails if it does not answer
 // within a second, which is what a read queued behind the subtree processor loop would do.
-func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader, lowerings uint64) {
+func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader, generation uint64) {
 	t.Helper()
 
 	type answer struct {
@@ -3863,8 +3865,68 @@ func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, 
 		require.NoError(t, got.err)
 		require.Equal(t, height, got.resp.Height)
 		require.Equal(t, header.Hash().CloneBytes(), got.resp.Hash)
-		require.Equal(t, lowerings, got.resp.Lowerings, "lowerings")
+		require.Equal(t, generation, got.resp.Generation, "generation")
 	case <-time.After(time.Second):
 		t.Fatal("GetBlockAssemblyProcessedBlock waited on the subtree processor loop")
 	}
+}
+
+// TestLowerProcessedBlockBelow pins that every move taking blocks off the chain changes the
+// generation, lowering the block only when it is above their common ancestor, and that each
+// block assembly starts at its own random generation.
+func TestLowerProcessedBlockBelow(t *testing.T) {
+	parent := &model.BlockHeader{Version: 1, Nonce: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}}
+	child := &model.BlockHeader{Version: 1, Nonce: 2, HashPrevBlock: parent.Hash(), HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}}
+	moveBack := []blockWithMeta{{block: &model.Block{Header: child}, meta: &model.BlockHeaderMeta{Height: 3}}}
+
+	for _, tc := range []struct {
+		name          string
+		publishedAt   uint32 // 0: nothing published
+		moveBack      []blockWithMeta
+		wantHeight    uint32
+		wantHash      *chainhash.Hash
+		wantBumped    bool
+		wantPublished bool
+	}{
+		{name: "nothing published stays unpublished", moveBack: moveBack},
+		{name: "above the ancestor is lowered to it", publishedAt: 5, moveBack: moveBack, wantHeight: 2, wantHash: parent.Hash(), wantBumped: true, wantPublished: true},
+		{name: "at the ancestor keeps its block", publishedAt: 2, moveBack: moveBack, wantHeight: 2, wantHash: child.Hash(), wantBumped: true, wantPublished: true},
+		{name: "nothing moved back changes nothing", publishedAt: 5, wantHeight: 5, wantHash: child.Hash(), wantPublished: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blockAssembler := &BlockAssembler{}
+			if tc.publishedAt > 0 {
+				blockAssembler.setProcessedBlock(child, tc.publishedAt)
+			}
+
+			before, _ := blockAssembler.ProcessedBlock()
+
+			blockAssembler.lowerProcessedBlockBelow(tc.moveBack)
+
+			after, published := blockAssembler.ProcessedBlock()
+			require.Equal(t, tc.wantPublished, published)
+
+			if !published {
+				return
+			}
+
+			require.Equal(t, tc.wantHeight, after.Height)
+			require.Equal(t, *tc.wantHash, after.Hash)
+
+			wantGeneration := before.Generation
+			if tc.wantBumped {
+				wantGeneration++
+			}
+
+			require.Equal(t, wantGeneration, after.Generation)
+		})
+	}
+
+	first, second := &BlockAssembler{}, &BlockAssembler{}
+	first.setProcessedBlock(child, 1)
+	second.setProcessedBlock(child, 1)
+
+	firstProcessed, _ := first.ProcessedBlock()
+	secondProcessed, _ := second.ProcessedBlock()
+	require.NotEqual(t, firstProcessed.Generation, secondProcessed.Generation, "two starts drew the same generation")
 }
