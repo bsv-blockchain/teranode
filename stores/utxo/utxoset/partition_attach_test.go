@@ -3,13 +3,11 @@ package utxoset
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,24 +111,6 @@ func TestPartitionCreationIsIdempotentAcrossACacheLoss(t *testing.T) {
 	}
 }
 
-// openPeerStore opens a second store on base's database, as a second service of the same node
-// does: its own pool and its own per-table mutexes, sharing the schema.
-func openPeerStore(t *testing.T, base *Store) *Store {
-	t.Helper()
-
-	dsn := storeDSN(t, base)
-	u, err := url.Parse(dsn)
-	require.NoError(t, err)
-
-	s, err := New(context.Background(), ulogger.TestLogger{}, base.settings, u)
-	require.NoError(t, err)
-
-	closeOnCleanup(t, s)
-	rememberDSN(t, s, dsn)
-
-	return s
-}
-
 // requireAttached fails the test unless child is an attached partition of parent.
 func requireAttached(t *testing.T, s *Store, ctx context.Context, parent, child string) {
 	t.Helper()
@@ -158,7 +138,7 @@ func TestPartitionCreationIsSafeAcrossStores(t *testing.T) {
 
 			stores := []*Store{base}
 			for len(stores) < peers {
-				stores = append(stores, openPeerStore(t, base))
+				stores = append(stores, openPeerStore(t, base, nil))
 			}
 
 			for round := uint32(0); round < rounds; round++ {
@@ -190,6 +170,11 @@ func TestPartitionCreationIsSafeAcrossStores(t *testing.T) {
 			for round := uint32(0); round < rounds; round++ {
 				window := (tc.height + round*tc.span) / tc.span
 				requireAttached(t, base, ctx, tc.parent, fmt.Sprintf("%s%d", tc.prefix, window))
+
+				// The journal's ensure also creates the conflict-bookkeeping partition, over the same range.
+				if tc.parent == "spend_journal" {
+					requireAttached(t, base, ctx, "conflict_children", fmt.Sprintf("conflict_children_%d", window))
+				}
 			}
 		})
 	}
@@ -197,47 +182,72 @@ func TestPartitionCreationIsSafeAcrossStores(t *testing.T) {
 
 // TestPartitionCreationToleratesAPeerWithoutTheLock: during a rolling upgrade an older binary
 // creates partitions without the advisory lock. When its creation commits while ours is in the
-// CREATE, PostgreSQL fails ours with a catalog unique violation; that is "already created".
+// CREATE, ours fails with a catalog unique violation or with duplicate_table; both mean "already
+// created".
 func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
+	for _, tc := range []struct {
+		name string
+		// lockParent has the peer hold tx_body exclusively first, so the ensure's CREATE waits
+		// before it looks the name up, then finds the committed table: 42P07. Without it the
+		// CREATE inserts its catalog rows and waits on the peer's: 23505.
+		lockParent bool
+		waitEvent  string
+	}{
+		{"unique violation on the catalog", false, "transactionid"},
+		{"duplicate table", true, "relation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
 
-	const height = 700_000
+			const height = 700_000
 
-	window := uint32(height / TxBodyPartitionBlocks)
-	child := fmt.Sprintf("tx_body_w%d", window)
+			window := uint32(height / TxBodyPartitionBlocks)
+			child := fmt.Sprintf("tx_body_w%d", window)
+			ddl := fmt.Sprintf(`CREATE TABLE %[1]s (LIKE tx_body INCLUDING ALL);
+				ALTER TABLE tx_body ATTACH PARTITION %[1]s FOR VALUES FROM (%[2]d) TO (%[3]d)`,
+				child, window*TxBodyPartitionBlocks, (window+1)*TxBodyPartitionBlocks)
 
-	peer, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = peer.Rollback(ctx) }()
+			peer, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = peer.Rollback(ctx) }()
 
-	_, err = peer.Exec(ctx, fmt.Sprintf(`CREATE TABLE %[1]s (LIKE tx_body INCLUDING ALL);
-		ALTER TABLE tx_body ATTACH PARTITION %[1]s FOR VALUES FROM (%[2]d) TO (%[3]d)`,
-		child, window*TxBodyPartitionBlocks, (window+1)*TxBodyPartitionBlocks))
-	require.NoError(t, err)
+			if tc.lockParent {
+				_, err = peer.Exec(ctx, `LOCK TABLE tx_body IN ACCESS EXCLUSIVE MODE`)
+			} else {
+				_, err = peer.Exec(ctx, ddl)
+			}
 
-	done := make(chan error, 1)
+			require.NoError(t, err)
 
-	go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
+			done := make(chan error, 1)
 
-	// The ensure's CREATE waits on the peer's uncommitted catalog rows.
-	require.Eventually(t, func() bool {
-		var waiting int
-		_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'transactionid'`).Scan(&waiting)
+			go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
 
-		return waiting > 0
-	}, 10*time.Second, 10*time.Millisecond, "the ensure must reach the CREATE and wait on the peer")
+			require.Eventually(t, func() bool {
+				var waiting int
+				_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+					WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = $1`, tc.waitEvent).Scan(&waiting)
 
-	require.NoError(t, peer.Commit(ctx))
+				return waiting > 0
+			}, 10*time.Second, 10*time.Millisecond, "the ensure must reach the CREATE and wait on the peer")
 
-	select {
-	case err := <-done:
-		require.NoError(t, err, "a partition the peer created and attached first is success")
-	case <-time.After(10 * time.Second):
-		t.Fatal("the ensure did not return after the peer committed")
+			if tc.lockParent {
+				_, err = peer.Exec(ctx, ddl)
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, peer.Commit(ctx))
+
+			select {
+			case err := <-done:
+				require.NoError(t, err, "a partition the peer created and attached first is success")
+			case <-time.After(10 * time.Second):
+				t.Fatal("the ensure did not return after the peer committed")
+			}
+
+			requireAttached(t, s, ctx, "tx_body", child)
+		})
 	}
-
-	requireAttached(t, s, ctx, "tx_body", child)
 }
