@@ -332,10 +332,6 @@ func TestScheduler_OffPathSendsOneGetDataToTheSyncPeer(t *testing.T) {
 // With the scheduler off the sync peer's pass is braked by legacy_parkBackstopBytes too: nothing
 // above the highest held block is asked for once the bytes held ahead reach it.
 func TestScheduler_OffPathHonoursTheBackstop(t *testing.T) {
-	sm, _, _ := offPathManager(t, 98, 5000)
-	sm.settings.Legacy.ParkBackstopBytes = 40 << 30
-	sm.blockSizeTracker.addBlockSize(500 * mb)
-
 	for _, tc := range []struct {
 		name string
 		held int64
@@ -345,12 +341,20 @@ func TestScheduler_OffPathHonoursTheBackstop(t *testing.T) {
 		{"at the backstop", 40 << 30, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			sm, _, _ := offPathManager(t, 98, 5000)
+			sm.settings.Legacy.ParkBackstopBytes = 40 << 30
+			sm.blockSizeTracker.addBlockSize(500 * mb)
+			sm.blockPark = newIndexOnlyPark()
+			if tc.held > 0 {
+				hash := wantedAt(900).hash
+				sm.blockPark.entries[hash] = &parkedBlock{hash: hash, height: 900, wireSize: tc.held}
+			}
+
 			a := sm.newDownloadAssigner()
 			require.NotNil(t, a)
 			require.Equal(t, int64(40)<<30, a.backstop)
 			require.Equal(t, int64(500*mb), a.mean)
 
-			a.held = tc.held
 			sm.requestBlocks(a, []wantedBlock{wantedAt(1011), wantedAt(1012), wantedAt(1013)}, 0)
 
 			require.Len(t, placed(a.peers[0]), tc.want)
