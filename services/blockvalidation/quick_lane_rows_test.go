@@ -635,11 +635,23 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 
 	require.Nil(t, quickRows(t, bv, ctx, block))
 
+	initPrometheusMetrics()
+	readBackBeforeLate := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack))
+
+	// Mined-row bitmap repair reads through the same helper without a quick-validation attempt.
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{}}
+	bv.readExistingLanePositions(context.Background(), newQuickLanePositions(), 0, []*chainhash.Hash{{0x01}})
+	require.Equal(t, readBackBeforeLate, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a mined-row repair read is not counted as quick validation")
+
 	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{stall: true, late: true}}
 	ctx = bv.withQuickLanePositions(context.Background())
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 	require.Nil(t, quickRows(t, bv, ctx, block), "an answer after the bound does not count")
+	require.Eventually(t, func() bool { return len(bv.quickLaneReadSlots()) == 0 }, time.Second, time.Millisecond)
+	require.Equal(t, readBackBeforeLate, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a read discarded after the deadline is not counted")
 
 	// A store that ignores its context does not hold the block past the bound.
 	hold := make(chan struct{})

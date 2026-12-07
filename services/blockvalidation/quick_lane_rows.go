@@ -298,6 +298,10 @@ func (u *BlockValidation) readLanePositions(ctx context.Context, q *quickLanePos
 
 				return
 			}
+
+			if quickLanePositionsFrom(ctx) == q {
+				countQuickLaneRecords(quickLaneReadBack, len(r.positions))
+			}
 		case <-readCtx.Done():
 			q.fail(readCtx.Err())
 
@@ -370,8 +374,6 @@ func (u *BlockValidation) readLaneChunk(readCtx context.Context, chunk []*chainh
 	if err := u.utxoStore.BatchDecorate(readCtx, items, fields.LanePosition); err != nil {
 		return laneChunkRead{err: err}
 	}
-
-	countQuickLaneRecords(quickLaneReadBack, len(items))
 
 	r := laneChunkRead{positions: make([]uint64, 0, len(items))}
 
