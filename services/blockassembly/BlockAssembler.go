@@ -3819,6 +3819,12 @@ func (b *BlockAssembler) validateParentChain(
 	conflictingDescendants := make(map[chainhash.Hash]struct{})
 	rejectedHashes := make(map[chainhash.Hash]struct{})
 
+	// orderingDropped holds every tx dropped because a parent sorts after it, or because one
+	// of its parents was. Unlike rejectedHashes it applies whether or not filtering is
+	// enabled: the drop is unconditional, so a descendant would have a parent that is not
+	// in block assembly.
+	orderingDropped := make(map[chainhash.Hash]struct{})
+
 	// OPTIMIZATION: Two-pass approach to minimize memory usage
 	// Pass 1: Collect only the parent hashes that are actually referenced
 	// This is MUCH smaller than indexing all transactions
@@ -3951,7 +3957,17 @@ func (b *BlockAssembler) validateParentChain(
 			parentHashes := tx.TxInpoints.GetParentTxHashes()
 			unminedParents := make([]chainhash.Hash, 0) // Track which parents are unmined
 
+			parentOrderingDropped := false
+
 			for _, parentTxID := range parentHashes {
+				// Cascade: parent was dropped for ordering earlier in this run.
+				if _, dropped := orderingDropped[parentTxID]; dropped {
+					parentOrderingDropped = true
+					b.logger.Warnf("[BlockAssembler][validateParentChain] Skipping tx %s: parent tx %s was dropped for ordering (cascade)", tx.Hash.String(), parentTxID.String())
+
+					break
+				}
+
 				// Cascade: parent was filtered earlier in this run as conflicting (or
 				// descendant of conflicting). Reject this child too AND propagate the
 				// conflicting flag — the parent's store metadata may not yet reflect
@@ -4051,6 +4067,13 @@ func (b *BlockAssembler) validateParentChain(
 				}
 			}
 
+			if parentOrderingDropped {
+				orderingDropped[tx.Hash] = struct{}{}
+				skippedCount++
+
+				continue
+			}
+
 			// Handle transactions with unmined parents that ARE in our list
 			// Check if unmined parents appear BEFORE this transaction in the sorted list
 			if len(unminedParents) > 0 {
@@ -4081,7 +4104,9 @@ func (b *BlockAssembler) validateParentChain(
 				}
 
 				if hasInvalidOrdering {
+					orderingDropped[tx.Hash] = struct{}{}
 					skippedCount++
+
 					continue
 				}
 

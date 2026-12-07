@@ -687,3 +687,93 @@ func TestValidateParentChain_RecursivelyFiltersOtherInvalidDescendants(t *testin
 
 	mockStore.AssertExpectations(t)
 }
+
+// createdAtStore stamps the CreatedAt the unmined scan reports, as a store whose clock put a
+// child before its parent would.
+type createdAtStore struct {
+	utxo.Store
+
+	createdAt map[chainhash.Hash]int
+}
+
+func (s *createdAtStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	it, err := s.Store.GetUnminedTxIterator()
+	if err != nil {
+		return nil, err
+	}
+
+	return &createdAtIterator{UnminedTxIterator: it, createdAt: s.createdAt}, nil
+}
+
+type createdAtIterator struct {
+	utxo.UnminedTxIterator
+
+	createdAt map[chainhash.Hash]int
+}
+
+func (c *createdAtIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+	batch, err := c.UnminedTxIterator.Next(ctx)
+	for _, tx := range batch {
+		if at, ok := c.createdAt[tx.Node.Hash]; ok {
+			tx.CreatedAt = at
+		}
+	}
+
+	return batch, err
+}
+
+// C is created before its unmined parent P, so the createdAt sort puts C ahead of P and the
+// reload drops C for bad ordering. G spends C and must not survive it, whether or not
+// filtering of invalid parent chains is on.
+func TestLoadUnminedTransactions_GrandchildOfOrderingDropIsDropped(t *testing.T) {
+	for _, filtering := range []bool{true, false} {
+		t.Run(map[bool]string{true: "filtering on", false: "filtering off"}[filtering], func(t *testing.T) {
+			initPrometheusMetrics()
+
+			ctx := t.Context()
+			items := setupBlockAssemblyTest(t, func(s *settings.Settings) {
+				s.BlockAssembly.OnRestartValidateParentChain = true
+				s.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = filtering
+			})
+
+			bestHeader, bestMeta, err := items.blockchainClient.GetBestBlockHeader(ctx)
+			require.NoError(t, err)
+			items.blockAssembler.setBestBlockHeader(bestHeader, bestMeta.Height)
+			bestIDs, err := items.blockchainClient.GetBlockHeaderIDs(ctx, bestHeader.Hash(), uint64(bestMeta.Height)+1)
+			require.NoError(t, err)
+			require.NotEmpty(t, bestIDs)
+
+			mined := newTx(70)
+			_, _, err = items.utxoStore.SpendAndCreate(ctx, mined, 1,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: bestIDs[len(bestIDs)-1], BlockHeight: 0, SubtreeIdx: 1}), utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			spendOf := func(parent *bt.Tx, lockTime uint32) *bt.Tx {
+				tx := newTx(lockTime)
+				require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(parent.TxIDChainHash()))
+
+				return tx
+			}
+
+			p := spendOf(mined, 71)
+			c := spendOf(p, 72)
+			g := spendOf(c, 73)
+
+			for _, tx := range []*bt.Tx{p, c, g} {
+				_, _, err = items.utxoStore.SpendAndCreate(ctx, tx, 1, utxo.WithCreateOnly())
+				require.NoError(t, err)
+			}
+
+			items.blockAssembler.utxoStore = &createdAtStore{Store: items.utxoStore, createdAt: map[chainhash.Hash]int{
+				*c.TxIDChainHash(): 1, *p.TxIDChainHash(): 2, *g.TxIDChainHash(): 3,
+			}}
+
+			require.NoError(t, items.blockAssembler.loadUnminedTransactions(ctx, false))
+
+			txMap := items.blockAssembler.subtreeProcessor.GetCurrentTxMap()
+			require.True(t, txMap.Exists(*p.TxIDChainHash()), "P has a mined parent and is kept")
+			require.False(t, txMap.Exists(*c.TxIDChainHash()), "C sorts before its parent P and is dropped")
+			require.False(t, txMap.Exists(*g.TxIDChainHash()), "G spends the dropped C and must not survive it")
+		})
+	}
+}
