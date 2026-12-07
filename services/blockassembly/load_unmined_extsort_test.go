@@ -160,10 +160,9 @@ func TestLoadUnminedSorted_ParentsFirstOnTies(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{early.Hash, parent.Hash, child.Hash, grandchild.Hash}, loadedHashes(t, ba))
 }
 
-// TestLoadUnminedSorted_HeightsFollowTheParentsFirstReorder pins that each transaction keeps
-// its own validated height when an equal-CreatedAt run is put parents first: the parent here
-// was validated under other rules and goes, and its child goes with it. Under strict lane input
-// the two the era filter drops have no lane position and do not fail the reload.
+// Each tx keeps its own validated height when an equal-CreatedAt run goes parents first: the
+// parent, validated under other rules, goes and its child with it. Under strict lane input those
+// two have no lane position, and since the era filter drops them they do not fail the reload.
 func TestLoadUnminedSorted_HeightsFollowTheParentsFirstReorder(t *testing.T) {
 	initPrometheusMetrics()
 
