@@ -213,6 +213,16 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 		require.Equal(t, floors[i], f.Floor)
 	}
 
+	// The listing travels in parts too: at 100 bytes a part, the six anchors take three or more.
+	setLaneMapRowsPartBytes(t, 100)
+	require.GreaterOrEqual(t, len(splitParts(laneFloorAnchorsToProto(anchors), laneMapRowsPartBytes)), 3)
+
+	again, err := c.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Equal(t, anchors, again)
+
+	setLaneMapRowsPartBytes(t, 32<<10)
+
 	// Six rows of lane 1 in the block, each about 16 KB: all end above 0, so all come back in parts.
 	rows := spreadLaneRows(t, 1, 6)
 	require.NoError(t, tc.server.store.InsertLaneMapRows(ctx, id, rows))
