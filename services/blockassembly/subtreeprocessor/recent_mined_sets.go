@@ -81,7 +81,8 @@ func (r *recentMinedSets) storeLocked(sets []recentMinedSet) {
 // The retention is blockassembly_minedTxSetRetention plus the double-spend window. The block's
 // drain leaves a batch younger than the window queued, and the dequeue loop places it when the
 // window has passed, so the set must outlive the window or a tx the block mined goes back into
-// block assembly.
+// block assembly. A fast-path reorg's winners' set is also kept until the batches queued at the
+// reorg have been checked (protectQueuedReorgWinners), so a slow drain keeps it longer.
 func (stp *SubtreeProcessor) keepMinedSet(block *model.Block, txs *SortedHashSet) {
 	retention := stp.minedSetRetention()
 	if retention <= 0 || block == nil || txs == nil || txs.Length() == 0 {
