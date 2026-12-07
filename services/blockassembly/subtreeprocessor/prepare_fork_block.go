@@ -150,6 +150,14 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 	}
 
 	stp.preparedMu.Lock()
+
+	// a tip that moved while this hint waited for the slot makes it the older hint: a set prepared
+	// against the new tip stays
+	if now := stp.currentBlockHeader.Load(); now == nil || *now.Hash() != tipHash {
+		stp.preparedMu.Unlock()
+		return
+	}
+
 	stp.dropStaleForkLocked(tipHash)
 
 	var parent *forkPrepared

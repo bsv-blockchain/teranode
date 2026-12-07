@@ -410,6 +410,26 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	entries := waitForkDone(t, f.stp, 1)
 	require.NotSame(t, stale, entries[0], "the set prepared against the old tip is gone")
 	require.Equal(t, *f.block.Hash(), entries[0].tip)
+
+	// a hint that read the old tip and then waited for the slot is the older one: it does not drop a
+	// set prepared against the new tip
+	f.stp.currentBlockHeader.Store(f.tip)
+	f.stp.preparedMu.Lock()
+
+	hinted := make(chan struct{})
+	go func() {
+		defer close(hinted)
+		f.stp.PrepareBlock(f.block)
+	}()
+
+	time.Sleep(50 * time.Millisecond) // the hint has read the tip and waits for the slot
+	f.stp.currentBlockHeader.Store(f.block.Header)
+	f.stp.preparedMu.Unlock()
+	<-hinted
+
+	kept := forkEntries(f.stp)
+	require.Len(t, kept, 1)
+	require.Same(t, entries[0], kept[0], "the set prepared against the new tip stays")
 }
 
 // A set is built only if the live heap, two sets and the pending set's 48 bytes a transaction fit in
