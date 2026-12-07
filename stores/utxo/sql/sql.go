@@ -7536,6 +7536,13 @@ func createSqliteSchema(db *usql.DB) error {
 		return errors.NewStorageError("could not create px_transactions_preserve_until index - [%+v]", err)
 	}
 
+	// The pruner's DELETE and its check for candidates left select by delete_at_height; without
+	// this index each is a full scan of transactions. PostgreSQL has had it since the column.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not create ux_transactions_delete_at_height index - [%+v]", err)
+	}
+
 	// conflict_intents — conflict-resolution write-ahead log (#861). See the
 	// postgres schema for the rationale; SQLite mirror with BLOB columns.
 	if _, err := db.Exec(`

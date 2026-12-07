@@ -651,7 +651,8 @@ func TestReapExpiredConflicting(t *testing.T) {
 	})
 }
 
-func TestDeleteTombstonedStatementErrors(t *testing.T) {
+// Prune returns what the committed statements deleted, also when a later statement fails.
+func TestPruneStatementErrors(t *testing.T) {
 	reapNothing := func(context.Context, chainhash.Hash, uint32, uint32) (bool, error) {
 		return false, nil
 	}
@@ -662,7 +663,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("UPDATE transactions").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("DELETE FROM transactions").WillReturnError(sql.ErrConnDone)
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.ErrorIs(t, err, sql.ErrConnDone)
 		require.Equal(t, int64(0), deleted)
 	})
@@ -673,7 +674,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("UPDATE transactions").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("DELETE FROM transactions").WillReturnResult(sqlmock.NewErrorResult(sql.ErrConnDone))
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.ErrorIs(t, err, sql.ErrConnDone)
 		require.Equal(t, int64(0), deleted)
 	})
@@ -686,7 +687,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT t.hash").WillReturnError(sql.ErrConnDone)
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.ErrorIs(t, err, sql.ErrConnDone)
 		require.Equal(t, int64(3), deleted)
 	})
@@ -706,7 +707,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery("SELECT t.hash").WillReturnRows(sqlmock.NewRows([]string{"hash"}).AddRow(hash[:]))
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.NoError(t, err)
 		require.Equal(t, int64(4), deleted)
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -725,7 +726,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("DELETE FROM transactions").WithArgs(int64(100), int64(1000)).WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.NoError(t, err)
 		require.Equal(t, int64(2), deleted)
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -743,9 +744,24 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("DELETE FROM transactions").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.NoError(t, err)
 		require.Equal(t, int64(3), deleted)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	// Each chunk commits on its own, so a failed second chunk leaves the first one deleted.
+	t.Run("LaterChunkErrorKeepsTheCommittedCount", func(t *testing.T) {
+		service, mock, _ := newSqlmockService(t, false, reapNothing)
+		service.settings.Pruner.UTXOChunkSize = 2
+
+		mock.ExpectExec("UPDATE transactions").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DELETE FROM transactions").WillReturnResult(sqlmock.NewResult(0, 2))
+		mock.ExpectExec("DELETE FROM transactions").WillReturnError(sql.ErrConnDone)
+
+		deleted, err := service.Prune(context.Background(), 100, "test")
+		require.ErrorIs(t, err, sql.ErrConnDone)
+		require.Equal(t, int64(2), deleted)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -756,7 +772,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("DELETE FROM transactions").WillReturnResult(sqlmock.NewResult(0, 2))
 		mock.ExpectQuery("SELECT EXISTS").WillReturnError(sql.ErrConnDone)
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.ErrorIs(t, err, sql.ErrConnDone)
 		require.Equal(t, int64(2), deleted)
 	})
@@ -767,7 +783,7 @@ func TestDeleteTombstonedStatementErrors(t *testing.T) {
 		mock.ExpectExec("UPDATE transactions").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("DELETE FROM transactions").WillReturnResult(sqlmock.NewErrorResult(sql.ErrConnDone))
 
-		deleted, err := service.deleteTombstoned(context.Background(), 100)
+		deleted, err := service.Prune(context.Background(), 100, "test")
 		require.ErrorIs(t, err, sql.ErrConnDone)
 		require.Equal(t, int64(0), deleted)
 	})

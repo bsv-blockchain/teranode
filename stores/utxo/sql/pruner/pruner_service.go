@@ -94,7 +94,8 @@ func (s *Service) AddObserver(observer pruner.Observer) {
 }
 
 // Prune removes transactions marked for deletion at or before the specified height.
-// Returns the number of records processed and any error encountered.
+// Returns the number of records processed and any error encountered. Each chunk commits on its
+// own, so on an error the count is what the committed chunks deleted.
 // This method is synchronous and blocks until pruning completes or context is cancelled.
 func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr string) (int64, error) {
 	if blockHeight == 0 {
@@ -110,8 +111,9 @@ func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr st
 	// Execute the cleanup
 	deletedCount, err := s.deleteTombstoned(ctx, blockHeight)
 	if err != nil {
-		s.logger.Errorf("[pruner][%s:%d] phase 2: cleanup failed: %v", blockHashStr, blockHeight, err)
-		return 0, err
+		s.logger.Errorf("[pruner][%s:%d] phase 2: cleanup failed after deleting %s records: %v",
+			blockHashStr, blockHeight, util.FormatComma(deletedCount), err)
+		return deletedCount, err
 	}
 
 	// Calculate throughput
@@ -179,31 +181,16 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 	// Defensive child verification is conditional on the UTXODefensiveEnabled setting
 	// When disabled, parents are deleted without verifying children are stable
 	if !s.defensiveEnabled {
-		// Defensive mode disabled - delete all transactions past their expiration.
-		const candidates = `
-			SELECT id FROM transactions
-			WHERE delete_at_height IS NOT NULL
-			  AND delete_at_height <= $1
-			  AND (unmined_since IS NULL OR conflicting)
-		`
+		deleteQuery, remainingQuery := DeleteStatements(false, false)
 
-		return s.deleteInChunks(ctx, chunkSize, candidates, blockHeight)
+		return s.deleteInChunks(ctx, chunkSize, deleteQuery, remainingQuery, blockHeight)
 	}
 
-	// Defensive mode enabled - verify ALL spending children are stable before deletion
-	// This prevents orphaning any child transaction
-	conflictingClause := ""
-	if s.reapConflicting != nil {
-		conflictingClause = "AND NOT t.conflicting"
-	}
+	// Defensive mode enabled - verify ALL spending children are stable before deletion.
+	// This prevents orphaning any child transaction. Conflicting records are left to the reaper.
+	deleteQuery, remainingQuery := DeleteStatements(true, s.reapConflicting != nil)
 
-	candidates := `
-		SELECT t.id
-		FROM transactions t
-		WHERE ` + DefensiveDeleteFilter + `
-		  ` + conflictingClause
-
-	count, err := s.deleteInChunks(ctx, chunkSize, candidates, blockHeight, safetyWindow)
+	count, err := s.deleteInChunks(ctx, chunkSize, deleteQuery, remainingQuery, blockHeight, safetyWindow)
 	if err != nil {
 		return count, err
 	}
@@ -230,25 +217,48 @@ func deleteChunkSize(tSettings *settings.Settings) int {
 	return defaultDeleteChunkSize
 }
 
-// deleteInChunks deletes the transactions candidates selects, chunkSize per statement, until none
-// is left. candidates is a query for transaction ids that takes args as $1 onwards; its filter
-// must include the DAH conditions below. Each statement commits on its own, so a large backlog is
-// never one unbounded statement holding every row lock and every cascaded delete until it
-// commits. The count is what the statements deleted before any error.
+// DeleteFilter selects the records the pruner may delete when defensive mode is off. It takes the
+// block height as $1 and expects the transactions table aliased as t.
+const DeleteFilter = `t.delete_at_height IS NOT NULL
+				  AND t.delete_at_height <= $1
+				  AND (t.unmined_since IS NULL OR t.conflicting)`
+
+// DeleteStatements returns the pruner's chunk DELETE and its check for candidates left, with
+// defensive mode on or off. Both take the block height as $1 and, in defensive mode, the safety
+// window as $2; the DELETE takes the chunk size after them. excludeConflicting leaves conflicting
+// records out of both, for the reaper.
 //
 // The DELETE repeats the DAH conditions outside the chunk, so a selected row whose DAH is cleared
 // while the statement waits for its lock is rechecked against its latest version and kept. That
-// makes a short chunk no proof that the backlog is done, so a short chunk is followed by a fresh
-// check for candidates.
-func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, candidates string, args ...interface{}) (int64, error) {
-	deleteQuery := fmt.Sprintf(`
+// makes a short chunk no proof that the backlog is done; the check runs the same candidate filter.
+func DeleteStatements(defensive, excludeConflicting bool) (deleteQuery, remainingQuery string) {
+	filter, nArgs := DeleteFilter, 1
+	if defensive {
+		filter, nArgs = DefensiveDeleteFilter, 2
+	}
+
+	candidates := `SELECT t.id FROM transactions t WHERE ` + filter
+	if excludeConflicting {
+		candidates += ` AND NOT t.conflicting`
+	}
+
+	deleteQuery = fmt.Sprintf(`
 		DELETE FROM transactions
 		WHERE id IN (%s LIMIT $%d)
 		  AND delete_at_height IS NOT NULL
 		  AND delete_at_height <= $1
 		  AND (unmined_since IS NULL OR conflicting)
-	`, candidates, len(args)+1)
-	remainingQuery := `SELECT EXISTS (` + candidates + `)`
+	`, candidates, nArgs+1)
+
+	return deleteQuery, `SELECT EXISTS (` + candidates + `)`
+}
+
+// deleteInChunks runs deleteQuery, chunkSize rows per statement, until a short chunk is followed
+// by a remainingQuery that finds no candidate left. Both statements come from DeleteStatements
+// and take args as $1 onwards. Each statement commits on its own, so a large backlog is never one
+// unbounded statement holding every row lock and every cascaded delete until it commits. The
+// count is what the statements deleted before any error.
+func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, deleteQuery, remainingQuery string, args ...interface{}) (int64, error) {
 	deleteArgs := append(append(make([]interface{}, 0, len(args)+1), args...), chunkSize)
 
 	var total int64

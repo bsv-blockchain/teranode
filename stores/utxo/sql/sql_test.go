@@ -50,6 +50,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	sqlpruner "github.com/bsv-blockchain/teranode/stores/utxo/sql/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	utxo2 "github.com/bsv-blockchain/teranode/test/longtest/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -496,19 +498,27 @@ func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
 
 // A database created before outputs.unspendable and the preserve_until index gets both at the next
 // open, and opening it again changes nothing. A row written before the column existed reads NULL.
-func TestUnspendableColumnAndPreserveUntilIndexAreAddedToAnOldDatabase(t *testing.T) {
+func TestUnspendableColumnAndIndexesAreAddedToAnOldDatabase(t *testing.T) {
 	forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
-		hasIndex := func() bool {
-			var n int
+		indexes := []string{"px_transactions_preserve_until", "ux_transactions_delete_at_height"}
 
-			q := `SELECT count(*) FROM pg_indexes WHERE indexname = 'px_transactions_preserve_until'`
-			if store.engine != "postgres" {
-				q = `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'px_transactions_preserve_until'`
+		hasIndexes := func() bool {
+			for _, name := range indexes {
+				var n int
+
+				q := `SELECT count(*) FROM pg_indexes WHERE indexname = $1`
+				if store.engine != "postgres" {
+					q = `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = $1`
+				}
+
+				require.NoError(t, store.db.QueryRowContext(ctx, q, name).Scan(&n))
+
+				if n != 1 {
+					return false
+				}
 			}
 
-			require.NoError(t, store.db.QueryRowContext(ctx, q).Scan(&n))
-
-			return n == 1
+			return true
 		}
 
 		migrate := func() {
@@ -519,20 +529,23 @@ func TestUnspendableColumnAndPreserveUntilIndexAreAddedToAnOldDatabase(t *testin
 			}
 		}
 
-		require.True(t, hasIndex(), "a new database has the preserve_until index")
+		require.True(t, hasIndexes(), "a new database has the preserve_until and delete_at_height indexes")
 
 		old := newTwoOutputParent(t, 7)
 		old.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
 		_, err := store.Create(ctx, old, 1000)
 		require.NoError(t, err)
 
-		_, err = store.db.ExecContext(ctx, `DROP INDEX px_transactions_preserve_until`)
-		require.NoError(t, err)
+		for _, name := range indexes {
+			_, err = store.db.ExecContext(ctx, `DROP INDEX `+name)
+			require.NoError(t, err)
+		}
+
 		_, err = store.db.ExecContext(ctx, `ALTER TABLE outputs DROP COLUMN unspendable`)
 		require.NoError(t, err)
 
 		migrate()
-		require.True(t, hasIndex())
+		require.True(t, hasIndexes())
 		require.Equal(t, []sql.NullBool{{}, {}, {}}, outputsUnspendable(t, ctx, store, old.TxIDChainHash()), "rows written before the column read NULL")
 
 		migrate()
@@ -543,6 +556,64 @@ func TestUnspendableColumnAndPreserveUntilIndexAreAddedToAnOldDatabase(t *testin
 		require.NoError(t, err)
 		require.Equal(t, []sql.NullBool{{}, {}, {Bool: true, Valid: true}}, outputsUnspendable(t, ctx, store, fresh.TxIDChainHash()))
 	})
+}
+
+// The pruner runs its DELETE and its check for candidates left every cycle. On SQLite both must
+// find candidates through the delete_at_height index, not by scanning every transaction.
+func TestSQLitePrunerStatementsUseTheDeleteAtHeightIndex(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store, _ := setup(ctx, t)
+
+	usesIndex := regexp.MustCompile(`USING (COVERING )?INDEX ux_transactions_delete_at_height\b`)
+	scansTransactions := regexp.MustCompile(`^SCAN (transactions|t)\b`)
+
+	for _, mode := range []struct {
+		name                          string
+		defensive, excludeConflicting bool
+		args                          []interface{}
+	}{
+		{"default", false, false, []interface{}{100}},
+		{"defensive", true, false, []interface{}{100, 10}},
+		{"defensive with the reaper", true, true, []interface{}{100, 10}},
+	} {
+		deleteQuery, remainingQuery := sqlpruner.DeleteStatements(mode.defensive, mode.excludeConflicting)
+
+		for _, stmt := range []struct {
+			name  string
+			query string
+			args  []interface{}
+		}{
+			{"delete", deleteQuery, append(append([]interface{}{}, mode.args...), 2)},
+			{"candidates left", remainingQuery, mode.args},
+		} {
+			t.Run(mode.name+"/"+stmt.name, func(t *testing.T) {
+				rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+stmt.query, stmt.args...)
+				require.NoError(t, err)
+
+				defer rows.Close()
+
+				var plan []string
+
+				for rows.Next() {
+					var id, parent, notUsed int
+					var detail string
+					require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+					plan = append(plan, detail)
+				}
+
+				require.NoError(t, rows.Err())
+
+				joined := strings.Join(plan, "\n")
+				require.Regexp(t, usesIndex, joined)
+
+				for _, line := range plan {
+					require.NotRegexp(t, scansTransactions, line, joined)
+				}
+			})
+		}
+	}
 }
 
 func outputsUnspendable(t *testing.T, ctx context.Context, store *Store, hash *chainhash.Hash) []sql.NullBool {
