@@ -293,8 +293,9 @@ func (m *ExpiringMap[K, V]) evictUntilLocked(target int64) bool {
 }
 
 // recordOrderLocked appends key to order under a weight bound, and drops the
-// stale and visited elements once they outnumber the live entries, so order
-// stays within about twice the map. The caller must hold m.mu for writing.
+// stale and visited elements once they outnumber the live entries. Deletes and
+// expiry leave their elements behind until the next insertion, which brings
+// order back within about twice the map. The caller must hold m.mu for writing.
 func (m *ExpiringMap[K, V]) recordOrderLocked(key K, seq uint64) {
 	if m.maxWeight <= 0 {
 		return

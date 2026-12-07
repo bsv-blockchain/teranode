@@ -1,6 +1,7 @@
 package expiringmap
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -466,9 +467,9 @@ func TestExpiringMap_Expiry(t *testing.T) {
 	require.True(t, stored, "precondition: the expired entry is still stored, so the expiry check is what answered")
 }
 
-// TestExpiringMap_WithMaxWeight pins the byte-style bound: the summed weight never passes the cap,
-// the oldest entries go first, an entry heavier than the cap is not kept, and every way out of the
-// map gives its weight back.
+// TestExpiringMap_WithMaxWeight pins the byte-style bound: an insertion never takes the summed weight
+// past the cap, the oldest entries go first, an entry heavier than the cap is not kept, and every
+// way out of the map gives its weight back. A vetoed eviction can leave a later cap exceeded.
 func TestExpiringMap_WithMaxWeight(t *testing.T) {
 	weigh := func(v int) int64 { return int64(v) }
 
@@ -543,6 +544,17 @@ func TestExpiringMap_WithMaxWeight(t *testing.T) {
 		}
 
 		require.LessOrEqual(t, len(m.order), 2*m.Len()+65)
+
+		for i := 0; i < 10000; i++ {
+			m.Set(fmt.Sprint(i), 1)
+		}
+
+		for i := 0; i < 10000; i++ {
+			m.Delete(fmt.Sprint(i))
+		}
+
+		m.Set("next", 1)
+		require.LessOrEqual(t, len(m.order), 2*m.Len()+65, "the next insertion drops what deletes left behind")
 	})
 
 	t.Run("replacing a key counts its weight once", func(t *testing.T) {
