@@ -355,7 +355,7 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 
 	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: unconfirmed, blockHash: repairMainBlock}}, repairOpts, &out)
 	require.ErrorContains(t, err, "1 in a block not confirmed on the main chain")
-	require.Contains(t, out.String(), "so the marks are taken back")
+	require.Contains(t, out.String(), "so the command tries to take the marks back")
 
 	data, err = store.Get(ctx, &unconfirmed)
 	require.NoError(t, err)

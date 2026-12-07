@@ -54,20 +54,22 @@ this node's main chain with at least --min-depth blocks on top of it, then reads
 and marks mined only a record that still has the unmined mark and no block id, through the store's
 own mined write (SetMinedMulti, on the longest chain). Every other record is reported and left
 alone. The check and the write are not one atomic step. The depth rule keeps a reorg out of the
-gap, and a block found off the main chain after its write is reported and its block id taken back
-off the records. A store can refuse a write for a block it judges too old; that line fails. The subtree index is
-written as 0, as the seeder does, because the block's subtree files are usually gone by the time
+gap. If a block is not confirmed on the main chain after its write, the command tries to take its
+block id back off the records and names each record whose undo the store refused. A store can
+refuse a write for a block it judges too old; that line fails. The subtree index is written as 0, as the seeder does, because the block's subtree files are usually gone by the time
 this is needed.
 
 --remove-from-block-assembly, with --apply, then asks the running block assembly to drop each
-transaction of the file that is now mined in a main-chain block and that block assembly holds
+transaction of the file that is now mined in a main-chain block at least --min-depth below the
+tip and that block assembly holds
 (RemoveTx), at most --remove-rate a second, and waits up to 30 seconds for block assembly to stop
 holding them. A
 marked record is no longer read by block assembly's reload, but stays in the memory of the one
 already running.
 
 The command runs beside a running node. --apply exits 1 when a line's record was missing or could
-not be read or written, when a block was refused or left the main chain, or when a removal failed.`
+not be read or written, when a block was refused or not confirmed on the main chain after its
+write, or when a removal failed.`
 
 // repairUnminedBatch is the most transactions one SetMinedMulti call marks.
 const repairUnminedBatch = 500
@@ -727,7 +729,7 @@ func confirmBlockStillOnMain(ctx context.Context, chain repairUnminedChain, stor
 	}
 
 	if err != nil {
-		_, _ = fmt.Fprintf(out, "ERROR     block %s: main-chain check after marking %d transaction(s) failed, so the marks are taken back: %v\n", blockHash, len(attempted), err)
+		_, _ = fmt.Fprintf(out, "ERROR     block %s: main-chain check after marking %d transaction(s) failed, so the command tries to take the marks back: %v\n", blockHash, len(attempted), err)
 	}
 
 	result.Reorged += len(attempted)
