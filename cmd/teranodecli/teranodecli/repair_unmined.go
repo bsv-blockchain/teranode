@@ -148,7 +148,8 @@ type repairUnminedResult struct {
 	NotFound     int // the store has no record
 	BlockRefused int // the block is unknown or not on the main chain
 	Failed       int // a read or write failed
-	Reorged      int // marked in a block that left the main chain before the command finished with it
+	Reorged      int // marked in a block not confirmed on the main chain after the write, then taken back
+	UndoFailed   int // of those, records whose block id could not be taken back
 	Held         int // marked or already mined, and held by block assembly
 	Removed      int // dropped from block assembly
 	RemoveFailed int
@@ -620,8 +621,8 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed, %d in a block that left the main chain; %d held by block assembly, %d removed, %d removals failed\n",
-		len(lines), result.Marked, markVerb(opts.checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Reorged, result.Held, result.Removed, result.RemoveFailed)
+	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed, %d in a block that left the main chain (%d not taken back); %d held by block assembly, %d removed, %d removals failed\n",
+		len(lines), result.Marked, markVerb(opts.checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Reorged, result.UndoFailed, result.Held, result.Removed, result.RemoveFailed)
 
 	if result.Failed > 0 || result.NotFound > 0 || result.BlockRefused > 0 || result.Reorged > 0 || result.RemoveFailed > 0 {
 		return errors.NewProcessingError("%d line(s) failed, %d not found, %d in a refused block, %d in a block that left the main chain, %d removal(s) failed",
@@ -707,20 +708,18 @@ func markBlock(ctx context.Context, store utxostore.Store, blockHash chainhash.H
 	return marked, toMark
 }
 
-// confirmBlockStillOnMain checks the block again after its write. If it has left the main chain, it
-// takes the block id back off every record it attempted, which restores the unmined mark of a record
-// left with no block, and reports false. A failed check is reported and also returns false.
+// confirmBlockStillOnMain checks the block again after its write. Unless the check confirms the block is
+// still on the main chain, it takes the block id back off every record it attempted, which restores the
+// unmined mark of a record left with no block and returns the record to the state the command found,
+// and returns false. The undo runs even after the command is cancelled.
 func confirmBlockStillOnMain(ctx context.Context, chain repairUnminedChain, store utxostore.Store, blockHash chainhash.Hash, info utxostore.MinedBlockInfo, attempted []*chainhash.Hash, result *repairUnminedResult, out io.Writer) bool {
 	onMain, err := onMainChain(ctx, chain, info.BlockID)
-	if err != nil {
-		result.Failed += len(attempted)
-		_, _ = fmt.Fprintf(out, "ERROR     block %s: main-chain check after marking %d transaction(s) failed: %v\n", blockHash, len(attempted), err)
-
-		return false
+	if err == nil && onMain {
+		return true
 	}
 
-	if onMain {
-		return true
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "ERROR     block %s: main-chain check after marking %d transaction(s) failed, so the marks are taken back: %v\n", blockHash, len(attempted), err)
 	}
 
 	result.Reorged += len(attempted)
@@ -729,20 +728,31 @@ func confirmBlockStillOnMain(ctx context.Context, chain repairUnminedChain, stor
 	undo.OnLongestChain = false
 	undo.UnsetMined = true
 
+	undone := 0
+	undoCtx := context.WithoutCancel(ctx)
+
 	for start := 0; start < len(attempted); start += repairUnminedBatch {
 		chunk := attempted[start:min(start+repairUnminedBatch, len(attempted))]
 
-		callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
-		_, err = store.SetMinedMulti(callCtx, chunk, undo)
+		callCtx, cancel := context.WithTimeout(undoCtx, repairUnminedTimeout)
+		_, undoErr := store.SetMinedMulti(callCtx, chunk, undo)
 
 		cancel()
 
-		if err != nil {
-			_, _ = fmt.Fprintf(out, "ERROR     block %s: taking the block id back off %d transaction(s) failed: %v\n", blockHash, len(chunk), err)
+		if undoErr != nil {
+			result.UndoFailed += len(chunk)
+
+			for _, hash := range chunk {
+				_, _ = fmt.Fprintf(out, "ERROR     %s: taking block %s's id back off failed, check this record: %v\n", hash, blockHash, undoErr)
+			}
+
+			continue
 		}
+
+		undone += len(chunk)
 	}
 
-	_, _ = fmt.Fprintf(out, "REORGED   block %s left the main chain while %d transaction(s) were marked in it; the block id was taken back off them\n", blockHash, len(attempted))
+	_, _ = fmt.Fprintf(out, "REORGED   block %s not confirmed on the main chain after %d transaction(s) were marked in it; the block id was taken back off %d of them\n", blockHash, len(attempted), undone)
 
 	return false
 }
