@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1790,6 +1791,30 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
 	})
 
+	// A create that timed out may or may not have written its record; a retry with another proposal
+	// converges on the first attempt's position either way.
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a retry after a timed-out create, committed %v", committed), func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, map[bool]uint32{false: 304, true: 306}[committed], batch)
+
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store, commit: committed}, child, 101,
+				utxo.WithProposedLanePosition(pod3))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, utxo.WithProposedLanePosition(pod9))
+			if committed {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			} else {
+				require.NoError(t, err)
+			}
+
+			md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, pod3, md.LanePosition)
+			require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+		})
+	}
+
 	t.Run("one waits before its rewrite while a third validation repairs", func(t *testing.T) {
 		p1, p2, child := laneRaceParents(t, ctx, store, 302, batch)
 
@@ -1939,6 +1964,22 @@ func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
 
 	_, ok = recordBin(t, client, store, unconfirmed, 0, fields.ParentLanePositions)
 	require.False(t, ok, "the copy naming a position the parent never held is removed")
+}
+
+// timedOutCreateStore answers every create with a deadline error, after writing it when commit is set.
+type timedOutCreateStore struct {
+	*teranodeaerospike.Store
+	commit bool
+}
+
+func (s *timedOutCreateStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
+	if s.commit {
+		if _, err := s.Store.Create(ctx, tx, blockHeight, opts...); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, context.DeadlineExceeded
 }
 
 // failingSpendStore fails the grouped spend of one transaction without sending it, as a timeout would.
