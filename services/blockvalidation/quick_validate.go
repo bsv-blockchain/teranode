@@ -3071,7 +3071,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// spends of one parent record together. A transaction that fails there goes through the
 	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.detachedStoreCallBound(), multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3115,23 +3115,45 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	})
 }
 
-// spendGroupedFirst spends every item's transaction in one SpendMulti and returns the items whose
-// transaction it failed. The call is detached from ctx, as each per-transaction call is, and
-// SpendMulti bounds its own waits.
-func spendGroupedFirst(ctx context.Context, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
-	txs := make([]*bt.Tx, len(items))
-	for i, item := range items {
-		txs[i] = item.tx
-	}
+// groupedSpendChunkSpends is the spend count at which spendGroupedFirst closes a call, the same as
+// an Aerospike SpendMulti part. Whole transactions may carry a call over it.
+var groupedSpendChunkSpends = 1 << 18
 
-	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
-
+// spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
+// groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
+// Each call is detached from ctx and bounded by bound, as each per-transaction call is. A later
+// call does not start once ctx is done, as a per-transaction call does not.
+func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
 	failed := items[:0:0]
 
-	for i, result := range results {
-		if result.Err != nil {
-			failed = append(failed, items[i])
+	for start := 0; start < len(items); {
+		if ctx.Err() != nil {
+			return append(failed, items[start:]...)
 		}
+
+		end, count := start, 0
+		for end < len(items) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(items[end].tx.Inputs)
+			end++
+		}
+
+		txs := make([]*bt.Tx, end-start)
+		for i, item := range items[start:end] {
+			txs[i] = item.tx
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+		cancel()
+
+		for i, result := range results {
+			if result.Err != nil {
+				failed = append(failed, items[start+i])
+			}
+		}
+
+		start = end
 	}
 
 	return failed
