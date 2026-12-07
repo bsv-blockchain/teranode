@@ -160,7 +160,11 @@ func (s *HTTPBlobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	opts := options.QueryToFileOptions(r.URL.Query())
+	opts, err := options.QueryToFileOptions(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -607,10 +611,11 @@ func (s *HTTPBlobServer) handleSet(w http.ResponseWriter, r *http.Request, opts 
 // as a query parameter in the request URL.
 //
 // The function follows these steps:
-// 1. Extract the blob key and file type from the request path
-// 2. Parse the DAH value from the 'dah' query parameter
-// 3. Update the DAH value in the underlying store
-// 4. Return appropriate HTTP status codes based on the result
+//  1. Extract the blob key and file type from the request path
+//  2. Parse the DAH value from the 'dah' query parameter, or from 'extendDah', which wins over 'dah'
+//     and makes the update extend-only: it moves a scheduled deletion later and never schedules one
+//  3. Update the DAH value in the underlying store
+//  4. Return appropriate HTTP status codes based on the result
 //
 // The function handles errors by returning appropriate HTTP status codes:
 // - 204 No Content for successful DAH updates
@@ -630,6 +635,12 @@ func (s *HTTPBlobServer) handleSetDAH(w http.ResponseWriter, r *http.Request, op
 	}
 
 	dahStr := r.URL.Query().Get("dah")
+
+	// Present at all, even empty, it is the height: an empty one is refused below, never read as dah.
+	if r.URL.Query().Has(options.ExtendDAHQueryParam) {
+		dahStr = r.URL.Query().Get(options.ExtendDAHQueryParam)
+		opts = append(opts, options.WithExtendOnly())
+	}
 
 	dah, err := strconv.ParseUint(dahStr, 10, 32)
 	if err != nil {

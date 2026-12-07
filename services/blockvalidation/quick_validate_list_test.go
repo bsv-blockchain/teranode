@@ -18,6 +18,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -40,6 +41,7 @@ type recordedApply struct {
 	txID       chainhash.Hash
 	createOnly bool
 	spendOnly  bool
+	proven     bool
 	caller     utxo.Caller
 	err        error
 }
@@ -70,6 +72,7 @@ type recordedList struct {
 	txids           []chainhash.Hash
 	subtreeIdxs     []int
 	belowCheckpoint bool
+	proven          bool
 	caller          utxo.Caller
 	results         []utxo.SpendAndCreateMultiResult
 	err             error
@@ -79,7 +82,7 @@ func (a *applyRecorder) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, b
 	opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
 	options := parseCreateOptions(opts)
 
-	rec := recordedList{subtreeIdxs: options.SubtreeIdxs, belowCheckpoint: options.BelowCheckpoint, caller: options.Caller}
+	rec := recordedList{subtreeIdxs: options.SubtreeIdxs, belowCheckpoint: options.BelowCheckpoint, proven: options.CheckpointProven, caller: options.Caller}
 	for _, tx := range txs {
 		rec.txids = append(rec.txids, *tx.TxIDChainHash())
 	}
@@ -157,6 +160,7 @@ func (a *applyRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeig
 		txID:       *tx.TxIDChainHash(),
 		createOnly: options.CreateOnly,
 		spendOnly:  options.SpendOnly,
+		proven:     options.CheckpointProven,
 		caller:     options.Caller,
 		err:        err,
 	})
@@ -236,6 +240,27 @@ func newListHarness(t *testing.T, dbName string, outpointOnly bool) (*BlockValid
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 
 	logger := ulogger.TestLogger{}
+	tSettings := quickTestSettings(t, outpointOnly)
+
+	storeURL, err := url.Parse("sqlitememory:///" + dbName)
+	require.NoError(t, err)
+
+	realStore, err := sql.New(ctx, logger, tSettings, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = realStore.Close(context.Background()) })
+
+	recorder := &applyRecorder{Store: realStore}
+
+	bv := newQuickTestBlockValidation(t, tSettings, recorder)
+
+	return bv, recorder, cancel
+}
+
+// quickTestSettings are the test settings, with outpointOnly in the below-checkpoint mode: the
+// operator flag on and a checkpoint at 1000, above the fixture blocks.
+func quickTestSettings(t *testing.T, outpointOnly bool) *settings.Settings {
+	t.Helper()
+
 	tSettings := testutil.CreateBaseTestSettings(t)
 
 	if outpointOnly {
@@ -243,32 +268,33 @@ func newListHarness(t *testing.T, dbName string, outpointOnly bool) (*BlockValid
 		tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000}}
 	}
 
-	storeURL, err := url.Parse("sqlitememory:///" + dbName)
-	require.NoError(t, err)
+	return tSettings
+}
 
-	realStore, err := sql.New(ctx, logger, tSettings, storeURL)
-	require.NoError(t, err)
-
-	recorder := &applyRecorder{Store: realStore}
+// newQuickTestBlockValidation is the BlockValidation the quick-validation tests apply batches with,
+// over store; its caches stop when the test ends.
+func newQuickTestBlockValidation(t *testing.T, tSettings *settings.Settings, store utxo.Store) *BlockValidation {
+	t.Helper()
 
 	bv := &BlockValidation{
-		logger:                        logger,
+		logger:                        ulogger.TestLogger{},
 		settings:                      tSettings,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](120 * time.Minute),
-		utxoStore:                     recorder,
+		utxoStore:                     store,
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
 		spendRetryBackoff:             time.Millisecond,
+		setMinedChan:                  make(chan *chainhash.Hash, 16),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 	}
 
-	cleanup := func() {
+	t.Cleanup(func() {
 		bv.blockExistsCache.Stop()
 		bv.lastValidatedBlocks.Stop()
-		cancel()
-	}
+	})
 
-	return bv, recorder, cleanup
+	return bv
 }
 
 // listBatchForErr is listBatchFor without the require dependency. outpointOnly is the
@@ -476,6 +502,7 @@ func TestBatchList_DeepChainIsBelowCheckpoint(t *testing.T) {
 		for _, l := range lists {
 			require.Equal(t, lists[0].txids, l.txids, "a repeat sends the same list")
 			require.True(t, l.belowCheckpoint, "quick validation marks its list below-checkpoint")
+			require.True(t, l.proven, "quick validation passes its checkpoint proof")
 		}
 
 		requireSpentBy(t, recorder.Store, root, 0, txs[0])
@@ -864,6 +891,8 @@ type flakyTxStore struct {
 	failTimes atomic.Int32
 }
 
+func (s *flakyTxStore) Unwrap() utxo.Store { return s.Store }
+
 func (s *flakyTxStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32,
 	opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
 	return utxo.DefaultSpendAndCreateMulti(ctx, s, utxo.UniformSpendAndCreateMultiWidths(4), txs, blockHeight, opts...)
@@ -1071,7 +1100,8 @@ func TestBatchList_RetryKeepsAFailedChildsParent(t *testing.T) {
 }
 
 // TestBatchList_OneAtATimeNamesBlockValidation: a list the store refuses is applied one transaction
-// at a time, and each of those creates names block validation as its caller, as the list did.
+// at a time, and each of those creates names block validation as its caller and passes the
+// checkpoint proof, as the list did.
 func TestBatchList_OneAtATimeNamesBlockValidation(t *testing.T) {
 	bv, recorder, cleanup := newListHarness(t, "netted_one_at_a_time_caller", false)
 	defer cleanup()
@@ -1093,5 +1123,6 @@ func TestBatchList_OneAtATimeNamesBlockValidation(t *testing.T) {
 
 	for i, c := range calls {
 		require.Equal(t, utxo.CallerBlockValidation, c.caller, "call %d", i)
+		require.True(t, c.proven, "call %d passes the checkpoint proof", i)
 	}
 }

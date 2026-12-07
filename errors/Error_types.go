@@ -49,6 +49,7 @@ var (
 	ErrUtxoInvalidSize            = New(ERR_UTXO_INVALID_SIZE, "utxo invalid size")
 	ErrUtxoUnspent                = New(ERR_UTXO_UNSPENT, "utxo is unspent")
 	ErrUtxoWalkLimitExceeded      = New(ERR_UTXO_WALK_LIMIT_EXCEEDED, "utxo walk limit exceeded")
+	ErrUtxoSpendingTxPruned       = New(ERR_UTXO_SPENDING_TX_PRUNED, "spending transaction was pruned")
 	ErrUtxoError                  = New(ERR_UTXO_ERROR, "utxo error")
 	ErrStateError                 = New(ERR_STATE_ERROR, "error in state")
 	ErrStateInitialization        = New(ERR_STATE_INITIALIZATION, "error initializing state")
@@ -300,6 +301,19 @@ func NewBlockIDOrderError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOCK_ID_ORDER, message, params...)
 }
 
+// ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block stored without an id
+// with, while an id reservation for its hash is visible, the block is not stored, and its height is
+// at or below the highest checkpoint. Declared on its own so the aligned block above is left as it is.
+var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "the block's id is reserved and the block is not stored")
+
+// NewBlockQuickValidationUnfinishedError creates a new error for a block stored without an id
+// while an id reservation for its hash is visible and the block is not stored. Quick validation
+// takes one before it writes the block's records, and the AssignBlockID RPC can take one for any
+// hash. Callers match it with Is(err, ErrBlockQuickValidationUnfinished).
+func NewBlockQuickValidationUnfinishedError(message string, params ...interface{}) *Error {
+	return New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, message, params...)
+}
+
 // IsBlockBodyMismatch reports whether err carries ERR_BLOCK_BODY_MISMATCH anywhere
 // in its chain: a block body that was read to its declared end and cannot be the
 // block its header names (wrong merkle root, duplicate transaction, no coinbase).
@@ -531,6 +545,25 @@ func NewUtxoUnspentError(message string, params ...interface{}) *Error {
 // matched by ErrTxInvalid/ErrTxNotFound classification.
 func NewUtxoWalkLimitExceededError(message string, params ...interface{}) *Error {
 	return New(ERR_UTXO_WALK_LIMIT_EXCEEDED, message, params...)
+}
+
+// NewUtxoSpendingTxPrunedError creates a new error indicating that the
+// transaction attempting to spend an output is one the pruner has already
+// removed. It has two producers. In both stores, the output still names the
+// transaction as its spender, the spend was recorded long enough ago to be
+// history (utxo.IsHistoricalSpend), and the transaction has no record. In the
+// Aerospike store it is also the answer to a deletedChildren marker the pruner
+// wrote before spend heights were recorded (Lua INVALID_SPEND), which checks
+// neither the height nor whether the transaction's record exists. Without this answer the spend would succeed as an
+// idempotent re-spend and let the caller recreate the pruned transaction.
+//
+// It carries its own code rather than ERR_UTXO_ERROR because callers have to
+// tell it apart from the generic utxo error: it is one of the rejections that
+// must roll back the sibling spends of the same transaction (see
+// utxo.IsSpendRollbackError / utxo.NeedsSpendRollback in
+// stores/utxo/rollback_set.go).
+func NewUtxoSpendingTxPrunedError(message string, params ...interface{}) *Error {
+	return New(ERR_UTXO_SPENDING_TX_PRUNED, message, params...)
 }
 
 // NewUtxoError creates a new generic utxo error.

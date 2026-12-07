@@ -83,6 +83,12 @@ func (l *LanePositions) Take(ctx context.Context, o *CreateOptions) (uint64, err
 	return position, nil
 }
 
+// LanePositionsOn reports whether the store has a lane position source, which it has only at
+// utxostore_laneMigration shadow.
+func (l *LanePositions) LanePositionsOn() bool {
+	return l.source != nil
+}
+
 // TakeLanePosition implements LanePositionTaker.
 func (l *LanePositions) TakeLanePosition(ctx context.Context, o *CreateOptions) (uint64, error) {
 	return l.Take(ctx, o)

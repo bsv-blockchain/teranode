@@ -2,6 +2,8 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +27,8 @@ import (
 // carries a deleteAtHeight when the spend makes it fully spent. Lua's setDeleteAtHeight raises
 // but never lowers an existing DAH, and clears a stale DAH when the record is not eligible.
 func TestSpendDAHParity(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -61,16 +65,15 @@ func TestSpendDAHParity(t *testing.T) {
 			tSettings.Aerospike.EnableSpendFilterExpressions = useExpressions
 			tSettings.UtxoStore.UtxoBatchSize = 1 // required for the expression spend path
 
-			retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+			retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 			require.Greater(t, retention, 0)
 
 			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
-			cleanDB(t, client)
 
 			for i, c := range cases {
 				t.Run(c.name, func(t *testing.T) {
-					parent := bt.NewTx()
+					parent := uniqueTx(bt.NewTx())
 					require.NoError(t, parent.From(
 						"1111111111111111111111111111111111111111111111111111111111111111", uint32(i), //nolint:gosec
 						"76a914000000000000000000000000000000000000000088ac", 100000))
@@ -120,6 +123,10 @@ func TestSpendDAHParity(t *testing.T) {
 // an eligible record keeps a higher existing DAH (never lowered), an ineligible one has a stale
 // DAH cleared.
 func TestExpiredPreservationDAHParity(t *testing.T) {
+	t.Parallel()
+
+	fx := newTxFixtures(t)
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -128,19 +135,20 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)
 
-	txKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash().CloneBytes())
+	txKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), fx.tx.TxIDChainHash().CloneBytes())
 	require.NoError(t, err)
 
 	run := func(t *testing.T, eligible bool, dah *int, want *int) {
 		cleanDB(t, client)
 
-		_, err := store.Create(ctx, tx, 0)
+		_, err := store.Create(ctx, fx.tx, 0)
 		require.NoError(t, err)
 
 		wp := util.GetAerospikeWritePolicy(tSettings, 0)
@@ -188,6 +196,8 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 // TestExpiredPreservationChildDAH covers the pagination-record follow-up of the expiry path for
 // an external master: a stamped master stamps its child, a cleared master clears its child.
 func TestExpiredPreservationChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -196,9 +206,10 @@ func TestExpiredPreservationChildDAH(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)
@@ -264,6 +275,8 @@ func TestExpiredPreservationChildDAH(t *testing.T) {
 // expressions) for an external master: a master that gets a DAH sets its child, a master whose
 // stale DAH is cleared clears its child.
 func TestSpendChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -280,15 +293,14 @@ func TestSpendChildDAH(t *testing.T) {
 			tSettings.Aerospike.EnableSpendFilterExpressions = useExpressions
 			tSettings.UtxoStore.UtxoBatchSize = 1 // master holds output 0, child record holds output 1
 
-			retention := int(tSettings.GetUtxoStoreBlockHeightRetention())
+			retention := int(tSettings.GetUtxoStoreSpentDeleteRetention())
 
 			client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
 			defer cleanup()
 
 			run := func(t *testing.T, idx int, mined bool, dah *int, wantMaster, wantChild *int) {
-				cleanDB(t, client)
 
-				parent := bt.NewTx()
+				parent := uniqueTx(bt.NewTx())
 				require.NoError(t, parent.From(
 					"1111111111111111111111111111111111111111111111111111111111111111", uint32(idx), //nolint:gosec
 					"76a914000000000000000000000000000000000000000088ac", 100000))
@@ -367,9 +379,11 @@ func newExpiredFailureHarness(t *testing.T) *expiredFailureHarness {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	// Its run calls ProcessExpiredPreservations, which sweeps the whole set.
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	t.Cleanup(cleanup)
 
 	return &expiredFailureHarness{client: client, store: store, ctx: ctx}
@@ -488,6 +502,8 @@ func (h *expiredFailureHarness) bins(t *testing.T) (master, child aerospike.BinM
 // pruner can delete. The path must retry the unset once, and if it still fails restore the
 // master (preserveUntil and DAH) so the next run redoes the whole transition.
 func TestExpiredPreservationChildUnsetFailure(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -575,6 +591,8 @@ func restoreFailedMetric(t *testing.T) float64 {
 // another writer changes the master. The restore must only apply to the known post-write state
 // (preserveUntil absent and DAH as the expiry left it); otherwise someone else owns the record.
 func TestExpiredPreservationRestoreLeavesConcurrentWriter(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -615,6 +633,8 @@ func TestExpiredPreservationRestoreLeavesConcurrentWriter(t *testing.T) {
 // fails leaves the children at the lower X, so they could be pruned before the master. The
 // expiry path must treat it like a failed unset: retry, then restore the master.
 func TestExpiredPreservationChildRaiseFailure(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -644,6 +664,8 @@ func TestExpiredPreservationChildRaiseFailure(t *testing.T) {
 // master is protected. Preserving must clear the pages' DAH, and re-preserving (the pruner re-runs
 // it every cycle) must heal pages that still carry one.
 func TestPreserveChildDAH(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -664,7 +686,6 @@ func TestPreserveChildDAH(t *testing.T) {
 			defer cleanup()
 
 			setup := func(t *testing.T, idx int, external bool, masterDAH, pageDAH int) (k0, k1 *aerospike.Key, hash *chainhash.Hash) {
-				cleanDB(t, client)
 
 				hash = dahParityCreatePaginatedTx(ctx, t, store, idx)
 
@@ -750,6 +771,55 @@ func TestPreserveChildDAH(t *testing.T) {
 				require.NotNil(t, rec1.Bins[fields.DeleteAtHeight.String()], "the injected failure must have left the page DAH in place")
 			})
 
+			// The page follow-up runs inside each chunk, so its read and writes are bounded by the chunk
+			// like the preserve itself: with one master per chunk, no call may touch two masters' records.
+			t.Run("each chunk clears its own masters' pages", func(t *testing.T) {
+				prevChunkSize := tSettings.Pruner.UTXOChunkSize
+				tSettings.Pruner.UTXOChunkSize = 1
+				defer func() { tSettings.Pruner.UTXOChunkSize = prevChunkSize }()
+
+				k0a, k1a, hashA := setup(t, 5, true, 300, 300)
+				k0b, k1b, hashB := setup(t, 6, true, 300, 300)
+
+				owner := map[string]int{
+					k0a.String(): 0, k1a.String(): 0,
+					k0b.String(): 1, k1b.String(): 1,
+				}
+
+				var (
+					mu    sync.Mutex
+					mixed []string
+				)
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					masters := map[int]bool{}
+
+					for _, r := range records {
+						if m, ok := owner[r.BatchRec().Key.String()]; ok {
+							masters[m] = true
+						}
+					}
+
+					if len(masters) > 1 {
+						mu.Lock()
+						mixed = append(mixed, fmt.Sprintf("%T of %d records", records[0], len(records)))
+						mu.Unlock()
+					}
+
+					return client.BatchOperate(policy, records)
+				})
+				defer store.SetBatchOperateFn(nil)
+
+				require.NoError(t, store.PreserveTransactions(ctx, []chainhash.Hash{*hashA, *hashB}, 999))
+				require.Empty(t, mixed, "a batch touched both masters' records")
+
+				for _, k := range []*aerospike.Key{k1a, k1b} {
+					rec, err := client.Get(nil, k)
+					require.NoError(t, err)
+					require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "every chunk's pages must lose their DAH")
+				}
+			})
+
 			t.Run("a missing page is skipped and not recreated", func(t *testing.T) {
 				_, k1, hash := setup(t, 3, true, 300, 300)
 				existed, err := client.Delete(nil, k1)
@@ -771,6 +841,8 @@ func TestPreserveChildDAH(t *testing.T) {
 // deleteAtHeight when the preservation expires, because the pruner skips records without a txid
 // and would never remove it.
 func TestExpiredPreservationDoesNotRecreateDeletedPages(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -779,9 +851,10 @@ func TestExpiredPreservationDoesNotRecreateDeletedPages(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.GlobalBlockHeightRetention = 100
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+	tSettings.UtxoStore.UnminedTxRetention = 0 // stamps are exactly height + 100: these tests pin Lua and expression parity, not the pad
 	tSettings.UtxoStore.UtxoBatchSize = 4
 
-	client, store, ctx, cleanup := initAerospike(t, tSettings, logger)
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, logger)
 	defer cleanup()
 
 	const currentHeight = uint32(200)
