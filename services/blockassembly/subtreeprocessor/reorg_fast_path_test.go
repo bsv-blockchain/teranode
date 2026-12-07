@@ -1211,6 +1211,15 @@ func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *te
 	requireReorgEquivalent(t, cfg, withSetup(slowReference, setEra), withSetup(recordingFastPath(&rec), setEra))
 	require.False(t, rec.applied, "the fast path must decline")
 	require.Equal(t, []string{"tx_era"}, rec.reasons)
+
+	// a lost block with no height is not held to the era
+	sc := newReorgScenario(t, cfg)
+	setEra(sc)
+	sc.lost.Height = 0
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.NotContains(t, rec.reasons, "tx_era")
 }
 
 func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {
@@ -1370,6 +1379,36 @@ func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffect
 			require.Empty(t, sc.utxo.marked(true))
 
 			requireResetRecoversEveryUnminedTx(t, sc)
+		})
+	}
+}
+
+// A disk map write that fails inside a fast-path step fails the reorg at that step's check, before the
+// next step builds on the map.
+func TestReorgScenario_FastPathDiskTxMapErrorFailsTheStepItHappenedIn(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.diskTxMap = true
+	first := fastPathFirstBeat(t, cfg)
+
+	for _, c := range []struct {
+		name string
+		beat int
+		want string
+	}{{"during the D1 insert", first, "after inserting D1"}, {"during the build", first + 1, "after the build"}} {
+		t.Run(c.name, func(t *testing.T) {
+			sc := newReorgScenario(t, cfg)
+			sc.stp.settings.BlockAssembly.ReorgFastPath = true
+
+			beats := 0
+
+			sc.stp.SetProgressHook(func() {
+				if beats++; beats == c.beat {
+					sc.stp.diskTxMap.recordErr(errors.NewStorageError("badger write failed"))
+				}
+			})
+
+			err := sc.stp.reorgBlocks(t.Context(), []*model.Block{sc.lost}, sc.forward)
+			require.ErrorContains(t, err, c.want)
 		})
 	}
 }

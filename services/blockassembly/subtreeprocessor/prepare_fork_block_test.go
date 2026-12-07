@@ -721,12 +721,14 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 		extra              int64 // limit above what the union needs alone
 		lastGCIncludesSolo bool
 		gcIncrease         uint64
+		gcDecrease         uint64
 		built              bool
 	}{
-		{"the last GC includes the competitor's set", 0, true, 0, false},
-		{"the last GC predates the competitor's set", 0, false, 0, false},
-		{"a newer GC sampled more before the set was allocated", 400, false, 100, false},
-		{"ample headroom includes the competitor's set", int64((2*solo+2)/3*4) + 4, true, 0, true},
+		{"the last GC includes the competitor's set", 0, true, 0, 0, false},
+		{"the last GC predates the competitor's set", 0, false, 0, 0, false},
+		{"a newer GC sampled more before the set was allocated", 400, false, 100, 0, false},
+		{"a newer GC sampled less before the set was allocated", 0, false, 0, solo + 36, false},
+		{"ample headroom includes the competitor's set", int64((2*solo+2)/3*4) + 4, true, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -746,7 +748,7 @@ func TestPrepareForkBlock_ChildGateCountsTheCompetitorsSetUntilAGCFreesIt(t *tes
 					return base + solo, int64(need/3*4) + tc.extra
 				}
 				if competitorBuilt.Load() {
-					return base + tc.gcIncrease, int64(need/3*4) + tc.extra
+					return base + tc.gcIncrease - tc.gcDecrease, int64(need/3*4) + tc.extra
 				}
 
 				return base, int64(need/3*4) + tc.extra
@@ -980,6 +982,10 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 	})
 
 	t.Run("prepared against a tip that moved", func(t *testing.T) {
+		oldCycles := reorgGCCycles
+		reorgGCCycles = func() uint64 { return 1 } // no GC: the stale set stays charged
+		defer func() { reorgGCCycles = oldCycles }()
+
 		f := newForkFixture(t)
 
 		f.stp.PrepareBlock(f.block)
@@ -989,6 +995,11 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		f.stp.currentBlockHeader.Store(f.block.Header)
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash())) // a competitor of the new tip
 		require.Equal(t, int32(1), cancels.Load())
+
+		f.stp.preparedMu.Lock()
+		retired := slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == prepared.charge })
+		f.stp.preparedMu.Unlock()
+		require.True(t, retired, "the stale set is charged until a GC")
 	})
 
 	t.Run("not the blocks a reorg asks for", func(t *testing.T) {
