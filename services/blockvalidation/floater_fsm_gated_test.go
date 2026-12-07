@@ -436,7 +436,7 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 	}
 
 	// A block at height 4 can spend coinbases at height 2 and below.
-	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: chain[2].Hash()}}
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: chain[2].Hash(), HashMerkleRoot: &chainhash.Hash{}}}
 	otherBranch := chainhash.Hash{0x0b}
 
 	// Block assembly at height 1 is below the window; the depth to it wraps if computed.
@@ -456,6 +456,7 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 		{name: "on a branch that forks below the window", hash: blockAssemblyHash, height: 5, ancestor: &otherBranch, depth: 3},
 		// The stub answers even the wrapped depth, so only the below-window check refuses.
 		{name: "below the window", hash: blockAssemblyHash, height: 1, ancestor: chain[1].Hash(), depth: int(wrapped)},
+		{name: "block assembly's chain unreadable", hash: blockAssemblyHash, height: 5, ancestor: chain[1].Hash(), depth: 99},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			processed := blockassembly.ProcessedBlock{Hash: tc.hash, Height: tc.height, Generation: 9, GenerationKnown: true}
@@ -469,12 +470,24 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 				client = &blockAssemblyBranchClient{ClientI: localClient, blockAssemblyHash: blockAssemblyHash, ancestor: *tc.ancestor, depth: tc.depth}
 			}
 
-			blockValidation := &BlockValidation{settings: tSettings, blockchainClient: client, blockAssemblyClient: blockAssembly}
+			blockValidation := &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: client, blockAssemblyClient: blockAssembly}
 
 			got := blockValidation.missingParentIsTheBlocks(ctx, block, blockAssemblyMark{processed: processed, ok: true})
 			require.Equal(t, tc.want, got)
 		})
 	}
+	t.Run("parent header unreadable", func(t *testing.T) {
+		processed := blockassembly.ProcessedBlock{Hash: *chain[2].Hash(), Height: 3, Generation: 9, GenerationKnown: true}
+
+		blockAssembly := blockassembly.NewMock()
+		blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(processed, nil).Once()
+		t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
+
+		blockValidation := &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: localClient, blockAssemblyClient: blockAssembly}
+		orphan := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{0xee}, HashMerkleRoot: &chainhash.Hash{}}}
+
+		require.False(t, blockValidation.missingParentIsTheBlocks(ctx, orphan, blockAssemblyMark{processed: processed, ok: true}))
+	})
 }
 
 // blockAssemblyHash stands for block assembly's block when it is not genesis.
