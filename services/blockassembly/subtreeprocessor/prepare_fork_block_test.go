@@ -659,7 +659,7 @@ func TestVerifyToCheckSubtree_DoesNotFanOutMerkleHashing(t *testing.T) {
 			require.Zero(t, merkleWorkers, "Merkle verification spawned workers outside the fork budget")
 			return
 		default:
-			if runtime.NumGoroutine() > baseline+16 {
+			if runtime.NumGoroutine() > baseline+1 { // the verifier itself
 				stacks := make([]byte, 2<<20)
 				n := runtime.Stack(stacks, true)
 				merkleWorkers = max(merkleWorkers, bytes.Count(stacks[:n], append(createdByVerifier, '\n')))
@@ -711,7 +711,7 @@ func TestPrepareForkBlock_FirstSubtreeHashingStaysWithinWorkerBudget(t *testing.
 			require.LessOrEqual(t, peakMerkleWorkers, forkPrepareWorkers(), "first-subtree hashing spawned workers outside the fork budget")
 			return
 		default:
-			if runtime.NumGoroutine() > baseline+32 {
+			if runtime.NumGoroutine() > baseline {
 				stacks := make([]byte, 2<<20)
 				n := runtime.Stack(stacks, true)
 				peakMerkleWorkers = max(peakMerkleWorkers, bytes.Count(stacks[:n], []byte("go-subtree.BuildMerkleTreeStoreFromBytes.func1")))
