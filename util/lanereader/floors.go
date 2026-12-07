@@ -180,7 +180,8 @@ type floorCalc struct {
 
 // choosePrev picks each lane's valid floor: the newest stored floor anchored below the anchor, on
 // its chain. It lists the anchors first and reads only the floors it picks. A picked floor gone by
-// the time it is read (its anchor block deleted) leaves the lane with no valid floor.
+// the time it is read (its anchor block deleted) leaves the lane with no valid floor: it starts from
+// position 1 and the walk goes to genesis.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
 	anchors, err := c.src.LaneFloorAnchors(ctx, 0)
 	if err != nil {
@@ -204,6 +205,8 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 		}
 	}
 
+	gone := false
+
 	for l, anchorID := range picked {
 		f, err := c.src.LaneFloor(ctx, l, anchorID)
 		if err != nil {
@@ -211,6 +214,14 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 		}
 
 		if f == nil {
+			b, err := lane.NewFloorBuilder(l, nil)
+			if err != nil {
+				return err
+			}
+
+			c.builders[l] = b
+			gone = true
+
 			continue
 		}
 
@@ -223,8 +234,8 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 		c.builders[l] = b
 	}
 
-	// With no valid floor for any lane, every lane's rows come from the whole chain.
-	c.toGenesis = len(c.prev) == 0
+	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
+	c.toGenesis = len(c.prev) == 0 || gone
 
 	return nil
 }

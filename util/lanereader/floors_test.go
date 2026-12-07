@@ -90,6 +90,41 @@ func (goneFloors) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, 
 	return nil, nil
 }
 
+// goneLane finds no floor for one lane, and reads the others' as stored.
+type goneLane struct {
+	FloorSource
+	lane uint8
+}
+
+func (s goneLane) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	if laneNum == s.lane {
+		return nil, nil
+	}
+
+	return s.FloorSource.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+// A lane whose floor is gone is rebuilt from the whole chain, even when another lane keeps its floor
+// and the gone lane has no rows above that floor's anchor.
+func TestComputeFloorsRebuildsALaneWhoseFloorIsGone(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 7, span(1, 1_000)...), takes(t, 9, span(1, 50)...))
+		a1 := c.minedLine(b1, 3)
+		writeFloors(t, c.store, a1, computeFloors(t, c.store, a1))
+
+		a2 := c.minedLine(c.mined(a1, takes(t, 7, span(1_001, 1_200)...)), 2)
+
+		got := computeFloors(t, goneLane{FloorSource: c.store, lane: 9}, a2)
+		require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
+		require.Equal(t, uint64(1_201), got[7].Position)
+		require.Nil(t, got[9].Prev)
+		require.Equal(t, uint64(51), got[9].Position)
+		require.Nil(t, listed(t, got[9].Floor))
+	})
+}
+
 // A transaction mined late below the floor leaves the list once its block is folded; a conflict
 // loser, which no main-chain row takes, stays listed. The fold from no floor gives the same floor.
 func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
