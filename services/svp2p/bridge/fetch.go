@@ -90,7 +90,7 @@ func (b *svp2pBridge) FetchBlock(ctx context.Context, hash *chainhash.Hash) (io.
 			hash.String(), meta.SizeInBytes, minLegacyBlockWireBytes)
 	}
 
-	url := fmt.Sprintf("%s/%s/%s?wire=1", b.settings.Asset.HTTPAddress, legacyBlockWirePath, hash.String())
+	url := fmt.Sprintf("%s/%s/%s?wire=1", b.settings.Asset.HTTPAddress, legacyBlockWirePath, hash.String()) // urlsafe: the request URL goes to the HTTP client, never to a log
 
 	body, err := util.DoTrustedHTTPRequestBodyReader(ctx, url)
 	if err != nil {

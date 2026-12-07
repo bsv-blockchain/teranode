@@ -638,3 +638,42 @@ func TestRefuseNettedStore(t *testing.T) {
 		require.NoError(t, refuseNettedStore(withCheckpoints(1000), nil))
 	})
 }
+
+func TestResolveAdminAPIKey(t *testing.T) {
+	const real = "a-long-operator-chosen-admin-secret-0123456789"
+
+	cases := []struct {
+		name       string
+		configured string
+		wantKept   bool
+	}{
+		{"configured key is kept", real, true},
+		{"unset key becomes random", "", false},
+		{"placeholder key is replaced", "testkey", false},
+		{"changeme placeholder is replaced", "changeme", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t)
+			logger := &warnRecordingLogger{}
+			srv.logger = logger
+			srv.settings.GRPCAdminAPIKey = tc.configured
+
+			key, err := srv.resolveAdminAPIKey()
+			require.NoError(t, err)
+			require.NotEmpty(t, key)
+
+			if tc.wantKept {
+				require.Equal(t, tc.configured, key)
+			} else {
+				require.NotEqual(t, tc.configured, key)
+				require.Len(t, key, 64)
+			}
+
+			for _, w := range logger.Warnings() {
+				require.NotContains(t, w, key, "the admin key must never reach a log")
+			}
+		})
+	}
+}
