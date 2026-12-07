@@ -72,13 +72,12 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 		live = max(live, parent.gateLive) + parent.txCount*fastPathSetBytesPerHash
 	}
 
-	if limit <= 0 || limit >= 1<<62 {
-		return true, live, nil
-	}
-
 	retiredBytes, err := stp.retiredForkBytes(ctx, gcCycle)
 	if err != nil {
 		return false, live, err
+	}
+	if limit <= 0 || limit >= 1<<62 {
+		return true, live, nil
 	}
 
 	return live+retiredBytes+setBytes+stp.TxCount()*fastPathBytesPerPending <= uint64(limit)/4*3, live, nil //nolint:gosec // limit is positive

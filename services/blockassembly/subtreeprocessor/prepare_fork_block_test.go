@@ -1023,6 +1023,28 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		require.Equal(t, txCount*fastPathSetBytesPerHash, retiredBytes, "its charge stays until a later GC sample")
 	})
 
+	t.Run("unlimited memory gate prunes retired sets after GC", func(t *testing.T) {
+		gcCycle := uint64(1)
+		oldCycles, oldStats := reorgGCCycles, reorgMemoryStats
+		reorgGCCycles = func() uint64 { return gcCycle }
+		reorgMemoryStats = func() (uint64, int64) { return 0, 1 << 62 }
+		defer func() { reorgGCCycles, reorgMemoryStats = oldCycles, oldStats }()
+
+		f := newForkFixture(t)
+		f.stp.PrepareBlock(f.block)
+		waitForkDone(t, f.stp, 1)
+		f.stp.releaseForkPrepared()
+
+		_, _, err := f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.Len(t, f.stp.retiredFork, 1, "the first sample records the retired set")
+
+		gcCycle++
+		_, _, err = f.stp.forkSetFits(context.Background(), 0, nil)
+		require.NoError(t, err)
+		require.Empty(t, f.stp.retiredFork, "the later sample must prune the retired record")
+	})
+
 	t.Run("prepared against a tip that moved", func(t *testing.T) {
 		f := newForkFixture(t)
 
