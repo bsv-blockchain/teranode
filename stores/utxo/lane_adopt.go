@@ -136,10 +136,11 @@ func adoptSlotLanePositions(ctx context.Context, s SequentialStore, spends []*Sp
 	return position, true, nil
 }
 
-// keepRecordLanePosition runs after a create that adopted or rewrote answered ErrTxExists: the
-// record's own position wins, so every slot of the transaction's spends is rewritten from adopted to
-// it. Slots written before this rule can disagree with the record; new ones agree before any
-// create. An error leaves the spends for a retry, which repeats the spends and comes back here.
+// keepRecordLanePosition runs after a create that carried a spender position answered ErrTxExists:
+// the record's own position wins, so every slot of the transaction's spends is rewritten from adopted
+// to it. A record another call created without spending first (a below-checkpoint list's first wave)
+// or slots written before this rule can disagree with the record. The read runs only on ErrTxExists,
+// never on a create that wrote its record.
 func keepRecordLanePosition(ctx context.Context, s SequentialStore, txid *chainhash.Hash, spends []*Spend, adopted uint64,
 	caller Caller) error {
 	reader, ok := s.(LanePositionReader)
@@ -176,6 +177,39 @@ func keepRecordLanePosition(ctx context.Context, s SequentialStore, txid *chainh
 	}
 
 	return nil
+}
+
+// FollowRecordLanePosition moves the slots of a spend-only call to position, the position of the
+// record the call spends for: every spend that repeated an earlier one and found its slot holding
+// another real position. A below-checkpoint list's second wave spends for a record its first wave
+// wrote, so another validator that spent one of its inputs first left that slot at its own proposal.
+// It sends nothing when no spend was such a repeat. A store that keeps no slot positions answers no
+// repeat, so it is never asked to rewrite. A failed rewrite is counted by the store and returned.
+func FollowRecordLanePosition(ctx context.Context, store any, spends []*Spend, position uint64) error {
+	if !lane.Valid(position) {
+		return nil
+	}
+
+	var rewrites []SlotLaneRewrite
+
+	for _, sp := range spends {
+		if sp != nil && sp.SlotLaneHeld && lane.Valid(sp.SlotLanePosition) && sp.SlotLanePosition != position {
+			rewrites = append(rewrites, SlotLaneRewrite{Spend: sp, From: sp.SlotLanePosition})
+		}
+	}
+
+	if len(rewrites) == 0 {
+		return nil
+	}
+
+	rewriter, ok := store.(SlotLaneRewriter)
+	if !ok {
+		return errors.NewProcessingError("[FollowRecordLanePosition] %d slots name another position and the store cannot rewrite them", len(rewrites))
+	}
+
+	prometheusLaneAdoptions.WithLabelValues(CallerUnknown.String(), laneAdoptRecord).Inc()
+
+	return rewriter.RewriteSlotLanePositions(ctx, rewrites, position)
 }
 
 // What a same-spender repeat's reply said about its slot (CountLaneSlotRepeats).

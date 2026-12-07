@@ -1253,7 +1253,6 @@ func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpend
 		// The transactions' own options differ only in their txid and mined-block info, which a spend
 		// does not read, so the first member's stand for all of them.
 		out := multi.SpendMulti(callCtx, waveTxs, blockHeight, positions, items.option(toSpend[start]), WithSpendOnly(), withRequireParentOutputs())
-		cancel()
 
 		for k, i := range toSpend[start:end] {
 			if err := out[k].Err; err != nil {
@@ -1262,7 +1261,13 @@ func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpend
 			}
 
 			results[i].Spends = out[k].Spends
+
+			// As in the per-transaction wave: a slot another validator spent first follows the
+			// record's position. A failed rewrite is counted by the store and changes no result.
+			_ = FollowRecordLanePosition(callCtx, multi, out[k].Spends, positions[k])
 		}
+
+		cancel()
 
 		start = end
 	}

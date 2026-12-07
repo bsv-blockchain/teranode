@@ -636,15 +636,53 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Empty(t, a.rewrites, "every slot already agrees")
 	})
 
-	t.Run("a failed rewrite keeps the spends and sends no create", func(t *testing.T) {
+	t.Run("a failed rewrite still creates with the adopted position", func(t *testing.T) {
 		a := newStore(t, held(other), fresh())
 		a.rewriteErr = errors.NewStorageError("down")
 
 		_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
-		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.NoError(t, err, "a missed slot keeps its old position; the spends never wait without a record")
 		require.Len(t, spends, 2)
+		require.Equal(t, 1, a.createCalls)
+		require.Equal(t, other, a.createOptions.LanePosition)
+		require.Zero(t, a.unspendCalls)
+	})
+
+	t.Run("a failed record follow still answers exists", func(t *testing.T) {
+		a := newStore(t, held(other), fresh())
+		a.createErr = errors.NewTxExistsError("exists")
+		a.recordPosition = record
+		a.rewriteErr = errors.NewStorageError("down")
+
+		_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
+		require.ErrorIs(t, err, errors.ErrTxExists, "callers decide on ErrTxExists")
+		require.Len(t, spends, 2)
+	})
+
+	t.Run("a spend-only call moves a repeat's slot to the record's position", func(t *testing.T) {
+		recordOwn := lane.Pack(5, 5)
+		repeat, first := held(other), fresh()
+		a := newStore(t, first, repeat)
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, WithSpendOnly(), WithLanePosition(recordOwn))
+		require.NoError(t, err)
 		require.Zero(t, a.createCalls)
-		require.Zero(t, a.unspendCalls, "another validator may create on these spends")
+		require.Equal(t, []uint64{recordOwn}, a.rewrittenTo)
+		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other}}, a.rewrites[0])
+	})
+
+	t.Run("a spend-only call with fresh spends or the checkpoint marker rewrites nothing", func(t *testing.T) {
+		a := newStore(t, fresh(), fresh())
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, WithSpendOnly(), WithLanePosition(lane.Pack(5, 5)))
+		require.NoError(t, err)
+
+		b := newStore(t, held(other))
+		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, b, tx, 100, WithSpendOnly(), WithLanePosition(lane.CheckpointSpender))
+		require.NoError(t, err)
+
+		require.Empty(t, a.rewrites)
+		require.Empty(t, b.rewrites)
 	})
 
 	t.Run("an existing record's position wins", func(t *testing.T) {
@@ -674,15 +712,15 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []uint64{other}, a.rewrittenTo)
 	})
 
-	t.Run("an existing record after fresh spends is not read", func(t *testing.T) {
+	t.Run("an existing record after fresh spends wins too", func(t *testing.T) {
 		a := newStore(t, fresh(), fresh())
 		a.createErr = errors.NewTxExistsError("exists")
 		a.recordPosition = record
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
 		require.ErrorIs(t, err, errors.ErrTxExists)
-		require.Zero(t, a.reads)
-		require.Empty(t, a.rewrites)
+		require.Equal(t, 1, a.reads, "a record written without spending first, as a list's first wave writes")
+		require.Equal(t, []uint64{record}, a.rewrittenTo)
 	})
 
 	t.Run("a pinned position stays", func(t *testing.T) {
@@ -705,14 +743,18 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []uint64{other}, a.rewrittenTo)
 	})
 
-	t.Run("a store that cannot rewrite refuses the create", func(t *testing.T) {
+	t.Run("a store that cannot rewrite still creates", func(t *testing.T) {
 		l := &laneSpenderStore{}
 		l.spends = []*Spend{held(other), fresh()}
 		l.createMeta = &meta.Data{}
 		l.SetLanePositionSource(fixedLanePosition(proposed))
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, l, tx, 100)
-		require.Error(t, err)
-		require.Zero(t, l.createCalls)
+		require.NoError(t, err)
+		require.Equal(t, 1, l.createCalls)
+		require.Equal(t, other, l.createOptions.LanePosition)
+
+		require.Error(t, FollowRecordLanePosition(context.Background(), l, []*Spend{held(other)}, proposed))
+		require.NoError(t, FollowRecordLanePosition(context.Background(), l, []*Spend{held(other)}, lane.None), "no record position, nothing to follow")
 	})
 }

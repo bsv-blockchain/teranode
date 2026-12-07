@@ -688,6 +688,13 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 		return
 	}
 
+	// The first read may have outlived its bound or spent the pass's budget.
+	if l.overBudget() || l.s.lanePageReadsStale.Load() > 0 {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(spenders))
+
+		return
+	}
+
 	l.judge.Reads("spender_record", len(spenders))
 
 	if err := l.boundedRead(spenders); err != nil {

@@ -247,9 +247,6 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		// position (AdoptedLanePosition): one taken here, or one a caller took and marked. A pinned
 		// position, the seeder's, a coinbase's or block assembly's re-create, stays as it is.
 		proposal = taken != lane.None || (options.ProposedLanePosition && options.LanePosition != lane.None)
-		// adopted is whether the spends found a slot naming another position; see
-		// keepRecordLanePosition.
-		adopted bool
 		// adoptedAway is whether the create carries another validator's position in place of taken,
 		// which then burns, by the create's outcome, and never goes back.
 		adoptedAway bool
@@ -293,14 +290,21 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		if options.SpendOnly {
+			// A spend-only call names the position of a record already written, which a slot another
+			// validator spent first must follow.
+			if spentWithLane {
+				if followErr := FollowRecordLanePosition(ctx, s, spends, spender); followErr != nil {
+					logger.Warnf("[SpendAndCreate][%s] slot lane positions not moved to the record's: %v", tx.TxIDChainHash(), followErr)
+				}
+			}
+
 			return nil, spends, nil
 		}
 
 		// Two validators of one transaction converge on the first input's slot position. With no
 		// race no spend was a repeat and this does nothing.
 		if spentWithLane && proposal {
-			position, differed, adoptErr := adoptSlotLanePositions(ctx, s, spends, spender, options.Caller)
-			adopted = differed
+			position, _, adoptErr := adoptSlotLanePositions(ctx, s, spends, spender, options.Caller)
 
 			if position != spender {
 				adoptedAway = taken != lane.None
@@ -309,13 +313,10 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			}
 
 			if adoptErr != nil {
-				if taken != lane.None {
-					taker.BurnLanePosition(options.Caller, LaneBurnError)
-				}
-
-				// The spends stay: another validator may create the transaction on them, and a
-				// retry repeats them and rewrites again.
-				return nil, spends, adoptErr
+				// The create still goes ahead with the adopted position: a slot the rewrite missed
+				// keeps its old position, as before this rule, and the store counted it failed.
+				// Returning here would leave the spends with no record if no one retried.
+				logger.Warnf("[SpendAndCreate][%s] slot lane positions not all moved to the adopted one, creating anyway: %v", tx.TxIDChainHash(), adoptErr)
 			}
 		}
 
@@ -345,12 +346,13 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
-			// A record that exists keeps its position, and the slots this call adopted or rewrote
-			// follow it. The read runs only after an adoption or a rewrite.
-			if adopted {
+			// A record that exists keeps its position, and this call's slots follow it. The read
+			// runs only here, on a create that found its record, never on one that wrote it. A
+			// failure is counted by the store and leaves the answer ErrTxExists.
+			if spentWithLane && proposal {
 				txid := CreatedTxID(tx, options)
 				if keepErr := keepRecordLanePosition(ctx, s, &txid, spends, spender, options.Caller); keepErr != nil {
-					return nil, spends, keepErr
+					logger.Warnf("[SpendAndCreate][%s] slot lane positions not moved to the existing record's: %v", txid, keepErr)
 				}
 			}
 

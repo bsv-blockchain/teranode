@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1618,6 +1619,43 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
 	})
 
+	// A record written before its spends, as a below-checkpoint list's first wave writes it, wins
+	// over a slot another validator spent first, by every route that spends for it.
+	recordOwn := lane.Pack(3, 3)
+
+	for i, tc := range []struct {
+		name  string
+		spend func(t *testing.T, child *bt.Tx)
+	}{
+		{name: "a spend-only call for the record", spend: func(t *testing.T, child *bt.Tx) {
+			_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly(), utxo.WithLanePosition(recordOwn))
+			require.NoError(t, err)
+		}},
+		{name: "a fresh spend whose create finds the record", spend: func(t *testing.T, child *bt.Tx) {
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(pod3))
+			t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+			_, _, err := store.SpendAndCreate(ctx, child, 101)
+			require.ErrorIs(t, err, errors.ErrTxExists)
+		}},
+	} {
+		t.Run("the record's position wins: "+tc.name, func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(100+2*i), batch) //nolint:gosec // a small index
+
+			_, err := store.Create(ctx, child, 101, utxo.WithLanePosition(recordOwn))
+			require.NoError(t, err)
+
+			if tc.name != "a fresh spend whose create finds the record" {
+				_, err = store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+				require.NoError(t, err)
+			}
+
+			tc.spend(t, child)
+
+			require.Equal(t, [2]uint64{recordOwn, recordOwn}, slots(t, p1, p2))
+		})
+	}
+
 	// A slot naming another spender is a double spend: the call fails as it always did, and neither
 	// the call nor a direct rewrite touches the other spender's slot.
 	t.Run("a slot naming another spender is left alone", func(t *testing.T) {
@@ -1656,10 +1694,8 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 	})
 }
 
-// A below-checkpoint list takes its positions in bulk, and its combined calls propose them like any
-// create: one whose first input another validator spent first adopts that validator's position, the
-// list counts its own as burned, and the in-list child's copy of its parent's position is repaired
-// from its spends.
+// A below-checkpoint list's combined call proposes its bulk-taken position: another validator's
+// spend of its first input wins, the list's own burns, and the in-list child's copy follows.
 // Not parallel: it reads the process-wide burned position counter.
 func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
 	ctx := context.Background()
@@ -1711,6 +1747,27 @@ func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
 
 	require.Equal(t, tests.LaneBurns{utxo.LaneBurnAdopted + "/block_validation": 1}, tests.ReadLaneBurns(t, "aerospike").Since(before),
 		"the list's own position for the transaction is counted burned, once")
+
+	// A transaction an earlier attempt stored is spent with its record's position, and a slot another
+	// validator spent first follows it.
+	q1, q2, stored := laneRaceParents(t, ctx, store, 74, batch)
+	storedOwn := lane.Pack(202, 90)
+
+	_, err = store.Create(ctx, stored, 101, utxo.WithLanePosition(storedOwn))
+	require.NoError(t, err)
+
+	_, err = store.SpendInputsWithLanePosition(ctx, stored, 101, pod9, 0)
+	require.NoError(t, err)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 91)))
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{stored}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxExisted, results[0].Status)
+
+	v1, _ = recordBin(t, client, store, q1, 0, fields.SpendingLanePositions)
+	v2, _ = recordBin(t, client, store, q2, 1, fields.SpendingLanePositions)
+	require.Equal(t, [2]uint64{storedOwn, storedOwn}, [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]})
 }
 
 // The expression spend route writes no slot position, and a repeat it hands to Lua answers an empty
@@ -1863,4 +1920,70 @@ func TestNoRaceSendsNothingExtra(t *testing.T) {
 	require.NoError(t, err)
 
 	require.InDelta(t, before, laneRaceCounters(t), 0, "no repeat, rewrite or adoption")
+}
+
+// Two validators of one transaction running at once, with their own positions, leave every slot at
+// the record's position, whichever order their spends, rewrites and creates land in.
+func TestTwoConcurrentValidatorsConvergeOnOneLanePosition(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+
+	const rounds = 30
+
+	positions := make([]uint64, 2*rounds)
+	for i := range positions {
+		positions[i] = lane.Pack(uint8(10+i%2), uint64(i)+1) //nolint:gosec // a small count
+	}
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	for round := range rounds {
+		p1, p2, child := laneRaceParents(t, ctx, store, uint32(200+2*round), batch) //nolint:gosec // a small round
+
+		var (
+			wg   sync.WaitGroup
+			errs [2]error
+		)
+
+		for pod := range errs {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				_, _, errs[pod] = store.SpendAndCreate(ctx, child, 101)
+			}()
+		}
+
+		wg.Wait()
+
+		created := 0
+
+		for _, err := range errs {
+			if err == nil {
+				created++
+			} else {
+				require.ErrorIs(t, err, errors.ErrTxExists, "round %d", round)
+			}
+		}
+
+		require.Equal(t, 1, created, "round %d", round)
+
+		md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+
+		v1, _ := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+		v2, _ := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+		require.Equal(t, [2]uint64{md.LanePosition, md.LanePosition}, [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]},
+			"round %d: every slot names the record's position", round)
+	}
 }
