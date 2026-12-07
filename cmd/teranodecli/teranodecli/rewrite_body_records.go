@@ -41,7 +41,8 @@ The run writes new copies before Aerospike's defrag frees the old ones, so it wa
 namespace's data_avail_pct. It refuses to start below --start-avail-pct. Below --min-avail-pct it
 pauses its writes, and after --pause-timeout without recovery it stops with an error. It also stops
 when it cannot read the statistic. It reads the statistic again every second and after every
-64 MiB of new copies, so at most that much plus one record per worker is written unseen. Set
+64 MiB of new copies, so at most that much plus one record per worker is written unseen, and it
+refuses a --min-avail-pct whose share of the namespace is less than twice that. Set
 these with the namespace's stop-writes-avail-pct in mind; with it at 0, this guard is the only one.
 A stopped run prints the --from-partition and --partitions that finish its range.
 
@@ -215,6 +216,10 @@ func rewriteBodyRecords(ctx context.Context, store bodyRewriter, limits aerospik
 
 	if err != nil {
 		resume, remaining := progress.resumeArgs()
+		if remaining == 0 {
+			return errors.NewProcessingError("stopped after every partition of the range was done; nothing to resume", err)
+		}
+
 		return errors.NewProcessingError("stopped; every partition below %d is done, resume with --from-partition %d --partitions %d", resume, resume, remaining, err)
 	}
 

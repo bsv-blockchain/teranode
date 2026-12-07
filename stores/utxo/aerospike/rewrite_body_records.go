@@ -298,15 +298,18 @@ type BodyRewriteOptions struct {
 	// The free-space guard, for a run that writes. A write waits while the namespace's
 	// data_avail_pct is below MinAvailPct, and the run stops once it has waited PauseTimeout. A
 	// run does not start below StartAvailPct. The share is read again every CheckEvery (default one
-	// second) and after every CheckBytes of new copies (default 64 MiB), so writes no reading has
-	// seen are at most CheckBytes plus one record per worker. AvailPct reads the free share; nil
+	// second) and after every CheckBytes of new copies (default 64 MiB, counting each record's bin
+	// values plus recordOverheadBytes), so writes no reading has seen are at most CheckBytes plus
+	// one record per worker; a run refuses a MinAvailPct whose bytes are less than twice that. AvailPct reads the free share; nil
 	// reads the namespace statistics.
 	MinAvailPct   int
 	StartAvailPct int
 	PauseTimeout  time.Duration
 	CheckEvery    time.Duration
 	CheckBytes    int64
-	AvailPct      func() (int, error)
+	// TotalBytes reads the namespace's size; nil reads its statistics.
+	TotalBytes func() (int64, error)
+	AvailPct   func() (int, error)
 
 	// Progress is called after each partition with its number and the run's totals so far.
 	Progress func(partition int, totals BodyRewriteTotals)
@@ -342,8 +345,6 @@ func (s *Store) RewriteBodyRecords(ctx context.Context, opts BodyRewriteOptions)
 	var guard *spaceGuard
 
 	if !opts.DryRun {
-		// The writes no reading has seen, CheckBytes plus a record per worker, need a reserve
-		// under them: at least 1% of the namespace, gigabytes on any node this runs on.
 		if opts.MinAvailPct < 1 {
 			return totals, errors.NewConfigurationError("a run needs a free-space floor of at least 1%%, not %d", opts.MinAvailPct)
 		}
@@ -360,6 +361,23 @@ func (s *Store) RewriteBodyRecords(ctx context.Context, opts BodyRewriteOptions)
 
 		if guard.budget <= 0 {
 			guard.budget = 64 << 20
+		}
+
+		// The writes no reading has seen are at most the budget plus one record per worker. The
+		// floor must hold twice that, so they cannot reach the last free blocks.
+		totalBytes := opts.TotalBytes
+		if totalBytes == nil {
+			totalBytes = s.DataTotalBytes
+		}
+
+		total, err := totalBytes()
+		if err != nil {
+			return totals, err
+		}
+
+		unseen := guard.budget + int64(max(opts.Workers, 1))*maxRecordBytes
+		if floor := total / 100 * int64(opts.MinAvailPct); floor < 2*unseen {
+			return totals, errors.NewConfigurationError("a floor of %d%% is %d bytes, less than twice the %d bytes the run can write unseen; raise --min-avail-pct or lower --workers", opts.MinAvailPct, floor, unseen)
 		}
 
 		if guard.timeout <= 0 {
@@ -481,7 +499,7 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 			if opts.DryRun {
 				outcome = BodyRewriteWouldRewrite
 			} else {
-				if err := guard.wait(ctx, saving.Kept); err != nil {
+				if err := guard.wait(ctx, saving.Kept+recordOverheadBytes); err != nil {
 					return totals, err
 				}
 
@@ -500,6 +518,15 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 
 	return totals, ctx.Err()
 }
+
+// maxRecordBytes bounds one record's write: Aerospike refuses a record larger than its write block,
+// at most 8 MiB.
+const maxRecordBytes = 8 << 20
+
+// recordOverheadBytes is added to each record's bin values when counting its write against the
+// guard's budget: Aerospike's record header, bin headers and rounding come to less than this for
+// the dozen bins a transaction record holds.
+const recordOverheadBytes = 256
 
 // spaceGuard holds writes back while the namespace's free write blocks are low. With
 // stop-writes-avail-pct at 0, nothing else stops a run before the files fill.
@@ -586,6 +613,36 @@ func (s *Store) DataAvailPct() (int, error) {
 	}
 
 	return lowest, nil
+}
+
+// DataTotalBytes returns the namespace's data_total_bytes, the smallest over the cluster's nodes.
+func (s *Store) DataTotalBytes() (int64, error) {
+	nodes := s.client.GetNodes()
+	if len(nodes) == 0 {
+		return 0, errors.NewStorageError("no aerospike node to ask for data_total_bytes")
+	}
+
+	var smallest int64 = -1
+
+	command := "namespace/" + s.namespace
+
+	for _, node := range nodes {
+		info, err := node.RequestInfo(aerospike.NewInfoPolicy(), command)
+		if err != nil {
+			return 0, errors.NewStorageError("could not read %s from node %s", command, node.GetName(), err)
+		}
+
+		total, ok := infoStat(info[command], "data_total_bytes")
+		if !ok {
+			return 0, errors.NewStorageError("node %s reports no data_total_bytes for %s", node.GetName(), s.namespace)
+		}
+
+		if smallest < 0 || int64(total) < smallest {
+			smallest = int64(total)
+		}
+	}
+
+	return smallest, nil
 }
 
 // infoStat reads one integer statistic from an info response of name=value pairs separated by

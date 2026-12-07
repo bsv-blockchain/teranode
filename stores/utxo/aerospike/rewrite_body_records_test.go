@@ -204,9 +204,16 @@ func TestSpaceGuard(t *testing.T) {
 		require.ErrorContains(t, err, "at least 1%")
 	})
 
+	t.Run("a floor smaller than twice the unseen writes does not start", func(t *testing.T) {
+		store := &Store{}
+		tiny := func() (int64, error) { return 1 << 30, nil }
+		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, Workers: 16, AvailPct: readings(50), TotalBytes: tiny, Partitions: []int{0}})
+		require.ErrorContains(t, err, "less than twice")
+	})
+
 	t.Run("a run does not start below the start share", func(t *testing.T) {
 		store := &Store{}
-		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, AvailPct: readings(13), Partitions: []int{0}})
+		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, AvailPct: readings(13), TotalBytes: func() (int64, error) { return 1 << 40, nil }, Partitions: []int{0}})
 		require.ErrorContains(t, err, "below the 14")
 	})
 }
@@ -215,6 +222,10 @@ func TestInfoStat(t *testing.T) {
 	pct, ok := infoStat("objects=5;data_used_pct=54;data_avail_pct=24;data_total_bytes=1", "data_avail_pct")
 	require.True(t, ok)
 	require.Equal(t, 24, pct)
+
+	total, ok := infoStat("data_total_bytes=687194767360;data_avail_pct=24", "data_total_bytes")
+	require.True(t, ok)
+	require.Equal(t, 687194767360, total)
 
 	_, ok = infoStat("objects=5;data_avail_pct_x=3", "data_avail_pct")
 	require.False(t, ok)
@@ -285,6 +296,7 @@ func TestRewriteBodyRecords(t *testing.T) {
 	opts := BodyRewriteOptions{
 		Limits: rewriteTestLimits, Partitions: partitions, Workers: 2,
 		MinAvailPct: 8, StartAvailPct: 14, AvailPct: func() (int, error) { return 50, nil },
+		TotalBytes: func() (int64, error) { return 1 << 40, nil },
 	}
 
 	bodyKept := func(tx *bt.Tx) {

@@ -99,6 +99,9 @@ func TestRewriteProgress(t *testing.T) {
 
 	p.done(12, aerospike.BodyRewriteTotals{})
 	require.Equal(t, 13, p.resumeAt())
+
+	_, count = p.resumeArgs()
+	require.Zero(t, count, "a finished range has nothing to resume")
 }
 
 type discard struct{}
