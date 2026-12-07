@@ -4780,8 +4780,13 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		}
 	}
 
-	// Read before any parent of the block is looked up, for the floater verdict below.
-	blockAssemblyBefore := u.markBlockAssembly(ctx)
+	// The forced pass has already spent its retry budget and does not need another
+	// block assembly read to apply the floater verdict.
+	var blockAssemblyBefore blockAssemblyMark
+	if !blockData.floaterVerdictForced {
+		// Read before any parent of the block is looked up, for the floater verdict below.
+		blockAssemblyBefore = u.markBlockAssembly(ctx)
+	}
 
 	// validate all the subtrees in the block
 	u.logger.Infof("[ReValidateBlock][%s] validating %d subtrees", blockData.block.Hash().String(), len(blockData.block.Subtrees))

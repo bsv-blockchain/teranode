@@ -661,7 +661,7 @@ func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) 
 		},
 		{
 			name:        "forced verdict invalidates without asking block assembly again",
-			reads:       []blockAssemblyRead{{height: 0, generation: 1}},
+			reads:       []blockAssemblyRead{},
 			forced:      true,
 			invalidated: true,
 		},
