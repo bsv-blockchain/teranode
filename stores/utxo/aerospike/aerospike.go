@@ -331,6 +331,9 @@ type Store struct {
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 
+	// lockDeleteFn is a test-only override for the creation lock's s.client.Delete; nil means use the real client.
+	lockDeleteFn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)
+
 	// stuckFlagOperateFn is a test-only override for the stuck-flag clear's s.client.Operate; nil means
 	// use the real client.
 	stuckFlagOperateFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Operation) (*aerospike.Record, aerospike.Error)
