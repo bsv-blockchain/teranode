@@ -1465,12 +1465,9 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
 
 			if tc.checkFails {
-				// The file is removed, so the next attempt writes it again.
+				// The file is kept for good, since the next attempt reads it and checks nothing.
 				require.Error(t, err)
-
-				exists, existsErr := f.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
-				require.NoError(t, existsErr)
-				require.False(t, exists)
+				require.Zero(t, store.dah)
 
 				return
 			}

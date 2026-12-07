@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"maps"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -177,17 +178,24 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	}
 
 	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash); err != nil {
-		// Removed, so the next attempt finds no file and writes it again, rather than reading one
-		// that could expire while its subtree file stays.
-		if delErr := u.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
-			u.logger.Errorf("[setTxMined][%s] removing the lane bitmaps file of subtree %d (%s) it could not keep: %v", block.Hash().String(), i, hash.String(), delErr)
+		// The next attempt reads this file and checks nothing, so when the check fails the file is
+		// made permanent: kept too long rather than deleted while its subtree file stays. The caller's
+		// context may have ended, so this write has its own bound.
+		keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
+		if keepErr := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); keepErr != nil {
+			u.logger.Errorf("[setTxMined][%s] making the lane bitmaps file of subtree %d (%s) permanent after its check failed: %v", block.Hash().String(), i, hash.String(), keepErr)
 		}
+
+		cancel()
 
 		return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
 	}
 
 	return lanes, nil
 }
+
+// keepLaneBitmapsTimeout bounds making a rewritten lane bitmaps file permanent after its check failed.
+const keepLaneBitmapsTimeout = 10 * time.Second
 
 // keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with a
 // deletion height, permanent when its validated subtree file exists with no scheduled deletion, as
