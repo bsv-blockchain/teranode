@@ -8,16 +8,12 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
-	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,19 +80,8 @@ func (r *recordingReadStore) reads(fileType fileformat.FileType) int {
 func newOutputsOnlyStore(t *testing.T, liveIndexes ...uint32) (*Store, blob.Store, *bt.Tx) {
 	t.Helper()
 
-	chainParams := chaincfg.RegressionNetParams
-	tSettings := &settings.Settings{}
-	tSettings.ChainCfgParams = &chainParams
-
-	mem := memory.New()
-	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
-
-	s := &Store{
-		ctx:           context.Background(),
-		externalStore: mem,
-		settings:      tSettings,
-		logger:        ulogger.TestLogger{},
-	}
+	s := newExternalOutputsStore(t)
+	mem := s.externalStore
 
 	// A transaction with three outputs, of which only liveIndexes survive.
 	tx := &bt.Tx{

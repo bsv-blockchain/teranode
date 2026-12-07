@@ -294,6 +294,88 @@ func distinctParents(tx *bt.Tx) []chainhash.Hash {
 	return parents
 }
 
+// checkWaveParentLanes is checkParentLanes for the members of a grouped spend wave
+// (spendWaveGrouped), in one read: each member without a full copy of its parents' valid positions
+// has its parents read again, as its own spend-only call would, and is refused for one found
+// without a lane position. It returns the refusals by list index, and positions with the read
+// added, for fillSpendLanes. Off and lenient, it refuses nothing and adds nothing.
+func checkWaveParentLanes(ctx context.Context, s any, txs []*bt.Tx, toSpend []int, lanes *listLanes,
+	positions map[chainhash.Hash]uint64) (map[int]error, map[chainhash.Hash]uint64) {
+	strict, ok := findIn[LaneStrictStore](s)
+	if !ok || !strict.LaneStrict() {
+		return nil, positions
+	}
+
+	reader, ok := findIn[LanePositionReader](s)
+	if !ok {
+		return nil, positions
+	}
+
+	var (
+		unread  []int
+		parents []chainhash.Hash
+	)
+
+	seen := make(map[chainhash.Hash]struct{})
+
+	for _, i := range toSpend {
+		if txs[i] == nil || len(txs[i].Inputs) == 0 {
+			continue
+		}
+
+		own := distinctParents(txs[i])
+		if copied := lanes.copyOf(i); len(copied) == len(own) && allValid(copied) {
+			continue
+		}
+
+		unread = append(unread, i)
+
+		for _, parent := range own {
+			if _, dup := seen[parent]; !dup {
+				seen[parent] = struct{}{}
+				parents = append(parents, parent)
+			}
+		}
+	}
+
+	if len(unread) == 0 {
+		return nil, positions
+	}
+
+	refused := make(map[int]error)
+
+	read, err := reader.ReadLanePositions(ctx, parents)
+	if err != nil {
+		err = errors.NewStorageError("[SpendAndCreateMulti] reading the lane positions of the spend wave's parents", err)
+		for _, i := range unread {
+			refused[i] = err
+		}
+
+		return refused, positions
+	}
+
+	merged := make(map[chainhash.Hash]uint64, len(positions)+len(read))
+	for parent, position := range positions {
+		merged[parent] = position
+	}
+
+	for parent, position := range read {
+		merged[parent] = position
+	}
+
+	for _, i := range unread {
+		for _, in := range txs[i].Inputs {
+			if position, found := read[*in.PreviousTxIDChainHash()]; found && !lane.Valid(position) {
+				refused[i] = NewLaneParentMissingError(in.PreviousTxIDChainHash(), in.PreviousTxOutIndex)
+
+				break
+			}
+		}
+	}
+
+	return refused, merged
+}
+
 // fillSpendLanes answers, from the parent positions checkParentLanes read, each spend that did not
 // answer its parent's position itself.
 func fillSpendLanes(spends []*Spend, positions map[chainhash.Hash]uint64) {
