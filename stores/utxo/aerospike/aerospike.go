@@ -256,6 +256,12 @@ type Store struct {
 	// txid and era, because the same parent rebuilt for each era keeps different outputs.
 	externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
 
+	// externalOutputsCache caches the outpoint batcher's form of an external parent
+	// (externalParentOutputs): its outputs as a pointer-free table and script slab.
+	// It is a third cache rather than a new value for externalOutpointsCache, whose
+	// readers want a *bt.Tx.
+	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
+
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
 	indexOnce        sync.Once     // Ensures index creation/wait is only done once per process
@@ -427,6 +433,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	var (
 		externalTxCache        *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
 		externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
+		externalOutputsCache   *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 	)
 
 	// Bounded: these hold whole transactions, external storage is the path taken by
@@ -436,6 +443,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
 		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
+		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *externalOutputs](10*time.Second, maxItems)
 	}
 
 	// Initialize external store semaphore if concurrency limit is set
@@ -457,6 +465,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:          utxoBatchSize,
 		externalTxCache:        externalTxCache,
 		externalOutpointsCache: externalOutpointsCache,
+		externalOutputsCache:   externalOutputsCache,
 		externalStoreSem:       externalStoreSem,
 		batcherWait:            batcherWaitTimeout(tSettings),
 	}
@@ -975,6 +984,11 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		if s.lockedBatcher != nil {
 			s.lockedBatcher.Close()
+		}
+
+		// The outpoint batcher has drained, so nothing reads this cache any more.
+		if s.externalOutputsCache != nil {
+			s.externalOutputsCache.Stop()
 		}
 
 		// Drains complete; close the external blob store (created in

@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -76,6 +77,22 @@ func TestParentOutputsForValidationExternalParent(t *testing.T) {
 	require.Equal(t, []byte(*parent.Outputs[last].LockingScript), []byte(*answers[0].LockingScript))
 
 	require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[1].Status)
+
+	// Block validation's decorator reads the parent through the same batch.
+	spending := func(vout uint32) *bt.Tx {
+		input := &bt.Input{PreviousTxOutIndex: vout, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+		require.NoError(t, input.PreviousTxIDAdd(parent.TxIDChainHash()))
+
+		return &bt.Tx{Inputs: []*bt.Input{input}}
+	}
+
+	child := spending(last)
+	require.NoError(t, store.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{child}))
+	require.Equal(t, parent.Outputs[last].Satoshis, child.Inputs[0].PreviousTxSatoshis)
+	require.Equal(t, []byte(*parent.Outputs[last].LockingScript), []byte(*child.Inputs[0].PreviousTxScript))
+
+	err = store.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{spending(last + 1)})
+	require.True(t, errors.Is(err, errors.ErrTxInvalid), "spending past the end is invalid: %v", err)
 }
 
 // A cancelled context fails the whole call rather than answering any slot.
