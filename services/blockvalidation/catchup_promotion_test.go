@@ -244,6 +244,7 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	}{
 		{"failed eleven blocks behind stays catching", failed, 11, nil, blockchain.FSMStateCATCHINGBLOCKS, 0},
 		{"failed ten blocks behind runs", failed, 10, nil, blockchain.FSMStateRUNNING, 1},
+		{"failed at the tip runs", failed, 1, nil, blockchain.FSMStateRUNNING, 1},
 		{"succeeded far behind runs", nil, 100, nil, blockchain.FSMStateRUNNING, 1},
 		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), blockchain.FSMStateRUNNING, 1},
 	} {
