@@ -53,7 +53,7 @@ Stop teranode first. The pruner could otherwise delete a record while its .outpu
 written, which leaves the .outputs file behind.
 
 Do not run it on a node that ever synced with the catch-up checkpoint override
-(blockvalidation_catchup_checkpoint_hash or _height): its records below the checkpoint may not be on
+(blockvalidation_catchup_checkpoint_hash with _height): its records below the checkpoint may not be on
 the checkpointed chain. While the override is set the command trims nothing.
 
 --dry-run writes no file and changes no transaction record. Opening the store still does its normal

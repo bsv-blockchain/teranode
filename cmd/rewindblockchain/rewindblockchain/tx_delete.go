@@ -2,9 +2,12 @@ package rewindblockchain
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
@@ -55,6 +58,94 @@ func (e *env) flushCollector(ctx context.Context, c *removalCollector) error {
 	return nil
 }
 
+// partitionBlockIDs splits a transaction's block IDs into those the rewind deletes and those
+// that survive it.
+func (pf *preflightResult) partitionBlockIDs(blockIDs []uint32) (deleted, surviving []uint32) {
+	for _, id := range blockIDs {
+		if _, ok := pf.deleteByID[id]; ok {
+			deleted = append(deleted, id)
+		} else {
+			surviving = append(surviving, id)
+		}
+	}
+
+	return deleted, surviving
+}
+
+// maxUnrecordedInputsListed is how many of the refused transactions refuseUnrecordedInputs names.
+const maxUnrecordedInputsListed = 5
+
+// refuseUnrecordedInputs reads every transaction phase 2 would delete outright from a block at or
+// below the highest hardcoded checkpoint, and refuses the rewind before anything is written when
+// one of them has no recorded inputs. Phase 2 cannot unspend such a transaction's parents, and
+// meeting it part-way through a block would leave the block half rewound. Only those heights are
+// read: the aerospike store writes a record without its inputs (trimmed, or without its body) only
+// there. A record seeded from a UTXO snapshot has none either; deleteTxWithParents still refuses it.
+func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) error {
+	var (
+		refused []string
+		count   int
+	)
+
+	checkpoints := e.settings.ChainCfgParams.Checkpoints
+
+	for _, bl := range pf.deleteList {
+		if !model.BelowCheckpoint(checkpoints, bl.height) {
+			continue
+		}
+
+		block, _, err := e.blockchainStore.GetBlock(ctx, bl.hash)
+		if err != nil {
+			return errors.NewStorageError("GetBlock", err)
+		}
+
+		// A block whose subtrees cannot be read fails phase 2 before it deletes any of its
+		// transactions, as it did before this check; that error is phase 2's to report.
+		subtrees, err := block.GetSubtrees(ctx, e.logger, e.subtreeStore, e.concurrency)
+		if err != nil {
+			e.logger.Warnf("could not read the subtrees of block %s (height %d) to check its transactions' recorded inputs: %v", bl.hash.String(), bl.height, err)
+			continue
+		}
+
+		height := bl.height
+
+		if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
+			meta, getErr := e.utxoStore.Get(ctx, hash, fields.Tx, fields.BlockIDs)
+			if getErr != nil {
+				if isNotFound(getErr) {
+					return nil
+				}
+
+				return errors.NewStorageError("failed to Get tx %s", hash.String(), getErr)
+			}
+
+			if _, survivors := pf.partitionBlockIDs(meta.BlockIDs); len(survivors) > 0 {
+				return nil
+			}
+
+			if meta.Tx != nil && utxo.RequireRecordedInputs(meta.Tx, hash) == nil {
+				return nil
+			}
+
+			count++
+			if len(refused) < maxUnrecordedInputsListed {
+				refused = append(refused, fmt.Sprintf("%s (height %d)", hash.String(), height))
+			}
+
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	if count == 0 {
+		return nil
+	}
+
+	return errors.NewProcessingError("%d transactions in the blocks to rewind have no recorded inputs, so the spends of their parents cannot be undone; nothing was changed. They were stored trimmed or without their body below the checkpoint, and only a resync of those heights removes them. First: %s",
+		count, strings.Join(refused, ", "))
+}
+
 // deleteTxWithParents implements the full helper described in the plan:
 //   - Fetches tx + metadata.
 //   - If the tx is still referenced by a surviving block, trims only the
@@ -78,18 +169,7 @@ func (e *env) deleteTxWithParents(ctx context.Context, txHash *chainhash.Hash, p
 		return false, errors.NewStorageError("failed to Get tx %s", txHash.String(), err)
 	}
 
-	// Partition BlockIDs into surviving vs deleted.
-	var (
-		deletedHits []uint32
-		survivors   []uint32
-	)
-	for _, id := range meta.BlockIDs {
-		if _, ok := pf.deleteByID[id]; ok {
-			deletedHits = append(deletedHits, id)
-		} else {
-			survivors = append(survivors, id)
-		}
-	}
+	deletedHits, survivors := pf.partitionBlockIDs(meta.BlockIDs)
 
 	if len(survivors) > 0 {
 		// Tx is still on at least one surviving block. Trim BlockIDs rather

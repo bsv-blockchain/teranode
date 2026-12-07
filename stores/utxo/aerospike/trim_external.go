@@ -14,7 +14,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -28,7 +27,7 @@ import (
 // passes), and every block the create carries is at or below the highest hardcoded checkpoint.
 func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 	if !s.settings.UtxoStore.TrimExternalBelowCheckpoint || !bItem.proven || len(bItem.blockIDs) == 0 ||
-		bItem.conflicting || catchupCheckpointOverridden(s.settings) {
+		bItem.conflicting || catchupCheckpointConfigured(s.settings) {
 		return false
 	}
 
@@ -45,13 +44,6 @@ func (s *Store) trimsExternalAtCreate(bItem *BatchStoreItem) bool {
 	}
 
 	return true
-}
-
-// catchupCheckpointOverridden reports whether catch-up may prove headers against a configured
-// checkpoint instead of the hardcoded ones, in which case a height at or below the hardcoded
-// checkpoint does not prove the block is on the checkpointed chain, and nothing is trimmed.
-func catchupCheckpointOverridden(tSettings *settings.Settings) bool {
-	return tSettings.BlockValidation.CatchupCheckpointHash != "" || tSettings.BlockValidation.CatchupCheckpointHeight != 0
 }
 
 // externalTxBlob returns the bytes and file type the external store keeps for a large
@@ -83,6 +75,18 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 	}
 
 	return blob, fileformat.FileTypeOutputs
+}
+
+// externalFileOverwrite is the option a create adds to its external file write. A trimmed create
+// overwrites an .outputs file already there. A .tx file of the same txid holds the same bytes and
+// is re-hashed when read, but an .outputs file left by a UTXO snapshot seed holds only the outputs
+// that were unspent at the snapshot, and readers do not re-hash .outputs.
+func externalFileOverwrite(fileType fileformat.FileType) []options.FileOption {
+	if fileType != fileformat.FileTypeOutputs {
+		return nil
+	}
+
+	return []options.FileOption{options.WithAllowOverwrite(true)}
 }
 
 // Keep the reference bin small enough to fit alongside the master record's other bins.
@@ -194,7 +198,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, prov
 		return outcome, nil
 	}
 
-	if catchupCheckpointOverridden(s.settings) {
+	if catchupCheckpointConfigured(s.settings) {
 		return TrimExternalOverridden, nil
 	}
 

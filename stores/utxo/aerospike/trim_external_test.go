@@ -244,8 +244,10 @@ var trimGuardCases = []struct {
 	inputs  int
 	outcome TrimExternalOutcome
 }{
-	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHash = "00" }}, 0, 0, TrimExternalOverridden},
-	{"catch-up checkpoint override height set", []func(*settings.Settings){func(s *settings.Settings) { s.BlockValidation.CatchupCheckpointHeight = 5 }}, 0, 0, TrimExternalOverridden},
+	{"catch-up checkpoint override set", []func(*settings.Settings){func(s *settings.Settings) {
+		s.BlockValidation.CatchupCheckpointHash = "00"
+		s.BlockValidation.CatchupCheckpointHeight = 5
+	}}, 0, 0, TrimExternalOverridden},
 	{"a kept output index at the reader bound", nil, 1, 0, TrimExternalBeyondReadBound},
 	{"more inputs than the record keeps references for", nil, 0, -1, TrimExternalTooManyInputs},
 }
@@ -262,6 +264,28 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			}
 
 			tx := createMined(t, store, layout.outputs, layout.height)
+
+			requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
+			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
+		})
+	}
+
+	// A file a UTXO snapshot seed left holds only the outputs unspent at the snapshot; readers do
+	// not re-hash .outputs, so the create must replace it. Both write sites: one record and pages.
+	for _, layout := range []trimLayout{trimLayouts[0], trimLayouts[4]} {
+		t.Run("trims: replaces an .outputs file already there, "+layout.name, func(t *testing.T) {
+			store := newTrimTestStore(t, true)
+			store.trimInputLimitForTest = 1
+			if layout.pageOf > 0 {
+				store.utxoBatchSize = layout.pageOf
+			}
+
+			tx := largeTx(t, layout.outputs)
+			stale := utxopersister.UTXOWrapper{TxID: *tx.TxIDChainHash(), Height: layout.height}
+			require.NoError(t, store.externalStore.Set(context.Background(), tx.TxIDChainHash()[:], fileformat.FileTypeOutputs, stale.Bytes()))
+
+			_, err := store.Create(context.Background(), tx, layout.height, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: layout.height}), utxo.WithCheckpointProven())
+			require.NoError(t, err)
 
 			requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
 			requireTrimmedShape(t, store, tx, layout.height, layout.kept)

@@ -669,6 +669,42 @@ func (s *deleteFailsOnce) Delete(ctx context.Context, hash *chainhash.Hash) erro
 	return s.Store.Delete(ctx, hash)
 }
 
+// inputsNotRecorded answers Get for one tx without its inputs, as the aerospike store does for a record
+// trimmed or stored without its body below the checkpoint.
+type inputsNotRecorded struct {
+	utxostore.Store
+	target chainhash.Hash
+}
+
+func (s *inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, getFields ...fields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, getFields...)
+	if err == nil && data != nil && data.Tx != nil && *hash == s.target {
+		stripped := data.Tx.Clone()
+		stripped.Inputs = nil
+		data.Tx = stripped
+	}
+
+	return data, err
+}
+
+// A tx whose inputs are not recorded cannot be saved with the previous outputs it spends, so moving
+// its block back fails before anything is deleted.
+func TestRemoveCoinbaseUtxosRefusesATxWithoutRecordedInputs(t *testing.T) {
+	ctx := context.Background()
+	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+
+	first, second := createCoinbaseChain(t, ctx, stp, block)
+
+	stp.utxoStore = &inputsNotRecorded{Store: stp.utxoStore, target: *second.TxIDChainHash()}
+
+	require.ErrorIs(t, stp.removeCoinbaseUtxos(ctx, block), errors.ErrProcessing)
+
+	for name, tx := range map[string]*bt.Tx{"coinbase": block.CoinbaseTx, "first": first, "second": second} {
+		_, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash())
+		require.NoError(t, err, "%s must not be deleted", name)
+	}
+}
+
 // DeleteWithParents clears the parent references of a tx before it deletes the tx. If the delete
 // fails, the coinbase output no longer names the tx, so a retry does not walk to it. The saved file
 // still lists it, and the retry must delete what the file lists.
