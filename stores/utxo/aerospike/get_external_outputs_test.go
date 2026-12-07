@@ -558,9 +558,9 @@ func almostShared(fill byte) []byte {
 	return bytes.Repeat([]byte{fill}, sharedScriptBytes-1)
 }
 
-// TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint pins the sendrawtransaction case: inputs
-// spending one external output each copied its script out of the parent, so about 100,000 of them
-// on a script just under sharedScriptBytes held 6 to 8 GiB during the maxrawtxfee check.
+// TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint pins that inputs on one external output
+// whose script is onceScriptBytes or more share one copy, across the items and transactions of a
+// batch, so many inputs on one output do not each copy its script.
 func TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint(t *testing.T) {
 	ctx := context.Background()
 	s := newExternalBatchStore(t, 16)
