@@ -89,8 +89,30 @@ type reorgScenarioConfig struct {
 	// lostChildOfPending is how many lost-block transactions C (in B, not in the winners, not
 	// pending) spend a lost-block transaction X that is also pending. They come first among the X
 	// transactions, so lostAlsoPending must cover them. See the order of today's slow path in
-	// TestReorgScenario_SlowPathPublishesLostChildBeforePendingParent.
+	// TestReorgScenario_SlowPathPublishesLostChildAfterPendingParent.
 	lostChildOfPending int
+
+	// pendingSpendsLostChild makes the first of the pendingSpendsLost pending transactions spend the
+	// last lost-block child C instead of its own raw D1 parent. It sits in the pending set ahead of
+	// C's parent X, so the move-back must keep it behind C too.
+	pendingSpendsLostChild bool
+
+	// lostChildParentsInWinners puts the X transactions the lost-block children spend in the winning
+	// blocks too (B, P and F), as when the winning miner mined X as well.
+	lostChildParentsInWinners bool
+
+	// lostChildrenInWinners puts the lost-block children in the winning blocks too, as when the
+	// winning miner mined them (without their parent X unless lostChildParentsInWinners is set).
+	lostChildrenInWinners bool
+
+	// lostChildChain makes the lost-block children a chain instead of one child per X: the first
+	// spends X, and each following one spends the one before it (C spends X, D spends C).
+	lostChildChain bool
+
+	// lostChildTwoParents makes each lost-block child also spend a second X, X number
+	// lostChildOfPending+j for child j, so lostAlsoPending must cover twice the children. The
+	// second X comes later in the pending set, so the child follows the later of its two parents.
+	lostChildTwoParents bool
 
 	// coinbaseChildren is how many pending transactions spend B's coinbase. They are real
 	// transactions with records in the UTXO store, and never hits. The slow path deletes them with
@@ -362,8 +384,13 @@ func (sc *reorgScenario) rawD1Tx(t testing.TB, i int) *bt.Tx {
 
 	// A lost-block child of a pending X spends X's output instead of a confirmed parent.
 	childBase := sc.cfg.lostAlsoPending + sc.cfg.pendingSpendsLost
+	parents := []chainhash.Hash{parent}
+
 	if i >= childBase && i < childBase+sc.cfg.lostChildOfPending {
-		parent = *sc.rawD1Txs[i-childBase].TxIDChainHash()
+		parents = nil
+		for _, p := range sc.lostChildParents(i - childBase) {
+			parents = append(parents, *sc.rawD1Txs[p].TxIDChainHash())
+		}
 	}
 
 	// A lost-block conflict winner is the winner of a pair, which is also built here.
@@ -375,14 +402,18 @@ func (sc *reorgScenario) rawD1Tx(t testing.TB, i int) *bt.Tx {
 		return pair.winner
 	}
 
-	in := &bt.Input{PreviousTxOutIndex: 0, PreviousTxSatoshis: 10_000, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{})}
-	require.NoError(t, in.PreviousTxIDAdd(&parent))
+	tx := bt.NewTx()
+
+	for _, parent := range parents {
+		in := &bt.Input{PreviousTxOutIndex: 0, PreviousTxSatoshis: 10_000, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{})}
+		require.NoError(t, in.PreviousTxIDAdd(&parent))
+
+		tx.Inputs = append(tx.Inputs, in)
+	}
 
 	var data [8]byte
 	binary.LittleEndian.PutUint64(data[:], sc.cfg.seed<<40^uint64(i))
 
-	tx := bt.NewTx()
-	tx.Inputs = []*bt.Input{in}
 	tx.Outputs = []*bt.Output{{Satoshis: 9_000, LockingScript: bscript.NewFromBytes(append([]byte{0x6a, 0x08}, data[:]...))}}
 
 	return tx
@@ -406,6 +437,10 @@ func newReorgScenario(t testing.TB, cfg reorgScenarioConfig) *reorgScenario {
 	rawD1Count := cfg.lost - lostShared
 	require.LessOrEqual(t, cfg.lostAlsoPending, rawD1Count, "lostAlsoPending transactions are part of raw D1")
 	require.LessOrEqual(t, cfg.lostChildOfPending, cfg.lostAlsoPending, "each lost-block child spends one X")
+	if cfg.lostChildTwoParents {
+		require.LessOrEqual(t, 2*cfg.lostChildOfPending, cfg.lostAlsoPending, "each lost-block child spends two X")
+		require.False(t, cfg.lostChildChain, "a child is a chain link or has two parents, not both")
+	}
 	require.LessOrEqual(t, cfg.lostAlsoPending+cfg.pendingSpendsLost+cfg.lostChildOfPending+cfg.conflictsInLost, rawD1Count, "room for the lost-block children and conflict winners")
 
 	sc.rawD1Txs = make([]*bt.Tx, rawD1Count)
@@ -430,6 +465,7 @@ func newReorgScenario(t testing.TB, cfg reorgScenarioConfig) *reorgScenario {
 	}
 
 	rng.Shuffle(len(sc.lostIDs), func(i, j int) { sc.lostIDs[i], sc.lostIDs[j] = sc.lostIDs[j], sc.lostIDs[i] })
+	sc.orderLostChildrenAfterParents()
 
 	// The pending set, with the first lostAlsoPending raw D1 transactions spread through it.
 	sc.pendingIDs = make([]scenarioID, 0, cfg.pending)
@@ -485,6 +521,18 @@ func newReorgScenario(t testing.TB, cfg reorgScenarioConfig) *reorgScenario {
 
 	for _, pos := range candidates[:hitCount] {
 		sc.winnerIDs = append(sc.winnerIDs, sc.pendingIDs[pos])
+	}
+
+	if cfg.lostChildParentsInWinners {
+		for x := range cfg.lostChildOfPending {
+			sc.winnerIDs = append(sc.winnerIDs, kindRawD1|scenarioID(x))
+		}
+	}
+
+	if cfg.lostChildrenInWinners {
+		for j := range cfg.lostChildOfPending {
+			sc.winnerIDs = append(sc.winnerIDs, kindRawD1|scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost+j))
+		}
 	}
 
 	for i := range cfg.winnerOnly {
@@ -749,7 +797,13 @@ func (sc *reorgScenario) addParentEdges(t testing.TB, synthetic, rawD1Count int)
 
 	for j := range cfg.pendingSpendsLost {
 		child := free((2*j + 1) * synthetic / (2 * cfg.pendingSpendsLost))
-		sc.extraParent[kindPending|scenarioID(child)] = scenarioOutpoint{kindRawD1 | scenarioID(cfg.lostAlsoPending+j), 0}
+		target := cfg.lostAlsoPending + j
+		if cfg.pendingSpendsLostChild && j == 0 {
+			require.Positive(t, cfg.lostChildOfPending, "pendingSpendsLostChild needs a lost-block child")
+			target = cfg.lostAlsoPending + cfg.pendingSpendsLost + cfg.lostChildOfPending - 1
+		}
+
+		sc.extraParent[kindPending|scenarioID(child)] = scenarioOutpoint{kindRawD1 | scenarioID(target), 0}
 	}
 
 	for j := range cfg.pendingChains {
@@ -1239,9 +1293,163 @@ func (sc *reorgScenario) winnerNotLost() []chainhash.Hash {
 // the pending transactions) in B's order, then P minus F in P's order, without the transactions the
 // removeMap or the coinbase and conflict cleanup took out.
 func (sc *reorgScenario) expectedOrderAfter() []chainhash.Hash {
-	effectiveD1 := filter(sc.lostOrder(), func(h chainhash.Hash) bool { return !sc.inWinners(h) && !sc.inPending(h) && !sc.dropped(h) })
+	children, parents := sc.heldLostChildren()
+	isHeld := sc.hashSet(nil)
 
-	return append(effectiveD1, filter(sc.pendingOrder(), func(h chainhash.Hash) bool { return !sc.inWinners(h) && !sc.dropped(h) })...)
+	for _, c := range children {
+		isHeld[c] = struct{}{}
+	}
+
+	effectiveD1 := filter(sc.lostOrder(), func(h chainhash.Hash) bool {
+		_, held := isHeld[h]
+
+		return !held && !sc.inWinners(h) && !sc.inPending(h) && !sc.dropped(h)
+	})
+	pending := filter(sc.pendingOrder(), func(h chainhash.Hash) bool { return !sc.inWinners(h) && !sc.dropped(h) })
+
+	if len(children) == 0 {
+		return append(effectiveD1, pending...)
+	}
+
+	// A held-back child follows the last of its parents in the order built so far, with the pending
+	// transactions in their own order; children that become ready together keep B's order. A pending
+	// transaction that spends a held-back child waits for it the same way. A transaction a winning
+	// block mined takes its place in this walk but is not in the result.
+	isChild := make(map[chainhash.Hash]struct{}, len(children))
+	for _, c := range children {
+		isChild[c] = struct{}{}
+	}
+
+	waiting := slices.Clone(children)
+	pendingParents := make(map[chainhash.Hash][]chainhash.Hash)
+
+	for id, e := range sc.extraParent {
+		if _, ok := isChild[sc.hash(e.parent)]; ok {
+			pendingParents[sc.hash(id)] = []chainhash.Hash{sc.hash(e.parent)}
+		}
+	}
+
+	order := effectiveD1
+	emitted := make(map[chainhash.Hash]struct{}, len(pending))
+	done := make(map[chainhash.Hash]struct{}, len(children))
+
+	ready := func(h chainhash.Hash) bool {
+		ps := parents[h]
+		if ps == nil {
+			ps = pendingParents[h]
+		}
+
+		for _, p := range ps {
+			if _, ok := emitted[p]; !ok {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	emit := func(h chainhash.Hash) {
+		emitted[h] = struct{}{}
+
+		if !sc.inWinners(h) {
+			order = append(order, h)
+		}
+	}
+
+	for _, h := range filter(sc.pendingOrder(), func(h chainhash.Hash) bool { return !sc.dropped(h) }) {
+		if _, spendsChild := pendingParents[h]; spendsChild && !ready(h) {
+			waiting = append(waiting, h)
+
+			continue
+		}
+
+		emit(h)
+
+		for released := true; released; {
+			released = false
+
+			for _, w := range waiting {
+				if _, already := done[w]; already || !ready(w) {
+					continue
+				}
+
+				emit(w)
+				done[w] = struct{}{}
+				released = true
+			}
+		}
+	}
+
+	return order
+}
+
+// lostChildParents is the raw D1 indexes lost-block child j spends.
+func (sc *reorgScenario) lostChildParents(j int) []int {
+	cfg := sc.cfg
+	childBase := cfg.lostAlsoPending + cfg.pendingSpendsLost
+
+	switch {
+	case cfg.lostChildChain && j > 0:
+		return []int{childBase + j - 1}
+	case cfg.lostChildTwoParents:
+		return []int{j, cfg.lostChildOfPending + j}
+	default:
+		return []int{j}
+	}
+}
+
+// orderLostChildrenAfterParents puts the X transactions and the lost-block children in B in an order
+// that has every parent before its child, as a block does; the shuffle does not. It reuses the
+// positions those transactions already hold, so the rest of B keeps its order.
+func (sc *reorgScenario) orderLostChildrenAfterParents() {
+	n := sc.cfg.lostChildOfPending
+	if n == 0 {
+		return
+	}
+
+	childBase := sc.cfg.lostAlsoPending + sc.cfg.pendingSpendsLost
+	inOrder := make([]scenarioID, 0, sc.cfg.lostAlsoPending+n)
+
+	for x := range sc.cfg.lostAlsoPending {
+		inOrder = append(inOrder, kindRawD1|scenarioID(x))
+	}
+
+	for j := range n {
+		inOrder = append(inOrder, kindRawD1|scenarioID(childBase+j))
+	}
+
+	role := make(map[scenarioID]struct{}, len(inOrder))
+	for _, id := range inOrder {
+		role[id] = struct{}{}
+	}
+
+	next := 0
+
+	for i, id := range sc.lostIDs {
+		if _, ok := role[id]; ok {
+			sc.lostIDs[i] = inOrder[next]
+			next++
+		}
+	}
+}
+
+// heldLostChildren is the lost-block children the move-back holds back, in B's order, each with the
+// raw D1 transactions it spends that are not on chain after the move-back (the X and, in a chain,
+// the children before it).
+func (sc *reorgScenario) heldLostChildren() (children []chainhash.Hash, parents map[chainhash.Hash][]chainhash.Hash) {
+	parents = make(map[chainhash.Hash][]chainhash.Hash)
+	childBase := sc.cfg.lostAlsoPending + sc.cfg.pendingSpendsLost
+
+	for j := range sc.cfg.lostChildOfPending {
+		c := sc.hash(kindRawD1 | scenarioID(childBase+j))
+		children = append(children, c)
+
+		for _, p := range sc.lostChildParents(j) {
+			parents[c] = append(parents[c], sc.hash(kindRawD1|scenarioID(p)))
+		}
+	}
+
+	return children, parents
 }
 
 // expectedMarkFalse is what the reorg marks off the longest chain: raw D1, less the transactions that

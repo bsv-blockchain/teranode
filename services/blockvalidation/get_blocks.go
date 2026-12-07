@@ -307,7 +307,7 @@ func (u *Server) blockWorker(ctx context.Context, workerID int, workQueue <-chan
 					if err == nil && !alreadyStored {
 						fetchFn := u.fetchSubtreeDataForBlockFn
 						if fetchFn == nil {
-							fetchFn = u.fetchSubtreeDataForBlock
+							fetchFn = u.fetchSubtreeDataForCatchup
 						}
 
 						contributingPeers, freshlyWritten, err = fetchFn(ctx, work.block, peerID, baseURL)
@@ -460,6 +460,21 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 // locally — for removeCatchupSubtreeFiles to later restrict deletion to on a corrupt verdict
 // (bitcoin-sv/teranode#4692).
 func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
+	return u.fetchSubtreeDataForBlockWith(gCtx, block, peerID, baseURL, newSubtreeFreshness())
+}
+
+// fetchSubtreeDataForCatchup is fetchSubtreeDataForBlock for catch-up's block workers. A subtree
+// data body whose block another path stored during the fetch is not written: see
+// fetchAndStoreSubtreeData.
+func (u *Server) fetchSubtreeDataForCatchup(gCtx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
+	freshness := newSubtreeFreshness()
+	freshness.skipStoredBlock = true
+
+	return u.fetchSubtreeDataForBlockWith(gCtx, block, peerID, baseURL, freshness)
+}
+
+// fetchSubtreeDataForBlockWith is fetchSubtreeDataForBlock with the attempt's freshness tracker.
+func (u *Server) fetchSubtreeDataForBlockWith(gCtx context.Context, block *model.Block, peerID, baseURL string, freshness *subtreeFreshness) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(gCtx, "fetchSubtreeDataForBlock",
 		tracing.WithParentStat(u.stats),
 		tracing.WithLogMessage(u.logger, "[catchup:fetchSubtreeDataForBlock][%s] fetching subtree data for block with %d subtrees", block.Hash().String(), len(block.Subtrees)),
@@ -472,9 +487,8 @@ func (u *Server) fetchSubtreeDataForBlock(gCtx context.Context, block *model.Blo
 		return nil, nil, nil
 	}
 
-	// Scoped to this single fetch attempt for this block — never reused across blocks or
-	// across attempts (bitcoin-sv/teranode#4692).
-	freshness := newSubtreeFreshness()
+	// freshness is scoped to this single fetch attempt for this block, never reused across
+	// blocks or across attempts.
 
 	// Track which peers contributed subtree data for this block
 	var peersMu sync.Mutex
@@ -1106,6 +1120,22 @@ func (u *Server) fetchAndStoreSubtreeData(ctx context.Context, block *model.Bloc
 		}
 
 		return newMismatchedSubtreeDataError(peerID, baseURL, subtreeHash, idx, expected, got)
+	}
+
+	// Catch-up's fetch of a large body can take minutes, and legacy sync may store the same block
+	// meanwhile. Validation then finds the block stored and never reads this body, and its delete
+	// height has usually passed already, so it is not written. A failed lookup writes it, as before.
+	if freshness.skipsStoredBlock() {
+		stored, storedErr := u.blockStoredSinceHeaders(ctx, block)
+
+		switch {
+		case storedErr != nil:
+			u.logger.Warnf("[catchup:fetchAndStoreSubtreeData][%s] could not check whether the block was stored while subtree data %s was fetched, writing it: %v", block.Hash().String(), subtreeHash.String(), storedErr)
+		case stored:
+			u.logger.Infof("[catchup:fetchAndStoreSubtreeData][%s] block was stored while subtree data %s was fetched, not writing it", block.Hash().String(), subtreeHash.String())
+
+			return nil
+		}
 	}
 
 	// Stream the transactions straight into the store instead of building a second complete

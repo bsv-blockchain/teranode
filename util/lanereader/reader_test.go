@@ -1945,3 +1945,41 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
 	})
 }
+
+// MinedOnMainChain is the stuck-flag clear's judge at rows and lanes: a position in a row of a block on
+// the main chain is mined, and an index not built yet, a missing position or an unlisted one is not.
+func TestReaderMinedOnMainChain(t *testing.T) {
+	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
+
+	mined, reason := r.MinedOnMainChain(lane.Pack(3, 2))
+	require.False(t, mined)
+	require.Equal(t, "not_ready", reason, "no index yet")
+
+	mined, reason = r.MinedOnMainChain(lane.None)
+	require.False(t, mined)
+	require.Equal(t, "not_ready", reason, "no index yet, whatever the position")
+
+	var none *Reader
+
+	mined, reason = none.MinedOnMainChain(lane.None)
+	require.False(t, mined)
+	require.Equal(t, "not_ready", reason, "a nil Reader")
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)},
+		[]lane.MapRow{{Lane: 3, First: 1, Last: 5, Tag: lane.RowTagRange}}))
+	require.NoError(t, idx.SetTip(benchBlockHash(1)))
+	r.idx.Store(idx)
+
+	mined, reason = r.MinedOnMainChain(lane.Pack(3, 2))
+	require.True(t, mined)
+	require.Empty(t, reason)
+
+	mined, reason = r.MinedOnMainChain(lane.Pack(3, 9))
+	require.False(t, mined)
+	require.Equal(t, "not_mined", reason)
+
+	mined, reason = r.MinedOnMainChain(lane.None)
+	require.False(t, mined)
+	require.Equal(t, "no_position", reason)
+}
