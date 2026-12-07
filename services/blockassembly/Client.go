@@ -894,11 +894,13 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 }
 
 // GetBlockAssemblyProcessedBlock retrieves the block block assembly has finished moving
-// to, without waiting on its subtree-processor main loop.
+// to. A block assembly with this call answers without waiting on its subtree-processor
+// main loop.
 //
 // A block assembly built before this call answers Unimplemented. The height then comes
-// from GetBlockAssemblyState, as it did before, so a block validation upgraded ahead of
-// block assembly keeps working at the old pace instead of failing every readiness wait.
+// from GetBlockAssemblyState, as it did before, which can wait on that loop, so a block
+// validation upgraded ahead of block assembly keeps working at the old pace instead of
+// failing every readiness wait.
 //
 // Parameters:
 //   - ctx: Context for cancellation

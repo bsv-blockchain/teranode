@@ -37,7 +37,7 @@ This aggressive configuration is intentional to support fast catchup when proces
 
 The function returns immediately (no error) if the block assembly client is nil, which supports testing scenarios.
 
-It reads block assembly's height with `GetBlockAssemblyProcessedBlock`, which answers without waiting on block assembly's subtree processor loop. `GetBlockAssemblyState` also fetches the subtree hashes through that loop, so the wait for block N+1 used to queue behind block assembly's move to block N. Block assembly raises the processed height only when a move succeeds, and lowers it to the common ancestor before a reorg or reset removes coinbases. A check that passed before a reorg starts is not revoked by it. Until block assembly's startup has run its coinbase check below the tip, the call returns an error and the wait retries.
+It reads block assembly's height with `GetBlockAssemblyProcessedBlock`, which a block assembly with that call answers without waiting on its subtree processor loop; against an older one the client falls back to `GetBlockAssemblyState` and waits as before. `GetBlockAssemblyState` also fetches the subtree hashes through that loop, so the wait for block N+1 used to queue behind block assembly's move to block N. Block assembly raises the processed height only when a move succeeds, and before a reorg or reset removes coinbases it lowers it to their common ancestor if it is above it. A check that passed before a reorg starts is not revoked by it. Until block assembly's startup has run its coinbase check below the tip, the call returns an error and the wait retries.
 
 ### Integration Points
 

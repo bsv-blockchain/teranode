@@ -22,8 +22,10 @@ import (
 // blockchain state from running too far ahead of block assembly, which would cause
 // coinbase maturity checks to fail incorrectly in the UTXO store.
 //
-// It reads block assembly's height through GetBlockAssemblyProcessedBlock, which does
-// not wait on block assembly's subtree-processor main loop. GetBlockAssemblyState also
+// It reads block assembly's height through GetBlockAssemblyProcessedBlock, which a
+// block assembly with that call answers without waiting on its subtree-processor main
+// loop; against an older one the client falls back to GetBlockAssemblyState and waits
+// as before. GetBlockAssemblyState also
 // fetches the subtree hashes through that loop, so the check for block N+1 queued
 // behind block assembly's move to block N. Block assembly raises the processed height
 // only when a move succeeds, and lowers it before a reorg or reset removes coinbases.
