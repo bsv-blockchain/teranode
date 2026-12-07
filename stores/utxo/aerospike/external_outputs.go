@@ -98,12 +98,10 @@ func (e *externalOutputs) output(vout uint32) *bt.Output {
 	return &bt.Output{Satoshis: slot.satoshis, LockingScript: &script}
 }
 
-// Sizes heldBytes counts: one table entry, a map entry for a large script, and the objects of a
-// decoded output (the Output, its script header and the pointer to it).
+// Sizes heldBytes counts: one table entry and a map entry for a large script.
 const (
 	externalOutputSlotBytes  = 24
 	largeScriptEntryBytes    = 48
-	decodedOutputBytes       = 72
 	externalOutputsBaseBytes = 96
 )
 
@@ -116,22 +114,13 @@ func (e *externalOutputs) heldBytes() int64 {
 	return e.held
 }
 
-// measureHeldBytes counts what heldBytes reports. It walks every output of a decoded parent.
+// measureHeldBytes counts what heldBytes reports. A decoded parent is not weighed: it is
+// never kept in externalOutputsCache (see externalParentOutputs).
 func (e *externalOutputs) measureHeldBytes() int64 {
 	held := int64(externalOutputsBaseBytes) + int64(cap(e.slots))*externalOutputSlotBytes + int64(cap(e.scripts))
 
 	for _, script := range e.large {
 		held += largeScriptEntryBytes + int64(cap(script))
-	}
-
-	if e.decoded != nil {
-		for _, out := range e.decoded.Outputs {
-			held += 8
-
-			if out != nil && out.LockingScript != nil {
-				held += decodedOutputBytes + int64(cap(*out.LockingScript))
-			}
-		}
 	}
 
 	return held
@@ -142,8 +131,8 @@ func (e *externalOutputs) measureHeldBytes() int64 {
 // that reconstruction it is cached for ten seconds by txid and era, and a parent with fewer than
 // two live outputs is not cached, because nothing else will ask for it. The cache is bounded by
 // heldBytes, so a parent larger than its whole budget is returned and not kept here. A parent
-// read through a reader that cannot report its size is decoded instead, and that decoded copy
-// stays in the entry-count-bounded externalOutpointsCache as before.
+// read through a reader that cannot report its size is decoded instead and not kept here: its
+// decoded copy stays in the entry-count-bounded externalOutpointsCache as before.
 func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
 	if s.externalOutputsCache == nil {
 		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
@@ -159,7 +148,9 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 			return nil, false, err
 		}
 
-		return outputs, live >= 2, nil
+		// A decoded parent is already kept by externalOutpointsCache, which the decoding reader
+		// fills, so keeping it here too would only charge this budget for that cache's memory.
+		return outputs, live >= 2 && outputs.decoded == nil, nil
 	})
 }
 
@@ -249,10 +240,7 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 		}
 	}
 
-	outputs := &externalOutputs{decoded: tx}
-	outputs.held = outputs.measureHeldBytes()
-
-	return outputs, kept, nil
+	return &externalOutputs{decoded: tx}, kept, nil
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end sets short and
