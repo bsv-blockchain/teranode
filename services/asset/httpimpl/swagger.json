@@ -1957,7 +1957,7 @@
     },
     "/api/v1/utxos/status": {
       "post": {
-        "description": "Request body is identical to POST /api/v1/utxos (concatenated 36-byte records).\nResponse body is a JSON object with the best block read, a bestBlockChanged flag\nand one result per record in input order, each with status unspent, spent or\nunknown (with a reason), and where known the output value, the funding block and\nthe spender. At the default zero price the route accepts plain HTTP. Operators\ncan set a fixed price per batch, requiring an authenticated BRC-105 payment.",
+        "description": "Request body is identical to POST /api/v1/utxos (concatenated 36-byte records).\nResponse body is a JSON object with the best block read, a bestBlockChanged flag\nand one result per record in input order, each with status unspent, spent or\nunknown (with a reason), and where known the output value, the funding block and\nthe spender. The route is disabled until an operator sets a price.\nFree UTXO status is the operator's choice and may be withdrawn.\nA positive price requires an authenticated BRC-105 payment per batch.",
         "consumes": [
           "application/octet-stream"
         ],

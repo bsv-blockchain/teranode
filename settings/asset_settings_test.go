@@ -283,3 +283,21 @@ func TestAssetMaxNBlocksFloor(t *testing.T) {
 		require.Equal(t, 250, NewSettings().Asset.MaxNBlocks)
 	})
 }
+
+func TestAssetSettings_UTXOStatusPriceRequiresExplicitOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"", UTXOStatusPriceUnset},
+		{"0", 0},
+		{"7", 7},
+		{"-1", UTXOStatusPriceUnset - 1},
+		{"free", UTXOStatusPriceUnset - 1},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv("asset_utxoStatusPriceSatoshis", tc.value)
+			require.Equal(t, tc.want, NewSettings().Asset.UTXOStatusPriceSatoshis)
+		})
+	}
+}

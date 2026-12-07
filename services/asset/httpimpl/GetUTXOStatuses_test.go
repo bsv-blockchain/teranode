@@ -1514,17 +1514,18 @@ func TestPaidUTXOStatusAuthFetch(t *testing.T) {
 	if dsn := os.Getenv("TERANODE_TEST_UTXO_STATUS_RECEIPTS_DSN"); dsn != "" {
 		receipts = newPaidStatusTestStore(t, dsn)
 	}
-	startPaid := func(recipient wallet.Interface) *httptest.Server {
-		server := httptest.NewServer(newPaidUTXOStatusHandler(recipient, 7, receipts, free, 1))
+	startPaid := func(recipient wallet.Interface, price int) *httptest.Server {
+		server := httptest.NewServer(newPaidUTXOStatusHandler(recipient, price, receipts, free, 1))
 		t.Cleanup(server.Close)
 		return server
 	}
-	paid, replica, reject := startPaid(payee), startPaid(payee), startPaid(refusingPayee)
+	paid, replica, reject := startPaid(payee, 7), startPaid(payee, 7), startPaid(refusingPayee, 7)
+	expensive, cheaper := startPaid(payee, 8), startPaid(payee, 6)
 	body, err := io.ReadAll(statusBody(statusOutpoint{*tx.TxIDChainHash(), 0}))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_status.cjs", freeServer.URL, paid.URL, replica.URL, reject.URL, hex.EncodeToString(body), payee.Name, refusingPayee.Name)
+	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_status.cjs", freeServer.URL, paid.URL, replica.URL, reject.URL, hex.EncodeToString(body), payee.Name, refusingPayee.Name, expensive.URL, cheaper.URL)
 	result, err := command.CombinedOutput()
 	require.NoError(t, err, "%s", result)
 	t.Log(strings.TrimSpace(string(result)))

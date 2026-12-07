@@ -47,6 +47,13 @@ func NewSettings(alternativeContext ...string) *Settings {
 	}
 	doubleSpendWindow := time.Duration(doubleSpendWindowMillis) * time.Millisecond
 
+	utxoStatusPrice, hasUTXOStatusPrice, priceErr := gocore.Config(alternativeContext...).TryGetInt("asset_utxoStatusPriceSatoshis")
+	if priceErr != nil || (hasUTXOStatusPrice && utxoStatusPrice < 0) {
+		utxoStatusPrice = UTXOStatusPriceUnset - 1
+	} else if !hasUTXOStatusPrice {
+		utxoStatusPrice = UTXOStatusPriceUnset
+	}
+
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
 	return &Settings{
@@ -270,7 +277,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// except asset_maxBatchRecords, which defaults to 16384. Several keys are already wired
 			// (enforced for any non-default value) while others remain warn-only prep - see each key's
 			// own longdesc for its current status.
-			UTXOStatusPriceSatoshis: getInt("asset_utxoStatusPriceSatoshis", 0, alternativeContext...),
+			UTXOStatusPriceSatoshis: utxoStatusPrice,
 			UTXOStatusWalletURL:     getString("asset_utxoStatusWalletURL", "", alternativeContext...),
 			MaxBatchRecords:         getInt("asset_maxBatchRecords", 16384, alternativeContext...),
 			MaxBatchResponseBytes:   getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),

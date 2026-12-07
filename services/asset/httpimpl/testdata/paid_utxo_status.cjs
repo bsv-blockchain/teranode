@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { AuthFetch, PrivateKey, ProtoWallet, Script, Transaction } = require(process.env.TERANODE_AUTHFETCH_SDK)
 
 async function main() {
-  const [free, paid, replica, reject, outpoint, payee, refusingPayee] = process.argv.slice(2)
+  const [free, paid, replica, reject, outpoint, payee, refusingPayee, expensive, cheaper] = process.argv.slice(2)
   const route = '/api/v1/utxos/status'
   const request = {
     method: 'POST',
@@ -116,6 +116,14 @@ async function main() {
     allowPayments: false
   })
   assert.equal(changedRequest.status, 409)
+  for (const [endpoint, status] of [[expensive, 400], [cheaper, 409]]) {
+    const changedPrice = await auth.fetch(endpoint + route, {
+      ...authenticated,
+      headers: { ...request.headers, 'x-bsv-payment': paymentHeader },
+      allowPayments: false
+    })
+    assert.equal(changedPrice.status, status)
+  }
   assert.equal(submitted, 1)
   budget = 7
   assert.equal(approvals, 2)

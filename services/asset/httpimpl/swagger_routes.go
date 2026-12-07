@@ -415,8 +415,9 @@ package httpimpl
 // Response body is a JSON object with the best block read, a bestBlockChanged flag
 // and one result per record in input order, each with status unspent, spent or
 // unknown (with a reason), and where known the output value, the funding block and
-// the spender. At the default zero price the route accepts plain HTTP. Operators
-// can set a fixed price per batch, requiring an authenticated BRC-105 payment.
+// the spender. The route is disabled until an operator sets a price.
+// Free UTXO status is the operator's choice and may be withdrawn.
+// A positive price requires an authenticated BRC-105 payment per batch.
 // consumes:
 // - application/octet-stream
 // responses:

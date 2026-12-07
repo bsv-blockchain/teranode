@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/auth/brc104"
 	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 )
@@ -42,14 +43,17 @@ func (h *HTTP) registerPaidUTXOStatus(group *echo.Group, limits []echo.Middlewar
 	walletURL := h.settings.Asset.UTXOStatusWalletURL
 	token := os.Getenv("TERANODE_UTXO_STATUS_WALLET_TOKEN")
 	dsn := os.Getenv("TERANODE_UTXO_STATUS_RECEIPTS_DSN")
-	if price == 0 && walletURL == "" {
-		if token != "" || dsn != "" {
-			return errors.New("paid UTXO status credentials require a positive price and wallet URL")
+	if price == settings.UTXOStatusPriceUnset || price == 0 {
+		if walletURL != "" || token != "" || dsn != "" {
+			return errors.New("paid UTXO status credentials require a positive price")
 		}
-		group.POST("/utxos/status", h.GetUTXOStatuses(), limits...)
+		if price == 0 {
+			h.logger.Warnf("Free UTXO status is the operator's choice and may be withdrawn")
+			group.POST("/utxos/status", h.GetUTXOStatuses(), limits...)
+		}
 		return nil
 	}
-	if price <= 0 || uint64(price) > 2100000000000000 || walletURL == "" {
+	if price < 0 || uint64(price) > 2100000000000000 || walletURL == "" {
 		return errors.New("paid UTXO status requires a positive satoshi price and wallet URL")
 	}
 	u, err := url.Parse(walletURL)

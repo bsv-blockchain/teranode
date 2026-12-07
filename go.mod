@@ -465,8 +465,8 @@ require (
 	golang.org/x/term v0.48.0
 	golang.org/x/text v0.44.0
 	golang.org/x/time v0.16.0
-	google.golang.org/grpc v1.86.0-dev
-	google.golang.org/protobuf v1.37.0-rc.1
+	google.golang.org/grpc v1.85.0
+	google.golang.org/protobuf v1.36.12
 	gopkg.in/DataDog/dd-trace-go.v1 v1.67.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.0
@@ -474,4 +474,11 @@ require (
 	k8s.io/client-go v0.37.0
 	modernc.org/sqlite v1.60.1
 	pgregory.net/rapid v1.3.0
+)
+
+// go-bsv-middleware uses the prereleases in its gRPC regression fixtures.
+// Asset imports only its HTTP middleware. Keep stable gRPC and protobuf in the node.
+exclude (
+	google.golang.org/grpc v1.86.0-dev
+	google.golang.org/protobuf v1.37.0-rc.1
 )

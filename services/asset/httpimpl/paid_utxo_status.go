@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -86,7 +87,14 @@ func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidSt
 			http.Error(w, "Paid status unavailable", http.StatusServiceUnavailable)
 		})
 	}
-	payment := bsvpay.NewPayment(receiptWallet{payee}, bsvpay.WithRequestPriceCalculator(func(*http.Request) (int, error) { return price, nil })).
+	// The generic middleware can include a response body in its diagnostic
+	// logs. The Asset access log already records route, status and latency.
+	privateLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	payment := bsvpay.NewPayment(
+		receiptWallet{payee},
+		bsvpay.WithPaymentLogger(privateLog),
+		bsvpay.WithRequestPriceCalculator(func(*http.Request) (int, error) { return price, nil }),
+	).
 		HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			info, err := bsvpay.ShouldGetPaymentInfo(r.Context())
 			if err != nil || info == nil || !info.Accepted {
@@ -165,7 +173,7 @@ func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidSt
 		})
 		writePaidStatusResponse(w, reply, err, tx.Outputs[0].Satoshis)
 	})
-	auth := bsvpay.NewAuth(payee, bsvpay.WithAuthDisallowUnauthenticated()).HTTPHandler(paid)
+	auth := bsvpay.NewAuth(payee, bsvpay.WithAuthDisallowUnauthenticated(), bsvpay.WithAuthLogger(privateLog)).HTTPHandler(paid)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
@@ -329,8 +337,8 @@ func (w receiptWallet) InternalizeAction(ctx context.Context, args wallet.Intern
 	if !ok {
 		return nil, errors.New("missing paid request binding")
 	}
-	// A pending row may have been accepted by a different replica before its
-	// wallet acknowledgement or database write was lost.
+	// A different replica may have accepted the payment before its wallet
+	// acknowledgement or receipt commit was lost.
 	one, includeLabels := uint32(1), true
 	rows, err := w.ListActions(ctx, wallet.ListActionsArgs{Labels: []string{a.label}, IncludeLabels: &includeLabels, Limit: &one}, origin)
 	if err != nil || rows == nil {

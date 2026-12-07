@@ -108,12 +108,82 @@ func TestPaidStatusPostgresReceipts(t *testing.T) {
 	require.NoError(t, err)
 	_, err = replica.Redeem(ctx, "tx", "original", noWork)
 	require.ErrorIs(t, err, errStatusExpired)
-	n, err := store.pruneBatch(ctx)
+	n, deleted, err := store.pruneBatch(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, n)
+	require.Zero(t, deleted)
 	var cleared bool
 	require.NoError(t, store.pool.QueryRow(ctx, `SELECT response IS NULL FROM teranode_paid_utxo_status WHERE txid='tx'`).Scan(&cleared))
 	require.True(t, cleared)
 	_, err = replica.Redeem(ctx, "tx", "changed", noWork)
 	require.ErrorIs(t, err, errPaymentReused)
+
+	_, err = store.pool.Exec(ctx, `UPDATE teranode_paid_utxo_status SET observed_at=now()-interval '25 hours' WHERE txid='tx'`)
+	require.NoError(t, err)
+	n, deleted, err = store.pruneBatch(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.EqualValues(t, 1, deleted)
+	require.NoError(t, store.pool.QueryRow(ctx, "SELECT count(*) FROM teranode_paid_utxo_status").Scan(&rows))
+	require.Zero(t, rows)
+}
+
+func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
+	original := newPaidStatusTestStore(t, os.Getenv("TERANODE_TEST_UTXO_STATUS_RECEIPTS_DSN"))
+	dsn, err := url.Parse(original.pool.Config().ConnString())
+	require.NoError(t, err)
+	qs := dsn.Query()
+	qs.Set("pool_max_conns", "2")
+	dsn.RawQuery = qs.Encode()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store, err := openStatusReceipts(ctx, dsn.String())
+	require.NoError(t, err)
+	defer store.Close()
+
+	var workers sync.WaitGroup
+	entersWallet := make(chan struct{})
+	releaseWallet := make(chan struct{})
+	errs := make(chan error, 9)
+	work := func() (paidStatusResponse, error) {
+		return paidStatusResponse{Status: 200, Body: []byte("evidence"), CreatedAt: time.Now().UTC()}, nil
+	}
+	workers.Go(func() {
+		_, err := store.Redeem(ctx, "pending", "request", func() (paidStatusResponse, error) {
+			close(entersWallet)
+			select {
+			case <-releaseWallet:
+				return work()
+			case <-ctx.Done():
+				return paidStatusResponse{}, ctx.Err()
+			}
+		})
+		errs <- err
+	})
+	var release sync.Once
+	defer workers.Wait()
+	defer release.Do(func() { close(releaseWallet) })
+	select {
+	case <-entersWallet:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for range 8 {
+		workers.Go(func() {
+			_, err := store.Redeem(ctx, "pending", "request", func() (paidStatusResponse, error) {
+				return paidStatusResponse{}, errors.New("duplicate unexpectedly entered wallet")
+			})
+			errs <- err
+		})
+	}
+	other, stopOther := context.WithTimeout(ctx, 2*time.Second)
+	defer stopOther()
+	_, err = store.Redeem(other, "independent", "another request", work)
+	require.NoError(t, err)
+	// Leave the initial payment suspended until independent work finishes.
+	// Its blocked duplicates must then return the original fulfilled receipt.
+	release.Do(func() { close(releaseWallet) })
+	for range 9 {
+		require.NoError(t, <-errs)
+	}
 }

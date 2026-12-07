@@ -290,7 +290,7 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 
 		err = g.Wait()
 
-		lk.logFailures()
+		lk.logFailures(ctx)
 
 		if err != nil {
 			h.logger.Errorf("[Asset_http:GetUTXOStatuses] fan-out failed: %s", err.Error())
@@ -445,9 +445,14 @@ func (l *utxoStatusLookup) failed(txHash *chainhash.Hash, vout uint32, what stri
 }
 
 // logFailures writes one line for all the store failures of the request.
-func (l *utxoStatusLookup) logFailures() {
+func (l *utxoStatusLookup) logFailures(ctx context.Context) {
 	n := l.failures.Load()
 	if n == 0 {
+		return
+	}
+
+	if _, paid := ctx.Value(receiptAttemptKey{}).(*receiptAttempt); paid {
+		l.h.logger.Warnf("[Asset_http:GetUTXOStatuses] %d paid record(s) answered store_unavailable", n)
 		return
 	}
 

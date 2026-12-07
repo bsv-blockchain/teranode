@@ -26,10 +26,11 @@ func TestRegisterPaidUTXOStatus(t *testing.T) {
 		address   string
 		errorPart string
 	}{
-		{"ordinary free route", 0, "", ""},
+		{"unset route", settings.UTXOStatusPriceUnset, "", ""},
+		{"explicit free route", 0, "", ""},
 		{"wallet missing", 1, "", "positive satoshi price and wallet URL"},
-		{"free price", 0, "http://127.0.0.1:3321", "positive satoshi price and wallet URL"},
-		{"negative", -1, "http://127.0.0.1:3321", "positive satoshi price and wallet URL"},
+		{"free price", 0, "http://127.0.0.1:3321", "credentials require a positive price"},
+		{"negative", settings.UTXOStatusPriceUnset - 1, "http://127.0.0.1:3321", "positive satoshi price and wallet URL"},
 		{"credential in URL", 1, "https://bad:secret@example.invalid", "invalid paid UTXO status wallet URL"},
 		{"remote plaintext", 1, "http://example.invalid", "requires HTTPS and a bearer token"},
 		{"remote token missing", 1, "https://example.invalid", "requires HTTPS and a bearer token"},
@@ -46,8 +47,14 @@ func TestRegisterPaidUTXOStatus(t *testing.T) {
 			require.NoError(t, err)
 			rec := httptest.NewRecorder()
 			h.e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/utxos/status", nil))
-			require.Equal(t, http.StatusBadRequest, rec.Code)
-			require.Contains(t, rec.Body.String(), "request body is empty")
+			if tc.price == settings.UTXOStatusPriceUnset {
+				for _, route := range h.e.Routes() {
+					require.False(t, route.Method == http.MethodPost && route.Path == "/api/v1/utxos/status")
+				}
+			} else {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Contains(t, rec.Body.String(), "request body is empty")
+			}
 			rec = httptest.NewRecorder()
 			h.e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/.well-known/auth", nil))
 			require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
