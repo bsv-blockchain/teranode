@@ -1911,6 +1911,55 @@ func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
 	v, ok = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 	require.True(t, ok)
 	require.Equal(t, results[1].Meta.LanePosition, slotLanes(t, v)[1], "the second wave moved the slot to the child's record position")
+
+	// A parent that adopts another validator's position leaves its chained child's copy naming the
+	// list's; when the child's spend answers nothing to confirm it, the copy is removed.
+	grandparent2 := laneParent(t, 77, 1)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 96)))
+	_, _, err = store.SpendAndCreate(ctx, grandparent2, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	adopting := laneChild(t, grandparent2, 0)
+	_, err = store.SpendInputsWithLanePosition(ctx, adopting, 101, pod9, 0)
+	require.NoError(t, err)
+
+	unconfirmed := laneChild(t, adopting, 0)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 97), lane.Pack(202, 98)))
+
+	// The child's second-wave spend times out, so it answers nothing.
+	failing := &failingSpendStore{Store: store, fail: *unconfirmed.TxIDChainHash()}
+	results, _ = utxo.DefaultSpendAndCreateMulti(ctx, failing, utxo.UniformSpendAndCreateMultiWidths(2), []*bt.Tx{adopting, unconfirmed}, 101,
+		utxo.WithBelowCheckpoint())
+	require.Equal(t, pod9, results[0].Meta.LanePosition, "the parent adopted the other validator's position")
+	require.NotEqual(t, utxo.MultiTxCreated, results[1].Status)
+
+	_, err = store.Get(ctx, unconfirmed.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err, "the child's record stays")
+
+	_, ok = recordBin(t, client, store, unconfirmed, 0, fields.ParentLanePositions)
+	require.False(t, ok, "the copy naming a position the parent never held is removed")
+}
+
+// failingSpendStore fails the grouped spend of one transaction without sending it, as a timeout would.
+type failingSpendStore struct {
+	*teranodeaerospike.Store
+	fail chainhash.Hash
+}
+
+func (s *failingSpendStore) SpendMulti(ctx context.Context, txs []*bt.Tx, height uint32, positions []uint64, opts ...utxo.CreateOption) []utxo.SpendMultiResult {
+	for _, tx := range txs {
+		if tx.TxIDChainHash().IsEqual(&s.fail) {
+			out := make([]utxo.SpendMultiResult, len(txs))
+			for k := range out {
+				out[k].Err = errors.NewServiceUnavailableError("injected timeout")
+			}
+
+			return out
+		}
+	}
+
+	return s.Store.SpendMulti(ctx, txs, height, positions, opts...)
 }
 
 // The expression spend route writes no slot position, and a repeat it hands to Lua answers an empty
