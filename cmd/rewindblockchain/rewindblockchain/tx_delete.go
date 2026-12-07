@@ -99,12 +99,10 @@ func (e *env) refuseUnrecordedInputs(ctx context.Context, pf *preflightResult) e
 			return errors.NewStorageError("GetBlock", err)
 		}
 
-		// A block whose subtrees cannot be read fails phase 2 before it deletes any of its
-		// transactions, as it did before this check; that error is phase 2's to report.
+		// Phase 2 needs the same subtrees and fails without them, after phases 0 and 1 have written.
 		subtrees, err := block.GetSubtrees(ctx, e.logger, e.subtreeStore, e.concurrency)
 		if err != nil {
-			e.logger.Warnf("could not read the subtrees of block %s (height %d) to check its transactions' recorded inputs: %v", bl.hash.String(), bl.height, err)
-			continue
+			return errors.NewStorageError("could not read the subtrees of block %s (height %d) to check its transactions' recorded inputs; nothing was changed", bl.hash.String(), bl.height, err)
 		}
 
 		height := bl.height

@@ -1982,11 +1982,13 @@ func (s inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, fields
 	return data, err
 }
 
-// A transaction whose parents' spends cannot be undone must stop the rewind before it writes
-// anything, in a dry run too: met part-way, it would leave its block half rewound.
+// A transaction whose parents' spends cannot be undone, or a block whose transactions cannot be
+// listed, must stop the rewind before it writes anything, in a dry run too.
 func TestRewind_RefusesATransactionWithoutRecordedInputsBeforeAnyChange(t *testing.T) {
-	for _, dryRun := range []bool{false, true} {
-		t.Run(fmt.Sprintf("dryRun=%v", dryRun), func(t *testing.T) {
+	for _, tc := range []struct {
+		dryRun, subtreeMissing bool
+	}{{false, false}, {true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("dryRun=%v subtreeMissing=%v", tc.dryRun, tc.subtreeMissing), func(t *testing.T) {
 			ctx := context.Background()
 			bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
 
@@ -2033,17 +2035,24 @@ func TestRewind_RefusesATransactionWithoutRecordedInputsBeforeAnyChange(t *testi
 				require.NoError(t, err)
 			}
 
+			if tc.subtreeMissing {
+				require.NoError(t, subtreeStore.Del(ctx, root2[:], fileformat.FileTypeSubtree))
+			}
+
 			preHeight := utxoStore.GetBlockHeight()
 
 			_, err = Rewind(ctx, logger(), tSettings, Options{
 				TargetHeight: 1,
-				DryRun:       dryRun,
+				DryRun:       tc.dryRun,
 				AssumeYes:    true,
 				Stores:       &Stores{Blockchain: bcStore, UTXO: inputsNotRecorded{Store: utxoStore, target: *stripped.TxIDChainHash()}, Subtree: subtreeStore},
 			})
-			require.ErrorIs(t, err, errors.ErrProcessing)
-			require.Contains(t, err.Error(), "nothing was changed")
-			require.Contains(t, err.Error(), stripped.TxIDChainHash().String())
+			require.ErrorContains(t, err, "nothing was changed")
+
+			if !tc.subtreeMissing {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Contains(t, err.Error(), stripped.TxIDChainHash().String())
+			}
 
 			_, err = utxoStore.Get(ctx, kept.TxIDChainHash())
 			require.NoError(t, err, "the other transaction of the block must not be deleted")
