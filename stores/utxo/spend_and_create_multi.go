@@ -649,7 +649,10 @@ func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 		return opts
 	}
 
-	opts = append(opts, WithLanePosition(l.positions[i]))
+	// A proposal: a combined call gives way to the first input's slot position when another
+	// validator of the transaction spent first (AdoptedLanePosition). A create-only call spends
+	// nothing, so it keeps it.
+	opts = append(opts, WithProposedLanePosition(l.positions[i]))
 
 	if l.copies[i] != nil {
 		opts = append(opts, WithParentLanePositions(l.copies[i]))
@@ -711,6 +714,16 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 
 	for i := range l.positions {
 		if l.wrote[i] {
+			// A combined call that adopted another validator's position wrote the record with it,
+			// so the list's own is held by no record.
+			if md := results[i].Meta; md != nil && md.LanePosition != lane.None && md.LanePosition != l.positions[i] {
+				if counts == nil {
+					counts = make(map[string]int, 4)
+				}
+
+				counts[LaneBurnAdopted]++
+			}
+
 			if len(l.list.ParentsInList[i]) > 0 {
 				want := SpendLanePositions(l.txs[i], results[i].Spends)
 

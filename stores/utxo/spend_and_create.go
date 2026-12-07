@@ -250,6 +250,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		// adopted is whether the spends found a slot naming another position; see
 		// keepRecordLanePosition.
 		adopted bool
+		// adoptedAway is whether the create carries another validator's position in place of taken,
+		// which then burns, by the create's outcome, and never goes back.
+		adoptedAway bool
 		// spentWithLane is whether the spends carried the spender's position into the parents'
 		// slots. A refused spend of that kind may still have written a slot on a parent it spent
 		// before the refusal, so it returns its position only when every input was refused before
@@ -300,13 +303,7 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			adopted = differed
 
 			if position != spender {
-				if taken != lane.None {
-					// Never returned: a fresh spend of this call may hold it in a slot until the
-					// rewrite lands.
-					taker.BurnLanePosition(options.Caller, LaneBurnAdopted)
-					taken = lane.None
-				}
-
+				adoptedAway = taken != lane.None
 				spender = position
 				opts = WithTakenLanePosition(opts, position)
 			}
@@ -342,8 +339,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			taker.BurnLanePosition(options.Caller, LaneBurnReason(err, nil))
 
 			// Only the store knows whether its failed Create wrote the position; it says so by
-			// marking the error.
-			taker.ReturnLanePosition(taken, LaneReturnExists, errors.Is(err, errors.ErrTxExists) && LanePositionUnwritten(err))
+			// marking the error. A position given up for an adopted one is never returned: a fresh
+			// spend of this call may hold it in a slot.
+			taker.ReturnLanePosition(taken, LaneReturnExists, !adoptedAway && errors.Is(err, errors.ErrTxExists) && LanePositionUnwritten(err))
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
@@ -372,6 +370,10 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		return nil, nil, err
+	}
+
+	if adoptedAway {
+		taker.BurnLanePosition(options.Caller, LaneBurnAdopted)
 	}
 
 	return md, spends, nil

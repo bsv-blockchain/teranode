@@ -1655,3 +1655,95 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		}
 	})
 }
+
+// A below-checkpoint list takes its positions in bulk, and its combined calls propose them like any
+// create: one whose first input another validator spent first adopts that validator's position, the
+// list counts its own as burned, and the in-list child's copy of its parent's position is repaired
+// from its spends.
+// Not parallel: it reads the process-wide burned position counter.
+func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	p1, p2, tx := laneRaceParents(t, ctx, store, 70, batch)
+	child := laneChild(t, tx, 0)
+
+	pod9 := lane.Pack(13, 600)
+
+	_, err := store.SpendInputsWithLanePosition(ctx, tx, 101, pod9, 0)
+	require.NoError(t, err)
+
+	listT, listChild := lane.Pack(202, 70), lane.Pack(202, 71)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(listT, listChild))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	before := tests.ReadLaneBurns(t, "aerospike")
+
+	results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{tx, child}, 101, utxo.WithBelowCheckpoint(),
+		utxo.WithCaller(utxo.CallerBlockValidation))
+	require.NoError(t, err)
+
+	for _, r := range results {
+		require.NoError(t, r.Err)
+		require.Equal(t, utxo.MultiTxCreated, r.Status)
+	}
+
+	require.Equal(t, pod9, results[0].Meta.LanePosition, "the combined call adopted the first input's slot position")
+
+	v1, _ := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	v2, _ := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+	require.Equal(t, pod9, slotLanes(t, v1)[0])
+	require.Equal(t, pod9, slotLanes(t, v2)[1], "the list's own spend of P2 was rewritten")
+
+	v, ok := recordBin(t, client, store, tx, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, listChild, slotLanes(t, v)[0], "the child's own position, pinned")
+
+	copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []interface{}{int(lane.ToSigned(pod9))}, copied, "the child's copy follows its parent's adopted position")
+
+	require.Equal(t, tests.LaneBurns{utxo.LaneBurnAdopted + "/block_validation": 1}, tests.ReadLaneBurns(t, "aerospike").Since(before),
+		"the list's own position for the transaction is counted burned, once")
+}
+
+// The expression spend route writes no slot position, and a repeat it hands to Lua answers an empty
+// slot, which takes no part in adoption: two validators racing there create as before, the first
+// create's position held by the record, with no rewrite and no error.
+func TestTwoValidatorsOnTheExpressionSpendRoute(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 1
+	tSettings.Aerospike.EnableSpendFilterExpressions = true
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	p1, _, child := laneRaceParents(t, ctx, store, 80, 1)
+	pod3, pod9 := lane.Pack(7, 41_000), lane.Pack(13, 600)
+
+	_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+	require.NoError(t, err)
+
+	_, ok := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	require.False(t, ok, "the expression route writes no slot")
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(pod3))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	md, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+	require.Equal(t, pod3, md.LanePosition, "an empty slot is not adopted")
+
+	_, ok = recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	require.False(t, ok, "nothing was rewritten")
+}

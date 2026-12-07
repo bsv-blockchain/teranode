@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -229,6 +231,7 @@ func (l *laneShadow) readPagesBeforeDelete() {
 type laneMaster struct {
 	c     lanereader.PruneCandidate
 	today lanereader.PruneToday
+	rec   *aerospike.Result
 }
 
 // lastPageReadWarn is when a failed page read last logged, in Unix nanoseconds, so a sustained
@@ -337,48 +340,7 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 
 	l.judge.Reads("page", len(records))
 
-	policy := aerospike.NewBatchPolicy()
-	if l.s.batchPolicy != nil {
-		*policy = *l.s.batchPolicy
-	}
-	policy.TotalTimeout = lanePageReadTimeout
-	policy.SocketTimeout = lanePageReadTimeout
-	policy.MaxRetries = 0
-
-	// The read runs on its own goroutine so a stalled client cannot hold the delete batch past the
-	// bound. state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given
-	// up on counts as stale until it returns.
-	var (
-		err   error
-		state atomic.Int32
-	)
-
-	readResult := make(chan error, 1)
-
-	go func() {
-		readResult <- l.s.batchOperateWithPolicy(policy, records)
-
-		if !state.CompareAndSwap(0, 1) {
-			l.s.lanePageReadsStale.Add(-1)
-		}
-	}()
-
-	select {
-	case err = <-readResult:
-	case <-time.After(lanePageReadTimeout):
-		l.s.lanePageReadsStale.Add(1)
-
-		if state.CompareAndSwap(0, 2) {
-			err = aerospike.ErrTimeout
-		} else {
-			// It returned as the bound passed.
-			l.s.lanePageReadsStale.Add(-1)
-
-			err = <-readResult
-		}
-	}
-
-	if err != nil {
+	if err := l.boundedRead(records); err != nil {
 		markPagedUnread(paged)
 
 		// Counted apart from a page another worker deleted first, so an outage shows.
@@ -410,6 +372,52 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 			p.bins[k] = br.Record.Bins
 		}
 	}
+}
+
+// boundedRead runs one batch read of the lane rule within lanePageReadTimeout. The read runs on its
+// own goroutine so a stalled client cannot hold the delete batch, or the judger, past the bound.
+// state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given up on
+// counts as stale (lanePageReadsStale) until it returns.
+func (l *laneShadow) boundedRead(records []aerospike.BatchRecordIfc) error {
+	policy := aerospike.NewBatchPolicy()
+	if l.s.batchPolicy != nil {
+		*policy = *l.s.batchPolicy
+	}
+	policy.TotalTimeout = lanePageReadTimeout
+	policy.SocketTimeout = lanePageReadTimeout
+	policy.MaxRetries = 0
+
+	var (
+		err   error
+		state atomic.Int32
+	)
+
+	readResult := make(chan error, 1)
+
+	go func() {
+		readResult <- l.s.batchOperateWithPolicy(policy, records)
+
+		if !state.CompareAndSwap(0, 1) {
+			l.s.lanePageReadsStale.Add(-1)
+		}
+	}()
+
+	select {
+	case err = <-readResult:
+	case <-time.After(lanePageReadTimeout):
+		l.s.lanePageReadsStale.Add(1)
+
+		if state.CompareAndSwap(0, 2) {
+			err = aerospike.ErrTimeout
+		} else {
+			// It returned as the bound passed.
+			l.s.lanePageReadsStale.Add(-1)
+
+			err = <-readResult
+		}
+	}
+
+	return err
 }
 
 // markPagedUnread marks every paged master unread.
@@ -485,7 +493,7 @@ func (l *laneShadow) run() {
 
 		conflicting, _ := bins[l.s.fieldConflicting].(bool)
 
-		masters = append(masters, laneMaster{today: today})
+		masters = append(masters, laneMaster{today: today, rec: rec})
 		m := &masters[len(masters)-1]
 		copy(m.c.Parent[:], txID)
 		m.c.ParentPos = binLanePosition(bins[binLanePos])
@@ -536,11 +544,179 @@ func (l *laneShadow) run() {
 		}
 	}
 
+	var unmined []laneSlotCheck
+
 	for i := range masters {
-		l.judge.Judge(masters[i].today, &masters[i].c)
+		_, s := l.judge.JudgeSpender(masters[i].today, &masters[i].c)
+
+		if s != nil && s.Output != lanereader.UnknownOutput && lane.Valid(s.Pos) {
+			c := laneSlotCheck{parent: masters[i].c.Parent, output: s.Output, pos: s.Pos}
+
+			switch c.spender = l.spenderFromBins(masters[i].rec, s.Output); {
+			case c.spender != nil, masters[i].today == lanereader.TodayKeep:
+				unmined = append(unmined, c)
+			default:
+				l.judge.SlotChecks(lanereader.SlotCheckParentDeleted, 1)
+			}
+		}
 	}
 
 	l.judge.Time(start)
+
+	l.checkUnminedSlots(unmined)
+}
+
+// spenderFromBins is the txid of the spender of output, from the master's utxos bin when the query
+// carried it (defensive mode) and the output is on the master; nil otherwise.
+func (l *laneShadow) spenderFromBins(rec *aerospike.Result, output uint32) *chainhash.Hash {
+	if rec == nil || int(output) >= l.s.utxoBatchSize {
+		return nil
+	}
+
+	list, _ := rec.Record.Bins[l.s.fieldUtxos].([]interface{})
+	if int(output) >= len(list) {
+		return nil
+	}
+
+	return spenderOfEntry(list[output])
+}
+
+// spenderOfEntry is the spender's txid from a spent utxos entry (the output's hash, the spender's
+// txid and input index), nil for any other value.
+func spenderOfEntry(v interface{}) *chainhash.Hash {
+	entry, _ := v.([]byte)
+	if len(entry) != 2*chainhash.HashSize+4 {
+		return nil
+	}
+
+	h := chainhash.Hash(entry[chainhash.HashSize : 2*chainhash.HashSize])
+
+	return &h
+}
+
+// laneSlotCheck is one output whose spender kept its parent as spender_unmined: the slot names pos.
+// spender is the spender's txid when the query's bins carried it, else nil.
+type laneSlotCheck struct {
+	parent  chainhash.Hash
+	output  uint32
+	pos     uint64
+	spender *chainhash.Hash
+}
+
+// checkUnminedSlots counts, for each slot whose spender kept its parent as spender_unmined, whether
+// the spender's own record holds the position the slot names (lanereader.SlotChecks). A slot left at
+// a position its spender burned when two validators raced, which no block ever takes, keeps the
+// parent for good; it is counted, never repaired. A verdict that settles, or keeps for any other
+// reason, is not checked, so a settled parent costs nothing. A chunk with such a verdict costs at
+// most two batch reads, each bounded by lanePageReadTimeout (boundedRead): the output's utxos entry,
+// one list element of the record that holds it, for the spender's txid unless the query's bins
+// carried it, then the spender's lanePos bin. A parent today deletes is gone by then, so its slot is
+// counted parent_deleted and not read. The check is skipped, counted unread, once the pass's budget
+// is spent or while a read outlives its bound.
+func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
+	if len(checks) == 0 {
+		return
+	}
+
+	if l.overBudget() || l.s.lanePageReadsStale.Load() > 0 {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(checks))
+
+		return
+	}
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
+
+	batch := max(l.s.utxoBatchSize, 1)
+
+	// The spenders' txids the bins did not carry, from each output's utxos entry.
+	var (
+		entries []aerospike.BatchRecordIfc
+		asked   []int
+	)
+
+	for i := range checks {
+		c := &checks[i]
+		if c.spender != nil {
+			continue
+		}
+
+		key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal(&c.parent, c.output/uint32(batch))) //nolint:gosec // a batch size fits
+		if err != nil {
+			continue
+		}
+
+		entries = append(entries, aerospike.NewBatchReadOps(readPolicy, key,
+			aerospike.ListGetByIndexOp(l.s.fieldUtxos, int(c.output)%batch, aerospike.ListReturnTypeValue)))
+		asked = append(asked, i)
+	}
+
+	if len(entries) > 0 {
+		l.judge.Reads("slot_spender", len(entries))
+
+		if err := l.boundedRead(entries); err == nil {
+			for k, r := range entries {
+				if br := r.BatchRec(); br.Err == nil && br.Record != nil {
+					checks[asked[k]].spender = spenderOfEntry(br.Record.Bins[l.s.fieldUtxos])
+				}
+			}
+		}
+	}
+
+	spenders := make([]aerospike.BatchRecordIfc, 0, len(checks))
+	positions := make([]uint64, 0, len(checks))
+
+	for _, c := range checks {
+		if c.spender == nil {
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+
+			continue
+		}
+
+		key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal(c.spender, 0))
+		if err != nil {
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+
+			continue
+		}
+
+		spenders = append(spenders, aerospike.NewBatchRead(readPolicy, key, []string{binLanePos}))
+		positions = append(positions, c.pos)
+	}
+
+	if len(spenders) == 0 {
+		return
+	}
+
+	l.judge.Reads("spender_record", len(spenders))
+
+	if err := l.boundedRead(spenders); err != nil {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(spenders))
+
+		return
+	}
+
+	for k, r := range spenders {
+		br := r.BatchRec()
+
+		var aErr aerospike.Error
+
+		switch {
+		case br.Err != nil && errors.As(br.Err, &aErr) && aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+			l.judge.SlotChecks(lanereader.SlotCheckNoRecord, 1)
+		case br.Err != nil || br.Record == nil:
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+		default:
+			switch own := binLanePosition(br.Record.Bins[binLanePos]); own {
+			case positions[k]:
+				l.judge.SlotChecks(lanereader.SlotCheckMatch, 1)
+			case lane.None:
+				l.judge.SlotChecks(lanereader.SlotCheckNoPosition, 1)
+			default:
+				l.judge.SlotChecks(lanereader.SlotCheckMismatch, 1)
+			}
+		}
+	}
 }
 
 // binLanePosition decodes a record's lanePos bin, lane.None when absent or not an integer.

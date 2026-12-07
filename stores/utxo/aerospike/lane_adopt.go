@@ -72,12 +72,12 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 	written, skipped, failed := 0, 0, 0
 
 	for _, r := range records {
-		var aErr *aerospike.AerospikeError
+		var aErr aerospike.Error
 
 		switch recErr := r.BatchRec().Err; {
 		case err == nil && recErr == nil:
 			written++
-		case err == nil && errors.As(recErr, &aErr) && (aErr.ResultCode == types.FILTERED_OUT || aErr.ResultCode == types.KEY_NOT_FOUND_ERROR):
+		case err == nil && errors.As(recErr, &aErr) && aErr.Matches(types.FILTERED_OUT, types.KEY_NOT_FOUND_ERROR):
 			// The output is no longer spent by this spender at either position, or its record is
 			// gone: the slot is not this transaction's to move.
 			skipped++
