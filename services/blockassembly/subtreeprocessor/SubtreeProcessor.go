@@ -1369,6 +1369,18 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						addedCount++
 					}
 
+					// A full open subtree would reject every node of this drain. Normally the node
+					// that fills it rotates it, below.
+					if err = stp.rotateFullOpenSubtree(false); err != nil {
+						stp.logger.Errorf("[SubtreeProcessor] error rotating a full open subtree: %s", err)
+						stp.queue.settle(dequeuedItems)
+
+						continue
+					}
+
+					currentSubtree = stp.currentSubtree.Load()
+					capSize = currentSubtree.Size()
+
 					// Phase 2: Filter batches in parallel goroutines
 					// Each goroutine marks rejected nodes by zeroing their Hash.
 					// The maps (removeMap, currentTxMap) are thread-safe.
@@ -3351,12 +3363,13 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 		stp.txCount.Add(1)
 	}
 
-	// A full open subtree is normally rotated right after the node that filled it; one
-	// installed full, without that rotation, would reject every node placed behind it.
-	if stp.currentSubtree.Load().IsComplete() {
-		if err = stp.processCompleteSubtree(skipNotification); err != nil {
-			return false, err
+	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+		if parents != nil {
+			// the tx was inserted above and no subtree holds it
+			stp.currentTxMap.Delete(node.Hash)
 		}
+
+		return false, err
 	}
 
 	if err = stp.currentSubtree.Load().AddSubtreeNode(node); err != nil {
@@ -3410,6 +3423,10 @@ func (stp *SubtreeProcessor) addNodePreValidated(node subtreepkg.Node, position 
 		stp.txCount.Add(1)
 	}
 
+	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+		return err
+	}
+
 	if err = stp.currentSubtree.Load().AddSubtreeNode(node); err != nil {
 		return errors.NewProcessingError(errAddingNodeToSubtree, err)
 	}
@@ -3460,6 +3477,24 @@ func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeR
 	}
 }
 
+// rotateFullOpenSubtree chains the open subtree and opens a new one when the open subtree cannot
+// take another node. A subtree is normally rotated right after the node that filled it; one
+// installed full, without that rotation, would reject every node added behind it. The test
+// matches the one AddSubtreeNode makes: the node count against the tree size. A nil open
+// subtree, or one with room, is left alone. The rotation keeps the order of the nodes and the
+// coinbase placeholder first in the block's first subtree: the full subtree is chained as it is,
+// and the new one is empty.
+func (stp *SubtreeProcessor) rotateFullOpenSubtree(skipNotification bool) error {
+	open := stp.currentSubtree.Load()
+	if open == nil || open.Length() < subtreeLeafCount(open) {
+		return nil
+	}
+
+	stp.logger.Warnf("[SubtreeProcessor] rotating a full open subtree before adding to it, length %d, root %s", open.Length(), open.RootHash().String())
+
+	return stp.processCompleteSubtree(skipNotification)
+}
+
 func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err error) {
 	currentSubtree := stp.currentSubtree.Load()
 
@@ -3469,6 +3504,16 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 		tracing.WithDebugLogMessage(stp.logger, "[SubtreeProcessor][processCompleteSubtree][%s] processing complete subtree", currentSubtree.RootHash().String()),
 	)
 	defer deferFn()
+
+	oldSubtree := currentSubtree
+	oldSubtreeHash := oldSubtree.RootHash()
+
+	// Create the new subtree, with the same size as the previous one, before anything is chained:
+	// a failure here must leave no partial state, or a retry would chain the same subtree twice.
+	newSubtree, err := stp.newSubtree(oldSubtree.Size())
+	if err != nil {
+		return errors.NewProcessingError("[%s] error creating new subtree", oldSubtreeHash.String(), err)
+	}
 
 	if !skipNotification {
 		stp.logger.Debugf("[%s] append subtree", currentSubtree.RootHash().String())
@@ -3506,14 +3551,6 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 
 	stp.subtreesInBlock++ // Track number of subtrees in current block
 
-	oldSubtree := currentSubtree
-	oldSubtreeHash := oldSubtree.RootHash()
-
-	// create a new subtree with the same size as the previous subtree
-	newSubtree, err := stp.newSubtree(oldSubtree.Size())
-	if err != nil {
-		return errors.NewProcessingError("[%s] error creating new subtree", oldSubtreeHash.String(), err)
-	}
 	stp.currentSubtree.Store(newSubtree)
 
 	// Send the subtree to the newSubtreeChan, including a reference to the parent transactions map.
@@ -3963,6 +4000,12 @@ func (stp *SubtreeProcessor) addNodesDirectly(txs []*utxostore.UnminedTransactio
 		addedCount++
 	}
 
+	// before capSize and the predicted subtree indexes below, which both start from the open subtree
+	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+		return errors.NewProcessingError("error rotating a full open subtree", err)
+	}
+
+	currentSubtree = stp.currentSubtree.Load()
 	capSize := currentSubtree.Size()
 
 	// Phase 1: Parallel insertion into currentTxMap using 1024 batches
@@ -9548,6 +9591,13 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 	if currentSubtree == nil {
 		return errors.NewProcessingError("[parallelBuildRemainderSubtrees] currentSubtree is nil")
 	}
+
+	// a full open subtree is rotated, not failed: the chunks start in the new one
+	if err := stp.rotateFullOpenSubtree(skipNotification); err != nil {
+		return errors.NewProcessingError("[parallelBuildRemainderSubtrees] error rotating a full open subtree", err)
+	}
+
+	currentSubtree = stp.currentSubtree.Load()
 
 	leafCount := currentSubtree.Size()
 	existingFill := currentSubtree.Length()
