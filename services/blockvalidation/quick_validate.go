@@ -3080,7 +3080,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// spends of one parent record together. A transaction that fails there goes through the
 	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.utxoStore, multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3126,20 +3126,40 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 // spendGroupedFirst spends every item's transaction in one SpendMulti and returns the items whose
 // transaction it failed. The call is detached from ctx, as each per-transaction call is, and
-// SpendMulti bounds its own waits.
-func spendGroupedFirst(ctx context.Context, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+// SpendMulti bounds its own waits. Under strict lane input an item spending a parent without a lane
+// position is left out of the grouped call, which checks no parent, and returned with the failed
+// ones, so its own spend-only call refuses it.
+func spendGroupedFirst(ctx context.Context, store any, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
 	txs := make([]*bt.Tx, len(items))
 	for i, item := range items {
 		txs[i] = item.tx
 	}
 
-	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
+	refused := utxo.StrictSpendRefusals(context.WithoutCancel(ctx), store, txs)
 
 	failed := items[:0:0]
+	grouped := items[:0:0]
+	groupedTxs := make([]*bt.Tx, 0, len(items))
+
+	for i, item := range items {
+		if refused[i] != nil {
+			failed = append(failed, item)
+			continue
+		}
+
+		grouped = append(grouped, item)
+		groupedTxs = append(groupedTxs, item.tx)
+	}
+
+	if len(grouped) == 0 {
+		return failed
+	}
+
+	results := multi.SpendMulti(context.WithoutCancel(ctx), groupedTxs, height, nil, opts...)
 
 	for i, result := range results {
 		if result.Err != nil {
-			failed = append(failed, items[i])
+			failed = append(failed, grouped[i])
 		}
 	}
 

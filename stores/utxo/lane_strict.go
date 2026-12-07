@@ -376,6 +376,21 @@ func checkWaveParentLanes(ctx context.Context, s any, txs []*bt.Tx, toSpend []in
 	return refused, merged
 }
 
+// StrictSpendRefusals is, under strict lane input, the refusal by index of each of txs that spends a
+// parent without a lane position, from one read of all their parents, as each one's own spend-only
+// call would refuse it (checkParentLanes). A failed read refuses every one of them. Off and lenient
+// it is nil. Quick validation uses it before a grouped spend, which runs no check of its own.
+func StrictSpendRefusals(ctx context.Context, s any, txs []*bt.Tx) map[int]error {
+	all := make([]int, len(txs))
+	for i := range txs {
+		all[i] = i
+	}
+
+	refused, _ := checkWaveParentLanes(ctx, s, txs, all, nil, nil)
+
+	return refused
+}
+
 // fillSpendLanes answers, from the parent positions checkParentLanes read, each spend that did not
 // answer its parent's position itself.
 func fillSpendLanes(spends []*Spend, positions map[chainhash.Hash]uint64) {

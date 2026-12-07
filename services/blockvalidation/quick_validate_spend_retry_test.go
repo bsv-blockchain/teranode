@@ -323,6 +323,26 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		})
 	}
 
+	t.Run("grouped store: under strict lane input a spend of a parent without a position goes on its own", func(t *testing.T) {
+		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+
+		for i, tx := range txs {
+			in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: bt.DefaultSequenceNumber}
+			require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
+			tx.Inputs = append(tx.Inputs, in)
+		}
+
+		strict := &strictGroupedSpendSpyStore{groupedSpendSpyStore: spy, positions: map[chainhash.Hash]uint64{
+			{1}: lane.Pack(3, 1), {2}: lane.None, {3}: lane.Pack(3, 3),
+		}}
+		u.utxoStore = strict
+
+		require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+		require.Equal(t, [][]*bt.Tx{{txs[0], txs[2]}}, spy.multiCalls, "the grouped call leaves the refused spend out")
+		require.Equal(t, int64(3), spy.spendCalls.Load(), "and it is spent on its own, where its own call checks it")
+	})
+
 	t.Run("grouped store: a cancel during the grouped call fails the pass though every spend succeeded", func(t *testing.T) {
 		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
 		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
@@ -377,6 +397,26 @@ func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blo
 	}
 
 	return results
+}
+
+// strictGroupedSpendSpyStore is the grouped spy under strict lane input, whose parents hold positions.
+type strictGroupedSpendSpyStore struct {
+	*groupedSpendSpyStore
+	positions map[chainhash.Hash]uint64
+}
+
+func (s *strictGroupedSpendSpyStore) LaneStrict() bool { return true }
+
+func (s *strictGroupedSpendSpyStore) ReadLanePositions(_ context.Context, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	read := make(map[chainhash.Hash]uint64, len(txids))
+
+	for _, txid := range txids {
+		if position, ok := s.positions[txid]; ok {
+			read[txid] = position
+		}
+	}
+
+	return read, nil
 }
 
 // spyFailure is one answer the spy store gives before its usual ones.
