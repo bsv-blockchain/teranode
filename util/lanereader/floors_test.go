@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -129,19 +130,21 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 // A lane whose row is too far above its floor to list gets an error and no floor; the other lanes
 // still get theirs.
 func TestComputeFloorsRefusesOneLaneAlone(t *testing.T) {
-	c := newChain(t, newStore(t, "sqlite"))
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
 
-	far := uint64(lane.MaxFloorListedBytes/8)<<16 + 1
-	a := c.minedLine(c.mined(nil, takes(t, 7, span(1, 10)...), takes(t, 9, far)), 2)
+		far := uint64(lane.MaxFloorListedBytes/8)<<16 + 1
+		a := c.minedLine(c.mined(nil, takes(t, 7, span(1, 10)...), takes(t, 9, far)), 2)
 
-	got, err := ComputeFloors(context.Background(), c.store, a.hash)
-	require.NoError(t, err)
-	require.Len(t, got, 2)
-	require.NoError(t, got[0].Err)
-	require.Equal(t, uint64(11), got[0].Position)
-	require.Equal(t, uint8(9), got[1].Lane)
-	require.ErrorContains(t, got[1].Err, "too far above it")
-	require.Zero(t, got[1].Position)
+		got, err := ComputeFloors(context.Background(), store, a.hash)
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.NoError(t, got[0].Err)
+		require.Equal(t, uint64(11), got[0].Position)
+		require.Equal(t, uint8(9), got[1].Lane)
+		require.ErrorContains(t, got[1].Err, "too far above it")
+		require.Zero(t, got[1].Position)
+	})
 }
 
 // A floor reads no lease data: a clean close's untaken tail, granted again to the next lease, is
@@ -247,6 +250,30 @@ func TestComputeFloorsFoldsOlderRowsEndingAboveTheFloor(t *testing.T) {
 		require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
 		require.Equal(t, uint64(1_001), got[7].Position)
 		require.Nil(t, listed(t, got[7].Floor))
+	})
+}
+
+// A stored floor stands for every row of a block at or below its anchor that ends at or below it:
+// those are not read again, even where such a floor lists a position one of them took.
+func TestComputeFloorsTakesAStoredFloorAsHoldingItsAnchorsRows(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+		ctx := context.Background()
+
+		a1 := c.mined(c.mined(nil, takes(t, 7, span(1, 1_000)...)), takes(t, 7, 2_000))
+
+		listedAt2000 := roaring64.New()
+		listedAt2000.Add(2_000)
+		enc, err := lane.EncodeListed(listedAt2000)
+		require.NoError(t, err)
+		require.NoError(t, store.InsertLaneFloors(ctx, a1.id, []lane.Floor{{Lane: 7, Position: 3_000, Listed: enc}}))
+
+		a2 := c.minedLine(a1, 2)
+
+		got := computeFloors(t, c.store, a2)
+		require.Equal(t, uint64(3_000), got[7].Position)
+		require.Equal(t, []uint64{2_000}, listed(t, got[7].Floor))
+		require.False(t, got[7].Changed)
 	})
 }
 

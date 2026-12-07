@@ -130,7 +130,7 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) 
 		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
 	}
 
-	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, failed: map[uint8]error{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
 
 	if err = c.choosePrev(ctx); err != nil {
 		return nil, err
@@ -175,9 +175,6 @@ type floorCalc struct {
 
 	mu       sync.Mutex
 	builders map[uint8]*lane.FloorBuilder
-	// failed is each lane whose builder refused a row: it gets no floor, and its other rows are
-	// not folded.
-	failed map[uint8]error
 }
 
 // choosePrev picks each lane's valid floor.
@@ -361,16 +358,11 @@ func (c *floorCalc) foldBlock(ctx context.Context, m *model.BlockHeaderMeta) err
 	return nil
 }
 
-// fold folds one row into its lane's builder, and records a refusal against the lane alone. The
-// caller holds c.mu or runs alone.
+// fold folds one row into its lane's builder. A row the builder refuses fails that lane alone: the
+// builder keeps the error, and results returns it as the lane's Err. The caller holds c.mu or runs
+// alone.
 func (c *floorCalc) fold(b *lane.FloorBuilder, blockID uint32, r lane.MapRow) {
-	if _, failed := c.failed[r.Lane]; failed {
-		return
-	}
-
-	if err := b.Fold(blockID, r); err != nil {
-		c.failed[r.Lane] = err
-	}
+	_ = b.Fold(blockID, r)
 }
 
 // foldOlder folds, for each lane with a valid floor, the rows of blocks at or below its anchor on
@@ -436,10 +428,6 @@ func (c *floorCalc) results() ([]ComputedFloor, error) {
 		cf := ComputedFloor{Prev: c.prev[l]}
 
 		f, err := b.Floor()
-		if failed := c.failed[l]; failed != nil {
-			err = failed
-		}
-
 		if err != nil {
 			cf.Floor.Lane, cf.Err = l, err
 			out = append(out, cf)

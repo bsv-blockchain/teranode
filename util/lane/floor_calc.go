@@ -108,6 +108,8 @@ type FloorBuilder struct {
 	lane  uint8
 	fl    *laneFloor
 	start uint64
+	// err is the first row refused: Floor returns it.
+	err error
 }
 
 // NewFloorBuilder starts lane laneNum's next floor from prev, or from position 1 with nothing
@@ -143,14 +145,20 @@ func NewFloorBuilder(laneNum uint8, prev *Floor) (*FloorBuilder, error) {
 const maxFloorSpan = uint64(MaxFloorListedBytes/8) << 16
 
 // Fold folds one map row of block blockID into the floor. A row ending maxFloorSpan or more above
-// the floor the builder started from is refused, and the lane gets no floor from this builder.
+// the floor the builder started from is refused: Fold and every later Floor return the error.
 func (b *FloorBuilder) Fold(blockID uint32, r MapRow) error {
 	if r.Lane != b.lane {
 		return errors.NewProcessingError("lane %d floor given block %d's row of lane %d", b.lane, blockID, r.Lane)
 	}
 
+	if b.err != nil {
+		return b.err
+	}
+
 	if r.Last >= b.start && r.Last-b.start >= maxFloorSpan {
-		return errors.NewProcessingError("lane %d floor from %d: block %d's row ends at %d, too far above it to list", b.lane, b.start, blockID, r.Last)
+		b.err = errors.NewProcessingError("lane %d floor from %d: block %d's row ends at %d, too far above it to list", b.lane, b.start, blockID, r.Last)
+
+		return b.err
 	}
 
 	ir, err := loadRow(blockID, r)
@@ -163,9 +171,13 @@ func (b *FloorBuilder) Fold(blockID uint32, r MapRow) error {
 	return nil
 }
 
-// Floor returns the floor folded so far, checked. A floor whose listed positions pass
-// MaxFloorListedBytes fails the check, and no floor is written for the lane.
+// Floor returns the floor folded so far, checked, or the error of a row Fold refused. A floor whose
+// listed positions pass MaxFloorListedBytes fails the check.
 func (b *FloorBuilder) Floor() (Floor, error) {
+	if b.err != nil {
+		return Floor{}, b.err
+	}
+
 	if !b.fl.settledBelow.IsEmpty() {
 		return Floor{}, errors.NewProcessingError("lane %d floor settles positions below its start", b.lane)
 	}

@@ -140,5 +140,8 @@ func TestFloorBuilderRefusesARowPastTheWidestSpan(t *testing.T) {
 
 	far := 1 + maxFloorSpan
 	require.ErrorContains(t, b.Fold(2, rowsTaking(t, 3, [2]uint64{far, far})[0]), "too far above it")
-	require.NoError(t, b.Fold(3, rowsTaking(t, 3, [2]uint64{11, 12})[0]))
+	require.ErrorContains(t, b.Fold(3, rowsTaking(t, 3, [2]uint64{11, 12})[0]), "too far above it")
+
+	_, err = b.Floor()
+	require.ErrorContains(t, err, "too far above it")
 }
