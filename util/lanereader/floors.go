@@ -43,7 +43,8 @@ type FloorSource interface {
 	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
-	LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error)
+	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
+	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 }
 
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
@@ -177,38 +178,48 @@ type floorCalc struct {
 	builders map[uint8]*lane.FloorBuilder
 }
 
-// choosePrev picks each lane's valid floor.
+// choosePrev picks each lane's valid floor: the newest stored floor anchored below the anchor, on
+// its chain. It lists the anchors first and reads only the floors it picks. A picked floor gone by
+// the time it is read (its anchor block deleted) leaves the lane with no valid floor.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
-	stored, err := c.src.LaneFloors(ctx, 0)
+	anchors, err := c.src.LaneFloorAnchors(ctx, 0)
 	if err != nil {
-		return errors.NewServiceError("reading the stored lane floors", err)
+		return errors.NewServiceError("listing the stored lane floor anchors", err)
 	}
 
-	for i := range stored {
-		f := &stored[i]
+	picked := map[uint8]uint32{}
 
-		if _, chosen := c.prev[f.Lane]; chosen || f.AnchorHeight >= c.anchorHeight {
+	for _, a := range anchors {
+		if _, chosen := picked[a.Lane]; chosen || a.AnchorHeight >= c.anchorHeight {
 			continue
 		}
 
-		ok, err := c.isAncestor(ctx, f.AnchorBlockID)
+		ok, err := c.isAncestor(ctx, a.AnchorBlockID)
 		if err != nil {
 			return err
 		}
 
 		if ok {
-			// A copy, so the other stored floors are not kept for the whole calculation.
-			chosen := *f
-			c.prev[f.Lane] = &chosen
+			picked[a.Lane] = a.AnchorBlockID
 		}
 	}
 
-	for l, f := range c.prev {
-		b, err := lane.NewFloorBuilder(l, &f.Floor)
+	for l, anchorID := range picked {
+		f, err := c.src.LaneFloor(ctx, l, anchorID)
 		if err != nil {
-			return errors.NewProcessingError("lane %d floor at anchor block %d", l, f.AnchorBlockID, err)
+			return errors.NewServiceError("reading lane %d's floor at anchor block %d", l, anchorID, err)
 		}
 
+		if f == nil {
+			continue
+		}
+
+		b, err := lane.NewFloorBuilder(l, &f.Floor)
+		if err != nil {
+			return errors.NewProcessingError("lane %d floor at anchor block %d", l, anchorID, err)
+		}
+
+		c.prev[l] = f
 		c.builders[l] = b
 	}
 

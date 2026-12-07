@@ -78,7 +78,17 @@ func span(first, last uint64) []uint64 {
 // noFloors is a source with no stored floors, so the calculator folds every row from position 1.
 type noFloors struct{ FloorSource }
 
-func (noFloors) LaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) { return nil, nil }
+func (noFloors) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+
+// goneFloors lists the stored anchors but finds no floor at any of them, as when each anchor block
+// is deleted between the listing and the read.
+type goneFloors struct{ FloorSource }
+
+func (goneFloors) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
+	return nil, nil
+}
 
 // A transaction mined late below the floor leaves the list once its block is folded; a conflict
 // loser, which no main-chain row takes, stays listed. The fold from no floor gives the same floor.
@@ -113,6 +123,13 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		same, err := lane.SameFloor(second[7].Floor, fromNothing[0].Floor)
 		require.NoError(t, err)
 		require.True(t, same)
+
+		// A floor gone between listing the anchors and reading it leaves the lane with none.
+		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash)
+		require.NoError(t, err)
+		require.Len(t, gone, 1)
+		require.Nil(t, gone[0].Prev)
+		require.Equal(t, fromNothing[0].Floor, gone[0].Floor)
 
 		// A second run at one anchor computes the same floor, and the store takes it again.
 		writeFloors(t, c.store, a2, second)
