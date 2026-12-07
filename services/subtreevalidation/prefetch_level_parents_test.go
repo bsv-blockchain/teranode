@@ -25,6 +25,7 @@ type recordingOutputsStore struct {
 	calls   [][]utxostore.Outpoint
 	answer  func(utxostore.Outpoint) utxostore.ParentOutput
 	callErr error
+	short   bool // answer one outpoint fewer than asked
 }
 
 func (s *recordingOutputsStore) ParentOutputsForValidation(_ context.Context, outpoints []utxostore.Outpoint, _ ...utxostore.ParentOutputOption) ([]utxostore.ParentOutput, error) {
@@ -39,6 +40,10 @@ func (s *recordingOutputsStore) ParentOutputsForValidation(_ context.Context, ou
 	answers := make([]utxostore.ParentOutput, len(outpoints))
 	for i, op := range outpoints {
 		answers[i] = s.answer(op)
+	}
+
+	if s.short {
+		answers = answers[:len(answers)-1]
 	}
 
 	return answers, nil
@@ -94,6 +99,7 @@ func Test_prefetchLevelParents(t *testing.T) {
 		level    func(t *testing.T) []*bt.Tx
 		answer   func(utxostore.Outpoint) utxostore.ParentOutput
 		callErr  error
+		short    bool
 		wantErr  bool
 		wantKeys func(level []*bt.Tx) []utxostore.Outpoint
 	}{
@@ -174,6 +180,14 @@ func Test_prefetchLevelParents(t *testing.T) {
 			callErr: errors.NewServiceUnavailableError("aerospike outpoint batch did not complete"),
 			wantErr: true,
 		},
+		{
+			// A short answer list must not pair answers with the wrong outpoints.
+			name:    "a call that answers fewer outpoints than asked aborts",
+			level:   func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 0), mkExtendedTx(t, other, 0)} },
+			answer:  minedAnswer,
+			short:   true,
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -188,7 +202,7 @@ func Test_prefetchLevelParents(t *testing.T) {
 				levelTxs[i] = missingTx{tx: tx, idx: i}
 			}
 
-			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: tt.answer, callErr: tt.callErr}
+			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: tt.answer, callErr: tt.callErr, short: tt.short}
 			server.utxoStore = store
 
 			got, err := server.prefetchLevelParents(context.Background(), levelTxs)
