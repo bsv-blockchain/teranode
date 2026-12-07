@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,14 +53,16 @@ source outside this node, such as a block explorer. For each block it checks tha
 this node's main chain with at least --min-depth blocks on top of it, then reads each record again
 and marks mined only a record that still has the unmined mark and no block id, through the store's
 own mined write (SetMinedMulti, on the longest chain). Every other record is reported and left
-alone. The check and the write are not one atomic step: the depth rule keeps a reorg out of the
-gap, and a block found off the main chain after its write is reported. The subtree index is
+alone. The check and the write are not one atomic step. The depth rule keeps a reorg out of the
+gap, and a block found off the main chain after its write is reported and its block id taken back
+off the records. A store can refuse a write for a block it judges too old; that line fails. The subtree index is
 written as 0, as the seeder does, because the block's subtree files are usually gone by the time
 this is needed.
 
 --remove-from-block-assembly, with --apply, then asks the running block assembly to drop each
 transaction of the file that is now mined in a main-chain block and that block assembly holds
-(RemoveTx), at most --remove-rate a second, and waits for block assembly to stop holding them. A
+(RemoveTx), at most --remove-rate a second, and waits up to 30 seconds for block assembly to stop
+holding them. A
 marked record is no longer read by block assembly's reload, but stays in the memory of the one
 already running.
 
@@ -112,8 +115,8 @@ func (f *repairUnminedFlags) validate() error {
 		return errors.NewInvalidArgumentError("--remove-rate must be from 1 to %d, got %d", maxRemoveRate, *f.removeRate)
 	}
 
-	if *f.minDepth > math.MaxUint32 {
-		return errors.NewInvalidArgumentError("--min-depth must be at most %d, got %d", uint32(math.MaxUint32), *f.minDepth)
+	if *f.minDepth < 1 || *f.minDepth > math.MaxUint32 {
+		return errors.NewInvalidArgumentError("--min-depth must be from 1 to %d, got %d", uint32(math.MaxUint32), *f.minDepth)
 	}
 
 	return nil
@@ -567,9 +570,9 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 
 	result := &repairUnminedResult{}
 
-	// mined holds the transactions whose record is now mined in a main-chain block: those marked here
-	// and those found with a main-chain block id. Block assembly should hold none of them.
-	var mined []chainhash.Hash
+	// mined maps each transaction whose record is now mined in a main-chain block, marked here or found
+	// with a main-chain block id, to its block ids. Block assembly should hold none of them.
+	mined := make(map[chainhash.Hash][]uint32)
 
 	for _, blockHash := range order {
 		if err = ctx.Err(); err != nil {
@@ -591,29 +594,28 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 		for i := range txIDs {
 			txID := txIDs[i]
 
-			if hash, ok := classifyRepairRecord(ctx, chain, store, txID, result, out); ok {
+			if hash, blockIDs, ok := classifyRepairRecord(ctx, chain, store, txID, result, out); ok {
 				toMark = append(toMark, hash)
 			} else if hash != nil {
-				mined = append(mined, *hash)
+				mined[*hash] = blockIDs
 			}
 		}
 
-		marked := markBlock(ctx, store, blockHash, info, toMark, opts.checkOnly, result, out)
+		marked, attempted := markBlock(ctx, store, blockHash, info, toMark, opts.checkOnly, result, out)
 
-		if len(marked) > 0 && !onMainChain(ctx, chain, info.BlockID) {
-			result.Reorged += len(marked)
-			_, _ = fmt.Fprintf(out, "REORGED   block %s left the main chain after %d transaction(s) were marked in it; check them\n", blockHash, len(marked))
-
+		if len(attempted) > 0 && !confirmBlockStillOnMain(ctx, chain, store, blockHash, info, attempted, result, out) {
 			continue
 		}
 
-		mined = append(mined, marked...)
+		for _, hash := range marked {
+			mined[hash] = []uint32{info.BlockID}
+		}
 
 		_, _ = fmt.Fprintf(out, "BLOCK     %s height %d id %d: %d of %d transaction(s) %s\n", blockHash, info.BlockHeight, info.BlockID, len(toMark), len(txIDs), markVerb(opts.checkOnly))
 	}
 
 	if remover != nil && !opts.checkOnly && len(mined) > 0 {
-		if err = removeFromBlockAssembly(ctx, remover, mined, opts.removeRate, result, out); err != nil {
+		if err = removeFromBlockAssembly(ctx, chain, remover, mined, opts.removeRate, result, out); err != nil {
 			return err
 		}
 	}
@@ -630,9 +632,9 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 }
 
 // classifyRepairRecord reads txID's record again. It returns the hash and true when the record still
-// has the unmined mark and no block id; the hash and false when one of the record's block ids is on
-// the main chain, so block assembly should not hold it; nil and false otherwise.
-func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store utxostore.Store, txID chainhash.Hash, result *repairUnminedResult, out io.Writer) (*chainhash.Hash, bool) {
+// has the unmined mark and no block id; the hash, its block ids and false when one of them is on the
+// main chain, so block assembly should not hold it; nil and false otherwise.
+func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store utxostore.Store, txID chainhash.Hash, result *repairUnminedResult, out io.Writer) (*chainhash.Hash, []uint32, bool) {
 	state, blockIDs, err := unminedRecordState(ctx, store, &txID)
 
 	switch {
@@ -640,9 +642,9 @@ func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store u
 		result.Failed++
 		_, _ = fmt.Fprintf(out, "ERROR     %s: %v\n", txID, err)
 
-		return nil, false
+		return nil, nil, false
 	case state == "":
-		return &txID, true
+		return &txID, nil, true
 	case state == "not_found":
 		result.NotFound++
 	default:
@@ -651,24 +653,37 @@ func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store u
 
 	_, _ = fmt.Fprintf(out, "SKIPPED   %s: %s\n", txID, state)
 
-	if state == "has_block_ids" && onMainChain(ctx, chain, blockIDs...) {
-		return &txID, false
+	if state != "has_block_ids" {
+		return nil, nil, false
 	}
 
-	return nil, false
+	onMain, err := onMainChain(ctx, chain, blockIDs...)
+	if err != nil {
+		result.Failed++
+		_, _ = fmt.Fprintf(out, "ERROR     %s: main-chain check of its blocks failed: %v\n", txID, err)
+
+		return nil, nil, false
+	}
+
+	if onMain {
+		return &txID, blockIDs, false
+	}
+
+	return nil, nil, false
 }
 
-// markBlock marks toMark mined in one block, a batch at a time, and returns what it marked.
-func markBlock(ctx context.Context, store utxostore.Store, blockHash chainhash.Hash, info utxostore.MinedBlockInfo, toMark []*chainhash.Hash, checkOnly bool, result *repairUnminedResult, out io.Writer) []chainhash.Hash {
+// markBlock marks toMark mined in one block, a batch at a time. It returns what it marked, and what it
+// attempted: a failed batch can still have written some of its records.
+func markBlock(ctx context.Context, store utxostore.Store, blockHash chainhash.Hash, info utxostore.MinedBlockInfo, toMark []*chainhash.Hash, checkOnly bool, result *repairUnminedResult, out io.Writer) ([]chainhash.Hash, []*chainhash.Hash) {
 	var marked []chainhash.Hash
+
+	if checkOnly {
+		result.Marked += len(toMark)
+		return nil, nil
+	}
 
 	for start := 0; start < len(toMark); start += repairUnminedBatch {
 		chunk := toMark[start:min(start+repairUnminedBatch, len(toMark))]
-
-		if checkOnly {
-			result.Marked += len(chunk)
-			continue
-		}
 
 		callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
 		_, err := store.SetMinedMulti(callCtx, chunk, info)
@@ -689,21 +704,59 @@ func markBlock(ctx context.Context, store utxostore.Store, blockHash chainhash.H
 		}
 	}
 
-	return marked
+	return marked, toMark
 }
 
-// onMainChain reports whether any of ids is on the main chain; a failed check counts as no.
-func onMainChain(ctx context.Context, chain repairUnminedChain, ids ...uint32) bool {
-	if len(ids) == 0 {
+// confirmBlockStillOnMain checks the block again after its write. If it has left the main chain, it
+// takes the block id back off every record it attempted, which restores the unmined mark of a record
+// left with no block, and reports false. A failed check is reported and also returns false.
+func confirmBlockStillOnMain(ctx context.Context, chain repairUnminedChain, store utxostore.Store, blockHash chainhash.Hash, info utxostore.MinedBlockInfo, attempted []*chainhash.Hash, result *repairUnminedResult, out io.Writer) bool {
+	onMain, err := onMainChain(ctx, chain, info.BlockID)
+	if err != nil {
+		result.Failed += len(attempted)
+		_, _ = fmt.Fprintf(out, "ERROR     block %s: main-chain check after marking %d transaction(s) failed: %v\n", blockHash, len(attempted), err)
+
 		return false
+	}
+
+	if onMain {
+		return true
+	}
+
+	result.Reorged += len(attempted)
+
+	undo := info
+	undo.OnLongestChain = false
+	undo.UnsetMined = true
+
+	for start := 0; start < len(attempted); start += repairUnminedBatch {
+		chunk := attempted[start:min(start+repairUnminedBatch, len(attempted))]
+
+		callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
+		_, err = store.SetMinedMulti(callCtx, chunk, undo)
+
+		cancel()
+
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "ERROR     block %s: taking the block id back off %d transaction(s) failed: %v\n", blockHash, len(chunk), err)
+		}
+	}
+
+	_, _ = fmt.Fprintf(out, "REORGED   block %s left the main chain while %d transaction(s) were marked in it; the block id was taken back off them\n", blockHash, len(attempted))
+
+	return false
+}
+
+// onMainChain reports whether any of ids is on the main chain.
+func onMainChain(ctx context.Context, chain repairUnminedChain, ids ...uint32) (bool, error) {
+	if len(ids) == 0 {
+		return false, nil
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
 	defer cancel()
 
-	onMain, err := chain.CheckBlockIsInCurrentChain(callCtx, ids)
-
-	return err == nil && onMain
+	return chain.CheckBlockIsInCurrentChain(callCtx, ids)
 }
 
 func markVerb(checkOnly bool) string {
@@ -793,12 +846,20 @@ func heldBy(ctx context.Context, remover txRemover, hashes []chainhash.Hash) ([]
 	return found, len(heldList), nil
 }
 
-// removeFromBlockAssembly asks block assembly to drop each of mined that it holds, at most rate a
-// second, then waits up to removeVerifyWait for it to stop holding them. A RemoveTx reply only queues
-// the removal, so a transaction still held after the wait counts as a failed removal. Asking only for
-// held transactions keeps block assembly's remove list from collecting entries no block clears.
-func removeFromBlockAssembly(ctx context.Context, remover txRemover, mined []chainhash.Hash, rate int, result *repairUnminedResult, out io.Writer) error {
-	hashes, heldCount, err := heldBy(ctx, remover, mined)
+// removeFromBlockAssembly asks block assembly to drop each transaction of mined that it holds, at most
+// rate a second, checking just before each removal that one of its blocks is still on the main chain.
+// It then waits up to removeVerifyWait for block assembly to stop holding them: a RemoveTx reply only
+// queues the removal, so one still held after the wait counts as failed. Asking only for held
+// transactions keeps block assembly's remove list from collecting entries no block clears.
+func removeFromBlockAssembly(ctx context.Context, chain repairUnminedChain, remover txRemover, mined map[chainhash.Hash][]uint32, rate int, result *repairUnminedResult, out io.Writer) error {
+	all := make([]chainhash.Hash, 0, len(mined))
+	for hash := range mined {
+		all = append(all, hash)
+	}
+
+	slices.SortFunc(all, func(a, b chainhash.Hash) int { return strings.Compare(a.String(), b.String()) })
+
+	hashes, heldCount, err := heldBy(ctx, remover, all)
 	if err != nil {
 		return err
 	}
@@ -816,6 +877,14 @@ func removeFromBlockAssembly(ctx context.Context, remover txRemover, mined []cha
 		case <-ctx.Done():
 			return errors.NewContextCanceledError("stopped after %d of %d removal(s)", i, len(hashes), ctx.Err())
 		case <-ticker.C:
+		}
+
+		onMain, checkErr := onMainChain(ctx, chain, mined[hashes[i]]...)
+		if checkErr != nil || !onMain {
+			result.RemoveFailed++
+			_, _ = fmt.Fprintf(out, "ERROR     not removing %s: its block is no longer confirmed on the main chain (%v)\n", hashes[i], checkErr)
+
+			continue
 		}
 
 		callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
@@ -849,26 +918,39 @@ func removeFromBlockAssembly(ctx context.Context, remover txRemover, mined []cha
 }
 
 // waitUntilReleased polls block assembly until it holds none of hashes or removeVerifyWait passes,
-// and returns those it still holds.
+// and returns those it still holds. Each poll is bounded by the time left, so the wait ends on time;
+// if no poll answers in that time, every hash counts as still held.
 func waitUntilReleased(ctx context.Context, remover txRemover, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	deadline := time.Now().Add(removeVerifyWait)
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, removeVerifyWait)
+	defer cancel()
+
+	stillHeld := hashes
 
 	for {
-		stillHeld, _, err := heldBy(ctx, remover, hashes)
-		if err != nil {
+		held, _, err := heldBy(waitCtx, remover, stillHeld)
+
+		switch {
+		case err == nil:
+			stillHeld = held
+		case ctx.Err() != nil:
+			return nil, errors.NewContextCanceledError("stopped while checking %d removal(s)", len(hashes), ctx.Err())
+		case waitCtx.Err() == nil:
 			return nil, err
 		}
 
-		if len(stillHeld) == 0 || time.Now().After(deadline) {
+		if len(stillHeld) == 0 || waitCtx.Err() != nil {
 			return stillHeld, nil
 		}
 
 		select {
 		case <-ctx.Done():
 			return nil, errors.NewContextCanceledError("stopped while checking %d removal(s)", len(hashes), ctx.Err())
+		case <-waitCtx.Done():
 		case <-time.After(removeVerifyPoll):
 		}
-
-		hashes = stillHeld
 	}
 }

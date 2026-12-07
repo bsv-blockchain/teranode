@@ -25,10 +25,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// repairChain knows the blocks in headers, puts the ids in mainChain on the main chain and has its tip at tip.
+// repairChain knows the blocks in headers, puts the ids in mainChain on the main chain, fails a
+// main-chain check that asks about an id in failIDs and has its tip at tip.
 type repairChain struct {
 	headers   map[chainhash.Hash]*model.BlockHeaderMeta
 	mainChain map[uint32]bool
+	failIDs   map[uint32]bool
 	tip       uint32
 }
 
@@ -42,6 +44,12 @@ func (c repairChain) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*m
 }
 
 func (c repairChain) CheckBlockIsInCurrentChain(_ context.Context, ids []uint32) (bool, error) {
+	for _, id := range ids {
+		if c.failIDs[id] {
+			return false, errors.NewServiceError("chain down")
+		}
+	}
+
 	for _, id := range ids {
 		if c.mainChain[id] {
 			return true, nil
@@ -185,16 +193,16 @@ func newRepairChain() repairChain {
 			repairShallowBlock: {ID: 7, Height: 950},
 		},
 		mainChain: map[uint32]bool{5: true, 7: true, 9: true},
+		failIDs:   map[uint32]bool{},
 		tip:       1000,
 	}
 }
 
 var repairOpts = repairApplyOptions{removeRate: 1000, minDepth: 100}
 
-// --apply marks mined only a record that still has the unmined mark and no block id, and only in a block
-// on the main chain deep enough below the tip; check-only writes nothing; block assembly is asked to drop
-// the transactions it holds that are now mined in a main-chain block, and a removal it does not carry
-// out counts as failed.
+// --apply marks only a record with the unmined mark and no block id, in a deep enough main-chain block;
+// check-only writes nothing; block assembly drops what it holds that is now mined on the main chain,
+// and a removal it does not carry out counts as failed.
 func TestApplyUnminedRepair(t *testing.T) {
 	shortRemoveVerify(t)
 
@@ -314,8 +322,14 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 
 	err = applyUnminedRepair(ctx, chain, store, remover, []repairUnminedLine{{txID: reorged, blockHash: repairMainBlock}}, repairOpts, &out)
 	require.ErrorContains(t, err, "1 in a block that left the main chain")
-	require.Contains(t, out.String(), "REORGED   block "+repairMainBlock.String()+" left the main chain after 1 transaction(s) were marked in it")
+	require.Contains(t, out.String(), "REORGED   block "+repairMainBlock.String()+" left the main chain while 1 transaction(s) were marked in it")
+	require.Contains(t, out.String(), "the block id was taken back off them")
 	require.Empty(t, remover.removed, "a transaction marked in a block that left the main chain stays in block assembly")
+
+	data, err := store.Get(ctx, &reorged)
+	require.NoError(t, err)
+	require.Empty(t, data.BlockIDs, "the undo takes the block id back off")
+	require.NotZero(t, data.UnminedSince, "the undo restores the unmined mark")
 
 	store.afterSetMined = nil
 	chain.mainChain[5] = true
@@ -327,6 +341,35 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 
 	err = applyUnminedRepair(cancelled, chain, store, remover, []repairUnminedLine{{txID: first, blockHash: repairMainBlock}, {txID: second, blockHash: repairMainBlock}}, repairOpts, &out)
 	require.ErrorContains(t, err, "stopped after 1 of 2 removal(s)")
+
+	// A record mined in block 9 whose main-chain check fails is a failed line; one whose block leaves
+	// the main chain before its removal is not removed.
+	minedIn9 := newTx(5)
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&minedIn9}, utxostore.MinedBlockInfo{BlockID: 9, BlockHeight: 101, OnLongestChain: true})
+	require.NoError(t, err)
+
+	chain.failIDs[9] = true
+
+	out.Reset()
+
+	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: minedIn9, blockHash: repairMainBlock}}, repairOpts, &out)
+	require.ErrorContains(t, err, "1 line(s) failed")
+	require.Contains(t, out.String(), "main-chain check of its blocks failed")
+
+	chain.failIDs[9] = false
+	toMark := newTx(6)
+	store.afterSetMined = func() { chain.mainChain[9] = false }
+	remover = newRecordingRemover(minedIn9)
+
+	out.Reset()
+
+	err = applyUnminedRepair(ctx, chain, store, remover, []repairUnminedLine{{txID: minedIn9, blockHash: repairMainBlock}, {txID: toMark, blockHash: repairMainBlock}}, repairOpts, &out)
+	require.ErrorContains(t, err, "1 removal(s) failed")
+	require.Contains(t, out.String(), "ERROR     not removing "+minedIn9.String()+": its block is no longer confirmed on the main chain")
+	require.Empty(t, remover.removed)
+
+	store.afterSetMined = nil
+	chain.mainChain[9] = true
 
 	// A cancelled run stops before its first block.
 	require.Error(t, applyUnminedRepair(cancelled, chain, store, nil, []repairUnminedLine{{txID: first, blockHash: repairMainBlock}}, repairOpts, &out))
@@ -403,7 +446,8 @@ func TestRepairUnminedFlags(t *testing.T) {
 		"-apply b -check-only -remove-from-block-assembly": "cannot remove from block assembly",
 		"-apply b -remove-rate 0":                          "--remove-rate must be from 1 to 10000",
 		"-apply b -remove-rate 10001":                      "--remove-rate must be from 1 to 10000",
-		"-apply b -min-depth 4294967296":                   "--min-depth must be at most 4294967295",
+		"-apply b -min-depth 4294967296":                   "--min-depth must be from 1 to 4294967295",
+		"-apply b -min-depth 0":                            "--min-depth must be from 1 to 4294967295",
 	} {
 		fs := flag.NewFlagSet(repairUnminedCommand, flag.ContinueOnError)
 		f := registerRepairUnminedFlags(fs)
