@@ -136,7 +136,7 @@ func TestParity_HonestDuplicateReplyMidRoundStaysConnected(t *testing.T) {
 	obs, _ := RunParity(t, Scenario{
 		Name:   "honest-duplicate-mid-round",
 		Chain:  chain,
-		Tweaks: []func(Impl, *svp2ptest.FixtureChain, *settings.Settings){headersFirstParams(chain + 100000)},
+		Tweaks: []func(Impl, *svp2ptest.FixtureChain, *settings.Settings){headersFirstParams(chain)},
 		Peers:  onePeer(script),
 		Drive: func(t *testing.T, n *nodeUnderTest, peers []*svp2ptest.ScriptedPeer) {
 			// The round asks for the second batch (so the inv landed mid-round
