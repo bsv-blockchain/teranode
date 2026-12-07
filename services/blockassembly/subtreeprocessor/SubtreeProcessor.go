@@ -6115,18 +6115,19 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	resizeStep := -1
 
 	for blockIdx, block := range moveForwardBlocks {
-		if len(block.Subtrees) > 0 {
+		if block != nil && len(block.Subtrees) > 0 {
 			resizeStep = blockIdx
 		}
 	}
 
-	for _, block := range moveBackBlocks {
+	for i, block := range moveBackBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		// move back the block, getting all the transactions in the block and any conflicting hashes
-		// if we are not moving forward any blocks, we need to make sure we create properly sized subtrees
-		// so we pass in resizeStep < 0 (no forward block with subtrees) as the second parameter
-		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0)
+		// when no forward block has subtrees, nothing after the move-back resizes them, so its last
+		// step builds properly sized subtrees; each move-back rebuilds from a flat list, so the
+		// earlier steps' output is replaced and stays at 1M leaves
+		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(moveBackBlocks)-1)
 		if err != nil {
 			return err
 		}
@@ -6489,10 +6490,12 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// that failed or did not finish in time fails the reorg here, before anything irreversible
 	// below, and a reset follows (failedForkReorgNeedsReset). At 0 the wait is on ErrChan as before:
 	// an error there still fails the reorg, a write that failed and went to the retry path does not.
-	// Most subtrees take the store's Exists path here, because the forward steps already sent
-	// them: that result covers the subtree file only, and their meta can still be in flight (PR 4b
-	// sends once). A send that writes the subtree is settled when its meta part is too, so a meta
-	// failure or its write time counts against the deadline there.
+	// The resizing step's subtrees are the ones stored here. When a forward step resized them, it
+	// already sent them and most take the store's Exists path: that result covers the subtree
+	// file only, and their meta can still be in flight (PR 4b sends once). When the move-back
+	// resized them (no forward block has subtrees) nothing was sent, as the bulk build does not
+	// send, so this is the first write of every subtree. A send that writes the subtree is settled
+	// when its meta part is too, so a meta failure or its write time counts against the deadline there.
 	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 		return err
 	}
