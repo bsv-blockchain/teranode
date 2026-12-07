@@ -1037,7 +1037,7 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 
 	// Decided before the inputs are built, so a body-less create never builds them. A transaction
 	// that splits into page records becomes external below and leaves this unused.
-	skipBody := !external && s.skipsTxBodyAtCreate(tx, blockHeight, blockIDs, blockHeights, isConflicting, checkpointProven)
+	skipBody := !external && s.skipsTxBodyAtCreate(tx, blockHeight, blockIDs, blockHeights, isConflicting, isCreating, checkpointProven)
 
 	var inputs []interface{}
 

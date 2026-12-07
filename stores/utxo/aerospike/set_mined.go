@@ -1588,7 +1588,9 @@ func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingReco
 	}
 
 	if md.Tx == nil {
-		return nil // finalized between the batch read and this get
+		// The same read says the record is creating, so it is not final: it holds no transaction to
+		// complete it from. Fail closed, as for any creating record that cannot be rolled forward.
+		return errors.NewStorageError("[setMined] create-first pre-flight: tx %s is creating and its record holds no transaction", rec.hash.String())
 	}
 
 	height := blockHeight

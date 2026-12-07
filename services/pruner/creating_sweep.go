@@ -197,8 +197,17 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			continue
 		}
 
-		if !md.Creating || md.Tx == nil || md.Hold {
-			// Finalized, replaced by a hold, or unreadable between the two gets.
+		if !md.Creating || md.Hold {
+			// Finalized or replaced by a hold between the two gets.
+			continue
+		}
+
+		if md.Tx == nil {
+			// The record is creating and holds no transaction to complete it from, so no pass can
+			// heal it. It is reported on every pass until an operator acts.
+			s.logger.Errorf("[pruner][creating-sweep][%d] %s is creating and its record holds no transaction, so it cannot be completed or rolled back", blockHeight, hash)
+			prunerCreatingSweepFailures.Inc()
+
 			continue
 		}
 
