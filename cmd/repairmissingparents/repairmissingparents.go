@@ -36,6 +36,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -256,7 +257,7 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 	report := &Report{}
 
 	if r.opts.PeerURL != "" {
-		fmt.Fprintf(r.opts.Stdout, "source peer: %s\n", r.opts.PeerURL)
+		fmt.Fprintf(r.opts.Stdout, "source peer: %s\n", urlutil.RedactString(r.opts.PeerURL))
 	}
 
 	if r.opts.DryRun {
