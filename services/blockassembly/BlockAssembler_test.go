@@ -360,9 +360,17 @@ func TestBlockAssembly_Start(t *testing.T) {
 		// mock carries no real chain data, so return not-found and exercise the
 		// documented non-fatal path (check-error is logged and swallowed, Start
 		// still succeeds).
-		blockchainClient.On("GetBlockByHeight", mock.Anything, uint32(1)).Return(nil, errors.ErrNotFound)
+		// The readiness wait must not see the tip while that check runs.
+		var blockAssembler *BlockAssembler
 
-		blockAssembler, err := NewBlockAssembler(t.Context(), ulogger.TestLogger{}, tSettings, stats, utxoStore, nil, blockchainClient, nil)
+		probed := false
+		blockchainClient.On("GetBlockByHeight", mock.Anything, uint32(1)).Return(nil, errors.ErrNotFound).Run(func(mock.Arguments) {
+			probed = true
+			hash, _ := blockAssembler.ProcessedBlock()
+			assert.Nil(t, hash, "the processed block is published only after the startup coinbase check")
+		})
+
+		blockAssembler, err = NewBlockAssembler(t.Context(), ulogger.TestLogger{}, tSettings, stats, utxoStore, nil, blockchainClient, nil)
 		require.NoError(t, err)
 		require.NotNil(t, blockAssembler)
 
@@ -373,6 +381,8 @@ func TestBlockAssembly_Start(t *testing.T) {
 
 		assert.Equal(t, uint32(1), height)
 		assert.Equal(t, bestBlockHeader.Hash(), header.Hash())
+
+		require.True(t, probed, "precondition: Start ran the coinbase check")
 
 		processedHash, processedHeight := blockAssembler.ProcessedBlock()
 		require.NotNil(t, processedHash, "Start publishes the processed block")
@@ -3823,23 +3833,6 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 			requireProcessedHeight(t, server, targetHeight, target)
 		})
 	}
-}
-
-// TestProcessedBlock_PublishedOnlyAfterStartupCoinbaseCheck: initState sets the tip from the saved
-// state, but a coinbase an unclean shutdown left missing below it is repaired later in Start.
-func TestProcessedBlock_PublishedOnlyAfterStartupCoinbaseCheck(t *testing.T) {
-	initPrometheusMetrics()
-
-	items := setupBlockAssemblyTest(t)
-	items.blockAssembler.processedBlock.Store(nil)
-
-	require.NoError(t, items.blockAssembler.initState(t.Context()))
-
-	header, _ := items.blockAssembler.CurrentBlock()
-	require.NotNil(t, header, "initState sets the current block")
-
-	hash, _ := items.blockAssembler.ProcessedBlock()
-	require.Nil(t, hash, "the processed block waits for the coinbase check in Start")
 }
 
 // requireProcessedHeight calls GetBlockAssemblyProcessedBlock and fails if it does not answer

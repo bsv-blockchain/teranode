@@ -174,13 +174,13 @@ type BlockAssembler struct {
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
 
-	// processedBlock is the highest block whose coinbase outputs, and those of every
-	// block below it on the current chain, block assembly knows exist. Block
-	// validation's readiness wait reads it without queueing on the subtree processor.
-	// It is raised only when a move, catch-up, reorg or reset succeeds, and at the end
-	// of Start, after the startup coinbase check. A move that takes blocks off the
-	// chain lowers it to their common ancestor first, because it removes their
-	// coinbases before it creates the new chain's. It is nil until Start publishes it.
+	// processedBlock is the block block assembly has finished moving to, its coinbase
+	// outputs created. Block validation's readiness wait reads it without queueing on
+	// the subtree processor. Only a successful move, catch-up, reorg or reset raises
+	// it, and Start publishes it after the startup coinbase check. A reorg or reset
+	// that takes blocks off the chain lowers it to their common ancestor first, because
+	// it removes their coinbases before it creates the new chain's. It is nil until
+	// Start publishes it.
 	processedBlock atomic.Pointer[processedTip]
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
@@ -2207,8 +2207,9 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	// Start, since crash-looping the process would not help an operator.
 	b.checkCoinbaseDivergenceOnStart(ctx)
 
-	// Block validation's readiness wait may trust the tip only from here: the check above
-	// has repaired any coinbase a prior unclean shutdown left missing below it.
+	// The readiness wait reads the tip only from here, after the check above has looked
+	// for coinbases an unclean shutdown left missing below it. As before, startup goes on
+	// when that check cannot repair one or skips the scan.
 	if header, height := b.CurrentBlock(); header != nil {
 		b.setProcessedBlock(header, height)
 	}
