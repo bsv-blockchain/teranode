@@ -172,6 +172,14 @@ func (stp *SubtreeProcessor) startForkBlock(block *model.Block, bound bool, gen 
 	}
 
 	stp.preparedMu.Lock()
+
+	// a tip that moved while this hint waited for the slot makes it the older hint: a set prepared
+	// against the new tip stays
+	if now := stp.currentBlockHeader.Load(); now == nil || *now.Hash() != tipHash {
+		stp.preparedMu.Unlock()
+		return
+	}
+
 	stp.dropStaleForkLocked(tipHash)
 
 	if bound && gen != stp.forkGen {
