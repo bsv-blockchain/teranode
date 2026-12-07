@@ -226,6 +226,48 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "page stays locked when only the master is unmined after judgement",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					_, err := f.store.SetMinedMulti(f.ctx, []*chainhash.Hash{&f.hash}, utxo.MinedBlockInfo{
+						BlockID: blockID, BlockHeight: createdAt, UnsetMined: true,
+					})
+					require.NoError(t, err)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+				require.Empty(t, res.Cleared)
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
+				require.ErrorIs(t, spend(t, f, 5, false), errors.ErrTxLocked)
+			},
+		},
+		{
+			name: "page stays locked when a locked master is unmined after judgement",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Locked.String(), true)
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				judge := &hookJudge{inner: utxo.BlockIDJudge{Chain: f.chain}, after: func() {
+					_, err := f.store.SetMinedMulti(f.ctx, []*chainhash.Hash{&f.hash}, utxo.MinedBlockInfo{
+						BlockID: blockID, BlockHeight: createdAt, UnsetMined: true,
+					})
+					require.NoError(t, err)
+				}}
+
+				res := check(t, f, judge)
+				require.Equal(t, utxo.StuckFlagNotMined, res.Refusal)
+				require.Empty(t, res.Cleared)
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
+			},
+		},
+		{
 			name: "not mined on the main chain is left alone",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 1, fields.Locked.String(), true)
@@ -394,6 +436,16 @@ func TestClearStuckFlags(t *testing.T) {
 				held, err := f.store.creationLockHeld(f.hash)
 				require.NoError(t, err)
 				require.False(t, held)
+
+				// A page's clear stops at its master recheck, which has only the time before the margin.
+				setFlag(t, f, 0, fields.Creating.String(), nil)
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				_, err = utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorContains(t, err, "no time left to recheck the master")
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
 			},
 		},
 		{
@@ -416,11 +468,52 @@ func TestClearStuckFlags(t *testing.T) {
 				_, err = f.store.stuckRecordWritePolicy(f.hash, record, time.Now().Add(-time.Second))
 				require.ErrorContains(t, err, "the creation lock expired")
 
+				// The master's recheck before a page write keeps to the lock's expiry and the caller's deadline.
+				read, err := f.store.stuckMasterRecheckPolicy(f.ctx, f.hash, nil, time.Now().Add(50*time.Millisecond))
+				require.NoError(t, err)
+				require.Positive(t, read.TotalTimeout)
+				require.LessOrEqual(t, read.TotalTimeout, 50*time.Millisecond)
+
+				shortCtx, cancelShort := context.WithTimeout(f.ctx, 30*time.Millisecond)
+				defer cancelShort()
+
+				read, err = f.store.stuckMasterRecheckPolicy(shortCtx, f.hash, nil, time.Now().Add(time.Hour))
+				require.NoError(t, err)
+				require.Positive(t, read.TotalTimeout)
+				require.LessOrEqual(t, read.TotalTimeout, 30*time.Millisecond)
+
+				_, err = f.store.stuckMasterRecheckPolicy(f.ctx, f.hash, nil, time.Now().Add(-time.Second))
+				require.ErrorContains(t, err, "no time left to recheck the master")
+
 				// A configured timeout of zero or less means none, so it becomes the time left too.
 				require.Equal(t, 5*time.Second, boundedWriteTimeout(0, 5*time.Second))
 				require.Equal(t, 5*time.Second, boundedWriteTimeout(-time.Second, 5*time.Second))
 				require.Equal(t, 5*time.Second, boundedWriteTimeout(time.Minute, 5*time.Second))
 				require.Equal(t, time.Second, boundedWriteTimeout(time.Second, 5*time.Second))
+			},
+		},
+		{
+			// A master recheck that returns after the margin has begun leaves the page locked.
+			name: "a page stays locked when its master recheck ends inside the margin",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 1, fields.Locked.String(), true)
+
+				margin, ttl := stuckFlagLockMargin, stuckFlagLockTTL
+				stuckFlagLockMargin, stuckFlagLockTTL = time.Second, func(int) uint32 { return 3 }
+
+				defer func() { stuckFlagLockMargin, stuckFlagLockTTL = margin, ttl }()
+
+				f.store.stuckFlagRecheckFn = func(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+					time.Sleep(2500 * time.Millisecond)
+
+					return f.client.Get(nil, key, bins...)
+				}
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorContains(t, err, "the creation lock expires before record 1")
+
+				locked, _ := flags(t, f, 1)
+				require.True(t, locked)
 			},
 		},
 		{
@@ -687,6 +780,17 @@ func TestClearStuckFlags(t *testing.T) {
 				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
 				require.ErrorIs(t, err, errors.ErrStorageError)
 				require.ErrorContains(t, err, "creating but no extra record count")
+			},
+		},
+		{
+			name: "creating master with a negative page count fails",
+			run: func(t *testing.T, f *fixture) {
+				setFlag(t, f, 0, fields.Creating.String(), true)
+				setFlag(t, f, 0, fields.TotalExtraRecs.String(), -1)
+
+				_, err := utxo.CheckAndClearStuckFlags(f.ctx, f.store, utxo.BlockIDJudge{Chain: f.chain}, f.hash, utxo.StuckFlagOptions{Caller: "test"})
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.ErrorContains(t, err, "negative extra record count")
 			},
 		},
 	}
