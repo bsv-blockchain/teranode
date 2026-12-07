@@ -1043,31 +1043,57 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
 	return nil
 }
 
-// spenderOnOurChain asks the peer where the spender is mined and checks that block
-// against our current chain. Only a definite answer is returned without an error: a
-// spender the peer holds as unmined, or whose main-chain block is unknown, invalid or
-// off our chain here, is not on our chain. Anything undetermined is an error, because
-// a wrong "no" would rebuild a spent output as unspent.
+// spenderOnOurChain asks the peer where the spender is mined and checks every block it
+// reports against our current chain. The spender is on our chain when any one of those
+// blocks is, whatever the peer's own main chain says: the peer may have it on a
+// different branch from ours as well. A spender the peer holds as unmined, or whose
+// reported blocks are all unknown, invalid or off our chain here, is not on our chain.
+// A block the peer could not name, or a lookup that fails, leaves the question open
+// unless another block is on our chain, and is an error, because a wrong "no" would
+// rebuild a spent output as unspent.
 func (r *Repairer) spenderOnOurChain(ctx context.Context, spender chainhash.Hash) (bool, error) {
 	pm, err := r.peer.GetTxMeta(ctx, &spender)
 	if err != nil {
 		return false, errors.NewProcessingError("txmeta of spender %s", spender.String(), err)
 	}
 
-	if len(pm.BlockHeights) == 0 {
+	n := len(pm.BlockHeights)
+	if n == 0 {
 		return false, nil
 	}
 
-	_, _, notOnChain, err := r.mapBlocks(ctx, pm)
-
-	switch {
-	case err == nil:
-		return true, nil
-	case notOnChain:
-		return false, nil
-	default:
-		return false, errors.NewProcessingError("cannot place spender %s on a chain", spender.String(), err)
+	if len(pm.BlockHashes) != n {
+		return false, errors.NewProcessingError("cannot place spender %s on a chain: peer returned %d block hashes for %d heights", spender.String(), len(pm.BlockHashes), n)
 	}
+
+	var undetermined []string
+
+	if pm.MainChainIndex == nil || *pm.MainChainIndex < 0 || *pm.MainChainIndex >= n {
+		undetermined = append(undetermined, "the peer could not place the spender on its main chain")
+	}
+
+	for i, height := range pm.BlockHeights {
+		if pm.BlockHashes[i] == "" {
+			undetermined = append(undetermined, fmt.Sprintf("the peer could not name its block at height %d", height))
+			continue
+		}
+
+		info, reason, err := r.resolveBlock(ctx, pm.BlockHashes[i], height, 0)
+		if err != nil {
+			undetermined = append(undetermined, err.Error())
+			continue
+		}
+
+		if reason == "" && info != nil {
+			return true, nil
+		}
+	}
+
+	if len(undetermined) > 0 {
+		return false, errors.NewProcessingError("cannot place spender %s on a chain: %s", spender.String(), strings.Join(undetermined, "; "))
+	}
+
+	return false, nil
 }
 
 // spenderPlan is how the spenders of one parent are written.
@@ -1123,9 +1149,13 @@ func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []
 			return sp, OutcomeFailed, errors.NewProcessingError("spender %s from peer is not extended; cannot compute utxo hashes", spenderHash.String())
 		}
 
-		local, err := r.lookup(ctx, spenderHash, fields.BlockIDs)
+		local, err := r.lookup(ctx, spenderHash, fields.BlockIDs, fields.Conflicting)
 		if err != nil {
 			return sp, OutcomeFailed, err
+		}
+
+		if local != nil && local.Conflicting {
+			return sp, OutcomeLocalSpendConflict, errors.NewProcessingError("spender %s of output %d is held here as conflicting; another spender won on our chain, so its spend is not replayed", spenderHash.String(), s.Vout)
 		}
 
 		if local == nil {

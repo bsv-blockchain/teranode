@@ -390,7 +390,7 @@ Pass `--txids`, `--scan`, or both. The tool plans every parent first and prints 
 - `contradicts a local unmined spend`: a local unmined child spends an output that the peer reports as unspent or as spent by another transaction
 - `spender pruned here; cannot replay`: a spender is mined on our chain but was pruned here, and it has inputs outside the parent
 - `store records a different spender`: the replay found an output already spent by another transaction. The rebuilt record is deleted again.
-- `failed`: planning or the write failed; see the detail column. If the write failed after the record was created, the record is deleted again.
+- `failed`: planning or the write failed; see the detail column. If the write failed after the record was created, the record is deleted again. If the create returned with an unknown outcome (a cancelled context or a timeout), the tool waits up to the store batcher wait for the queued write to land, deletes the record, and checks that it is gone. A `ROLLBACK FAILED` or `ROLLBACK UNCONFIRMED` detail means the record may still be present.
 
 The command exits non-zero when any parent is not `repaired`, `planned` or `already present`.
 

@@ -1435,6 +1435,9 @@ func TestUnheldSpenderUndeterminedChainFailsTheParent(t *testing.T) {
 		{
 			name: "peer cannot place it on its main chain",
 			meta: map[string]any{"blockHeights": []uint32{f.blockHeight}, "blockHashes": []string{spenderBlock.String()}, "subtreeIdxs": []int{0}, "mainChainIndex": -1},
+			chain: func(c *blockchain.Mock) {
+				c.On("GetBlockHeader", mock.Anything, hashPtr(spenderBlock)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
+			},
 		},
 		{
 			name: "peer cannot resolve its main-chain block hash",
@@ -1462,6 +1465,83 @@ func TestUnheldSpenderUndeterminedChainFailsTheParent(t *testing.T) {
 			assertNoWrites(t, store)
 		})
 	}
+}
+
+// A spender that the peer has in a block off our chain and also in a block on our chain
+// is on our chain. Judging it by the peer's main-chain block alone would drop its spend
+// and rebuild the output unspent.
+func TestUnheldSpenderOnOurChainThroughANonMainBlockIsKept(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+	peerOnlyBlock := chainhash.HashH([]byte("peer-main-chain-block"))
+
+	chain := idleChain(t, f)
+	chain.On("GetBlockHeader", mock.Anything, hashPtr(peerOnlyBlock)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
+
+	p := f.peer(f.spentItems())
+	p.metas[f.unminedChild.TxID()] = map[string]any{
+		"blockHeights":   []uint32{f.blockHeight + 5, f.blockHeight},
+		"blockHashes":    []string{peerOnlyBlock.String(), f.blockHash.String()},
+		"subtreeIdxs":    []int{0, 0},
+		"mainChainIndex": 0,
+	}
+
+	store := unheldUnminedChildStore(f)
+
+	r, _ := newRepairer(t, store, chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}, DryRun: true})
+
+	res := runOne(t, r)
+	require.NotContains(t, res.Detail, "left unspent")
+	require.Equal(t, OutcomePrunedSpender, res.Outcome, res.Detail)
+	require.Contains(t, res.Detail, f.unminedChild.TxID())
+}
+
+// A block the peer cannot name leaves the placement open when no other block is on our
+// chain: the spend is not dropped on a guess.
+func TestUnheldSpenderWithAnUnnamedBlockFailsUnlessAnotherBlockIsOnOurChain(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+	offChain := chainhash.HashH([]byte("off-chain-block"))
+
+	chain := idleChain(t, f)
+	chain.On("GetBlockHeader", mock.Anything, hashPtr(offChain)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
+
+	p := f.peer(f.spentItems())
+	p.metas[f.unminedChild.TxID()] = map[string]any{
+		"blockHeights":   []uint32{f.blockHeight + 5, f.blockHeight + 6},
+		"blockHashes":    []string{offChain.String(), ""},
+		"subtreeIdxs":    []int{0, 0},
+		"mainChainIndex": 0,
+	}
+
+	store := unheldUnminedChildStore(f)
+
+	r, _ := newRepairer(t, store, chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeFailed, res.Outcome)
+	require.Contains(t, res.Detail, "could not name its block")
+	assertNoWrites(t, store)
+}
+
+// A spender held here as conflicting lost to another spender on our chain. Replaying it
+// would record a spend that our chain rejected, so the parent is refused.
+func TestLocalConflictingSpenderIsRefused(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	store := baseStore()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found")).Once()
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{BlockIDs: []uint32{f.blockID + 1}}, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{Conflicting: true}, nil)
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeLocalSpendConflict, res.Outcome)
+	require.Contains(t, res.Detail, f.unminedChild.TxID())
+	require.Contains(t, res.Detail, "held here as conflicting")
+	assertNoWrites(t, store)
 }
 
 // A pruned spender is recorded as a deleted child, which only the Aerospike store can
