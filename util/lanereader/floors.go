@@ -1,0 +1,393 @@
+package lanereader
+
+import (
+	"context"
+	"slices"
+	"sync"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"golang.org/x/sync/errgroup"
+)
+
+// The floor calculator's loader: it computes each lane's floor at an anchor block from the map
+// alone, independent of a running pruner, so the pruner's floor writer and the historical
+// conversion call the same code.
+//
+// Take an anchor at height 10,000, and lane 7 whose newest floor on the anchor's chain is anchored
+// at 9,856. The loader walks the headers from 10,000 down to 9,857, reads each block's rows and
+// folds lane 7's into that floor. It then folds the lane 7 rows of blocks at or below 9,856 on the
+// chain whose range ends above that floor, which a floor this calculator wrote never has. A lane
+// with no valid floor, met in a block's rows, is folded from position 1 over every row of the
+// lane on the anchor's chain, and the walk goes on to genesis.
+//
+// Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
+// a block's rows before it sets the flag, so an unfinished block may still get rows, which a floor
+// that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
+//
+// The loader reads no lease, hand-out or close data, and no restore gap: FloorSource has none.
+
+// FloorSource is what the floor calculator reads: the blockchain client or the blockchain store.
+type FloorSource interface {
+	GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error)
+	GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
+	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
+	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+	LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error)
+}
+
+// ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
+type ComputedFloor struct {
+	lane.Floor
+	// Prev is the stored floor it was computed from, nil when the lane had no valid floor.
+	Prev *lane.StoredFloor
+	// Changed is set when the floor differs from Prev, and always without one: the floor to write.
+	Changed bool
+	// Err is set, and Floor empty, when the lane's floor could not be made, such as one whose
+	// listed positions pass lane.MaxFloorListedBytes. Readers then keep the lane's older floor.
+	Err error
+}
+
+// floorWalkBatch is how many headers one step of the floor walk reads, and floorReadConcurrency
+// how many blocks' rows it reads at once.
+const (
+	floorWalkBatch       = 1_000
+	floorReadConcurrency = 8
+)
+
+// FloorAnchor returns the anchor for floors computed at tip: its ancestor settleDepth blocks
+// below it, the coinbase maturity (lane.DefaultSettleDepth, 100). It returns false when the
+// chain is not that long.
+func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settleDepth uint32) (chainhash.Hash, bool, error) {
+	headers, metas, err := src.GetBlockHeaders(ctx, &tip, uint64(settleDepth)+1)
+	if err != nil {
+		return chainhash.Hash{}, false, errors.NewServiceError("reading the %d headers below tip %s", settleDepth, tip.String(), err)
+	}
+
+	if len(headers) == 0 || len(headers) != len(metas) {
+		return chainhash.Hash{}, false, errors.NewProcessingError("tip %s is not stored", tip.String())
+	}
+
+	if metas[0].Height < settleDepth {
+		return chainhash.Hash{}, false, nil
+	}
+
+	last := len(headers) - 1
+	if last != int(settleDepth) || metas[last].Height != metas[0].Height-settleDepth {
+		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+	}
+
+	return *headers[last].Hash(), true, nil
+}
+
+// ComputeFloors computes, for every lane with a valid floor on the anchor's chain or a row in a
+// block the walk reads, the lane's floor at the anchor, by lane. A lane's valid floor is its
+// newest stored floor whose anchor is an ancestor of anchor, below it; the walk goes down to the
+// oldest of them, so a lane whose floor stopped changing long ago makes the walk that long.
+func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) ([]ComputedFloor, error) {
+	_, anchorMeta, err := src.GetBlockHeader(ctx, &anchor)
+	if err != nil {
+		return nil, errors.NewServiceError("reading floor anchor %s", anchor.String(), err)
+	}
+
+	if anchorMeta == nil {
+		return nil, errors.NewProcessingError("no metadata for floor anchor %s", anchor.String())
+	}
+
+	if anchorMeta.Invalid {
+		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
+	}
+
+	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+
+	if err = c.choosePrev(ctx); err != nil {
+		return nil, err
+	}
+
+	if err = c.walk(ctx); err != nil {
+		return nil, err
+	}
+
+	// The store's ancestor check reads main-chain flags; the walk is the proof.
+	for l, f := range c.prev {
+		if h, ok := c.walked[f.AnchorBlockID]; !ok || h != f.AnchorHeight {
+			return nil, errors.NewProcessingError("lane %d floor's anchor block %d is not on floor anchor %s's chain, though the store said it is an ancestor", l, f.AnchorBlockID, anchor.String())
+		}
+	}
+
+	if err = c.foldOlder(ctx); err != nil {
+		return nil, err
+	}
+
+	return c.results()
+}
+
+type floorCalc struct {
+	src          FloorSource
+	anchor       chainhash.Hash
+	anchorHeight uint32
+	// prev is each lane's valid floor.
+	prev map[uint8]*lane.StoredFloor
+	// ancestor caches whether a block ID is an ancestor of the anchor.
+	ancestor map[uint32]bool
+	// walked is every block the walk read, by ID, with its height: blocks on the anchor's chain.
+	walked map[uint32]uint32
+	// from and next are where the walk goes on: the hash and height of the next block to read.
+	from chainhash.Hash
+	next int64
+	// toGenesis is set once the walk must reach genesis: a lane with no valid floor has rows, or
+	// a row ending above a floor names a block below the walk.
+	toGenesis bool
+
+	mu       sync.Mutex
+	builders map[uint8]*lane.FloorBuilder
+}
+
+// choosePrev picks each lane's valid floor.
+func (c *floorCalc) choosePrev(ctx context.Context) error {
+	stored, err := c.src.LaneFloors(ctx, 0)
+	if err != nil {
+		return errors.NewServiceError("reading the stored lane floors", err)
+	}
+
+	for i := range stored {
+		f := &stored[i]
+
+		if _, chosen := c.prev[f.Lane]; chosen || f.AnchorHeight >= c.anchorHeight {
+			continue
+		}
+
+		ok, err := c.isAncestor(ctx, f.AnchorBlockID)
+		if err != nil {
+			return err
+		}
+
+		if ok {
+			c.prev[f.Lane] = f
+		}
+	}
+
+	for l, f := range c.prev {
+		b, err := lane.NewFloorBuilder(l, &f.Floor)
+		if err != nil {
+			return errors.NewProcessingError("lane %d floor at anchor block %d", l, f.AnchorBlockID, err)
+		}
+
+		c.builders[l] = b
+	}
+
+	// With no valid floor for any lane, every lane's rows come from the whole chain.
+	c.toGenesis = len(c.prev) == 0
+
+	return nil
+}
+
+func (c *floorCalc) isAncestor(ctx context.Context, blockID uint32) (bool, error) {
+	if ok, cached := c.ancestor[blockID]; cached {
+		return ok, nil
+	}
+
+	ok, err := c.src.CheckBlockIsAncestorOfBlock(ctx, []uint32{blockID}, &c.anchor)
+	if err != nil {
+		return false, errors.NewServiceError("checking whether block %d is an ancestor of floor anchor %s", blockID, c.anchor.String(), err)
+	}
+
+	c.ancestor[blockID] = ok
+
+	return ok, nil
+}
+
+// stopHeight is the height the walk stops above: one below the oldest valid floor's anchor, so
+// the walk proves every valid floor's anchor is on the chain, or none (-1) once it must reach
+// genesis.
+func (c *floorCalc) stopHeight() int64 {
+	c.mu.Lock()
+	toGenesis := c.toGenesis
+	c.mu.Unlock()
+
+	if toGenesis {
+		return -1
+	}
+
+	lowest := int64(c.anchorHeight)
+	for _, f := range c.prev {
+		lowest = min(lowest, int64(f.AnchorHeight)-1)
+	}
+
+	return lowest
+}
+
+// walk reads the anchor's chain from the anchor down, folding each block's rows into the lanes
+// whose valid floor is anchored below it.
+func (c *floorCalc) walk(ctx context.Context) error {
+	for c.next > c.stopHeight() {
+		from, next := c.from, c.next
+
+		headers, metas, err := c.src.GetBlockHeaders(ctx, &from, floorWalkBatch)
+		if err != nil {
+			return errors.NewServiceError("reading the headers below %s", from.String(), err)
+		}
+
+		if len(headers) == 0 || len(headers) != len(metas) {
+			return errors.NewProcessingError("the headers below %s did not come back", from.String())
+		}
+
+		g, gCtx := errgroup.WithContext(ctx)
+		g.SetLimit(floorReadConcurrency)
+
+		for i, h := range headers {
+			m := metas[i]
+
+			if int64(m.Height) != next || (m.Height > 0 && h.HashPrevBlock == nil) {
+				_ = g.Wait()
+
+				return errors.NewProcessingError("block %s at height %d breaks the walk at height %d", h.Hash().String(), m.Height, next)
+			}
+
+			if !m.MinedSet {
+				_ = g.Wait()
+
+				return errors.NewProcessingError("block %s at height %d on floor anchor %s's chain has not finished its mined step", h.Hash().String(), m.Height, c.anchor.String())
+			}
+
+			c.walked[m.ID] = m.Height
+
+			g.Go(func() error { return c.foldBlock(gCtx, m) })
+
+			next--
+
+			if m.Height > 0 {
+				from = *h.HashPrevBlock
+			}
+
+			if next <= c.stopHeight() {
+				break
+			}
+		}
+
+		if err = g.Wait(); err != nil {
+			return err
+		}
+
+		c.from, c.next = from, next
+	}
+
+	return nil
+}
+
+// foldBlock folds one walked block's rows into each lane whose valid floor is anchored below it,
+// and into lanes with no valid floor, which it starts from position 1.
+func (c *floorCalc) foldBlock(ctx context.Context, m *model.BlockHeaderMeta) error {
+	rows, err := c.src.LaneMapRows(ctx, m.ID)
+	if err != nil {
+		return errors.NewServiceError("reading the lane map rows of block %d", m.ID, err)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, r := range rows {
+		f, hasFloor := c.prev[r.Lane]
+		if hasFloor && m.Height <= f.AnchorHeight {
+			continue
+		}
+
+		b, ok := c.builders[r.Lane]
+		if !ok {
+			if b, err = lane.NewFloorBuilder(r.Lane, nil); err != nil {
+				return err
+			}
+
+			c.builders[r.Lane] = b
+			// A lane with no valid floor needs every row of the lane on the chain.
+			c.toGenesis = true
+		}
+
+		if err = b.Fold(m.ID, r); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// foldOlder folds, for each lane with a valid floor, the rows of blocks at or below its anchor on
+// the anchor's chain whose range ends above that floor. A floor this calculator wrote has none. A
+// row of a block below the walk sends the walk on to genesis, so only the walk decides which rows
+// are on the chain.
+func (c *floorCalc) foldOlder(ctx context.Context) error {
+	older := map[uint8][]lane.BlockMapRow{}
+
+	for l, f := range c.prev {
+		rows, err := c.src.LaneMapRowsEndingAbove(ctx, l, f.Position-1, f.AnchorHeight)
+		if err != nil {
+			return errors.NewServiceError("reading lane %d rows ending above floor %d", l, f.Position, err)
+		}
+
+		for _, r := range rows {
+			if _, ok := c.walked[r.BlockID]; !ok {
+				c.mu.Lock()
+				c.toGenesis = true
+				c.mu.Unlock()
+			}
+		}
+
+		older[l] = rows
+	}
+
+	if err := c.walk(ctx); err != nil {
+		return err
+	}
+
+	for l, rows := range older {
+		f := c.prev[l]
+
+		for _, r := range rows {
+			if h, onChain := c.walked[r.BlockID]; !onChain || h > f.AnchorHeight {
+				continue
+			}
+
+			if err := c.builders[l].Fold(r.BlockID, r.MapRow); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func (c *floorCalc) results() ([]ComputedFloor, error) {
+	out := make([]ComputedFloor, 0, len(c.builders))
+
+	for l, b := range c.builders {
+		cf := ComputedFloor{Prev: c.prev[l]}
+
+		f, err := b.Floor()
+		if err != nil {
+			cf.Floor.Lane, cf.Err = l, err
+			out = append(out, cf)
+
+			continue
+		}
+
+		cf.Floor, cf.Changed = f, true
+
+		if cf.Prev != nil {
+			same, err := lane.SameFloor(cf.Prev.Floor, f)
+			if err != nil {
+				return nil, errors.NewProcessingError("lane %d floor at anchor block %d", l, cf.Prev.AnchorBlockID, err)
+			}
+
+			cf.Changed = !same
+		}
+
+		out = append(out, cf)
+	}
+
+	slices.SortFunc(out, func(a, b ComputedFloor) int { return int(a.Lane) - int(b.Lane) })
+
+	return out, nil
+}
