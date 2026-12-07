@@ -25,8 +25,10 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
@@ -1377,6 +1379,55 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 					require.True(t, exists, "at strict the heal, refused or run, keeps the lane bitmaps files")
 				}
 			}
+		})
+	}
+}
+
+// A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
+// the block persister made the subtree file permanent, so a strict run later on the block finds it.
+func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		// scheduled gives the subtree file a scheduled deletion; toCheck stores it as not yet validated.
+		scheduled, toCheck bool
+		permanent          bool
+	}{
+		{name: "subtree file permanent", permanent: true},
+		{name: "subtree file due for deletion", scheduled: true},
+		{name: "subtree file not yet validated", toCheck: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSetMinedFixture(t, 2)
+			store := &setDAHRecordingStore{Store: f.subtreeStore}
+			f.bv.subtreeStore = store
+			hash := f.block.Subtrees[0]
+
+			if tc.scheduled {
+				scheduler, ok := f.chainStore.(interface {
+					ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
+				})
+				require.True(t, ok)
+
+				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: 5})
+				require.NoError(t, err)
+			}
+
+			if tc.toCheck {
+				data, err := f.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
+				require.NoError(t, err)
+				require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
+				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
+			}
+
+			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
+			require.NoError(t, err)
+
+			promoted := slices.Contains(store.calls, setDAHCall{key: *hash, fileType: fileformat.FileTypeSubtreeLaneBitmaps})
+			require.Equal(t, tc.permanent, promoted)
 		})
 	}
 }

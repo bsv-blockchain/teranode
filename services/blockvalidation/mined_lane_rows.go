@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -121,6 +122,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	hash := block.Subtrees[i]
 
 	reader, err := u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	validated := err == nil
+
 	if subtreeAbsent(err) {
 		reader, err = u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck)
 	}
@@ -166,10 +169,34 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
+	dah := block.Height + u.subtreeBlockHeightRetention
+
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
-		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(block.Height+u.subtreeBlockHeightRetention)); err != nil {
+		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
+	if validated {
+		if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash, dah); err != nil {
+			return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
+		}
+	}
+
 	return lanes, nil
+}
+
+// keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with deletion
+// at dah, permanent when its subtree file has no scheduled deletion, as after the block persister
+// made it permanent. Otherwise a rewrite after the persister's promotion would let the file expire
+// while the subtree file stays, and a strict mined step run again on the block would refuse it. The
+// persister cancels the subtree file's deletion before it promotes this file, and this runs after
+// the write, so a promotion running alongside is never undone. The extension only moves the subtree
+// file's deletion later, to dah at most.
+func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
+	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, dah)
+	if err != nil || scheduled {
+		return err
+	}
+
+	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
 }

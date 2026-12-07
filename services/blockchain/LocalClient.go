@@ -591,9 +591,17 @@ func (c *LocalClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fi
 	return false, errors.NewProcessingError(errNotImplemented)
 }
 
-// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one, and reports
+// whether the blob had one.
 func (c *LocalClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
-	return false, errors.NewProcessingError(errNotImplemented)
+	store, ok := c.store.(interface {
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
+	})
+	if !ok {
+		return false, errors.NewProcessingError(errNotImplemented)
+	}
+
+	return store.ExtendBlobDeletion(ctx, blobKey, fileType, int32(storeType), deleteAtHeight)
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.
