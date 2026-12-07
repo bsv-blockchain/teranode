@@ -5183,3 +5183,33 @@ func TestAwaitStoreResults_RejectsSuccessAfterDeadline(t *testing.T) {
 		require.ErrorContains(t, err, "did not finish storing within")
 	}
 }
+
+// A drain that starts with a full open subtree rotates it and places the queued tx in the next
+// one; it must not leave the tx in currentTxMap without a subtree.
+func TestDequeueDuringBlockMovement_FullOpenSubtree(t *testing.T) {
+	stp, _, _, _ := newResetWALTestProcessor(t, false)
+
+	full, err := stp.newSubtree(4)
+	require.NoError(t, err)
+	require.NoError(t, full.AddCoinbaseNode())
+
+	for i := range 3 {
+		require.NoError(t, full.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i)}), Fee: 1, SizeInBytes: 1}))
+	}
+
+	require.True(t, full.IsComplete())
+	stp.currentSubtree.Store(full)
+
+	queued := chainhash.HashH([]byte("queued-behind-a-full-subtree"))
+	stp.queue.enqueueBatch(
+		[]subtreepkg.Node{{Hash: queued, Fee: 1, SizeInBytes: 1}},
+		[]*subtreepkg.TxInpoints{inpointsPtr()},
+	)
+
+	require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, true))
+
+	require.True(t, stp.currentTxMap.Exists(queued))
+	require.Len(t, stp.chainedSubtrees, 1, "the full subtree is rotated")
+	require.Len(t, stp.currentSubtree.Load().Nodes, 1, "the new open subtree holds the queued tx")
+	require.Equal(t, queued, stp.currentSubtree.Load().Nodes[0].Hash)
+}

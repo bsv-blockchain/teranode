@@ -3351,6 +3351,14 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 		stp.txCount.Add(1)
 	}
 
+	// A full open subtree is normally rotated right after the node that filled it; one
+	// installed full, without that rotation, would reject every node placed behind it.
+	if stp.currentSubtree.Load().IsComplete() {
+		if err = stp.processCompleteSubtree(skipNotification); err != nil {
+			return false, err
+		}
+	}
+
 	if err = stp.currentSubtree.Load().AddSubtreeNode(node); err != nil {
 		return false, errors.NewProcessingError(errAddingNodeToSubtree, err)
 	}
