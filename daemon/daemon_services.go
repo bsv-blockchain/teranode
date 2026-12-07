@@ -88,6 +88,10 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 		return err
 	}
 
+	// Only a process that reads lane input decides at start whether it is strict, so asset, alert,
+	// the block persister and the pruner do not wait on the blockchain service to open the store.
+	d.daemonStores.skipLaneStrict = !laneStrictWanted(args, appSettings.Validator.UseLocalValidator)
+
 	// Create the application count based on the services that are going to be started
 	d.appCount += len(d.externalServices)
 
@@ -842,6 +846,12 @@ func laneLeaseWanted(args []string, localValidator bool) bool {
 		serviceEnabled(servicePropagationFormal, args) || serviceEnabled(serviceLegacyFormal, args) || serviceEnabled(serviceRPCFormal, args),
 		localValidator,
 	)
+}
+
+// laneStrictWanted is whether the process reads lane input: it creates records, or it runs legacy,
+// whose txmeta consumer reads lane input with or without a local validator.
+func laneStrictWanted(args []string, localValidator bool) bool {
+	return laneLeaseWanted(args, localValidator) || serviceEnabled(serviceLegacyFormal, args)
 }
 
 // laneReaderConnectRetry is how long the lane index waits before connecting to the blockchain

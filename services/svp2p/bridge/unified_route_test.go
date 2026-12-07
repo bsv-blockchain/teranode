@@ -32,7 +32,6 @@ func TestSyncManager_legacyUnified(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tSettings, params := newOutpointOnlySettings(t, tt.enabled, tt.sqlStore, checkpointHeight)
-			tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = tt.unified
 
 			sm := &svp2pBridge{
 				settings:    tSettings,

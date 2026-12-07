@@ -86,7 +86,6 @@ func newIngestHarness(ctx context.Context, t *testing.T, dbName string, unified 
 	initPrometheusMetrics()
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, 1000)
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = unified
 
 	if maxMerkleItems > 0 {
 		tSettings.BlockAssembly.MaximumMerkleItemsPerSubtree = maxMerkleItems

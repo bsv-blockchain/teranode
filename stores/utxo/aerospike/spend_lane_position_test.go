@@ -90,3 +90,35 @@ func TestParentLanePositionsBinFitsTheDefaultBound(t *testing.T) {
 	require.NoError(t, sizeErr)
 	require.LessOrEqual(t, size, parentLanePositionsBinLimit, "the encoded bin fits the limit")
 }
+
+// Spends of one record batched together share one reply; only a spend that carried the spender's
+// position asked for the record's. Only a reply that says the record holds none, from a master
+// record, tells the spend so; a reply that says nothing tells it nothing.
+func TestSetParentLanePositionsOnlyForSpendsThatAsked(t *testing.T) {
+	master := func(uint32) bool { return true }
+
+	for _, tc := range []struct {
+		name     string
+		reply    *LuaMapResponse
+		onMaster func(uint32) bool
+		position uint64
+		none     bool
+	}{
+		{name: "a reply with the position", reply: &LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, onMaster: master, position: lane.Pack(7, 7)},
+		{name: "a reply that the record holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: master, none: true},
+		{name: "a reply that says nothing", reply: &LuaMapResponse{}, onMaster: master},
+		{name: "a page that holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: func(uint32) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
+			byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
+
+			setParentLanePositions(tc.reply, byKey, []*batchSpend{asked, quiet}, tc.onMaster)
+
+			require.Equal(t, tc.position, asked.spend.ParentLanePosition)
+			require.Equal(t, tc.none, asked.spend.ParentHasNoLanePosition)
+			require.Equal(t, lane.None, quiet.spend.ParentLanePosition, "a spend that asked nothing learns nothing")
+			require.False(t, quiet.spend.ParentHasNoLanePosition)
+		})
+	}
+}

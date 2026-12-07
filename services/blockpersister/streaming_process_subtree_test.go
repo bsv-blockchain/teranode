@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"net/url"
 	"testing"
 	"testing/iotest"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/services/utxopersister/filestorer"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -249,6 +251,48 @@ func TestCreateSubtreeDataFileStreaming_Success(t *testing.T) {
 		require.NotNil(t, tx, "transaction at index %d should not be nil", i)
 		require.Equal(t, extendedTxs[i].TxIDChainHash().String(), tx.TxIDChainHash().String())
 	}
+}
+
+// The pruner keeps a missing subtreeData file's deletion queued for a few passes, and a write with
+// no delete-at-height leaves it there. A rebuild cancels it before the file is on disk, so no pass
+// can delete the permanent file.
+func TestCreateSubtreeDataFileStreaming_CancelsTheQueuedDeletionBeforeItWrites(t *testing.T) {
+	block, _, _, mockUTXOStore, seeded, blockStore, blockchainClient, tSettings := setup(t)
+	ctx := context.Background()
+	root := block.Subtrees[0]
+
+	subtreeBytes, err := seeded.Get(ctx, root[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+
+	storeURL, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
+
+	scheduler := &cancellingScheduler{}
+
+	store, err := blobfile.New(ulogger.TestLogger{}, storeURL, options.WithBlobDeletionScheduler(scheduler))
+	require.NoError(t, err)
+
+	scheduler.exists = func(fileType string) bool {
+		exists, err := store.Exists(ctx, root[:], fileformat.FileType(fileType))
+		require.NoError(t, err)
+
+		return exists
+	}
+
+	require.NoError(t, store.Set(ctx, root[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+	persister := New(ctx, ulogger.TestLogger{}, tSettings, blockStore, store, mockUTXOStore, blockchainClient)
+	require.NoError(t, persister.CreateSubtreeDataFileStreaming(ctx, *root, block, 1))
+
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+
+	require.Equal(t, []string{string(fileformat.FileTypeSubtreeData), string(fileformat.FileTypeSubtree)}, scheduler.cancelled)
+	require.Equal(t, []bool{false, true}, scheduler.existedOnCancel, "the data file's deletion is cancelled before the file is written")
+
+	exists, err := store.Exists(ctx, root[:], fileformat.FileTypeSubtreeData)
+	require.NoError(t, err)
+	require.True(t, exists)
 }
 
 func TestCreateSubtreeDataFileStreaming_AlreadyExists(t *testing.T) {

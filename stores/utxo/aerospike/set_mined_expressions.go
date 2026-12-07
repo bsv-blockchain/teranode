@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -349,6 +350,68 @@ type SetMinedState struct {
 	DAHVersion dahVersion
 }
 
+// expressionLanePosition records into b what one record's bins say about its own lane position,
+// read in the expression write at shadow or by the read that follows a filtered-out write: a
+// position, no lanePos bin (the record holds none), or a value that is not a valid position.
+func expressionLanePosition(b *utxo.MinedLaneBatch, bins aerospike.BinMap) {
+	raw, ok := bins[fields.LanePosition.String()]
+	if !ok || raw == nil {
+		b.NoPosition()
+		return
+	}
+
+	v, isInt := raw.(int)
+	if !isInt {
+		b.Unanswered()
+		return
+	}
+
+	b.Position(lane.FromSigned(int64(v)))
+}
+
+// readFilteredLanePositions reads, at shadow, the own lane position of each record whose expression
+// write was FILTERED_OUT because it already carries this block: the filter skips the write's reads,
+// so a repeat of the block, after a restart in the middle of the mined step, would otherwise answer
+// nothing for them. It never fails the mined write; a record it cannot read counts as unanswered.
+func (s *Store) readFilteredLanePositions(hashes []chainhash.Hash, b *utxo.MinedLaneBatch) {
+	if b == nil || len(hashes) == 0 {
+		return
+	}
+
+	defer b.Flush()
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	records := make([]aerospike.BatchRecordIfc, 0, len(hashes))
+
+	for i := range hashes {
+		key, err := aerospike.NewKey(s.namespace, s.setName, hashes[i][:])
+		if err != nil {
+			b.Unanswered()
+			continue
+		}
+
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.LanePosition.String()}))
+	}
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		for range records {
+			b.Unanswered()
+		}
+
+		return
+	}
+
+	for _, rec := range records {
+		br := rec.BatchRec()
+		if br.Err != nil || br.Record == nil {
+			b.Unanswered()
+			continue
+		}
+
+		expressionLanePosition(b, br.Record.Bins)
+	}
+}
+
 // parseDAHVersion reads the master's dahVer bin from an operate result. A bin read once is an int,
 // and a bin read more than once is a list whose last element is the final read.
 func parseDAHVersion(bins aerospike.BinMap) dahVersion {
@@ -527,7 +590,10 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //   - setMined (Lua and expressions) and spend (expressions): only LOG at Error, COUNT and RETURN
 //     the error (setMined returns it, spend increments prometheusUtxoMapErrors as its spends are
 //     already completed). They do NOT restore, so a failed unset or raise leaves the pages stale
-//     (or lower) under a master that no longer has that DAH and nothing revisits them. Known
+//     (or lower) under a master that no longer has that DAH. For setMined, a later mine whose reply or
+//     read carries the master's version (not a native-op mine), a retry of the same block included,
+//     repairs a failed clear, or a failed raise of a page that still has its lower DAH, in its
+//     lock-clear write (see pageDAH); for spend nothing revisits them. Known
 //     follow-up, deliberately unchanged here: "pre-state" for a spend or an unmined-block
 //     transition is not a single bin snapshot and needs its own design.
 //
@@ -543,7 +609,8 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 // Not retry-safe: the child-record DAH follow-ups run after the batch write. If one fails, the
 // master already carries the new DAH and a retry is a no-op (FILTERED_OUT / old == new), so the
 // child keeps the old value until something else touches the master. The Lua path has the same
-// property.
+// property. For setMined, the lock-clear write of a retry repairs a failed clear, or a failed raise of
+// a page that still has its lower DAH (see pageDAH).
 func (s *Store) buildDeleteAtHeightOps(currentBlockHeight uint32, blockHeightRetention uint32, onLongestChain bool) []*aerospike.Operation {
 	return s.buildDeleteAtHeightOpsFor(aerospike.ExpIntVal(int64(currentBlockHeight)+int64(blockHeightRetention)), blockHeightRetention, onLongestChain)
 }
@@ -780,6 +847,11 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		aerospike.GetBinOp(fields.DeleteAtHeight.String()), // Read new DAH value after modifications
 	)
 
+	// At shadow, the record's own lane position for block validation's membership check.
+	if askMinedLanePositions(minedBlockInfo) {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
+	}
+
 	// Create batch records
 	batchRecords := make([]aerospike.BatchRecordIfc, len(hashes))
 	for i, hash := range hashes {
@@ -801,6 +873,10 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	// Process results
 	blockIDs, work, err := s.processBatchResultsForSetMinedExpressions(ctx, batchRecords, hashes, thisBlockHeight, minedBlockInfo)
 
+	if askMinedLanePositions(minedBlockInfo) {
+		s.readFilteredLanePositions(work.fullUnlock, minedBlockInfo.LanePositions.Batch(utxo.MinedLaneRouteExpression))
+	}
+
 	// #1037: clear the lock on pagination records, and fully unlock (master + all
 	// pagination records) any tx whose write was FILTERED_OUT — the blockID filter
 	// otherwise skips the Locked=false op. Done here, outside the result processor,
@@ -816,7 +892,82 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 		}
 	}
 
+	// A FILTERED_OUT write ran no operation, so it read no block ids, and the processor reported
+	// only this block. The double-spend check needs every block the transaction is mined in, so
+	// read the stored list. Only a repeat of this block for a record pays the read.
+	if len(work.fullUnlock) > 0 {
+		if readErr := s.readStoredBlockIDs(work.fullUnlock, blockIDs); readErr != nil {
+			if err == nil {
+				err = readErr
+			} else {
+				err = errors.Join(readErr, err)
+			}
+		}
+	}
+
 	return blockIDs, err
+}
+
+// readStoredBlockIDs replaces each txID's entry in blockIDs with the block ids its record holds. A
+// txID whose read fails loses its entry, so no caller is given a list short of older blocks.
+func (s *Store) readStoredBlockIDs(txIDs []chainhash.Hash, blockIDs map[chainhash.Hash][]uint32) error {
+	readPolicy := aerospike.NewBatchReadPolicy()
+	records := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
+
+	for i := range txIDs {
+		key, err := aerospike.NewKey(s.namespace, s.setName, txIDs[i][:])
+		if err != nil {
+			for _, txID := range txIDs {
+				delete(blockIDs, txID)
+			}
+
+			return errors.NewProcessingError("[readStoredBlockIDs][%s] failed to create key", txIDs[i].String(), err)
+		}
+
+		records = append(records, aerospike.NewBatchRead(readPolicy, key, []string{fields.BlockIDs.String()}))
+	}
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+		for _, txID := range txIDs {
+			delete(blockIDs, txID)
+		}
+
+		return errors.NewStorageError("[readStoredBlockIDs] failed to read the block ids of %d txs", len(txIDs), err)
+	}
+
+	var errs error
+
+	for i, rec := range records {
+		txID := txIDs[i]
+		br := rec.BatchRec()
+
+		switch {
+		case br.Err != nil && isKeyNotFound(br.Err):
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewTxNotFoundError("[readStoredBlockIDs][%s] record gone after its mined write", txID.String()))
+
+			continue
+		case br.Err != nil:
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] failed to read the block ids", txID.String(), br.Err))
+
+			continue
+		case br.Record == nil:
+			delete(blockIDs, txID)
+			errs = joinRecordErr(errs, errors.NewStorageError("[readStoredBlockIDs][%s] no record and no error returned", txID.String()))
+
+			continue
+		}
+
+		stored, _ := br.Record.Bins[fields.BlockIDs.String()].([]interface{})
+		blockIDs[txID] = s.parseBlockIDsFromSlice(stored)
+	}
+
+	if errs != nil {
+		return errors.NewError("aerospike block id read errors", errs)
+	}
+
+	return nil
 }
 
 // processBatchResultsForSetMinedExpressions processes the batch results and
@@ -843,6 +994,14 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// child count and may have skipped the master's Locked=false too.
 	var work lockClearWork
 
+	// At shadow, what each written record holds as its own lane position (nil otherwise). A
+	// FILTERED_OUT record's is read after this, by readFilteredLanePositions.
+	var lanes *utxo.MinedLaneBatch
+	if askMinedLanePositions(minedBlockInfo) {
+		lanes = minedBlockInfo.LanePositions.Batch(utxo.MinedLaneRouteExpression)
+		defer lanes.Flush()
+	}
+
 	// Process each batch record result
 	for i, batchRecord := range batchRecords {
 		batchRec := batchRecord.BatchRec()
@@ -853,7 +1012,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			var aErr *aerospike.AerospikeError
 			if errors.As(batchRec.Err, &aErr) {
 				if aErr.ResultCode == types.KEY_NOT_FOUND_ERROR {
-					errs = errors.Join(errs, errors.NewTxNotFoundError("aerospike batch record not found", hash.String()))
+					errs = joinRecordErr(errs, errors.NewTxNotFoundError("aerospike batch record not found", hash.String()))
 					nrErrors++
 					continue
 				}
@@ -862,7 +1021,8 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					// Filter condition: count(blockID in blockIDs) == 0 -> operation runs.
 					// FILTERED_OUT therefore proves the current blockID is already present
 					// in the durable list. Synthesize the map entry so the postcondition
-					// check at the end of this function sees this hash as covered.
+					// check at the end of this function sees this hash as covered;
+					// SetMinedMultiWithExpressions then replaces it with the stored list.
 					blockIDs[*hash] = []uint32{minedBlockInfo.BlockID}
 					okUpdates++
 
@@ -878,7 +1038,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 					continue
 				}
 			}
-			errs = errors.Join(errs, errors.NewStorageError("aerospike batch record error", hash.String(), batchRec.Err))
+			errs = joinRecordErr(errs, errors.NewStorageError("aerospike batch record error", hash.String(), batchRec.Err))
 			nrErrors++
 			continue
 		}
@@ -890,7 +1050,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 		state, err := s.parseSetMinedState(batchRec.Record.Bins)
 		if err != nil {
-			errs = errors.Join(errs, errors.NewProcessingError("aerospike parseSetMinedState error", hash.String(), err))
+			errs = joinRecordErr(errs, errors.NewProcessingError("aerospike parseSetMinedState error", hash.String(), err))
 			nrErrors++
 			continue
 		}
@@ -907,14 +1067,20 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		// For external transactions, queue the child-record DAH follow-up if the master DAH changed
 		childDAH.collect(hash, state)
 
+		if lanes != nil {
+			expressionLanePosition(lanes, batchRec.Record.Bins)
+		}
+
 		// #1037: this batch write cleared `locked` on the master only. Clear it on
 		// the pagination/extra records too, so a child spending a high-index output
 		// (vout >= utxoBatchSize) of a freshly-mined paginated tx is not rejected
 		// with TX_LOCKED. Keyed on the presence of extra records (not the external
 		// flag) so it holds for any paginated tx. UnsetMined never uses this path
 		// (SetMinedMulti routes it to the UDF), so collecting here is always safe.
+		//
+		// The same write repairs the extra records' DAH from the master's (see pageDAH).
 		if state.TotalExtraRecs != nil && *state.TotalExtraRecs > 0 {
-			work.items = append(work.items, lockClearItem{txID: hash, childCount: *state.TotalExtraRecs})
+			work.items = append(work.items, expressionsLockClearItem(hash, state))
 		}
 
 		okUpdates++
@@ -930,7 +1096,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 		for _, h := range hashes {
 			bIDs, ok := blockIDs[*h]
 			if !ok {
-				errs = errors.Join(errs, errors.NewTxNotFoundError("setMinedMulti coverage gap: tx absent from store result", h.String()))
+				errs = joinRecordErr(errs, errors.NewTxNotFoundError("setMinedMulti coverage gap: tx absent from store result", h.String()))
 				nrErrors++
 
 				continue
@@ -945,7 +1111,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 			}
 
 			if !found {
-				errs = errors.Join(errs, errors.NewProcessingError("setMinedMulti coverage gap: tx present but missing current blockID", h.String()))
+				errs = joinRecordErr(errs, errors.NewProcessingError("setMinedMulti coverage gap: tx present but missing current blockID", h.String()))
 				nrErrors++
 			}
 		}
@@ -955,7 +1121,8 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 
 	// Execute follow-up actions for external transactions (child record and blob storage DAH).
 	// These run BEFORE the sibling-error return below: the records that did succeed are already
-	// mined, and a retry would hit FILTERED_OUT and never reconcile their child-record DAH.
+	// mined, and a retry would hit FILTERED_OUT and queue none of them. On such a retry only the
+	// lock-clear write's repair (see pageDAH) fixes a failed child-record DAH, where it can.
 	var postErr error
 
 	applied := s.applyChildDAHFollowUps(ctx, &childDAH)
@@ -969,7 +1136,7 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	// sibling failure in this batch.
 	if errs != nil || nrErrors > 0 {
 		if postErr != nil {
-			errs = errors.Join(errs, postErr)
+			errs = joinRecordErr(errs, postErr)
 		}
 
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
@@ -981,6 +1148,28 @@ func (s *Store) processBatchResultsForSetMinedExpressions(
 	}
 
 	return blockIDs, work, nil
+}
+
+// expressionsLockClearItem builds the lock-clear item of a mined transaction from its expression
+// write, carrying the master's DAH for the repair when the version was read, which it is only with
+// retention on.
+func expressionsLockClearItem(hash *chainhash.Hash, state SetMinedState) lockClearItem {
+	item := lockClearItem{txID: hash, childCount: *state.TotalExtraRecs}
+	if state.DAHVersion.known {
+		item.dah = masterPageDAH(state.External, state.NewDeleteAtHeight, state.DAHVersion)
+	}
+
+	return item
+}
+
+// joinRecordErr adds err to errs. The first error is kept as it is, because errors.Join(nil, err)
+// would flatten it to its text and drop its code, which callers match with errors.Is.
+func joinRecordErr(errs, err error) error {
+	if errs == nil {
+		return err
+	}
+
+	return errors.Join(errs, err)
 }
 
 // debugBareDAH logs when the DAH bin comes back as a bare value on a path that always issues two

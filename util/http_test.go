@@ -980,7 +980,7 @@ func TestValidateURL_RejectsUserinfo(t *testing.T) {
 
 func TestDefaultSSRFDialPolicy(t *testing.T) {
 	// The policy is a pure function; no SSRF toggle needed.
-	// Only link-local (incl. the metadata endpoint), loopback and unspecified are blocked.
+	// Link-local (incl. the metadata endpoint), loopback, unspecified and 0.0.0.0/8 are always blocked.
 	blocked := []string{
 		"127.0.0.1",
 		"::1",
@@ -989,6 +989,9 @@ func TestDefaultSSRFDialPolicy(t *testing.T) {
 		"fe80::1",
 		"0.0.0.0",
 		"::",
+		"0.0.0.1",
+		"0.255.255.255",
+		"::ffff:0.0.0.1",
 	}
 	for _, ipStr := range blocked {
 		t.Run("blocked_"+ipStr, func(t *testing.T) {
@@ -1055,24 +1058,40 @@ func TestSSRFDialContext_DisabledAllowsPrivate(t *testing.T) {
 
 // TestSSRFDialContext_RejectsDNSRebinding reproduces the DNS-rebinding TOCTOU attack and
 // proves the dial guard blocks it. A peer-controlled name "looks" public but resolves to a
-// private/loopback address; the guard must reject the dial rather than connect to the
+// loopback or 0.0.0.0/8 address; the guard must reject the dial rather than connect to the
 // internal target. We inject the resolver because the real attack relies on a hostile
 // authoritative server we cannot stand up in a unit test.
 func TestSSRFDialContext_RejectsDNSRebinding(t *testing.T) {
 	SetSSRFProtection(true)
 	defer SetSSRFProtection(false)
 
+	// Both are refused even with private networks allowed.
+	origAllowPrivate := SSRFAllowPrivateNetworks()
+	SetSSRFAllowPrivateNetworks(true)
+	defer SetSSRFAllowPrivateNetworks(origAllowPrivate)
+
 	orig := ssrfLookupHost
 	defer func() { ssrfLookupHost = orig }()
-	// Resolver returns a loopback address for a "public-looking" hostname.
-	ssrfLookupHost = func(_ context.Context, host string) ([]string, error) {
-		require.Equal(t, "evil.example.com", host)
-		return []string{"127.0.0.1"}, nil
-	}
 
-	_, err := ssrfDialContext(context.Background(), "tcp", "evil.example.com:80")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "loopback address")
+	for _, tc := range []struct{ resolved, reason string }{
+		{"127.0.0.1", "loopback address"},
+		{"0.0.0.1", "this-network address"},
+	} {
+		t.Run(tc.resolved, func(t *testing.T) {
+			ssrfLookupHost = func(_ context.Context, host string) ([]string, error) {
+				require.Equal(t, "evil.example.com", host)
+				return []string{tc.resolved}, nil
+			}
+
+			// Bounded so an unrefused dial fails fast instead of waiting out the dialer's 30s.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			_, err := ssrfDialContext(ctx, "tcp", "evil.example.com:80")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.reason)
+		})
+	}
 }
 
 // TestSSRFDialContext_RejectsMixedPublicBlocked ensures a resolver answer mixing a public

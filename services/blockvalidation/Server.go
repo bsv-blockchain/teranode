@@ -335,9 +335,8 @@ type Server struct {
 	catchupPrefetchBudget      *semaphore.Weighted
 	catchupPrefetchBudgetBytes int64
 
-	// fetchSubtreeDataForBlockFn is the function used by blockWorker to fetch
-	// subtree data for a block. Production code always uses the real method;
-	// tests override this field before dispatching work to blockWorker.
+	// fetchSubtreeDataForBlockFn, when set, replaces fetchSubtreeDataForCatchup in blockWorker.
+	// Production leaves it nil; tests set it before dispatching work to blockWorker.
 	fetchSubtreeDataForBlockFn func(ctx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error)
 
 	// peerCircuitBreakers manages circuit breakers for each peer to prevent
@@ -574,7 +573,6 @@ func New(
 		p2pClient:           p2pClient,
 	}
 
-	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
 	bVal.catchupFunc = bVal.catchup
 
 	// Seed the cache-bust token randomly so a restarted node does not request
@@ -861,7 +859,7 @@ func (u *Server) Init(ctx context.Context) (err error) {
 	// that served a corrupt block body (bitcoin-sv/teranode#4692) with correct attribution to
 	// the serving peer — wired inside the constructor before any worker goroutine starts.
 	if u.blockValidation == nil {
-		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient)
+		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient, &peerSubtreeRecovery{server: u})
 	}
 
 	u.wireValidationInFlight()
@@ -2135,14 +2133,14 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	block.Height = settledHeight
 
 	// Unified below-checkpoint route: legacy blocks go through the same quick-validation
-	// machinery as native catchup (default off). Re-evaluated on the settled height, which is
-	// what every consumer downstream reads.
+	// machinery as native catchup. Re-evaluated on the settled height, which is what every
+	// consumer downstream reads.
 	unifiedRoute := u.legacyUnifiedRoute(block, baseURL, headerProven)
 
 	// Reaching full validation for an eligible block is meant to be rare: netsync refuses to
 	// commit an unproven eligible record before it makes this call (HandleConvertedBlock), so
-	// this is the cache-replace race, a direct RPC, or a netsync whose route flags disagree
-	// with this service's. It is logged because it is the slow, correct path, and an operator
+	// this is the cache-replace race, a direct RPC, or a netsync whose copy of
+	// blockvalidation_quick_validate_below_checkpoint disagrees with this service's. It is logged because it is the slow, correct path, and an operator
 	// seeing it at volume has a provenance problem to look at, not a validation one.
 	if !unifiedRoute && !headerProven && u.legacyUnifiedEligible(block, baseURL) {
 		u.logger.Warnf("[processBlockFound][%s] legacy block at height %d is eligible for the unified route but carries no header proof; taking full validation", hash.String(), block.Height)
@@ -2150,13 +2148,13 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 
 	// Wait for block assembly to be ready before processing the block
 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, u.logger, u.blockAssemblyClient, block.Height, u.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
-		if u.legacyUnifiedEligible(block, baseURL) {
-			// A parked gate is a local condition for every eligible legacy block, proven or
-			// not, so this keys on eligibility rather than on the route taken: the wait
-			// returns a ProcessingError, which legacy sync's park reads as a rejection and
-			// answers by deleting its only copy of the block. Wrap so legacy sync neither
-			// rejects the block nor rotates the peer.
-			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d on the unified route", hash.String(), block.Height, err)
+		if baseURL == "legacy" {
+			// A parked gate is a local condition for every legacy block, on any route and
+			// proven or not: when the wait runs out of retries it returns a ProcessingError,
+			// which legacy sync's park reads as a rejection and answers by deleting its only
+			// copy of the block. Wrap every wait failure so legacy sync neither rejects the
+			// block nor rotates the peer. Other callers keep the wait's own error.
+			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d", hash.String(), block.Height, err)
 		}
 
 		// block-assembly is still behind, so we cannot process this block
@@ -2166,46 +2164,7 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	if unifiedRoute {
 		u.logger.Debugf("[processBlockFound][%s] unified route: quick-validating legacy block at height %d", block.Hash().String(), block.Height)
 
-		// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
-		// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
-		// the record is dropped and downloaded again, with no strike and no mark, because the
-		// body was verified against the header at the pipeline sink before the record existed.
-		qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
-		u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
-
-		// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
-		// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
-		// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
-		// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
-		// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
-		// block, and deletes the parked record, blames the peer and marks the hash failed. A
-		// ServiceError is its retry-later row, which keeps the record and blames no one.
-		if isLocalPanic(qErr) {
-			attempts := u.recordPanicAttempt(hash, peerID)
-			u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
-
-			return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
-		}
-
-		// A structure or data file that does not hash to the key it is stored under comes back
-		// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
-		// cannot key on and would read as a judgement on the block. The route is legacy here
-		// (legacyUnifiedEligible requires it), so the file is this node's own and the sink has
-		// already verified the bytes it was written from. When the quarantine confirmed the blob
-		// removed, the record is corrupt and a re-download rewrites the file, so say so with the
-		// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
-		// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
-		// corrupt drop would loop every wanted-range pass, so that case is a local fault to
-		// retry later, which the caller reads as keep.
-		if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
-			if isUnquarantinedLocalSubtree(qErr) {
-				return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
-			}
-
-			return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
-		}
-
-		return qErr
+		return u.quickValidateLegacyBlock(ctx, block, peerID, baseURL)
 	}
 
 	if u.blockValidation.mustStayOnQuickValidation(block) {
@@ -2240,6 +2199,17 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	err = u.blockValidation.ValidateBlockWithOptions(ctx, block, baseURL, opts)
 	u.accountCorruptAttempt(hash, peerID, baseURL, err)
 
+	if err != nil && baseURL == "legacy" && headerProven && errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
+		// An id reservation for this block is held and it is not stored, so the store refused full
+		// validation, which would trust the records a cut quick validation left. Finish it the way
+		// the unified route does, which also needs the header proven to a checkpoint: catch-up, the
+		// other route that can, may not come back. Without the proof the refusal goes back to legacy,
+		// which keeps the block, because the blockchain AssignBlockID RPC can reserve any hash.
+		u.logger.Warnf("[processBlockFound][%s] an id reservation for this block is held; finishing it with quick validation", hash.String())
+
+		return u.quickValidateLegacyBlock(ctx, blockForQuickValidationRetry(block), peerID, baseURL)
+	}
+
 	if err != nil {
 		// A verdict on the block goes back as itself. The ServiceError wrap below is for
 		// everything else (a store that did not answer, a fetch that failed), which a caller
@@ -2254,6 +2224,68 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	}
 
 	return nil
+}
+
+// blockForQuickValidationRetry copies the parts of block that quick validation reads and stores,
+// without the id or state full validation's attempt left on it. SizeInBytes is stored with the
+// block and never written again, so it must travel too.
+func blockForQuickValidationRetry(block *model.Block) *model.Block {
+	return &model.Block{
+		Header:           block.Header,
+		CoinbaseTx:       block.CoinbaseTx,
+		Height:           block.Height,
+		Subtrees:         block.Subtrees,
+		TransactionCount: block.TransactionCount,
+		SizeInBytes:      block.SizeInBytes,
+	}
+}
+
+// quickValidateLegacyBlock quick-validates a legacy block and maps the result to the errors the
+// legacy caller's park reads. The unified route calls it, and so does a legacy block whose full
+// validation the store refused because an id reservation for the block is held.
+func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Block, peerID, baseURL string) error {
+	hash := block.Hash()
+
+	// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
+	// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
+	// the record is dropped and downloaded again, with no strike and no mark, because the
+	// body was verified against the header at the pipeline sink before the record existed.
+	qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
+	u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
+
+	// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
+	// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
+	// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
+	// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
+	// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
+	// block, and deletes the parked record, blames the peer and marks the hash failed. A
+	// ServiceError is its retry-later row, which keeps the record and blames no one.
+	if isLocalPanic(qErr) {
+		attempts := u.recordPanicAttempt(hash, peerID)
+		u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
+
+		return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
+	}
+
+	// A structure or data file that does not hash to the key it is stored under comes back
+	// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
+	// cannot key on and would read as a judgement on the block. The route is legacy here
+	// (both callers require it), so the file is this node's own and the sink has
+	// already verified the bytes it was written from. When the quarantine confirmed the blob
+	// removed, the record is corrupt and a re-download rewrites the file, so say so with the
+	// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
+	// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
+	// corrupt drop would loop every wanted-range pass, so that case is a local fault to
+	// retry later, which the caller reads as keep.
+	if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
+		if isUnquarantinedLocalSubtree(qErr) {
+			return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
+		}
+
+		return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
+	}
+
+	return qErr
 }
 
 // legacyUnifiedRoute reports whether this block takes the unified
@@ -2274,8 +2306,8 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 // computed by netsync's header cache (headerCache.Proven: the hash sits in an
 // internally linked header run at or below a height a matched pinned checkpoint
 // commits) and carried on the request because block bytes cannot carry it. This
-// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's
-// quickValidationAllowed is the other half.
+// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's refusal of an
+// unproven record before this RPC (HandleConvertedBlock) is the other half.
 //
 // An eligible block without the proof falls to ValidateBlockWithOptions. That is
 // correct for a legacy record because netsync writes its structure files as
@@ -2290,32 +2322,29 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 	return headerProven && u.legacyUnifiedEligible(block, baseURL)
 }
 
-// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute:
-// legacy-sourced, operator opted into both the outpoint-only fast path and the
-// unified route, and the shared eligibility gate holds (store capability +
-// hardcoded checkpoint boundary via model.OutpointOnlyEligible, never the
-// operator catchup override). It says nothing about which chain the block is on;
-// legacyUnifiedRoute adds that. The parent-missing guard in processBlockFound
-// reads this one on purpose, so an unproven legacy orphan is refused rather than
-// diverted to catch-up.
+// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute: the
+// block is legacy-sourced, at or below the highest HARDCODED checkpoint (never the
+// operator catch-up override), and quick validation is not switched off. It holds on
+// every UTXO store: quick validation chooses its spend mode separately
+// (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
+// chain the block is on; legacyUnifiedRoute adds that.
 //
-// On a store that nets below the checkpoint (model.NettedRouteAt) this service's own copy of
-// blockvalidation_legacy_unified_below_checkpoint is not read: full validation of such a block
-// is not possible. Netsync's unifiedRoute and model.OutpointOnlyEligible ignore both route
-// settings on such a store too, so legacy and block validation agree on the route whatever
-// either service's copies say (per-service overrides or split pods).
+// blockvalidation_quick_validate_below_checkpoint off sends legacy blocks below the checkpoint
+// to full validation, as it does catch-up blocks; a block whose quick validation started and
+// did not finish is still finished by quick validation (processBlockFound). A store that nets below the
+// checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
+// possible; netsync's unifiedRoute ignores it there too, so legacy and block validation agree
+// on the route whatever either service's copy says.
 func (u *Server) legacyUnifiedEligible(block *model.Block, baseURL string) bool {
-	// The return below requires model.OutpointOnlyEligible, so "the store nets" alone here is
-	// model.NettedRouteAt.
-	if !u.settings.BlockValidation.LegacyUnifiedBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
-		return false
-	}
-
 	if baseURL != "legacy" {
 		return false
 	}
 
-	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
+	if !u.settings.BlockValidation.QuickValidateBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
+		return false
+	}
+
+	return u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height)
 }
 
 // checkParentProcessingComplete ensures that a block's parent has completed validation

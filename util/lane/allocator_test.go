@@ -882,33 +882,46 @@ func TestAllocatorTakesNeverWaitOnAGrant(t *testing.T) {
 		)
 	}
 
-	for _, c := range cells {
-		t.Run(fmt.Sprintf("%s, %s", c.name, c.rtt), func(t *testing.T) {
-			before := readLaneMetrics()
-			res := runSimCell(t, c)
+	// Each cell has its own clock, service and allocators, so the cells run in parallel. The wait
+	// counter is process-wide, so every wait is checked as counted across all cells once they end.
+	before := readLaneMetrics()
 
-			t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running, %d after the restart), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.restartWaits, res.worst)
-			require.Equal(t, float64(res.attempts), readLaneMetrics().since(before).waits, "every wait is counted")
-			require.Zero(t, res.steadyWaits, "no take waits in steady running")
+	var attempts atomic.Uint64
 
-			if !c.mayWait {
-				require.Zero(t, res.waits, "no take waits at all")
-			}
+	if !t.Run("cells", func(t *testing.T) {
+		for _, c := range cells {
+			t.Run(fmt.Sprintf("%s, %s", c.name, c.rtt), func(t *testing.T) {
+				t.Parallel()
 
-			require.LessOrEqual(t, res.worst, 2*c.rtt*6/5+time.Duration(c.holders)*time.Millisecond+time.Millisecond, "a wait lasts at most two round trips")
+				res := runSimCell(t, c)
+				attempts.Add(res.attempts)
 
-			if c.restart != 0 {
-				require.Zero(t, res.restartWaits, "no take waits after the restart")
-				require.Len(t, res.after, c.holders)
+				t.Logf("%s, rtt %s: %d takes, %d waits (%d in steady running, %d after the restart), worst wait %s", c.name, c.rtt, res.takes, res.waits, res.steadyWaits, res.restartWaits, res.worst)
+				require.Zero(t, res.steadyWaits, "no take waits in steady running")
 
-				for i, g := range res.after {
-					require.Equal(t, res.before[i].Lane, g.Lane, "the holder gets its lane back")
-					require.Equal(t, res.lastTaken[i]+1, g.First, "right after its last taken")
-					require.Equal(t, res.before[i].Len(), g.Len(), "sized like the lane's last grant")
+				if !c.mayWait {
+					require.Zero(t, res.waits, "no take waits at all")
 				}
-			}
-		})
+
+				require.LessOrEqual(t, res.worst, 2*c.rtt*6/5+time.Duration(c.holders)*time.Millisecond+time.Millisecond, "a wait lasts at most two round trips")
+
+				if c.restart != 0 {
+					require.Zero(t, res.restartWaits, "no take waits after the restart")
+					require.Len(t, res.after, c.holders)
+
+					for i, g := range res.after {
+						require.Equal(t, res.before[i].Lane, g.Lane, "the holder gets its lane back")
+						require.Equal(t, res.lastTaken[i]+1, g.First, "right after its last taken")
+						require.Equal(t, res.before[i].Len(), g.Len(), "sized like the lane's last grant")
+					}
+				}
+			})
+		}
+	}) {
+		return // a cell that failed part way never added its attempts
 	}
+
+	require.Equal(t, float64(attempts.Load()), readLaneMetrics().since(before).waits, "every wait is counted")
 }
 
 // The stop: with renewals failing, the allocator gives out positions until two minutes after it

@@ -147,7 +147,7 @@ func TestQuickValidateBlock(t *testing.T) {
 		// A list the store refuses as malformed is applied one combined call per transaction.
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).Return(&meta.Data{}, []*utxo.Spend{}, nil).Maybe()
 
-		// Setup SetLocked expectation for unlocking UTXOs after AddBlock
+		// Setup SetLocked expectation for unlocking UTXOs before AddBlock
 		suite.MockUTXOStore.On("SetLocked", mock.Anything, mock.Anything, false).Return(nil)
 
 		// Setup validator to return no errors (one for each transaction: coinbase + 2 regular)
@@ -1414,7 +1414,7 @@ func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
 
 			require.Len(t, positions, 2)
 
-			require.Equal(t, rowsOf(t, positions), stored)
+			require.Equal(t, rowsOf(t, append(positions, lane.CoinbasePosition(block.ID))), stored, "the records' rows and the coinbase's")
 		})
 	}
 }

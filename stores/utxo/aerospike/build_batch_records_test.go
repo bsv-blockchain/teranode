@@ -52,7 +52,8 @@ func Test_buildBatchRecords_UniformDefault(t *testing.T) {
 	require.Len(t, recs, 4)
 
 	wantFields := s.addAbstractedBins(defaultDecorateBins)
-	wantNames := fields.FieldNamesToStrings(wantFields)
+	wantNames := withBodySkippedBin(fields.FieldNamesToStrings(wantFields))
+	require.Contains(t, wantNames, binBodySkipped, "a read of the inputs also reads the body-skipped marker")
 
 	for i, item := range items {
 		require.Equal(t, wantFields, item.Fields, "item %d expanded fields", i)
@@ -83,7 +84,7 @@ func Test_buildBatchRecords_OptionalFields(t *testing.T) {
 	wantFields := s.addAbstractedBins([]fields.FieldName{fields.Tx})
 	for i, item := range items {
 		require.Equal(t, wantFields, item.Fields)
-		require.Equal(t, fields.FieldNamesToStrings(wantFields), binNamesOf(t, recs[i]))
+		require.Equal(t, withBodySkippedBin(fields.FieldNamesToStrings(wantFields)), binNamesOf(t, recs[i]))
 	}
 }
 
@@ -107,6 +108,6 @@ func Test_buildBatchRecords_PerItemFieldsOverride(t *testing.T) {
 	require.Equal(t, overrideFields, items[1].Fields)
 	require.Equal(t, sharedFields, items[2].Fields)
 
-	require.Equal(t, fields.FieldNamesToStrings(overrideFields), binNamesOf(t, recs[1]))
+	require.Equal(t, withBodySkippedBin(fields.FieldNamesToStrings(overrideFields)), binNamesOf(t, recs[1]))
 	require.NotEqual(t, binNamesOf(t, recs[0]), binNamesOf(t, recs[1]))
 }

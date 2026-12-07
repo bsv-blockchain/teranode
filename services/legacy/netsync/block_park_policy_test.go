@@ -645,46 +645,62 @@ func TestSyncManager_ARejectedParkedBlockDropsItsPeerInEveryState(t *testing.T) 
 }
 
 // TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock pins how the park reads
-// the blockchain store refusing an id that is not above the parent's. The cause
-// is a stale id reservation in this node's own database, so the block is kept,
-// not written off, and the peer is not blamed.
+// the blockchain store's two refusals that come from this node's own id reservations:
+// an id that is not above the parent's, and a block quick validation has not finished.
+// Neither says anything about the block, so it is kept and the peer is not blamed.
 func TestParkCommitFailure_ABlockIDOrderRefusalKeepsTheBlock(t *testing.T) {
-	refusal := errors.NewBlockIDOrderError("block id 5 is not above its parent's id 6")
-
-	for _, tc := range []struct {
-		name string
-		err  error
-	}{
-		{name: "plain", err: refusal},
-		{name: "wrapped by netsync", err: errors.NewProcessingError("failed to process block", errors.NewProcessingError("commit failed", refusal))},
-		{name: "through block validation and gRPC", err: parkCommitChain(refusal)},
+	for _, refusal := range []*errors.Error{
+		errors.NewBlockIDOrderError("block id 5 is not above its parent's id 6"),
+		errors.NewBlockQuickValidationUnfinishedError("quick validation holds id 5 for this block and has not finished it"),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := parkCommitFailure(tc.err)
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "plain", err: refusal},
+			{name: "wrapped by netsync", err: errors.NewProcessingError("failed to process block", errors.NewProcessingError("commit failed", refusal))},
+			{name: "through block validation and gRPC", err: parkCommitChain(refusal)},
+		} {
+			t.Run(refusal.Code().String()+"/"+tc.name, func(t *testing.T) {
+				d := parkCommitFailure(tc.err)
 
-			require.Equal(t, parkDispositionRetryLater, d)
-			require.Equal(t, parkBlobKeep, d.blob, "the downloaded block must stay parked")
-			require.False(t, d.markFailed, "a stale reservation says nothing about the block")
-			require.False(t, d.blamePeer, "the stale reservation is this node's fault, not the peer's")
-			require.False(t, d.dropPeer, "the peer sent a good block")
-		})
+				require.Equal(t, parkDispositionRetryLater, d)
+				require.Equal(t, parkBlobKeep, d.blob, "the downloaded block must stay parked")
+				require.False(t, d.markFailed, "the refusal says nothing about the block")
+				require.False(t, d.blamePeer, "the refusal is this node's own state, not the peer's")
+				require.False(t, d.dropPeer, "the peer sent a good block")
+			})
+		}
 	}
 }
 
-// TestParkCommitFailure_AMissingParentRefusalKeepsTheBlock pins how the park reads block
-// validation's refusal of a legacy block whose parent is not stored (processBlockFound,
-// bitcoin-sv/teranode#4973). It used to come back nil and be recorded as accepted; it now
-// comes back as a ServiceError, and after the gRPC hop and netsync ProcessBlock's own wrap
-// that must still read as a local fault: the blob is kept, the hash is not written off and
-// the peer is not blamed.
-func TestParkCommitFailure_AMissingParentRefusalKeepsTheBlock(t *testing.T) {
-	server := errors.NewServiceError("[processBlockFound][hash] legacy block has no stored parent parent-hash")
-	err := errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(server)))
+// TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock pins how the park reads
+// block validation's ServiceError answers for a legacy block after the gRPC hop and netsync
+// ProcessBlock's wrap: local faults, so the blob is kept and nobody is blamed.
+func TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock(t *testing.T) {
+	giveUp := errors.NewProcessingError("block assembly is behind, block height %d, block assembly height %d", 500, 0)
 
-	d := parkCommitFailure(err)
+	for _, tc := range []struct {
+		name   string
+		server error
+	}{
+		{name: "a legacy block whose parent is not stored", server: errors.NewServiceError("[processBlockFound][hash] legacy block has no stored parent parent-hash")},
+		{name: "a block-assembly wait that gave up", server: errors.NewServiceError("[processBlockFound][hash] block assembly not ready for height 500", giveUp)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := parkCommitFailure(errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(tc.server))))
 
-	require.Equal(t, parkDispositionRetryLater, d)
-	require.Equal(t, parkBlobKeep, d.blob, "the block is committed again once its parent lands")
-	require.False(t, d.markFailed, "a missing parent says nothing about the block")
-	require.False(t, d.blamePeer, "a missing parent is this node's fault, not the peer's")
+			require.Equal(t, parkDispositionRetryLater, d)
+			require.Equal(t, parkBlobKeep, d.blob, "the block is committed again on a later try")
+			require.False(t, d.markFailed, "the refusal says nothing about the block")
+			require.False(t, d.blamePeer, "the refusal is this node's fault, not the peer's")
+		})
+	}
+
+	// Block validation's wrap is what keeps the block: the park reads the bare give-up as a rejection.
+	t.Run("the bare block-assembly give-up", func(t *testing.T) {
+		d := parkCommitFailure(errors.NewProcessingError("failed to process block", errors.UnwrapGRPC(errors.WrapGRPC(giveUp))))
+
+		require.Equal(t, parkDispositionBlockRejected, d)
+	})
 }

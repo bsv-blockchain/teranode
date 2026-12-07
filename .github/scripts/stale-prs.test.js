@@ -549,3 +549,14 @@ test('a PR labelled 14 days ago less more than the slack waits, and says when it
   assert.equal(d.action, 'wait');
   assert.equal(d.closesOn, agoMs(-HOUR));
 });
+
+// Summary
+
+test('summary cells escape backslashes and line breaks, so a value cannot split its table row', () => {
+  const result = plan([], NOW);
+  result.decisions.push({ number: 1, action: 'exempt', author: AUTHOR, authorKind: 'team', idleDays: 3, reason: 'a\\|b\r\nc \\' });
+  const row = renderSummary(result, { live: false, repo: 'o/r' })
+    .split('\n')
+    .find((l) => l.startsWith('| [o/r#1]'));
+  assert.equal(row, '| [o/r#1](https://github.com/o/r/pull/1) | alice (team) | 3 | a\\\\\\|b c \\\\ |');
+});

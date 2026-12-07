@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -174,11 +175,13 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 		records = append(records, newRead(t, id))
 	}
 
-	records[0].BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{fields.TotalExtraRecs.String(): 3}}
+	records[0].BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+		fields.TotalExtraRecs.String(): 3, fields.External.String(): true, fields.DeleteAtHeight.String(): 1154, fields.DAHVersion.String(): 2,
+	}}
 	records[1].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
 	records[2].BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 
-	items, err := extraRecordItems(records, ids)
+	items, err := extraRecordItems(records, ids, false)
 	require.Error(t, err)
 	require.ErrorContains(t, err, timedOut.String())
 	require.ErrorContains(t, err, empty.String())
@@ -187,6 +190,11 @@ func TestExtraRecordItemsReportsReadFailures(t *testing.T) {
 	require.Len(t, items, 1)
 	require.Equal(t, healthy, items[0].txID)
 	require.Equal(t, 3, items[0].childCount)
+	require.Equal(t, pageDAH{}, items[0].dah, "with retention off the read carries no DAH")
+
+	items, _ = extraRecordItems(records, ids, true)
+	require.Len(t, items, 1)
+	require.Equal(t, pageDAH{carry: true, height: 1154, version: 2}, items[0].dah, "with retention on the read carries the master's DAH")
 }
 
 // TestApplyLockClearWorkReportsFailures checks the FILTERED_OUT follow-up when a
@@ -430,6 +438,39 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		}
 
 		require.Equal(t, []string{"[clearLockedOnRecordsMulti][" + txHash.String() + "] extra records 1-3 are missing, so the master keeps its creating bin"}, lines)
+	})
+
+	t.Run("a missing extra record of an item carrying a DAH is warned", func(t *testing.T) {
+		lastMissingPageWarn.Store(0)
+
+		warnings := &warnCapture{}
+		warnStore, _ := newSharedTestStore(t, warnings, test.CreateBaseTestSettings(t), "&externalStore=file://./data/external&block_retention=100")
+		warnStore.utxoBatchSize = 4
+
+		txHash := create(t, 13, false)
+
+		for idx := uint32(2); idx <= 3; idx++ {
+			_, err := client.Delete(nil, recordKey(t, store, txHash, idx))
+			require.NoError(t, err)
+		}
+
+		before := missingPagesSkipped.Load()
+
+		dah := pageDAH{carry: true, height: 1154, version: 1}
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, dah: dah}}))
+		require.Equal(t, int64(2), missingPagesSkipped.Load()-before, "each missing extra record is counted")
+
+		var lines []string
+
+		for _, line := range warnings.Lines() {
+			if strings.HasPrefix(line, "[clearLockedOnRecordsMulti] skipped pagination records") {
+				lines = append(lines, line)
+			}
+		}
+
+		require.Len(t, lines, 1)
+		require.Contains(t, lines[0], txHash.String())
+		require.Contains(t, lines[0], ": 2 in this call,")
 	})
 
 	t.Run("a failed batch with no record errors clears no master", func(t *testing.T) {
@@ -678,6 +719,80 @@ func TestApplyLockClearWorkReportsEveryFailure(t *testing.T) {
 	})
 }
 
+// TestSetMinedMultiRepeatReportsOlderBlocks checks that marking a record mined again in the same
+// block still reports the blocks it was mined in before, which the double-spend check reads.
+func TestSetMinedMultiRepeatReportsOlderBlocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+	}{
+		{name: "lua"},
+		{name: "expressions", expressions: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Aerospike.EnableSetMinedFilterExpressions = tc.expressions
+
+			store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://./data/external&block_retention=100")
+
+			tx := txWithOutputs(t, 2)
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+			older := utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true}
+			this := utxo.MinedBlockInfo{BlockID: 8, BlockHeight: 101, OnLongestChain: true}
+
+			_, err = store.SetMinedMulti(ctx, hashes, older)
+			require.NoError(t, err)
+
+			ids, err := store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()])
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			// The same repeat beside a missing record, as setMined resends a failed batch.
+			missing := &chainhash.Hash{0xDE, 0xAD, 0xBE, 0xEF}
+			ids, err = store.SetMinedMulti(ctx, append(hashes, missing), this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.ElementsMatch(t, []uint32{7, 8}, ids[*tx.TxIDChainHash()], "a repeat must still report block 7")
+
+			if !tc.expressions {
+				return
+			}
+
+			// A record that is gone when its block ids are read is reported not found, with no list.
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if err := client.BatchOperate(policy, records); err != nil {
+					return err
+				}
+
+				for _, r := range records {
+					if read, ok := r.(*aerospike.BatchRead); ok && slices.Equal(read.BinNames, []string{fields.BlockIDs.String()}) {
+						r.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}
+					}
+				}
+
+				return nil
+			}
+
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			ids, err = store.SetMinedMulti(ctx, hashes, this)
+			require.ErrorIs(t, err, errors.ErrTxNotFound)
+			require.NotContains(t, ids, *tx.TxIDChainHash())
+		})
+	}
+}
+
 // TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup checks that a cleanup
 // failure after a successful mined update leaves SetMinedMulti as a StorageError,
 // so legacy sync keeps the block for a retry instead of rejecting it.
@@ -849,5 +964,312 @@ func timeoutEveryRecord() func(*aerospike.BatchPolicy, []aerospike.BatchRecordIf
 		}
 
 		return nil
+	}
+}
+
+// TestLuaPageDAH pins that a setMined reply with the master's version carries its DAH (or a clear) to
+// the lock-clear write, and that a reply with no version, as from a native-op server, carries nothing.
+func TestLuaPageDAH(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		res  LuaMapResponse
+		want pageDAH
+	}{
+		{name: "page state with a DAH", res: LuaMapResponse{DeleteAtHeight: 1154, HasDeleteAtHeight: true, DAHVersion: 3, HasDAHVersion: true},
+			want: pageDAH{carry: true, height: 1154, version: 3}},
+		{name: "page state without a DAH clears", res: LuaMapResponse{DAHVersion: 4, HasDAHVersion: true},
+			want: pageDAH{carry: true, version: 4}},
+		{name: "DAH set signal without a version", res: LuaMapResponse{Signal: LuaSignalDAHSet, DeleteAtHeight: 1154, HasDeleteAtHeight: true}},
+		{name: "no page state and no signal", res: LuaMapResponse{ChildCount: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, luaPageDAH(&tc.res))
+		})
+	}
+}
+
+// TestMasterPageDAH pins that a non-external master carries nothing and a master with no version bin
+// counts as version 0.
+func TestMasterPageDAH(t *testing.T) {
+	height := uint32(1154)
+
+	require.Equal(t, pageDAH{}, masterPageDAH(false, &height, dahVersion{value: 2, known: true}))
+	require.Equal(t, pageDAH{carry: true, height: height}, masterPageDAH(true, &height, dahVersion{}))
+	require.Equal(t, pageDAH{carry: true, version: 5}, masterPageDAH(true, nil, dahVersion{value: 5, known: true}))
+}
+
+// TestPageDAHOps pins how many operations a page write carries: none without carry, and the two
+// conditional writes with it, for a set and for a clear.
+func TestPageDAHOps(t *testing.T) {
+	require.Empty(t, pageDAH{}.ops())
+	require.Len(t, pageDAH{carry: true, height: 1154, version: 2}.ops(), 2)
+	require.Len(t, pageDAH{carry: true, version: 2}.ops(), 2)
+}
+
+// TestSetMinedResultsCarryPageDAH pins that both result processors put the master's DAH on the
+// lock-clear item of a mine for the repair, only when retention is on and the version is known.
+func TestSetMinedResultsCarryPageDAH(t *testing.T) {
+	hash := &chainhash.Hash{0xEE}
+	info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1000}
+	carried := pageDAH{carry: true, height: 1154, version: 3}
+
+	luaReply := func(withVersion bool) func(t *testing.T) aerospike.BatchRecordIfc {
+		return func(t *testing.T) aerospike.BatchRecordIfc {
+			reply := map[interface{}]interface{}{
+				"status": "OK", "signal": string(LuaSignalDAHSet), "blockIDs": []interface{}{1},
+				"childCount": 1, "deleteAtHeight": 1154,
+			}
+			if withVersion {
+				reply["dahVer"] = 3
+			}
+
+			rec := newFakeBatchWrite(t, hash)
+			rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{LuaSuccess.String(): reply}}
+
+			return rec
+		}
+	}
+	luaRecord := luaReply(true)
+	luaClear := func(t *testing.T) aerospike.BatchRecordIfc {
+		rec := newFakeBatchWrite(t, hash)
+		rec.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{LuaSuccess.String(): map[interface{}]interface{}{
+			"status": "OK", "signal": string(LuaSignalDAHUnset), "blockIDs": []interface{}{1}, "childCount": 1, "dahVer": 4,
+		}}}
+
+		return rec
+	}
+
+	expressionsRecord := func(withVersion bool) func(t *testing.T) aerospike.BatchRecordIfc {
+		return func(t *testing.T) aerospike.BatchRecordIfc {
+			bins := aerospike.BinMap{
+				fields.BlockIDs.String():       []interface{}{1},
+				fields.External.String():       true,
+				fields.TotalExtraRecs.String(): 1,
+				fields.DeleteAtHeight.String(): []interface{}{nil, 1154},
+			}
+			if withVersion {
+				bins[fields.DAHVersion.String()] = 3
+			}
+
+			rec := newFakeBatchWrite(t, hash)
+			rec.BatchRec().Record = &aerospike.Record{Bins: bins}
+
+			return rec
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		expressions bool
+		retention   uint32
+		record      func(t *testing.T) aerospike.BatchRecordIfc
+		want        pageDAH
+		unset       bool // an unmine, which makes no lock-clear item
+	}{
+		{name: "lua, retention on", retention: 10, record: luaRecord, want: carried},
+		{name: "lua, reply without a version (native ops)", retention: 10, record: luaReply(false), want: pageDAH{}},
+		{name: "lua, clear signal with a version", retention: 10, record: luaClear, want: pageDAH{carry: true, version: 4}},
+		{name: "lua unmine, clear signal with a version", retention: 10, record: luaClear, unset: true},
+		{name: "lua, retention off", record: luaRecord, want: pageDAH{}},
+		{name: "expressions, version read", expressions: true, retention: 10, record: expressionsRecord(true), want: carried},
+		{name: "expressions, no version read (retention off)", expressions: true, record: expressionsRecord(false), want: pageDAH{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForSetMinedExpressions(t)
+			s.settings.GlobalBlockHeightRetention = tc.retention
+			s.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error { return nil }
+
+			var (
+				work lockClearWork
+				err  error
+			)
+
+			records := []aerospike.BatchRecordIfc{tc.record(t)}
+			if tc.expressions {
+				_, work, err = s.processBatchResultsForSetMinedExpressions(context.Background(), records, []*chainhash.Hash{hash}, 0, info)
+			} else {
+				mined := info
+				mined.UnsetMined = tc.unset
+				_, work, err = s.processBatchResultsForSetMined(context.Background(), records, []*chainhash.Hash{hash}, mined)
+			}
+
+			require.NoError(t, err)
+
+			if tc.unset {
+				require.Empty(t, work.items)
+			} else {
+				require.Len(t, work.items, 1)
+				require.Equal(t, tc.want, work.items[0].dah)
+			}
+		})
+	}
+}
+
+// TestReadExtraRecordCountsCarriesDAHWithRetention pins that the FILTERED_OUT repeat read carries the
+// master's DAH for the repair only with retention on.
+func TestReadExtraRecordCountsCarriesDAHWithRetention(t *testing.T) {
+	hash := chainhash.Hash{0xEF}
+
+	for _, tc := range []struct {
+		name      string
+		retention uint32
+		want      pageDAH
+	}{
+		{name: "retention on", retention: 10, want: pageDAH{carry: true, height: 1154, version: 3}},
+		{name: "retention off", want: pageDAH{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStoreForGet(t)
+			s.settings.GlobalBlockHeightRetention = tc.retention
+			s.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				for _, r := range records {
+					r.BatchRec().Record = &aerospike.Record{Bins: aerospike.BinMap{
+						fields.TotalExtraRecs.String(): 2, fields.External.String(): true,
+						fields.DeleteAtHeight.String(): 1154, fields.DAHVersion.String(): 3,
+					}}
+				}
+
+				return nil
+			}
+
+			items, err := s.readExtraRecordCounts([]chainhash.Hash{hash})
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			require.Equal(t, tc.want, items[0].dah)
+		})
+	}
+}
+
+// TestLockedPageRefusesAStaleRepair locks a paginated tx whose page holds an older DAH version than its
+// master, as a failed page write leaves it, with the lock's versioned page clear held back, as a native
+// lock does. A repair computed from the master before the lock must not give the page its DAH back.
+func TestLockedPageRefusesAStaleRepair(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	ctx := context.Background()
+	store, client := setupStoreForLockTest(t)
+	store.utxoBatchSize = 4
+
+	tx := txWithOutputs(t, 6)
+	_, err := store.Create(ctx, tx, 100)
+	require.NoError(t, err)
+
+	hash := tx.TxIDChainHash()
+	master, page := recordKey(t, store, hash, 0), recordKey(t, store, hash, 1)
+
+	require.NoError(t, client.PutBins(nil, master,
+		aerospike.NewBin(fields.External.String(), true),
+		aerospike.NewBin(fields.DeleteAtHeight.String(), 5000),
+		aerospike.NewBin(fields.DAHVersion.String(), 3),
+	))
+	require.NoError(t, client.PutBins(nil, page,
+		aerospike.NewBin(fields.DeleteAtHeight.String(), 5000),
+		aerospike.NewBin(fields.DAHVersion.String(), 2),
+	))
+
+	// Hold back the lock's versioned page clear, so only the per-record setLocked has run.
+	store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, r := range records {
+			if _, isWrite := r.(*aerospike.BatchWrite); !isWrite {
+				return client.BatchOperate(policy, records)
+			}
+		}
+
+		return nil
+	}
+	t.Cleanup(func() { store.batchOperateFn = nil })
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*hash}, true))
+
+	store.batchOperateFn = nil
+
+	stale := pageDAH{carry: true, height: 5000, version: 3}
+	require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: hash, childCount: 1, dah: stale}}))
+
+	rec, err := client.Get(nil, page)
+	require.NoError(t, err)
+	require.Nil(t, rec.Bins[fields.DeleteAtHeight.String()], "the stale repair must not give the page a DAH back")
+	require.Equal(t, 2, rec.Bins[fields.DAHVersion.String()], "the refused repair leaves the page's version as it was")
+}
+
+// TestAnswerMinedLanePosition: what one setMined reply says about the record's own lane position, at
+// shadow: a position, none (lanePos 0), or nothing from a server that predates laneReply, as the
+// fork server's C module until it ships lanePos, or a value that is not a valid position.
+func TestAnswerMinedLanePosition(t *testing.T) {
+	position := lane.Pack(200, 12_345)
+
+	cases := []struct {
+		name  string
+		reply map[interface{}]interface{}
+		want  utxo.MinedLaneAnswers
+	}{
+		{"a position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(position))}, utxo.MinedLaneAnswers{Positions: 1}},
+		{"none", map[interface{}]interface{}{"status": "OK", "lanePos": 0}, utxo.MinedLaneAnswers{NoPosition: 1}},
+		{"a server that cannot say", map[interface{}]interface{}{"status": "OK"}, utxo.MinedLaneAnswers{Unanswered: 1}},
+		{"not a valid position", map[interface{}]interface{}{"status": "OK", "lanePos": int(lane.ToSigned(lane.Pack(1, 0)))}, utxo.MinedLaneAnswers{Unanswered: 1}},
+	}
+
+	s := &Store{}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := &LuaMapResponse{}
+			require.NoError(t, s.parseLuaMapResponseInto(c.reply, res))
+
+			collected := utxo.NewMinedLanePositions()
+			b := collected.Batch(utxo.MinedLaneRouteNative)
+			answerMinedLanePosition(b, res)
+			b.Flush()
+
+			got := collected.Routes()[utxo.MinedLaneRouteNative]
+			require.Equal(t, c.want.Positions, got.Positions)
+			require.Equal(t, c.want.NoPosition, got.NoPosition)
+			require.Equal(t, c.want.Unanswered, got.Unanswered)
+		})
+	}
+
+	t.Run("no reply", func(t *testing.T) {
+		collected := utxo.NewMinedLanePositions()
+		b := collected.Batch(utxo.MinedLaneRouteLua)
+		answerMinedLanePosition(b, nil)
+		b.Flush()
+		require.Equal(t, uint64(1), collected.Routes()[utxo.MinedLaneRouteLua].Unanswered)
+	})
+}
+
+// TestSetMinedAsksForLanePositionsOnlyAtShadow: setMined gets its laneReply argument only when the
+// caller collects positions and is marking, so its arguments at off, and when unmarking, are the
+// seven they always were.
+func TestSetMinedAsksForLanePositionsOnlyAtShadow(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	s := &Store{settings: tSettings, namespace: "test", setName: "utxo", logger: ulogger.TestLogger{}}
+
+	hash := chainhash.Hash{1}
+
+	for _, c := range []struct {
+		name string
+		info utxo.MinedBlockInfo
+		args int
+	}{
+		{"off", utxo.MinedBlockInfo{BlockID: 3}, 7},
+		{"shadow", utxo.MinedBlockInfo{BlockID: 3, LanePositions: utxo.NewMinedLanePositions()}, 8},
+		{"shadow, unmarking", utxo.MinedBlockInfo{BlockID: 3, UnsetMined: true, LanePositions: utxo.NewMinedLanePositions()}, 7},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := make([]aerospike.BatchRecordIfc, 1)
+			keys := make([]*aerospike.Key, 1)
+
+			require.NoError(t, s.prepareBatchRecordsForSetMined(records, keys, []*chainhash.Hash{&hash}, c.info, 10))
+
+			udf, ok := records[0].(*aerospike.BatchUDF)
+			require.True(t, ok, "%T", records[0])
+			require.Len(t, udf.FunctionArgs, c.args)
+
+			if c.args == 8 {
+				require.Equal(t, aerospike.NewValue(int64(setMinedLaneReplyOwn)), udf.FunctionArgs[7])
+			}
+		})
 	}
 }

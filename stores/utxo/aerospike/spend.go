@@ -343,18 +343,12 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 
 	var aggErr error
 
-	skippedMissing := 0
-
-	var missingTxIDs []string // txids with a missing page, capped
+	var skipped missingPages
 
 	for i, br := range batchRecords {
 		if recErr := br.BatchRec().Err; recErr != nil {
 			if errors.Is(recErr, aerospike.ErrKeyNotFound) {
-				skippedMissing++ // a page that is gone needs no DAH
-
-				if id := recordTxIDs[i].String(); len(missingTxIDs) < maxLoggedChildDAHTxIDs && (len(missingTxIDs) == 0 || missingTxIDs[len(missingTxIDs)-1] != id) {
-					missingTxIDs = append(missingTxIDs, id)
-				}
+				skipped.add(recordTxIDs[i]) // a page that is gone needs no DAH
 
 				continue
 			}
@@ -375,20 +369,49 @@ func (s *Store) setDAHForChildRecordsMultiAt(items []childDAHItem) error {
 		}
 	}
 
-	if skippedMissing > 0 {
-		// a master that claims more pages than exist is lost data: pages are pruned with their master,
-		// so a page missing under a live master was deleted early. The write is UPDATE_ONLY, so it is
-		// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs
-		// masters; the rest are counted into the next line
-		total := missingPagesSkipped.Add(int64(skippedMissing))
-		now := time.Now().UnixNano()
-
-		if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
-			s.logger.Warnf("[SetDAHForChildRecordsMulti] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", skippedMissing, total, len(missingTxIDs), strings.Join(missingTxIDs, ","))
-		}
-	}
+	s.warnMissingPages("SetDAHForChildRecordsMulti", skipped)
 
 	return aggErr
+}
+
+// missingPages counts the pagination records a DAH write found missing and names their masters, up
+// to maxLoggedChildDAHTxIDs, each once when its pages come together.
+type missingPages struct {
+	count   int
+	masters []string
+}
+
+// addCarried counts a missing extra record of a lock-clear item that carries a DAH, and skips the rest.
+func (p *missingPages) addCarried(item lockClearItem) {
+	if item.dah.carry {
+		p.add(item.txID)
+	}
+}
+
+func (p *missingPages) add(txID *chainhash.Hash) {
+	p.count++
+
+	if id := txID.String(); len(p.masters) < maxLoggedChildDAHTxIDs && (len(p.masters) == 0 || p.masters[len(p.masters)-1] != id) {
+		p.masters = append(p.masters, id)
+	}
+}
+
+// warnMissingPages counts the pagination records a DAH write skipped because they no longer exist.
+// A master that claims more pages than exist is lost data: pages are pruned with their master, so a
+// page missing under a live master was deleted early. The writes are UPDATE_ONLY, so such a page is
+// skipped, not recreated. At most one Warn per minute, naming up to maxLoggedChildDAHTxIDs masters;
+// the rest are counted into the next line.
+func (s *Store) warnMissingPages(caller string, skipped missingPages) {
+	if skipped.count == 0 {
+		return
+	}
+
+	total := missingPagesSkipped.Add(int64(skipped.count))
+	now := time.Now().UnixNano()
+
+	if last := lastMissingPageWarn.Load(); now-last > int64(time.Minute) && lastMissingPageWarn.CompareAndSwap(last, now) {
+		s.logger.Warnf("[%s] skipped pagination records that no longer exist: %d in this call, %d in total since start, masters (first %d): %s", caller, skipped.count, total, len(skipped.masters), strings.Join(skipped.masters, ","))
+	}
 }
 
 // batchIncrement handles record count updates for paginated transactions
@@ -542,7 +565,14 @@ var _ utxo.LaneSpender = (*Store)(nil)
 func (s *Store) spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
 	spends, err := s.spendItems(ctx, tx, blockHeight, lanePos, ignoreFlags...)
 	if err == nil && s.laneShadow() {
+		// A checkpoint-marker spender has no record, so it stores no copy of its parents' positions.
+		if lanePos == lane.CheckpointSpender {
+			s.countLaneCheckpointSpends(len(spends))
+			return spends, err
+		}
+
 		s.countLaneSpends(len(spends), lanePos != lane.None)
+		s.countLaneParentPositions(spends, lanePos != lane.None)
 	}
 
 	return spends, err
@@ -1661,6 +1691,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	setParentLanePositions(res, batchByKey, batch, s.onMasterRecord)
 
 	if res.Signal != "" {
 		s.handleSpendSignal(ctx, res, txID, thisBlockHeight)
@@ -1684,6 +1715,31 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 		}
 
 		s.releaseSlots(slots)
+	}
+}
+
+// setParentLanePositions gives each spend of one record that carried the spender's lane position
+// the record's own lane position, when the reply carries one (LuaMapResponse.LanePosition). A spend
+// in the same batch that carried none asked for none and gets none. When the server that answered
+// says the record holds none (LuaMapResponse.NoLanePosition), a spend of a master record learns it
+// (ParentHasNoLanePosition); a page record may hold none while its master holds one, so it cannot
+// say. A server
+// that does not report positions sends neither. It runs before any of the items is completed, so the
+// spender reads it once its spend is answered.
+func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend,
+	onMaster func(vout uint32) bool) {
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if b.lanePos == lane.None {
+			continue
+		}
+
+		switch {
+		case res.HasLanePosition:
+			b.spend.ParentLanePosition = res.LanePosition
+		case res.NoLanePosition && onMaster(b.spend.Vout):
+			b.spend.ParentHasNoLanePosition = true
+		}
 	}
 }
 

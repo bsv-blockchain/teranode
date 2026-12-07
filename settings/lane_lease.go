@@ -31,6 +31,37 @@ func (m LaneMigration) Stamps() bool {
 	}
 }
 
+// LaneStrict reports whether this process refuses lane input that lacks a required lane position:
+// a txmeta message in the plain or own-only encoding, a cache entry without its own position, or an
+// authoritative read that comes back without one. It does at rows and lanes, and at shadow once the
+// newest historical conversion segment is complete, when every live record carries a position.
+// Before that conversion, shadow counts what is missing and goes on, as Phase 1 does.
+//
+// The daemon decides it once, when the process opens its UTXO store, and the answer holds for the
+// process's life. That is sound because a node changes step, and runs the historical conversion,
+// only with every process stopped, so every process starts after the change and gets the same
+// answer. A process left running across a conversion keeps its lenient answer until it restarts: a
+// validator then still sends own-only and plain txmeta, which a consumer started after the
+// conversion refuses entry by entry. Restart every process once the conversion completes; if they
+// restart one by one, restart the processes that run a validator before subtree validation and
+// legacy, since a strict validator sends only the lane encoding, which a lenient consumer accepts.
+func (u *UtxoStoreSettings) LaneStrict() bool {
+	switch u.LaneMigration {
+	case LaneMigrationRows, LaneMigrationLanes:
+		return true
+	case LaneMigrationShadow:
+		return u.laneConversionFinished
+	default:
+		return false
+	}
+}
+
+// SetLaneConversionFinished records whether the newest historical lane conversion segment is
+// complete, for LaneStrict. The daemon sets it once at start, before any service runs.
+func (u *UtxoStoreSettings) SetLaneConversionFinished(finished bool) {
+	u.laneConversionFinished = finished
+}
+
 // MaxLaneGrant is the most lane positions one grant can hold, 2^40 (about 1.1 trillion). A lane
 // holds 2^56 positions, so it takes 65,536 grants of this size to use one up, where without a cap a
 // single grant sized from a huge reported rate or blockchain_laneGrantMin could exhaust a lane for

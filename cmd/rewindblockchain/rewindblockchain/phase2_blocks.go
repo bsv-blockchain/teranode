@@ -44,7 +44,7 @@ type blockIDReservationClearer interface {
 //
 // A block whose transactions were already stamped with a cleared reservation gets
 // a fresh id when it is validated again, which leaves the old id with no blocks
-// row: the same outcome as a reservation swept by age.
+// row, as any dropped reservation does.
 func (e *env) clearBlockIDReservations(ctx context.Context) error {
 	clearer, ok := e.blockchainStore.(blockIDReservationClearer)
 	if !ok {

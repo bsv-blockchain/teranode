@@ -211,6 +211,11 @@ func (s *SQL) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeigh
 		blockMetas = append(blockMetas, blockHeaderMeta)
 	}
 
+	// A read that stopped part way returns its error, and its partial result is not cached.
+	if err = rows.Err(); err != nil {
+		return nil, nil, errors.NewStorageError("failed to read headers", err)
+	}
+
 	// Cache the result in response cache
 	cacheOp.Set([2]interface{}{blockHeaders, blockMetas}, s.cacheTTL)
 
