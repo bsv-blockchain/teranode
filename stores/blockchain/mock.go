@@ -725,7 +725,11 @@ func (m *MockStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, 
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
+func (m *MockStore) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
 	panic(implementMe)
 }
 

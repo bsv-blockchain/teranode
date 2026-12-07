@@ -721,13 +721,22 @@ func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash,
 	return args.Error(0)
 }
 
-// LaneFloors mocks the LaneFloors method
-func (m *Mock) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
+// LaneFloorAnchors mocks the LaneFloorAnchors method
+func (m *Mock) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
 	args := m.Called(ctx, minAnchorHeight)
 
-	floors, _ := args.Get(0).([]lane.StoredFloor)
+	anchors, _ := args.Get(0).([]lane.FloorAnchor)
 
-	return floors, args.Error(1)
+	return anchors, args.Error(1)
+}
+
+// LaneFloor mocks the LaneFloor method
+func (m *Mock) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	args := m.Called(ctx, laneNum, anchorBlockID)
+
+	floor, _ := args.Get(0).(*lane.StoredFloor)
+
+	return floor, args.Error(1)
 }
 
 // LaneConversionFinished mocks the LaneConversionFinished method

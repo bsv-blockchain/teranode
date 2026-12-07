@@ -69,7 +69,8 @@ const (
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
 	BlockchainAPI_GetLaneMapRowsEndingAbove_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAbove"
 	BlockchainAPI_InsertLaneFloors_FullMethodName                    = "/blockchain_api.BlockchainAPI/InsertLaneFloors"
-	BlockchainAPI_GetLaneFloors_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetLaneFloors"
+	BlockchainAPI_GetLaneFloorAnchors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetLaneFloorAnchors"
+	BlockchainAPI_GetLaneFloor_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetLaneFloor"
 	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
 	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
 	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
@@ -208,8 +209,10 @@ type BlockchainAPIClient interface {
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// GetLaneFloors returns, as parts on a stream, every lane floor whose anchor block is stored at a height or above, by lane and newest anchor first.
-	GetLaneFloors(ctx context.Context, in *GetLaneFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorsResponse], error)
+	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
+	GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error)
+	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
+	GetLaneFloor(ctx context.Context, in *GetLaneFloorRequest, opts ...grpc.CallOption) (*GetLaneFloorResponse, error)
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
 	GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
@@ -719,13 +722,13 @@ func (c *blockchainAPIClient) InsertLaneFloors(ctx context.Context, in *InsertLa
 	return out, nil
 }
 
-func (c *blockchainAPIClient) GetLaneFloors(ctx context.Context, in *GetLaneFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorsResponse], error) {
+func (c *blockchainAPIClient) GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[3], BlockchainAPI_GetLaneFloors_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[3], BlockchainAPI_GetLaneFloorAnchors_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	x := &grpc.GenericClientStream[GetLaneFloorsRequest, GetLaneFloorsResponse]{ClientStream: stream}
+	x := &grpc.GenericClientStream[GetLaneFloorAnchorsRequest, GetLaneFloorAnchorsResponse]{ClientStream: stream}
 	if err := x.ClientStream.SendMsg(in); err != nil {
 		return nil, err
 	}
@@ -736,7 +739,17 @@ func (c *blockchainAPIClient) GetLaneFloors(ctx context.Context, in *GetLaneFloo
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type BlockchainAPI_GetLaneFloorsClient = grpc.ServerStreamingClient[GetLaneFloorsResponse]
+type BlockchainAPI_GetLaneFloorAnchorsClient = grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse]
+
+func (c *blockchainAPIClient) GetLaneFloor(ctx context.Context, in *GetLaneFloorRequest, opts ...grpc.CallOption) (*GetLaneFloorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneFloorResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneFloor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (c *blockchainAPIClient) GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -1261,8 +1274,10 @@ type BlockchainAPIServer interface {
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)
-	// GetLaneFloors returns, as parts on a stream, every lane floor whose anchor block is stored at a height or above, by lane and newest anchor first.
-	GetLaneFloors(*GetLaneFloorsRequest, grpc.ServerStreamingServer[GetLaneFloorsResponse]) error
+	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
+	GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error
+	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
+	GetLaneFloor(context.Context, *GetLaneFloorRequest) (*GetLaneFloorResponse, error)
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
 	GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
@@ -1478,8 +1493,11 @@ func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAbove(*GetLaneMapRow
 func (UnimplementedBlockchainAPIServer) InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method InsertLaneFloors not implemented")
 }
-func (UnimplementedBlockchainAPIServer) GetLaneFloors(*GetLaneFloorsRequest, grpc.ServerStreamingServer[GetLaneFloorsResponse]) error {
-	return status.Error(codes.Unimplemented, "method GetLaneFloors not implemented")
+func (UnimplementedBlockchainAPIServer) GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneFloorAnchors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneFloor(context.Context, *GetLaneFloorRequest) (*GetLaneFloorResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneFloor not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneConversionFinished not implemented")
@@ -2305,16 +2323,34 @@ func _BlockchainAPI_InsertLaneFloors_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
-func _BlockchainAPI_GetLaneFloors_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(GetLaneFloorsRequest)
+func _BlockchainAPI_GetLaneFloorAnchors_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneFloorAnchorsRequest)
 	if err := stream.RecvMsg(m); err != nil {
 		return err
 	}
-	return srv.(BlockchainAPIServer).GetLaneFloors(m, &grpc.GenericServerStream[GetLaneFloorsRequest, GetLaneFloorsResponse]{ServerStream: stream})
+	return srv.(BlockchainAPIServer).GetLaneFloorAnchors(m, &grpc.GenericServerStream[GetLaneFloorAnchorsRequest, GetLaneFloorAnchorsResponse]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type BlockchainAPI_GetLaneFloorsServer = grpc.ServerStreamingServer[GetLaneFloorsResponse]
+type BlockchainAPI_GetLaneFloorAnchorsServer = grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]
+
+func _BlockchainAPI_GetLaneFloor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneFloorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneFloor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneFloor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneFloor(ctx, req.(*GetLaneFloorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
 
 func _BlockchainAPI_GetLaneConversionFinished_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(emptypb.Empty)
@@ -3217,6 +3253,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _BlockchainAPI_InsertLaneFloors_Handler,
 		},
 		{
+			MethodName: "GetLaneFloor",
+			Handler:    _BlockchainAPI_GetLaneFloor_Handler,
+		},
+		{
 			MethodName: "GetLaneConversionFinished",
 			Handler:    _BlockchainAPI_GetLaneConversionFinished_Handler,
 		},
@@ -3398,8 +3438,8 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 		},
 		{
-			StreamName:    "GetLaneFloors",
-			Handler:       _BlockchainAPI_GetLaneFloors_Handler,
+			StreamName:    "GetLaneFloorAnchors",
+			Handler:       _BlockchainAPI_GetLaneFloorAnchors_Handler,
 			ServerStreams: true,
 		},
 		{

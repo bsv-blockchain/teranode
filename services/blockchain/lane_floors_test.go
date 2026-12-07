@@ -72,8 +72,8 @@ func largeFloors(t *testing.T, lanes int) []lane.Floor {
 	return floors
 }
 
-// Floors written at a stored anchor, through a client and the server or a local client, come back
-// with their anchor. The same floors again write nothing, a differing floor is refused, and an
+// Floors written at a stored anchor, through a client and the server or a local client, are listed
+// by anchor and each reads back alone with its anchor. The same floors again write nothing, a differing floor is refused, and an
 // anchor not stored, or stored as invalid, takes none.
 func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 	floors := []lane.Floor{
@@ -109,16 +109,26 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "the same floors again write nothing")
 			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), []lane.Floor{{Lane: 7, Position: 200_000_001}}), "a differing floor is refused")
 
-			got, err := c.LaneFloors(ctx, 0)
+			anchors, err := c.LaneFloorAnchors(ctx, 0)
 			require.NoError(t, err)
-			require.Equal(t, []lane.StoredFloor{
-				{Floor: floors[0], AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()},
-				{Floor: floors[1], AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()},
-			}, got)
+			require.Equal(t, []lane.FloorAnchor{
+				{Lane: 7, AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()},
+				{Lane: 255, AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()},
+			}, anchors)
 
-			got, err = c.LaneFloors(ctx, meta.Height+1)
+			for _, f := range floors {
+				got, err := c.LaneFloor(ctx, f.Lane, meta.ID)
+				require.NoError(t, err)
+				require.Equal(t, &lane.StoredFloor{Floor: f, AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()}, got)
+			}
+
+			none, err := c.LaneFloor(ctx, 8, meta.ID)
 			require.NoError(t, err)
-			require.Empty(t, got, "no anchor at that height or above")
+			require.Nil(t, none, "lane 8 has no floor")
+
+			anchors, err = c.LaneFloorAnchors(ctx, meta.Height+1)
+			require.NoError(t, err)
+			require.Empty(t, anchors, "no anchor at that height or above")
 		})
 	}
 
@@ -133,9 +143,9 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 		_, err = tc.server.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: blk.Hash()[:], Floors: laneFloorsToProto(floors)})
 		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
 
-		got, err := tc.server.store.LaneFloors(ctx, 0)
+		anchors, err := tc.server.store.LaneFloorAnchors(ctx, 0)
 		require.NoError(t, err)
-		require.Empty(t, got)
+		require.Empty(t, anchors)
 	})
 
 	t.Run("a request that does not parse", func(t *testing.T) {
@@ -152,14 +162,17 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 		_, err = tc.server.InsertLaneFloors(ctx, &blockchain_api.InsertLaneFloorsRequest{AnchorHash: blk.Hash()[:], Floors: []*blockchain_api.LaneFloor{{Lane: 256, Floor: 10}}})
 		require.Error(t, err, "a lane that does not fit")
 
-		got, err := tc.server.store.LaneFloors(ctx, 0)
+		_, err = tc.server.GetLaneFloor(ctx, &blockchain_api.GetLaneFloorRequest{Lane: 256})
+		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument, "a floor read for a lane that does not fit")
+
+		anchors, err := tc.server.store.LaneFloorAnchors(ctx, 0)
 		require.NoError(t, err)
-		require.Empty(t, got)
+		require.Empty(t, anchors)
 	})
 }
 
 // Floors and the rows ending above a floor larger than one gRPC message travel in parts: floors are
-// written in several calls and read back as parts, and so are the rows.
+// written in several calls and each read back alone, and the rows are read back as parts.
 func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing.T) {
 	const maxMessage = 64 << 10
 
@@ -181,20 +194,34 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), floors[0])))
 	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
 
-	stored, err := c.LaneFloors(ctx, 0)
+	stored, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
 	require.Empty(t, stored)
 
 	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
 
-	got, err := c.LaneFloors(ctx, 0)
+	anchors, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
-	require.Len(t, got, len(floors))
+	require.Len(t, anchors, len(floors))
 
-	for i, f := range got {
+	for i, a := range anchors {
+		require.Equal(t, floors[i].Lane, a.Lane)
+		require.Equal(t, id, a.AnchorBlockID)
+
+		f, err := c.LaneFloor(ctx, a.Lane, a.AnchorBlockID)
+		require.NoError(t, err)
 		require.Equal(t, floors[i], f.Floor)
-		require.Equal(t, id, f.AnchorBlockID)
 	}
+
+	// The listing travels in parts too: at 100 bytes a part, the six anchors take three or more.
+	setLaneMapRowsPartBytes(t, 100)
+	require.GreaterOrEqual(t, len(splitParts(laneFloorAnchorsToProto(anchors), laneMapRowsPartBytes)), 3)
+
+	again, err := c.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Equal(t, anchors, again)
+
+	setLaneMapRowsPartBytes(t, 32<<10)
 
 	// Six rows of lane 1 in the block, each about 16 KB: all end above 0, so all come back in parts.
 	rows := spreadLaneRows(t, 1, 6)
@@ -225,7 +252,7 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	require.Empty(t, none, "the block is above height 0")
 }
 
-// laneFloorsFlakyServer fails its first failures floor and rows-ending-above reads with
+// laneFloorsFlakyServer fails its first failures floor-anchor and rows-ending-above reads with
 // Unavailable, after sending one part, as a service restarting mid-stream does.
 type laneFloorsFlakyServer struct {
 	*Blockchain
@@ -233,17 +260,17 @@ type laneFloorsFlakyServer struct {
 	calls    int
 }
 
-func (s *laneFloorsFlakyServer) GetLaneFloors(req *blockchain_api.GetLaneFloorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneFloorsResponse]) error {
+func (s *laneFloorsFlakyServer) GetLaneFloorAnchors(req *blockchain_api.GetLaneFloorAnchorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneFloorAnchorsResponse]) error {
 	s.calls++
 	if s.calls <= s.failures {
-		if err := stream.Send(&blockchain_api.GetLaneFloorsResponse{Floors: []*blockchain_api.LaneFloor{{Lane: 9, Floor: 5, AnchorHash: make([]byte, chainhash.HashSize)}}}); err != nil {
+		if err := stream.Send(&blockchain_api.GetLaneFloorAnchorsResponse{Anchors: []*blockchain_api.LaneFloorAnchor{{Lane: 9, AnchorHash: make([]byte, chainhash.HashSize)}}}); err != nil {
 			return err
 		}
 
 		return status.Error(codes.Unavailable, "restarting")
 	}
 
-	return s.Blockchain.GetLaneFloors(req, stream)
+	return s.Blockchain.GetLaneFloorAnchors(req, stream)
 }
 
 func (s *laneFloorsFlakyServer) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRowsEndingAboveRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsEndingAboveResponse]) error {
@@ -264,7 +291,7 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 		calls    int
 		err      bool
 	}{
-		{"one failure after a part, then the floors once", 1, 2, false},
+		{"one failure after a part, then the anchors once", 1, 2, false},
 		{"failing every attempt", 10, 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,7 +307,7 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 			srv := &laneFloorsFlakyServer{Blockchain: s.server, failures: tc.failures}
 			client := laneRowsClient(t, s, srv, 1<<20)
 
-			got, err := client.LaneFloors(ctx, 0)
+			got, err := client.LaneFloorAnchors(ctx, 0)
 			require.Equal(t, tc.calls, srv.calls)
 
 			if tc.err {
@@ -289,7 +316,7 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			require.Equal(t, []lane.StoredFloor{{Floor: floors[0], AnchorBlockID: id, AnchorHeight: 1, AnchorHash: *blk.Hash()}}, got)
+			require.Equal(t, []lane.FloorAnchor{{Lane: floors[0].Lane, AnchorBlockID: id, AnchorHeight: 1, AnchorHash: *blk.Hash()}}, got)
 		})
 	}
 
@@ -331,7 +358,15 @@ func TestLaneFloorsFromProtoRefuseWhatDoesNotFit(t *testing.T) {
 		"floor 0":             {Lane: 1, Floor: 0, AnchorHash: hash},
 		"listed at the floor": {Lane: 1, Floor: 10, Listed: floorListed(t, 10), AnchorHash: hash},
 	} {
-		_, err = storedLaneFloorsFromProto([]*blockchain_api.LaneFloor{f})
+		_, err = storedLaneFloorFromProto(f)
+		require.Error(t, err, name)
+	}
+
+	for name, a := range map[string]*blockchain_api.LaneFloorAnchor{
+		"anchor lane past a byte": {Lane: 256, AnchorHash: hash},
+		"anchor hash too short":   {Lane: 1, AnchorHash: []byte{1}},
+	} {
+		_, err = laneFloorAnchorsFromProto([]*blockchain_api.LaneFloorAnchor{a})
 		require.Error(t, err, name)
 	}
 

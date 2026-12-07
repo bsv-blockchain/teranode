@@ -24,9 +24,10 @@ import (
 // blocks. The index on (lane, last) serves the reader query for rows ending above a lane floor. It
 // is an index of the blockchain database, not of a UTXO store.
 //
-// lane_floor holds the per-lane floors: below floor every position is settled on chains holding
-// the anchor block, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
-// InsertLaneFloors writes them, insert-only, and LaneFloors reads them with their anchor blocks.
+// lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
+// an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
+// InsertLaneFloors writes them, insert-only. LaneFloorAnchors lists them without their lists, and
+// LaneFloor reads one with its list.
 // lane_gap holds the stretches a restore procedure jumps over, insert-only too. Its writer comes
 // later; this build installs it so the schema exists before any historical numbering.
 //
@@ -363,8 +364,8 @@ func (s *SQL) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, e
 // LaneMapRowsEndingAbove returns every map row of a lane whose last position is above the position
 // above, from every stored block at maxHeight or below, by block and first position, each checked.
 // A reader passes a floor's position minus one, so the rows covering the floor itself come back.
-// above is at most MaxPosition+1, which no row ends above. Rows of a block that is not stored are
-// not returned.
+// above is at most MaxPosition+1, which no row ends above; a larger one is refused. Rows of a block
+// that is not stored are not returned.
 func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
 	if above > lane.MaxPosition+1 {
 		return nil, errors.NewProcessingError("position %d is past the largest floor, %d", above, uint64(lane.MaxPosition)+1)
@@ -489,61 +490,104 @@ func storedLaneFloor(ctx context.Context, q queryer, laneNum uint8, anchorBlockI
 	return lane.Floor{Lane: laneNum, Position: uint64(position), Listed: listed}, true, nil
 }
 
-// LaneFloors returns every floor whose anchor block is stored at minAnchorHeight or above, each
-// checked, with its anchor's ID, height and hash: by lane, then newest anchor first (by height,
-// then by block ID). A floor whose anchor block is no longer stored, which the rewind tool's
-// DeleteBlock leaves behind, is not returned: no chain a reader judges can hold its anchor.
-func (s *SQL) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
+// LaneFloorAnchors returns the lane and anchor block of every floor whose anchor block is stored at
+// minAnchorHeight or above, without the floors: by lane, then newest anchor first (by height, then
+// by block ID). A reader picks each lane's floor from these and reads only that one with LaneFloor,
+// so the listed positions of the floors it passes over are never read. A floor whose anchor block
+// is no longer stored, which the rewind tool's DeleteBlock leaves behind, is not returned: no chain
+// a reader judges can hold its anchor.
+func (s *SQL) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
 	res, err := s.db.QueryContext(ctx,
-		`SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
+		`SELECT f.lane, f.anchor_block_id, b.height, b.hash FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
 		 WHERE b.height >= $1 ORDER BY f.lane, b.height DESC, f.anchor_block_id DESC`,
 		int64(minAnchorHeight))
 	if err != nil {
-		return nil, errors.NewStorageError("query lane floors", err)
+		return nil, errors.NewStorageError("query lane floor anchors", err)
 	}
 
 	defer func() { _ = res.Close() }()
 
-	var out []lane.StoredFloor
+	var out []lane.FloorAnchor
 
 	for res.Next() {
 		var (
-			laneNum                    int
-			anchorID, position, height int64
-			listed, hash               []byte
+			laneNum          int
+			anchorID, height int64
+			hash             []byte
 		)
 
-		if err = res.Scan(&laneNum, &anchorID, &position, &listed, &height, &hash); err != nil {
-			return nil, errors.NewStorageError("scan lane floor", err)
+		if err = res.Scan(&laneNum, &anchorID, &height, &hash); err != nil {
+			return nil, errors.NewStorageError("scan lane floor anchor", err)
 		}
 
-		if laneNum < 0 || laneNum > lane.MaxLane || anchorID < 0 || anchorID > int64(^uint32(0)) || position <= 0 || height < 0 || height > int64(^uint32(0)) || len(hash) != chainhash.HashSize {
-			return nil, errors.NewProcessingError("lane floor of lane %d at anchor block %d holds out-of-range values", laneNum, anchorID)
+		a, err := laneFloorAnchor(laneNum, anchorID, height, hash)
+		if err != nil {
+			return nil, err
 		}
 
-		if len(listed) == 0 {
-			listed = nil
-		}
-
-		f := lane.StoredFloor{
-			Floor:         lane.Floor{Lane: uint8(laneNum), Position: uint64(position), Listed: listed},
-			AnchorBlockID: uint32(anchorID),
-			AnchorHeight:  uint32(height),
-		}
-		copy(f.AnchorHash[:], hash)
-
-		if _, err = f.Check(); err != nil {
-			return nil, errors.NewProcessingError("stored lane floor at anchor block %d", anchorID, err)
-		}
-
-		out = append(out, f)
+		out = append(out, a)
 	}
 
 	if err = res.Err(); err != nil {
-		return nil, errors.NewStorageError("read lane floors", err)
+		return nil, errors.NewStorageError("read lane floor anchors", err)
 	}
 
 	return out, nil
+}
+
+// LaneFloor returns the floor of a lane at an anchor block, checked, with its anchor's ID, height
+// and hash; nil when none is stored, or when its anchor block is no longer stored.
+func (s *SQL) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	var (
+		position, height int64
+		listed, hash     []byte
+	)
+
+	err := s.db.QueryRowContext(ctx,
+		`SELECT f.floor, f.listed, b.height, b.hash FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
+		 WHERE f.lane = $1 AND f.anchor_block_id = $2`,
+		int(laneNum), int64(anchorBlockID)).Scan(&position, &listed, &height, &hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, errors.NewStorageError("read lane %d floor at anchor block %d", laneNum, anchorBlockID, err)
+	}
+
+	a, err := laneFloorAnchor(int(laneNum), int64(anchorBlockID), height, hash)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(listed) == 0 {
+		listed = nil
+	}
+
+	f := &lane.StoredFloor{
+		Floor:         lane.Floor{Lane: laneNum, Position: uint64(position), Listed: listed}, //nolint:gosec // Check refuses a floor below 1 or past the lane
+		AnchorBlockID: a.AnchorBlockID,
+		AnchorHeight:  a.AnchorHeight,
+		AnchorHash:    a.AnchorHash,
+	}
+
+	if _, err = f.Check(); err != nil {
+		return nil, errors.NewProcessingError("stored lane floor at anchor block %d", anchorBlockID, err)
+	}
+
+	return f, nil
+}
+
+// laneFloorAnchor checks a lane_floor row's lane and its anchor block's ID, height and hash fit.
+func laneFloorAnchor(laneNum int, anchorID, height int64, hash []byte) (lane.FloorAnchor, error) {
+	if laneNum < 0 || laneNum > lane.MaxLane || anchorID < 0 || anchorID > int64(^uint32(0)) || height < 0 || height > int64(^uint32(0)) || len(hash) != chainhash.HashSize {
+		return lane.FloorAnchor{}, errors.NewProcessingError("lane floor of lane %d at anchor block %d holds out-of-range values", laneNum, anchorID)
+	}
+
+	a := lane.FloorAnchor{Lane: uint8(laneNum), AnchorBlockID: uint32(anchorID), AnchorHeight: uint32(height)}
+	copy(a.AnchorHash[:], hash)
+
+	return a, nil
 }
 
 type queryer interface {

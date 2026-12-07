@@ -9,9 +9,9 @@ import (
 )
 
 // Floor is one lane's floor as the blockchain database keeps it, in lane_floor. Every position of
-// the lane from 1 up to one below Position is settled, mined in a main-chain block at least the
-// coinbase maturity (100 blocks) deep, on every chain that holds the floor's anchor block, except
-// the positions Listed holds. A listed position is judged by the rows.
+// the lane from 1 up to one below Position was mined in the floor's anchor block or one of its
+// ancestors, except the positions Listed holds. A listed position is judged by the rows. On a chain
+// that runs 100 blocks past the anchor, every one of them is at least 100 blocks deep.
 //
 // Take lane 7 with floor 200,000,000 and positions 1,200 and 88,001 listed: position 5,000 is
 // settled, 1,200 is not known to be, and 200,000,000 and above are judged by the rows.
@@ -20,8 +20,8 @@ import (
 // whose anchor is an ancestor of the block it judges.
 type Floor struct {
 	Lane uint8
-	// Position is the floor: the lowest position the floor does not settle. At least 1, at most
-	// MaxPosition+1.
+	// Position is the floor: no position at or above it is settled by this floor. At least 1, at
+	// most MaxPosition+1.
 	Position uint64
 	// Listed is the listed positions as a portable 64-bit Roaring bitmap in canonical
 	// run-optimized form, every one below Position; nil when none.
@@ -31,6 +31,15 @@ type Floor struct {
 // StoredFloor is a floor with its anchor block, as the store returns it.
 type StoredFloor struct {
 	Floor
+	AnchorBlockID uint32
+	AnchorHeight  uint32
+	AnchorHash    chainhash.Hash
+}
+
+// FloorAnchor names a stored floor by its lane and anchor block, without the floor itself. A reader
+// picks each lane's floor from these, then reads that one floor with its listed positions.
+type FloorAnchor struct {
+	Lane          uint8
 	AnchorBlockID uint32
 	AnchorHeight  uint32
 	AnchorHash    chainhash.Hash
