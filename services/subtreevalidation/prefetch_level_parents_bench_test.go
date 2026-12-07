@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"runtime"
@@ -14,8 +15,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -209,15 +213,9 @@ func BenchmarkCatchupParentReads(b *testing.B) {
 	}
 }
 
-// BenchmarkPrefetchExternalParents times one level's parent prefetch and the
-// extension of its children from it, on an Aerospike testcontainer whose external
-// parents sit in a file blob store, as on mainnet-aero. Each iteration empties the
-// store's caches, so no parent comes from a cache another iteration filled. retained-MB is
-// the heap still live, caches included, while the level holds the prefetch. It is
-// skipped unless TERANODE_BLOCK_BENCH is set, because it starts a container:
-//
-//	TERANODE_BLOCK_BENCH=1 go test -run '^$' -bench BenchmarkPrefetchExternalParents \
-//	    -benchtime 5x -count 3 -timeout 1h ./services/subtreevalidation/
+// BenchmarkPrefetchExternalParents times one level's prefetch and extension of external parents
+// on Aerospike with a file blob store, caches emptied each iteration; retained-MB is the heap the
+// level still holds, caches included. It starts a container, so it needs TERANODE_BLOCK_BENCH=1.
 func BenchmarkPrefetchExternalParents(b *testing.B) {
 	if os.Getenv("TERANODE_BLOCK_BENCH") == "" {
 		b.Skip("set TERANODE_BLOCK_BENCH=1 to run; it starts an Aerospike container")
@@ -230,10 +228,13 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 		parents, outputs, dataBytes, children, stride int
 		// cacheBytes is utxostore_externalOutputsCacheMaxBytes; 0 keeps the default.
 		cacheBytes int64
+		// concurrency is how many chunks of the level are read at once; 0 keeps the default.
+		concurrency int
 	}{
 		{name: "metanet_200x437KB", parents: 200, outputs: 2, dataBytes: 437 << 10, children: 1, stride: 1},
 		{name: "fanout_1x180k_spent20k", parents: 1, outputs: 180_000, children: 20_000, stride: 9},
 		{name: "fanout_1x180k_spent20k_cache1MiB", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20},
+		{name: "fanout_1x180k_spent20k_cache1MiB_serial", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 1},
 	}
 
 	storeURL := benchStoreURL(b, "aerospike")
@@ -257,11 +258,17 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 				tSettings.UtxoStore.ExternalOutputsCacheMaxBytes = shape.cacheBytes
 			}
 
+			if shape.concurrency != 0 {
+				tSettings.BlockValidation.ProcessTxMetaUsingStoreConcurrency = shape.concurrency
+			}
+
 			blobURL, err := url.Parse("file://" + benchBlobDir + "/" + shape.name)
 			require.NoError(b, err)
 
-			blobStore, err := blobfile.New(logger, blobURL)
+			fileStore, err := blobfile.New(logger, blobURL)
 			require.NoError(b, err)
+
+			blobStore := &countingBlobStore{Store: fileStore}
 
 			openStore := func() *teranodeaerospike.Store {
 				s, err := teranodeaerospike.New(ctx, logger, tSettings, storeURL)
@@ -284,6 +291,8 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 			server := &Server{settings: tSettings, logger: logger, utxoStore: store}
 
 			var retained, read uint64
+
+			seededReads := blobStore.reads.Load()
 
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -320,6 +329,7 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 
 			b.ReportMetric(float64(retained)/float64(b.N)/(1<<20), "retained-MB")
 			b.ReportMetric(float64(read)/float64(b.N), "entries")
+			b.ReportMetric(float64(blobStore.reads.Load()-seededReads)/float64(b.N), "blob-reads")
 		})
 	}
 }
@@ -395,4 +405,18 @@ func prefetchAndExtend(b *testing.B, ctx context.Context, server *Server, levelT
 	}
 
 	return prefetched, len(prefetched)
+}
+
+// countingBlobStore counts the readers opened on a blob store, so the benchmark shows how often a
+// parent's blob is read.
+type countingBlobStore struct {
+	blob.Store
+
+	reads atomic.Int64
+}
+
+func (s *countingBlobStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	s.reads.Add(1)
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }

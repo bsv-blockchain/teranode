@@ -441,12 +441,9 @@ func TestClassifyRecordError(t *testing.T) {
 	})
 }
 
-// TestExternalParentOutputsNeverCachesMismatch mirrors the "never cached"
-// subtest above against the outpoint lookups' read, through the decoding reader
-// the memory store's unsized reads take. It has its own cache
-// (externalOutputsCache) and its own second caching rule: a parent with fewer
-// than two live outputs is returned but not retained. "The rejected read is not
-// memoized" is a property of each cache.
+// TestExternalParentOutputsNeverCachesMismatch is the "never cached" subtest above
+// for the outpoint lookups' own cache, through the decoding reader the memory
+// store's unsized reads take.
 func TestExternalParentOutputsNeverCachesMismatch(t *testing.T) {
 	ctx := context.Background()
 

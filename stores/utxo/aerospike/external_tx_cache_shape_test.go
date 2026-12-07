@@ -58,11 +58,9 @@ func newCachedExternalStore(t *testing.T) (*Store, *bt.Tx, uint32) {
 	return s, tx, 20000
 }
 
-// TestExternalTxCache_ShapesDoNotAlias pins that BatchDecorate's two reads of an
-// external parent never see each other's results: the full transaction for a field
-// set with inputs, and the outputs only, inputs stripped and every era-unspendable
-// output nil, for fields.Outputs alone. They once shared one cache under the txid,
-// so whichever ran first won for the TTL and the other received the wrong shape.
+// TestExternalTxCache_ShapesDoNotAlias pins that BatchDecorate's full read of an
+// external parent and its outputs-only read (inputs stripped, era-unspendable outputs
+// nil) never see each other's results, in either order.
 func TestExternalTxCache_ShapesDoNotAlias(t *testing.T) {
 	t.Run("outpoints read first must not poison the full-transaction read", func(t *testing.T) {
 		s, tx, creationHeight := newCachedExternalStore(t)

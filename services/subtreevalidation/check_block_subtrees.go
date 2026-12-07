@@ -1983,9 +1983,9 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 // outpoint a level's transactions spend, and returns the answers keyed by outpoint
 // for validator.Options.PrefetchedOutputs.
 //
-// It deduplicates shared parents: a fan-out level (one funding tx, many children)
-// reads that parent once per chunk instead of once per child. The outpoints are
-// sorted, so one parent's outpoints fill as few chunks as they can. Like the
+// It deduplicates shared parents: the outpoints are sorted, and a chunk never splits
+// one parent's outpoints, so a fan-out level (one funding tx, many children) reads
+// that parent once even when the store cannot cache it. Like the
 // validator's own read, it keeps only the outputs the level spends: an external
 // parent is never decoded whole, and a data carrier's payload is never held.
 //
@@ -2035,8 +2035,8 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
 
-	for chunkStart := 0; chunkStart < len(outpoints); chunkStart += parentOutputsChunkSize {
-		chunkEnd := min(chunkStart+parentOutputsChunkSize, len(outpoints))
+	for chunkStart, chunkEnd := 0, 0; chunkStart < len(outpoints); chunkStart = chunkEnd {
+		chunkEnd = parentAlignedChunkEnd(outpoints, chunkStart, parentOutputsChunkSize)
 
 		g.Go(func() error {
 			chunk, err := u.utxoStore.ParentOutputsForValidation(gCtx, outpoints[chunkStart:chunkEnd])
@@ -2073,6 +2073,18 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	}
 
 	return result, nil
+}
+
+// parentAlignedChunkEnd is the end of the chunk of sorted outpoints that starts at start: size
+// outpoints on, moved forward past the rest of the last parent's outpoints so that no parent is
+// read by two calls.
+func parentAlignedChunkEnd(outpoints []utxostore.Outpoint, start, size int) int {
+	end := min(start+size, len(outpoints))
+	for end < len(outpoints) && outpoints[end].TxID == outpoints[end-1].TxID {
+		end++
+	}
+
+	return end
 }
 
 // buildParentMapFromLevel builds a hash map of all transactions in a level for quick parent lookups.

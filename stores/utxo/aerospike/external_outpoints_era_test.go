@@ -27,10 +27,9 @@ func TestCreationHeightFromBlockHeights(t *testing.T) {
 	require.Equal(t, uint32(700000), creationHeightFromBlockHeights([]uint32{700002, 700000, 700001}, genesis), "earliest mining height")
 }
 
-// TestDecodedExternalOutputs_EraAware verifies the decoding reader of an external
-// parent drops exactly the provably-unspendable outputs for the parent's
-// creation-height era — matching ShouldStoreOutputAsUTXO (era-aware,
-// value-agnostic) so the outputs kept agree with what create stored.
+// TestDecodedExternalOutputs_EraAware verifies the decoding reader drops exactly the
+// outputs ShouldStoreOutputAsUTXO drops for the parent's creation-height era, so the
+// outputs kept agree with what create stored.
 func TestDecodedExternalOutputs_EraAware(t *testing.T) {
 	ctx := context.Background()
 	chainParams := chaincfg.RegressionNetParams

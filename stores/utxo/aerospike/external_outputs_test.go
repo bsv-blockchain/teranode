@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // Regtest activates Genesis at 10,000.
@@ -419,6 +420,41 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 			// Each era is its own entry, since the era rule decides which outputs are kept.
 			_, err = s.externalParentOutputs(ctx, parentHash, preGenesisHeight)
 			require.Error(t, err)
+		})
+	}
+}
+
+// A hundred concurrent lookups of one parent open its blob as often as one lookup does: the
+// first read is shared with the lookups waiting on it and kept for the ones after. An unsized
+// reader is opened twice, once to find it cannot be sized and once to decode.
+func TestExternalParentOutputs_ConcurrentLookupsReadOnce(t *testing.T) {
+	for _, tt := range []struct {
+		unsized   bool
+		wantOpens int
+	}{{false, 1}, {true, 2}} {
+		t.Run(fmt.Sprintf("unsized=%v", tt.unsized), func(t *testing.T) {
+			s := newExternalOutputsStore(t)
+			mem := s.externalStore.(sizedReads).Store.(*memory.Memory)
+
+			if tt.unsized {
+				s.externalStore = mem
+			}
+
+			s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](10 * time.Second)
+			t.Cleanup(s.externalOutputsCache.Stop)
+
+			parentHash := storeTx(t, s, fanOutParent(t, 3))
+
+			var g errgroup.Group
+			for range 100 {
+				g.Go(func() error {
+					_, err := s.externalParentOutputs(context.Background(), parentHash, postGenesisHeight)
+					return err
+				})
+			}
+
+			require.NoError(t, g.Wait())
+			require.Equal(t, tt.wantOpens, mem.Counters["get"])
 		})
 	}
 }

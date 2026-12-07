@@ -57,10 +57,9 @@ func Test_getUtxoBlockHeightsAndExtendTx_Prefetched(t *testing.T) {
 	mockUtxoStore.AssertNotCalled(t, "ParentOutputsForValidation", mock.Anything, mock.Anything)
 }
 
-// Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore proves the
-// safety invariant: an outpoint absent from PrefetchedOutputs is read from the
-// store, so a partial prefetch never reduces correctness — the heights are identical
-// to the all-store path, and only the missing parent is read.
+// An outpoint absent from PrefetchedOutputs is read from the store, so a partial prefetch
+// never reduces correctness: the heights match the all-store path, and only the missing
+// parent is read.
 func Test_getUtxoBlockHeightsAndExtendTx_PartialPrefetchFallsBackToStore(t *testing.T) {
 	ctx := context.Background()
 
