@@ -39,6 +39,16 @@ func (c *drainCutoffClock) Now() time.Time {
 	return c.base.Add(16 * time.Second)
 }
 
+type cleanupClockLogger struct {
+	*phaseLogger
+	clock *settableClock
+	base  time.Time
+}
+
+func (l *cleanupClockLogger) Errorf(string, ...interface{}) {
+	l.clock.set(l.base.Add(16 * time.Second))
+}
+
 // queueScenarioTxs puts the scenario's transactions in the processor's queue as one batch.
 func queueScenarioTxs(t testing.TB, sc *reorgScenario, ids []scenarioID) {
 	t.Helper()
@@ -208,6 +218,12 @@ func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testi
 	committedTip := *sc.stp.GetCurrentBlockHeader().Hash()
 	require.Equal(t, sc.expectedOrderAfter(), committed)
 
+	base := time.Now()
+	clk := &settableClock{}
+	clk.set(base)
+	sc.stp.clock = clk
+	sc.stp.logger = &cleanupClockLogger{phaseLogger: logger, clock: clk, base: base}
+
 	// a cancelled context (shutdown) makes the parallel build of the drain fail
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -216,6 +232,8 @@ func TestReorgScenario_FastPathDrainFailureAfterTheCommitRequestsAReset(t *testi
 
 	require.True(t, sc.stp.TakeDrainResetRequested(), "a failed drain requests a reset")
 	require.Equal(t, []string{"after_last_phase"}, logger.phases("reorgDrain"), "the failed drain is recorded as the phase that failed, not as fast_drain")
+	require.Contains(t, logger.summary("reorgDrain"), " total=0s ", "post-error cleanup is excluded from the failure duration")
+	require.Contains(t, logger.summary("reorgDrain"), " after_last_phase=0s", "the failed phase ends before cleanup")
 	require.False(t, sc.stp.failedForkReorgNeedsReset.Load(), "the reorg itself succeeded")
 	require.Equal(t, committedTip, *sc.stp.GetCurrentBlockHeader().Hash())
 	require.Equal(t, committed, txHashes(assemblyNodes(sc.stp))[:len(committed)], "what the reorg committed is untouched")
