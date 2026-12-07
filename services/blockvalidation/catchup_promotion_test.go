@@ -47,10 +47,13 @@ type promotionAuthorityClient struct {
 	cachedState *blockchain.FSMStateType
 	bestErr     error
 	bestBounded bool
+	bestLeft    time.Duration
 }
 
 func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	_, c.bestBounded = ctx.Deadline()
+	var deadline time.Time
+	deadline, c.bestBounded = ctx.Deadline()
+	c.bestLeft = time.Until(deadline)
 	if c.bestErr != nil {
 		return nil, nil, c.bestErr
 	}
@@ -233,8 +236,8 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 	require.Equal(t, 2, client.runCalls, "IDLE refusal must stop further retries")
 }
 
-// A failed run asks for RUN only when it left the tip within ten blocks of its last header, so a
-// node still catching up keeps the batch path and a failed fork fetch never parks a node at the tip.
+// A failed run asks for RUN only when its last header is within ten blocks of the tip, so a node
+// still catching up keeps the batch path; a failed fork reaching further also stays catching.
 func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	failed := errors.NewProcessingError("peer data unavailable")
 
@@ -264,6 +267,9 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 			requirePromotionState(t, client, store, tc.want)
 			require.Equal(t, tc.runCalls, client.runCalls)
 			require.Equal(t, tc.catchupErr != nil, client.bestBounded, "the tip read holds the catchup slot, so it must have a deadline")
+			if client.bestBounded {
+				require.LessOrEqual(t, client.bestLeft, 10*time.Second, "a hung read must free the catchup slot within ten seconds")
+			}
 		})
 	}
 }
