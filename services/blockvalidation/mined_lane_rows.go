@@ -42,7 +42,7 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	}
 
 	// At strict lane input the membership check runs before the insert, and a mismatch refuses the
-	// block, so it keeps no rows and stays not yet mined. A run with no mined write has no answers
+	// block: this attempt inserts no rows, and the block stays not yet mined. A run with no mined write has no answers
 	// to compare, so its rows rest on the member count alone.
 	if members != nil && u.settings.UtxoStore.LaneStrict() {
 		res := u.checkLaneMembership(block, meta.ID, rows.Taken, members)
