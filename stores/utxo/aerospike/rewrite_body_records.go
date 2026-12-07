@@ -298,8 +298,8 @@ type BodyRewriteOptions struct {
 	// The free-space guard, for a run that writes. A write waits while the namespace's
 	// data_avail_pct is below MinAvailPct, and the run stops once it has waited PauseTimeout. A
 	// run does not start below StartAvailPct. The share is read again every CheckEvery (default one
-	// second) and after every CheckBytes of new copies (default 64 MiB, counting each record's bin
-	// values plus recordOverheadBytes), so writes no reading has seen are at most CheckBytes plus
+	// second) and after every CheckBytes of new copies (default 64 MiB, counting each record as
+	// writeBytes of its bin values, an upper estimate of its size in Aerospike), so writes no reading has seen are at most CheckBytes plus
 	// one record per worker; a run refuses a MinAvailPct whose bytes are less than twice that. AvailPct reads the free share; nil
 	// reads the namespace statistics.
 	MinAvailPct   int
@@ -499,7 +499,7 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 			if opts.DryRun {
 				outcome = BodyRewriteWouldRewrite
 			} else {
-				if err := guard.wait(ctx, saving.Kept+recordOverheadBytes); err != nil {
+				if err := guard.wait(ctx, writeBytes(saving.Kept)); err != nil {
 					return totals, err
 				}
 
@@ -523,10 +523,17 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 // at most 8 MiB.
 const maxRecordBytes = 8 << 20
 
-// recordOverheadBytes is added to each record's bin values when counting its write against the
-// guard's budget: Aerospike's record header, bin headers and rounding come to less than this for
-// the dozen bins a transaction record holds.
+// recordOverheadBytes covers a record's header, its bin headers and rounding, for the dozen bins a
+// transaction record holds.
 const recordOverheadBytes = 256
+
+// writeBytes bounds the bytes Aerospike writes for a record whose bin values come to kept. Each list
+// element carries at most 6 bytes of header, and each element that is not nil holds at least 9 (an
+// output's satoshis and script length; a utxo slot's 32-byte hash), so doubling kept covers the
+// element headers; recordOverheadBytes covers the rest.
+func writeBytes(kept int64) int64 {
+	return 2*kept + recordOverheadBytes
+}
 
 // spaceGuard holds writes back while the namespace's free write blocks are low. With
 // stop-writes-avail-pct at 0, nothing else stops a run before the files fill.

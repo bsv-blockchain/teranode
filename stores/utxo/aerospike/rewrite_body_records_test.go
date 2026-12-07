@@ -211,6 +211,18 @@ func TestSpaceGuard(t *testing.T) {
 		require.ErrorContains(t, err, "less than twice")
 	})
 
+	t.Run("a floor of exactly twice the unseen writes starts", func(t *testing.T) {
+		store := &Store{}
+		unseen := int64(64<<20) + maxRecordBytes
+		atLimit := func() (int64, error) { return 2 * unseen * 100, nil }
+		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 1, StartAvailPct: 99, Workers: 1, AvailPct: readings(50), TotalBytes: atLimit, Partitions: []int{0}})
+		require.ErrorContains(t, err, "below the 99", "past the floor check")
+
+		belowLimit := func() (int64, error) { return 2*unseen*100 - 100, nil }
+		_, err = store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 1, StartAvailPct: 99, Workers: 1, AvailPct: readings(50), TotalBytes: belowLimit, Partitions: []int{0}})
+		require.ErrorContains(t, err, "less than twice")
+	})
+
 	t.Run("a run does not start below the start share", func(t *testing.T) {
 		store := &Store{}
 		_, err := store.RewriteBodyRecords(context.Background(), BodyRewriteOptions{MinAvailPct: 8, StartAvailPct: 14, AvailPct: readings(13), TotalBytes: func() (int64, error) { return 1 << 40, nil }, Partitions: []int{0}})
@@ -298,6 +310,15 @@ func TestRewriteBodyRecords(t *testing.T) {
 		MinAvailPct: 8, StartAvailPct: 14, AvailPct: func() (int, error) { return 50, nil },
 		TotalBytes: func() (int64, error) { return 1 << 40, nil },
 	}
+
+	// The namespace statistics the guard reads are there on a real server.
+	total, err := store.DataTotalBytes()
+	require.NoError(t, err)
+	require.Positive(t, total)
+
+	pct, err := store.DataAvailPct()
+	require.NoError(t, err)
+	require.True(t, pct >= 0 && pct <= 100, "data_avail_pct %d", pct)
 
 	bodyKept := func(tx *bt.Tx) {
 		bins := rawBins(t, store, tx.TxIDChainHash())

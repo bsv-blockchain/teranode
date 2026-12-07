@@ -64,8 +64,7 @@ func TestRewriteLimits(t *testing.T) {
 	}
 }
 
-// TestPartitionRange pins the partitions a run scans; a count of 0 runs to the last, so a stopped
-// run resumes with --from-partition alone.
+// TestPartitionRange pins the partitions a run scans; a count of 0 runs to the last partition.
 func TestPartitionRange(t *testing.T) {
 	partitions, err := partitionRange(4094, 2)
 	require.NoError(t, err)
