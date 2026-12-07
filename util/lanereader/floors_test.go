@@ -122,6 +122,14 @@ func TestComputeFloorsRebuildsALaneWhoseFloorIsGone(t *testing.T) {
 		require.Nil(t, got[9].Prev)
 		require.Equal(t, uint64(51), got[9].Position)
 		require.Nil(t, listed(t, got[9].Floor))
+
+		// A lane with no rows on the chain still gets a floor when its stored one is gone.
+		require.NoError(t, store.InsertLaneFloors(context.Background(), b1.id, []lane.Floor{{Lane: 11, Position: 1}}))
+
+		got = computeFloors(t, goneLane{FloorSource: c.store, lane: 11}, a2)
+		require.Nil(t, got[11].Prev)
+		require.Equal(t, lane.Floor{Lane: 11, Position: 1}, got[11].Floor)
+		require.True(t, got[11].Changed)
 	})
 }
 
