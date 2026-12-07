@@ -20,3 +20,4 @@ bitcoinsv/bitcoin-sv:1.2.0
 # the testcontainers-go version in go.mod (ReaperDefaultImage), so a bump of that module
 # needs a new line here.
 testcontainers/ryuk:0.13.0
+testcontainers/ryuk:0.14.0
