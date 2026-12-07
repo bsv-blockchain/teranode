@@ -23,6 +23,7 @@ import (
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/internal/banlist"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/propagation/propagation_api"
@@ -672,6 +673,71 @@ func TestStartHTTPServer(t *testing.T) {
 		assert.True(t, rateLimited, "Expected to hit rate limit after sending many requests quickly")
 	})
 }
+
+// TestStartHTTPServerBanListKey pins which address the ban list checks: a
+// banned client must not dodge its ban by sending X-Forwarded-For straight to
+// the node, while a ban still reaches a client behind a trusted proxy.
+func TestStartHTTPServerBanListKey(t *testing.T) {
+	const banned = "198.51.100.66"
+
+	tests := []struct {
+		name           string
+		trustedProxies string
+		remoteAddr     string
+		xff            string
+		wantCode       int
+	}{
+		{name: "default: banned public client spoofing X-Forwarded-For stays banned", remoteAddr: banned + ":1111", xff: "198.51.100.7", wantCode: http.StatusForbidden},
+		{name: "default: public client cannot borrow a banned IP", remoteAddr: "198.51.100.7:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "default: private proxy forwarding a banned client", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusForbidden},
+		{name: "default: private proxy forwarding another client", remoteAddr: "10.0.0.5:1111", xff: "198.51.100.7", wantCode: http.StatusOK},
+		{name: "CIDRs: listed public proxy forwarding a banned client", trustedProxies: "203.0.113.0/24", remoteAddr: "203.0.113.5:1111", xff: banned, wantCode: http.StatusForbidden},
+		{name: "CIDRs: unlisted private proxy is the client", trustedProxies: "203.0.113.0/24", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
+		{name: "direct: private proxy is the client", trustedProxies: "direct", remoteAddr: "10.0.0.5:1111", xff: banned, wantCode: http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := &PropagationServer{
+				logger:  ulogger.TestLogger{},
+				banList: bannedIPs{banned: true},
+				settings: &settings.Settings{
+					Context:            t.Name(), // util.GetListener caches listeners per settings context
+					HTTPTrustedProxies: tt.trustedProxies,
+					Policy:             &settings.PolicySettings{},
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			require.NoError(t, ps.startHTTPServer(ctx, ""))
+
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			req.RemoteAddr = tt.remoteAddr
+			req.Header.Set(echo.HeaderXForwardedFor, tt.xff)
+
+			rec := httptest.NewRecorder()
+			ps.httpServer.ServeHTTP(rec, req)
+
+			require.Equal(t, tt.wantCode, rec.Code)
+		})
+	}
+}
+
+// bannedIPs is a ban list that answers IsBanned from a fixed set; the HTTP ban
+// middleware calls nothing else.
+type bannedIPs map[string]bool
+
+func (b bannedIPs) IsBanned(ip string) bool { return b[ip] }
+
+func (bannedIPs) Add(context.Context, string, time.Time) error { return nil }
+func (bannedIPs) Remove(context.Context, string) error         { return nil }
+func (bannedIPs) ListBanned() []string                         { return nil }
+func (bannedIPs) Subscribe() chan banlist.BanEvent             { return nil }
+func (bannedIPs) Unsubscribe(chan banlist.BanEvent)            {}
+func (bannedIPs) Init(context.Context) error                   { return nil }
+func (bannedIPs) Clear()                                       {}
 
 // Test_handleMultipleTx tests the handleMultipleTx function.
 //

@@ -42,6 +42,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -1190,6 +1191,11 @@ func (v *Server) startHTTPServer(ctx context.Context, httpAddresses string) erro
 	v.httpServer = echo.New()
 	v.httpServer.Debug = false
 	v.httpServer.HideBanner = true
+
+	// The rate limiter keys on c.RealIP(), which this decides.
+	if err := clientip.Configure(v.httpServer, v.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Validator] invalid trusted proxy configuration", err)
+	}
 
 	// Configure middleware and timeouts
 	v.httpServer.Use(middleware.RateLimiter(middleware.NewRateLimiterMemoryStore(rate.Limit(v.settings.Validator.HTTPRateLimit))))

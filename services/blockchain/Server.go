@@ -45,6 +45,7 @@ import (
 	blockchain_sql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -810,6 +811,12 @@ func (b *Blockchain) startHTTP(ctx context.Context) error {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
+
+	if err := clientip.Configure(e, b.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		_ = listener.Close()
+
+		return errors.NewConfigurationError("[Blockchain] invalid trusted proxy configuration", err)
+	}
 
 	e.Use(middleware.Recover())
 

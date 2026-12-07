@@ -905,7 +905,7 @@ func TestSettingsTagMatchesRuntimeForAllKeys(t *testing.T) {
 // sizeInBytes, ...), not settings-package keys - there is no ExportMetadata()
 // entry to cross-check them against.
 var checkedRowsPerDoc = map[string]int{
-	"global_settings.md":            45,
+	"global_settings.md":            46,
 	"kafka_settings.md":             19,
 	"policy_settings.md":            26,
 	"alert_settings.md":             10,

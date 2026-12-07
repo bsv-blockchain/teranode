@@ -359,6 +359,48 @@ func TestNew_TrustedProxyCIDRsReplaceEchoDefaults(t *testing.T) {
 	})
 }
 
+// TestNew_TrustedProxiesPrecedence — Asset follows the global http_trustedProxies
+// unless asset_trustedProxyCIDRs is set, which wins for this server only.
+func TestNew_TrustedProxiesPrecedence(t *testing.T) {
+	tests := []struct {
+		name           string
+		global         string
+		asset          string
+		remoteAddr     string
+		wantClientAddr string
+	}{
+		{name: "global direct ignores a private proxy", global: "direct", remoteAddr: "10.1.2.3:4444", wantClientAddr: "10.1.2.3"},
+		{name: "global CIDRs trust a listed public proxy", global: "203.0.113.0/24", remoteAddr: "203.0.113.7:4444", wantClientAddr: "8.8.8.8"},
+		{name: "asset CIDRs override global direct", global: "direct", asset: "203.0.113.0/24", remoteAddr: "203.0.113.7:4444", wantClientAddr: "8.8.8.8"},
+		{name: "asset direct overrides the global default", asset: "direct", remoteAddr: "10.1.2.3:4444", wantClientAddr: "10.1.2.3"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tSettings := baseTestSettings()
+			tSettings.HTTPTrustedProxies = tt.global
+			tSettings.Asset.TrustedProxyCIDRs = tt.asset
+
+			srv := newTestServer(t, tSettings)
+
+			req := httptest.NewRequest(http.MethodGet, "/alive", nil)
+			req.RemoteAddr = tt.remoteAddr
+			req.Header.Set(echo.HeaderXForwardedFor, "8.8.8.8")
+
+			require.Equal(t, tt.wantClientAddr, srv.ClientIP(req))
+		})
+	}
+
+	t.Run("invalid global value fails New and names the setting", func(t *testing.T) {
+		tSettings := baseTestSettings()
+		tSettings.HTTPTrustedProxies = "not-a-cidr"
+
+		_, err := New(ulogger.TestLogger{}, tSettings, &repository.Repository{}, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "http_trustedProxies")
+	})
+}
+
 // TestNormalizeHTTPMethod — the Prometheus method label must come from a fixed
 // domain; anything else buckets to "other".
 func TestNormalizeHTTPMethod(t *testing.T) {

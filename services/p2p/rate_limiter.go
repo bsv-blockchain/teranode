@@ -41,10 +41,10 @@ func newIPRateLimiter(ratePerSec int) *ipRateLimiter {
 // Middleware returns the Echo middleware function for this rate limiter.
 //
 // Requests are keyed by the transport-level RemoteAddr host, not
-// echo.Context.RealIP(): without a configured IPExtractor, RealIP() falls
-// back to trusting the X-Forwarded-For/X-Real-IP headers from any caller
-// (see echo's context.go), which would let an attacker bypass the limit by
-// rotating the header value on every request.
+// echo.Context.RealIP(). RealIP() follows http_trustedProxies, whose default
+// trusts X-Forwarded-For from any private-network peer, so a client on the
+// same network could rotate the header to get a fresh bucket on every
+// request. The cost is that all clients behind one proxy share its bucket.
 func (rl *ipRateLimiter) Middleware() echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {

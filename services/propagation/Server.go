@@ -43,6 +43,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
@@ -1125,6 +1126,11 @@ func (ps *PropagationServer) startHTTPServer(ctx context.Context, httpAddresses 
 	ps.httpServer = echo.New()
 	ps.httpServer.Debug = false
 	ps.httpServer.HideBanner = true
+
+	// The ban list and rate limiter key on c.RealIP(), which this decides.
+	if err := clientip.Configure(ps.httpServer, ps.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return errors.NewConfigurationError("[Propagation] invalid trusted proxy configuration", err)
+	}
 
 	// Ban list middleware - reject requests from banned IPs early
 	if ps.banList != nil {

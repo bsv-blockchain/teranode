@@ -538,6 +538,89 @@ func TestStartHTTPServer(t *testing.T) {
 	require.True(t, hasGetHealth)
 }
 
+// TestStartHTTPServerRateLimitKey: a client sending X-Forwarded-For straight to
+// the node must not get a fresh bucket per header value, while clients behind a
+// trusted proxy keep their own buckets instead of sharing the proxy's.
+func TestStartHTTPServerRateLimitKey(t *testing.T) {
+	type request struct {
+		remoteAddr string
+		xff        string
+	}
+
+	tests := []struct {
+		name           string
+		trustedProxies string
+		requests       []request
+		wantCodes      []int
+	}{
+		{
+			name:      "default: public client rotating X-Forwarded-For shares one bucket",
+			requests:  []request{{"198.51.100.7:1111", "192.0.2.1"}, {"198.51.100.7:2222", "192.0.2.2"}},
+			wantCodes: []int{http.StatusOK, http.StatusTooManyRequests},
+		},
+		{
+			name:      "default: private proxy gives each forwarded client its own bucket",
+			requests:  []request{{"10.0.0.5:1111", "198.51.100.7"}, {"10.0.0.5:2222", "198.51.100.8"}},
+			wantCodes: []int{http.StatusOK, http.StatusOK},
+		},
+		{
+			name:      "default: one forwarded client behind a private proxy is still limited",
+			requests:  []request{{"10.0.0.5:1111", "198.51.100.7"}, {"10.0.0.6:2222", "198.51.100.7"}},
+			wantCodes: []int{http.StatusOK, http.StatusTooManyRequests},
+		},
+		{
+			name:           "CIDRs: listed public proxy gives each forwarded client its own bucket",
+			trustedProxies: "203.0.113.0/24",
+			requests:       []request{{"203.0.113.5:1111", "198.51.100.7"}, {"203.0.113.5:2222", "198.51.100.8"}},
+			wantCodes:      []int{http.StatusOK, http.StatusOK},
+		},
+		{
+			name:           "direct: forwarding headers are ignored, even from a private proxy",
+			trustedProxies: "direct",
+			requests:       []request{{"10.0.0.5:1111", "198.51.100.7"}, {"10.0.0.5:2222", "198.51.100.8"}},
+			wantCodes:      []int{http.StatusOK, http.StatusTooManyRequests},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Context = t.Name() // util.GetListener caches listeners per settings context
+			tSettings.Validator.HTTPRateLimit = 1
+			tSettings.HTTPTrustedProxies = tt.trustedProxies
+			server := NewServer(ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil, nil, nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			require.NoError(t, server.startHTTPServer(ctx, ""))
+
+			for i, r := range tt.requests {
+				req := httptest.NewRequest(http.MethodGet, "/health", nil)
+				req.RemoteAddr = r.remoteAddr
+				req.Header.Set(echo.HeaderXForwardedFor, r.xff)
+
+				rec := httptest.NewRecorder()
+				server.httpServer.ServeHTTP(rec, req)
+
+				require.Equal(t, tt.wantCodes[i], rec.Code, "request %d", i)
+			}
+		})
+	}
+}
+
+// TestStartHTTPServerRejectsInvalidTrustedProxies: a typo in http_trustedProxies
+// must stop the server rather than fall back to some other trust rule.
+func TestStartHTTPServerRejectsInvalidTrustedProxies(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.HTTPTrustedProxies = "10.0.0.0/8|not-a-cidr"
+	server := NewServer(ulogger.TestLogger{}, tSettings, nil, nil, nil, nil, nil, nil, nil)
+
+	err := server.startHTTPServer(context.Background(), "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "http_trustedProxies")
+}
+
 // Helper types
 type failingReader struct{}
 

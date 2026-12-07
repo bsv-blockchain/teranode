@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +35,10 @@ func newHTTPTestServer(t *testing.T, name string, securityLevel int, certFile, k
 			},
 		},
 	}
-	s.e = s.setupHTTPServer()
+	e, err := s.setupHTTPServer()
+	require.NoError(t, err)
+
+	s.e = e
 
 	return s
 }
@@ -121,4 +126,33 @@ func TestStartHTTPServesAndShutsDownCleanly(t *testing.T) {
 	status, _, err = s.Health(context.Background(), true)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
+}
+
+// TestSetupHTTPServerTrustedProxies: the P2P HTTP server follows
+// http_trustedProxies for the client IP, and a typo in it fails startup.
+func TestSetupHTTPServerTrustedProxies(t *testing.T) {
+	newServer := func(trustedProxies string) *Server {
+		return &Server{
+			gCtx:     t.Context(),
+			logger:   ulogger.TestLogger{},
+			settings: &settings.Settings{HTTPTrustedProxies: trustedProxies},
+		}
+	}
+
+	t.Run("default trusts X-Forwarded-For from a private peer", func(t *testing.T) {
+		e, err := newServer("").setupHTTPServer()
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req.RemoteAddr = "10.0.0.5:1111"
+		req.Header.Set(echo.HeaderXForwardedFor, "198.51.100.7")
+
+		require.Equal(t, "198.51.100.7", e.NewContext(req, httptest.NewRecorder()).RealIP())
+	})
+
+	t.Run("invalid value fails and names the setting", func(t *testing.T) {
+		_, err := newServer("not-a-cidr").setupHTTPServer()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "http_trustedProxies")
+	})
 }

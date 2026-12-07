@@ -1428,7 +1428,8 @@ func TestSetupHTTPServer_Hardening(t *testing.T) {
 		},
 	}
 
-	e := s.setupHTTPServer()
+	e, err := s.setupHTTPServer()
+	require.NoError(t, err)
 
 	t.Run("HTTP server timeouts set", func(t *testing.T) {
 		require.Positive(t, e.Server.ReadHeaderTimeout,
