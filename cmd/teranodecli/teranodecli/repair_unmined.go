@@ -595,7 +595,7 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 		for i := range txIDs {
 			txID := txIDs[i]
 
-			if hash, blockIDs, ok := classifyRepairRecord(ctx, chain, store, txID, result, out); ok {
+			if hash, blockIDs, ok := classifyRepairRecord(ctx, chain, store, txID, tip, opts.minDepth, result, out); ok {
 				toMark = append(toMark, hash)
 			} else if hash != nil {
 				mined[*hash] = blockIDs
@@ -621,11 +621,11 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed, %d in a block that left the main chain (%d not taken back); %d held by block assembly, %d removed, %d removals failed\n",
+	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed, %d in a block not confirmed on the main chain (%d not taken back); %d held by block assembly, %d removed, %d removals failed\n",
 		len(lines), result.Marked, markVerb(opts.checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Reorged, result.UndoFailed, result.Held, result.Removed, result.RemoveFailed)
 
 	if result.Failed > 0 || result.NotFound > 0 || result.BlockRefused > 0 || result.Reorged > 0 || result.RemoveFailed > 0 {
-		return errors.NewProcessingError("%d line(s) failed, %d not found, %d in a refused block, %d in a block that left the main chain, %d removal(s) failed",
+		return errors.NewProcessingError("%d line(s) failed, %d not found, %d in a refused block, %d in a block not confirmed on the main chain, %d removal(s) failed",
 			result.Failed, result.NotFound, result.BlockRefused, result.Reorged, result.RemoveFailed)
 	}
 
@@ -635,8 +635,8 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 // classifyRepairRecord reads txID's record again. It returns the hash and true when the record still
 // has the unmined mark and no block id; the hash, its block ids and false when one of them is on the
 // main chain, so block assembly should not hold it; nil and false otherwise.
-func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store utxostore.Store, txID chainhash.Hash, result *repairUnminedResult, out io.Writer) (*chainhash.Hash, []uint32, bool) {
-	state, blockIDs, err := unminedRecordState(ctx, store, &txID)
+func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store utxostore.Store, txID chainhash.Hash, tip, minDepth uint32, result *repairUnminedResult, out io.Writer) (*chainhash.Hash, []uint32, bool) {
+	state, blockIDs, blockHeights, err := unminedRecordState(ctx, store, &txID)
 
 	switch {
 	case err != nil:
@@ -655,6 +655,13 @@ func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store u
 	_, _ = fmt.Fprintf(out, "SKIPPED   %s: %s\n", txID, state)
 
 	if state != "has_block_ids" {
+		return nil, nil, false
+	}
+
+	blockIDs = deepBlockIDs(blockIDs, blockHeights, tip, minDepth)
+	if len(blockIDs) == 0 {
+		_, _ = fmt.Fprintf(out, "KEPT      %s: none of its blocks is %d blocks below the tip, so block assembly keeps it\n", txID, minDepth)
+
 		return nil, nil, false
 	}
 
@@ -806,29 +813,43 @@ func repairUnminedBlock(ctx context.Context, chain repairUnminedChain, blockHash
 }
 
 // unminedRecordState reads the record again and returns "" when it still has the unmined mark and no
-// block id, otherwise why it is left alone, with the record's block ids.
-func unminedRecordState(ctx context.Context, store utxostore.Store, txID *chainhash.Hash) (string, []uint32, error) {
+// block id, otherwise why it is left alone, with the record's block ids and their heights.
+func unminedRecordState(ctx context.Context, store utxostore.Store, txID *chainhash.Hash) (string, []uint32, []uint32, error) {
 	callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
 	defer cancel()
 
-	data, err := store.Get(callCtx, txID, fields.BlockIDs, fields.UnminedSince)
+	data, err := store.Get(callCtx, txID, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) {
-			return "not_found", nil, nil
+			return "not_found", nil, nil, nil
 		}
 
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	if len(data.BlockIDs) > 0 {
-		return "has_block_ids", data.BlockIDs, nil
+		return "has_block_ids", data.BlockIDs, data.BlockHeights, nil
 	}
 
 	if data.UnminedSince == 0 {
-		return "no_unmined_mark", nil, nil
+		return "no_unmined_mark", nil, nil, nil
 	}
 
-	return "", nil, nil
+	return "", nil, nil, nil
+}
+
+// deepBlockIDs returns the ids in blockIDs whose height in blockHeights has at least minDepth blocks
+// on top of it below tip.
+func deepBlockIDs(blockIDs, blockHeights []uint32, tip, minDepth uint32) []uint32 {
+	deep := make([]uint32, 0, len(blockIDs))
+
+	for i, id := range blockIDs {
+		if i < len(blockHeights) && blockHeights[i] <= tip && tip-blockHeights[i] >= minDepth {
+			deep = append(deep, id)
+		}
+	}
+
+	return deep
 }
 
 // heldBy reads block assembly's transactions and returns those of hashes it holds, and how many it holds.

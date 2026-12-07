@@ -241,7 +241,7 @@ func TestApplyUnminedRepair(t *testing.T) {
 
 	err = applyUnminedRepair(ctx, chain, store, nil, lines, checkOnly, &out)
 	require.ErrorContains(t, err, "3 in a refused block")
-	require.Contains(t, out.String(), "9 line(s): 2 would be marked, 3 already mined, 1 not found, 3 in a refused block, 0 failed, 0 in a block that left the main chain")
+	require.Contains(t, out.String(), "9 line(s): 2 would be marked, 3 already mined, 1 not found, 3 in a refused block, 0 failed, 0 in a block not confirmed on the main chain")
 	require.Contains(t, out.String(), "REFUSED   block "+repairSideBlock.String()+": not on the main chain")
 	require.Contains(t, out.String(), "REFUSED   block "+repairUnknownBlock.String()+": not found")
 	require.Contains(t, out.String(), "REFUSED   block "+repairShallowBlock.String()+": height 950 is fewer than 100 blocks below the tip 1000")
@@ -266,7 +266,7 @@ func TestApplyUnminedRepair(t *testing.T) {
 	require.Contains(t, out.String(), "BLOCKASM  holds 6 transaction(s), 3 of them mined per the file")
 	require.Contains(t, out.String(), "ERROR     block assembly still holds "+mined.String()+" after RemoveTx")
 	require.Contains(t, out.String(), "ERROR     remove "+stale2.String()+" from block assembly: ")
-	require.Contains(t, out.String(), "5 line(s): 2 marked, 3 already mined, 0 not found, 0 in a refused block, 0 failed, 0 in a block that left the main chain (0 not taken back); 3 held by block assembly, 1 removed, 2 removals failed")
+	require.Contains(t, out.String(), "5 line(s): 2 marked, 3 already mined, 0 not found, 0 in a refused block, 0 failed, 0 in a block not confirmed on the main chain (0 not taken back); 3 held by block assembly, 1 removed, 2 removals failed")
 	require.ElementsMatch(t, []chainhash.Hash{mined, stale}, remover.removed, "a side-chain block id or no unmined mark is not a reason to remove")
 
 	for _, hash := range []chainhash.Hash{stale, stale2} {
@@ -288,6 +288,18 @@ func TestApplyUnminedRepair(t *testing.T) {
 	require.NoError(t, applyUnminedRepair(ctx, chain, store, remover, lines[:3], repairOpts, &out))
 	require.Contains(t, out.String(), "3 line(s): 0 marked, 3 already mined")
 	require.Equal(t, []chainhash.Hash{stale2}, remover.removed)
+
+	// A record already mined in a block too close to the tip stays in block assembly.
+	shallowMined := newTx(10)
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{&shallowMined}, utxostore.MinedBlockInfo{BlockID: 7, BlockHeight: 950, OnLongestChain: true})
+	require.NoError(t, err)
+
+	shallowRemover := newRecordingRemover(shallowMined)
+
+	out.Reset()
+	require.NoError(t, applyUnminedRepair(ctx, chain, store, shallowRemover, []repairUnminedLine{{txID: shallowMined, blockHash: repairMainBlock}}, repairOpts, &out))
+	require.Contains(t, out.String(), "KEPT      "+shallowMined.String()+": none of its blocks is 100 blocks below the tip")
+	require.Empty(t, shallowRemover.removed)
 }
 
 // A failed mined write, a missing record, a block that leaves the main chain after its write and a
@@ -322,10 +334,10 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 	out.Reset()
 
 	err = applyUnminedRepair(ctx, chain, store, remover, []repairUnminedLine{{txID: reorged, blockHash: repairMainBlock}}, repairOpts, &out)
-	require.ErrorContains(t, err, "1 in a block that left the main chain")
+	require.ErrorContains(t, err, "1 in a block not confirmed on the main chain")
 	require.Contains(t, out.String(), "REORGED   block "+repairMainBlock.String()+" not confirmed on the main chain after 1 transaction(s) were marked in it")
 	require.Contains(t, out.String(), "the block id was taken back off 1 of them")
-	require.Empty(t, remover.removed, "a transaction marked in a block that left the main chain stays in block assembly")
+	require.Empty(t, remover.removed, "a transaction marked in a block not confirmed on the main chain stays in block assembly")
 
 	data, err := store.Get(ctx, &reorged)
 	require.NoError(t, err)
@@ -342,7 +354,7 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 	out.Reset()
 
 	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: unconfirmed, blockHash: repairMainBlock}}, repairOpts, &out)
-	require.ErrorContains(t, err, "1 in a block that left the main chain")
+	require.ErrorContains(t, err, "1 in a block not confirmed on the main chain")
 	require.Contains(t, out.String(), "so the marks are taken back")
 
 	data, err = store.Get(ctx, &unconfirmed)
@@ -359,9 +371,9 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 	out.Reset()
 
 	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: stuck, blockHash: repairMainBlock}}, repairOpts, &out)
-	require.ErrorContains(t, err, "1 in a block that left the main chain")
+	require.ErrorContains(t, err, "1 in a block not confirmed on the main chain")
 	require.Contains(t, out.String(), "ERROR     "+stuck.String()+": taking block "+repairMainBlock.String()+"'s id back off failed, check this record")
-	require.Contains(t, out.String(), "1 in a block that left the main chain (1 not taken back)")
+	require.Contains(t, out.String(), "1 in a block not confirmed on the main chain (1 not taken back)")
 
 	store.afterSetMined, store.failSetMined = nil, false
 	chain.mainChain[5] = true
