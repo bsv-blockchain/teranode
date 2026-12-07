@@ -300,7 +300,7 @@ func (c *floorCalc) walk(ctx context.Context) error {
 			g.Go(func() error {
 				defer budget.Release(weight)
 
-				return c.foldBlock(gCtx, m)
+				return c.foldBlock(gCtx, h, m)
 			})
 
 			next--
@@ -325,11 +325,31 @@ func (c *floorCalc) walk(ctx context.Context) error {
 }
 
 // foldBlock folds one walked block's rows into each lane whose valid floor is anchored below it,
-// and into lanes with no valid floor, which it starts from position 1.
-func (c *floorCalc) foldBlock(ctx context.Context, m *model.BlockHeaderMeta) error {
+// and into lanes with no valid floor, which it starts from position 1. The mined flag and generation
+// must hold across the row read: a mined-again coinbase-only block may get its first row then.
+func (c *floorCalc) foldBlock(ctx context.Context, h *model.BlockHeader, m *model.BlockHeaderMeta) error {
+	// Batched headers do not carry the generation; read it before the rows, as the reader does.
+	_, before, err := c.src.GetBlockHeader(ctx, h.Hash())
+	if err != nil {
+		return errors.NewServiceError("reading the metadata of block %d before its lane map rows", m.ID, err)
+	}
+
+	if before == nil || !before.MinedSet {
+		return errors.NewProcessingError("block %d has not finished its mined step", m.ID)
+	}
+
 	rows, err := c.src.LaneMapRows(ctx, m.ID)
 	if err != nil {
 		return errors.NewServiceError("reading the lane map rows of block %d", m.ID, err)
+	}
+
+	_, after, err := c.src.GetBlockHeader(ctx, h.Hash())
+	if err != nil {
+		return errors.NewServiceError("reading the metadata of block %d after its lane map rows", m.ID, err)
+	}
+
+	if after == nil || !after.MinedSet || after.MinedSetGeneration != before.MinedSetGeneration {
+		return errors.NewProcessingError("block %d changed its mined step while its lane map rows were read", m.ID)
 	}
 
 	c.mu.Lock()

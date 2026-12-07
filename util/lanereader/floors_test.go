@@ -324,6 +324,40 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 
 		require.NoError(t, store.SetBlockMinedSet(context.Background(), &unfinished.hash, nil))
 		require.Equal(t, uint64(201), computeFloors(t, c.store, a2)[7].Position)
+
+		for _, tc := range []struct {
+			name      string
+			mineAgain bool
+		}{
+			{name: "cleared during row read"},
+			{name: "mined again during row read", mineAgain: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				old := c.addCoinbaseOnly(a2)
+				anchor := c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1))
+				row := takes(t, lane.CoinbaseLane, uint64(old.id))
+				source := &clearOnRowRead{Store: store, clear: old}
+				if tc.mineAgain {
+					source.mine = row
+				}
+
+				got, err := ComputeFloors(ctx, source, anchor.hash)
+				require.ErrorContains(t, err, "mined step")
+				require.Nil(t, got, "a stale row read must not produce a floor to store")
+
+				if !tc.mineAgain {
+					require.NoError(t, store.InsertLaneMapRows(ctx, old.id, row))
+					require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
+				}
+
+				floors := computeFloors(t, store, anchor)
+				require.NotContains(t, listed(t, floors[lane.CoinbaseLane].Floor), uint64(old.id))
+				writeFloors(t, store, anchor, floors)
+				next := c.mined(anchor)
+				require.NotContains(t, listed(t, computeFloors(t, store, next)[lane.CoinbaseLane].Floor), uint64(old.id))
+			})
+		}
 	})
 }
 
