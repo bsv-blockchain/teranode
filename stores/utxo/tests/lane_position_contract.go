@@ -1335,6 +1335,20 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 	t.Run("a repeat of a child stored before", func(t *testing.T) {
 		requireRefused(t, stored, utxostore.WithLanePosition(lane.Pack(5, 61_001)))
 		requireSpentBy(t, db, root2, 0, stored, 0)
+
+		// The same repeat in a list is refused too, not answered as already stored.
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{stored}, 901)
+			if err == nil {
+				require.Len(t, results, 1)
+				require.Equal(t, utxostore.MultiTxFailed, results[0].Status, "attempt %d", attempt)
+				err = results[0].Err
+			}
+
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+		}
+
+		requireSpentBy(t, db, root2, 0, stored, 0)
 	})
 
 	t.Run("a parent with a position", func(t *testing.T) {
@@ -1368,6 +1382,16 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 			_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxostore.NoAncestryGuard)
 			requireLaneRefusal(t, err, "attempt %d", attempt)
 			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
+			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
+		}
+
+		// The reverse, demoting the loser to restore the conflicting winner, is refused before the
+		// loser is marked or unspent, so the output keeps its owner.
+		for attempt := 0; attempt < 2; attempt++ {
+			_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()})
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
+			require.False(t, crashConflicting(t, ctx, db, loser.TxIDChainHash()), "attempt %d", attempt)
 			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
 		}
 	})

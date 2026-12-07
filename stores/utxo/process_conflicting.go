@@ -672,6 +672,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			continue
 		}
 
+		// Under strict lane input a counter spending a parent without a lane position is refused
+		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
+		if laneErr := checkConflictLanes(ctx, s, counterInputSpends(counterTxs)); laneErr != nil {
+			return nil, nil, laneErr
+		}
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -742,6 +748,20 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// counterInputSpends names the outputs the counters spend, for the strict lane check
+// (checkConflictLanes), which reads only each spend's parent and output index.
+func counterInputSpends(counterTxs []*bt.Tx) []*Spend {
+	var spends []*Spend
+
+	for _, tx := range counterTxs {
+		for _, in := range tx.Inputs {
+			spends = append(spends, &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return spends
 }
 
 // isReverseFullyApplied returns true iff every input of the demoted tx D has

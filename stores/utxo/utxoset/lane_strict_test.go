@@ -239,6 +239,12 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.NoError(t, err)
 		require.EqualValues(t, 1, tag.RowsAffected())
 
+		// An outside parent whose record has aged out still passes on its spent coin's position.
+		for _, table := range []string{"tx_ident", "tx_mined"} {
+			_, err = full.pool.Exec(ctx, "DELETE FROM "+table+" WHERE txid = $1", root.TxIDChainHash()[:])
+			require.NoError(t, err, table)
+		}
+
 		results, err = full.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
 		require.NoError(t, err)
 		for _, result := range results {

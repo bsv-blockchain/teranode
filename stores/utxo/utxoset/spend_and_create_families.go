@@ -921,7 +921,9 @@ func (w *nettedWrite) reprobeRefused(ctx context.Context, dbTx pgx.Tx, run *chun
 	var refused []int
 
 	for k := range run.its {
-		if run.spendFailed[k] {
+		// A strict lane refusal stays refused even when the transaction is stored, as on the single
+		// and netted routes: it is a fault of this node's data, not a spend the transaction already made.
+		if run.spendFailed[k] && !utxo.IsLaneParentMissing(run.res[k].Err) {
 			refused = append(refused, k)
 		}
 	}

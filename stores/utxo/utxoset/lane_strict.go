@@ -74,8 +74,8 @@ func (s *Store) CheckSpendLanes(ctx context.Context, spends []*utxo.Spend) error
 }
 
 // checkIdentityLanes checks the spends of transactions already stored before a netted chunk.
-// Identity-route spends have coin or journal rows. A previously netted mined transaction may
-// have neither, so its parents' own records must also be checked.
+// Identity-route spends have coin or journal rows. A previously netted mined transaction's
+// netted inputs have neither, so those parents' own records are checked.
 func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, claimed map[string]bool) error {
 	var spends, minedSpends []*utxo.Spend
 
@@ -84,10 +84,13 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 			continue
 		}
 
-		for _, in := range it.tx.Inputs {
+		for vin, in := range it.tx.Inputs {
 			sp := &utxo.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex}
 			spends = append(spends, sp)
-			if !it.ident {
+			// Only an input netted against a parent in the list has no coin or journal row. That
+			// parent is mined in the same block, so its record is still there; an outside parent's
+			// record may have aged out while its coin and journal rows keep their positions.
+			if !it.ident && it.netted != nil && it.netted[vin] {
 				minedSpends = append(minedSpends, sp)
 			}
 		}
