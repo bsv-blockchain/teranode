@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // The floor calculator's loader: it computes each lane's floor at an anchor block from the map
@@ -21,7 +22,8 @@ import (
 // folds lane 7's into that floor. It then folds the lane 7 rows of blocks at or below 9,856 on the
 // chain whose range ends above that floor, which a floor this calculator wrote never has. A lane
 // with no valid floor, met in a block's rows, is folded from position 1 over every row of the
-// lane on the anchor's chain, and the walk goes on to genesis.
+// lane on the anchor's chain, and the walk goes on to genesis. A row ending above a floor whose
+// block is below the walk sends the walk down to that block's height.
 //
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
 // a block's rows before it sets the flag, so an unfinished block may still get rows, which a floor
@@ -33,6 +35,7 @@ import (
 type FloorSource interface {
 	GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
+	GetBlockByID(ctx context.Context, id uint64) (*model.Block, error)
 	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
@@ -52,11 +55,26 @@ type ComputedFloor struct {
 }
 
 // floorWalkBatch is how many headers one step of the floor walk reads, and floorReadConcurrency
-// how many blocks' rows it reads at once.
+// how many blocks' rows it reads at once. floorReadBudget caps the sum of those reads' estimates
+// (rowBytesEstimate); a block whose estimate reaches the budget is read alone.
 const (
 	floorWalkBatch       = 1_000
 	floorReadConcurrency = 8
+	floorReadBudget      = 256 << 20
 )
+
+// rowBytesEstimate estimates what one block's rows take in memory as read and parsed, from its
+// transaction count: a block takes one position per transaction, and 64 bytes covers a parsed
+// Roaring container of its own for each, the widest scatter, plus 1 MiB for the rest.
+func rowBytesEstimate(txCount uint64) int64 {
+	const perPosition, allowance = 64, 1 << 20
+
+	if txCount >= uint64(floorReadBudget-allowance)/perPosition {
+		return floorReadBudget
+	}
+
+	return int64(txCount)*perPosition + allowance //nolint:gosec // bounded above
+}
 
 // FloorAnchor returns the anchor for floors computed at tip: its ancestor settleDepth blocks
 // below it, the coinbase maturity (lane.DefaultSettleDepth, 100). It returns false when the
@@ -76,8 +94,14 @@ func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settl
 	}
 
 	last := len(headers) - 1
-	if last != int(settleDepth) || metas[last].Height != metas[0].Height-settleDepth {
+	if last != int(settleDepth) || metas[last].Height != metas[0].Height-settleDepth || *headers[0].Hash() != tip {
 		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+	}
+
+	for i := 1; i <= last; i++ {
+		if headers[i-1].HashPrevBlock == nil || *headers[i].Hash() != *headers[i-1].HashPrevBlock {
+			return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+		}
 	}
 
 	return *headers[last].Hash(), true, nil
@@ -101,7 +125,7 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) 
 		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
 	}
 
-	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
 
 	if err = c.choosePrev(ctx); err != nil {
 		return nil, err
@@ -138,9 +162,11 @@ type floorCalc struct {
 	// from and next are where the walk goes on: the hash and height of the next block to read.
 	from chainhash.Hash
 	next int64
-	// toGenesis is set once the walk must reach genesis: a lane with no valid floor has rows, or
-	// a row ending above a floor names a block below the walk.
+	// toGenesis is set once the walk must reach genesis: a lane with no valid floor has rows.
 	toGenesis bool
+	// below is the height the walk must also stop above: one below the lowest block a row ending
+	// above a floor names, when that block is below the walk.
+	below int64
 
 	mu       sync.Mutex
 	builders map[uint8]*lane.FloorBuilder
@@ -212,7 +238,7 @@ func (c *floorCalc) stopHeight() int64 {
 		return -1
 	}
 
-	lowest := int64(c.anchorHeight)
+	lowest := c.below
 	for _, f := range c.prev {
 		lowest = min(lowest, int64(f.AnchorHeight)-1)
 	}
@@ -238,13 +264,15 @@ func (c *floorCalc) walk(ctx context.Context) error {
 		g, gCtx := errgroup.WithContext(ctx)
 		g.SetLimit(floorReadConcurrency)
 
+		budget := semaphore.NewWeighted(floorReadBudget)
+
 		for i, h := range headers {
 			m := metas[i]
 
-			if int64(m.Height) != next || (m.Height > 0 && h.HashPrevBlock == nil) {
+			if *h.Hash() != from || int64(m.Height) != next || (m.Height > 0 && h.HashPrevBlock == nil) {
 				_ = g.Wait()
 
-				return errors.NewProcessingError("block %s at height %d breaks the walk at height %d", h.Hash().String(), m.Height, next)
+				return errors.NewProcessingError("block %s at height %d breaks the walk at %s, height %d", h.Hash().String(), m.Height, from.String(), next)
 			}
 
 			if !m.MinedSet {
@@ -255,7 +283,20 @@ func (c *floorCalc) walk(ctx context.Context) error {
 
 			c.walked[m.ID] = m.Height
 
-			g.Go(func() error { return c.foldBlock(gCtx, m) })
+			weight := rowBytesEstimate(m.TxCount)
+			if err = budget.Acquire(gCtx, weight); err != nil {
+				if waitErr := g.Wait(); waitErr != nil {
+					return waitErr
+				}
+
+				return err
+			}
+
+			g.Go(func() error {
+				defer budget.Release(weight)
+
+				return c.foldBlock(gCtx, m)
+			})
 
 			next--
 
@@ -316,10 +357,12 @@ func (c *floorCalc) foldBlock(ctx context.Context, m *model.BlockHeaderMeta) err
 
 // foldOlder folds, for each lane with a valid floor, the rows of blocks at or below its anchor on
 // the anchor's chain whose range ends above that floor. A floor this calculator wrote has none. A
-// row of a block below the walk sends the walk on to genesis, so only the walk decides which rows
-// are on the chain.
+// row whose block is below the walk sends the walk on down to that block, and one whose block is
+// in the walked heights but was not walked is a fork's, so only the walk decides which rows are on
+// the chain.
 func (c *floorCalc) foldOlder(ctx context.Context) error {
 	older := map[uint8][]lane.BlockMapRow{}
+	heights := map[uint32]uint32{}
 
 	for l, f := range c.prev {
 		rows, err := c.src.LaneMapRowsEndingAbove(ctx, l, f.Position-1, f.AnchorHeight)
@@ -328,11 +371,22 @@ func (c *floorCalc) foldOlder(ctx context.Context) error {
 		}
 
 		for _, r := range rows {
-			if _, ok := c.walked[r.BlockID]; !ok {
-				c.mu.Lock()
-				c.toGenesis = true
-				c.mu.Unlock()
+			if _, walked := c.walked[r.BlockID]; walked || c.next < 0 {
+				continue
 			}
+
+			h, known := heights[r.BlockID]
+			if !known {
+				blk, err := c.src.GetBlockByID(ctx, uint64(r.BlockID))
+				if err != nil {
+					return errors.NewServiceError("reading block %d, whose lane %d row ends above floor %d", r.BlockID, l, f.Position, err)
+				}
+
+				h = blk.Height
+				heights[r.BlockID] = h
+			}
+
+			c.below = min(c.below, int64(h)-1)
 		}
 
 		older[l] = rows
