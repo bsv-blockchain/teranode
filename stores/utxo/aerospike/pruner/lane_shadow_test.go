@@ -1472,7 +1472,16 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 		fail  int // the read that fails, 1 or 2; 0 for none
 		want  map[string]float64
 		calls int
+		// first runs during the first read, as a read outliving its bound or a spent budget would.
+		first func(svc *Service)
 	}{
+		{name: "the first read leaves a read stale", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
+			first: func(svc *Service) { svc.lanePageReadsStale.Add(1) }},
+		{name: "the first read spends the budget", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
+			first: func(svc *Service) {
+				spent := time.Now().Add(-time.Second)
+				svc.laneJudgeDeadline.Store(&spent)
+			}},
 		{name: "both reads answer", calls: 2, want: map[string]float64{
 			lanereader.SlotCheckMismatch: 1, lanereader.SlotCheckNoRecord: 1, lanereader.SlotCheckNoPosition: 1, lanereader.SlotCheckUnread: 1}},
 		{name: "the entry read fails", fail: 1, calls: 2, want: map[string]float64{
@@ -1487,6 +1496,10 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 				calls++
 				if calls == tc.fail {
 					return aerospike.ErrTimeout
+				}
+
+				if calls == 1 && tc.first != nil {
+					tc.first(svc)
 				}
 
 				for _, r := range records {

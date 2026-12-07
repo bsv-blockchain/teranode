@@ -551,9 +551,18 @@ type adoptingStore struct {
 	rewriteErr     error
 	recordPosition uint64
 	reads          int
+	// calls are the store calls in order: create, rewrite, read.
+	calls []string
+}
+
+func (a *adoptingStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...CreateOption) (*meta.Data, error) {
+	a.calls = append(a.calls, "create")
+
+	return a.fakeSequentialStore.Create(ctx, tx, blockHeight, opts...)
 }
 
 func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []SlotLaneRewrite, to uint64) error {
+	a.calls = append(a.calls, "rewrite")
 	a.rewrites = append(a.rewrites, rewrites)
 	a.rewrittenTo = append(a.rewrittenTo, to)
 
@@ -561,6 +570,7 @@ func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []S
 }
 
 func (a *adoptingStore) ReadLanePosition(context.Context, *chainhash.Hash) (uint64, error) {
+	a.calls = append(a.calls, "read")
 	a.reads++
 	return a.recordPosition, nil
 }
@@ -612,6 +622,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, other, a.createOptions.LanePosition, "the create carries the first input's slot position")
 		require.Equal(t, []uint64{other}, a.rewrittenTo)
 		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: proposed}}, a.rewrites[0])
+		require.Equal(t, []string{"create", "rewrite"}, a.calls, "the rewrite never holds the create")
 		require.Zero(t, a.reads, "the create wrote the record, so nothing is read")
 		require.Equal(t, burned+1, burnCount("adopttest", LaneBurnAdopted, CallerUnknown), "the proposal burns as adopted")
 	})
@@ -692,13 +703,20 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
 		require.ErrorIs(t, err, errors.ErrTxExists)
-		require.Equal(t, 1, a.reads)
-		require.Equal(t, []uint64{other, record}, a.rewrittenTo)
-		require.Len(t, a.rewrites[1], 2, "every slot follows the record")
+		require.Equal(t, []string{"create", "read", "rewrite"}, a.calls)
+		require.Equal(t, []uint64{record}, a.rewrittenTo)
+		require.Equal(t, []SlotLaneRewrite{{Spend: a.spends[0], From: other}, {Spend: a.spends[1], From: proposed}}, a.rewrites[0],
+			"every slot follows the record, from what it holds")
+	})
 
-		for _, r := range a.rewrites[1] {
-			require.Equal(t, other, r.From)
-		}
+	t.Run("a create whose outcome is unknown moves nothing", func(t *testing.T) {
+		a := newStore(t, held(other), fresh())
+		a.createErr = context.DeadlineExceeded
+
+		_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Len(t, spends, 2, "the create may still commit")
+		require.Equal(t, []string{"create"}, a.calls, "a retry repeats the spends and moves the slots then")
 	})
 
 	t.Run("an existing record that agrees is not rewritten", func(t *testing.T) {

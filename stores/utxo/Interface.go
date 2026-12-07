@@ -339,14 +339,14 @@ type CreateOptions struct {
 	SkipExtendedInputs bool
 
 	// SpendAndCreate-specific options.
-	CreateOnly  bool        // skip the spend phase
-	SpendOnly   bool        // skip the create phase
+	CreateOnly bool // skip the spend phase
+	SpendOnly  bool // skip the create phase
 	// ProposedLanePosition marks LanePosition as a proposal the caller took, as a below-checkpoint
 	// list takes its positions in bulk: like a position the store takes itself, it gives way to
 	// the first input's slot position when another validator of the same transaction spent first
 	// (AdoptedLanePosition). Without it a named position is pinned.
 	ProposedLanePosition bool
-	IgnoreFlags IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.

@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -1986,4 +1987,112 @@ func TestTwoConcurrentValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		require.Equal(t, [2]uint64{md.LanePosition, md.LanePosition}, [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]},
 			"round %d: every slot names the record's position", round)
 	}
+}
+
+// gatedStore pauses a validator at a stage boundary: before its create or before its slot rewrite.
+type gatedStore struct {
+	*teranodeaerospike.Store
+	beforeCreate, beforeRewrite func()
+}
+
+func (g *gatedStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
+	if g.beforeCreate != nil {
+		g.beforeCreate()
+	}
+
+	return g.Store.Create(ctx, tx, blockHeight, opts...)
+}
+
+func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite, to uint64) error {
+	if g.beforeRewrite != nil {
+		g.beforeRewrite()
+	}
+
+	return g.Store.RewriteSlotLanePositions(ctx, rewrites, to)
+}
+
+// gate returns a pause that signals reached and waits for release, once.
+func gate() (pause func(), reached, release chan struct{}) {
+	reached, release = make(chan struct{}), make(chan struct{})
+	once := sync.Once{}
+
+	return func() {
+		once.Do(func() {
+			close(reached)
+			<-release
+		})
+	}, reached, release
+}
+
+// Two validators held at the boundaries between their spends, creates and rewrites still converge:
+// one paused before its create while the other creates, and one paused before its rewrite while a
+// third validation repairs the same slot.
+func TestTwoValidatorsConvergeAtEveryStageBoundary(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	podA, podB, podC := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
+
+	slots := func(t *testing.T, p1, p2 *bt.Tx) [2]uint64 {
+		t.Helper()
+
+		v1, _ := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+		v2, _ := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+
+		return [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]}
+	}
+
+	run := func(s utxo.SequentialStore, child *bt.Tx, position uint64) chan error {
+		done := make(chan error, 1)
+
+		go func() {
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, s, child, 101, utxo.WithProposedLanePosition(position))
+			done <- err
+		}()
+
+		return done
+	}
+
+	t.Run("one waits before its create while the other creates", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 300, batch)
+
+		pause, reached, release := gate()
+		a := run(&gatedStore{Store: store, beforeCreate: pause}, child, podA)
+		<-reached
+
+		require.NoError(t, <-run(store, child, podB), "the other adopts A's slots and creates")
+
+		close(release)
+		require.ErrorIs(t, <-a, errors.ErrTxExists)
+
+		md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.Equal(t, podA, md.LanePosition)
+		require.Equal(t, [2]uint64{podA, podA}, slots(t, p1, p2))
+	})
+
+	t.Run("one waits before its rewrite while a third validation repairs", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 302, batch)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, child, 101, podB, 1)
+		require.NoError(t, err)
+
+		pause, reached, release := gate()
+		a := run(&gatedStore{Store: store, beforeRewrite: pause}, child, podA)
+		<-reached
+
+		require.ErrorIs(t, <-run(store, child, podC), errors.ErrTxExists, "the third finds A's record and moves P2's slot to it")
+		require.Equal(t, [2]uint64{podA, podA}, slots(t, p1, p2))
+
+		close(release)
+		require.NoError(t, <-a, "A's late rewrite writes the same bytes")
+		require.Equal(t, [2]uint64{podA, podA}, slots(t, p1, p2))
+	})
 }
