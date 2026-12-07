@@ -168,6 +168,7 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	acquisitions := store.pool.Stat().AcquireCount()
 	for range 8 {
 		workers.Go(func() {
 			_, err := store.Redeem(ctx, "pending", "request", func() (paidStatusResponse, error) {
@@ -176,6 +177,9 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 			errs <- err
 		})
 	}
+	require.Eventually(t, func() bool {
+		return store.pool.Stat().AcquireCount() >= acquisitions+8
+	}, 2*time.Second, 20*time.Millisecond, "duplicates must release their pooled connection")
 	other, stopOther := context.WithTimeout(ctx, 2*time.Second)
 	defer stopOther()
 	_, err = store.Redeem(other, "independent", "another request", work)
