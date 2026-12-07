@@ -236,8 +236,8 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 	require.Equal(t, 2, client.runCalls, "IDLE refusal must stop further retries")
 }
 
-// One row per rule for whether a catchup run asks for RUN: a failed run's last header ten or eleven
-// blocks from the tip, a failed run at the tip, a successful run, and a failed run with an unreadable tip.
+// One row per rule for whether a catchup run asks for RUN; each row's name states its case. The tip
+// is genesis, so a row's header count is how far its last header is above the tip.
 func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	failed := errors.NewProcessingError("peer data unavailable")
 
@@ -251,7 +251,7 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	}{
 		{"failed eleven blocks behind stays catching", failed, 11, nil, blockchain.FSMStateCATCHINGBLOCKS, 0},
 		{"failed ten blocks behind runs", failed, 10, nil, blockchain.FSMStateRUNNING, 1},
-		{"failed at the tip runs", failed, 1, nil, blockchain.FSMStateRUNNING, 1},
+		{"failed one block from the tip runs", failed, 1, nil, blockchain.FSMStateRUNNING, 1},
 		{"succeeded far behind runs", nil, 100, nil, blockchain.FSMStateRUNNING, 1},
 		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), blockchain.FSMStateRUNNING, 1},
 	} {
