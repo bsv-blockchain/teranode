@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -86,13 +87,6 @@ type ownLaneServer struct {
 func startOwnLaneServer(t *testing.T, storeURL string, shadow bool) *ownLaneServer {
 	t.Helper()
 
-	return startOwnLaneServerOn(t, storeURL, shadow, nil)
-}
-
-// startOwnLaneServerOn is startOwnLaneServer with its subtree store wrapped by wrap, when given.
-func startOwnLaneServerOn(t *testing.T, storeURL string, shadow bool, wrap func(*memory.Memory) blob.Store) *ownLaneServer {
-	t.Helper()
-
 	initPrometheusMetrics()
 
 	common := testutil.NewCommonTestSetup(t)
@@ -123,12 +117,7 @@ func startOwnLaneServerOn(t *testing.T, storeURL string, shadow bool, wrap func(
 	utxoStore := testutil.NewSQLiteMemoryUTXOStore(ctx, common.Logger, common.Settings, t)
 	_ = utxoStore.SetBlockHeight(123)
 
-	var serverStore blob.Store = subtreeStore
-	if wrap != nil {
-		serverStore = wrap(subtreeStore)
-	}
-
-	server := New(common.Logger, common.Settings, nil, utxoStore, serverStore, spy)
+	server := New(common.Logger, common.Settings, nil, utxoStore, subtreeStore, spy)
 	server.SetSkipWaitForPendingBlocks(true)
 	require.NoError(t, server.Init(ctx))
 	require.NoError(t, realBlockchainClient.Run(ctx, "blockassembly-lane-test"))
@@ -332,14 +321,10 @@ func TestOwnBlockLaneRows(t *testing.T) {
 
 	for name, storeURL := range stores {
 		t.Run(name, func(t *testing.T) {
-			t.Run("shadow: the block's rows equal its members per lane", func(t *testing.T) {
+			t.Run("shadow: the block goes without rows, and its files make its members' rows", func(t *testing.T) {
 				own := map[string]string{"block": lane.BlockOwn}
-				fewer := map[string]string{"block": lane.BlockOwn, "direction": lane.MismatchFewer}
 				unpositioned := map[string]string{"service": laneBitmapsService}
 
-				builds := ownLaneMetric(t, "teranode_lane_gate_seconds", map[string]string{"block": lane.BlockOwn, "stage": lane.GateStageBuild})
-				inserts := ownLaneMetric(t, "teranode_lane_gate_seconds", map[string]string{"block": lane.BlockOwn, "stage": lane.GateStageInsert})
-				mismatches := ownLaneMetric(t, "teranode_lane_row_count_mismatches_total", fewer)
 				withoutPosition := ownLaneMetric(t, "teranode_lane_txs_without_position_total", unpositioned)
 				missing := ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", own)
 
@@ -347,31 +332,34 @@ func TestOwnBlockLaneRows(t *testing.T) {
 
 				require.Equal(t, uint64(len(ownLaneTxs)+1), mined.block.TransactionCount, "the tx without a position is mined")
 
-				opts := mined.addBlockOpts.lastOpts()
-				require.True(t, opts.LaneMapRowsOwnBlock, "the rows go as our own block's")
-				require.NotEmpty(t, opts.LaneMapRows)
+				require.Empty(t, mined.rows, "block validation's mined step writes the rows, not the block's store")
 
-				want := wantOwnLaneRows(t)
-				require.Len(t, mined.rows, len(want))
+				bitmaps := make([]lane.LaneBitmaps, len(mined.block.Subtrees))
 
-				for i := range want {
-					same, err := lane.SameRow(want[i], mined.rows[i])
-					require.NoError(t, err)
-					require.True(t, same, "row %d: want %+v, stored %+v", i, want[i], mined.rows[i])
-				}
-
-				for _, subtreeHash := range mined.block.Subtrees {
+				for i, subtreeHash := range mined.block.Subtrees {
 					data, err := mined.subtreeStore.Get(mined.ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps)
 					require.NoError(t, err, "subtree %s is stored with its lane bitmaps", subtreeHash)
 
-					bitmaps, err := lane.DecodeSubtreeBitmaps(data)
+					decoded, err := lane.DecodeSubtreeBitmaps(data)
 					require.NoError(t, err)
-					require.Equal(t, *subtreeHash, bitmaps.SubtreeHash)
+					require.Equal(t, *subtreeHash, decoded.SubtreeHash)
+
+					bitmaps[i] = decoded.Lanes
 				}
 
-				require.Equal(t, builds+1, ownLaneMetric(t, "teranode_lane_gate_seconds", map[string]string{"block": lane.BlockOwn, "stage": lane.GateStageBuild}))
-				require.Equal(t, inserts+1, ownLaneMetric(t, "teranode_lane_gate_seconds", map[string]string{"block": lane.BlockOwn, "stage": lane.GateStageInsert}), "the store times the insert under the own label")
-				require.Equal(t, mismatches+1, ownLaneMetric(t, "teranode_lane_row_count_mismatches_total", fewer), "six members for seven txs besides the coinbase")
+				rows, err := lane.BuildBlockRows(bitmaps)
+				require.NoError(t, err)
+
+				want := wantOwnLaneRows(t)
+				require.Len(t, rows.Rows, len(want))
+
+				for i := range want {
+					same, err := lane.SameRow(want[i], rows.Rows[i])
+					require.NoError(t, err)
+					require.True(t, same, "row %d: want %+v, built %+v", i, want[i], rows.Rows[i])
+				}
+
+				require.Equal(t, uint64(len(ownLaneTxs)-1), rows.Members, "six members for seven txs besides the coinbase")
 				require.Equal(t, withoutPosition+1, ownLaneMetric(t, "teranode_lane_txs_without_position_total", unpositioned))
 				require.Equal(t, missing, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", own))
 			})
@@ -389,9 +377,6 @@ func TestOwnBlockLaneRows(t *testing.T) {
 
 				require.Equal(t, uint64(len(ownLaneTxs)+1), mined.block.TransactionCount)
 
-				opts := mined.addBlockOpts.lastOpts()
-				require.Nil(t, opts.LaneMapRows)
-				require.False(t, opts.LaneMapRowsOwnBlock)
 				require.Empty(t, mined.rows)
 
 				for _, subtreeHash := range mined.block.Subtrees {
@@ -765,41 +750,188 @@ func (o *ownLaneBitmaps) len() int {
 	return len(o.bySubtree)
 }
 
-// failingBitmapsWriteStore refuses every write of a lane bitmaps file.
+// failingBitmapsWriteStore refuses every write of a lane bitmaps file, or of the file types in
+// refuse when set, after running onRefuse if set.
 type failingBitmapsWriteStore struct {
 	blob.Store
+
+	onRefuse func()
+	refuse   []fileformat.FileType
 }
 
 func (s failingBitmapsWriteStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...blobOptions.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	refused := fileType == fileformat.FileTypeSubtreeLaneBitmaps
+	if s.refuse != nil {
+		refused = slices.Contains(s.refuse, fileType)
+	}
+
+	if refused {
+		if s.onRefuse != nil {
+			s.onRefuse()
+		}
+
 		return errors.NewStorageError("write refused")
 	}
 
 	return s.Store.Set(ctx, key, fileType, value, opts...)
 }
 
-// TestStoreSubtreeDataCountsAFailedLaneBitmapsWrite: a lane bitmaps file block assembly cannot write
-// is counted as write_failed under block="own"; the subtree is still stored, and its bitmaps are
-// still kept for a block this node mines.
-func TestStoreSubtreeDataCountsAFailedLaneBitmapsWrite(t *testing.T) {
-	server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
-	server.subtreeStore = failingBitmapsWriteStore{Store: memoryStore}
+// TestAFailedLaneBitmapsWriteLeavesTheSubtreeToTheRetryProcessor: a subtree whose lane bitmaps file
+// the store refuses is not stored but queued, as a failed subtree file write is, and counted as
+// write_failed. The retry writes the bitmaps file, then the subtree file, once the store takes them.
+func TestAFailedLaneBitmapsWriteLeavesTheSubtreeToTheRetryProcessor(t *testing.T) {
+	var (
+		server      *BlockAssembly
+		memoryStore *memory.Memory
+		st          *subtreepkg.Subtree
+		txMap       subtreeprocessor.TxInpointsMap
+	)
+
+	// the kept bitmaps age out of memory while the write is in the store
+	server, memoryStore, st, txMap = laneStorageFailureServer(t, "write-fails", func(m *memory.Memory) blob.Store {
+		return failingBitmapsWriteStore{Store: m, onRefuse: func() {
+			server.ownLaneBitmaps.mu.Lock()
+			delete(server.ownLaneBitmaps.bySubtree, *st.RootHash())
+			server.ownLaneBitmaps.mu.Unlock()
+		}}
+	})
 
 	labels := map[string]string{"block": lane.BlockOwn, "reason": lane.MissingBitmapsWriteFailed}
 	before := ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", labels)
 
-	st, txMap := laneSealSubtree(t, "write-fails")
-	keepSealed(server, st, txMap)
+	retries := make(chan *subtreeRetrySend, 10)
 
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend, 10))
+	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, retries)
 	require.NoError(t, err)
-	require.True(t, <-subtreeDone, "the subtree is still stored")
+	require.False(t, <-subtreeDone, "the subtree is not stored without its lane bitmaps file")
 	<-allDone
 
+	exists, err := memoryStore.Exists(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.False(t, exists)
 	require.Equal(t, before+1, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", labels))
 
-	_, missing := server.ownLaneBitmaps.get([]*chainhash.Hash{st.RootHash()})
-	require.Zero(t, missing, "its bitmaps are still kept")
+	var retry *subtreeRetrySend
+	select {
+	case retry = <-retries:
+	default:
+		t.Fatal("the subtree was not queued for a retry")
+	}
+
+	// the store refuses the file again: still no subtree, and the retry is queued again
+	server.processSubtreeRetry(t.Context(), retry, retries)
+
+	exists, err = memoryStore.Exists(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	select {
+	case retry = <-retries:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the failed retry was not queued again")
+	}
+
+	require.True(t, retry.hasLaneBitmaps, "the retry carries the subtree's bitmaps, read before the write")
+
+	// the store takes it: the bitmaps file is written before the subtree file, with its delete-at
+	order := &setOrderStore{Store: memoryStore}
+	server.subtreeStore = order
+	server.processSubtreeRetry(t.Context(), retry, retries)
+
+	bitmapsAt, subtreeAt := order.index(fileformat.FileTypeSubtreeLaneBitmaps), order.index(fileformat.FileTypeSubtree)
+	require.GreaterOrEqual(t, bitmapsAt, 0, "the lane bitmaps file is written")
+	require.Less(t, bitmapsAt, subtreeAt, "before the subtree file")
+	require.Equal(t, order.dah(fileformat.FileTypeSubtree), order.dah(fileformat.FileTypeSubtreeLaneBitmaps))
+
+	data, err := memoryStore.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
+	require.NoError(t, err)
+
+	decoded, err := lane.DecodeSubtreeBitmaps(data)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{20, 21, 22}, decoded.Lanes[4].ToArray(), "the file holds the carried bitmaps")
+}
+
+// laneStorageFailureServer is a shadow server that writes subtree meta files, whose subtree store
+// is the one store wraps around its memory store, with a sealed subtree whose bitmaps are kept.
+func laneStorageFailureServer(t *testing.T, name string, store func(*memory.Memory) blob.Store) (*BlockAssembly, *memory.Memory, *subtreepkg.Subtree, subtreeprocessor.TxInpointsMap) {
+	t.Helper()
+
+	server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		s.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
+	})
+	server.subtreeStore = store(memoryStore)
+
+	st, txMap := laneSealSubtree(t, name)
+	keepSealed(server, st, txMap)
+
+	return server, memoryStore, st, txMap
+}
+
+// TestAFailedLaneBitmapsWriteStopsQueuingItsRetryAtShutdown: a subtree whose lane bitmaps write
+// fails while nothing reads the retry queue stops waiting to queue its retry once the service
+// stops, so its storage finishes when its meta write did not fail too.
+func TestAFailedLaneBitmapsWriteStopsQueuingItsRetryAtShutdown(t *testing.T) {
+	server, _, st, txMap := laneStorageFailureServer(t, "full-queue", func(m *memory.Memory) blob.Store { return failingBitmapsWriteStore{Store: m} })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	result := make(chan subtreeprocessor.StoreResult, 1)
+
+	subtreeDone, allDone, err := server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap, Result: result}, make(chan *subtreeRetrySend))
+	require.NoError(t, err)
+
+	time.AfterFunc(100*time.Millisecond, cancel)
+
+	select {
+	case stored := <-subtreeDone:
+		require.False(t, stored)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the subtree's storage blocked on the full retry queue")
+	}
+
+	select {
+	case <-allDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the subtree's storage never finished")
+	}
+
+	require.True(t, awaitResult(t, result).Cancelled, "a retry the shutdown kept from being queued settles cancelled")
+}
+
+// TestEveryRetryOfASubtreeCarriesItsLaneBitmaps: a retry that writes the subtree file carries the
+// subtree's kept lane bitmaps, as one for a failed lane bitmaps write does; a meta-only retry writes
+// no subtree file, so it carries none.
+func TestEveryRetryOfASubtreeCarriesItsLaneBitmaps(t *testing.T) {
+	for _, refused := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree} {
+		t.Run(string(refused), func(t *testing.T) {
+			server, _, st, txMap := laneStorageFailureServer(t, "carry-"+string(refused), func(m *memory.Memory) blob.Store {
+				return failingBitmapsWriteStore{Store: m, refuse: []fileformat.FileType{refused}}
+			})
+
+			retries := make(chan *subtreeRetrySend, 10)
+
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, retries)
+			require.NoError(t, err)
+			<-subtreeDone
+			<-allDone
+
+			require.NotEmpty(t, retries, "the failed write is queued")
+
+			for len(retries) > 0 {
+				retry := <-retries
+				if len(retry.subtreeBytes) == 0 {
+					require.Equal(t, fileformat.FileTypeSubtreeMeta, refused, "only a meta retry writes no subtree file")
+
+					continue
+				}
+
+				require.True(t, retry.hasLaneBitmaps)
+				require.Equal(t, []uint64{20, 21, 22}, retry.laneBitmaps[4].ToArray())
+			}
+		})
+	}
 }
 
 // TestCandidateKeepsItsSubtreesLaneBitmaps: a subtree a mining candidate still lists keeps its
@@ -921,12 +1053,12 @@ func (s missingFileDAHStore) SetDAH(ctx context.Context, key []byte, fileType fi
 	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }
 
-// TestRepairingALaneBitmapsFileCountsNoMemberTwice: a subtree whose lane bitmaps file failed to
-// write, stored again, gets the file written from its kept bitmaps; its member without a position
-// was counted when the bitmaps were kept and is not counted again.
+// TestRepairingALaneBitmapsFileCountsNoMemberTwice: a subtree stored without its lane bitmaps file,
+// stored again, gets the file written from its kept bitmaps; its member without a position was
+// counted when the bitmaps were kept and is not counted again.
 func TestRepairingALaneBitmapsFileCountsNoMemberTwice(t *testing.T) {
 	server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
-	server.subtreeStore = failingBitmapsWriteStore{Store: memoryStore}
+	server.subtreeStore = missingFileDAHStore{Store: memoryStore}
 
 	st, txMap := laneSealSubtree(t, "repair-file")
 	txMap.Set(st.Nodes[2].Hash, singleParentInpointsPtr(chainhash.HashH([]byte("repair-parent")), 0)) // without a position
@@ -934,20 +1066,16 @@ func TestRepairingALaneBitmapsFileCountsNoMemberTwice(t *testing.T) {
 	unpositioned := map[string]string{"service": laneBitmapsService}
 	before := ownLaneMetric(t, "teranode_lane_txs_without_position_total", unpositioned)
 
-	request := subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}
+	// the subtree file is already stored, without its lane bitmaps file
+	subtreeBytes, err := st.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, memoryStore.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 
 	keepSealed(server, st, txMap)
-
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), request, make(chan *subtreeRetrySend, 10))
-	require.NoError(t, err)
-	require.True(t, <-subtreeDone)
-	<-allDone
-
 	require.Equal(t, before+1, ownLaneMetric(t, "teranode_lane_txs_without_position_total", unpositioned))
 
-	// stored again, with a store that takes the file
-	server.subtreeStore = missingFileDAHStore{Store: memoryStore}
-	server.keepExistingSubtreeLaneBitmaps(t.Context(), *st.RootHash(), 1, 10)
+	_, _, err = server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend, 10))
+	require.ErrorIs(t, err, errors.ErrBlobAlreadyExists, "it is stored again")
 
 	stored, err := memoryStore.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
 	require.NoError(t, err, "the file is written")
@@ -1050,7 +1178,7 @@ func TestAnOlderRefreshDoesNotShortenTheLaneBitmapsFile(t *testing.T) {
 	root := *st.RootHash()
 
 	keepSealed(server, st, txMap)
-	server.writeKeptLaneBitmapsFile(t.Context(), root, 1, 300)
+	require.NoError(t, server.writeKeptLaneBitmapsFile(t.Context(), root, 1, 300))
 
 	server.keepExistingSubtreeLaneBitmaps(t.Context(), root, 2, 302) // a newer refresh
 	server.keepExistingSubtreeLaneBitmaps(t.Context(), root, 1, 301) // an older one, finishing last
@@ -1122,7 +1250,7 @@ func TestALaneBitmapsFileWriteAndRefreshDoNotOverlap(t *testing.T) {
 
 	go func() {
 		defer wg.Done()
-		server.writeLaneBitmapsFile(t.Context(), lane.SubtreeBitmaps{SubtreeHash: root, Lanes: lane.LaneBitmaps{4: bitmapOfPositions(1)}}, 300)
+		require.NoError(t, server.writeLaneBitmapsFile(t.Context(), lane.SubtreeBitmaps{SubtreeHash: root, Lanes: lane.LaneBitmaps{4: bitmapOfPositions(1)}}, 300))
 	}()
 
 	<-store.entered
@@ -1160,122 +1288,37 @@ func TestTheRecordedFileDAHIsKeptAndNeverLowered(t *testing.T) {
 	require.True(t, kept.fileDAHLater(root, 250), "a lower height does not replace it")
 }
 
-// TestOwnLaneRowsDoNotWait: storing a block reads its subtrees' kept bitmaps and waits for none; a
-// subtree with none kept is counted absent at once and the block is stored without rows.
-func TestOwnLaneRowsDoNotWait(t *testing.T) {
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
-
-	kept := chainhash.HashH([]byte("lane-no-wait-kept"))
-	server.ownLaneBitmaps.put(kept, lane.LaneBitmaps{3: bitmapOfPositions(9)}, 123)
-
-	rows := server.ownLaneRows(t.Context(), &model.Block{Header: laneTestHeader(), Subtrees: []*chainhash.Hash{&kept}, TransactionCount: 2})
-	require.Len(t, rows, 1)
-	require.Equal(t, uint8(3), rows[0].Lane)
-
-	absent := map[string]string{"block": lane.BlockOwn, "reason": lane.MissingBitmapsAbsent}
-	before := ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", absent)
-
-	unkept := chainhash.HashH([]byte("lane-no-wait-unkept"))
-
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-
-	require.Nil(t, server.ownLaneRows(ctx, &model.Block{Header: laneTestHeader(), Subtrees: []*chainhash.Hash{&kept, &unkept}, TransactionCount: 3}))
-	require.NoError(t, ctx.Err(), "it returned without waiting")
-	require.Equal(t, before+1, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", absent))
-}
-
-// TestStoreSubtreeDataWithoutKeptBitmapsWritesNoFile: a subtree with no lane bitmaps kept is stored
-// without a lane bitmaps file, counted as write_failed; the storage worker does not build bitmaps
-// from the pool.
+// TestStoreSubtreeDataWithoutKeptBitmapsWritesNoFile: a subtree with no lane bitmaps kept, or with
+// kept bitmaps that cannot be encoded, is stored without a lane bitmaps file, counted as
+// write_failed; the storage worker does not build bitmaps from the pool.
 func TestStoreSubtreeDataWithoutKeptBitmapsWritesNoFile(t *testing.T) {
-	server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+	for _, tc := range []struct {
+		name string
+		keep func(server *BlockAssembly, st *subtreepkg.Subtree)
+	}{
+		{"none kept", func(*BlockAssembly, *subtreepkg.Subtree) {}},
+		{"cannot be encoded", func(server *BlockAssembly, st *subtreepkg.Subtree) {
+			server.ownLaneBitmaps.put(*st.RootHash(), lane.LaneBitmaps{4: roaring64.New()}, 1) // an empty lane bitmap
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, memoryStore := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
 
-	writeFailed := map[string]string{"block": lane.BlockOwn, "reason": lane.MissingBitmapsWriteFailed}
-	before := ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", writeFailed)
+			writeFailed := map[string]string{"block": lane.BlockOwn, "reason": lane.MissingBitmapsWriteFailed}
+			before := ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", writeFailed)
 
-	st, txMap := laneSealSubtree(t, "not-kept")
+			st, txMap := laneSealSubtree(t, "not-kept-"+tc.name)
+			tc.keep(server, st)
 
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend, 10))
-	require.NoError(t, err)
-	require.True(t, <-subtreeDone, "the subtree is stored")
-	<-allDone
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend, 10))
+			require.NoError(t, err)
+			require.True(t, <-subtreeDone, "the subtree is stored")
+			<-allDone
 
-	_, err = memoryStore.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
-	require.Error(t, err)
-	require.Zero(t, server.ownLaneBitmaps.len())
-	require.Equal(t, before+1, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", writeFailed))
-}
-
-// stuckStorageStore holds every subtree storage at its first store call until release is closed.
-type stuckStorageStore struct {
-	*memory.Memory
-	release chan struct{}
-}
-
-func (s *stuckStorageStore) Exists(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...blobOptions.FileOption) (bool, error) {
-	select {
-	case <-s.release:
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
-
-	return s.Memory.Exists(ctx, key, fileType, opts...)
-}
-
-// TestOwnBlockGetsItsRowsWhileSubtreeStorageIsStuck: a block mined from subtrees whose storage has
-// not even begun is stored with complete lane rows: the subtrees' bitmaps were kept when they were
-// sealed, not when they were stored.
-func TestOwnBlockGetsItsRowsWhileSubtreeStorageIsStuck(t *testing.T) {
-	release := make(chan struct{})
-
-	o := startOwnLaneServerOn(t, "sqlitememory:///", true, func(m *memory.Memory) blob.Store {
-		return &stuckStorageStore{Memory: m, release: release}
-	})
-
-	// runs before the server's cleanup, so its storage workers are not left holding the store
-	t.Cleanup(func() { close(release) })
-
-	_, err := o.server.AddTxBatchColumnar(o.ctx, ownLaneColumnarBatch(t))
-	require.NoError(t, err)
-
-	var candidate *model.MiningCandidate
-
-	require.Eventually(t, func() bool {
-		candidate, err = o.server.GetMiningCandidate(o.ctx, &blockassembly_api.GetMiningCandidateRequest{IncludeSubtrees: true})
-
-		return err == nil && candidate != nil && len(candidate.SubtreeHashes) == 2
-	}, 10*time.Second, 50*time.Millisecond, "the candidate lists the two complete subtrees")
-
-	for _, subtreeHash := range candidate.SubtreeHashes {
-		exists, existsErr := o.subtreeStore.Exists(o.ctx, subtreeHash, fileformat.FileTypeSubtree)
-		require.NoError(t, existsErr)
-		require.False(t, exists, "the subtree is not stored")
-	}
-
-	solution, err := mining.Mine(o.ctx, o.server.settings, candidate, nil)
-	require.NoError(t, err)
-
-	resp, err := o.server.SubmitMiningSolution(o.ctx, &blockassembly_api.SubmitMiningSolutionRequest{
-		Id:         candidate.Id,
-		Nonce:      solution.Nonce,
-		Time:       solution.Time,
-		Version:    solution.Version,
-		CoinbaseTx: solution.Coinbase,
-	})
-	require.NoError(t, err)
-	require.True(t, resp.Ok)
-
-	opts := o.spy.lastOpts()
-	require.True(t, opts.LaneMapRowsOwnBlock)
-
-	want := wantOwnLaneRows(t)
-	require.Len(t, opts.LaneMapRows, len(want), "the block goes with complete rows")
-
-	for i := range want {
-		same, sameErr := lane.SameRow(want[i], opts.LaneMapRows[i])
-		require.NoError(t, sameErr)
-		require.True(t, same, "row %d: want %+v, sent %+v", i, want[i], opts.LaneMapRows[i])
+			_, err = memoryStore.Get(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
+			require.Error(t, err)
+			require.Equal(t, before+1, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", writeFailed))
+		})
 	}
 }
 
@@ -1310,7 +1353,7 @@ func TestWritingOverAnExistingLaneBitmapsFileMovesItsDeleteAt(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, memoryStore.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps, old, blobOptions.WithDeleteAt(5)))
 
-	server.writeKeptLaneBitmapsFile(t.Context(), *st.RootHash(), 1, 300)
+	require.NoError(t, server.writeKeptLaneBitmapsFile(t.Context(), *st.RootHash(), 1, 300))
 
 	require.Equal(t, uint32(300), store.dah(fileformat.FileTypeSubtreeLaneBitmaps))
 }

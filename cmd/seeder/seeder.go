@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -57,6 +58,7 @@ import (
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/ordishs/gocore"
 	"golang.org/x/sync/errgroup"
 )
@@ -78,6 +80,12 @@ const (
 type utxoSetTip struct {
 	hash   chainhash.Hash
 	height uint32
+	// lanes is set at utxostore_laneMigration shadow: the positions the seed gave its records,
+	// whose rows the seeder writes once the header pass has stored the blocks.
+	lanes *seededLanes
+	// rowsOnly is set when a plain re-run finishes an imported seed's rows without importing: it
+	// keeps a checkpoint above the tip, which a node that ran since wrote.
+	rowsOnly bool
 }
 
 // usage prints the usage message and exits the program with an error code.
@@ -86,7 +94,8 @@ func usage(msg string) {
 		fmt.Printf("Error: %s\n\n", msg)
 	}
 
-	fmt.Printf("Usage: seeder -inputDir <folder> -hash <hash> [-skipHeaders] [-skipUTXOs]\n\n")
+	fmt.Printf("Usage: seeder -inputDir <folder> -hash <hash> [-skipHeaders] [-skipUTXOs]\n")
+	fmt.Printf("The UTXO set is <hash>.utxo-set, or <hash>.utxo-set.zst as one zstd file or a directory of zstd pieces.\n\n")
 
 	os.Exit(1)
 }
@@ -110,8 +119,8 @@ func usage(msg string) {
 //nolint:gocognit // Requires refactoring to reduce cognitive complexity
 func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir string, hash string,
 	skipHeaders bool, skipUTXOs bool, force bool, recoverCheckpoint bool, skipChecksum bool) error {
-	if !skipUTXOs && !recoverCheckpoint && appSettings.UtxoStore.LaneMigration != settings.LaneMigrationOff {
-		return errors.NewConfigurationError("seeder imports require utxostore_laneMigration=off; lane-enabled imports are not supported")
+	if err := settings.CheckLaneMigration(appSettings.UtxoStore.LaneMigration); err != nil {
+		return err
 	}
 
 	if force && recoverCheckpoint {
@@ -157,7 +166,25 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	// so seeded coinbases keep their input. Existence is only enforced when the
 	// header pass will actually consume it.
 	headerFile := filepath.Join(inputDir, hash+".utxo-headers")
+
+	// The UTXO set is <hash>.utxo-set, or <hash>.utxo-set.zst as one zstd file
+	// or a directory of zstd pieces, decompressed as it is read. Only the UTXO
+	// pass reads it, so a headers-only run does not look for it.
 	utxoFile := filepath.Join(inputDir, hash+".utxo-set")
+
+	var err error
+
+	if !skipUTXOs {
+		if utxoFile, err = findUTXOSet(inputDir, hash); err != nil {
+			return err
+		}
+	}
+
+	// expectedUTXOSetSHA256 is set for a compressed UTXO set only: its checksum
+	// is checked in the import pass itself, since checking it first would
+	// decompress the whole set once more before the import begins. A run that
+	// does not import reads the set through the hash instead (processUTXOs).
+	var expectedUTXOSetSHA256 string
 
 	if !skipHeaders {
 		// Check the header file exists
@@ -185,11 +212,30 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 
 	if !skipUTXOs {
 		// Check the UTXO file exists
-		if _, err := os.Stat(utxoFile); os.IsNotExist(err) {
-			usage(fmt.Sprintf("UTXO file %s does not exist", utxoFile))
+		info, err := os.Stat(utxoFile)
+		if os.IsNotExist(err) {
+			usage(fmt.Sprintf("UTXO file %s does not exist (nor %s%s)", utxoFile, utxoFile, compressedUTXOSetExtension))
 		}
 
-		if !skipChecksum {
+		// A pipe can be read once, and at shadow the seed reads the snapshot more than once,
+		// starting with the checksum below.
+		if err == nil && info.Mode()&os.ModeNamedPipe != 0 && appSettings.UtxoStore.LaneMigration.Stamps() {
+			return errors.NewConfigurationError("%s is a named pipe, but a seed at utxostore_laneMigration shadow reads the snapshot more than once: unpack it to disk", utxoFile)
+		}
+
+		switch {
+		case skipChecksum:
+		case isCompressedUTXOSet(utxoFile):
+			// The sidecar is read and parsed now, so a malformed one fails in
+			// seconds rather than after the import.
+			if expectedUTXOSetSHA256, err = readChecksumSidecar(logger, uncompressedUTXOSetPath(utxoFile)); err != nil {
+				return errors.NewProcessingError("checksum verification failed for UTXO file %s", utxoFile, err)
+			}
+
+			if expectedUTXOSetSHA256 != "" {
+				logger.Infof("UTXO set %s is compressed; its checksum is verified as it is read", utxoFile)
+			}
+		default:
 			if err := verifyChecksum(logger, utxoFile); err != nil {
 				return errors.NewProcessingError("checksum verification failed for UTXO file %s", utxoFile, err)
 			}
@@ -234,7 +280,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	if !skipHeaders || !skipUTXOs {
 		var err error
 
-		blockchainStore, err = newBlockchainStore(logger, appSettings)
+		blockchainStore, err = openBlockchainStore(logger, appSettings)
 		if err != nil {
 			logger.Fatalf("Failed to create blockchain store: %v", err)
 		}
@@ -242,6 +288,23 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		defer func() {
 			_ = blockchainStore.Close(context.Background())
 		}()
+	}
+
+	// At shadow the UTXO pass writes lane state to the blockchain store, and at off it clears the
+	// done records a shadow seed of the same snapshot left. On SQLite, whose shared cache fails a
+	// second writer with a table lock instead of making it wait, the header pass then finishes first.
+	headersFirst := false
+
+	if !skipUTXOs && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
+		headersFirst = appSettings.UtxoStore.LaneMigration.Stamps()
+
+		if !headersFirst {
+			var err error
+
+			if headersFirst, err = holdsSeedRecords(ctx, blockchainStore, utxoFile); err != nil {
+				return err
+			}
+		}
 	}
 
 	if !skipHeaders {
@@ -265,6 +328,14 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}()
 	}
 
+	if headersFirst {
+		wg.Wait()
+
+		if headerErr != nil {
+			return errors.NewProcessingError("seeder failed to process headers", headerErr)
+		}
+	}
+
 	if !skipUTXOs {
 		wg.Add(1)
 
@@ -275,7 +346,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 			logger.Infof("UTXO store: %s", urlutil.Redact(appSettings.UtxoStore.UtxoStore))
 
 			// Process the UTXOs
-			tip, err := processUTXOs(ctx, logger, appSettings, blockchainStore, utxoFile, headerFile, force, recoverCheckpoint)
+			tip, err := processUTXOs(ctx, logger, appSettings, blockchainStore, utxoFile, headerFile, force, recoverCheckpoint, expectedUTXOSetSHA256)
 			if err != nil {
 				utxoErr = err
 				logger.Errorf("Failed to process UTXOs: %v", err)
@@ -304,10 +375,45 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	// completeness (block assembly is the sole creator of coinbase UTXOs), so it
 	// must never be advanced when UTXOs were skipped or failed. When UTXOs were
 	// skipped because lastProcessed.dat already existed, utxoTip is nil and any
-	// existing checkpoint is left untouched. A failure here must be fatal: the
+	// existing checkpoint is left untouched, except at utxostore_laneMigration
+	// shadow when the seed's rows are not all written: then the tip comes back
+	// with its lanes, the rows are written and the checkpoint is rewritten at the
+	// snapshot's tip, unless one is already above it. A failure here must be fatal: the
 	// UTXO set is imported but the node would otherwise start with no checkpoint
 	// and a plain re-run skips the (now-complete) UTXO pass, never retrying it.
 	if !skipUTXOs && utxoTip != nil {
+		// The rows go before the checkpoint, so a run that fails between them writes no new
+		// checkpoint. With no checkpoint, -recover-checkpoint or -force writes the rows again.
+		// Over an earlier checkpoint, a plain re-run writes the rows and then this tip's
+		// checkpoint while the rows-done record is unset; a run that stopped after setting it and
+		// before the checkpoint leaves the earlier checkpoint. A retry with the same rows writes
+		// nothing. A re-run that only writes the rows reads the stored checkpoint first, so one it
+		// cannot read stops the run before the rows are recorded as written.
+		keep := false
+
+		if utxoTip.rowsOnly {
+			above, height, err := checkpointAbove(ctx, blockchainStore, utxoTip.height)
+			if err != nil {
+				return errors.NewProcessingError("seeder failed to read the BlockAssembler state", err)
+			}
+
+			if above {
+				logger.Warnf("the BlockAssembler checkpoint is at height %d, above the snapshot's tip at %d, so it is kept", height, utxoTip.height)
+			}
+
+			keep = above
+		}
+
+		if utxoTip.lanes != nil {
+			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
+				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
+			}
+		}
+
+		if keep {
+			return nil
+		}
+
 		if err := writeBlockAssemblerState(ctx, logger, blockchainStore, utxoTip); err != nil {
 			return errors.NewProcessingError("seeder failed to set BlockAssembler state", err)
 		}
@@ -445,9 +551,11 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 }
 
 // processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
+// When expectedSHA256 is set, the import also hashes the uncompressed set and
+// fails on a mismatch before marking the seed complete.
 //
 //nolint:gocognit // Requires refactoring to reduce cognitive complexity
-func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile string, headersFile string, force bool, recoverCheckpoint bool) (*utxoSetTip, error) {
+func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile, headersFile string, force, recoverCheckpoint bool, expectedSHA256 string) (*utxoSetTip, error) {
 	blockStoreURL := appSettings.Block.BlockStore
 	if blockStoreURL == nil {
 		return nil, errors.NewConfigurationError("blockstore URL not found in config")
@@ -477,21 +585,71 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		// without importing. Only when the store proves a completed import of this
 		// exact snapshot; anything else is refused rather than quietly turned into
 		// an hours-long re-import the operator did not ask for.
-		var recoverable bool
+		var checked *utxoSetTip
 
-		recoverable, err = checkpointRecoverable(ctx, logger, blockStore, blockchainStore, utxoFile)
+		checked, err = recoverableTip(ctx, logger, blockStore, blockchainStore, utxoFile)
 		if err != nil {
 			return nil, err
 		}
 
-		if !recoverable {
+		if checked == nil {
 			return nil, errors.NewProcessingError("-recover-checkpoint refused: the block store does not record a completed import of %s with no BlockAssembler checkpoint; nothing was written. To import the UTXO set instead, re-run with -force", utxoFile)
 		}
 
 		logger.Infof("lastProcessed.dat matches %s and no BlockAssembler checkpoint was found; recovering the checkpoint without re-importing", utxoFile)
 
-		return readUTXOSetTip(utxoFile)
+		tip := checked
+
+		if expectedSHA256 != "" {
+			// A compressed set is verified in a later opening, so the verified
+			// bytes must name the tip that was checked against the block store.
+			var verified *utxoSetTip
+
+			if verified, err = verifyUTXOSetFile(ctx, utxoFile, expectedSHA256); err != nil {
+				return nil, err
+			}
+
+			if *verified != *checked {
+				return nil, errors.NewProcessingError("-recover-checkpoint refused: %s changed while it was read: the verified set has tip %s at height %d, the block store records %s at height %d; nothing was written", utxoFile, verified.hash.String(), verified.height, checked.hash.String(), checked.height)
+			}
+
+			tip = verified
+		}
+
+		if !appSettings.UtxoStore.LaneMigration.Stamps() {
+			return tip, nil
+		}
+
+		// An import made at off with no grant recorded for its tip has no positions: its
+		// checkpoint is recovered without rows, as before shadow stamped seeds. One that a
+		// refused forced seed at shadow left a grant for is refused below; recover it at off.
+		recorded, granted, grantErr := readSeederGrant(ctx, blockchainStore, tip.hash)
+		if grantErr != nil || !granted {
+			if grantErr == nil {
+				logger.Warnf("no lane grant is recorded for the seed of %s: recovering its checkpoint without lane rows; an import made at off gave its records no lane position", tip.hash.String())
+			}
+
+			return tip, grantErr
+		}
+
+		// The earlier run imported with these positions but stopped before its rows, which go
+		// with the checkpoint, so they are written now.
+		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
+			return nil, err
+		}
+
+		if err = checkRecordedPositions(ctx, logger, appSettings, utxoFile, tip.lanes, missingRefused); err != nil {
+			return nil, err
+		}
+
+		return tip, nil
 	case !force:
+		// Checked before the skip decision: a stopped compressed import also
+		// cleared lastProcessed.dat, which would otherwise read as a fresh seed.
+		if err = refuseAfterIncompleteImport(ctx, blockStore); err != nil {
+			return nil, err
+		}
+
 		var skip bool
 
 		skip, err = checkSkipUTXOImport(ctx, blockStore, blockchainStore)
@@ -500,11 +658,30 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		}
 
 		if skip {
-			// The store has already been fully seeded. Skip idempotently and
-			// leave any existing BlockAssembler checkpoint untouched (returning a
-			// nil tip signals the caller not to write state).
+			// The store has already been fully seeded, so the import is skipped. A
+			// compressed set is still verified, as a plain one was before this point.
+			// At off, or at shadow once every seeded row is written, a nil tip
+			// leaves any existing BlockAssembler checkpoint untouched. At shadow
+			// with the seed's rows not all written, the tip comes back with its
+			// lanes: the caller reads the stored checkpoint, stopping if it cannot, then
+			// writes the rows and this tip's checkpoint, replacing an existing one at or
+			// below the tip. A seed made at off left records no row
+			// can name, so at shadow it is refused.
 			logger.Errorf("lastProcessed.dat exists, skipping UTXOs")
-			return nil, nil
+
+			if _, err = verifyUTXOSetFile(ctx, utxoFile, expectedSHA256); err != nil {
+				return nil, err
+			}
+
+			var rowsOnly *utxoSetTip
+
+			if appSettings.UtxoStore.LaneMigration.Stamps() {
+				if rowsOnly, err = checkSeededAtShadow(ctx, logger, appSettings, blockchainStore, blockStore, utxoFile); err != nil {
+					return nil, err
+				}
+			}
+
+			return rowsOnly, nil
 		}
 	}
 
@@ -543,7 +720,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	// unsupported platform or an unusable path fails before hours of import
 	// rather than just before lastProcessed.dat.
 	if syncPath != "" {
-		if err = syncFilesystem(syncPath); err != nil {
+		if err = syncExternalStore(syncPath); err != nil {
 			return nil, errors.NewStorageError("cannot sync the external store filesystem at %s", syncPath, err)
 		}
 	}
@@ -569,22 +746,28 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 
 	// Read the tip this UTXO set is complete at. importUTXOSet re-opens the
 	// file for each of its passes.
-	var (
-		hash   chainhash.Hash
-		height uint32
-	)
+	tip, err := readUTXOSetTip(utxoFile)
+	if err != nil {
+		return nil, err
+	}
 
-	if err = func() error {
-		f, _, tipHash, tipHeight, openErr := openUTXOSetFile(utxoFile)
-		if openErr != nil {
-			return openErr
+	hash, height := tip.hash, tip.height
+
+	// At shadow every record takes a lane position from one grant, handed out by
+	// height (see lanes.go). This runs before anything is cleared, so a refusal
+	// leaves the earlier import's records as they were.
+	var lanes *seededLanes
+
+	if appSettings.UtxoStore.LaneMigration.Stamps() {
+		// skipStore writes nothing, and at shadow the import would then be recorded as done and
+		// its rows written for records that were never stored.
+		if gocore.Config().GetBool("skipStore", false) {
+			return nil, errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
 		}
 
-		hash, height = tipHash, tipHeight
-
-		return f.Close()
-	}(); err != nil {
-		return nil, err
+		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
+			return nil, err
+		}
 	}
 
 	// Multi-record txs go through a much slower create path, so they get their
@@ -610,6 +793,9 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		utxoBatchSize:          appSettings.UtxoStore.UtxoBatchSize,
 		skipStore:              gocore.Config().GetBool("skipStore", false),
 		coinbaseTxs:            coinbaseTxs,
+		lanes:                  lanes,
+		expectedSHA256:         expectedSHA256,
+		tip:                    tip,
 	}
 
 	// A re-import invalidates everything the previous import left vouching for
@@ -631,14 +817,80 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		return nil, errors.NewStorageError("failed to clear lastProcessed.dat before re-import", err)
 	}
 
-	if err = importUTXOSet(ctx, logger, utxoStore, utxoFile, opts); err != nil {
+	// Only now can the import change the records the old rows describe, so a run that stops in
+	// preparation or marker deletion leaves the seed's lane completion records unchanged.
+	if lanes != nil {
+		if err = setSeededRowsWritten(ctx, blockchainStore, hash, false); err != nil {
+			return nil, err
+		}
+
+		if err = setSeedImported(ctx, blockchainStore, hash, false); err != nil {
+			return nil, err
+		}
+	} else if err = forgetSeededRows(ctx, blockchainStore, hash); err != nil {
+		// An import at off makes records without positions, so a shadow seed of this snapshot
+		// recorded as done is done no longer.
 		return nil, err
+	}
+
+	// A compressed set is checked only as it is imported, so until the import
+	// finishes, the UTXO store may hold records from a damaged piece. This record
+	// makes a plain re-run refuse until the operator wipes the store and uses -force.
+	compressed := isCompressedUTXOSet(utxoFile)
+	recordExisted := false
+
+	if compressed {
+		// A -force re-run keeps a record an earlier failed import left: that
+		// import's records are still in the store unless the operator wiped it.
+		if recordExisted, err = blockStore.Exists(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); err != nil {
+			return nil, errors.NewStorageError("failed to read the record of an import in progress", err)
+		}
+
+		if err = blockStore.Set(ctx, nil, fileformat.FileTypeDat, []byte(utxoFile+"\n"), bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix(), bloboptions.WithAllowOverwrite(true)); err != nil {
+			return nil, errors.NewStorageError("failed to record that an import of %s has started", utxoFile, err)
+		}
+	}
+
+	var recordsSent atomic.Bool
+
+	opts.recordsSent = &recordsSent
+
+	if err = runUTXOImport(ctx, logger, utxoStore, utxoFile, opts); err != nil {
+		// A failure before any record reached the store (the set changed, a
+		// frame's window is too large, the options are out of range) left the
+		// store as it was, so this run's record would demand a needless wipe.
+		if compressed && !recordExisted && !recordsSent.Load() {
+			// A Ctrl-C in the first seconds is the likeliest such failure, so the
+			// delete must not depend on ctx.
+			if delErr := blockStore.Del(context.WithoutCancel(ctx), nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+				logger.Warnf("the import stored nothing, but clearing %s.dat failed, so a plain re-run will ask for a wipe: %v", incompleteImportFilename, delErr)
+			}
+		}
+
+		return nil, err
+	}
+
+	// Every pass has now read the whole set and, when there is a sidecar, checked
+	// its checksum, so the record goes before anything else can fail.
+	// lastProcessed.dat comes later, so a failure in between leaves neither. On a
+	// fresh seed a plain re-run then imports the same set again; over an existing
+	// BlockAssembler checkpoint it is refused and needs -force, as before.
+	if err = blockStore.Del(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix()); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return nil, errors.NewStorageError("failed to clear the record of an import in progress", err)
+	}
+
+	// The rows written later, and any run that writes them without importing, rest on this
+	// import having given every record its position.
+	if lanes != nil {
+		if err = setSeedImported(ctx, blockchainStore, hash, true); err != nil {
+			return nil, err
+		}
 	}
 
 	if syncPath != "" {
 		logger.Infof("Syncing the external store filesystem at %s so it is durable before marking the seed complete", syncPath)
 
-		if err = syncFilesystem(syncPath); err != nil {
+		if err = syncExternalStore(syncPath); err != nil {
 			return nil, errors.NewStorageError("failed to sync external store filesystem", err)
 		}
 	}
@@ -658,21 +910,21 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	// re-runs with -force), so a failed write is not fatal to a finished import.
 	tipRecord := fmt.Sprintf("%d %s\n", height, hash.String())
 	if err = blockStore.Set(ctx, nil, fileformat.FileTypeDat, []byte(tipRecord), bloboptions.WithFilename(importedTipFilename), bloboptions.WithNoHashPrefix(), bloboptions.WithAllowOverwrite(true)); err != nil {
-		logger.Warnf("could not record the imported tip hash, -recover-checkpoint will be unavailable for this import: %v", err)
+		logger.Warnf("could not record the imported tip hash, so -recover-checkpoint, and at shadow the plain re-run that finishes this seed's rows, will refuse; if no node runs on these stores before then, re-run with -force over them, which reuses this seed's lane grant and reads the file again, and otherwise wipe them and seed again: %v", err)
 	}
 
-	return &utxoSetTip{hash: hash, height: height}, nil
+	return &utxoSetTip{hash: hash, height: height, lanes: lanes}, nil
 }
 
 // readUTXOSetTip reads only the preamble of a .utxo-set file, not the records
 // after it, and returns the tip it is complete at.
 func readUTXOSetTip(utxoFile string) (*utxoSetTip, error) {
-	f, _, hash, height, err := openUTXOSetFile(utxoFile)
+	s, hash, height, err := openUTXOSetFile(utxoFile, false)
 	if err != nil {
 		return nil, err
 	}
 
-	if err = f.Close(); err != nil {
+	if err = s.Close(); err != nil {
 		return nil, errors.NewStorageError("failed to close %s", utxoFile, err)
 	}
 
@@ -685,57 +937,84 @@ func readUTXOSetTip(utxoFile string) (*utxoSetTip, error) {
 // bare height.
 const importedTipFilename = "seederImportedTip"
 
-// checkpointRecoverable reports whether the block store records a completed
-// import of utxoFile's own snapshot with the BlockAssembler checkpoint missing,
-// which is the state a failure to write the checkpoint leaves behind. Both
-// lastProcessed.dat and the tip record must name utxoFile's preamble height, and
-// the tip record must name its tip hash: the marker lives at a fixed path, so
-// its existence proves only that some import finished, and a height alone does
-// not tell two snapshots with the same tip height (reorg siblings) apart.
+// incompleteImportFilename names the block-store record that a compressed
+// import has started and not yet finished verifying.
+const incompleteImportFilename = "seederImportIncomplete"
+
+// refuseAfterIncompleteImport fails when a compressed import stopped part-way:
+// the records it stored may come from a damaged piece, and an import keeps a
+// record that already exists. -force skips this check, since its own help says
+// to use it after wiping the UTXO store.
+func refuseAfterIncompleteImport(ctx context.Context, blockStore blob.Store) error {
+	b, err := blockStore.Get(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename(incompleteImportFilename), bloboptions.WithNoHashPrefix())
+	if err != nil {
+		if errors.Is(err, errors.ErrNotFound) {
+			return nil
+		}
+
+		return errors.NewStorageError("failed to read the record of an import in progress", err)
+	}
+
+	return errors.NewProcessingError("a previous import of the compressed UTXO set %s stopped before the whole set was read and checked (%s.dat in the block store). Records it stored may come from a damaged piece, and a re-run keeps a record that already exists: wipe the UTXO store, then re-run with -force", strings.TrimSpace(string(b)), incompleteImportFilename)
+}
+
+// recoverableTip reports whether the block store records a completed import of
+// utxoFile's own snapshot with the BlockAssembler checkpoint missing, which is
+// the state a failure to write the checkpoint leaves behind, and returns the
+// tip it checked (nil when not recoverable), so the caller records exactly that
+// tip. Both lastProcessed.dat and the tip record must name utxoFile's preamble
+// height, and the tip record must name its tip hash: the marker lives at a fixed
+// path, so its existence proves only that some import finished, and a height
+// alone does not tell two snapshots with the same tip height (reorg siblings)
+// apart.
 //
 // None of this is evidence about the UTXO store itself, which is a different
 // store from the block store: recreating the UTXO store leaves every record
 // here intact. That is why this is only reached via -recover-checkpoint, never
 // -force. A mismatch or an unparsable record is not recoverable.
-func checkpointRecoverable(ctx context.Context, logger ulogger.Logger, blockStore blob.Store, blockchainStore blockchain.Store, utxoFile string) (bool, error) {
+func recoverableTip(ctx context.Context, logger ulogger.Logger, blockStore blob.Store, blockchainStore blockchain.Store, utxoFile string) (*utxoSetTip, error) {
 	b, err := blockStore.Get(ctx, nil, fileformat.FileTypeDat, bloboptions.WithFilename("lastProcessed"), bloboptions.WithNoHashPrefix())
 	if err != nil {
 		if errors.Is(err, errors.ErrNotFound) {
-			return false, nil
+			return nil, nil
 		}
 
-		return false, errors.NewStorageError("failed to read lastProcessed.dat", err)
+		return nil, errors.NewStorageError("failed to read lastProcessed.dat", err)
 	}
 
 	markerHeight, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 32)
 	if err != nil {
 		logger.Warnf("lastProcessed.dat does not hold a height (%q), so it proves nothing about %s: %v", strings.TrimSpace(string(b)), utxoFile, err)
 
-		return false, nil
+		return nil, nil
 	}
 
 	tip, err := readUTXOSetTip(utxoFile)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	if uint64(tip.height) != markerHeight {
 		logger.Warnf("lastProcessed.dat records height %d but %s is for height %d; it is not the import of this snapshot", markerHeight, utxoFile, tip.height)
 
-		return false, nil
+		return nil, nil
 	}
 
 	matches, err := importedTipMatches(ctx, logger, blockStore, tip, utxoFile)
 	if err != nil || !matches {
-		return false, err
+		return nil, err
 	}
 
 	stateExists, err := blockAssemblerStateExists(ctx, blockchainStore)
 	if err != nil {
-		return false, errors.NewStorageError("failed to check BlockAssembler state", err)
+		return nil, errors.NewStorageError("failed to check BlockAssembler state", err)
 	}
 
-	return !stateExists, nil
+	if stateExists {
+		return nil, nil
+	}
+
+	return tip, nil
 }
 
 // importedTipMatches reports whether the tip record names exactly tip's height
@@ -826,6 +1105,20 @@ type importOptions struct {
 	utxoBatchSize          int // store outputs-per-record limit; <= 0 imports in one pass
 	skipStore              bool
 	coinbaseTxs            map[chainhash.Hash]*bt.Tx
+	expectedSHA256         string      // hex SHA-256 of the uncompressed set; "" skips the check
+	tip                    *utxoSetTip // the tip the seed records; each pass must read the same one
+	// recordsSent, when set, becomes true once any pass hands a record to its
+	// workers, which may store it, so the caller can tell a failure that left
+	// the store untouched.
+	recordsSent *atomic.Bool
+	// lanes, set at utxostore_laneMigration shadow, gives each record its lane position.
+	lanes *seededLanes
+}
+
+// seedFrame is one record's raw frame and the lane position it takes, lane.None at off.
+type seedFrame struct {
+	frame    []byte
+	position uint64
 }
 
 // importUTXOSet imports every record of the .utxo-set file at utxoFile into
@@ -839,6 +1132,10 @@ type importOptions struct {
 // its own reader, channel and workers, so neither can block the other, and the
 // import takes as long as the slower pass. Both run in one errgroup: the first
 // error in either cancels both, and the seed is then re-run from the start.
+//
+// With opts.expectedSHA256 set, every pass hashes every byte it reads and
+// fails after its last record when the hash does not match. Each pass opens
+// the files itself, so each must prove it read the bytes the sidecar names.
 func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store, utxoFile string, opts importOptions) error {
 	if opts.workerCount < 1 || opts.multiRecordWorkerCount < 1 || opts.workerCount > maxWorkerCount || opts.multiRecordWorkerCount > maxWorkerCount {
 		return errors.NewConfigurationError("workerCount (%d) and multiRecordWorkerCount (%d) must both be between 1 and %d", opts.workerCount, opts.multiRecordWorkerCount, maxWorkerCount)
@@ -853,22 +1150,36 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 		}
 	}
 
+	recordsSent := opts.recordsSent
+	if recordsSent == nil {
+		recordsSent = new(atomic.Bool)
+	}
+
 	g, gCtx := errgroup.WithContext(ctx)
+
+	verify := opts.expectedSHA256 != ""
+	compressed := isCompressedUTXOSet(utxoFile)
 
 	startPass := func(name string, workerCount int, accept func(maxIndex uint32) bool) {
 		g.Go(func() error {
-			f, reader, _, _, err := openUTXOSetFile(utxoFile)
+			s, hash, height, err := openUTXOSetFile(utxoFile, verify)
 			if err != nil {
 				return err
 			}
 
 			defer func() {
-				_ = f.Close()
+				_ = s.Close()
 			}()
+
+			// The markers and the checkpoint record opts.tip, read in an earlier
+			// opening, so the bytes this pass imports and verifies must be for it.
+			if opts.tip != nil && (hash != opts.tip.hash || height != opts.tip.height) {
+				return errors.NewProcessingError("the UTXO set %s changed while the seed was reading it: the %s pass read tip %s at height %d, the seed started with %s at height %d", utxoFile, name, hash.String(), height, opts.tip.hash.String(), opts.tip.height)
+			}
 
 			logger.Infof("[%s pass] starting %d workers, channel size %d", name, workerCount, opts.channelSize)
 
-			frameCh := make(chan []byte, opts.channelSize)
+			frameCh := make(chan seedFrame, opts.channelSize)
 
 			pg, pCtx := errgroup.WithContext(gCtx)
 
@@ -880,8 +1191,49 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 				})
 			}
 
+			// Each pass reads every record, so each hands out positions on its own.
+			var positions *seedPositioner
+			if opts.lanes != nil {
+				positions = opts.lanes.positioner()
+			}
+
+			// A worker may store the first record this pass sends, so mark it as
+			// sent before the send. One reader runs per pass, so marked needs no lock.
+			marked := false
+			send := func(maxIndex uint32) bool {
+				if accept != nil && !accept(maxIndex) {
+					return false
+				}
+
+				if !marked {
+					recordsSent.Store(true)
+					marked = true
+				}
+
+				return true
+			}
+
 			pg.Go(func() error {
-				return readUTXOFrames(pCtx, logger, f, reader, frameCh, name, accept)
+				err := readUTXOFrames(pCtx, logger, s.footerSource(), s.reader, frameCh, name, send, positions)
+				if err == nil && s.decoder != nil && s.decoder.err != io.EOF {
+					err = errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
+				}
+
+				if err == nil && verify {
+					if err = s.verify(opts.expectedSHA256, utxoFile); err == nil {
+						logger.Infof("[%s pass] checksum verified for %s", name, utxoFile)
+					}
+				}
+
+				// A plain set's read that failed on its own, not because another
+				// part of the import stopped it, may have handed bad records to the
+				// workers. A compressed set gets this advice below, once any pass
+				// has sent a record.
+				if err != nil && pCtx.Err() == nil && !compressed {
+					return errors.NewProcessingError("reading the UTXO set %s failed part-way. Records read before the failure may already be in the UTXO store, and a re-run keeps a record that already exists, so wipe the UTXO store before seeding again", utxoFile, err)
+				}
+
+				return err
 			})
 
 			return pg.Wait()
@@ -899,14 +1251,25 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 		startPass("all", opts.workerCount, nil)
 	}
 
-	if err := g.Wait(); err != nil {
-		return errors.NewProcessingError("error in worker", err)
+	err := g.Wait()
+	if err != nil {
+		err = errors.NewProcessingError("error in worker", err)
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		// Workers stop on cancellation without an error, possibly after the
+		// readers finished cleanly, so buffered records may have been dropped.
+		err = errors.NewProcessingError("UTXO import cancelled", ctxErr)
 	}
 
-	// Workers stop on cancellation without an error, possibly after the
-	// readers finished cleanly, so buffered records may have been dropped.
-	if err := ctx.Err(); err != nil {
-		return errors.NewProcessingError("UTXO import cancelled", err)
+	// zstd checks a frame's checksum only at the frame's end, so until every
+	// pass has read and hashed the whole set, any record already stored may
+	// have come from a damaged piece, whatever stopped the import. A failure
+	// before any record reached the store left it as it was.
+	if err != nil && compressed && recordsSent.Load() {
+		return errors.NewProcessingError("the import of the compressed UTXO set %s stopped before the whole set was read and checked. Records stored so far may come from a damaged piece, and a re-run keeps a record that already exists, so wipe the UTXO store, then re-run with -force", utxoFile, err)
+	}
+
+	if err != nil {
+		return err
 	}
 
 	logger.Infof("All workers finished successfully")
@@ -914,26 +1277,28 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 	return nil
 }
 
-// openUTXOSetFile opens a .utxo-set file, validates its header and returns a
-// reader positioned at the first record, plus the block hash and height the
-// set is complete at.
-func openUTXOSetFile(utxoFile string) (*os.File, *bufio.Reader, chainhash.Hash, uint32, error) {
+// openUTXOSetFile opens a UTXO set (plain or compressed, see findUTXOSet),
+// validates its header and returns a stream positioned at the first record,
+// plus the block hash and height the set is complete at. With hashIt the
+// stream hashes everything it reads, the header included. Only the start of a
+// compressed set is decompressed.
+func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Hash, uint32, error) {
 	var (
 		hash   chainhash.Hash
 		height uint32
 	)
 
-	f, err := os.Open(utxoFile)
+	s, err := openUTXOSetStream(utxoFile, hashIt)
 	if err != nil {
-		return nil, nil, hash, 0, errors.NewStorageError("failed to open file", err)
+		return nil, hash, 0, err
 	}
 
-	fail := func(err error) (*os.File, *bufio.Reader, chainhash.Hash, uint32, error) {
-		_ = f.Close()
-		return nil, nil, hash, 0, err
+	fail := func(err error) (*utxoSetStream, chainhash.Hash, uint32, error) {
+		_ = s.Close()
+		return nil, hash, 0, err
 	}
 
-	reader := bufio.NewReader(f)
+	reader := s.reader
 
 	header, err := fileformat.ReadHeader(reader)
 	if err != nil {
@@ -953,8 +1318,16 @@ func openUTXOSetFile(utxoFile string) (*os.File, *bufio.Reader, chainhash.Hash, 
 	copy(hash[:], preamble[:32])
 	height = binary.LittleEndian.Uint32(preamble[32:36])
 
-	return f, reader, hash, height, nil
+	return s, hash, height, nil
 }
+
+// syncExternalStore is syncFilesystem, held in a variable so a test can make the
+// final sync fail after a good import.
+var syncExternalStore = syncFilesystem
+
+// runUTXOImport is importUTXOSet, held in a variable so a test can make the
+// import fail with or without storing records.
+var runUTXOImport = importUTXOSet
 
 // resumeUnsafeAfterHostCrash reports whether utxoStoreURL has a file:// external
 // store with fsyncMode=none. Such a store can keep a zero-length or partial
@@ -1042,9 +1415,10 @@ func seedingExternalStoreURL(utxoStoreURL *url.URL, fsyncMode string) (*url.URL,
 // reason, that footer is compared against what was actually read, and a
 // mismatch is reported as an error instead of silently treated as success.
 // The footer is taken from the stream when the records end exactly at it
-// (utxopersister.ErrRecordBoundary), so this reader can validate a pipe;
-// otherwise it is read by seeking (utxopersister.GetFooter). A stream that
-// cannot seek and did not end at a footer is reported as truncated. Whether
+// (utxopersister.ErrRecordBoundary), so this reader can validate a pipe or a
+// decompressed stream; otherwise it is read by seeking f (utxopersister.GetFooter).
+// f is nil for a compressed set, whose file offsets are not the stream's. A
+// stream that cannot seek and did not end at a footer is reported as truncated. Whether
 // the seeder as a whole can take a pipe is decided in importUTXOSet, which
 // refuses one when the import would need two passes.
 //
@@ -1052,8 +1426,8 @@ func seedingExternalStoreURL(utxoStoreURL *url.URL, fsyncMode string) (*url.URL,
 // sent; accept gets the record's highest output index. Every record is still
 // read and counted, so each pass validates the whole file against the footer.
 // pass names the pass in log lines.
-func readUTXOFrames(ctx context.Context, logger ulogger.Logger, f *os.File, reader *bufio.Reader, frameCh chan<- []byte,
-	pass string, accept func(maxIndex uint32) bool) error {
+func readUTXOFrames(ctx context.Context, logger ulogger.Logger, f io.Reader, reader *bufio.Reader, frameCh chan<- seedFrame,
+	pass string, accept func(maxIndex uint32) bool, positions *seedPositioner) error {
 	defer close(frameCh)
 
 	var (
@@ -1103,6 +1477,15 @@ func readUTXOFrames(ctx context.Context, logger ulogger.Logger, f *os.File, read
 		txProcessed++
 		utxosProcessed += uint64(utxopersister.FrameUTXOCount(frame))
 
+		// Every record takes its position here, sent or not, so both passes give each
+		// record the same one.
+		position := lane.None
+		if positions != nil {
+			if position, err = positions.next(frame); err != nil {
+				return errors.NewProcessingError("lane position of UTXO record %d", txProcessed, err)
+			}
+		}
+
 		if txProcessed%1_000_000 == 0 {
 			logger.Infof("[%s pass] read %16s transactions with %16s utxos, %s sent to workers", pass, formatNumber(txProcessed), formatNumber(utxosProcessed), formatNumber(txsSent))
 		}
@@ -1116,7 +1499,7 @@ func readUTXOFrames(ctx context.Context, logger ulogger.Logger, f *os.File, read
 			logger.Infof("Context cancelled while sending UTXO to channel, stopping UTXO processing")
 			return ctx.Err()
 
-		case frameCh <- bytes.Clone(frame):
+		case frameCh <- seedFrame{frame: bytes.Clone(frame), position: position}:
 			txsSent++
 		}
 	}
@@ -1131,12 +1514,18 @@ func readUTXOFrames(ctx context.Context, logger ulogger.Logger, f *os.File, read
 		footerErr                          error
 	)
 
-	if footerBytes != nil {
+	switch {
+	case footerBytes != nil:
 		expectedTxCount, expectedUTXOCount, footerErr = utxopersister.DecodeFooter(footerBytes)
 		if footerErr != nil {
 			return errors.NewProcessingError("failed to read snapshot footer", footerErr)
 		}
-	} else {
+	case f == nil:
+		// A compressed set has no file to seek; its footer is in the stream or nowhere.
+		return errors.NewProcessingError(
+			"snapshot file truncated: the records ended without a footer after %d transactions/%d UTXOs (%v)",
+			txProcessed, utxosProcessed, endErr)
+	default:
 		expectedTxCount, expectedUTXOCount, footerErr = utxopersister.GetFooter(f)
 		if footerErr != nil {
 			// The stream did not end at a footer, and there is none to seek to,
@@ -1181,25 +1570,25 @@ func spansMultipleRecords(maxIndex uint32, utxoBatchSize int) bool {
 
 // worker decodes the frames from the channel and stores them in the UTXO store.
 func worker(ctx context.Context, logger ulogger.Logger, store utxo.Store,
-	id int, frameCh <-chan []byte, coinbaseTxs map[chainhash.Hash]*bt.Tx, skipStore bool) error {
+	id int, frameCh <-chan seedFrame, coinbaseTxs map[chainhash.Hash]*bt.Tx, skipStore bool) error {
 	// A plain receive rather than a select on ctx.Done(): with thousands of
 	// workers, locking the shared Done channel on every item dominated CPU. The
 	// reader closes frameCh when it finishes or ctx is cancelled, which wakes
 	// idle workers. A worker that stops on cancellation drops the remaining
 	// buffered records; importUTXOSet reports that as an error.
-	for frame := range frameCh {
+	for item := range frameCh {
 		if ctx.Err() != nil {
 			logger.Infof("Worker %d received stop signal: %v", id, ctx.Err())
 			return nil
 		}
 
-		utxoWrapper, err := utxopersister.DecodeUTXOWrapperFrame(frame)
+		utxoWrapper, err := utxopersister.DecodeUTXOWrapperFrame(item.frame)
 		if err != nil {
 			logger.Errorf("Worker %d failed to decode UTXO: %v", id, err)
 			return errors.NewProcessingError("failed to decode UTXO", err)
 		}
 
-		if err = processUTXO(ctx, store, utxoWrapper, coinbaseTxs, skipStore); err != nil {
+		if err = processUTXO(ctx, store, utxoWrapper, coinbaseTxs, skipStore, item.position); err != nil {
 			logger.Errorf("Worker %d failed to process UTXO: %v", id, err)
 			return err
 		}
@@ -1227,7 +1616,8 @@ func setCoinbaseOption(coinbase bool) utxo.CreateOption {
 // recovered from the V2 utxo-headers file; it may be empty. skipStore builds the
 // transaction but does not write it (a debugging knob, read once by the caller
 // because gocore config lookups are too expensive to run per transaction).
-func processUTXO(ctx context.Context, store utxo.Store, utxoWrapper *utxopersister.UTXOWrapper, coinbaseTxs map[chainhash.Hash]*bt.Tx, skipStore bool) error {
+// position is the record's lane position, lane.None at utxostore_laneMigration off.
+func processUTXO(ctx context.Context, store utxo.Store, utxoWrapper *utxopersister.UTXOWrapper, coinbaseTxs map[chainhash.Hash]*bt.Tx, skipStore bool, position uint64) error {
 	if utxoWrapper == nil {
 		return nil
 	}
@@ -1269,17 +1659,23 @@ func processUTXO(ctx context.Context, store utxo.Store, utxoWrapper *utxopersist
 		return nil
 	}
 
-	if _, _, err := store.SpendAndCreate(
-		ctx,
-		tx,
-		utxoWrapper.Height,
+	opts := make([]utxo.CreateOption, 0, 5)
+	opts = append(opts,
 		utxo.WithCreateOnly(),
 		utxo.WithTXID(&utxoWrapper.TxID),
 		setCoinbaseOption(utxoWrapper.Coinbase),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 0, BlockHeight: utxoWrapper.Height, SubtreeIdx: 0}),
-	); err != nil {
+	)
+
+	// A record that exists already keeps the position it has: a re-run of the
+	// same seed gives it the same one (lanes.go).
+	if position != lane.None {
+		opts = append(opts, utxo.WithLanePosition(position))
+	}
+
+	if _, _, err := store.SpendAndCreate(ctx, tx, utxoWrapper.Height, opts...); err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
-			return nil
+			return checkExistingPosition(ctx, store, &utxoWrapper.TxID, position)
 		}
 
 		return err
@@ -1433,6 +1829,9 @@ func loadCoinbaseTxs(logger ulogger.Logger, headersFile string) (map[chainhash.H
 	return coinbaseTxs, nil
 }
 
+// openBlockchainStore is newBlockchainStore; a var so a test can wrap the store Seeder uses.
+var openBlockchainStore = newBlockchainStore
+
 // newBlockchainStore opens the blockchain store in bulk-import (seeder) mode.
 // A single shared handle is used for header import, the BlockAssembler-state
 // pre-flight check and the final state write.
@@ -1455,7 +1854,7 @@ func newBlockchainStore(logger ulogger.Logger, appSettings *settings.Settings) (
 func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (bool, error) {
 	data, err := store.GetState(ctx, blockassembly.StateKey)
 	if err != nil {
-		if errors.Is(err, errors.ErrNotFound) || strings.Contains(err.Error(), sql.ErrNoRows.Error()) {
+		if isNoState(err) {
 			return false, nil
 		}
 
@@ -1463,6 +1862,43 @@ func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (boo
 	}
 
 	return len(data) > 0, nil
+}
+
+// checkpointAbove reports whether a BlockAssembler checkpoint is persisted above height, and its
+// height.
+func checkpointAbove(ctx context.Context, store blockchain.Store, height uint32) (bool, uint32, error) {
+	var data []byte
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		data, getErr = store.GetState(ctx, blockassembly.StateKey)
+
+		return getErr
+	})
+	if err != nil {
+		if isNoState(err) {
+			return false, 0, nil
+		}
+
+		return false, 0, err
+	}
+
+	if len(data) == 0 {
+		return false, 0, nil
+	}
+
+	_, at, err := blockassembly.DecodeState(data)
+	if err != nil {
+		return false, 0, err
+	}
+
+	return at > height, at, nil
+}
+
+// isNoState reports whether a GetState error means the key holds nothing.
+func isNoState(err error) bool {
+	return errors.Is(err, errors.ErrNotFound) || strings.Contains(err.Error(), sql.ErrNoRows.Error())
 }
 
 // writeBlockAssemblerState persists the BlockAssembler checkpoint at the given
@@ -1497,53 +1933,12 @@ func writeBlockAssemblerState(ctx context.Context, logger ulogger.Logger, store 
 // doesn't match the file's actual content, the import is refused: a
 // corrupted-but-count-consistent file must never be silently imported.
 func verifyChecksum(logger ulogger.Logger, filePath string) error {
+	expected, err := readChecksumSidecar(logger, filePath)
+	if err != nil || expected == "" {
+		return err
+	}
+
 	sidecarPath := filePath + checksumSidecarExtension
-
-	// maxSidecarSize bounds the sidecar read: a genuine sidecar is a hex digest
-	// plus an optional filename, well under 1KB. Anything larger is not a
-	// sidecar (e.g. the snapshot file itself, copied to the wrong name), and
-	// reading it in full would pull an arbitrarily large file into memory.
-	const maxSidecarSize = 4096
-
-	f, err := os.Open(sidecarPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			logger.Warnf("[verifyChecksum] no checksum sidecar %s found for %s; proceeding without checksum verification", sidecarPath, filePath)
-			return nil
-		}
-
-		return errors.NewStorageError("failed to read checksum sidecar %s", sidecarPath, err)
-	}
-
-	sidecar, err := io.ReadAll(io.LimitReader(f, maxSidecarSize))
-	_ = f.Close()
-
-	if err != nil {
-		return errors.NewStorageError("failed to read checksum sidecar %s", sidecarPath, err)
-	}
-
-	fields := strings.Fields(string(sidecar))
-	if len(fields) == 0 {
-		return errors.NewProcessingError("checksum sidecar %s is empty", sidecarPath)
-	}
-
-	expected := strings.ToLower(fields[0])
-
-	if len(expected) != sha256.Size*2 {
-		return errors.NewProcessingError("checksum sidecar %s is malformed: %q is not a hex-encoded SHA-256 digest", sidecarPath, fields[0])
-	}
-
-	if _, err := hex.DecodeString(expected); err != nil {
-		return errors.NewProcessingError("checksum sidecar %s is malformed: %q is not a hex-encoded SHA-256 digest", sidecarPath, fields[0])
-	}
-
-	// The standard sha256sum layout names the file the checksum belongs to as
-	// the second field. When present, it must match filePath's own basename —
-	// otherwise the sidecar was paired with the wrong snapshot, and reporting
-	// that as a checksum mismatch would misdirect the operator.
-	if len(fields) > 1 && fields[1] != filepath.Base(filePath) {
-		return errors.NewProcessingError("checksum sidecar %s belongs to %q, not to %s", sidecarPath, fields[1], filepath.Base(filePath))
-	}
 
 	if st, statErr := os.Stat(filePath); statErr == nil {
 		logger.Infof("[verifyChecksum] verifying %s (%s bytes) against %s; this reads the whole file", filePath, formatNumber(uint64(st.Size())), sidecarPath)
@@ -1574,6 +1969,61 @@ func verifyChecksum(logger ulogger.Logger, filePath string) error {
 	logger.Infof("[verifyChecksum] checksum verified for %s against %s", filePath, sidecarPath)
 
 	return nil
+}
+
+// readChecksumSidecar returns the lower-case hex SHA-256 recorded in the
+// "<filePath>.sha256" sidecar, or "" (with a warning) when there is none. A
+// sidecar that is empty, malformed or names another file is an error.
+func readChecksumSidecar(logger ulogger.Logger, filePath string) (string, error) {
+	sidecarPath := filePath + checksumSidecarExtension
+
+	// maxSidecarSize bounds the sidecar read: a genuine sidecar is a hex digest
+	// plus an optional filename, well under 1KB. Anything larger is not a
+	// sidecar (e.g. the snapshot file itself, copied to the wrong name), and
+	// reading it in full would pull an arbitrarily large file into memory.
+	const maxSidecarSize = 4096
+
+	f, err := os.Open(sidecarPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			logger.Warnf("[verifyChecksum] no checksum sidecar %s found for %s; proceeding without checksum verification", sidecarPath, filePath)
+			return "", nil
+		}
+
+		return "", errors.NewStorageError("failed to read checksum sidecar %s", sidecarPath, err)
+	}
+
+	sidecar, err := io.ReadAll(io.LimitReader(f, maxSidecarSize))
+	_ = f.Close()
+
+	if err != nil {
+		return "", errors.NewStorageError("failed to read checksum sidecar %s", sidecarPath, err)
+	}
+
+	fields := strings.Fields(string(sidecar))
+	if len(fields) == 0 {
+		return "", errors.NewProcessingError("checksum sidecar %s is empty", sidecarPath)
+	}
+
+	expected := strings.ToLower(fields[0])
+
+	if len(expected) != sha256.Size*2 {
+		return "", errors.NewProcessingError("checksum sidecar %s is malformed: %q is not a hex-encoded SHA-256 digest", sidecarPath, fields[0])
+	}
+
+	if _, err := hex.DecodeString(expected); err != nil {
+		return "", errors.NewProcessingError("checksum sidecar %s is malformed: %q is not a hex-encoded SHA-256 digest", sidecarPath, fields[0])
+	}
+
+	// The standard sha256sum layout names the file the checksum belongs to as
+	// the second field. When present, it must match filePath's own basename —
+	// otherwise the sidecar was paired with the wrong snapshot, and reporting
+	// that as a checksum mismatch would misdirect the operator.
+	if len(fields) > 1 && fields[1] != filepath.Base(filePath) {
+		return "", errors.NewProcessingError("checksum sidecar %s belongs to %q, not to %s", sidecarPath, fields[1], filepath.Base(filePath))
+	}
+
+	return expected, nil
 }
 
 // formatNumber formats a number with commas as thousands separators.

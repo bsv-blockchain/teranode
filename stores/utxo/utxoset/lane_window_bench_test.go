@@ -125,24 +125,23 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	// The first grant at or above the cap height was handed out at that height.
 	from := tip - uint32(shape.windowBlocks) + 1
 
-	st, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from, MarginBlocks: 1}, func([]utxo.LaneWindowRecord) error { return nil })
+	st, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
 	b.StopTimer()
 
 	require.Equal(b, shape.unminedBlocks*shape.perBlock, today)
-	require.Equal(b, uint64((shape.windowBlocks+1)*shape.perBlock), st.Records)
+	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock), st.Records)
 
 	b.ReportMetric(float64(today), "today_records")
 	b.ReportMetric(todayTook.Seconds(), "today_s")
 	b.ReportMetric(float64(st.Records), "window_records")
 	b.ReportMetric(st.Duration.Seconds(), "window_s")
 	b.ReportMetric(float64(st.Bytes)/float64(st.Records), "window_bytes/record")
-	b.ReportMetric(float64(st.MarginRecords), "margin_records")
 	b.ReportMetric(float64(st.Records)/float64(today), "read_ratio")
 	b.ReportMetric(float64(st.Records)/st.Duration.Seconds(), "window_records/s")
 
-	b.Logf("%s: today read %d in %s; window read %d (%d in the margin), %d bytes, in %s: ratio %.1f, %.0f records/s",
-		shape.name, today, todayTook, st.Records, st.MarginRecords, st.Bytes, st.Duration, float64(st.Records)/float64(today),
+	b.Logf("%s: today read %d in %s; window read %d, %d bytes, in %s: ratio %.1f, %.0f records/s",
+		shape.name, today, todayTook, st.Records, st.Bytes, st.Duration, float64(st.Records)/float64(today),
 		float64(st.Records)/st.Duration.Seconds())
 }

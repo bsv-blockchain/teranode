@@ -1343,24 +1343,11 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
 
-	// The block's lane map rows, at utxostore_laneMigration shadow. They are measured, never
-	// acted on, so rows that do not even parse are dropped and the block is stored without them.
-	if len(request.LaneMapRows) > 0 {
-		laneBlock := lane.BlockPeer
-		if request.LaneMapRowsOwnBlock {
-			laneBlock = lane.BlockOwn
-		}
-
-		switch laneRows, laneErr := laneMapRowsFromProto(request.LaneMapRows); {
-		case laneErr != nil:
-			lane.CountRowInsertFailure(laneBlock)
-			b.logger.Warnf("[Blockchain][AddBlock][%s] dropping its lane map rows: %v", header.Hash().String(), laneErr)
-		case request.LaneMapRowsOwnBlock:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithOwnBlockLaneMapRows(laneRows))
-		default:
-			storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithLaneMapRows(laneRows))
-		}
-	}
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {
@@ -1656,8 +1643,8 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 	return &blockchain_api.AssignBlockIDResponse{BlockId: id}, nil
 }
 
-// maxLaneHolderBytes is the longest holder name a hand-out accepts. Each hand-out keeps its holder
-// for ever in the insert-only lane_handout table, so the length has to be bounded.
+// maxLaneHolderBytes is the longest holder name a hand-out accepts. A hand-out keeps its holder in
+// lane_handout unless a handover replaces it untaken, so the length has to be bounded.
 const maxLaneHolderBytes = 256
 
 // OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
@@ -1689,11 +1676,11 @@ func (b *Blockchain) RenewLaneLease(ctx context.Context, req *blockchain_api.Ren
 	}
 
 	res, err := renewLaneLease(ctx, b.store, b.settings, lane.Renewal{
-		Lease:     id,
-		Lane:      l,
-		Rate:      req.GetRate(),
-		WantGrant: req.GetWantGrant(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Lease:       id,
+		Lane:        l,
+		Rate:        req.GetRate(),
+		WantGrant:   req.GetWantGrant(),
+		CurrentLast: req.GetCurrentLast(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1718,7 +1705,7 @@ func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.R
 		Lease:     id,
 		Lane:      l,
 		LastTaken: req.GetLastTaken(),
-		Settles:   lane.Settles{First: req.GetSettlesFirst(), LastTaken: req.GetSettlesLastTaken()},
+		Handover:  req.GetHandover(),
 	})
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
@@ -1742,8 +1729,78 @@ func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.Get
 	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
 }
 
-// GetLaneCapGrants returns, for each lane with one, the first grant handed out at or above a
-// height, for block assembly's restart dry run.
+// GetLaneMapRowsInParts returns one block's lane map rows as parts on a stream, each within
+// laneMapRowsPartBytes, so a reader can load a block's rows whatever their size. A block with no
+// rows sends no part.
+func (b *Blockchain) GetLaneMapRowsInParts(req *blockchain_api.GetLaneMapRowsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsResponse]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneMapRowsInParts",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	rows, err := b.store.LaneMapRows(ctx, req.GetBlockId())
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	for _, part := range splitLaneMapRows(laneMapRowsToProto(rows), laneMapRowsPartBytes) {
+		if err = stream.Send(&blockchain_api.GetLaneMapRowsResponse{Rows: part}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only.
+func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, err := chainhash.NewHash(req.GetBlockHash())
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane map rows block hash", err))
+	}
+
+	rows, err := laneMapRowsFromProto(req.GetRows())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// InsertLaneMapRowsInParts is InsertLaneMapRows for rows sent as parts on one stream, for a block
+// whose rows pass the message size limit. It inserts them in one call to the store, so in one
+// transaction, and only once the client has ended the stream after its last part
+// (receiveLaneMapRowsParts): a stream that breaks first inserts nothing.
+func (b *Blockchain) InsertLaneMapRowsInParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "InsertLaneMapRowsInParts",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, rows, err := receiveLaneMapRowsParts(stream)
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	return stream.SendAndClose(&emptypb.Empty{})
+}
+
+// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
+// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
+// block assembly's restart dry run.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),
@@ -1767,6 +1824,45 @@ func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.G
 	}
 
 	return resp, nil
+}
+
+// GetLaneConversionFinished reports whether the newest recorded historical lane conversion segment
+// is complete, which makes lane input strict at utxostore_laneMigration shadow.
+func (b *Blockchain) GetLaneConversionFinished(ctx context.Context, _ *emptypb.Empty) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneConversionFinished",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	finished, err := laneConversionFinished(ctx, b.store)
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneConversionFinishedResponse{Finished: finished}, nil
+}
+
+// laneConversionFinished reports whether the newest recorded conversion segment is complete. A
+// later segment converts what was written after an earlier one, so only the newest decides; with
+// none recorded, no conversion has run.
+func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (bool, error) {
+	segments, err := store.LaneConversionSegments(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if len(segments) == 0 {
+		return false, nil
+	}
+
+	newest := segments[0].ID
+	for _, seg := range segments[1:] {
+		if seg.ID > newest {
+			newest = seg.ID
+		}
+	}
+
+	return store.LaneConversionComplete(ctx, newest)
 }
 
 // leaseFromRequest checks the lease ID and lane a request names.
@@ -1795,6 +1891,11 @@ func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings 
 
 	if len(holder) > maxLaneHolderBytes {
 		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder is %d bytes, above %d", len(holder), maxLaneHolderBytes)
+	}
+
+	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
+	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
 	}
 
 	_, meta, err := store.GetBestBlockHeader(ctx)
@@ -1829,7 +1930,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		Lane:          r.Lane,
 		Rate:          r.Rate,
 		WantGrant:     r.WantGrant,
-		Settles:       r.Settles,
+		CurrentLast:   r.CurrentLast,
 		GrantMin:      tSettings.BlockChain.LaneGrantMin,
 		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
 	}
@@ -1843,12 +1944,13 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 		req.Height = meta.Height
 	}
 
-	g, granted, closed, err := store.RenewLaneLease(ctx, req)
+	g, granted, recorded, closed, err := store.RenewLaneLease(ctx, req)
 	if err != nil {
 		return lane.RenewResult{}, err
 	}
 
-	if granted {
+	// A grant repeated after a lost reply writes no row, so it is not counted again.
+	if recorded {
 		prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
 	}
 
@@ -1858,7 +1960,7 @@ func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings
 func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
 	initPrometheusMetrics()
 
-	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Settles: r.Settles})
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
 	if err != nil {
 		return false, err
 	}
@@ -4279,6 +4381,16 @@ func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_a
 		FileType:       req.FileType,
 		StoreType:      int32(req.StoreType),
 		DeleteAtHeight: req.DeleteAtHeight,
+		KeepLater:      req.KeepLater,
+	}
+
+	// The keep-later mode is bounded as ExtendBlobDeletion is, so a caller with no deadline cannot
+	// wait on a row lock for ever.
+	if req.KeepLater {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, extendBlobDeletionTimeout)
+		defer cancel()
 	}
 
 	id, err := storeWithBlobDeletion.ScheduleBlobDeletion(ctx, schedReq)
@@ -4325,6 +4437,30 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 		Cancelled: true,
 		Message:   "Deletion cancelled",
 	}, nil
+}
+
+// extendBlobDeletionTimeout bounds one ExtendBlobDeletion in the store.
+const extendBlobDeletionTimeout = 30 * time.Second
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error) {
+	storeWithBlobDeletion, ok := b.store.(interface {
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
+	})
+	if !ok {
+		return nil, errors.NewStorageError(errStoreNoBlobDeletion)
+	}
+
+	// Bounded here too, so a caller with no deadline cannot wait on a row lock for ever.
+	ctx, cancel := context.WithTimeout(ctx, extendBlobDeletionTimeout)
+	defer cancel()
+
+	extended, err := storeWithBlobDeletion.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return &blockchain_api.ExtendBlobDeletionResponse{Extended: extended}, nil
 }
 
 // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.

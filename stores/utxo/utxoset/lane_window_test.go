@@ -11,14 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// readWindow reads the restart window from fromHeight with a one-block margin and returns its
-// records by hash.
+// readWindow reads the restart window from fromHeight and returns its records by hash.
 func readWindow(t *testing.T, s *Store, ctx context.Context, fromHeight uint32) (map[chainhash.Hash]utxo.LaneWindowRecord, utxo.LaneWindowStats) {
 	t.Helper()
 
 	got := map[chainhash.Hash]utxo.LaneWindowRecord{}
 
-	st, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: fromHeight, MarginBlocks: 1}, func(batch []utxo.LaneWindowRecord) error {
+	st, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: fromHeight}, func(batch []utxo.LaneWindowRecord) error {
 		for _, r := range batch {
 			_, dup := got[r.Hash]
 			require.False(t, dup, "%s read twice", r.Hash)
@@ -48,14 +47,14 @@ func createAt(t *testing.T, s *Store, ctx context.Context, sats uint64, height u
 	return tx
 }
 
-// The window is tx_body from the start height less the margin, then tx_body_carry, each with its
+// The window is tx_body from the start height, then tx_body_carry, each with its
 // identity row. An older parent a spend inside the window touched is not read: tx_body is
 // partitioned by when a transaction was created, and a spend writes no body.
 func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 	s, ctx := newLaneStore(t)
 
 	old := createAt(t, s, ctx, 1_001, 100, lane.Pack(3, 1))
-	margin := createAt(t, s, ctx, 1_002, 199, lane.Pack(3, 2))
+	below := createAt(t, s, ctx, 1_002, 199, lane.Pack(3, 2))
 	inside := createAt(t, s, ctx, 1_003, 200, lane.Pack(3, 3))
 	later := createAt(t, s, ctx, 1_004, 250, lane.Pack(4, 9))
 	noPosition := createAt(t, s, ctx, 1_005, 210, lane.None)
@@ -80,19 +79,15 @@ func TestReadLaneWindowReadsTheRowsCreatedInsideIt(t *testing.T) {
 
 	got, st := readWindow(t, s, ctx, 200)
 
-	want := []*bt.Tx{margin, inside, later, noPosition, gone, loser, coinbase, child, carried}
+	want := []*bt.Tx{inside, later, noPosition, gone, loser, coinbase, child, carried}
 	require.Len(t, got, len(want))
 	require.Equal(t, uint64(len(want)), st.Records)
 	require.NotContains(t, got, *old.TxIDChainHash(), "an old parent a spend touched is not read")
+	require.NotContains(t, got, *below.TxIDChainHash(), "created one block below the start")
 
 	for _, tx := range want {
 		require.Contains(t, got, *tx.TxIDChainHash())
 	}
-
-	require.True(t, got[*margin.TxIDChainHash()].InMargin)
-	require.Equal(t, uint64(1), st.MarginRecords)
-	require.True(t, st.MarginKnown)
-	require.False(t, got[*inside.TxIDChainHash()].InMargin)
 
 	require.Equal(t, lane.Pack(3, 3), got[*inside.TxIDChainHash()].LanePosition)
 	require.Equal(t, lane.Pack(4, 9), got[*later.TxIDChainHash()].LanePosition)

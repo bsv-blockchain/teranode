@@ -178,7 +178,7 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, txStore blob.Store
 		txStore:                      txStore,
 		validator:                    validatorClient,
 		blockchainClient:             blockchainClient,
-		unminedTxGate:                blockchain.NewUnminedTxGate(logger, blockchainClient, blockchain.UnminedTxRoutePropagation),
+		unminedTxGate:                blockchain.NewUnminedTxGate(logger, blockchainClient, tSettings, blockchain.UnminedTxRoutePropagation),
 		validatorKafkaProducerClient: validatorKafkaProducerClient,
 		validatorHTTPAddr:            tSettings.Validator.HTTPAddress,
 		banList:                      banList,
@@ -841,7 +841,7 @@ const syncRefusalDataKey = "unmined_tx_refused_while_syncing"
 // newSyncRefusalError returns the error for a transaction the gate refused
 // because the node is syncing (issue 2003).
 func newSyncRefusalError(txID string) error {
-	e := errors.NewServiceUnavailableError("[ProcessTransaction][%s] node is syncing and accepts no unmined transactions until it reaches the chain tip", txID)
+	e := errors.NewServiceUnavailableError("[ProcessTransaction][%s] node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is", txID)
 	e.SetData(syncRefusalDataKey, true)
 
 	return e

@@ -485,19 +485,38 @@ func (u *Server) readTxFromReader(body io.ReadCloser) (tx *bt.Tx, err error) {
 // where the position goes into the subtree; the block path's levels, which drop the metadata, do
 // not. blessMissing also calls it at shadow, on both paths, for a record that names a mined block,
 // before the already-mined check's lanes shadow. The position is only measured, so a failure to read it leaves it at zero, where the
-// transaction is counted as one without a position, and is not an error.
-func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md *meta.Data) {
+// transaction is counted as one without a position, and is not an error. Under strict lane input
+// it is: this is an authoritative read of a record this node stores, and the record must have one.
+func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md *meta.Data) error {
 	if !u.laneShadow() || lane.Valid(md.LanePosition) {
-		return
+		return nil
 	}
 
 	withLane, err := u.utxoStore.Get(ctx, hash, fields.LanePosition)
-	if err != nil || withLane == nil {
+	if err == nil && withLane != nil {
+		md.LanePosition = withLane.LanePosition
+	} else {
 		u.logger.Debugf("[fillLanePosition][%s] lane position not read: %v", hash.String(), err)
-		return
 	}
 
-	md.LanePosition = withLane.LanePosition
+	if err != nil && u.laneStrict() {
+		return errors.NewProcessingError("[fillLanePosition][%s] lane position not read under strict lane input", hash.String(), err)
+	}
+
+	return u.strictStorePosition(hash, md.LanePosition)
+}
+
+// strictStorePosition refuses, under strict lane input, a record the store returned without a
+// valid own lane position. It is an authoritative answer for a record this node stores, which must
+// carry one; nothing repairs it.
+func (u *Server) strictStorePosition(hash *chainhash.Hash, position uint64) error {
+	if !u.laneStrict() || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("[subtreevalidation][%s] the store returned no valid lane position (%d) under strict lane input", hash.String(), position)
 }
 
 // blessMissingTransaction validates a transaction and retrieves its metadata,
@@ -666,7 +685,9 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 		// read, and such a record that came back without its position counts no_position even
 		// though the store holds one.
 		if len(txMeta.BlockIDs) > 0 {
-			u.fillLanePosition(ctx, tx.TxIDChainHash(), txMeta)
+			if err = u.fillLanePosition(ctx, tx.TxIDChainHash(), txMeta); err != nil {
+				return nil, unlockFailed, err
+			}
 		}
 
 		r.CompareBlocks(lanereader.ReaderSubtreeAlreadyMined, view, *tx.TxIDChainHash(), txMeta.LanePosition, txMeta.BlockIDs)
@@ -1171,7 +1192,8 @@ func (u *Server) waitForRetryOrPriority(ctx context.Context, subtreeHash string,
 
 // storeSubtreeFiles writes a validated subtree's files, all with one expiry: its meta, and beside it
 // its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow), then the subtree
-// file once both are written.
+// file once both are written. A failed lane bitmaps write fails the call as a failed meta write
+// does, so the subtree is not stored and its next validation writes both again.
 func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "storeSubtreeFiles",
 		tracing.WithParentStat(stat),
@@ -1191,20 +1213,26 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 	// as "this subtree is done", so it is written beside the meta rather than before it: at
 	// shadow a subtree waits for no extra write in turn. Every return waits for it, so no write
 	// outlives the call.
-	waitForBitmaps := func() {}
+	waitForBitmaps := func() error { return nil }
 
 	if laneBitmaps != nil {
 		bitmapsWritten := make(chan struct{})
 
+		var bitmapsErr error
+
 		go func() {
 			defer close(bitmapsWritten)
 
-			u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
+			bitmapsErr = u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
 		}()
 
 		defer func() { <-bitmapsWritten }()
 
-		waitForBitmaps = func() { <-bitmapsWritten }
+		waitForBitmaps = func() error {
+			<-bitmapsWritten
+
+			return bitmapsErr
+		}
 	}
 
 	// The meta is written before the subtree, not beside it. The .subtree file is what
@@ -1244,7 +1272,9 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 		return errors.NewProcessingError("[ValidateSubtreeInternal][%s] failed to serialize subtree", subtreeHash.String(), err)
 	}
 
-	waitForBitmaps()
+	if err = waitForBitmaps(); err != nil {
+		return err
+	}
 
 	u.logger.Debugf("[ValidateSubtreeInternal][%s] store subtree", subtreeHash.String())
 
@@ -1270,20 +1300,31 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 const laneBitmapsService = "subtreevalidation"
 
 // storeSubtreeLaneBitmaps writes a subtree's lane bitmaps file, before its subtree file and with
-// its expiry, so the block gate finds it beside the subtree. At shadow nothing acts on lanes, so
-// a failure to write it does not stop the subtree: it is logged and counted as write_failed, and
-// the block that lists the subtree counts its bitmaps as absent and goes without rows. A file
+// its expiry, so the block gate finds it beside the subtree. A write the store refuses, such as
+// one whose delete-at height the blockchain database could not schedule, returns a storage error
+// so the subtree is not stored without the file; the meta and subtree writes need the same
+// database. Bitmaps that cannot be encoded are a lane fault, not a store one, and at shadow
+// nothing acts on lanes, so they do not stop the subtree: they are logged and counted, and the
+// mined step writes the missing file again from the subtree's records. Either failure counts as
+// write_failed. A file
 // already there, from an earlier validation of the same subtree, is kept.
-func (u *Server) storeSubtreeLaneBitmaps(ctx context.Context, subtreeHash *chainhash.Hash, bitmaps lane.SubtreeBitmaps, dah uint32) {
+func (u *Server) storeSubtreeLaneBitmaps(ctx context.Context, subtreeHash *chainhash.Hash, bitmaps lane.SubtreeBitmaps, dah uint32) error {
 	data, err := lane.EncodeSubtreeBitmaps(bitmaps)
-	if err == nil {
-		err = u.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, data, options.WithDeleteAt(dah))
+	if err != nil {
+		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
+		u.logger.Warnf("[ValidateSubtreeInternal][%s] storing the subtree without its lane bitmaps file, which could not be encoded; the mined step writes it again: %v", subtreeHash.String(), err)
+
+		return nil
 	}
 
-	if err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
-		lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
-		u.logger.Warnf("[ValidateSubtreeInternal][%s] failed to store subtree lane bitmaps, its block will go without lane rows: %v", subtreeHash.String(), err)
+	err = u.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, data, options.WithDeleteAt(dah))
+	if err == nil || errors.Is(err, errors.ErrBlobAlreadyExists) {
+		return nil
 	}
+
+	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
+
+	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane bitmaps", subtreeHash.String(), err)
 }
 
 // getSubtreeTxHashes retrieves transaction hashes for a subtree from a remote source.
@@ -1501,6 +1542,18 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 	txMetaSlice []metaSliceItem, blockHeight uint32, blockIds map[uint32]bool, keepAside bool, validationOptions ...validator.Option) (err error) {
 	u.logger.Debugf("[validateSubtree][%s] blessing %d missing txs", subtreeHash.String(), len(missingTxs))
 
+	// Reject a nil transaction up front, before anything spawns a goroutine. A
+	// nil check inside the per-level loop (after earlier iterations have already
+	// called g.Go) returns without g.Wait(), leaking the goroutines already
+	// started for that level: they keep validating, spending and creating in the
+	// UTXO store and writing txMetaSlice/lockedHashes after this function — and
+	// ValidateSubtreeInternal — have returned (issue #1974).
+	for _, mt := range missingTxs {
+		if mt.tx == nil {
+			return errors.NewProcessingError("[validateSubtree][%s] missing transaction is nil", subtreeHash.String())
+		}
+	}
+
 	var (
 		mTx          missingTx
 		missingCount atomic.Uint32
@@ -1573,9 +1626,8 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 			tx := mTx.tx
 			txIdx := mTx.idx
 
-			if tx == nil {
-				return errors.NewProcessingError("[validateSubtree][%s] missing transaction is nil", subtreeHash.String())
-			}
+			// A nil tx is rejected up front, before any goroutine starts (see the
+			// pre-pass above), so the leak path through a mid-level return is gone.
 
 			// process each transaction in the background, since the transactions are all batched into the utxo store
 			g.Go(func() error {
@@ -1673,7 +1725,16 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 
 					// The position goes into the subtree's lane bitmaps; fill it if the answer
 					// came without one.
-					u.fillLanePosition(gCtx, tx.TxIDChainHash(), txMeta)
+					if fillErr := u.fillLanePosition(gCtx, tx.TxIDChainHash(), txMeta); fillErr != nil {
+						errorsFound.Add(1)
+						failures.add(*tx.TxIDChainHash(), fillErr)
+
+						firstErrorOnce.Do(func() {
+							firstError = fillErr
+						})
+
+						return nil
+					}
 
 					txMetaSlice[txIdx] = metaSliceItem{
 						fee:          txMeta.Fee,

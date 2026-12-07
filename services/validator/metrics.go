@@ -154,6 +154,10 @@ var (
 	// has the tx Kafka consumer paused, 0 otherwise.
 	prometheusKafkaBackpressurePaused prometheus.Gauge
 
+	// prometheusKafkaCheckpointPaused is 1 while the unmined transaction gate
+	// has the tx Kafka consumer paused because height reads fail, 0 otherwise.
+	prometheusKafkaCheckpointPaused prometheus.Gauge
+
 	// prometheusKafkaBackpressurePauseTotal counts pause transitions.
 	prometheusKafkaBackpressurePauseTotal prometheus.Counter
 
@@ -529,6 +533,15 @@ func _initPrometheusMetrics() {
 			Name:      "set_tx_meta",
 			Help:      "Histogram of validator set tx meta",
 			Buckets:   util.MetricsBucketsMilliSeconds,
+		},
+	)
+
+	prometheusKafkaCheckpointPaused = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "kafka_checkpoint_paused",
+			Help:      "1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise",
 		},
 	)
 

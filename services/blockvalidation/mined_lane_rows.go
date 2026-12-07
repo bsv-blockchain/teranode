@@ -1,0 +1,156 @@
+package blockvalidation
+
+import (
+	"bufio"
+	"context"
+	"maps"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
+
+// storeMinedLaneRows is the mined step's lane part, at utxostore_laneMigration shadow: it inserts the
+// block's rows from its lane bitmaps files (laneRows) before setTxMinedStatus sets mined_set, for
+// every block, one this node mined included. The rows list the block's coinbase in the coinbase
+// lane at the block's ID (meta.ID), so a block of only its coinbase takes one row. The insert is
+// insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
+// block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
+// returns an error, which leaves mined_set false for the retry.
+// withoutRecord is the number of the block's transactions stored without a record (laneRows):
+// quick validation's commit knows it; the setMined worker passes 0, so such a transaction counts
+// as a mismatch there, and the rows still go in. members is what the block's mined write returned
+// for its members' own lane positions, nil when the run made no mined write (quick validation's
+// commit); once the rows are in, the membership check compares the two (checkLaneMembership).
+func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, unsetMined bool, withoutRecord uint64,
+	members *utxo.MinedLanePositions) error {
+	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	rows, err := u.laneBlockRows(ctx, block, meta.ID, withoutRecord)
+	if err != nil {
+		return err
+	}
+
+	taken := rows.Taken
+
+	if len(rows.Rows) > 0 {
+		if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), rows.Rows); err != nil {
+			if !u.rowsStoredBeforeCoinbaseLane(ctx, block, meta.ID, rows.Rows) {
+				lane.CountRowInsertFailure(lane.BlockPeer)
+
+				return errors.NewServiceError("[setTxMined][%s] storing the block's lane map rows", block.Hash().String(), err)
+			}
+
+			// The block keeps its rows stored before coinbases took the coinbase lane, which are the
+			// built rows less the coinbase's, so the check compares those.
+			taken = maps.Clone(rows.Taken)
+			delete(taken, lane.CoinbaseLane)
+		}
+	}
+
+	u.checkLaneMembership(block, meta.ID, taken, members)
+
+	return nil
+}
+
+// rowsStoredBeforeCoinbaseLane reports whether block already has rows that are rows without its
+// coinbase's: a block whose mined step stored rows before coinbases took the coinbase lane and runs
+// again, after an upgrade between that insert and mined_set or after the block is validated again.
+// Rows are insert-only, so the block keeps them. The insert of rows less the coinbase's checks them
+// against the stored ones and, since some are stored, writes nothing.
+func (u *BlockValidation) rowsStoredBeforeCoinbaseLane(ctx context.Context, block *model.Block, blockID uint32, rows []lane.MapRow) bool {
+	withoutCoinbase := make([]lane.MapRow, 0, len(rows))
+
+	for _, r := range rows {
+		if r.Lane != lane.CoinbaseLane {
+			withoutCoinbase = append(withoutCoinbase, r)
+		}
+	}
+
+	if len(withoutCoinbase) == len(rows) || len(withoutCoinbase) == 0 {
+		return false
+	}
+
+	// With nothing stored the first insert failed for another reason, and this one must not write.
+	stored, err := u.blockchainClient.LaneMapRows(ctx, blockID)
+	if err != nil || len(stored) == 0 {
+		return false
+	}
+
+	if err = u.blockchainClient.InsertLaneMapRows(ctx, block.Hash(), withoutCoinbase); err != nil {
+		return false
+	}
+
+	u.logger.Warnf("[setTxMined][%s] block %d keeps the lane map rows stored before coinbases took the coinbase lane, which do not list its coinbase", block.Hash().String(), blockID)
+
+	return true
+}
+
+// rewriteSubtreeLaneBitmaps writes the lane bitmaps file of the subtree at index i of block, whose
+// file is missing or unreadable, from the positions of the subtree's records, read as subtree
+// validation reads an existing record's (fillLanePosition). The block is stored, so the subtree's
+// other files are kept: they are the block's own data. The subtree is read from its validated file,
+// or from its to-check file when there is none, as the block's own loader does.
+func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *model.Block, i int) (lane.LaneBitmaps, error) {
+	hash := block.Subtrees[i]
+
+	reader, err := u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtree)
+	if subtreeAbsent(err) {
+		reader, err = u.subtreeStore.GetIoReader(ctx, hash[:], fileformat.FileTypeSubtreeToCheck)
+	}
+
+	if err != nil {
+		return nil, errors.NewStorageError("[setTxMined][%s] reading subtree %d (%s) to write its lane bitmaps", block.Hash().String(), i, hash.String(), err)
+	}
+
+	st := &subtreepkg.Subtree{}
+	err = st.DeserializeFromReader(bufio.NewReader(reader))
+	_ = reader.Close()
+
+	if err != nil {
+		return nil, errors.NewStorageError("[setTxMined][%s] reading subtree %d (%s) to write its lane bitmaps", block.Hash().String(), i, hash.String(), err)
+	}
+
+	if err = model.ValidateSubtreeMatchesKey(st, hash); err != nil {
+		return nil, errors.NewStorageError("[setTxMined][%s] subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+	}
+
+	nodes := st.Nodes
+	hashes := make([]*chainhash.Hash, 0, len(nodes))
+
+	for j := range nodes {
+		if i == 0 && j == 0 && nodes[j].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
+		}
+
+		hashes = append(hashes, &nodes[j].Hash)
+	}
+
+	q := newQuickLanePositions()
+	u.readExistingLanePositions(ctx, q, i, hashes)
+
+	if q.hasFailed() {
+		return nil, errors.NewStorageError("[setTxMined][%s] reading the lane positions of subtree %d (%s)", block.Hash().String(), i, hash.String(), q.failed)
+	}
+
+	lanes := q.subtreeBitmaps(i + 1)[i]
+
+	data, err := lane.EncodeSubtreeBitmaps(lane.SubtreeBitmaps{SubtreeHash: *hash, Lanes: lanes})
+	if err != nil {
+		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+	}
+
+	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
+		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(block.Height+u.subtreeBlockHeightRetention)); err != nil {
+		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+	}
+
+	return lanes, nil
+}

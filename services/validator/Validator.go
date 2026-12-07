@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -39,6 +40,7 @@ import (
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/rejectedtx"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/cespare/xxhash/v2"
 	"github.com/ordishs/gocore"
@@ -382,6 +384,12 @@ type Validator struct {
 	// inBlockShedRecoveryDelay overrides inBlockShedRecoveryDelay for tests; zero means the default.
 	shedRecovery             shedRecovery
 	inBlockShedRecoveryDelay time.Duration
+
+	// stuckFlagJudge, when set, replaces the judge refusedSpendCheck builds for the lane migration
+	// step, so a test can judge at rows and lanes without a lane index.
+	stuckFlagJudge utxo.StuckFlagJudge
+	// stuckFlagChecks limits each refused parent to one stuck-flag check a window; nil checks every time.
+	stuckFlagChecks *utxo.RecentStuckFlagChecks
 }
 
 // mtpLoadWindow is a half-open height range [From, To) that an in-flight
@@ -414,6 +422,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoStore:                           store,
 		blockAssembler:                      ba,
 		stats:                               gocore.NewStat("validator"),
+		stuckFlagChecks:                     utxo.NewRecentStuckFlagChecks(refusedSpendCheckWindow),
 		txmetaKafkaProducerClient:           txMetaKafkaProducerClient,
 		rejectedTxKafkaProducerClient:       rejectedTxKafkaProducerClient,
 		policyRejectedTxKafkaProducerClient: policyRejectedTxKafkaProducerClient,
@@ -846,8 +855,8 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 	// parent is mined) rather than needing distinct handling. The retry budget is
 	// shared and left as the existing validator_txlocked_maxRetries setting rather
 	// than a new one, since both cases need the same short tolerance for the same
-	// underlying race. Set maxRetries to 0 to disable and return the error immediately
-	// to the caller.
+	// underlying race. Set maxRetries to 0 to disable the retries; the stuck-flag check
+	// on the give-up branch below still runs before the error is returned.
 	maxRetries := v.settings.Validator.TxLockedMaxRetries
 	if maxRetries < 0 {
 		ctxLogger.Errorf("[ValidateWithOptions] invalid TxLockedMaxRetries (%d); clamping to 0", maxRetries)
@@ -860,13 +869,23 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 
 	// Loop runs maxRetries+1 times: 1 initial attempt + maxRetries retries.
 	// e.g. maxRetries=3 → attempts 0,1,2,3 → 1 initial + 3 retries with 10/20/40ms backoff.
+	// refusedSpends is what the last attempt's spend returned when the store refused it.
+	var refusedSpends []*utxo.Spend
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+		refusedSpends = nil
+		txMetaData, err = v.validateInternalSpends(ctx, tx, blockHeight, validationOptions, &refusedSpends)
 
 		// If no error, or the error is neither TX_LOCKED nor TX_CREATING, break immediately (don't retry)
 		locked := errors.Is(err, errors.ErrTxLocked)
 		creating := errors.Is(err, errors.ErrTxCreating)
 		if err == nil || (!locked && !creating) {
+			// The stores cap their error at ten failed inputs, so a refusal for a stuck flag can
+			// sit behind other failures; its parent is found from the spends instead.
+			if v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
+				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+			}
+
 			break
 		}
 
@@ -875,9 +894,10 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 			condition = "TX_CREATING"
 		}
 
-		// TX_LOCKED/TX_CREATING error on the last attempt — give up. This is the
-		// alertable signal that the budget is too short for this node's load: BSV has no
-		// mempool, so on the client-facing paths the transaction is simply gone — the
+		// TX_LOCKED/TX_CREATING error on the last attempt — give up, unless the stuck-flag
+		// check below clears the parent at lanes. This is the alertable signal that the budget
+		// is too short for this node's load: BSV has no mempool, so on the client-facing paths
+		// a transaction given up on is simply gone — the
 		// propagation surfaces hand the submitter a 409 and keep nothing, and the Kafka
 		// intake runs WithLogErrorAndMoveOn. The one path that survives it is legacy p2p
 		// relay, which parks the tx in netsync's orphan pool and revalidates it once when
@@ -885,6 +905,14 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 		if attempt >= maxRetries {
 			prometheusValidatorParentCommitExhausted.WithLabelValues(condition).Inc()
 			ctxLogger.Warnf("[ValidateWithOptions] %s for tx %s after %d retries, giving up: %v", condition, tx.TxID(), attempt, err)
+
+			// Only now, so the normal race with a parent still committing never pays for a check: a
+			// flag left by a failed unlock or a killed create, on a parent mined on the main chain,
+			// is checked here (lanes design, "Stuck locked and creating flags"). At lanes a clear
+			// earns the spend one more try.
+			if v.retryAfterStuckFlags(ctx, ctxLogger, validationOptions, refusedSpends) {
+				txMetaData, err = v.validateInternal(ctx, tx, blockHeight, validationOptions)
+			}
 
 			break
 		}
@@ -940,9 +968,13 @@ func (v *Validator) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHei
 
 				txID := tx.TxIDChainHash().String()
 
+				// The reason is re-broadcast network-wide by p2p, so it carries
+				// the error codes (plus at most one fixed reject literal) rather
+				// than the raw, input-shaped error text; see util/rejectedtx. The
+				// full error is still returned to the caller.
 				m := &kafkamessage.KafkaRejectedTxTopicMessage{
 					TxHash: txID,
-					Reason: err.Error(),
+					Reason: rejectedtx.Reason(err),
 					PeerId: "", // Empty peer_id indicates internal rejection
 				}
 
@@ -1103,9 +1135,15 @@ func (v *Validator) publishRejectedTx(ctx context.Context, ctxLogger ulogger.Log
 // Returns:
 //   - *meta.Data: Transaction metadata if validation succeeds, includes fee calculations
 //   - error: Detailed validation error with specific reason if validation fails
+func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options) (*meta.Data, error) {
+	return v.validateInternalSpends(ctx, tx, blockHeight, validationOptions, nil)
+}
+
+// validateInternalSpends is validateInternal, and when the store refuses the spend, refused (if not
+// nil) receives the spends it returned, so ValidateWithOptions can name the refused parents.
 //
 //gocognit:ignore
-func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options) (txMetaData *meta.Data, err error) {
+func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, blockHeight uint32, validationOptions *Options, refused *[]*utxo.Spend) (txMetaData *meta.Data, err error) {
 	// this caches the tx hash in the object for the duration of all operations. It's immutable, so not a problem
 	tx.SetTxHash(tx.TxIDChainHash())
 	txID := tx.TxIDChainHash().String()
@@ -1189,6 +1227,13 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 				}
 
 				if txMeta != nil {
+					if err = v.existingLanePosition(ctx, tx.TxIDChainHash(), txMeta); err != nil {
+						err = errors.NewProcessingError("[Validate][%s] failed to read the lane position of a transaction whose parents were evicted", txID, err)
+						span.RecordError(err)
+
+						return nil, err
+					}
+
 					return txMeta, nil
 				}
 			}
@@ -1311,15 +1356,18 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 	// operation; the store reverses the spends if the create fails (except on
 	// ErrTxExists, which leaves the spends in place and is handled below)
 	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes); err != nil {
+		if refused != nil {
+			*refused = spentUtxos
+		}
+
 		if errors.Is(err, errors.ErrTxExists) {
 			// create phase: the tx already exists in the store
 			prometheusValidatorExistingTx.Inc()
 
 			v.logger.Debugf("[Validate][%s] tx already exists in store, not sending to block assembly: %v", txID, err)
 
-			txMetaData = &meta.Data{}
-			if err = v.utxoStore.GetMeta(decoupledCtx, tx.TxIDChainHash(), txMetaData); err != nil {
-				return nil, errors.NewProcessingError("[Validate][%s] failed to get tx meta data from store", txID, err)
+			if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
+				return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 			}
 
 			// The transaction is already durably present; a resubmit is an
@@ -1356,6 +1404,10 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		}
 
 		if known, ok := v.knownTxResubmission(decoupledCtx, tx, spentUtxos); ok {
+			if err = v.existingLanePosition(decoupledCtx, tx.TxIDChainHash(), known); err != nil {
+				return nil, errors.NewProcessingError("[Validate][%s] failed to read the resubmitted transaction's lane position", txID, err)
+			}
+
 			return known, nil
 		}
 
@@ -1457,6 +1509,11 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 
 							return nil, err
 						}
+
+						// No lane position is read here: under strict lane input a failed or missing read
+						// would return before the mark below and leave the record and its descendants
+						// unmarked. The answer is a conflicting verdict; subtree validation, the one caller
+						// that keeps its metadata, reads the position itself (fillLanePosition).
 
 						// Tx already exists — ensure it and all its spending descendants are marked conflicting.
 						// NOTE: cascaded descendants may still be in the subtree processor's in-memory template
@@ -1583,10 +1640,9 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		}
 
 		// At utxostore_laneMigration shadow block assembly builds its subtrees' lane bitmaps from
-		// the LanePosition on the meta the create returned. utxoset and Aerospike, which lanes
-		// Phase 1 covers, set it to the position they wrote. The SQL UTXO store writes the column
-		// and returns 0, so on SQLite or Postgres every handoff is 0. A 0 is counted by block
-		// assembly, and the tx is still mined.
+		// the LanePosition on the meta the create returned, which each store sets to the position it
+		// wrote. A record created without one hands over 0, which block assembly counts, and the tx
+		// is still mined.
 		if v.laneShadow() {
 			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}
@@ -1824,7 +1880,7 @@ func (v *Validator) validateInternal(ctx context.Context, tx *bt.Tx, blockHeight
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
-		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes); txMetaErr != nil {
+		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
 	}
@@ -2106,7 +2162,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 		return nil, nil, allParentsMissing, err
 	}
 
-	return utxoHeights, parentLanePositions(tx, inputLanes), false, nil
+	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), false, nil
 }
 
 // laneShadow reports whether lane positions are on (utxostore_laneMigration shadow or later): the
@@ -2116,47 +2172,141 @@ func (v *Validator) laneShadow() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.Stamps()
 }
 
-// parentLanePositions turns one lane position per input into one per distinct parent, in the order
-// subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
-// returns nil for nil, and for a transaction with no inputs.
-func parentLanePositions(tx *bt.Tx, inputLanes []uint64) []uint64 {
-	if inputLanes == nil || len(tx.Inputs) == 0 {
+// existingTxMeta reads the metadata of a transaction whose create found it already stored. With
+// lane positions on it reads the stored record's own lane position in the same read, the position
+// that won, so the txmeta entry names it and never the position this attempt proposed and burnt.
+// Under strict lane input a record without a valid position is refused.
+func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error) {
+	getMeta := func(ctx context.Context) (*meta.Data, error) {
+		data := &meta.Data{}
+		if err := v.utxoStore.GetMeta(ctx, hash, data); err != nil {
+			return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
+		}
+
+		return data, nil
+	}
+
+	if !v.laneShadow() {
+		return getMeta(ctx)
+	}
+
+	// The caller may hold the transaction's lock on a context that is never cancelled, and this read
+	// can wait in the store's batcher, so it is bounded like existingLanePosition's.
+	readCtx, cancel := v.lockedReadContext(ctx)
+	defer cancel()
+
+	data, err := v.utxoStore.Get(readCtx, hash, existingTxMetaFields...)
+
+	noRecord := err == nil && data == nil
+	if noRecord {
+		err = errors.NewProcessingError("the store returned no record for existing transaction %s", hash)
+	}
+
+	if err != nil {
+		if !v.laneStrict() {
+			// Before strict input the position is lane metadata only, so the answer stands without it,
+			// read as it was before lane positions.
+			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read failed: %v", hash, err)
+
+			// Bounded afresh, for the same lock as the read before it.
+			metaCtx, metaCancel := v.lockedReadContext(ctx)
+			defer metaCancel()
+
+			return getMeta(metaCtx)
+		}
+
+		if noRecord {
+			// Counted as existingLanePosition counts it: no record confirms the position.
+			lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+		}
+
+		return nil, errors.NewProcessingError("failed to get tx meta data from store", err)
+	}
+
+	if err = v.strictExistingPosition(hash, data.LanePosition); err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+// lockedReadContext bounds a store read by the store's per-operation timeout, or 5 s when it is unset.
+func (v *Validator) lockedReadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	readTimeout := v.settings.UtxoStore.DBTimeout
+	if readTimeout <= 0 {
+		readTimeout = 5 * time.Second
+	}
+
+	return context.WithTimeout(ctx, readTimeout)
+}
+
+// existingTxMetaFields is what existingTxMeta reads with lane positions on: utxo.MetaFields and the
+// record's own lane position. Unlike utxoset's GetMeta it leaves out ConflictingChildren, which no
+// reader of the validator's answer uses.
+var existingTxMetaFields = append(slices.Clone(utxo.MetaFields), fields.LanePosition)
+
+// existingLanePosition sets data.LanePosition from the record the store holds for hash, at shadow
+// and later, for the paths that answer a submission with a record already stored whose metadata
+// came from elsewhere: the resubmission check and the DAH grace. Under strict lane input a record
+// that cannot be read, is absent, or has no valid position is refused.
+func (v *Validator) existingLanePosition(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	if !v.laneShadow() {
 		return nil
 	}
 
-	positions := make([]uint64, 0, len(tx.Inputs))
+	// The resubmission caller holds the transaction's lock on a context that is never cancelled;
+	// the DAH grace check runs before that lock, on the caller's context. Either way the read is
+	// bounded by the store's per-operation timeout.
+	readCtx, cancel := v.lockedReadContext(ctx)
+	defer cancel()
 
-	// A few inputs are compared directly; a wide transaction, a consolidation of thousands of
-	// parents, uses a set so the cost stays linear in its inputs.
-	if len(tx.Inputs) <= parentLaneLinearMax {
-		parents := make([]chainhash.Hash, 0, len(tx.Inputs))
+	withLane, err := v.utxoStore.Get(readCtx, hash, fields.LanePosition)
+	if err != nil {
+		if !v.laneStrict() {
+			// Before strict input the position is lane metadata only, so the answer stands without it.
+			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read failed: %v", hash, err)
 
-		for i, input := range tx.Inputs {
-			parent := *input.PreviousTxIDChainHash()
-			if !slices.Contains(parents, parent) {
-				parents = append(parents, parent)
-				positions = append(positions, inputLanes[i])
-			}
+			return nil
 		}
 
-		return positions
+		return err
 	}
 
-	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+	if withLane == nil {
+		if !v.laneStrict() {
+			v.logger.Warnf("[Validate][%s] answering with the stored record without its lane position, whose read returned no record", hash)
 
-	for i, input := range tx.Inputs {
-		parent := *input.PreviousTxIDChainHash()
-		if _, ok := seen[parent]; !ok {
-			seen[parent] = struct{}{}
-			positions = append(positions, inputLanes[i])
+			return nil
 		}
+
+		// The caller's metadata may carry a position, but not one this read confirmed.
+		lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+		return errors.NewProcessingError("the store returned no record for existing transaction %s, whose lane position strict lane input requires", hash)
 	}
 
-	return positions
+	data.LanePosition = withLane.LanePosition
+
+	return v.strictExistingPosition(hash, data.LanePosition)
 }
 
-// parentLaneLinearMax is the most inputs parentLanePositions compares directly.
-const parentLaneLinearMax = 16
+// strictExistingPosition refuses, under strict lane input, a stored record's own lane position that
+// is missing or invalid.
+func (v *Validator) strictExistingPosition(hash *chainhash.Hash, position uint64) error {
+	if !v.laneStrict() || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("existing transaction %s has no valid lane position (%d), which strict lane input requires", hash, position)
+}
+
+// laneStrict reports whether this process refuses lane input without its required positions
+// (settings.UtxoStoreSettings.LaneStrict).
+func (v *Validator) laneStrict() bool {
+	return v.settings != nil && v.settings.UtxoStore.LaneStrict()
+}
 
 // twoPhaseCommitTransaction marks the transaction as spendable.
 //
@@ -2364,6 +2514,11 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		outpoints []utxo.Outpoint
 		// The lanes shadow of this check, at shadow only (inputLanes is set only then).
 		shadow parentShadow
+		// laneRefusal is the first parent read without a valid lane position under strict lane
+		// input. It is returned only once every input has resolved without a verdict, so a
+		// transaction with an input this resolution finds invalid gets that verdict whatever its
+		// input order.
+		laneRefusal error
 	)
 
 	if inputLanes != nil {
@@ -2382,6 +2537,10 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			}
 
 			if inputLanes != nil {
+				if laneRefusal == nil {
+					laneRefusal = v.checkParentLanePosition(txID, parentTxHash, pf.LanePosition)
+				}
+
 				inputLanes[inputIdx] = pf.LanePosition
 				shadow.compareBlocks(lanereader.ReaderSubtreePrefetch, parentTxHash, pf.LanePosition, pf.IsCoinbase, pf.BlockIDs)
 			}
@@ -2394,7 +2553,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 	}
 
 	if len(outpoints) == 0 {
-		return utxoHeights, false, nil
+		return finishParentLanes(utxoHeights, laneRefusal)
 	}
 
 	answers, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
@@ -2437,12 +2596,41 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		tx.Inputs[inputIdx].PreviousTxScript = answer.LockingScript
 
 		if inputLanes != nil {
+			if laneRefusal == nil {
+				laneRefusal = v.checkParentLanePosition(txID, parentTxHash, answer.LanePosition)
+			}
+
 			inputLanes[inputIdx] = answer.LanePosition
 			shadow.compare(lanereader.ReaderValidator, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
 
+	return finishParentLanes(utxoHeights, laneRefusal)
+}
+
+// finishParentLanes ends a parent resolution in which no input gave a verdict: with the strict lane
+// refusal held back for it, counted once, or with the heights.
+func finishParentLanes(utxoHeights []uint32, laneRefusal error) ([]uint32, bool, error) {
+	if laneRefusal != nil {
+		lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+		return nil, false, laneRefusal
+	}
+
 	return utxoHeights, false, nil
+}
+
+// checkParentLanePosition is the refusal, under strict lane input, of a parent read that came back
+// without a valid lane position: the child's copy of it would be missing, and no read repairs that.
+// It is a processing error, never a verdict on the transaction, so the caller returns it only when
+// no input gave a verdict, and it comes before any spend. With lane input not strict a missing
+// position is counted where the txmeta goes out, as before.
+func (v *Validator) checkParentLanePosition(txID string, parent chainhash.Hash, position uint64) error {
+	if lane.Valid(position) || !v.laneStrict() {
+		return nil
+	}
+
+	return errors.NewProcessingError("[Validate][%s] parent transaction %s has no valid lane position (%d), which strict lane input requires", txID, parent, position)
 }
 
 func everyParentNotFound(answers []utxo.ParentOutput) bool {
@@ -2509,6 +2697,44 @@ func createCaller(validationOptions *Options) utxo.Caller {
 	return utxo.CallerValidator
 }
 
+// refusedSpendCheckWindow is how long the validator waits before checking the same refused parent
+// again: anyone can submit children of a parent, and each check reads every record of it.
+const refusedSpendCheckWindow = 30 * time.Second
+
+// retryAfterStuckFlags checks the parents the spends were refused on for stuck flags, and reports
+// whether the spend should be tried once more.
+func (v *Validator) retryAfterStuckFlags(ctx context.Context, logger ulogger.Logger, validationOptions *Options, spends []*utxo.Spend) bool {
+	parents := utxo.RefusedSpendParents(spends)
+	if len(parents) == 0 {
+		return false
+	}
+
+	return v.refusedSpendCheck(validationOptions).Check(ctx, logger, parents)
+}
+
+// refusedSpendCheck is the stuck-flag check for a spend the store refused TX_LOCKED or TX_CREATING,
+// labelled with the create's caller (utxo.NewRefusedSpendCheck says what each lane migration step
+// does).
+func (v *Validator) refusedSpendCheck(validationOptions *Options) utxo.RefusedSpendCheck {
+	if v.settings == nil {
+		return utxo.RefusedSpendCheck{}
+	}
+
+	check := utxo.NewRefusedSpendCheck(v.utxoStore, v.settings.UtxoStore.LaneMigration, v.blockchainClient, lanereader.Current(), createCaller(validationOptions).String())
+	// At lanes a block's transactions are checked every time, since a check skipped there would fail
+	// the block although another transaction's check cleared the parent. At shadow and rows a check
+	// clears nothing and the spend is not retried, so the window holds for them too. InBlock is set by
+	// subtree validation over the gRPC API, which trusts its callers' flags (security_level_grpc).
+	if !validationOptions.InBlock || !check.Clears() {
+		check.Recent = v.stuckFlagChecks
+	}
+	if v.stuckFlagJudge != nil && check.Active() {
+		check.Judge = v.stuckFlagJudge
+	}
+
+	return check
+}
+
 // CreateInUtxoStore stores transaction metadata in the UTXO store without
 // spending any inputs (SpendAndCreate with WithCreateOnly).
 // Returns transaction metadata and error if storage fails.
@@ -2541,13 +2767,19 @@ func (v *Validator) CreateInUtxoStore(ctx context.Context, tx *bt.Tx, blockHeigh
 }
 
 // sendTxMetaToKafka publishes data on the txmeta topic. parentLanes is the lane position of each
-// distinct parent in TxInpoints parent order, nil when the caller read none.
-func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, parentLanes []uint64) error {
+// distinct parent in TxInpoints parent order, nil when the caller read none. noRecord is set when
+// the caller created no record for the transaction (SkipUtxoCreation), so data has no own position.
+func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, parentLanes []uint64, noRecord bool) error {
 	startKafka := time.Now()
 
-	metaBytes, action, err := v.txMetaPayload(data, parentLanes)
+	metaBytes, action, err := v.txMetaPayload(data, parentLanes, noRecord)
 	if err != nil {
 		return errors.NewProcessingError("error serializing tx meta data for tx %s", txHash.String(), err)
+	}
+
+	// Strict lane input skipped an entry this caller cannot carry positions for; it is counted.
+	if metaBytes == nil {
+		return nil
 	}
 
 	if len(metaBytes) > 2048 {
@@ -2594,10 +2826,12 @@ func (v *Validator) sendTxMetaToKafka(data *meta.Data, txHash *chainhash.Hash, p
 // position is valid, as for a transaction spending an output created before lane positions were
 // on, it is MetaBytes followed by the own position (WireActionADDOwn), which subtree validation
 // caches as it is and reads when it builds the subtree's lane bitmaps. Otherwise, and always with
-// lane positions off, it is MetaBytes (WireActionADD). An entry that goes without the parents'
-// positions at shadow is counted with the reason, never refused: nothing decides on a lane
-// position yet, and Phase 1 measures how many entries carry them.
-func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte, byte, error) {
+// lane positions off, it is MetaBytes (WireActionADD). At shadow before the historical conversion
+// finishes, an entry that goes without the parents' positions is counted with the reason and sent.
+// Under strict lane input it is not sent: skipped with no payload and no error when the caller read
+// no parent positions (parentLanes nil) or created no record (noRecord), refused with an error
+// otherwise.
+func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecord bool) ([]byte, byte, error) {
 	if !v.laneShadow() {
 		b, err := data.MetaBytes()
 		return b, txmetacache.WireActionADD, err
@@ -2612,6 +2846,34 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64) ([]byte
 		}
 
 		reason = txmetacache.LaneMissEncode
+	}
+
+	// Under strict lane input only the lane encoding goes out. The entry is not sent, so a
+	// consumer that needs this transaction reads it from the store, which must answer with its
+	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend) or
+	// created no record (SkipUtxoCreation) cannot send
+	// one by design: that entry is skipped and counted, with no payload and no error. Any other
+	// refusal, such as a created record with no own position or parent positions that do not
+	// match the parents, is a fault and returned.
+	if v.laneStrict() {
+		switch {
+		case reason == txmetacache.LaneMissParentsNotRead && parentLanes == nil:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonParentsNotRead, 1)
+
+			return nil, 0, nil
+		case reason == txmetacache.LaneMissOwn && noRecord:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing, 1)
+
+			return nil, 0, nil
+		case reason == txmetacache.LaneMissOwn:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonOwnMissing, 1)
+		case reason == txmetacache.LaneMissEncode:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonMalformed, 1)
+		default:
+			lane.CountStrictRefusal("validator", lane.StrictTxMetaSent, lane.StrictReasonParentMissing, 1)
+		}
+
+		return nil, 0, errors.NewProcessingError("txmeta without every lane position (%s) is not sent under strict lane input", reason)
 	}
 
 	if lane.Valid(data.LanePosition) {

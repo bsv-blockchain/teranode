@@ -193,8 +193,16 @@ func (c *LocalClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.M
 	return c.store.LaneMapRows(ctx, blockID)
 }
 
+func (c *LocalClient) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	return insertStoredBlockLaneMapRows(ctx, c.store, blockHash, rows)
+}
+
 func (c *LocalClient) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	return c.store.LaneCapGrants(ctx, height)
+}
+
+func (c *LocalClient) LaneConversionFinished(ctx context.Context) (bool, error) {
+	return laneConversionFinished(ctx, c.store)
 }
 
 func (c *LocalClient) GetBlockStats(ctx context.Context) (*model.BlockStats, error) {
@@ -580,6 +588,11 @@ func (c *LocalClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, 
 
 // CancelBlobDeletion cancels a previously scheduled blob deletion.
 func (c *LocalClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	return false, errors.NewProcessingError(errNotImplemented)
+}
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *LocalClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
 	return false, errors.NewProcessingError(errNotImplemented)
 }
 

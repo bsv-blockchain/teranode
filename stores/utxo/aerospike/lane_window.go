@@ -44,11 +44,9 @@ var laneWindowBins = []string{
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
 // ReadLaneWindow reads block assembly's restart window for its dry run at utxostore_laneMigration
-// shadow: every record of the set whose last-update time is at or after w.From - w.Margin. It walks
-// the primary index with the last-update time as a filter expression, which the server answers
-// from the index, so only records inside the window are read from storage. Records the margin
-// added are counted with the rest: the read returns no last-update time to tell them by. A record
-// with no createdAt bin is a pagination record (NotMaster). The inputs of an external record are
+// shadow: every record of the set whose last-update time is at or after w.From. It walks the
+// primary index with the last-update time as a filter expression, which the server answers from
+// the index, so only records inside the window are read from storage. A record with no createdAt bin is a pagination record (NotMaster). The inputs of an external record are
 // not fetched; such records are counted in External.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
@@ -66,7 +64,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 	queries = min(max(queries, 1), laneWindowMaxQueries)
 
-	since := w.From.Add(-w.Margin).UnixNano()
+	since := w.From.UnixNano()
 
 	policy := partitionScanPolicy(util.GetAerospikeQueryPolicy(s.settings))
 	policy.FilterExpression = as.ExpGreaterEq(as.ExpLastUpdate(), as.ExpIntVal(since))

@@ -53,31 +53,24 @@ SELECT i.txid, i.lane_position, i.created_at, i.flags, i.fee, i.size_in_bytes, i
 
 // laneWindowRow is one tx_body or carry row of the window.
 type laneWindowRow struct {
-	txid     chainhash.Hash
-	inMargin bool
+	txid chainhash.Hash
 }
 
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
 // ReadLaneWindow reads block assembly's restart window for its dry run at utxostore_laneMigration
-// shadow: every tx_body row created at or above w.FromHeight - w.MarginBlocks, then every
-// tx_body_carry row, and one tx_ident read per transaction. Rows below w.FromHeight are InMargin.
-// A row with no identity row is Missing. It needs lane_position on tx_ident.
+// shadow: every tx_body row created at or above w.FromHeight, then every tx_body_carry row, and
+// one tx_ident read per transaction. A row with no identity row is Missing. It needs lane_position on tx_ident.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
 
 	var st utxo.LaneWindowStats
 
-	st.MarginKnown = true
-
 	if !s.laneColumn {
 		return st, errors.NewProcessingError("[utxoset] the restart window needs lane_position on tx_ident, which this database does not have")
 	}
 
-	from := int64(w.FromHeight) - int64(w.MarginBlocks)
-	if from < 0 {
-		from = 0
-	}
+	from := int64(w.FromHeight)
 
 	var (
 		lastHeight int32
@@ -95,9 +88,9 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 		)
 
 		if first {
-			height, err = s.laneWindowPage(ctx, &page, &st, w.FromHeight, laneWindowFirstSQL, from, laneWindowPage)
+			height, err = s.laneWindowPage(ctx, &page, &st, laneWindowFirstSQL, from, laneWindowPage)
 		} else {
-			height, err = s.laneWindowPage(ctx, &page, &st, w.FromHeight, laneWindowNextSQL, from, lastHeight, lastTxid, laneWindowPage)
+			height, err = s.laneWindowPage(ctx, &page, &st, laneWindowNextSQL, from, lastHeight, lastTxid, laneWindowPage)
 		}
 
 		if err != nil {
@@ -172,7 +165,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 }
 
 // laneWindowPage runs one tx_body page statement into page and returns the height of its last row.
-func (s *Store) laneWindowPage(ctx context.Context, page *[]laneWindowRow, st *utxo.LaneWindowStats, fromHeight uint32, query string, args ...any) (int32, error) {
+func (s *Store) laneWindowPage(ctx context.Context, page *[]laneWindowRow, st *utxo.LaneWindowStats, query string, args ...any) (int32, error) {
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read tx_body for the restart window", err)
@@ -194,7 +187,6 @@ func (s *Store) laneWindowPage(ctx context.Context, page *[]laneWindowRow, st *u
 
 		var row laneWindowRow
 		copy(row.txid[:], txid)
-		row.inMargin = height >= 0 && uint32(height) < fromHeight
 
 		*page = append(*page, row)
 		last = height
@@ -257,12 +249,6 @@ func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, st *u
 		rec, ok := found[LeafFor(page[i].txid[:])][page[i].txid]
 		if !ok {
 			rec = utxo.LaneWindowRecord{Hash: page[i].txid, Missing: true}
-		}
-
-		rec.InMargin = page[i].inMargin
-
-		if rec.InMargin {
-			st.MarginRecords++
 		}
 
 		batch = append(batch, rec)

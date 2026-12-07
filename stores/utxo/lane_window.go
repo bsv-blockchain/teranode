@@ -11,18 +11,15 @@ import (
 // utxostore_laneMigration shadow: every record written since the window's start (the lanes design,
 // "Job two: block assembly's restart"). Each store reads it by what it can bound a read with.
 type LaneWindow struct {
-	// From is the window's start: the hand-out time of the first grant at or above the cap height.
-	// Margin is how far before From the read begins, for the clocks of the store and the blockchain
-	// database being out of step. Aerospike reads every record last updated at or after
-	// From - Margin.
-	From   time.Time
-	Margin time.Duration
+	// From is the window's start: the earliest hand-out time over the lanes' cap grants
+	// (lane.CapGrant.HandedAt), but no earlier than the time the blockchain database recorded the cap
+	// block. Aerospike reads every record last updated at or after From.
+	From time.Time
 
-	// FromHeight is the window's start as a height: the height that first grant was handed out at.
-	// MarginBlocks is how far below it the read begins. utxoset reads every tx_body row created at
-	// or above FromHeight - MarginBlocks, and every row of tx_body_carry.
-	FromHeight   uint32
-	MarginBlocks uint32
+	// FromHeight is the window's start as a height: the lowest height over the lanes' cap grants
+	// (lane.CapGrant.Height), but no lower than the cap height. utxoset reads every tx_body row
+	// created at or above FromHeight, and every row of tx_body_carry.
+	FromHeight uint32
 }
 
 // LaneWindowRecord is one record a window read returned, with what the dry run judges it by.
@@ -44,8 +41,6 @@ type LaneWindowRecord struct {
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
-	// InMargin is a record read only because of the margin: utxoset sets it, Aerospike cannot tell.
-	InMargin bool
 }
 
 // LaneWindowStats is what a window read cost.
@@ -54,10 +49,6 @@ type LaneWindowStats struct {
 	Records uint64
 	// Bytes is the bytes of the values the read returned, as the store decoded them.
 	Bytes uint64
-	// MarginRecords is the records read only because of the margin, when the store can tell.
-	MarginRecords uint64
-	// MarginKnown reports whether the store can tell which records the margin added.
-	MarginKnown bool
 	// External is Aerospike records whose inputs are in the external store, which the read does
 	// not fetch; a reload would.
 	External uint64

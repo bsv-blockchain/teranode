@@ -90,9 +90,14 @@ func TestIndexLookupOverlappingRows(t *testing.T) {
 
 	c.add(10, 9, 10, rows10)
 	c.add(11, 10, 11, rows11)
-	c.tip(11)
+	c.add(12, 11, 12, []MapRow{{Lane: 9, First: 1, Last: 10, Tag: RowTagSeededRange}})
+	c.tip(12)
 
 	v := c.main()
+
+	// A seeded row answers like a range row and says it is the seeder's.
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 12, Height: 12, Seeded: true}, v.Lookup(Pack(9, 4)))
+	require.Equal(t, Answer{}, v.Lookup(Pack(9, 11)))
 
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 10, Height: 10}, v.Lookup(Pack(7, 150)))
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 11, Height: 11}, v.Lookup(Pack(7, 977)))
@@ -304,8 +309,8 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	require.Equal(t, BlockNotLoaded, state)
 	require.Equal(t, 2, c.idx.Snapshot().MainBlocksWithoutRows())
 
-	// A block of only its coinbase has nothing for a row to list: its empty rows are complete,
-	// and it does not count as a main-chain block without rows.
+	// A block of only its coinbase mined before the coinbase lane has no row: its empty rows are
+	// complete, and it does not count as a main-chain block without rows.
 	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 3, Height: 3, Hash: blockHash(3), Parent: blockHash(2), TxCount: 1}, nil))
 	c.tip(3)
 
@@ -316,6 +321,23 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	byRow, byFloor, hasRows := c.main().TakenBefore(3)
 	require.True(t, hasRows)
 	require.Zero(t, byRow+byFloor)
+
+	// One loaded before its mined step finished waits for its coinbase row like any other block.
+	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 4, Height: 4, Hash: blockHash(4), Parent: blockHash(3), TxCount: 1, RowsPending: true}, nil))
+	c.tip(4)
+
+	state, _ = c.idx.Snapshot().Block(4)
+	require.Equal(t, BlockNoRows, state)
+	require.Equal(t, 3, c.idx.Snapshot().MainBlocksWithoutRows())
+
+	got, err := c.idx.FillRows(4, rowsOf(t, CoinbaseLane, 4))
+	require.NoError(t, err)
+	require.True(t, got)
+	c.idx.Publish()
+
+	state, _ = c.idx.Snapshot().Block(4)
+	require.Equal(t, BlockHasRows, state)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 4, Height: 4}, c.main().Lookup(CoinbasePosition(4)))
 }
 
 func TestIndexTakenBefore(t *testing.T) {
@@ -457,6 +479,65 @@ func TestIndexAddBlockTwiceAddsItsRowsOnce(t *testing.T) {
 
 	require.Equal(t, 1, c.idx.Snapshot().Stats().Rows)
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 8)), "the second load's rows are ignored")
+}
+
+// FillRows gives a loaded block that has no rows and is not folded the rows inserted after it was
+// loaded, and does nothing for a folded block, one with rows, one of only its coinbase, one not
+// loaded, or no rows. Rows that do not parse are refused.
+func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
+	c := newTestChain(t, 2)
+
+	c.add(1, 0, 1)
+	c.add(2, 1, 2, rowsOf(t, 3, 5))
+	require.NoError(t, c.idx.AddBlock(IndexBlock{ID: 3, Height: 3, Hash: blockHash(3), Parent: blockHash(2), TxCount: 1}, nil))
+	c.add(4, 3, 4)
+	c.add(5, 4, 5)
+	c.tip(5) // blocks 1 to 3 fold
+
+	for _, tc := range []struct {
+		name string
+		id   uint32
+		rows []MapRow
+	}{
+		{"folded", 1, rowsOf(t, 3, 1)},
+		{"has rows", 2, rowsOf(t, 3, 6)},
+		{"coinbase only", 3, rowsOf(t, 3, 7)},
+		{"not loaded", 9, rowsOf(t, 3, 8)},
+		{"no rows", 4, nil},
+	} {
+		got, err := c.idx.FillRows(tc.id, tc.rows)
+		require.NoError(t, err, tc.name)
+		require.False(t, got, tc.name)
+	}
+
+	_, err := c.idx.FillRows(5, []MapRow{{Lane: 3, First: 0, Last: 1}})
+	require.Error(t, err, "a row that is not a range")
+
+	got, err := c.idx.FillRows(4, rowsOf(t, 3, 9))
+	require.NoError(t, err)
+	require.True(t, got)
+
+	got, err = c.idx.FillRows(4, rowsOf(t, 3, 10))
+	require.NoError(t, err)
+	require.False(t, got, "rows already held are never replaced")
+
+	c.idx.Publish()
+
+	a := c.main().Lookup(Pack(3, 9))
+	require.True(t, a.Mined)
+	require.Equal(t, uint32(4), a.BlockID)
+
+	for _, p := range []uint64{6, 7, 8, 10} {
+		require.False(t, c.main().Lookup(Pack(3, p)).Mined, "refused rows did not go in: %d", p)
+	}
+
+	// The filled rows fold like any others once the block is the settle depth deep.
+	c.add(6, 5, 6)
+	c.tip(6)
+
+	a = c.main().Lookup(Pack(3, 9))
+	require.True(t, a.Mined)
+	require.Equal(t, ViaFloor, a.Via, "folded into the floor")
 }
 
 // A row whose hole data does not parse is refused.
@@ -844,4 +925,44 @@ func TestIndexBeforeStartAfterAFold(t *testing.T) {
 	require.False(t, s.BeforeStart(Pack(7, 10)), "settled below the first folded row by a later block")
 	require.True(t, s.BeforeStart(Pack(7, 11)))
 	require.False(t, s.BeforeStart(Pack(7, 50)))
+}
+
+// Coinbase-lane rows: each block's coinbase takes its block's ID, and IDs need not rise with height.
+// Rival blocks at one height list different positions, and the floor settles only the coinbases of
+// folded main-chain blocks, so a fork block's coinbase stays listed however far the floor passes it.
+func TestIndexCoinbaseLaneWithForksAndOutOfOrderIDs(t *testing.T) {
+	c := newTestChain(t, 3)
+	coinbase := func(id uint32) []MapRow { return rowsOf(t, CoinbaseLane, uint64(id)) }
+
+	// Main chain by height: IDs 10, 12, 11, 13, 15, 17; block 14 is a rival of 15 at height 5.
+	c.add(10, 0, 1, coinbase(10))
+	c.add(12, 10, 2, coinbase(12))
+	c.add(11, 12, 3, coinbase(11))
+	c.add(13, 11, 4, coinbase(13))
+	c.add(15, 13, 5, coinbase(15))
+	c.add(14, 13, 5, coinbase(14))
+	c.add(17, 15, 6, coinbase(17))
+	c.tip(17) // heights 1 to 3 are 3 deep: folded
+
+	v := c.main()
+	for _, id := range []uint32{10, 11, 12} {
+		require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(CoinbasePosition(id)), "block %d's coinbase", id)
+	}
+
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 13, Height: 4}, v.Lookup(CoinbasePosition(13)))
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 15, Height: 5}, v.Lookup(CoinbasePosition(15)))
+	require.Equal(t, Answer{}, v.Lookup(CoinbasePosition(14)), "the rival block's coinbase is not on the main chain")
+
+	fork, ok := c.idx.Snapshot().ViewFrom(blockHash(14))
+	require.True(t, ok)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 14, Height: 5}, fork.Lookup(CoinbasePosition(14)))
+	require.Equal(t, Answer{}, fork.Lookup(CoinbasePosition(15)), "the main block's coinbase is not on the fork")
+
+	c.add(18, 17, 7, coinbase(18))
+	c.add(19, 18, 8, coinbase(19))
+	c.tip(19) // heights 4 and 5 fold, and the floor passes ID 14
+
+	v = c.main()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(CoinbasePosition(15)))
+	require.Equal(t, Answer{}, v.Lookup(CoinbasePosition(14)), "below the floor, the rival block's coinbase stays listed")
 }

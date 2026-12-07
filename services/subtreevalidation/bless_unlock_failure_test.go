@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
@@ -231,6 +232,32 @@ func TestBlessMissingTransactions_LevelUnlockFailureLeavesParentLocked(t *testin
 	stored := &meta.Data{}
 	require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), stored))
 	require.True(t, stored.Locked)
+}
+
+// TestBlessMissingTransactions_NilTxReturnsBeforeSpawning is the regression for #1974: a nil
+// transaction must be rejected before any goroutine starts. The old nil check lived inside the
+// per-level loop, so a nil mid-level returned without g.Wait() and leaked the goroutines already
+// started for that level — they kept spending/creating and writing txMetaSlice after this function
+// (and ValidateSubtreeInternal) had returned.
+func TestBlessMissingTransactions_NilTxReturnsBeforeSpawning(t *testing.T) {
+	ctx := context.Background()
+
+	server, store, txs, _ := newUnlockFailureServer(t, true, alwaysFail)
+	server.settings.SubtreeValidation.SpendBatcherSize = 10
+
+	valid := txs[1]
+	missing := []missingTx{{tx: valid, idx: 0}, {tx: nil, idx: 1}}
+	txMetaSlice := make([]metaSliceItem, len(missing))
+
+	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "missing transaction is nil")
+
+	// The nil was caught before any goroutine started: the valid tx was neither recorded in the
+	// slice nor blessed into the store, so there is no late writer racing this return.
+	require.False(t, txMetaSlice[0].isSet, "no tx may be processed when a nil is present in the batch")
+	stored := &meta.Data{}
+	require.Error(t, store.GetMeta(ctx, valid.TxIDChainHash(), stored), "the valid tx must not be blessed when the batch is rejected")
 }
 
 // unreadableStore writes normally and fails GetMeta, which is how a store that errors on reading
@@ -537,4 +564,32 @@ func TestProcessTransactionsInLevels_BlockSpendRuleViolationFailsTheLevel(t *tes
 			require.Equal(t, tc.txInvalid, errors.Is(err, errors.ErrTxInvalid))
 		})
 	}
+}
+
+// Under strict lane input a blessed transaction whose position cannot be read fails the subtree,
+// instead of leaving its metadata unset and the subtree accepted.
+func TestBlessMissingTransactions_StrictLaneInputFailsOnAnUnreadablePosition(t *testing.T) {
+	server, _, txs, _ := newUnlockFailureServer(t, true, alwaysFail)
+
+	server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	server.settings.UtxoStore.SetLaneConversionFinished(true)
+
+	// The answer carries no position, and the store holds no record to read one from.
+	server.validatorClient = &answeringValidator{Interface: server.validatorClient, answer: &meta.Data{Fee: 1, SizeInBytes: 1}}
+
+	missing := []missingTx{{tx: txs[1], idx: 0}}
+	txMetaSlice := make([]metaSliceItem, len(missing))
+
+	err := server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	require.ErrorContains(t, err, "lane position")
+	require.False(t, txMetaSlice[0].isSet)
+}
+
+type answeringValidator struct {
+	validator.Interface
+	answer *meta.Data
+}
+
+func (a *answeringValidator) ValidateWithOptions(context.Context, *bt.Tx, uint32, *validator.Options) (*meta.Data, error) {
+	return a.answer, nil
 }

@@ -940,7 +940,7 @@ func handleSendRawTransaction(ctx context.Context, s *RPCServer, cmd interface{}
 	if s.unminedTxGate.Refuses(ctx, tx.TxIDChainHash()) {
 		return nil, &bsvjson.RPCError{
 			Code:    bsvjson.ErrRPCClientInInitialDownload,
-			Message: "node is syncing and accepts no unmined transactions until it reaches the chain tip",
+			Message: "node is syncing, or not yet known to be past its highest checkpoint, and accepts no unmined transactions until it is",
 		}
 	}
 
