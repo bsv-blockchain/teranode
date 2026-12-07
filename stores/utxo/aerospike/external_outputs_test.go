@@ -305,6 +305,11 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 	countAt := len(good) - 4 - outputBytes - len(countBytes)
 	hugeCount := append(append(bytes.Clone(good[:countAt]), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), good[countAt+len(countBytes):]...)
 
+	// One more output than the blob holds, a count small enough to pass the nine-bytes-per-output
+	// check, must be refused before the table is allocated.
+	oneMore := bytes.Clone(good)
+	oneMore[countAt] = byte(len(parent.Outputs) + 1)
+
 	// Each varint in the blob, written wider than its value needs. go-bt refuses every one.
 	standard := parent.Bytes()
 	lastScript := *parent.Outputs[len(parent.Outputs)-1].LockingScript
@@ -326,6 +331,7 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 		{"a truncated transaction", fileformat.FileTypeTx, good[:len(good)/2], "could not read tx from stream", false},
 		{"a transaction cut before its locktime", fileformat.FileTypeTx, good[:len(good)-2], "could not read tx from stream", false},
 		{"an output count larger than the blob", fileformat.FileTypeTx, hugeCount, "blob ends before its outputs", false},
+		{"an output count one more than the blob holds", fileformat.FileTypeTx, oneMore, "blob ends before its outputs", false},
 		{"a wide input count", fileformat.FileTypeTx, widenVarInt(standard, 4, 3), "not minimally encoded", false},
 		{"a wide unlocking script length", fileformat.FileTypeTx, widenVarInt(standard, 4+1+36, 3), "not minimally encoded", false},
 		{"a wide output count", fileformat.FileTypeTx, widenVarInt(standard, standardCountAt, 3), "not minimally encoded", false},

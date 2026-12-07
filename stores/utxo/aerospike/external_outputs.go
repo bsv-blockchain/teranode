@@ -237,8 +237,8 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 }
 
 // blobCursor reads fields out of a blob held in memory. A read past the end, or a varint
-// that is not minimally encoded, sets short and returns nothing, so a parse runs to its end and
-// checks short once. nonMinimal says which of the two stopped it.
+// that is not minimally encoded, sets short, moves pos to the end and returns nothing, so a parse
+// runs to its end and checks short once. nonMinimal says which of the two stopped it.
 type blobCursor struct {
 	blob       []byte
 	pos        int
@@ -249,6 +249,7 @@ type blobCursor struct {
 func (c *blobCursor) take(n uint64) []byte {
 	if c.short || n > uint64(len(c.blob)-c.pos) {
 		c.short = true
+		c.pos = len(c.blob)
 
 		return nil
 	}
@@ -261,7 +262,21 @@ func (c *blobCursor) take(n uint64) []byte {
 
 // varInt reads a varint and refuses one wider than its value needs, as bt.VarInt.ReadFrom
 // does, so the decoding reader and this parse agree on a blob with a varint written too wide.
+// The one-byte form, nearly every varint in a transaction, is read here without a call.
 func (c *blobCursor) varInt() uint64 {
+	if pos := c.pos; pos < len(c.blob) {
+		if value := c.blob[pos]; value < 0xfd {
+			c.pos = pos + 1
+
+			return uint64(value)
+		}
+	}
+
+	return c.wideVarInt()
+}
+
+// wideVarInt reads a varint whose prefix is 0xfd, 0xfe or 0xff, for varInt.
+func (c *blobCursor) wideVarInt() uint64 {
 	prefix := c.take(1)
 	if prefix == nil {
 		return 0
@@ -298,6 +313,7 @@ func (c *blobCursor) varInt() uint64 {
 	if value < least {
 		c.short = true
 		c.nonMinimal = true
+		c.pos = len(c.blob)
 
 		return 0
 	}
@@ -413,13 +429,26 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 
 	h.writeVarInt(outputCount)
 
-	// A table entry is larger than the smallest output, so a table sized from a corrupt count
-	// could be larger than the blob. It starts at most the blob's size and grows as outputs parse.
-	slots := make([]externalOutputSlot, 0, min(outputCount, c.remaining()/externalOutputSlotBytes))
+	// The outputs are walked once before the table is sized, so a corrupt count that the blob
+	// does not hold is refused before a table of that many entries is allocated.
+	outputsStart := c.pos
+
+	for i := uint64(0); i < outputCount && !c.short; i++ {
+		c.take(8)
+		c.take(c.varInt())
+	}
+
+	if c.short {
+		return nil, 0, txBlobFault(key, c, "blob ends before its outputs")
+	}
+
+	c.pos = outputsStart
+
+	slots := make([]externalOutputSlot, outputCount)
 
 	kept := 0
 
-	for i := uint64(0); i < outputCount; i++ {
+	for i := range slots {
 		satoshis := c.take(8)
 		scriptLen := c.varInt()
 		start := c.pos
@@ -433,12 +462,10 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 		h.writeVarInt(scriptLen)
 		h.write(script)
 
-		slot := keptSlot(binary.LittleEndian.Uint64(satoshis), script, start, creationHeight, genesisHeight)
-		if slot.length != absentOutput {
+		slots[i] = keptSlot(binary.LittleEndian.Uint64(satoshis), script, start, creationHeight, genesisHeight)
+		if slots[i].length != absentOutput {
 			kept++
 		}
-
-		slots = append(slots, slot)
 	}
 
 	h.write(c.take(4))
