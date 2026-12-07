@@ -363,8 +363,8 @@ func (s *SQL) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, e
 // LaneMapRowsEndingAbove returns every map row of a lane whose last position is above the position
 // above, from every stored block at maxHeight or below, by block and first position, each checked.
 // A reader passes a floor's position minus one, so the rows covering the floor itself come back.
-// above is at most MaxPosition+1, which no row ends above. Rows of a block that is not stored are
-// not returned.
+// above is at most MaxPosition+1, which no row ends above; a larger one is refused. Rows of a block
+// that is not stored are not returned.
 func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
 	if above > lane.MaxPosition+1 {
 		return nil, errors.NewProcessingError("position %d is past the largest floor, %d", above, uint64(lane.MaxPosition)+1)

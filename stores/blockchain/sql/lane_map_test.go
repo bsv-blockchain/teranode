@@ -210,7 +210,7 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 		at1, at2 := uint32(id1), uint32(id2) //nolint:gosec // test block IDs
 
 		// Block 1, height 1, takes lane 7's 1 to 1,000. Block 2, height 2, takes 70,001 to 71,000 and
-		// position 600, a late-mined transaction below the floor. Block 99 is not stored.
+		// position 600, a row that ends below 999. Block 99 is not stored.
 		row1 := lane.MapRow{Lane: 7, First: 1, Last: 1_000, Tag: lane.RowTagRange}
 		late := lane.MapRow{Lane: 7, First: 600, Last: 600, Tag: lane.RowTagRange}
 		row2 := lane.MapRow{Lane: 7, First: 70_001, Last: 71_000, Tag: lane.RowTagRange}

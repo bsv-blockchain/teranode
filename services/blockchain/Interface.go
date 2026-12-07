@@ -124,7 +124,7 @@ type ClientI interface {
 	// LaneMapRowsEndingAbove returns every lane map row of a lane whose last position is above the
 	// position above, from every stored block at maxHeight or below, by block and first position,
 	// each checked. A reader passes a lane floor's position minus one, so the rows covering the floor
-	// itself come back. above is at most lane.MaxPosition+1.
+	// itself come back. above is at most lane.MaxPosition+1; a larger one is refused.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
