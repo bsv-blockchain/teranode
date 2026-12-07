@@ -225,8 +225,9 @@ type ClientI interface {
 	// GetBlockAssemblyProcessedBlock retrieves the block block assembly last finished
 	// moving to. It never waits on the subtree-processor main loop, so block validation's
 	// readiness wait uses it rather than GetBlockAssemblyState, which queues behind a
-	// block move. During a reset it reports the block from before the reset, or the
-	// common ancestor when the reset takes blocks off the chain.
+	// block move. During a reset it reports the block from before the reset, or, when the
+	// reset takes blocks off the chain from a block above their common ancestor, that
+	// ancestor.
 	//
 	// Parameters:
 	//   - ctx: Context for cancellation

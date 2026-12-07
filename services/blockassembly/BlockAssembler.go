@@ -179,9 +179,9 @@ type BlockAssembler struct {
 	// the saved tip it resumed from, with its generation. Block validation reads it without
 	// queueing on the subtree processor. Only a successful move, catch-up, reorg or reset
 	// raises it, and Start publishes it after the startup coinbase check. A reorg or reset
-	// that takes blocks off the chain lowers it to their common ancestor and changes the
-	// generation in the same store, before it removes their coinbases. It is nil until
-	// Start publishes it.
+	// that takes blocks off the chain changes the generation and, if the block is above their
+	// common ancestor, lowers it to that ancestor, in the same store, before it removes their
+	// coinbases. It is nil until Start publishes it.
 	processedBlock atomic.Pointer[processedTip]
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
@@ -2920,11 +2920,11 @@ func randomGeneration() uint64 {
 	return binary.LittleEndian.Uint64(seed[:])
 }
 
-// lowerProcessedBlockBelow lowers the processed block to the common ancestor of
-// moveBack, the blocks a reorg or reset is about to take off the chain, and changes its
-// generation, before the subtree processor removes their coinbases. Only a success raises
-// it again, so a failed move leaves it at the ancestor. Before Start has published it, it
-// stays unset.
+// lowerProcessedBlockBelow changes the processed block's generation before the subtree
+// processor removes the coinbases of moveBack, the blocks a reorg or reset is about to take
+// off the chain. If the block is above their common ancestor it also lowers it to that
+// ancestor; a block already at or below it, after an earlier failed move, stays. Only a
+// success raises it again. Before Start has published it, it stays unset.
 func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
 	if len(moveBack) == 0 {
 		return
