@@ -53,8 +53,9 @@ type ComputedFloor struct {
 	Prev *lane.StoredFloor
 	// Changed is set when the floor differs from Prev, and always without one: the floor to write.
 	Changed bool
-	// Err is set, and Floor empty, when the lane's floor could not be made, such as one whose
-	// listed positions pass lane.MaxFloorListedBytes. Readers then keep the lane's older floor.
+	// Err is set, and Floor empty but for its lane, when the lane's floor could not be made: a row
+	// too far above its previous floor, or listed positions past lane.MaxFloorListedBytes. Readers
+	// then keep the lane's older floor.
 	Err error
 }
 
@@ -129,7 +130,7 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) 
 		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
 	}
 
-	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, failed: map[uint8]error{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
 
 	if err = c.choosePrev(ctx); err != nil {
 		return nil, err
@@ -174,6 +175,9 @@ type floorCalc struct {
 
 	mu       sync.Mutex
 	builders map[uint8]*lane.FloorBuilder
+	// failed is each lane whose builder refused a row: it gets no floor, and its other rows are
+	// not folded.
+	failed map[uint8]error
 }
 
 // choosePrev picks each lane's valid floor.
@@ -351,12 +355,22 @@ func (c *floorCalc) foldBlock(ctx context.Context, m *model.BlockHeaderMeta) err
 			c.toGenesis = true
 		}
 
-		if err = b.Fold(m.ID, r); err != nil {
-			return err
-		}
+		c.fold(b, m.ID, r)
 	}
 
 	return nil
+}
+
+// fold folds one row into its lane's builder, and records a refusal against the lane alone. The
+// caller holds c.mu or runs alone.
+func (c *floorCalc) fold(b *lane.FloorBuilder, blockID uint32, r lane.MapRow) {
+	if _, failed := c.failed[r.Lane]; failed {
+		return
+	}
+
+	if err := b.Fold(blockID, r); err != nil {
+		c.failed[r.Lane] = err
+	}
 }
 
 // foldOlder folds, for each lane with a valid floor, the rows of blocks at or below its anchor on
@@ -408,9 +422,7 @@ func (c *floorCalc) foldOlder(ctx context.Context) error {
 				continue
 			}
 
-			if err := c.builders[l].Fold(r.BlockID, r.MapRow); err != nil {
-				return err
-			}
+			c.fold(c.builders[l], r.BlockID, r.MapRow)
 		}
 	}
 
@@ -424,6 +436,10 @@ func (c *floorCalc) results() ([]ComputedFloor, error) {
 		cf := ComputedFloor{Prev: c.prev[l]}
 
 		f, err := b.Floor()
+		if failed := c.failed[l]; failed != nil {
+			err = failed
+		}
+
 		if err != nil {
 			cf.Floor.Lane, cf.Err = l, err
 			out = append(out, cf)

@@ -126,6 +126,24 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 	})
 }
 
+// A lane whose row is too far above its floor to list gets an error and no floor; the other lanes
+// still get theirs.
+func TestComputeFloorsRefusesOneLaneAlone(t *testing.T) {
+	c := newChain(t, newStore(t, "sqlite"))
+
+	far := uint64(lane.MaxFloorListedBytes/8)<<16 + 1
+	a := c.minedLine(c.mined(nil, takes(t, 7, span(1, 10)...), takes(t, 9, far)), 2)
+
+	got, err := ComputeFloors(context.Background(), c.store, a.hash)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.NoError(t, got[0].Err)
+	require.Equal(t, uint64(11), got[0].Position)
+	require.Equal(t, uint8(9), got[1].Lane)
+	require.ErrorContains(t, got[1].Err, "too far above it")
+	require.Zero(t, got[1].Position)
+}
+
 // A floor reads no lease data: a clean close's untaken tail, granted again to the next lease, is
 // never passed, and a lapsed lease's untaken grant is one listed run.
 func TestComputeFloorsNeverPassesAHandedOverTail(t *testing.T) {

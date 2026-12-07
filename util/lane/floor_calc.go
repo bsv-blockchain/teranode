@@ -105,8 +105,9 @@ func (f *laneFloor) settledIn(bm *roaring64.Bitmap) *roaring64.Bitmap {
 // takes no lease data and has no exception for a clean close: a handed-over tail is the next
 // lease's grant, judged by rows like any other.
 type FloorBuilder struct {
-	lane uint8
-	fl   *laneFloor
+	lane  uint8
+	fl    *laneFloor
+	start uint64
 }
 
 // NewFloorBuilder starts lane laneNum's next floor from prev, or from position 1 with nothing
@@ -131,24 +132,25 @@ func NewFloorBuilder(laneNum uint8, prev *Floor) (*FloorBuilder, error) {
 		}
 	}
 
-	return &FloorBuilder{lane: laneNum, fl: fl}, nil
+	return &FloorBuilder{lane: laneNum, fl: fl, start: fl.floor}, nil
 }
 
-// maxFloorGap is the widest stretch above the floor one fold may list. Listed as one run it holds
-// a container per 65,536 positions, each at least 8 bytes encoded, so a wider one alone passes
-// MaxFloorListedBytes.
-const maxFloorGap = uint64(MaxFloorListedBytes/8) << 16
+// maxFloorSpan is how far above the floor a builder started from its rows may end: about 5.5 *
+// 10^11 positions, one Roaring container per 65,536 of them for each 8 bytes of
+// MaxFloorListedBytes. The fold lists every position from its floor to a row's end before the
+// rows that took them are folded, so this bounds the list a builder holds, whatever order its rows
+// come in.
+const maxFloorSpan = uint64(MaxFloorListedBytes/8) << 16
 
-// Fold folds one map row of block blockID into the floor. A row ending maxFloorGap or more above
-// the floor is refused before the fold lists that stretch, even when a row not yet folded would
-// take part of it.
+// Fold folds one map row of block blockID into the floor. A row ending maxFloorSpan or more above
+// the floor the builder started from is refused, and the lane gets no floor from this builder.
 func (b *FloorBuilder) Fold(blockID uint32, r MapRow) error {
 	if r.Lane != b.lane {
 		return errors.NewProcessingError("lane %d floor given block %d's row of lane %d", b.lane, blockID, r.Lane)
 	}
 
-	if r.Last >= b.fl.floor && r.Last-b.fl.floor >= maxFloorGap {
-		return errors.NewProcessingError("lane %d floor %d: block %d's row ending at %d would list more than the floor can hold", b.lane, b.fl.floor, blockID, r.Last)
+	if r.Last >= b.start && r.Last-b.start >= maxFloorSpan {
+		return errors.NewProcessingError("lane %d floor from %d: block %d's row ends at %d, too far above it to list", b.lane, b.start, blockID, r.Last)
 	}
 
 	ir, err := loadRow(blockID, r)
