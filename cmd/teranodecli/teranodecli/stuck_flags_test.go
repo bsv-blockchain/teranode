@@ -36,6 +36,30 @@ func (failingChecker) CheckBlockIsInCurrentChain(context.Context, []uint32) (boo
 	return false, errors.NewServiceError("chain down")
 }
 
+// tipAtReadStore records the store's height at its first stuck-flag read.
+type tipAtReadStore struct {
+	*utxosql.Store
+	firstRead *uint32
+}
+
+func (s tipAtReadStore) note() {
+	if *s.firstRead == 0 {
+		*s.firstRead = s.GetBlockHeight()
+	}
+}
+
+func (s tipAtReadStore) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxostore.StuckFlagState, error) {
+	s.note()
+
+	return s.Store.ReadStuckFlags(ctx, hash)
+}
+
+func (s tipAtReadStore) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxostore.StuckFlagDecision) (*utxostore.StuckFlagState, []utxostore.StuckFlagRecord, error) {
+	s.note()
+
+	return s.Store.ClearStuckFlags(ctx, hash, decide)
+}
+
 // tipFailingChain fails to read the chain tip; tipFailingStore fails to take it.
 type tipFailingChain struct{ blockchain.ClientI }
 
@@ -473,6 +497,20 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	out.Reset()
 	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &seededTx, block: &noTx, checkOnly: &clearIt}, chain, h.utxo, openSubtrees, &out))
 	require.Contains(t, out.String(), "1 transaction(s): 1 cleared")
+
+	// The store has the tip at its first read, even when no transaction is judged.
+	require.NoError(t, h.utxo.SetBlockHeight(1))
+
+	var firstRead uint32
+
+	out.Reset()
+	require.NoError(t, runClearStuckFlags(h.ctx, ulogger.TestLogger{}, h.settings, &clearStuckFlagsFlags{tx: &seededTx, block: &noTx, checkOnly: &clearIt}, chain, tipAtReadStore{Store: h.utxo, firstRead: &firstRead}, openSubtrees, &out))
+	require.Contains(t, out.String(), "1 with no flag")
+
+	nowTip, _, err := chain.GetBestHeightAndTime(h.ctx)
+	require.NoError(t, err)
+	require.Greater(t, nowTip, uint32(1))
+	require.Equal(t, nowTip, firstRead)
 
 	missing, _ := h.storeBlock(true, true, []*bt.Tx{h.auditTx()})
 

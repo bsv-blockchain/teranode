@@ -7,6 +7,8 @@ package blockchain
 
 import (
 	"context"
+	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -541,23 +543,130 @@ func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, er
 	return resp.GetAlreadyClosed(), nil
 }
 
-// LaneMapRows returns one block's lane map rows.
+// LaneMapRows returns one block's lane map rows. It reads them as parts on a stream, so a block's
+// rows can pass the message size limit. The connection's retry interceptor covers only one-message
+// calls, so the stream gets the same retries through util.RetryTransient, and each attempt starts
+// the rows afresh. From a blockchain service that has no such stream yet (an older release) it
+// reads them in one message, as before.
 func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	resp, err := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	var protoRows []*blockchain_api.LaneMapRow
+
+	err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+		var attemptErr error
+
+		protoRows, attemptErr = c.laneMapRowsInParts(ctx, blockID)
+
+		return attemptErr
+	})
+
+	if status.Code(err) == codes.Unimplemented {
+		resp, unaryErr := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+		if unaryErr != nil {
+			return nil, errors.UnwrapGRPC(unaryErr)
+		}
+
+		protoRows, err = resp.GetRows(), nil
+	}
+
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)
 	}
 
-	return laneMapRowsFromProto(resp.GetRows())
+	return laneMapRowsFromProto(protoRows)
 }
 
-// InsertLaneMapRows stores the lane map rows of a block already stored.
+// laneMapRowsInParts reads one block's lane map rows from a GetLaneMapRowsInParts stream. Its
+// error is the stream's, as gRPC returned it.
+func (c *Client) laneMapRowsInParts(ctx context.Context, blockID uint32) ([]*blockchain_api.LaneMapRow, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.GetLaneMapRowsInParts(streamCtx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []*blockchain_api.LaneMapRow
+
+	for {
+		part, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return rows, nil
+		}
+
+		if recvErr != nil {
+			return nil, recvErr
+		}
+
+		rows = append(rows, part.GetRows()...)
+	}
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored. Rows that fit in one part
+// (laneMapRowsPartBytes) go in one message, as before. Larger rows go as parts on one stream, which
+// the service inserts in one transaction once every part has arrived; the stream is retried through
+// util.RetryTransient, as the connection retries a one-message call. An older blockchain service,
+// which has no such stream, gets them in one message, as before, which it takes up to the message
+// size limit.
 func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
-	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: laneMapRowsToProto(rows)}); err != nil {
+	protoRows := laneMapRowsToProto(rows)
+
+	parts := splitLaneMapRows(protoRows, laneMapRowsPartBytes)
+	if len(parts) > 1 {
+		err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+			return c.insertLaneMapRowsInParts(ctx, blockHash, len(protoRows), parts)
+		})
+		if err == nil {
+			return nil
+		}
+
+		if status.Code(err) != codes.Unimplemented {
+			return errors.UnwrapGRPC(err)
+		}
+	}
+
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: protoRows}); err != nil {
 		return errors.UnwrapGRPC(err)
 	}
 
 	return nil
+}
+
+// insertLaneMapRowsInParts sends a block's rows, rowCount of them, as parts on one
+// InsertLaneMapRowsInParts stream and ends it after the last. A return before the last part is sent
+// cancels the stream, so the service sees it break and inserts nothing. An error after the stream is
+// ended leaves it unknown whether the rows went in; the insert is insert-only, so the caller's retry
+// settles it. Its error is the stream's, as gRPC returned it.
+func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainhash.Hash, rowCount int, parts [][]*blockchain_api.LaneMapRow) error {
+	if rowCount > math.MaxUint32 {
+		return errors.NewProcessingError("block %s has %d lane map rows, more than a stream can count", blockHash.String(), rowCount)
+	}
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.InsertLaneMapRowsInParts(streamCtx)
+	if err != nil {
+		return err
+	}
+
+	for _, part := range parts {
+		err = stream.Send(&blockchain_api.InsertLaneMapRowsPart{BlockHash: blockHash[:], RowCount: uint32(rowCount), Rows: part}) //nolint:gosec // checked above
+		if errors.Is(err, io.EOF) {
+			// The service ended the stream; its answer says why.
+			_, err = stream.CloseAndRecv()
+
+			return err
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	_, err = stream.CloseAndRecv()
+
+	return err
 }
 
 // LaneConversionFinished reports whether the newest recorded historical lane conversion segment is

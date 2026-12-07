@@ -64,6 +64,8 @@ const (
 	BlockchainAPI_ReleaseLaneLease_FullMethodName                    = "/blockchain_api.BlockchainAPI/ReleaseLaneLease"
 	BlockchainAPI_GetLaneMapRows_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetLaneMapRows"
 	BlockchainAPI_InsertLaneMapRows_FullMethodName                   = "/blockchain_api.BlockchainAPI/InsertLaneMapRows"
+	BlockchainAPI_InsertLaneMapRowsInParts_FullMethodName            = "/blockchain_api.BlockchainAPI/InsertLaneMapRowsInParts"
+	BlockchainAPI_GetLaneMapRowsInParts_FullMethodName               = "/blockchain_api.BlockchainAPI/GetLaneMapRowsInParts"
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
 	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
 	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
@@ -193,6 +195,10 @@ type BlockchainAPIClient interface {
 	GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error)
 	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
 	InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// InsertLaneMapRowsInParts is InsertLaneMapRows for rows too large for one message: the client sends them as parts on one stream, and the server inserts them in one transaction once the client has sent every part. A stream that ends any other way inserts nothing.
+	InsertLaneMapRowsInParts(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty], error)
+	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
+	GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error)
 	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
@@ -633,6 +639,38 @@ func (c *blockchainAPIClient) InsertLaneMapRows(ctx context.Context, in *InsertL
 	return out, nil
 }
 
+func (c *blockchainAPIClient) InsertLaneMapRowsInParts(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[0], BlockchainAPI_InsertLaneMapRowsInParts_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[InsertLaneMapRowsPart, emptypb.Empty]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_InsertLaneMapRowsInPartsClient = grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty]
+
+func (c *blockchainAPIClient) GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[1], BlockchainAPI_GetLaneMapRowsInParts_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetLaneMapRowsRequest, GetLaneMapRowsResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsInPartsClient = grpc.ServerStreamingClient[GetLaneMapRowsResponse]
+
 func (c *blockchainAPIClient) GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetLaneCapGrantsResponse)
@@ -725,7 +763,7 @@ func (c *blockchainAPIClient) RevalidateBlock(ctx context.Context, in *Revalidat
 
 func (c *blockchainAPIClient) Subscribe(ctx context.Context, in *SubscribeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Notification], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[0], BlockchainAPI_Subscribe_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[2], BlockchainAPI_Subscribe_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1156,6 +1194,10 @@ type BlockchainAPIServer interface {
 	GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error)
 	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
 	InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error)
+	// InsertLaneMapRowsInParts is InsertLaneMapRows for rows too large for one message: the client sends them as parts on one stream, and the server inserts them in one transaction once the client has sent every part. A stream that ends any other way inserts nothing.
+	InsertLaneMapRowsInParts(grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]) error
+	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
+	GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error
 	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
@@ -1357,6 +1399,12 @@ func (UnimplementedBlockchainAPIServer) GetLaneMapRows(context.Context, *GetLane
 }
 func (UnimplementedBlockchainAPIServer) InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method InsertLaneMapRows not implemented")
+}
+func (UnimplementedBlockchainAPIServer) InsertLaneMapRowsInParts(grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]) error {
+	return status.Error(codes.Unimplemented, "method InsertLaneMapRowsInParts not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneMapRowsInParts not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLaneCapGrants not implemented")
@@ -2119,6 +2167,24 @@ func _BlockchainAPI_InsertLaneMapRows_Handler(srv interface{}, ctx context.Conte
 	}
 	return interceptor(ctx, in, info, handler)
 }
+
+func _BlockchainAPI_InsertLaneMapRowsInParts_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(BlockchainAPIServer).InsertLaneMapRowsInParts(&grpc.GenericServerStream[InsertLaneMapRowsPart, emptypb.Empty]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_InsertLaneMapRowsInPartsServer = grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]
+
+func _BlockchainAPI_GetLaneMapRowsInParts_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneMapRowsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetLaneMapRowsInParts(m, &grpc.GenericServerStream[GetLaneMapRowsRequest, GetLaneMapRowsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsInPartsServer = grpc.ServerStreamingServer[GetLaneMapRowsResponse]
 
 func _BlockchainAPI_GetLaneCapGrants_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetLaneCapGrantsRequest)
@@ -3200,6 +3266,16 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "InsertLaneMapRowsInParts",
+			Handler:       _BlockchainAPI_InsertLaneMapRowsInParts_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "GetLaneMapRowsInParts",
+			Handler:       _BlockchainAPI_GetLaneMapRowsInParts_Handler,
+			ServerStreams: true,
+		},
 		{
 			StreamName:    "Subscribe",
 			Handler:       _BlockchainAPI_Subscribe_Handler,
