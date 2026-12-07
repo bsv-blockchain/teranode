@@ -5792,7 +5792,7 @@ func (f *crashFixture) start(t *testing.T, plan *fault.Plan) *crashInstance {
 
 	go func() {
 		select {
-		case <-plan.Crashed():
+		case <-plan.CrashDone():
 			cancel()
 		case <-ctx.Done():
 		}
@@ -6053,6 +6053,14 @@ func (f *crashFixture) run(t *testing.T, plan *fault.Plan) int {
 		err := f.do(inst, crashWorkload[i])
 
 		if inst.crashed() {
+			// An apply-then-crash write may still be running on a background goroutine; stopping
+			// cancels its context, so let it land first.
+			select {
+			case <-inst.plan.CrashDone():
+			case <-time.After(crashSettleLimit):
+				t.Fatal("the crashing call never finished")
+			}
+
 			inst.stop()
 
 			inst = f.start(t, fault.NewPlan())

@@ -122,7 +122,7 @@ func TestFailAndCrashActions(t *testing.T) {
 			require.Equal(t, tt.landed, exists)
 
 			select {
-			case <-outer.Crashed():
+			case <-outer.CrashDone():
 				require.True(t, tt.crashes, "the plan crashed")
 			default:
 				require.False(t, tt.crashes, "the plan did not crash")
@@ -143,6 +143,47 @@ func TestFailAndCrashActions(t *testing.T) {
 			require.False(t, exists, "a call after the crash reached the store")
 		})
 	}
+}
+
+// A watcher cancels the crashing call's context on CrashDone, so it must stay open while an
+// ApplyThenCrash write is still inside the wrapped store.
+func TestApplyThenCrashSignalsDoneAfterTheWrappedCall(t *testing.T) {
+	outer, inner := fault.NewPlan(), fault.NewPlan()
+	release := make(chan struct{})
+
+	outer.On("Set").ApplyThenCrash()
+	inner.On("Set").Block(release)
+
+	store := blobmemory.New()
+	s := fault.NewBlobStore(fault.NewBlobStore(store, inner), outer)
+
+	returned := make(chan error, 1)
+
+	go func() {
+		returned <- s.Set(context.Background(), key("b"), fileformat.FileTypeSubtree, []byte("B"))
+	}()
+
+	<-outer.Crashed()
+	require.Eventually(t, func() bool { return len(inner.Calls()) == 1 }, time.Second, time.Millisecond)
+
+	select {
+	case <-outer.CrashDone():
+		t.Fatal("CrashDone closed while the wrapped write was held")
+	default:
+	}
+
+	close(release)
+	require.ErrorIs(t, <-returned, fault.ErrCrashed)
+
+	select {
+	case <-outer.CrashDone():
+	default:
+		t.Fatal("CrashDone still open after the call returned")
+	}
+
+	exists, err := store.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.True(t, exists)
 }
 
 // Rules may be added and configured while decorated calls are in flight; run with -race.

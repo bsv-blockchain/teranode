@@ -102,13 +102,14 @@ type Plan struct {
 	calls   []Call
 	epoch   uint64
 
-	crashed bool          // guarded by matchMu
-	crash   chan struct{} // closed when the plan crashes
+	crashed   bool          // guarded by matchMu
+	crash     chan struct{} // closed when the plan crashes
+	crashDone chan struct{} // closed when the call that crashed the plan has finished
 }
 
 // NewPlan returns an empty plan: every call passes through and is logged.
 func NewPlan() *Plan {
-	return &Plan{crash: make(chan struct{})}
+	return &Plan{crash: make(chan struct{}), crashDone: make(chan struct{})}
 }
 
 // On starts a rule for the named method. The rule matches that method on every decorator
@@ -259,9 +260,17 @@ func (r *Rule) ApplyThenCrash() *Rule {
 	return r.set(func() { r.act = actApplyThenCrash })
 }
 
-// Crashed is closed when a Crash or ApplyThenCrash rule fires.
+// Crashed is closed when a Crash or ApplyThenCrash rule fires, as the call enters.
 func (p *Plan) Crashed() <-chan struct{} {
 	return p.crash
+}
+
+// CrashDone is closed once the call that crashed the plan is past the wrapped implementation:
+// for Crash, once the call has been refused; for ApplyThenCrash, once the wrapped
+// implementation has returned. The decorated call may still be returning to its caller. Wait
+// on it, not Crashed, before cancelling the context that call uses.
+func (p *Plan) CrashDone() <-chan struct{} {
+	return p.crashDone
 }
 
 func (r *Rule) requireErrorReturn(what string) {
@@ -351,6 +360,7 @@ type call struct {
 	rule   *Rule
 	hasErr bool
 	dead   bool // entered after the plan crashed
+	crash  bool // this call crashed the plan; fixed at entry, so a later rule change cannot alter it
 }
 
 // enter logs the call and picks the rule that fires on it, if any.
@@ -395,7 +405,8 @@ func (p *Plan) enter(ctx context.Context, store, method string, hasErr bool, arg
 
 	// The plan crashes as the call enters, so no call that enters after it reaches the wrapped
 	// implementation, even one racing on another goroutine.
-	if fired != nil && (fired.act == actCrash || fired.act == actApplyThenCrash) {
+	crash := fired != nil && (fired.act == actCrash || fired.act == actApplyThenCrash)
+	if crash {
 		p.crashed = true
 		close(p.crash)
 	}
@@ -406,7 +417,7 @@ func (p *Plan) enter(ctx context.Context, store, method string, hasErr bool, arg
 	epoch := p.epoch
 	p.mu.Unlock()
 
-	return &call{plan: p, ctx: ctx, idx: idx, epoch: epoch, record: c, rule: fired, hasErr: hasErr}
+	return &call{plan: p, ctx: ctx, idx: idx, epoch: epoch, record: c, rule: fired, hasErr: hasErr, crash: crash}
 }
 
 // before runs the rule's pre-call action. A non-nil error means: return it without calling the
@@ -470,7 +481,7 @@ func (c *call) after(err error) error {
 		err = c.rule.err
 	}
 
-	if c.rule != nil && c.rule.act == actApplyThenCrash {
+	if c.crash {
 		err = ErrCrashed
 	}
 
@@ -479,6 +490,10 @@ func (c *call) after(err error) error {
 		c.plan.calls[c.idx].Err = err
 	}
 	c.plan.mu.Unlock()
+
+	if c.crash {
+		close(c.plan.crashDone)
+	}
 
 	return err
 }
