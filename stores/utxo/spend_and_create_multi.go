@@ -545,12 +545,13 @@ const listLaneRepairTimeout = 10 * time.Second
 // listLanes is a below-checkpoint list's lane positions, taken before its first wave.
 //
 // A list creates a child that has a parent in the list before spending its inputs, so no spend has
-// answered its parents' positions when it is written. Each parent in the list is written with the
-// position taken for it here, so the child's create carries those positions as its copy. Two cases
+// answered its parents' positions when it is written. Each parent in the list is proposed the
+// position taken for it here, so the child's create carries those positions as its copy. Three cases
 // make that copy wrong or impossible, and the child's own spends, which answer each parent's real
 // position, give the copy that settle then writes with one more write: a parent that was already
-// stored keeps its older position, and a child that also spends a parent from outside the list
-// cannot know that parent's position at its create.
+// stored keeps its older position, a parent whose combined call adopted another validator's
+// position holds that one, and a child that also spends a parent from outside the list cannot know
+// that parent's position at its create.
 type listLanes struct {
 	store     listLaneStore
 	list      *SpendAndCreateMultiList
@@ -558,7 +559,8 @@ type listLanes struct {
 	positions []uint64
 	// copies[i] is the copy of its parents' positions transaction i was created with, nil for none.
 	copies [][]uint64
-	// wrote[i] is whether the first wave created record i, which then holds positions[i].
+	// wrote[i] is whether the first wave created record i. The record holds positions[i] unless its
+	// combined call adopted another position, which its result's Meta then names.
 	wrote []bool
 	// stored[i] is the copy of its parents' positions an already stored chained child was read
 	// with, for every one whose record was read.
