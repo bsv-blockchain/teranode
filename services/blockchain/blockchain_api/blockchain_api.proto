@@ -130,6 +130,12 @@ service BlockchainAPI {
   // InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
   rpc InsertLaneMapRows(InsertLaneMapRowsRequest) returns (google.protobuf.Empty) {}
 
+  // InsertLaneMapRowsInParts is InsertLaneMapRows for rows too large for one message: the client sends them as parts on one stream, and the server inserts them in one transaction once the client has sent every part. A stream that ends any other way inserts nothing.
+  rpc InsertLaneMapRowsInParts(stream InsertLaneMapRowsPart) returns (google.protobuf.Empty) {}
+
+  // GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
+  rpc GetLaneMapRowsInParts(GetLaneMapRowsRequest) returns (stream GetLaneMapRowsResponse) {}
+
   // GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
   rpc GetLaneCapGrants(GetLaneCapGrantsRequest) returns (GetLaneCapGrantsResponse) {}
 
@@ -1331,4 +1337,11 @@ message ReleaseLaneLeaseResponse {
 message InsertLaneMapRowsRequest {
   bytes block_hash = 1;          // The block's hash
   repeated LaneMapRow rows = 2;  // The block's lane map rows
+}
+
+// InsertLaneMapRowsPart is one part of a stored block's lane map rows sent on an InsertLaneMapRowsInParts stream. Every part names the same block and the same row count, and the parts' rows, in the order sent, are the block's rows.
+message InsertLaneMapRowsPart {
+  bytes block_hash = 1;         // The block's hash
+  uint32 row_count = 2;         // How many rows the parts hold together
+  repeated LaneMapRow rows = 3; // This part's rows
 }

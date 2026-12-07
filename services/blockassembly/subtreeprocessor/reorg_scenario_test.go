@@ -591,39 +591,6 @@ func TestReorgScenario_SlowPathConsumesRemoveMapEntries(t *testing.T) {
 	}
 }
 
-// The slow path publishes a lost-block child C before its pending parent X when a subtree boundary
-// separates them; block validation rejects that order, so this pins the order oracle's rejection.
-// PR 9a (bsv-blockchain/teranode#2268) turns it green.
-func TestReorgScenario_SlowPathPublishesLostChildBeforePendingParent(t *testing.T) {
-	cfg := smallScenarioConfig()
-	cfg.lostChildOfPending = 3
-	sc := newReorgScenario(t, cfg)
-
-	require.NoError(t, sc.run(t))
-
-	nodes := assemblyNodes(sc.stp)
-	require.Equal(t, sc.expectedOrderAfter(), txHashes(nodes), "today's order: effective D1 (with C) first, then the pending set (with X)")
-
-	position := make(map[chainhash.Hash]int, len(nodes))
-	for i, n := range nodes {
-		position[n.Hash] = i
-	}
-
-	for j := range cfg.lostChildOfPending {
-		x := sc.hash(kindRawD1 | scenarioID(j))
-		c := sc.hash(kindRawD1 | scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost+j))
-
-		require.Less(t, position[c], position[x], "C %d is published before its parent X", j)
-		require.NotEqual(t, position[c]/cfg.subtreeSize, position[x]/cfg.subtreeSize, "a subtree boundary lies between C and X")
-	}
-
-	require.NoError(t, checkSubtreeShape(append(sc.stp.GetChainedSubtrees(), sc.stp.GetCurrentSubtree())))
-	require.ErrorContains(t, checkAssemblyOrder(nodes, sc.stp.GetCurrentTxMap().Get, sc.onChainAfter), "before its parent",
-		"the order oracle rejects the inversion; PR 9a makes this pass")
-
-	require.ElementsMatch(t, sc.expectedMarkFalse(), sc.utxo.marked(false), "C and X are both marked off the longest chain")
-}
-
 // Pending children of the lost block's coinbase are deleted with it and every other pending
 // transaction keeps its order. Their removeMap entries stay: removeCoinbaseUtxos adds them and then
 // takes the children out of the subtrees itself, so no remainder pass meets them.
@@ -1012,5 +979,330 @@ func TestReorgScenario_SlowPathReversesAConflictWonInTheLostBlock(t *testing.T) 
 		lMeta, err := sc.utxo.Get(t.Context(), &l, fields.Conflicting)
 		require.NoError(t, err)
 		require.False(t, lMeta.Conflicting, "L is restored")
+	}
+}
+
+// C is in the moved-back block and spends X, which the move-back keeps at its pending position, but
+// X never comes out of the pending loops: it is in no subtree, or keepPrevious drops it. C and its
+// child D must not be emitted without X, so the move-back drops them (dropStrandedHeld) from the assembly and the tx map.
+func TestReorgScenario_SlowPathDropsStrandedLostChildOfAParentThatIsNotEmitted(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// setup puts X in the tx map and returns the previous current subtree, if any.
+		setup func(t *testing.T, stp *SubtreeProcessor, x chainhash.Hash, onChain chainhash.Hash) *subtreepkg.Subtree
+		// blockHasDroppedTx adds a block transaction that spends a dropped parent.
+		blockHasDroppedTx bool
+	}{
+		{
+			name: "X is in the tx map and in no subtree",
+			setup: func(t *testing.T, stp *SubtreeProcessor, x, onChain chainhash.Hash) *subtreepkg.Subtree {
+				_, wasSet := stp.currentTxMap.SetIfNotExists(x, inpointsWithParent(onChain))
+				require.True(t, wasSet)
+
+				return nil
+			},
+		},
+		{
+			name: "keepPrevious drops X",
+			setup: func(t *testing.T, stp *SubtreeProcessor, x, _ chainhash.Hash) *subtreepkg.Subtree {
+				dropped := chainhash.HashH([]byte("flush-dropped-parent"))
+
+				stp.droppedMu.Lock()
+				stp.recordDroppedLocked(dropped)
+				stp.droppedMu.Unlock()
+
+				_, wasSet := stp.currentTxMap.SetIfNotExists(x, inpointsWithParent(dropped))
+				require.True(t, wasSet)
+
+				st, err := subtreepkg.NewTreeByLeafCount(8)
+				require.NoError(t, err)
+				require.NoError(t, st.AddNode(x, 1, 1))
+
+				return st
+			},
+			blockHasDroppedTx: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stp, _ := lanePoolProcessor(t, false, false)
+
+			x := chainhash.HashH([]byte("flush-x"))
+			c := chainhash.HashH([]byte("flush-c"))
+			onChain := chainhash.HashH([]byte("flush-on-chain"))
+			previous := tt.setup(t, stp, x, onChain)
+
+			st, err := subtreepkg.NewTreeByLeafCount(8)
+			require.NoError(t, err)
+			require.NoError(t, st.AddCoinbaseNode())
+			require.NoError(t, st.AddNode(x, 1, 1))
+			require.NoError(t, st.AddNode(c, 1, 1))
+
+			d := chainhash.HashH([]byte("flush-d"))
+			inpoints := []subtreepkg.TxInpoints{{}, *inpointsWithParent(onChain), *inpointsWithParent(x)}
+
+			if tt.blockHasDroppedTx {
+				e := chainhash.HashH([]byte("flush-e"))
+				require.NoError(t, st.AddNode(e, 1, 1))
+
+				inpoints = append(inpoints, *inpointsWithParent(chainhash.HashH([]byte("flush-dropped-parent"))))
+			}
+
+			require.NoError(t, st.AddNode(d, 1, 1))
+
+			inpoints = append(inpoints, *inpointsWithParent(c))
+
+			block := &model.Block{Header: prevBlockHeader, Subtrees: []*chainhash.Hash{st.RootHash()}}
+
+			_, _, err = stp.moveBackBlockBulkBuild(t.Context(), block, true, nil, previous, [][]subtreepkg.Node{st.Nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil)
+			require.NoError(t, err)
+
+			require.Empty(t, txHashes(assemblyNodes(stp)), "X is not emitted, so neither are C and D")
+
+			for _, hash := range []chainhash.Hash{c, d} {
+				_, inMap := stp.currentTxMap.Get(hash)
+				require.False(t, inMap, "tx %s is out of the tx map", hash)
+
+				stp.droppedMu.Lock()
+				_, dropped := stp.droppedTxs[hash]
+				stp.droppedMu.Unlock()
+				require.True(t, dropped, "tx %s is recorded as dropped", hash)
+			}
+		})
+	}
+}
+
+// C is in the moved-back block and spends X, which is in the tx map but in no subtree, so C is dropped
+// from the template. Its record must still leave the longest chain, unless a winning block mines C.
+func TestReorgScenario_SlowPathMarksDroppedLostChildNotOnLongestChain(t *testing.T) {
+	for _, minedByWinner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("minedByWinner=%v", minedByWinner), func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.lostChildOfPending = 1
+			cfg.lostChildrenInWinners = minedByWinner
+			sc := newReorgScenario(t, cfg)
+
+			x := sc.hash(kindRawD1)
+			c := sc.hash(kindRawD1 | scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost))
+
+			// X leaves the subtrees and stays in the tx map.
+			subtrees := append([]*subtreepkg.Subtree{sc.stp.currentSubtree.Load()}, sc.stp.chainedSubtrees...)
+			removed := false
+
+			for _, st := range subtrees {
+				for i, n := range st.Nodes {
+					if n.Hash == x {
+						require.NoError(t, st.RemoveNodeAtIndex(i))
+
+						removed = true
+
+						break
+					}
+				}
+
+				if removed {
+					break
+				}
+			}
+
+			require.True(t, removed, "X was in a subtree")
+			require.True(t, sc.stp.currentTxMap.Exists(x), "X stays in the tx map")
+
+			// The scenario stores raw D1 as unmined; B mined C.
+			require.NoError(t, sc.utxo.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{c}, true))
+
+			before, err := sc.utxo.Get(t.Context(), &c, fields.UnminedSince)
+			require.NoError(t, err)
+			require.Zero(t, before.UnminedSince, "precondition: C is mined in the lost block")
+
+			require.NoError(t, sc.run(t))
+
+			require.NotContains(t, txHashes(assemblyNodes(sc.stp)), c, "C is out of the template")
+			require.False(t, sc.stp.currentTxMap.Exists(c), "C is out of the tx map")
+
+			after, err := sc.utxo.Get(t.Context(), &c, fields.UnminedSince)
+			require.NoError(t, err)
+
+			if minedByWinner {
+				require.Zero(t, after.UnminedSince, "a winning block mined C")
+				require.NotContains(t, sc.utxo.marked(false), c)
+			} else {
+				require.NotZero(t, after.UnminedSince, "no winning block mined C, so it is off the longest chain")
+				require.Contains(t, sc.utxo.marked(false), c)
+			}
+		})
+	}
+}
+
+// A pending Q that spends the lost-block child C sits ahead of C's parent X, so C waits for X and Q
+// for C. With X also in the winning blocks, X leaves the assembly and C and Q keep X's place.
+func TestReorgScenario_SlowPathKeepsPendingSpenderBehindLostChild(t *testing.T) {
+	for _, xInWinners := range []bool{false, true} {
+		t.Run(fmt.Sprintf("xInWinners=%v", xInWinners), func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			cfg.lostChildOfPending = 3
+			cfg.pendingSpendsLostChild = true
+			cfg.lostChildParentsInWinners = xInWinners
+			sc := newReorgScenario(t, cfg)
+
+			require.NoError(t, sc.run(t))
+
+			nodes := assemblyNodes(sc.stp)
+			requireEveryPrefixResolves(t, sc, nodes)
+			require.Equal(t, sc.expectedOrderAfter(), txHashes(nodes))
+			requireAssemblyValid(t, sc.stp, sc.onChainAfter)
+
+			position := make(map[chainhash.Hash]int, len(nodes))
+			for i, n := range nodes {
+				position[n.Hash] = i
+			}
+
+			c := sc.hash(kindRawD1 | scenarioID(cfg.lostAlsoPending+cfg.pendingSpendsLost+cfg.lostChildOfPending-1))
+
+			spenders := 0
+
+			for id, e := range sc.extraParent {
+				if sc.hash(e.parent) != c {
+					continue
+				}
+
+				spenders++
+
+				if at, ok := position[sc.hash(id)]; ok {
+					require.Greater(t, at, position[c], "Q is behind C")
+				}
+			}
+
+			require.Equal(t, 1, spenders)
+		})
+	}
+}
+
+// Design section 5 item 2c, plan PR 9a (bsv-blockchain/teranode#2268): a lost-block child C of a
+// pending X is emitted after its last pending parent, not into the prefix ahead of X, so no subtree
+// boundary gives a miner C without its parent.
+func TestReorgScenario_SlowPathPublishesLostChildAfterItsPendingParents(t *testing.T) {
+	// childID is the scenario id of lost-block child j.
+	childID := func(cfg reorgScenarioConfig, j int) scenarioID {
+		return scenarioID(cfg.lostAlsoPending + cfg.pendingSpendsLost + j)
+	}
+
+	for _, tt := range []struct {
+		name string
+		cfg  func(cfg *reorgScenarioConfig)
+		// before runs on the assembly before the reorg.
+		before func(t *testing.T, sc *reorgScenario)
+		// check pins where the children land, given every node's position.
+		check func(t *testing.T, sc *reorgScenario, position map[chainhash.Hash]int)
+	}{
+		{
+			name: "C comes right after its parent X",
+			cfg:  func(cfg *reorgScenarioConfig) { cfg.lostChildOfPending = 3 },
+			check: func(t *testing.T, sc *reorgScenario, position map[chainhash.Hash]int) {
+				for j := range sc.cfg.lostChildOfPending {
+					x := sc.hash(kindRawD1 | scenarioID(j))
+					c := sc.hash(kindRawD1 | childID(sc.cfg, j))
+
+					require.Equal(t, position[x]+1, position[c], "C %d is right after its parent X", j)
+				}
+			},
+		},
+		{
+			name: "a chain of children follows X in order",
+			cfg: func(cfg *reorgScenarioConfig) {
+				cfg.lostChildOfPending = 3
+				cfg.lostChildChain = true
+			},
+			check: func(t *testing.T, sc *reorgScenario, position map[chainhash.Hash]int) {
+				x := position[sc.hash(kindRawD1)]
+
+				for j := range sc.cfg.lostChildOfPending {
+					require.Equal(t, x+1+j, position[sc.hash(kindRawD1|childID(sc.cfg, j))], "link %d follows the one before it", j)
+				}
+			},
+		},
+		{
+			name: "C follows the later of its two parents",
+			cfg: func(cfg *reorgScenarioConfig) {
+				cfg.lostChildOfPending = 2
+				cfg.lostChildTwoParents = true
+				cfg.lostAlsoPending = 6
+			},
+			check: func(t *testing.T, sc *reorgScenario, position map[chainhash.Hash]int) {
+				for j := range sc.cfg.lostChildOfPending {
+					first := position[sc.hash(kindRawD1|scenarioID(j))]
+					last := position[sc.hash(kindRawD1|scenarioID(sc.cfg.lostChildOfPending+j))]
+
+					require.Less(t, first+1, last, "the two parents of child %d are apart", j)
+					require.Equal(t, last+1, position[sc.hash(kindRawD1|childID(sc.cfg, j))], "child %d follows its last parent", j)
+				}
+			},
+		},
+		{
+			// X is in the open current subtree, so C is released from the second pending loop.
+			name: "X is in the open subtree",
+			cfg: func(cfg *reorgScenarioConfig) {
+				cfg.pending = 100
+				cfg.pendingChains = 5
+				cfg.pendingSpendsLost = 5
+				cfg.lostChildOfPending = 5
+				cfg.pendingSpendsLostChild = true
+			},
+			before: func(t *testing.T, sc *reorgScenario) {
+				x := sc.hash(kindRawD1 | scenarioID(sc.cfg.lostChildOfPending-1))
+				inOpen := false
+
+				for _, n := range sc.stp.GetCurrentSubtree().Nodes {
+					inOpen = inOpen || n.Hash == x
+				}
+
+				require.True(t, inOpen, "the last X starts in the open subtree")
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			tt.cfg(&cfg)
+			sc := newReorgScenario(t, cfg)
+
+			if tt.before != nil {
+				tt.before(t, sc)
+			}
+
+			require.NoError(t, sc.run(t))
+
+			nodes := assemblyNodes(sc.stp)
+			requireEveryPrefixResolves(t, sc, nodes)
+			require.Equal(t, sc.expectedOrderAfter(), txHashes(nodes), "effective D1 without the children, then the pending set with each child after its parents")
+
+			if tt.check != nil {
+				position := make(map[chainhash.Hash]int, len(nodes))
+				for i, n := range nodes {
+					position[n.Hash] = i
+				}
+
+				tt.check(t, sc, position)
+			}
+
+			requireAssemblyValid(t, sc.stp, sc.onChainAfter)
+			require.ElementsMatch(t, sc.expectedMarkFalse(), sc.utxo.marked(false), "C and X are both marked off the longest chain")
+		})
+	}
+}
+
+// requireEveryPrefixResolves checks the order rule on each prefix a miner could be given, one
+// ending at every subtree boundary: each transaction's parents are on chain or inside the prefix.
+func requireEveryPrefixResolves(t *testing.T, sc *reorgScenario, nodes []subtreepkg.Node) {
+	t.Helper()
+
+	size := sc.cfg.subtreeSize
+	require.Greater(t, len(nodes), size, "the assembly spans more than one subtree")
+
+	for end := size; ; end += size {
+		end = min(end, len(nodes))
+		require.NoError(t, checkAssemblyOrder(nodes[:end], sc.stp.GetCurrentTxMap().Get, sc.onChainAfter), "prefix of %d nodes", end)
+
+		if end == len(nodes) {
+			return
+		}
 	}
 }
