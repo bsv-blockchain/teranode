@@ -237,6 +237,16 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	reorgGCCycles = gcCycle.Load
 	defer func() { reorgGCCycles = oldCycles }()
 
+	// with no gate between, the record of the taken set stays: the take leaves it out of its bytes, as
+	// the reorg charges that set itself
+	f.stp.PrepareBlock(f.block)
+	waitForkDone(t, f.stp, 1)
+
+	_, _, ok, retired := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	require.True(t, ok)
+	require.Len(t, f.stp.retiredFork, 1, "the taken set's record is not pruned yet")
+	require.Zero(t, retired, "the taken set is not charged as a discarded one")
+
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
@@ -252,7 +262,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	f.stp.preparedFork = append(f.stp.preparedFork, gates)
 	f.stp.preparedMu.Unlock()
 
-	_, _, ok, retired := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, retired = f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.True(t, ok)
 	require.Zero(t, retired, "nothing else is retired")
 }
