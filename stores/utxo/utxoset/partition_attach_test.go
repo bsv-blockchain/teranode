@@ -2,12 +2,12 @@ package utxoset
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -422,8 +422,8 @@ func TestIsConcurrentCreate(t *testing.T) {
 		{"duplicate table", `CREATE TABLE concurrent_create_table (k int)`, nil, usql.PgErrDuplicateTable, true},
 		{"unique violation", `INSERT INTO concurrent_create_table VALUES (1)`, nil, usql.PgErrUniqueViolation, true},
 		{"anything else", `SELECT 1/0`, nil, "22012", false},
-		{"not a postgres error", "", stderrors.New("connection reset"), "", false},
-		{"wrapped non-postgres error", "", fmt.Errorf("exec: %w", context.Canceled), "", false},
+		{"not a postgres error", "", errors.NewProcessingError("connection reset"), "", false},
+		{"wrapped non-postgres error", "", errors.NewStorageError("exec", context.Canceled), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.err
