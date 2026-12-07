@@ -22,6 +22,8 @@ func TestLegacyBlockScheduler_Defaults(t *testing.T) {
 		"default must be svnode's MAX_BLOCKS_IN_TRANSIT_PER_PEER of 16")
 	require.Equal(t, 1024, tSettings.Legacy.BlockDownloadWindow,
 		"default must be svnode's DEFAULT_BLOCK_DOWNLOAD_WINDOW of 1024")
+	require.Equal(t, int64(100)<<30, tSettings.Legacy.ParkBackstopBytes,
+		"default must be the 100 GiB the park backstop was as a constant")
 	// This is also the read-ahead depth wantedBlocks uses (there is no separate
 	// lower window any more): an unpruned svnode is always bounded at 1024
 	// blocks above its connected tip (init.cpp:2463 sets the lower window to
@@ -36,11 +38,13 @@ func TestLegacyBlockScheduler_LoaderReadsOverrides(t *testing.T) {
 	gocore.Config().Set("legacy_multiPeerBlockDownload", "false")
 	gocore.Config().Set("legacy_maxBlocksInTransitPerPeer", "7")
 	gocore.Config().Set("legacy_blockDownloadWindow", "33")
+	gocore.Config().Set("legacy_parkBackstopBytes", "42949672960")
 
 	t.Cleanup(func() {
 		gocore.Config().Set("legacy_multiPeerBlockDownload", "")
 		gocore.Config().Set("legacy_maxBlocksInTransitPerPeer", "")
 		gocore.Config().Set("legacy_blockDownloadWindow", "")
+		gocore.Config().Set("legacy_parkBackstopBytes", "")
 	})
 
 	tSettings := NewSettings()
@@ -48,4 +52,5 @@ func TestLegacyBlockScheduler_LoaderReadsOverrides(t *testing.T) {
 	require.False(t, tSettings.Legacy.MultiPeerBlockDownload)
 	require.Equal(t, 7, tSettings.Legacy.MaxBlocksInTransitPerPeer)
 	require.Equal(t, 33, tSettings.Legacy.BlockDownloadWindow)
+	require.Equal(t, int64(42949672960), tSettings.Legacy.ParkBackstopBytes)
 }
