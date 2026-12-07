@@ -852,7 +852,10 @@ func (s *Store) unspendableColumnValue(output *bt.Output) interface{} {
 // not keep its transaction from being pruned. With no block, or blocks on both sides of
 // Genesis, an output that depends on the era counts as kept: the transaction is then not
 // pruned on its account, which is safe, where a wrong guess the other way deletes a UTXO.
-// The Genesis height is read on every call, so a change to the setting applies at once.
+// The Genesis height is read on every call, so a false output is judged against the current
+// setting. The column itself is set at create and never recomputed: an era-dependent output (a bare
+// OP_RETURN) created while the Genesis height was 0 stays NULL, kept in every era, whatever
+// the setting says later.
 func (s *Store) inUTXOSetSQL() string {
 	return fmt.Sprintf(`(o.unspendable IS NULL OR (NOT o.unspendable AND COALESCE(
 		(SELECT MAX(gb.block_height) FROM block_ids gb WHERE gb.transaction_id = o.transaction_id) >= %d, TRUE)))`,

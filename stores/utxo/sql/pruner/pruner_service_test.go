@@ -732,6 +732,20 @@ func TestPruneStatementErrors(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("ChunkSizeOfOneIsKept", func(t *testing.T) {
+		service, mock, _ := newSqlmockService(t, false, reapNothing)
+		service.settings.Pruner.UTXOChunkSize = 1
+
+		mock.ExpectExec("UPDATE transactions").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("DELETE FROM transactions").WithArgs(int64(100), int64(1)).WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+
+		deleted, err := service.Prune(context.Background(), 100, "test")
+		require.NoError(t, err)
+		require.Equal(t, int64(0), deleted)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	// A short chunk is not the end of the backlog when the DELETE's recheck kept a selected row.
 	t.Run("ShortChunkWithCandidatesLeftDeletesOn", func(t *testing.T) {
 		service, mock, _ := newSqlmockService(t, false, reapNothing)
