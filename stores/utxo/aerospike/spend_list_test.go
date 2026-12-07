@@ -478,6 +478,29 @@ func TestSpendMulti(t *testing.T) {
 		require.Equal(t, 7, f.bins(t, parent, 0)[fields.SpentUtxos.String()])
 	})
 
+	t.Run("breaker refusals still count toward a part", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 7)
+
+		saved := spendMultiChunkSpends
+		spendMultiChunkSpends = 3
+		t.Cleanup(func() { spendMultiChunkSpends = saved })
+
+		f.store.spendCircuitBreaker = newCircuitBreaker(1, 1, time.Hour)
+		f.store.spendCircuitBreaker.RecordFailure(breakerSlot{})
+
+		txs := spenders(t, parent, vouts(0, 7)...)
+		results := make([]utxo.SpendMultiResult, len(txs))
+		options, err := utxo.ParseCreateOptions(utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		next := f.store.spendMultiPart(context.Background(), txs, 0, spendListHeight, nil, options, results)
+		require.Equal(t, 3, next, "only the first three refused spends belong to this part")
+		for i := 0; i < next; i++ {
+			require.Error(t, results[i].Err)
+		}
+	})
+
 	t.Run("a below-checkpoint list's second wave sends a record's spends together, and a repeat ends the same", func(t *testing.T) {
 		f := newSpendListFixture(t, 128, smallBatches)
 		funding, outside := f.parent(t, 1), f.parent(t, 11)

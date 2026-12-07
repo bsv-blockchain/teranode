@@ -18,8 +18,9 @@ import (
 // finish can run a rollback, so finishes run side by side.
 var spendMultiFinishWidth = 256
 
-// spendMultiChunkSpends is the spend count at which SpendMulti closes a part and waits for it. It
-// is checked between whole transactions, so a part can pass it by its last transaction's spends. A
+// spendMultiChunkSpends is the attempted spend count at which SpendMulti closes a part and waits
+// for it, including spends refused by the circuit breaker. It is checked between whole transactions,
+// so a part can pass it by its last transaction's spends. A
 // transaction's spend wait starts once its part is in, so a wave far larger than the batcher clears
 // within one wait goes in parts.
 var spendMultiChunkSpends = 1 << 18
@@ -54,17 +55,18 @@ func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32
 	return results
 }
 
-// spendMultiPart spends the transactions from start on until spendMultiChunkSpends spends are in,
-// at least one transaction, and returns the index of the first one it left.
+// spendMultiPart spends the transactions from start on until spendMultiChunkSpends spends were
+// attempted, at least one transaction, and returns the index of the first one it left.
 func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blockHeight uint32, positions []uint64,
 	options *utxo.CreateOptions, results []utxo.SpendMultiResult) (next int) {
 	var (
-		calls     []*spendCall
-		members   []int
-		spenders  []uint64
-		toEnqueue []*batchSpend
-		scanning  bool
-		finished  bool
+		calls           []*spendCall
+		members         []int
+		spenders        []uint64
+		toEnqueue       []*batchSpend
+		attemptedSpends int
+		scanning        bool
+		finished        bool
 	)
 
 	// A panic before the finishes answers every transaction of the part that has no answer yet,
@@ -92,7 +94,8 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 	scanning = true
 
 	next = start
-	for ; next < len(txs) && (next == start || len(toEnqueue) < spendMultiChunkSpends); next++ {
+	for ; next < len(txs) && (next == start || attemptedSpends < spendMultiChunkSpends); next++ {
+		attemptedSpends += len(txs[next].Inputs)
 		position := options.LanePosition
 		if positions != nil && positions[next] != lane.None {
 			position = positions[next]
