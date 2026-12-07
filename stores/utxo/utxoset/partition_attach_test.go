@@ -2,10 +2,14 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,16 +19,19 @@ func withMined(blockID, height uint32) utxo.CreateOption {
 }
 
 // partitionEnsurers names the three block-path partition creators, each with the parent it
-// adds to and a height that opens a partition none of the tests have touched.
+// adds to, a height that opens a partition none of the tests have touched, its partition width
+// in blocks and the prefix of its partitions' names.
 var partitionEnsurers = []struct {
 	name   string
 	parent string
 	ensure func(s *Store, ctx context.Context, height uint32) error
 	height uint32
+	span   uint32
+	prefix string
 }{
-	{"tx_mined", "tx_mined", (*Store).ensureTxMinedPartition, 700_000},
-	{"tx_body", "tx_body", (*Store).ensureTxBodyPartition, 700_000},
-	{"spend_journal", "spend_journal", (*Store).ensureSpendJournalPartition, 700_000},
+	{"tx_mined", "tx_mined", (*Store).ensureTxMinedPartition, 700_000, TxMinedPartitionBlocks, "tx_mined_w"},
+	{"tx_body", "tx_body", (*Store).ensureTxBodyPartition, 700_000, TxBodyPartitionBlocks, "tx_body_w"},
+	{"spend_journal", "spend_journal", (*Store).ensureSpendJournalPartition, 700_000, SpendJournalPartitionBlocks, "spend_journal_"},
 }
 
 // TestPartitionCreationDoesNotWaitForReaders is the reason a new partition is built as a
@@ -104,4 +111,133 @@ func TestPartitionCreationIsIdempotentAcrossACacheLoss(t *testing.T) {
 			require.NoError(t, tc.ensure(s, ctx, tc.height), "a second ensure for an existing partition is a no-op")
 		})
 	}
+}
+
+// openPeerStore opens a second store on base's database, as a second service of the same node
+// does: its own pool and its own per-table mutexes, sharing the schema.
+func openPeerStore(t *testing.T, base *Store) *Store {
+	t.Helper()
+
+	dsn := storeDSN(t, base)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	s, err := New(context.Background(), ulogger.TestLogger{}, base.settings, u)
+	require.NoError(t, err)
+
+	closeOnCleanup(t, s)
+	rememberDSN(t, s, dsn)
+
+	return s
+}
+
+// requireAttached fails the test unless child is an attached partition of parent.
+func requireAttached(t *testing.T, s *Store, ctx context.Context, parent, child string) {
+	t.Helper()
+
+	var isPartition, detachPending bool
+	require.NoError(t, s.pool.QueryRow(ctx, partitionStateSQL, parent, child).Scan(&isPartition, &detachPending), child)
+	require.True(t, isPartition, "%s must be attached to %s", child, parent)
+	require.False(t, detachPending, child)
+}
+
+// TestPartitionCreationIsSafeAcrossStores: block assembly and block validation each open their
+// own store, so the per-store mutex does not keep their ensures apart. When both reach a new
+// partition at once, both must succeed and the partition must end up attached once.
+func TestPartitionCreationIsSafeAcrossStores(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	const (
+		peers  = 4
+		rounds = 8
+	)
+
+	for _, tc := range partitionEnsurers {
+		t.Run(tc.name, func(t *testing.T) {
+			base, ctx := newTestStore(t)
+
+			stores := []*Store{base}
+			for len(stores) < peers {
+				stores = append(stores, openPeerStore(t, base))
+			}
+
+			for round := uint32(0); round < rounds; round++ {
+				height := tc.height + round*tc.span
+
+				start := make(chan struct{})
+				errs := make([]error, len(stores))
+
+				var wg sync.WaitGroup
+
+				for i, s := range stores {
+					wg.Add(1)
+
+					go func() {
+						defer wg.Done()
+						<-start
+						errs[i] = tc.ensure(s, ctx, height)
+					}()
+				}
+
+				close(start)
+				wg.Wait()
+
+				for i, err := range errs {
+					require.NoError(t, err, "store %d, round %d: a concurrent ensure of the same partition must succeed", i, round)
+				}
+			}
+
+			for round := uint32(0); round < rounds; round++ {
+				window := (tc.height + round*tc.span) / tc.span
+				requireAttached(t, base, ctx, tc.parent, fmt.Sprintf("%s%d", tc.prefix, window))
+			}
+		})
+	}
+}
+
+// TestPartitionCreationToleratesAPeerWithoutTheLock: during a rolling upgrade an older binary
+// creates partitions without the advisory lock. When its creation commits while ours is in the
+// CREATE, PostgreSQL fails ours with a catalog unique violation; that is "already created".
+func TestPartitionCreationToleratesAPeerWithoutTheLock(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	const height = 700_000
+
+	window := uint32(height / TxBodyPartitionBlocks)
+	child := fmt.Sprintf("tx_body_w%d", window)
+
+	peer, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = peer.Rollback(ctx) }()
+
+	_, err = peer.Exec(ctx, fmt.Sprintf(`CREATE TABLE %[1]s (LIKE tx_body INCLUDING ALL);
+		ALTER TABLE tx_body ATTACH PARTITION %[1]s FOR VALUES FROM (%[2]d) TO (%[3]d)`,
+		child, window*TxBodyPartitionBlocks, (window+1)*TxBodyPartitionBlocks))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.ensureTxBodyPartition(ctx, height) }()
+
+	// The ensure's CREATE waits on the peer's uncommitted catalog rows.
+	require.Eventually(t, func() bool {
+		var waiting int
+		_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'transactionid'`).Scan(&waiting)
+
+		return waiting > 0
+	}, 10*time.Second, 10*time.Millisecond, "the ensure must reach the CREATE and wait on the peer")
+
+	require.NoError(t, peer.Commit(ctx))
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "a partition the peer created and attached first is success")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the ensure did not return after the peer committed")
+	}
+
+	requireAttached(t, s, ctx, "tx_body", child)
 }
