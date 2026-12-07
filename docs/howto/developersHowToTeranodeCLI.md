@@ -385,7 +385,7 @@ ever synced with the catch-up checkpoint override (`blockvalidation_catchup_chec
 
 Options:
 
-- `--dry-run` - Check every file and report what would be converted, writing nothing
+- `--dry-run` - Check every file and report what would be converted; it changes no file and no transaction record (opening the store still writes and deletes one probe record)
 - `--workers` - Files converted at once (default: 8)
 - `--limit` - Stop after this many files (default: 0, all)
 

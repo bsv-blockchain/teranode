@@ -134,7 +134,7 @@ Usage: teranode-cli <command> [options]
 | `rewrite-body-records`| Rewrite Aerospike records mined below the     | `--dry-run` - Print the saving, write nothing                    |
 |                      | checkpoint without their transaction body      | `--min-avail-pct` - Pause writes below this (default: 8)        |
 |                      | (node must be stopped; Aerospike only)         | `--start-avail-pct` - Refuse to start below this (default: 14)  |
-| `trim-external-txs`  | Convert external .tx files below the           | `--dry-run` - Check every file, write nothing                    |
+| `trim-external-txs`  | Convert external .tx files below the           | `--dry-run` - Check every file, convert nothing                  |
 |                      | checkpoint to outputs-only files               | `--workers` - Files converted at once (default: 8)              |
 |                      | (node must be stopped; Aerospike only)         | `--limit` - Stop after this many files (default: 0 = all)       |
 
@@ -437,7 +437,7 @@ ever synced with the catch-up checkpoint override (`blockvalidation_catchup_chec
 
 Options:
 
-- `--dry-run`: Check every file and report what would be converted, writing nothing
+- `--dry-run`: Check every file and report what would be converted; it changes no file and no transaction record (opening the store still writes and deletes one probe record)
 - `--workers`: Files converted at once (default: 8)
 - `--limit`: Stop after this many files (default: 0, all)
 
