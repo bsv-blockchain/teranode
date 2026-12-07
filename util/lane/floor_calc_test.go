@@ -133,6 +133,13 @@ func TestFloorBuilderRefusesAnotherLanesFloorOrRow(t *testing.T) {
 
 	_, err = b.Floor()
 	require.ErrorContains(t, err, "row of lane 4")
+
+	b, err = NewFloorBuilder(3, nil)
+	require.NoError(t, err)
+	require.ErrorContains(t, b.Fold(1, MapRow{Lane: 3, First: 10, Last: 5}), "is not a range")
+
+	_, err = b.Floor()
+	require.ErrorContains(t, err, "is not a range")
 }
 
 // A row ending so far above the floor the builder started from that the list it would hold could
