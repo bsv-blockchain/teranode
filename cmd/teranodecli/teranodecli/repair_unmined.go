@@ -53,8 +53,9 @@ source outside this node, such as a block explorer. For each block it checks tha
 this node's main chain with at least --min-depth blocks on top of it, then reads each record again
 and marks mined only a record that still has the unmined mark and no block id, through the store's
 own mined write (SetMinedMulti, on the longest chain). Every other record is reported and left
-alone. The check and the write are not one atomic step. The depth rule keeps a reorg out of the
-gap. If a block is not confirmed on the main chain after its write, the command tries to take its
+alone. The check and the write are not one atomic step, so a reorg can land between them, but only
+one that rolls the chain back more than --min-depth blocks can move the block off the main chain.
+If a block is not confirmed on the main chain after its write, the command tries to take its
 block id back off the records and names each record whose undo the store refused. A store can
 refuse a write for a block it judges too old; that line fails. The subtree index is written as 0, as the seeder does, because the block's subtree files are usually gone by the time
 this is needed.
