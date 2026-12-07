@@ -28,9 +28,10 @@ import (
 // looked up only in a batch that found records already written, as for the restamp with the
 // block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are
 // the ones P2 builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with
-// the coinbase left out, since block assembly creates it. A redone block reads back every record
-// the first attempt wrote, so no record takes a second position. Its rows can also hold a skipped
-// transaction stored before the block that the first attempt did not look for.
+// the coinbase left out, since block assembly creates it. A redone block reads back every record its
+// list finds already written, so no record takes a second position; a skipped transaction's record
+// is read back only when that list found one. Its rows can also hold a skipped transaction stored
+// before the block that the first attempt did not look for.
 
 // quickLanePendingMax is how many positions a block's collection holds unsorted, at 8 bytes each,
 // before it adds them to its per-lane bitmaps. The bitmaps' own size depends on how the positions
