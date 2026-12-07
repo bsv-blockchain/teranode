@@ -715,7 +715,15 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 			continue
 		}
 
-		spenders = append(spenders, aerospike.NewBatchRead(readPolicy, key, []string{binLanePos, binSlotMovesOwed}))
+		// Only whether the record owes this input's move, not its whole owed list, which can near
+		// 1 MiB and is read again for each of its parents.
+		ops := []*aerospike.Operation{aerospike.GetBinOp(binLanePos)}
+		if c.entry != nil {
+			ops = append(ops, aerospike.ListGetByValueOp(binSlotMovesOwed, int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])),
+				aerospike.ListReturnTypeCount))
+		}
+
+		spenders = append(spenders, aerospike.NewBatchReadOps(readPolicy, key, ops...))
 		checked = append(checked, c)
 	}
 
@@ -757,7 +765,7 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 				l.judge.SlotChecks(lanereader.SlotCheckMatch, 1)
 			case own == lane.None:
 				l.judge.SlotChecks(lanereader.SlotCheckNoPosition, 1)
-			case c.entry != nil && owesInput(br.Record.Bins[binSlotMovesOwed], binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])):
+			case c.entry != nil && owesInput(br.Record.Bins[binSlotMovesOwed]):
 				l.judge.SlotChecks(lanereader.SlotCheckOwed, 1)
 
 				owed = append(owed, OwedSlot{Parent: c.parent, Output: c.output, Entry: c.entry, From: c.pos, To: own})
@@ -791,17 +799,11 @@ func (l *laneShadow) moveOwed(owed []OwedSlot) {
 	}
 }
 
-// owesInput reports whether a slotMovesOwed bin lists input.
-func owesInput(v interface{}, input uint32) bool {
-	list, _ := v.([]interface{})
+// owesInput reports whether the record read counted the checked input in its slotMovesOwed bin.
+func owesInput(count interface{}) bool {
+	n, ok := count.(int)
 
-	for _, e := range list {
-		if in, ok := e.(int); ok && in == int(input) {
-			return true
-		}
-	}
-
-	return false
+	return ok && n > 0
 }
 
 // binLanePosition decodes a record's lanePos bin, lane.None when absent or not an integer.

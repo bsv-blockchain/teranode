@@ -2110,6 +2110,33 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r), "nothing moved")
 		require.Equal(t, []uint32{1, 2}, owed(t, r))
 	})
+
+	// A move whose slot changed since the pruner read it, as one spent again at a third position, is
+	// refused and stays owed, so a later pass that reads the slot again moves it.
+	t.Run("a move the filter refuses stays owed", func(t *testing.T) {
+		r := newRace(t, 730)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry, isEntry := v.([]interface{})[0].([]byte)
+		require.True(t, isEntry)
+
+		move := aeropruner.OwedSlot{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: lane.Pack(22, 5), To: pod3}
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{move}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r), "nothing moved")
+		require.Equal(t, []uint32{1, 2}, owed(t, r), "the refused move is still owed")
+
+		move.From = pod9
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{move}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod3}, slots(t, r))
+		require.Equal(t, []uint32{1}, owed(t, r))
+	})
 }
 
 // errKilled is what a killed pod's store calls answer: nothing it would send from there reaches the

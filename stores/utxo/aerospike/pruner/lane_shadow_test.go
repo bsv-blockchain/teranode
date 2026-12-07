@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1623,11 +1624,13 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 
 				read, isRead := records[0].(*aerospike.BatchRead)
 				require.True(t, isRead)
-				require.Contains(t, read.BinNames, fields.SlotMovesOwed.String(), "the record read carries the owed moves")
+				require.Empty(t, read.BinNames, "the record read asks for the position and one input's count, not whole bins")
+				require.Len(t, read.Ops, 2, "the record read asks for the position and one input's count, not whole bins")
 
+				// The server counts the checked input (0, from the entry) in the owed list.
 				bins := aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(own))}
-				if tc.owed != nil {
-					bins[fields.SlotMovesOwed.String()] = tc.owed
+				if list, isList := tc.owed.([]interface{}); isList {
+					bins[fields.SlotMovesOwed.String()] = slices.Index(list, interface{}(0)) + 1
 				}
 
 				br.Record = &aerospike.Record{Key: br.Key, Bins: bins}

@@ -62,8 +62,9 @@ type slotMove struct {
 }
 
 // moveSlots sends moves in one batch (RewriteSlotLanePositions) and counts each outcome. landed[i] is
-// whether move i's slot now holds its to or is not its spender's to move: written, filtered out or
-// its record gone. It returns an error when any write failed or its outcome is unknown.
+// whether move i's slot now holds its to or is gone with its record. A move the filter refused is
+// not landed: the slot may name the same spender at a third position, which a later read can move.
+// It returns an error when any write failed or its outcome is unknown.
 func (s *Store) moveSlots(ctx context.Context, moves []slotMove) (landed []bool, err error) {
 	records := make([]aerospike.BatchRecordIfc, 0, len(moves))
 
@@ -106,11 +107,14 @@ func (s *Store) moveSlots(ctx context.Context, moves []slotMove) (landed []bool,
 		case err == nil && recErr == nil:
 			written++
 			landed[i] = true
-		case err == nil && errors.As(recErr, &aErr) && aErr.Matches(types.FILTERED_OUT, types.KEY_NOT_FOUND_ERROR):
-			// The output is no longer spent by this spender at either position, or its record is
-			// gone: the slot is not this transaction's to move.
+		case err == nil && errors.As(recErr, &aErr) && aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+			// The record is gone, and its slot with it.
 			skipped++
 			landed[i] = true
+		case err == nil && errors.As(recErr, &aErr) && aErr.Matches(types.FILTERED_OUT):
+			// The output is no longer spent by this spender at either position: another spender, or
+			// this one at a third position, holds it. The move stays owed.
+			skipped++
 		default:
 			failed++
 		}
