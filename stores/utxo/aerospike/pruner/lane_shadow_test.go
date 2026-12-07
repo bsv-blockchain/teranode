@@ -206,6 +206,11 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	tSettings.Pruner.UTXOPartitionQueries = 1
 	tSettings.Pruner.UTXOChunkSize = 1000
 
+	var (
+		movesMu sync.Mutex
+		moves   []OwedSlot
+	)
+
 	service, err := NewService(tSettings, Options{
 		Logger:        ulogger.New("test"),
 		Client:        client,
@@ -213,6 +218,14 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 		Namespace:     namespace,
 		Set:           set,
 		IndexWaiter:   &MockIndexWaiter{Client: client, Namespace: namespace, Set: set},
+		MoveOwedSlots: func(_ context.Context, owed []OwedSlot) error {
+			movesMu.Lock()
+			defer movesMu.Unlock()
+
+			moves = append(moves, owed...)
+
+			return nil
+		},
 	})
 	require.NoError(t, err)
 
@@ -275,29 +288,39 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	// Two parents today keeps whose spender's slot no block takes: the slot is checked against the
 	// spender's own record, which holds another position (a race left the slot at a burnt one) or the
 	// same. The paged parent above is checked too, but today deleted it first.
-	spenderRecord := func(name string, position uint64) chainhash.Hash {
+	spenderRecord := func(name string, position uint64, owed ...interface{}) chainhash.Hash {
 		txID := chainhash.HashH([]byte(name))
 		key, kerr := aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(&txID, 0))
 		require.NoError(t, kerr)
-		require.NoError(t, client.Put(writePolicy, key, aerospike.BinMap{fields.TxID.String(): txID.CloneBytes(), lanePos: signed(position)}))
+
+		bins := aerospike.BinMap{fields.TxID.String(): txID.CloneBytes(), lanePos: signed(position)}
+		if len(owed) > 0 {
+			bins[fields.SlotMovesOwed.String()] = owed
+		}
+
+		require.NoError(t, client.Put(writePolicy, key, bins))
 
 		return txID
 	}
 
 	staleSpender := spenderRecord("stale spender", lane.Pack(9, 1000))
 	agreeingSpender := spenderRecord("agreeing spender", laneUnmined)
+	// A pod killed before its last slot move: the spender's record lists input 0 as owed.
+	owingSpender := spenderRecord("owing spender", lane.Pack(9, 1001), 0)
 
 	put("stale-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("ss0", staleSpender)}, slots: slotPositions(laneUnmined)})
 	put("agreeing-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("as0", agreeingSpender)}, slots: slotPositions(laneUnmined)})
+	put("owed-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{spentUtxo("os0", owingSpender)}, slots: slotPositions(laneUnmined)})
 
 	slotChecks := func(outcome string) float64 {
 		return laneMetric(t, "teranode_lane_pruner_slot_checks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "outcome": outcome})
 	}
 
 	checksBefore := map[string]float64{}
-	for _, outcome := range []string{lanereader.SlotCheckMatch, lanereader.SlotCheckMismatch, lanereader.SlotCheckParentDeleted, lanereader.SlotCheckUnread} {
+	for _, outcome := range []string{lanereader.SlotCheckMatch, lanereader.SlotCheckMismatch, lanereader.SlotCheckOwed, lanereader.SlotCheckParentDeleted, lanereader.SlotCheckUnread} {
 		checksBefore[outcome] = slotChecks(outcome)
 	}
 
@@ -336,6 +359,23 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.Equal(t, before["page reads"]+1, lanePageReads(t))
 
 	require.Equal(t, checksBefore[lanereader.SlotCheckMismatch]+1, slotChecks(lanereader.SlotCheckMismatch), "the stale slot")
+	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+1, slotChecks(lanereader.SlotCheckOwed), "the owed slot")
+
+	// Only the owed slot is handed over, from the slot's position to its spender record's; the stale
+	// slot its spender's record does not list stays as it is.
+	movesMu.Lock()
+	require.Equal(t, []OwedSlot{{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: spentUtxo("os0", owingSpender),
+		From: laneUnmined, To: lane.Pack(9, 1001)}}, moves)
+	movesMu.Unlock()
+
+	staleTx := chainhash.HashH([]byte("stale-slot"))
+
+	staleKey, kErr := aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(&staleTx, 0))
+	require.NoError(t, kErr)
+
+	staleRec, kErr := client.Get(nil, staleKey, slots)
+	require.NoError(t, kErr)
+	require.Equal(t, slotPositions(laneUnmined), staleRec.Bins[slots], "a mismatch with no owed move is left alone")
 	require.Equal(t, checksBefore[lanereader.SlotCheckMatch]+1, slotChecks(lanereader.SlotCheckMatch), "the agreeing slot")
 	require.Equal(t, checksBefore[lanereader.SlotCheckParentDeleted]+1, slotChecks(lanereader.SlotCheckParentDeleted), "the paged parent today deleted")
 	require.Equal(t, checksBefore[lanereader.SlotCheckUnread], slotChecks(lanereader.SlotCheckUnread))
