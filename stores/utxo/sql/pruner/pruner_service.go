@@ -179,24 +179,15 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 	// Defensive child verification is conditional on the UTXODefensiveEnabled setting
 	// When disabled, parents are deleted without verifying children are stable
 	if !s.defensiveEnabled {
-		// Defensive mode disabled - delete all transactions past their expiration. The outer
-		// WHERE repeats the eligibility check, so a row whose DAH was cleared after the chunk
-		// was selected is rechecked against its latest version and kept.
-		const deleteQuery = `
-			DELETE FROM transactions
-			WHERE id IN (
-				SELECT id FROM transactions
-				WHERE delete_at_height IS NOT NULL
-				  AND delete_at_height <= $1
-				  AND (unmined_since IS NULL OR conflicting)
-				LIMIT $2
-			)
-			  AND delete_at_height IS NOT NULL
+		// Defensive mode disabled - delete all transactions past their expiration.
+		const candidates = `
+			SELECT id FROM transactions
+			WHERE delete_at_height IS NOT NULL
 			  AND delete_at_height <= $1
 			  AND (unmined_since IS NULL OR conflicting)
 		`
 
-		return s.deleteInChunks(ctx, chunkSize, deleteQuery, blockHeight, chunkSize)
+		return s.deleteInChunks(ctx, chunkSize, candidates, blockHeight)
 	}
 
 	// Defensive mode enabled - verify ALL spending children are stable before deletion
@@ -206,23 +197,13 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 		conflictingClause = "AND NOT t.conflicting"
 	}
 
-	// The outer WHERE repeats the DAH checks for the same recheck as above. The child checks
-	// are not repeated; they were not rechecked before chunking either.
-	deleteQuery := `
-		DELETE FROM transactions
-		WHERE id IN (
-			SELECT t.id
-			FROM transactions t
-			WHERE ` + DefensiveDeleteFilter + `
-			  ` + conflictingClause + `
-			LIMIT $3
-		)
-		  AND delete_at_height IS NOT NULL
-		  AND delete_at_height <= $1
-		  AND (unmined_since IS NULL OR conflicting)
-	`
+	candidates := `
+		SELECT t.id
+		FROM transactions t
+		WHERE ` + DefensiveDeleteFilter + `
+		  ` + conflictingClause
 
-	count, err := s.deleteInChunks(ctx, chunkSize, deleteQuery, blockHeight, safetyWindow, chunkSize)
+	count, err := s.deleteInChunks(ctx, chunkSize, candidates, blockHeight, safetyWindow)
 	if err != nil {
 		return count, err
 	}
@@ -249,15 +230,35 @@ func deleteChunkSize(tSettings *settings.Settings) int {
 	return defaultDeleteChunkSize
 }
 
-// deleteInChunks runs deleteQuery, which deletes at most chunkSize transactions, until a run
-// deletes fewer. Each run is its own statement and transaction, so a large backlog is never one
-// unbounded statement holding every row lock and every cascaded delete until it commits. The
-// count is what the runs deleted before any error.
-func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, deleteQuery string, args ...interface{}) (int64, error) {
+// deleteInChunks deletes the transactions candidates selects, chunkSize per statement, until none
+// is left. candidates is a query for transaction ids that takes args as $1 onwards; its filter
+// must include the DAH conditions below. Each statement commits on its own, so a large backlog is
+// never one unbounded statement holding every row lock and every cascaded delete until it
+// commits. The count is what the statements deleted before any error.
+//
+// The DELETE repeats the DAH conditions outside the chunk, so a selected row whose DAH is cleared
+// while the statement waits for its lock is rechecked against its latest version and kept. That
+// makes a short chunk no proof that the backlog is done, so a short chunk is followed by a fresh
+// check for candidates.
+func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, candidates string, args ...interface{}) (int64, error) {
+	deleteQuery := fmt.Sprintf(`
+		DELETE FROM transactions
+		WHERE id IN (%s LIMIT $%d)
+		  AND delete_at_height IS NOT NULL
+		  AND delete_at_height <= $1
+		  AND (unmined_since IS NULL OR conflicting)
+	`, candidates, len(args)+1)
+	remainingQuery := `SELECT EXISTS (` + candidates + `)`
+	deleteArgs := append(append(make([]interface{}, 0, len(args)+1), args...), chunkSize)
+
 	var total int64
 
 	for {
-		result, err := s.db.ExecContext(ctx, deleteQuery, args...)
+		if err := ctx.Err(); err != nil {
+			return total, errors.NewStorageError("pruning cancelled after deleting %d transactions", total, err)
+		}
+
+		result, err := s.db.ExecContext(ctx, deleteQuery, deleteArgs...)
 		if err != nil {
 			return total, errors.NewStorageError("failed to delete transactions", err)
 		}
@@ -269,12 +270,17 @@ func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, deleteQuery
 
 		total += count
 
-		if count < int64(chunkSize) {
-			return total, nil
+		if count == int64(chunkSize) {
+			continue
 		}
 
-		if err = ctx.Err(); err != nil {
-			return total, errors.NewStorageError("pruning cancelled after deleting %d transactions", total, err)
+		var remaining bool
+		if err = s.db.QueryRowContext(ctx, remainingQuery, args...).Scan(&remaining); err != nil {
+			return total, errors.NewStorageError("failed to check for transactions left to delete", err)
+		}
+
+		if !remaining {
+			return total, nil
 		}
 	}
 }

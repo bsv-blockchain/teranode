@@ -190,29 +190,38 @@ func TestCreateMinedUnspendableSetsDAH(t *testing.T) {
 	})
 }
 
-// A tx whose spendable outputs are all spent gets a DAH even when it also carries outputs that
-// ShouldStoreOutputAsUTXO leaves out of the UTXO set, through every path that stamps one.
-// An output the rule keeps holds the DAH back for as long as it is unspent.
+// A tx whose spendable outputs are all spent gets a DAH even when it also carries an output that
+// ShouldStoreOutputAsUTXO leaves out of the UTXO set, through every path that stamps one. Whether
+// a bare OP_RETURN is left out depends on the era of the block that mines the tx, not on the
+// height the tx was created at, so the carrier crosses Genesis between the two.
 func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
+	// A tx created unmined is created at height-1 and mined at height, so with Genesis at height
+	// it is created before Genesis and mined at it.
 	const height = uint32(1000)
 
 	p2pkh := func(t *testing.T) *bt.Output {
 		s, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
 		require.NoError(t, err)
 
-		return &bt.Output{Satoshis: 5000, LockingScript: s}
+		return &bt.Output{Satoshis: 4000, LockingScript: s}
 	}
-	opFalseOpReturn := func(*testing.T) *bt.Output {
-		return &bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 4, 'd', 'a', 't', 'a'})}
-	}
-	bareOpReturn := func(*testing.T) *bt.Output {
-		return &bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'})}
+
+	carriers := []struct {
+		name    string
+		script  []byte
+		genesis uint32
+		kept    bool // the UTXO set keeps the carrier, so it holds the DAH back while unspent
+	}{
+		{name: "OP_FALSE OP_RETURN", script: []byte{bscript.OpFALSE, bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: 1},
+		{name: "bare OP_RETURN mined before Genesis", script: []byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: height + 500},
+		{name: "bare OP_RETURN mined at Genesis", script: []byte{bscript.OpRETURN, 4, 'd', 'a', 't', 'a'}, genesis: height, kept: true},
 	}
 
 	type flowEnv struct {
 		ctx   context.Context
 		store *Store
 		tx    *bt.Tx
+		kept  bool
 	}
 
 	mined := func(id uint32, longest bool) utxo.MinedBlockInfo {
@@ -223,7 +232,7 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 		require.NoError(t, err)
 	}
 	createUnmined := func(t *testing.T, e flowEnv) {
-		_, err := e.store.Create(e.ctx, e.tx, height)
+		_, err := e.store.Create(e.ctx, e.tx, height-1)
 		require.NoError(t, err)
 	}
 	spendVout0 := func(t *testing.T, e flowEnv) *bt.Tx {
@@ -240,15 +249,13 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 	hashes := func(e flowEnv) []chainhash.Hash { return []chainhash.Hash{*e.tx.TxIDChainHash()} }
 
 	cases := []struct {
-		name    string
-		outputs []func(*testing.T) *bt.Output
-		genesis uint32 // creation height is 1000, so 1500 puts the tx before Genesis
-		flow    func(t *testing.T, e flowEnv)
-		wantDAH bool
+		name           string
+		extraSpendable bool // a second P2PKH output, left unspent
+		flow           func(t *testing.T, e flowEnv)
+		wantDAH        bool // when the UTXO set leaves the carrier out
 	}{
 		{
-			name:    "spend after mined",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "spend after mined",
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 
@@ -260,15 +267,26 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 
 				// The Postgres bulk spend stamps the DAH in its own statement, so the setDAH
 				// that follows it in the same transaction has nothing left to write.
-				if e.store.engine == "postgres" {
+				if e.store.engine == "postgres" && !e.kept {
 					require.Zero(t, writes.Load(), "the bulk spend statement must stamp the DAH itself")
 				}
 			},
 			wantDAH: true,
 		},
 		{
-			name:    "mined after spend",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "spend after created unmined and mined",
+			flow: func(t *testing.T, e flowEnv) {
+				createUnmined(t, e)
+
+				_, err := e.store.SetMinedMulti(e.ctx, []*chainhash.Hash{e.tx.TxIDChainHash()}, mined(1, true))
+				require.NoError(t, err)
+
+				spendVout0(t, e)
+			},
+			wantDAH: true,
+		},
+		{
+			name: "mined after spend",
 			flow: func(t *testing.T, e flowEnv) {
 				createUnmined(t, e)
 				spendVout0(t, e)
@@ -279,8 +297,7 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 			wantDAH: true,
 		},
 		{
-			name:    "mined again off the longest chain",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "mined again off the longest chain",
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 				spendVout0(t, e)
@@ -291,8 +308,7 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 			wantDAH: true,
 		},
 		{
-			name:    "unlocked",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "unlocked",
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 				spendVout0(t, e)
@@ -302,8 +318,7 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 			wantDAH: true,
 		},
 		{
-			name:    "marked on the longest chain",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "marked on the longest chain",
 			flow: func(t *testing.T, e flowEnv) {
 				createUnmined(t, e)
 
@@ -316,8 +331,7 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 			wantDAH: true,
 		},
 		{
-			name:    "preservation expired",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "preservation expired",
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 				spendVout0(t, e)
@@ -327,38 +341,22 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 			wantDAH: true,
 		},
 		{
-			name:    "pre-Genesis bare OP_RETURN",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, bareOpReturn},
-			genesis: 1500,
-			flow: func(t *testing.T, e flowEnv) {
-				createMined(t, e)
-				spendVout0(t, e)
-			},
-			wantDAH: true,
-		},
-		{
-			name:    "spendable output left unspent",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, p2pkh, opFalseOpReturn},
+			name:           "spendable output left unspent",
+			extraSpendable: true,
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 				spendVout0(t, e)
 			},
 		},
 		{
-			name:    "post-Genesis bare OP_RETURN left unspent",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, bareOpReturn},
-			flow: func(t *testing.T, e flowEnv) {
-				createMined(t, e)
-				spendVout0(t, e)
-			},
-		},
-		{
-			name:    "unspend after the stamp",
-			outputs: []func(*testing.T) *bt.Output{p2pkh, opFalseOpReturn},
+			name: "unspend after the stamp",
 			flow: func(t *testing.T, e flowEnv) {
 				createMined(t, e)
 				spendTx := spendVout0(t, e)
-				require.NotNil(t, readTxDAH(t, e.ctx, e.store, e.tx.TxIDChainHash()), "fixture: the spend stamps a DAH")
+
+				if !e.kept {
+					require.NotNil(t, readTxDAH(t, e.ctx, e.store, e.tx.TxIDChainHash()), "fixture: the spend stamps a DAH")
+				}
 
 				spends, err := utxo.GetSpends(spendTx)
 				require.NoError(t, err)
@@ -368,38 +366,41 @@ func TestDataCarrierOutputsDoNotHoldBackDAH(t *testing.T) {
 	}
 
 	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
-				require.Greater(t, store.settings.GetUtxoStoreSpentDeleteRetention(), uint32(0), "test requires a non-zero retention")
+		for _, c := range carriers {
+			t.Run(tt.name+"/"+c.name, func(t *testing.T) {
+				forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+					require.Greater(t, store.settings.GetUtxoStoreSpentDeleteRetention(), uint32(0), "test requires a non-zero retention")
 
-				store.settings.ChainCfgParams.GenesisActivationHeight = 1
-				if tt.genesis != 0 {
-					store.settings.ChainCfgParams.GenesisActivationHeight = tt.genesis
-				}
+					store.settings.ChainCfgParams.GenesisActivationHeight = c.genesis
 
-				tx := bt.NewTx()
-				require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
-				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+					tx := bt.NewTx()
+					require.NoError(t, tx.From(tests.ParentTx.TxIDChainHash().String(), 0, "76a914000000000000000000000000000000000000000088ac", 10_000))
+					tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+					tx.AddOutput(p2pkh(t))
 
-				for _, out := range tt.outputs {
-					tx.AddOutput(out(t))
-				}
+					if tt.extraSpendable {
+						tx.AddOutput(p2pkh(t))
+					}
 
-				tt.flow(t, flowEnv{ctx: ctx, store: store, tx: tx})
+					tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes(c.script)})
 
-				dah := readTxDAH(t, ctx, store, tx.TxIDChainHash())
-				if tt.wantDAH {
-					require.NotNil(t, dah, "every output the UTXO set keeps is spent, so the tx must have a DAH")
-				} else {
-					require.Nil(t, dah, "an output the UTXO set keeps is unspent, so the tx must not have a DAH")
-				}
+					tt.flow(t, flowEnv{ctx: ctx, store: store, tx: tx, kept: c.kept})
+
+					dah := readTxDAH(t, ctx, store, tx.TxIDChainHash())
+					if tt.wantDAH && !c.kept {
+						require.NotNil(t, dah, "every output the UTXO set keeps is spent, so the tx must have a DAH")
+					} else {
+						require.Nil(t, dah, "an output the UTXO set keeps is unspent, so the tx must not have a DAH")
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
-// Every create path marks the outputs ShouldStoreOutputAsUTXO leaves out, at the creation
-// height's era, and leaves the others NULL.
+// Every create path writes the same outputs.unspendable value for an output whatever the
+// creation height: NULL for one the UTXO set keeps in every era, true for one it never keeps,
+// and false for one it keeps only when mined from Genesis on.
 func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
 	paths := []struct {
 		name     string
@@ -414,13 +415,17 @@ func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
 		{name: "postgres per row", postgres: true},
 	}
 
+	eraDependent := sql.NullBool{Valid: true}
+	never := sql.NullBool{Bool: true, Valid: true}
+
 	eras := []struct {
 		name    string
 		genesis uint32
-		want    []sql.NullBool // P2PKH, OP_FALSE OP_RETURN, bare OP_RETURN
+		want    []sql.NullBool // P2PKH, OP_FALSE OP_RETURN, bare OP_RETURN, oversized script
 	}{
-		{"post-Genesis", 1, []sql.NullBool{{}, {Bool: true, Valid: true}, {}}},
-		{"pre-Genesis", 1500, []sql.NullBool{{}, {Bool: true, Valid: true}, {Bool: true, Valid: true}}},
+		{"created after Genesis", 1, []sql.NullBool{{}, never, eraDependent, eraDependent}},
+		{"created before Genesis", 1500, []sql.NullBool{{}, never, eraDependent, eraDependent}},
+		{"no pre-Genesis era", 0, []sql.NullBool{{}, never, {}, {}}},
 	}
 
 	for _, p := range paths {
@@ -452,6 +457,7 @@ func TestOutputsUnspendableIsWrittenOnEveryCreatePath(t *testing.T) {
 				require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
 				tx.AddOutput(&bt.Output{LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 1, 'x'})})
 				tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes([]byte{bscript.OpRETURN, 1, 'x'})})
+				tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: bscript.NewFromBytes(bytes.Repeat([]byte{bscript.OpTRUE}, 10_001))})
 
 				_, err := store.Create(ctx, tx, 1000)
 				require.NoError(t, err)
@@ -536,9 +542,10 @@ func outputsUnspendable(t *testing.T, ctx context.Context, store *Store, hash *c
 	return got
 }
 
-// transactions.id is a BIGSERIAL. The Postgres bulk spend must pass a row id past the int4
-// range through both its write and its missed-row re-check.
-func TestBulkSpendTakesRowIDsPastInt4(t *testing.T) {
+// transactions.id is a BIGSERIAL and block_ids.block_id a BIGINT. The Postgres bulk spend must
+// pass a row id past the int4 range through its write and its missed-row re-check, and a create
+// must store such a block id.
+func TestPostgresTakesIDsPastInt4(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}
@@ -578,6 +585,20 @@ func TestBulkSpendTakesRowIDsPastInt4(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, spends, 1)
 		require.ErrorIs(t, spends[0].Err, errors.ErrFrozen)
+	})
+
+	t.Run("block id", func(t *testing.T) {
+		const blockID = uint32(3_000_000_000)
+
+		tx := newTwoOutputParent(t, 10)
+		_, err := store.Create(ctx, tx, 1000, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: 1000, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		var got int64
+		require.NoError(t, store.db.QueryRowContext(ctx, `
+			SELECT b.block_id FROM block_ids b JOIN transactions t ON t.id = b.transaction_id
+			WHERE t.hash = $1`, tx.TxIDChainHash()[:]).Scan(&got))
+		require.Equal(t, int64(blockID), got)
 	})
 }
 

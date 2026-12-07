@@ -813,17 +813,50 @@ func (s *Store) unspendableMinedTxDAH(tx *bt.Tx, blockHeight uint32, options *ut
 	return int64(blockHeight) + int64(retention)
 }
 
-// unspendableColumnValue is the outputs.unspendable value for output: true for an output
-// ShouldStoreOutputAsUTXO leaves out of the UTXO set, and NULL for every other one. The DAH
-// checks count only unspent outputs that are not marked, so such an output does not keep its
-// transaction from being pruned once every other output is spent. The rule is applied at the
-// creation height, as the other stores apply it.
-func (s *Store) unspendableColumnValue(output *bt.Output, blockHeight uint32) interface{} {
-	if utxo.ShouldStoreOutputAsUTXO(output, blockHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
-		return nil
+// outputUnspendable is the outputs.unspendable value for output. ShouldStoreOutputAsUTXO
+// decides by the height of the block that mines the output's transaction, which an unmined
+// transaction does not have yet, so the column records the answer for both eras:
+//   - NULL: the output is in the UTXO set whichever era mines it.
+//   - true: it never is (OP_FALSE OP_RETURN).
+//   - false: it is only when mined from Genesis on (a bare OP_RETURN, or a locking script
+//     over the pre-Genesis size cap).
+//
+// inUTXOSetSQL resolves false from the transaction's block heights when a DAH check runs.
+func outputUnspendable(output *bt.Output, genesisActivationHeight uint32) *bool {
+	var unspendable bool
+
+	if !utxo.ShouldStoreOutputAsUTXO(output, genesisActivationHeight, genesisActivationHeight) {
+		unspendable = true
+		return &unspendable
 	}
 
-	return true
+	if genesisActivationHeight > 0 && !utxo.ShouldStoreOutputAsUTXO(output, genesisActivationHeight-1, genesisActivationHeight) {
+		return &unspendable
+	}
+
+	return nil
+}
+
+// unspendableColumnValue is outputUnspendable as a statement argument.
+func (s *Store) unspendableColumnValue(output *bt.Output) interface{} {
+	if v := outputUnspendable(output, s.settings.ChainCfgParams.GenesisActivationHeight); v != nil {
+		return *v
+	}
+
+	return nil
+}
+
+// inUTXOSetSQL is the condition, on an outputs row aliased o, that ShouldStoreOutputAsUTXO
+// keeps the output at the height of the highest block that mined its transaction. The DAH
+// checks count only unspent outputs that meet it, so an output left out of the UTXO set does
+// not keep its transaction from being pruned. With no block, or blocks on both sides of
+// Genesis, an output that depends on the era counts as kept: the transaction is then not
+// pruned on its account, which is safe, where a wrong guess the other way deletes a UTXO.
+// The Genesis height is read on every call, so a change to the setting applies at once.
+func (s *Store) inUTXOSetSQL() string {
+	return fmt.Sprintf(`(o.unspendable IS NULL OR (NOT o.unspendable AND COALESCE(
+		(SELECT MAX(gb.block_height) FROM block_ids gb WHERE gb.transaction_id = o.transaction_id) >= %d, TRUE)))`,
+		s.settings.ChainCfgParams.GenesisActivationHeight)
 }
 
 // createInputsBatched inserts all transaction inputs in chunked multi-value INSERTs.
@@ -928,7 +961,7 @@ func (s *Store) createOutputsBatched(ctx context.Context, txn *sql.Tx, transacti
 				coinbaseSpendingHeight,
 				utxoHash[:],
 				nil,
-				s.unspendableColumnValue(entry.output, blockHeight),
+				s.unspendableColumnValue(entry.output),
 			)
 		}
 
@@ -983,7 +1016,7 @@ WITH new_tx AS (
 		AS u(idx, prev_hash, prev_idx, prev_satoshis, prev_script, unlock_script, seq_num)
 ), ins_outputs AS (
 	INSERT INTO outputs (transaction_id,idx,locking_script,satoshis,coinbase_spending_height,utxo_hash,spending_data,unspendable)
-	SELECT new_tx.id, u.idx, u.locking_script, u.satoshis, u.csh, u.utxo_hash, NULL, NULLIF(u.unspendable, false)
+	SELECT new_tx.id, u.idx, u.locking_script, u.satoshis, u.csh, u.utxo_hash, NULL, u.unspendable
 	FROM new_tx, UNNEST($18::int[],$19::bytea[],$20::bigint[],$21::int[],$22::bytea[],$27::boolean[])
 		AS u(idx, locking_script, satoshis, csh, utxo_hash, unspendable)
 ), ins_block_ids AS (
@@ -1174,7 +1207,7 @@ type outputArrayParams struct {
 	satoshis               []int64
 	coinbaseSpendingHeight []int32
 	utxoHash               [][]byte
-	unspendable            []bool
+	unspendable            []*bool
 }
 
 // buildOutputArrays packs transaction outputs into parallel arrays for UNNEST.
@@ -1201,7 +1234,7 @@ func buildOutputArrays(s *settings.Settings, txHash *chainhash.Hash, btTx *bt.Tx
 		satoshis:               make([]int64, 0, count),
 		coinbaseSpendingHeight: make([]int32, 0, count),
 		utxoHash:               make([][]byte, 0, count),
-		unspendable:            make([]bool, 0, count),
+		unspendable:            make([]*bool, 0, count),
 	}
 	for i, output := range btTx.Outputs {
 		if output == nil {
@@ -1224,7 +1257,7 @@ func buildOutputArrays(s *settings.Settings, txHash *chainhash.Hash, btTx *bt.Tx
 		p.satoshis = append(p.satoshis, int64(output.Satoshis))
 		p.coinbaseSpendingHeight = append(p.coinbaseSpendingHeight, int32(coinbaseSpendingHeight))
 		p.utxoHash = append(p.utxoHash, utxoHash[:])
-		p.unspendable = append(p.unspendable, !utxo.ShouldStoreOutputAsUTXO(output, blockHeight, s.ChainCfgParams.GenesisActivationHeight))
+		p.unspendable = append(p.unspendable, outputUnspendable(output, s.ChainCfgParams.GenesisActivationHeight))
 	}
 	return p, nil
 }
@@ -1615,7 +1648,7 @@ func (s *Store) createOutputsPerRow(ctx context.Context, txn *sql.Tx, transactio
 			coinbaseSpendingHeight,
 			utxoHash[:],
 			nil,
-			s.unspendableColumnValue(output, blockHeight),
+			s.unspendableColumnValue(output),
 		)
 		if err != nil {
 			return classifyInsertError(err, tx.IsCoinbase(), "output")
@@ -3576,7 +3609,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				FROM outputs o
 				JOIN parents p ON p.transaction_id = o.transaction_id
 				WHERE o.spending_data IS NULL
-				  AND o.unspendable IS NOT TRUE
+				  AND `+s.inUTXOSetSQL()+`
 				GROUP BY o.transaction_id
 			),
 			parent_dah AS (
@@ -4416,7 +4449,7 @@ func (s *Store) setDAHIfPresent(ctx context.Context, txn *sql.Tx, transactionID 
 		FROM transactions t
 		LEFT JOIN outputs o ON t.id = o.transaction_id
 		   AND o.spending_data IS NULL
-		   AND o.unspendable IS NOT TRUE
+		   AND ` + s.inUTXOSetSQL() + `
 		WHERE t.id = $1
 		GROUP BY t.id
 	`
@@ -4986,7 +5019,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 				        WHEN delete_at_height IS NULL
 				             AND NOT EXISTS (
 				                 SELECT 1 FROM outputs o
-				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND o.unspendable IS NOT TRUE
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`
 				             )
 				             THEN %[1]s
 				        ELSE delete_at_height
@@ -5095,7 +5128,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 				        WHEN unmined_since IS NULL
 				             AND NOT EXISTS (
 				                 SELECT 1 FROM outputs o
-				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND o.unspendable IS NOT TRUE
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`
 				             )
 				             THEN CASE
 				                 WHEN delete_at_height IS NULL OR delete_at_height < %[3]s THEN %[3]s
@@ -6334,7 +6367,7 @@ func (s *Store) setUnlockedBulk(ctx context.Context, txHashes []chainhash.Hash) 
 					       t.unmined_since IS NULL AS on_longest_chain,
 					       t.delete_at_height,
 					       (SELECT count(*) FROM outputs o
-					        WHERE o.transaction_id = t.id AND o.spending_data IS NULL AND o.unspendable IS NOT TRUE) AS unspent,
+					        WHERE o.transaction_id = t.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`) AS unspent,
 					       EXISTS(SELECT 1 FROM block_ids bi
 					        WHERE bi.transaction_id = t.id) AS has_blocks
 					FROM transactions t
@@ -6508,7 +6541,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				newDAH := flooredDAHSQL("transactions.id", "CAST($1 AS BIGINT) + CAST($2 AS BIGINT)", retention)
 				minedFloor := minedFloorSQL("transactions.id", retention)
 				eligible := `(EXISTS (SELECT 1 FROM block_ids b WHERE b.transaction_id = transactions.id)
-				              AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND o.unspendable IS NOT TRUE))`
+				              AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND ` + s.inUTXOSetSQL() + `))`
 				q = fmt.Sprintf(`
 					UPDATE transactions
 					SET unmined_since = NULL
@@ -6706,9 +6739,9 @@ var sqlLaneColumns = []sqlLaneColumn{
 // recorded in spending_data, which the replay check reads.
 var spendingHeightColumn = sqlLaneColumn{"outputs", "spending_height", "INTEGER", "INTEGER"}
 
-// unspendableColumn is outputs.unspendable, true for an output ShouldStoreOutputAsUTXO leaves
-// out of the UTXO set (see unspendableColumnValue). A row written before the column existed
-// reads NULL and is counted as a UTXO, as every row was before.
+// unspendableColumn is outputs.unspendable, which says in which eras ShouldStoreOutputAsUTXO
+// leaves an output out of the UTXO set (see outputUnspendable). A row written before the
+// column existed reads NULL and is counted as a UTXO, as every row was before.
 var unspendableColumn = sqlLaneColumn{"outputs", "unspendable", "BOOLEAN", "BOOLEAN"}
 
 // conflictOwnerColumn is transactions.conflict_owner and conflictRecoveryColumn is
@@ -7704,7 +7737,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 			WHEN conflicting THEN %[1]s
 			WHEN unmined_since IS NULL
 			     AND EXISTS(SELECT 1 FROM block_ids b WHERE b.transaction_id = transactions.id)
-			     AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND o.unspendable IS NOT TRUE)
+			     AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND ` + s.inUTXOSetSQL() + `)
 			THEN %[1]s
 			ELSE NULL
 		END,
