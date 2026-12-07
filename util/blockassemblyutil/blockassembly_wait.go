@@ -28,7 +28,8 @@ import (
 // as before. GetBlockAssemblyState also
 // fetches the subtree hashes through that loop, so the check for block N+1 queued
 // behind block assembly's move to block N. Block assembly raises the processed height
-// only when a move succeeds, and lowers it before a reorg or reset removes coinbases.
+// only when a move succeeds. Before a reorg or reset removes coinbases it changes the
+// generation and lowers the height to the common ancestor if it is above it.
 // A check that passed before a reorg starts is not revoked by it.
 //
 // Parameters:

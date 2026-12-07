@@ -3777,12 +3777,20 @@ func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *m
 	}
 
 	now, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
-	if err != nil || !now.GenerationKnown || now.Generation != before.processed.Generation {
+	if err != nil {
+		u.logger.Warnf("[ValidateBlock][%s] floater verdict withheld, could not read block assembly's processed block: %v", block.Hash().String(), err)
+
+		return false
+	}
+
+	if !now.GenerationKnown || now.Generation != before.processed.Generation {
 		return false
 	}
 
 	_, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, block.Header.HashPrevBlock)
 	if err != nil || parentMeta == nil {
+		u.logger.Warnf("[ValidateBlock][%s] floater verdict withheld, could not read the parent header: %v", block.Hash().String(), err)
+
 		return false
 	}
 
@@ -3803,11 +3811,15 @@ func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *m
 
 	onBlockChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, block.Header.HashPrevBlock, int(parentMeta.Height-window))
 	if err != nil {
+		u.logger.Warnf("[ValidateBlock][%s] floater verdict withheld, could not read the block's chain at height %d: %v", block.Hash().String(), window, err)
+
 		return false
 	}
 
 	onBlockAssemblyChain, err := u.blockchainClient.GetHashOfAncestorBlock(ctx, &before.processed.Hash, int(before.processed.Height-window))
 	if err != nil {
+		u.logger.Warnf("[ValidateBlock][%s] floater verdict withheld, could not read block assembly's chain at height %d: %v", block.Hash().String(), window, err)
+
 		return false
 	}
 

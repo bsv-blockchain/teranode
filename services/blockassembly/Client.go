@@ -897,8 +897,9 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 // to. A block assembly with this call answers without waiting on its subtree-processor
 // main loop.
 //
-// A block assembly built before this call answers Unimplemented. The height then comes
-// from GetBlockAssemblyState, as it did before, which can wait on that loop, so a block
+// A block assembly built before this call answers Unimplemented. The block then comes
+// from GetBlockAssemblyState: its current block, which during a reset can already be the
+// target, as before this call existed. That read can wait on the loop, so a block
 // validation upgraded ahead of block assembly keeps working at the old pace instead of
 // failing every readiness wait.
 //
