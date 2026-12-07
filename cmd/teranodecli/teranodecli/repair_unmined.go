@@ -888,8 +888,9 @@ func heldBy(ctx context.Context, remover txRemover, hashes []chainhash.Hash) ([]
 // removeFromBlockAssembly asks block assembly to drop each transaction of mined that it holds, at most
 // rate a second, checking just before each removal that one of its blocks is still on the main chain.
 // It then waits up to removeVerifyWait for block assembly to stop holding them: a RemoveTx reply only
-// queues the removal, so one still held after the wait counts as failed. Asking only for held
-// transactions keeps block assembly's remove list from collecting entries no block clears.
+// queues the removal, so one still held after the wait counts as failed. Asking only for transactions
+// held when the list was read cuts down, but does not rule out, entries in block assembly's remove
+// list that no block clears.
 func removeFromBlockAssembly(ctx context.Context, chain repairUnminedChain, remover txRemover, mined map[chainhash.Hash][]uint32, rate int, result *repairUnminedResult, out io.Writer) error {
 	all := make([]chainhash.Hash, 0, len(mined))
 	for hash := range mined {
