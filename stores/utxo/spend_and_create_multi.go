@@ -467,7 +467,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	lanes.storedCopiesOf(existing, storedCopies)
 
 	if multi, ok := s.(MultiSpender); ok {
-		notStarted = spendWaveGrouped(ctx, multi, txs, toSpend, blockHeight, items, existing, results, spent)
+		notStarted = spendWaveGrouped(ctx, bound, multi, txs, toSpend, blockHeight, items, existing, results, spent)
 	} else {
 		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
 			spent[i] = true
@@ -1196,49 +1196,62 @@ func NetsBelowCheckpointURL(storeURL *url.URL) bool {
 	return storeURL != nil && storeURL.Scheme == NettingStoreScheme
 }
 
-// spendWaveGrouped is the second wave for a store that spends many transactions in one call: every
-// member of toSpend in one SpendMulti, each spending with the same options and lane position as its
-// own spend-only call would. The call is detached from ctx, as each call of runDetachedWave is, and
-// SpendMulti bounds its own waits. It reports whether the wave did not start, as runDetachedWave
-// does.
-func spendWaveGrouped(ctx context.Context, multi MultiSpender, txs []*bt.Tx, toSpend []int,
+// Keep each detached grouped call within the same spend count as an Aerospike SpendMulti part.
+// Whole transactions may carry it over the boundary.
+var spendWaveGroupedChunkSpends = 1 << 18
+
+// spendWaveGrouped is the second wave for a store that spends many transactions in one call. Each
+// call is detached and bounded like a call of runDetachedWave. A later call does not start after
+// cancellation, and its transactions keep their own spend-only options and lane positions.
+func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpender, txs []*bt.Tx, toSpend []int,
 	blockHeight uint32, items *listItems, existing map[int]uint64, results []SpendAndCreateMultiResult, spent []bool) bool {
-	if len(toSpend) == 0 {
-		return false
-	}
-
-	if ctx.Err() != nil {
-		return true
-	}
-
-	waveTxs := make([]*bt.Tx, len(toSpend))
-	positions := make([]uint64, len(toSpend))
-
-	for k, i := range toSpend {
-		spent[i] = true
-		waveTxs[k] = txs[i]
-
-		// As in the per-transaction wave: the position the first wave wrote, or the one read back for
-		// a record that already existed.
-		positions[k] = existing[i]
-		if md := results[i].Meta; md != nil {
-			positions[k] = md.LanePosition
-		}
-	}
-
-	callCtx := context.WithoutCancel(ctx)
-
-	// The transactions' own options differ only in their txid and mined-block info, which a spend
-	// does not read, so the first member's stand for all of them.
-	out := multi.SpendMulti(callCtx, waveTxs, blockHeight, positions, items.option(toSpend[0]), WithSpendOnly(), withRequireParentOutputs())
-
-	for k, i := range toSpend {
-		if err := out[k].Err; err != nil {
-			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: out[k].Spends, Err: err}
-			continue
+	for start := 0; start < len(toSpend); {
+		if ctx.Err() != nil {
+			return true
 		}
 
-		results[i].Spends = out[k].Spends
+		end, count := start, 0
+		for end < len(toSpend) && (end == start || count < spendWaveGroupedChunkSpends) {
+			count += len(txs[toSpend[end]].Inputs)
+			end++
+		}
+
+		waveTxs := make([]*bt.Tx, end-start)
+		positions := make([]uint64, end-start)
+		for k, i := range toSpend[start:end] {
+			waveTxs[k] = txs[i]
+
+			// As in the per-transaction wave: the position the first wave wrote, or the one read back for
+			// a record that already existed.
+			positions[k] = existing[i]
+			if md := results[i].Meta; md != nil {
+				positions[k] = md.LanePosition
+			}
+		}
+		if ctx.Err() != nil {
+			return true
+		}
+		for _, i := range toSpend[start:end] {
+			spent[i] = true
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+
+		// The transactions' own options differ only in their txid and mined-block info, which a spend
+		// does not read, so the first member's stand for all of them.
+		out := multi.SpendMulti(callCtx, waveTxs, blockHeight, positions, items.option(toSpend[start]), WithSpendOnly(), withRequireParentOutputs())
+		cancel()
+
+		for k, i := range toSpend[start:end] {
+			if err := out[k].Err; err != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: out[k].Spends, Err: err}
+				continue
+			}
+
+			results[i].Spends = out[k].Spends
+		}
+
+		start = end
 	}
 
 	return false

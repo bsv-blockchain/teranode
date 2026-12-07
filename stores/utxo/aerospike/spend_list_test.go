@@ -501,6 +501,27 @@ func TestSpendMulti(t *testing.T) {
 		}
 	})
 
+	t.Run("cancellation leaves later parts unstarted", func(t *testing.T) {
+		f := newSpendListFixture(t, 128)
+		parent := f.parent(t, 2)
+		saved := spendMultiChunkSpends
+		spendMultiChunkSpends = 1
+		t.Cleanup(func() { spendMultiChunkSpends = saved })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var once sync.Once
+		f.store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			err := f.client.BatchOperate(policy, records)
+			once.Do(cancel)
+			return err
+		}
+
+		results := f.store.SpendMulti(ctx, spenders(t, parent, vouts(0, 2)...), spendListHeight,
+			[]uint64{lane.Pack(1, 1), lane.Pack(3, 0)}, utxo.WithIgnoreLocked(true))
+		require.ErrorIs(t, results[1].Err, context.Canceled, "the second part was never prepared")
+	})
+
 	t.Run("a below-checkpoint list's second wave sends a record's spends together, and a repeat ends the same", func(t *testing.T) {
 		f := newSpendListFixture(t, 128, smallBatches)
 		funding, outside := f.parent(t, 1), f.parent(t, 11)

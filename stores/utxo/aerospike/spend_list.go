@@ -49,6 +49,14 @@ func (s *Store) SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32
 	}
 
 	for start := 0; start < len(txs); {
+		if err := ctx.Err(); err != nil {
+			for i := start; i < len(txs); i++ {
+				results[i].Err = err
+			}
+
+			break
+		}
+
 		start = s.spendMultiPart(ctx, txs, start, blockHeight, positions, options, results)
 	}
 

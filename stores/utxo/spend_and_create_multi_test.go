@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -107,8 +108,9 @@ func (s *laneRecordingMultiStore) BatchDecorate(context.Context, []*UnresolvedMe
 // one.
 type groupedLaneRecordingMultiStore struct {
 	*laneRecordingMultiStore
-	t     *testing.T
-	calls [][]chainhash.Hash
+	t       *testing.T
+	calls   [][]chainhash.Hash
+	onSpend func(context.Context)
 }
 
 func (s *groupedLaneRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, height uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
@@ -123,6 +125,9 @@ func (s *groupedLaneRecordingMultiStore) SpendMulti(ctx context.Context, txs []*
 	o, err := ParseCreateOptions(opts...)
 	require.NoError(s.t, err)
 	require.True(s.t, o.IgnoreFlags.RequireParentOutputs, "the second wave's spends require their parents' outputs")
+	if s.onSpend != nil {
+		s.onSpend(ctx)
+	}
 
 	call := make([]chainhash.Hash, len(txs))
 	results := make([]SpendMultiResult, len(txs))
@@ -209,6 +214,45 @@ func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("cancellation between grouped parts skips unstarted spends", func(t *testing.T) {
+		parent := multiTx(t, 11, 4, outsideOutpoint(11))
+		txs := []*bt.Tx{parent}
+		for i := range 4 {
+			txs = append(txs, multiTx(t, uint32(12+i), 1, outOf(parent, uint32(i))))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		recording := &laneRecordingMultiStore{
+			positions: map[chainhash.Hash]uint64{},
+			existing:  map[chainhash.Hash]bool{},
+			failSpend: map[chainhash.Hash]error{},
+			spendLane: map[chainhash.Hash]uint64{},
+		}
+		store := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
+		store.onSpend = func(callCtx context.Context) {
+			deadline, ok := callCtx.Deadline()
+			require.True(t, ok, "a detached grouped call has a deadline")
+			require.WithinDuration(t, time.Now().Add(time.Second), deadline, 200*time.Millisecond)
+			cancel()
+		}
+
+		saved := spendWaveGroupedChunkSpends
+		spendWaveGroupedChunkSpends = 2
+		t.Cleanup(func() { spendWaveGroupedChunkSpends = saved })
+
+		widths := UniformSpendAndCreateMultiWidths(2)
+		widths.CallBound = time.Second
+		results, err := DefaultSpendAndCreateMulti(ctx, store, widths, txs, 100, WithBelowCheckpoint())
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, store.calls, 1)
+		require.Equal(t, []chainhash.Hash{*txs[1].TxIDChainHash(), *txs[2].TxIDChainHash()}, store.calls[0])
+		for i := 3; i < len(txs); i++ {
+			require.Equal(t, SpendAndCreateMultiResult{}, results[i], "transaction %d did not start spending", i)
+		}
+	})
 }
 
 // listLaneStore is laneRecordingMultiStore's lanes-on cousin: it hands a list the positions in take,
