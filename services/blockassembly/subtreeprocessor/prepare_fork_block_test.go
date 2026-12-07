@@ -995,6 +995,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		f.stp.currentBlockHeader.Store(f.block.Header)
 		f.stp.PrepareBlock(f.child(t, model.GenesisBlockHeader.Hash())) // a competitor of the new tip
 		require.Equal(t, int32(1), cancels.Load())
+		waitForkDone(t, f.stp, 1) // its build reads reorgGCCycles, restored when this returns
 
 		f.stp.preparedMu.Lock()
 		retired := slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == prepared.charge })
