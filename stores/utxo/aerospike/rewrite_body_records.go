@@ -187,9 +187,9 @@ func bodyRewriteSkip(bins aerospike.BinMap, limits BodyRewriteLimits) (bool, Bod
 		}
 	}
 
-	if raw, present := bins[fields.BlockIDs.String()]; present && raw != nil {
-		if _, isList := raw.([]interface{}); !isList {
-			return false, "", errors.NewProcessingError("the blockIDs bin is a %T, not a list", raw)
+	if value, present := bins[fields.BlockIDs.String()]; present && value != nil {
+		if _, isList := value.([]interface{}); !isList {
+			return false, "", errors.NewProcessingError("the blockIDs bin is a %T, not a list", value)
 		}
 	}
 
@@ -512,6 +512,9 @@ func (s *Store) rewritePartition(ctx context.Context, partition int, opts BodyRe
 		return totals, errors.NewStorageError("could not scan partition %d", partition, aErr)
 	}
 
+	// On a cancel the worker stops waiting for the next record, but closing the recordset waits for
+	// the client's query to stop, which against a stalled server takes up to the query's socket
+	// timeout.
 	defer func() { _ = recordset.Close() }()
 
 	results := recordset.Results()
