@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
@@ -42,6 +43,14 @@ type promotionAuthorityClient struct {
 	beforeRun   func() error
 	cachedReads int
 	cachedState *blockchain.FSMStateType
+	bestErr     error
+}
+
+func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.bestErr != nil {
+		return nil, nil, c.bestErr
+	}
+	return c.ClientI.GetBestBlockHeader(ctx)
 }
 
 func (c *promotionAuthorityClient) Run(ctx context.Context, _ string) error {
@@ -218,4 +227,37 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 	server.restoreFSMState(context.Background(), catchupCtx)
 	requirePromotionState(t, client, store, blockchain.FSMStateIDLE)
 	require.Equal(t, 2, client.runCalls, "IDLE refusal must stop further retries")
+}
+
+// A failed run asks for RUN only when it left the tip within ten blocks of its last header, so a
+// node still catching up keeps the batch path and a failed fork fetch never parks a node at the tip.
+func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
+	failed := errors.NewProcessingError("peer data unavailable")
+
+	for _, tc := range []struct {
+		name       string
+		catchupErr error
+		headers    int // the tip is genesis, so the last header's height
+		bestErr    error
+		want       blockchain.FSMStateType
+		runCalls   int
+	}{
+		{"failed eleven blocks behind stays catching", failed, 11, nil, blockchain.FSMStateCATCHINGBLOCKS, 0},
+		{"failed ten blocks behind runs", failed, 10, nil, blockchain.FSMStateRUNNING, 1},
+		{"succeeded far behind runs", nil, 100, nil, blockchain.FSMStateRUNNING, 1},
+		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), blockchain.FSMStateRUNNING, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, client, store, catchupCtx := newPromotionAuthority(t)
+			catchupCtx.catchupError = tc.catchupErr
+			catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
+			catchupCtx.blockHeaders = make([]*model.BlockHeader, tc.headers)
+			client.bestErr = tc.bestErr
+
+			server.restoreFSMState(context.Background(), catchupCtx)
+
+			requirePromotionState(t, client, store, tc.want)
+			require.Equal(t, tc.runCalls, client.runCalls)
+		})
+	}
 }
