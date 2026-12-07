@@ -6110,13 +6110,23 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 	var reversedBlocks []chainhash.Hash
 
+	// A forward block without subtrees returns before resetSubtreeState, so the step that
+	// resizes the subtrees is the last forward block that has some, or the move-back when none does.
+	resizeStep := -1
+
+	for blockIdx, block := range moveForwardBlocks {
+		if len(block.Subtrees) > 0 {
+			resizeStep = blockIdx
+		}
+	}
+
 	for _, block := range moveBackBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		// move back the block, getting all the transactions in the block and any conflicting hashes
 		// if we are not moving forward any blocks, we need to make sure we create properly sized subtrees
-		// so we pass in len(moveForwardBlocks) == 0 as the second parameter
-		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, len(moveForwardBlocks) == 0)
+		// so we pass in resizeStep < 0 (no forward block with subtrees) as the second parameter
+		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0)
 		if err != nil {
 			return err
 		}
@@ -6316,7 +6326,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	for blockIdx, block := range moveForwardBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
-		lastMoveForwardBlock := blockIdx == len(moveForwardBlocks)-1
+		resizeSubtrees := blockIdx == resizeStep
 		// we skip the notifications for now and do them all at the end
 		// transactionMap is returned so we can check which transactions need to be marked as on the longest chain
 		//
@@ -6336,7 +6346,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		// it arrived before the set was kept, while blockassembly_minedTxSetRetention lasts (recent_mined_sets.go).
 		// One a positive double-spend window holds back past its block's drain
 		// reaches only later blocks' filters and the kept sets.
-		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, lastMoveForwardBlock); err != nil {
+		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, resizeSubtrees); err != nil {
 			return err
 		}
 

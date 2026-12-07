@@ -690,27 +690,31 @@ func countHash(hashes []chainhash.Hash, h chainhash.Hash) int {
 	return n
 }
 
-// An empty first and last forward block create the coinbase and return before resetSubtreeState,
-// so with an empty last block the reorg ends on one 1,048,576-leaf open subtree. Pinned as today.
+// An empty forward block creates the coinbase and returns before resetSubtreeState, so the step
+// that resizes the subtrees is the last forward block with subtrees, not the last block.
 func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
-	const moveBackSize = 1024 * 1024
-
 	for _, tc := range []struct {
 		name          string
 		first, last   bool
 		forwardBlocks int
 		wantSize      int
+		noWinners     bool
 	}{
-		{"empty first", true, false, 2, 64},
-		{"empty first, one block with winners", true, false, 1, 64},
-		{"empty last", false, true, 2, moveBackSize},
-		{"empty last, one block with winners", false, true, 1, moveBackSize},
-		{"empty first and last", true, true, 2, moveBackSize},
+		{"empty first", true, false, 2, 64, false},
+		{"empty first, one block with winners", true, false, 1, 64, false},
+		{"empty last", false, true, 2, 64, false},
+		{"empty last, one block with winners", false, true, 1, 64, false},
+		{"empty first and last", true, true, 2, 64, false},
+		{"every forward block empty", true, true, 0, 64, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := smallScenarioConfig()
 			cfg.forwardBlocks = tc.forwardBlocks
 			cfg.emptyForwardFirst, cfg.emptyForwardLast = tc.first, tc.last
+
+			if tc.noWinners {
+				cfg.noWinnerBlocks, cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = true, 0, 0, 0
+			}
 			sc := newReorgScenario(t, cfg)
 
 			require.Len(t, sc.forward, tc.forwardBlocks+btoi(tc.first)+btoi(tc.last))
@@ -738,8 +742,7 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 				require.NoError(t, err, "every forward block's coinbase is created, an empty block's too")
 			}
 
-			// Fixing the empty-last-block finding makes the forward_steps_always_properly_sized mutant
-			// survive: this size is the only thing that kills it, so drop or rewrite that patch then.
+			// Only this size kills the forward_resize_on_last_block_only mutant.
 			require.Equal(t, tc.wantSize, sc.stp.GetCurrentSubtree().Size(), "the subtree size the reorg leaves behind")
 		})
 	}

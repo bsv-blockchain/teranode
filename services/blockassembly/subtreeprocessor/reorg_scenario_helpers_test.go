@@ -133,6 +133,11 @@ type reorgScenarioConfig struct {
 	emptyForwardFirst bool
 	emptyForwardLast  bool
 
+	// noWinnerBlocks leaves out the forwardBlocks blocks that hold the winners; with both empty
+	// flags set, every forward block is empty. The winners are then mined by no block, so the
+	// expectations built from them do not hold.
+	noWinnerBlocks bool
+
 	// conflictsInLost is how many lost-block transactions W won a conflict when B was applied: B's
 	// subtree lists W as a conflicting node, W owns the output it shares with a loser L that is in no
 	// set, and L is conflicting in the store. W is in B only, so it is in raw D1. Moving B back
@@ -849,6 +854,10 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 
 	parent := sc.genesis
 	total := sc.cfg.forwardBlocks
+	if sc.cfg.noWinnerBlocks {
+		total = 0
+	}
+
 	sc.forward = make([]*model.Block, 0, total+2)
 
 	if sc.cfg.emptyForwardFirst {
