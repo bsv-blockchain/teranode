@@ -121,10 +121,10 @@ type ClientI interface {
 	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
 	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
 
-	// LaneMapRowsEndingAbove returns every lane map row of a lane whose range ends above a position,
-	// from every stored block at maxHeight or below, by block and first position, each checked. A
-	// reader loads these with a lane floor: a late-mined transaction's row can end above the floor
-	// however old its block. above may be a floor's position, up to lane.MaxPosition+1.
+	// LaneMapRowsEndingAbove returns every lane map row of a lane whose last position is above the
+	// position above, from every stored block at maxHeight or below, by block and first position,
+	// each checked. A reader passes a lane floor's position minus one, so the rows covering the floor
+	// itself come back. above is at most lane.MaxPosition+1.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses

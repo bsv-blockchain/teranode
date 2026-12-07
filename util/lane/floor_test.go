@@ -32,11 +32,17 @@ func TestFloorCheck(t *testing.T) {
 		{"listed at the floor", Floor{Lane: 7, Position: 1_000, Listed: listed(t, 1_000)}, false},
 		{"listed and empty", Floor{Lane: 7, Position: 1_000, Listed: []byte{}}, false},
 		{"listed not parsing", Floor{Lane: 7, Position: 1_000, Listed: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}}, false},
+		{"listed past the limit", Floor{Lane: 7, Position: 1_000, Listed: make([]byte, MaxFloorListedBytes+1)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.floor.Check()
 			if !tc.ok {
 				require.Error(t, err)
+
+				if tc.floor.Listed != nil && len(tc.floor.Listed) > MaxFloorListedBytes {
+					require.ErrorContains(t, err, "over the limit")
+				}
+
 				return
 			}
 
@@ -49,13 +55,6 @@ func TestFloorCheck(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestFloorCheckRefusesAListPastTheLimit(t *testing.T) {
-	f := Floor{Lane: 7, Position: 1_000, Listed: make([]byte, MaxFloorListedBytes+1)}
-
-	_, err := f.Check()
-	require.ErrorContains(t, err, "over the limit")
 }
 
 func TestCheckFloorsRefusesTwoFloorsOfOneLane(t *testing.T) {

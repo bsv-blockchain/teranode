@@ -224,7 +224,7 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 			maxHeight uint32
 			want      []lane.BlockMapRow
 		}{
-			{"above 999 to height 2", 999, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: row2}}},
+			{"floor 1,000 passes 999, so the row ending at 1,000 comes", 999, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: row2}}},
 			{"above 500 to height 2", 500, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: late}, {BlockID: at2, MapRow: row2}}},
 			{"above 500 to height 1", 500, 1, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}}},
 			{"above 1,000 to height 1", 1_000, 1, nil},
