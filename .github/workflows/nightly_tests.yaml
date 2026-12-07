@@ -231,8 +231,9 @@ jobs:
         uses: ./.github/actions/go-cache
 
       - name: Run every crash case
-        run: go test -race -v -count=1 -timeout=25m -run '^TestCommitSequenceConvergesAfterACrashOrFailure$' ./services/blockvalidation
+        run: go test -race -v -count=1 -tags "testtxmetacache" -timeout=25m -run '^TestCommitSequenceConvergesAfterACrashOrFailure$' ./services/blockvalidation
         env:
+          SETTINGS_CONTEXT: test
           BV_CRASH_CASES: all
 
   chaostest:

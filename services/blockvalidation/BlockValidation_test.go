@@ -5823,7 +5823,7 @@ func (inst *crashInstance) stop() {
 // blockState is one block's flags and the IDs its transactions carry, read from the stores.
 type blockState struct {
 	meta   *model.BlockHeaderMeta
-	tagged []bool // per transaction: it carries the block's ID
+	tagged []bool // per transaction: it carries the block's ID at the block's height
 	files  bool   // the subtree file exists
 	ids    [][]uint32
 }
@@ -5838,12 +5838,20 @@ func (f *crashFixture) state(ctx context.Context, b int) (blockState, error) {
 	st := blockState{meta: meta}
 
 	for _, tx := range f.txs[b] {
-		data, err := f.stack.InnerUTXOStore.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+		data, err := f.stack.InnerUTXOStore.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.BlockHeights)
 		if err != nil {
 			return blockState{}, err
 		}
 
-		st.tagged = append(st.tagged, meta != nil && slices.Contains(data.BlockIDs, meta.ID))
+		tagged := false
+
+		if meta != nil {
+			if i := slices.Index(data.BlockIDs, meta.ID); i >= 0 && i < len(data.BlockHeights) {
+				tagged = data.BlockHeights[i] == meta.Height
+			}
+		}
+
+		st.tagged = append(st.tagged, tagged)
 		st.ids = append(st.ids, data.BlockIDs)
 	}
 
@@ -5853,7 +5861,7 @@ func (f *crashFixture) state(ctx context.Context, b int) (blockState, error) {
 }
 
 // violations lists the spec_test_plan.md section 8 invariants the stores break now; empty means
-// they all hold.
+// they all hold. The transaction checks cover each block's transactions but not its coinbase.
 func (f *crashFixture) violations(ctx context.Context) []string {
 	var out []string
 
@@ -6179,31 +6187,49 @@ func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
 
 	rand.New(rand.NewSource(seed)).Shuffle(len(cases), func(i, j int) { cases[i], cases[j] = cases[j], cases[i] }) //nolint:gosec
 
-	selected := cases
+	selected := make([]bool, len(cases))
 
 	switch s := os.Getenv(crashCasesEnv); s {
 	case "all":
+		for i := range selected {
+			selected[i] = true
+		}
 	case "":
 		seen := map[string]bool{}
-		selected = nil
 
-		for _, c := range cases {
+		for i, c := range cases {
 			if !seen[c.method] {
 				seen[c.method] = true
-				selected = append(selected, c)
+				selected[i] = true
 			}
 		}
 	default:
 		parsed, err := strconv.Atoi(s)
 		require.NoError(t, err)
 
-		selected = cases[:min(parsed, len(cases))]
+		for i := range min(parsed, len(cases)) {
+			selected[i] = true
+		}
 	}
 
-	t.Logf("running %d of %d cases, %s=%d", len(selected), len(cases), crashSeedEnv, seed)
+	running := 0
 
-	for _, c := range selected {
+	for _, sel := range selected {
+		if sel {
+			running++
+		}
+	}
+
+	t.Logf("running %d of %d cases, %s=%d", running, len(cases), crashSeedEnv, seed)
+
+	// Every case gets a subtest, so -run on a case's name finds it; an unselected one skips
+	// and names the setting that runs it.
+	for i, c := range cases {
 		t.Run(c.name(), func(t *testing.T) {
+			if !selected[i] {
+				t.Skipf("not selected; set %s=all to run every case", crashCasesEnv)
+			}
+
 			plan := fault.NewPlan()
 			c.inject(plan)
 
