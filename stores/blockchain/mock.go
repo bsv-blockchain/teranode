@@ -721,6 +721,14 @@ func (m *MockStore) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, a
 	panic(implementMe)
 }
 
+func (m *MockStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error) {
+	panic(implementMe)
+}
+
 func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
 	panic(implementMe)
 }

@@ -495,6 +495,14 @@ type Store interface {
 	// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
 
+	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
+	// anchor: a floor that says what is stored writes nothing, and one that differs fails.
+	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error
+
+	// LaneFloors returns every floor whose anchor block is stored at minAnchorHeight or above, with
+	// its anchor, by lane and newest anchor first.
+	LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error)
+
 	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant (lane.SeedHolderPrefix), the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane: where block assembly's restart
 	// window starts.

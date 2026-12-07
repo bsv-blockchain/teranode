@@ -839,6 +839,15 @@ func (m *MockBlockchainClient) LaneConversionFinished(context.Context) (bool, er
 func (m *MockBlockchainClient) LaneCapGrants(context.Context, uint32) ([]lane.CapGrant, error) {
 	return nil, nil
 }
+func (m *MockBlockchainClient) LaneMapRowsEndingAbove(context.Context, uint8, uint64) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) InsertLaneFloors(context.Context, *chainhash.Hash, []lane.Floor) error {
+	return nil
+}
+func (m *MockBlockchainClient) LaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
 func (m *MockBlockchainClient) IsFullyReady(ctx context.Context) (bool, error) { return true, nil }
 func (m *MockBlockchainClient) Run(ctx context.Context, source string) error   { return nil }
 func (m *MockBlockchainClient) CatchUpBlocks(ctx context.Context) error        { return nil }

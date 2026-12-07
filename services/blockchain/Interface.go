@@ -121,6 +121,20 @@ type ClientI interface {
 	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
 	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
 
+	// LaneMapRowsEndingAbove returns every lane map row of a lane whose range ends above a position,
+	// from every block, by block and first position, each checked. A reader loads these with a lane
+	// floor: a late-mined transaction's row can end above the floor however old its block.
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
+
+	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
+	// an anchor it does not find stored, or finds stored as invalid. The insert is insert-only by
+	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.
+	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error
+
+	// LaneFloors returns every lane floor whose anchor block is stored at minAnchorHeight or above,
+	// with its anchor, by lane and newest anchor first.
+	LaneFloors(ctx context.Context, minAnchorHeight uint32) ([]lane.StoredFloor, error)
+
 	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.
