@@ -203,12 +203,13 @@ global fallback, so once a per-service pool exists its value (`false` included) 
 `X-Forwarded-For` is read right to left, skipping trusted hops; the first untrusted address is the client. A client that sends its own `X-Forwarded-For` straight to the node is not trusted, so it cannot choose its own ban or rate-limit key. `X-Real-IP` is not read: a proxy must set `X-Forwarded-For`.
 
 - **No proxy:** `direct` is the tightest choice, as long as no service forwards to another (see below). The default also works, but a peer on the node's private network could still set its own client IP.
+- **Source address rewritten to a private one:** some layer-4 paths rewrite internet clients to a private source address without adding `X-Forwarded-For`, such as a Kubernetes Service with `externalTrafficPolicy: Cluster`, a load balancer with IP targets and no client-IP preservation, or Docker Desktop / rootless Docker port publishing. Under the default every client then looks like a trusted proxy and can set its own IP. Preserve the source address (`externalTrafficPolicy: Local`, client-IP preservation), or use `direct` or a narrow CIDR list.
 - **Load balancer or ingress on a private network:** the default works.
 - **Load balancer on a public address, or in `100.64.0.0/10`:** list its ranges. Otherwise every client shares the balancer's IP and one rate-limit bucket, and banning one bans all.
 - Any other value fails service startup.
 - `asset_trustedProxyCIDRs`, when set, overrides this for the Asset server only.
 - The P2P HTTP rate limiter keys on the direct peer regardless of this setting.
-- **Service-to-service hops:** the Asset server forwards `POST /tx` and `/txs` to Propagation (`asset_propagation_proxy_enabled`, on by default) and appends the client to `X-Forwarded-For`. Propagation's direct peer is then the Asset server, so it must be trusted: the default covers a private or same-host Asset server; a CIDR list must include it; with `direct`, every transaction submitted through Asset shares one ban and rate-limit key at Propagation.
+- **Service-to-service hops:** the Asset server forwards `POST /tx` and `/txs` to Propagation (`asset_propagation_proxy_enabled`, on by default). It replaces `X-Forwarded-For` with the one client IP it resolved itself, under its own trust settings, so whatever sits in front of Asset does not need listing at Propagation. Propagation's direct peer is the Asset server, so Propagation must trust it: the default covers a private or same-host Asset server; a CIDR list must include it; with `direct`, every transaction submitted through Asset shares one ban and rate-limit key at Propagation.
 
 ### gRPC Configuration
 
