@@ -507,15 +507,16 @@ func (s *inFlightRows) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRo
 	return s.FloorSource.LaneMapRows(ctx, id)
 }
 
-// Row reads run together only while their estimates fit the read budget: small blocks together,
-// blocks over half the budget one at a time, and a block at the full budget alone.
+// Row reads run together only while their estimates fit the read budget and the concurrency cap:
+// small blocks together, at most floorReadConcurrency of them, blocks over half the budget one at
+// a time, and a block at the full budget alone.
 func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	c := newChain(t, newStore(t, "sqlite"))
 	ctx := context.Background()
 	weights := map[uint32]int64{}
 
 	var parent *stored
-	for range 6 {
+	for range 3 * floorReadConcurrency {
 		parent = c.mined(parent)
 		weights[parent.id] = rowBytesEstimate(2)
 	}
@@ -524,6 +525,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	_, err := ComputeFloors(ctx, src, parent.hash)
 	require.NoError(t, err)
 	require.Greater(t, src.max, 1)
+	require.LessOrEqual(t, src.max, floorReadConcurrency)
 
 	require.Equal(t, int64(floorReadBudget), rowBytesEstimate(floorReadBudget/64))
 

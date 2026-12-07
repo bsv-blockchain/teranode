@@ -197,7 +197,9 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 		}
 
 		if ok {
-			c.prev[f.Lane] = f
+			// A copy, so the other stored floors are not kept for the whole calculation.
+			chosen := *f
+			c.prev[f.Lane] = &chosen
 		}
 	}
 
