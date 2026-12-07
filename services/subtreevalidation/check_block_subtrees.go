@@ -1984,10 +1984,9 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 // for validator.Options.PrefetchedOutputs.
 //
 // It deduplicates shared parents: the outpoints are sorted, and a chunk never splits
-// one parent's outpoints, so a fan-out level (one funding tx, many children) reads
-// that parent once even when the store cannot cache it. Like the
-// validator's own read, it keeps only the outputs the level spends: an external
-// parent is never decoded whole, and a data carrier's payload is never held.
+// one parent's outpoints, so a fan-out level (one funding tx, many children) asks for
+// that parent in one call. Like the validator's own read, the level keeps only the
+// answers for the outputs it spends, never a whole parent.
 //
 // An outpoint whose parent the store does not hold (ParentOutputTxNotFound) is
 // omitted: the parent may live in a later batch (cross-subtree), and the validator

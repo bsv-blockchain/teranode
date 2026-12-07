@@ -163,10 +163,20 @@ func (s *Store) SetExternalTxCache(c *util.ExpiringConcurrentCache[chainhash.Has
 }
 
 // ResetExternalCaches replaces the external-transaction caches with empty ones built from the
-// store's settings, as New builds them, so a benchmark can read every parent cold again.
+// store's settings, as New builds them, so a benchmark can read every parent cold again. No read
+// may be in flight while it runs.
 func (s *Store) ResetExternalCaches() {
 	if !s.settings.UtxoStore.UseExternalTxCache {
 		return
+	}
+
+	// The old caches are stopped, or each one's cleanup goroutine keeps it and its entries alive.
+	if s.externalTxCache != nil {
+		s.externalTxCache.Stop()
+	}
+
+	if s.externalOutputsCache != nil {
+		s.externalOutputsCache.Stop()
 	}
 
 	maxItems := s.settings.UtxoStore.ExternalTxCacheMaxItems

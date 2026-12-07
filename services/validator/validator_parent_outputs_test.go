@@ -188,6 +188,9 @@ func TestGetUtxoBlockHeightsAndExtendTx_ParentOutputFailures(t *testing.T) {
 		{name: "a short answer list is a processing error", override: func([]utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
 			return []utxostore.ParentOutput{}, nil
 		}},
+		{name: "a long answer list is a processing error", override: func(a []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
+			return append(a, a[0]), nil
+		}},
 		{name: "a call-level error is a processing error", callErr: errors.NewServiceUnavailableError("down")},
 	}
 

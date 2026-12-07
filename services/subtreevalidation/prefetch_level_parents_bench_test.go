@@ -228,13 +228,15 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 		parents, outputs, dataBytes, children, stride int
 		// cacheBytes is utxostore_externalOutputsCacheMaxBytes; 0 keeps the default.
 		cacheBytes int64
-		// concurrency is how many chunks of the level are read at once; 0 keeps the default.
-		concurrency int
+		// concurrency is how many chunks of the level are read at once, and batches how many of the
+		// store's outpoint batches run at once; 0 keeps the default.
+		concurrency, batches int
 	}{
 		{name: "metanet_200x437KB", parents: 200, outputs: 2, dataBytes: 437 << 10, children: 1, stride: 1},
 		{name: "fanout_1x180k_spent20k", parents: 1, outputs: 180_000, children: 20_000, stride: 9},
 		{name: "fanout_1x180k_spent20k_cache1MiB", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20},
 		{name: "fanout_1x180k_spent20k_cache1MiB_serial", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 1},
+		{name: "fanout_1x180k_spent20k_cache1MiB_serial_batches", parents: 1, outputs: 180_000, children: 20_000, stride: 9, cacheBytes: 1 << 20, concurrency: 1, batches: 1},
 	}
 
 	storeURL := benchStoreURL(b, "aerospike")
@@ -260,6 +262,10 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 
 			if shape.concurrency != 0 {
 				tSettings.BlockValidation.ProcessTxMetaUsingStoreConcurrency = shape.concurrency
+			}
+
+			if shape.batches != 0 {
+				tSettings.UtxoStore.OutpointBatcherMaxConcurrent = shape.batches
 			}
 
 			blobURL, err := url.Parse("file://" + benchBlobDir + "/" + shape.name)
@@ -301,6 +307,14 @@ func BenchmarkPrefetchExternalParents(b *testing.B) {
 				b.StopTimer()
 
 				store.ResetExternalCaches()
+
+				// Drop the previous iteration's extension, so the baseline holds no parent script.
+				for _, mTx := range levelTxs {
+					for _, in := range mTx.tx.Inputs {
+						in.PreviousTxSatoshis, in.PreviousTxScript = 0, nil
+					}
+				}
+
 				runtime.GC()
 
 				var before runtime.MemStats
