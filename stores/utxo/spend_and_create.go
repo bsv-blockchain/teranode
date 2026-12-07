@@ -243,6 +243,13 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 	var (
 		spends []*Spend
+		// proposal is whether spender is a proposal that gives way to the first input's slot
+		// position (AdoptedLanePosition): one taken here, or one a caller took and marked. A pinned
+		// position, the seeder's, a coinbase's or block assembly's re-create, stays as it is.
+		proposal = taken != lane.None || (options.ProposedLanePosition && options.LanePosition != lane.None)
+		// adopted is whether the spends found a slot naming another position; see
+		// keepRecordLanePosition.
+		adopted bool
 		// spentWithLane is whether the spends carried the spender's position into the parents'
 		// slots. A refused spend of that kind may still have written a slot on a parent it spent
 		// before the refusal, so it returns its position only when every input was refused before
@@ -286,6 +293,35 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			return nil, spends, nil
 		}
 
+		// Two validators of one transaction converge on the first input's slot position. With no
+		// race no spend was a repeat and this does nothing.
+		if spentWithLane && proposal {
+			position, differed, adoptErr := adoptSlotLanePositions(ctx, s, spends, spender, options.Caller)
+			adopted = differed
+
+			if position != spender {
+				if taken != lane.None {
+					// Never returned: a fresh spend of this call may hold it in a slot until the
+					// rewrite lands.
+					taker.BurnLanePosition(options.Caller, LaneBurnAdopted)
+					taken = lane.None
+				}
+
+				spender = position
+				opts = WithTakenLanePosition(opts, position)
+			}
+
+			if adoptErr != nil {
+				if taken != lane.None {
+					taker.BurnLanePosition(options.Caller, LaneBurnError)
+				}
+
+				// The spends stay: another validator may create the transaction on them, and a
+				// retry repeats them and rewrites again.
+				return nil, spends, adoptErr
+			}
+		}
+
 		// The child's copy of its parents' lane positions, from what its spends answered, when the
 		// caller brought none: the bulk paths spend parents they never read. A spend that carried no
 		// spender position asked for none, so lane positions off changes nothing here.
@@ -311,6 +347,15 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
+			// A record that exists keeps its position, and the slots this call adopted or rewrote
+			// follow it. The read runs only after an adoption or a rewrite.
+			if adopted {
+				txid := CreatedTxID(tx, options)
+				if keepErr := keepRecordLanePosition(ctx, s, &txid, spends, spender, options.Caller); keepErr != nil {
+					return nil, spends, keepErr
+				}
+			}
+
 			// the tx already exists; leave the spends in place for the caller to decide
 			return nil, spends, err
 		}

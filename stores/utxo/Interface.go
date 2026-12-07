@@ -190,10 +190,20 @@ type Spend struct {
 	// reads it at shadow.
 	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
 
+	// SlotLanePosition is the spender position the parent output's slot holds; see SlotLaneHeld.
+	SlotLanePosition uint64 `json:"-"`
+
 	// ParentHasNoLanePosition is true when the spend asked for TxID's lane position and its record
 	// answered that it holds none, as against a route, server or page that could not say. Only
 	// Aerospike sets it.
 	ParentHasNoLanePosition bool `json:"-"`
+
+	// SlotLaneHeld is true when a spend that carried the spender's lane position found the output
+	// already spent by the same spender, wrote nothing, and its store reported what the slot holds:
+	// SlotLanePosition, 0 for none. A fresh spend writes the position it carried, so it reports
+	// nothing. Only Aerospike sets it. SequentialSpendAndCreate reads it so two validators of one
+	// transaction converge on one position (AdoptedLanePosition).
+	SlotLaneHeld bool `json:"-"`
 
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
@@ -225,6 +235,8 @@ func (s *Spend) Clone() *Spend {
 		ParentLanePosition: s.ParentLanePosition,
 
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
+		SlotLanePosition:        s.SlotLanePosition,
+		SlotLaneHeld:            s.SlotLaneHeld,
 	}
 
 	if s.TxID != nil {
@@ -329,6 +341,11 @@ type CreateOptions struct {
 	// SpendAndCreate-specific options.
 	CreateOnly  bool        // skip the spend phase
 	SpendOnly   bool        // skip the create phase
+	// ProposedLanePosition marks LanePosition as a proposal the caller took, as a below-checkpoint
+	// list takes its positions in bulk: like a position the store takes itself, it gives way to
+	// the first input's slot position when another validator of the same transaction spent first
+	// (AdoptedLanePosition). Without it a named position is pinned.
+	ProposedLanePosition bool
 	IgnoreFlags IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
@@ -490,6 +507,15 @@ func WithTXIDs(txIDs []chainhash.Hash) CreateOption {
 func WithLanePosition(position uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.LanePosition = position
+	}
+}
+
+// WithProposedLanePosition names position as WithLanePosition does, as a proposal the caller took
+// for the record: see CreateOptions.ProposedLanePosition.
+func WithProposedLanePosition(position uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.LanePosition = position
+		o.ProposedLanePosition = true
 	}
 }
 
