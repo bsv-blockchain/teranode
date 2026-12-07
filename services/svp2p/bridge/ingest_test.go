@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	txmap "github.com/bsv-blockchain/go-tx-map"
@@ -26,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
@@ -374,6 +376,53 @@ func TestIngestBlock_ClearsRejectedTxnsOnAcceptedBlock(t *testing.T) {
 
 	_, stillRejected = h.sm.rejectedTxns.Get(unrelated)
 	require.False(t, stillRejected, "an accepted block must fully wipe rejectedTxns, not just its own transactions")
+}
+
+// TestIngestBlock_ReleasesWaitingOrphansAfterAnAcceptedBlock pins the handoff
+// from block acceptance to the transaction orphan pool: a child that arrived
+// before its parent is retried and announced once the block lands, instead of
+// waiting for TTL or cap eviction.
+func TestIngestBlock_ReleasesWaitingOrphansAfterAnAcceptedBlock(t *testing.T) {
+	ctx := context.Background()
+
+	block := buildCoinbaseOnlyBlock(t)
+	txs := block.Transactions()
+
+	h := newIngestHarness(ctx, t, "ingest_releases_orphans", false, 0)
+
+	parent := makeIngestTestTx(t, "orphan-parent")
+	child := makeChildOrphanTx(t, *parent.TxIDChainHash(), "orphan-child")
+	childHash := *child.TxIDChainHash()
+
+	h.sm.orphanPool = newOrphanPool(newOrphanTestSettings(time.Hour, 100), h.sm.logger,
+		func(context.Context, *bt.Tx) (*meta.Data, error) {
+			return &meta.Data{Fee: 100, SizeInBytes: 200}, nil
+		})
+	t.Cleanup(h.sm.orphanPool.stop)
+
+	var (
+		mu        sync.Mutex
+		announced []chainhash.Hash
+	)
+
+	h.sm.announceOrphan = func(hash chainhash.Hash, _, _ uint64) {
+		mu.Lock()
+		announced = append(announced, hash)
+		mu.Unlock()
+	}
+
+	h.sm.orphanPool.add(child)
+	require.Equal(t, 1, h.sm.orphanPool.m.Len(), "test setup: the orphan must be waiting")
+
+	header := block.MsgBlock().Header
+	require.NoError(t, h.sm.IngestBlock(ctx, &header, 1, bytes.NewReader(serializeTxStream(t, txs)), "peer-a"))
+
+	require.Zero(t, h.sm.orphanPool.m.Len(), "an accepted block must retry the waiting orphans")
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Equal(t, []chainhash.Hash{childHash}, announced, "the released orphan must reach the announcement path")
 }
 
 func TestIngestBlock_ParityWithHandleBlockDirect_CoinbaseOnly(t *testing.T) {
