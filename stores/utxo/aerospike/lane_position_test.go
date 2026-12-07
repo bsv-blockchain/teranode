@@ -1813,3 +1813,54 @@ func BenchmarkSpendAndCreateMultiBelowCheckpointLanePosition(b *testing.B) {
 		}
 	}
 }
+
+// laneRaceCounters sums the race repair counters: repeats, rewrites and adoptions, every label.
+func laneRaceCounters(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, family := range families {
+		switch family.GetName() {
+		case "teranode_lane_slot_repeats_total", "teranode_lane_slot_rewrites_total", "teranode_lane_adoptions_total":
+			for _, m := range family.GetMetric() {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return sum
+}
+
+// With no race no spend is a repeat: a spend and create and a below-checkpoint list of new
+// transactions count no repeat, rewrite or adoption.
+// Not parallel: it reads process-wide counters.
+func TestNoRaceSendsNothingExtra(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	_, _, child := laneRaceParents(t, ctx, store, 90, batch)
+	_, _, listTx := laneRaceParents(t, ctx, store, 92, batch)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(7, 1), lane.Pack(7, 2)))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	before := laneRaceCounters(t)
+
+	_, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+
+	_, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{listTx}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+
+	require.InDelta(t, before, laneRaceCounters(t), 0, "no repeat, rewrite or adoption")
+}
