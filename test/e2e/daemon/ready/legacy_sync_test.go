@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,19 +19,22 @@ import (
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/test"
 	helper "github.com/bsv-blockchain/teranode/test/utils"
 	"github.com/bsv-blockchain/teranode/test/utils/svnode"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	// teranodeLegacyListenAddr is the address teranode's legacy P2P listener binds to
-	teranodeLegacyListenAddr = "0.0.0.0:18444"
-	// teranodeLegacyConnectAddr is the address svnode uses to connect to teranode's legacy listener
-	teranodeLegacyConnectAddr = "127.0.0.1:18444"
+	// outboundOnlyLegacyListen binds teranode's legacy listener to a port the OS picks, for
+	// tests where teranode only dials out. The default (this host's IP on 18444) would collide
+	// with a test running beside it in another process.
+	outboundOnlyLegacyListen = "0.0.0.0:0"
 
 	errAddTeranodePeer = "Failed to add teranode as peer on svnode"
 	errSVNodeConnect   = "SVNode failed to connect to teranode"
@@ -41,20 +47,117 @@ const (
 
 var legacySyncTestLock sync.Mutex
 
+// TestLegacySyncStorageIsolation keeps overlapping groups' parked blocks and peer
+// identity files separate, while preserving both when a test restarts its daemon.
+func TestLegacySyncStorageIsolation(t *testing.T) {
+	root := t.TempDir()
+	nodes := []string{"first", "second"}
+	configure := func(name string) *settings.Settings {
+		s := settings.NewSettings()
+		s.DataFolder = filepath.Join(root, name)
+		test.SystemTestSettings()(s)
+		return s
+	}
+
+	if !t.Run("overlapping starts", func(t *testing.T) {
+		for _, name := range nodes {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				s := configure(name)
+				require.Equal(t, filepath.Join(s.DataFolder, "p2p"), s.P2P.PeerCacheDir)
+				require.Contains(t, s.Legacy.TempStore.Path, s.DataFolder)
+				store, err := blob.NewStore(ulogger.TestLogger{}, s.Legacy.TempStore)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+				require.NoError(t, store.Set(context.Background(), []byte("parked-block"), fileformat.FileTypeTesting, []byte(name)))
+				require.NoError(t, os.MkdirAll(s.P2P.PeerCacheDir, 0755))
+				for _, file := range []string{"p2p.key", "p2p_peers.json"} {
+					require.NoError(t, os.WriteFile(filepath.Join(s.P2P.PeerCacheDir, file), []byte(name), 0600))
+				}
+			})
+		}
+	}) {
+		return
+	}
+
+	for _, name := range nodes {
+		t.Run("restart "+name, func(t *testing.T) {
+			s := configure(name)
+			store, err := blob.NewStore(ulogger.TestLogger{}, s.Legacy.TempStore)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+			value, err := store.Get(context.Background(), []byte("parked-block"), fileformat.FileTypeTesting)
+			require.NoError(t, err)
+			require.Equal(t, name, string(value))
+			for _, file := range []string{"p2p.key", "p2p_peers.json"} {
+				value, err := os.ReadFile(filepath.Join(s.P2P.PeerCacheDir, file))
+				require.NoError(t, err)
+				require.Equal(t, name, string(value))
+			}
+		})
+	}
+}
+
+// requireOwnStorageFiles checks that a running daemon keeps its P2P key and legacy temp
+// store under its own data folder, so parallel test processes do not share them, and
+// returns the key.
+func requireOwnStorageFiles(t *testing.T, td *daemon.TestDaemon) string {
+	t.Helper()
+
+	key, err := os.ReadFile(filepath.Join(td.Settings.DataFolder, "p2p", "p2p.key"))
+	require.NoError(t, err, "the P2P key should be under the test's data folder")
+	require.DirExists(t, filepath.Join(td.Settings.DataFolder, "tempstore"), "the legacy temp store should be under the test's data folder")
+
+	return string(key)
+}
+
 // multistreamArgs are the flags needed to enable multistream on SV Node 1.2.0
 var multistreamArgs = []string{"-multistreams=1", "-multistreampolicies=BlockPriority,Default"}
 
+// svNodeOptions returns svnode options on ports picked free at start instead of the
+// fixed 18332/18333, for tests run in several processes on one host. Another process
+// can still take a picked port before the bind; svnode then retries on new ports.
+func svNodeOptions() svnode.Options {
+	opts := svnode.DefaultOptions()
+	opts.FreePorts = true
+
+	return opts
+}
+
 // newSVNode creates an SVNode using Docker via testcontainers
 func newSVNode() svnode.SVNodeI {
-	options := svnode.DefaultOptions()
-	return svnode.New(options)
+	return svnode.New(svNodeOptions())
 }
 
 // newMultistreamSVNode creates an SVNode with multistream support enabled.
 func newMultistreamSVNode() svnode.SVNodeI {
-	opts := svnode.DefaultOptions()
+	opts := svNodeOptions()
 	opts.AdditionalArgs = multistreamArgs
 	return svnode.New(opts)
+}
+
+// freeLegacyListener returns a listen address for teranode's legacy listener on a port
+// free when picked, and the address svnode dials to reach it.
+func freeLegacyListener(t *testing.T) (listen, connect string) {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "0.0.0.0:0") // #nosec G102 -- probing for a free port, closed at once
+	require.NoError(t, err)
+
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+
+	return fmt.Sprintf("0.0.0.0:%d", port), fmt.Sprintf("127.0.0.1:%d", port)
+}
+
+// p2pPortSuffix returns ":<port>" for sv's P2P listener, to find its entry in teranode's getpeerinfo.
+func p2pPortSuffix(t *testing.T, sv svnode.SVNodeI) string {
+	t.Helper()
+
+	_, port, err := net.SplitHostPort(sv.P2PHost())
+	require.NoError(t, err)
+
+	return ":" + port
 }
 
 // waitForOutboundPeer waits for svnode to have at least one outbound peer.
@@ -191,6 +294,7 @@ func TestLegacySync(t *testing.T) {
 		SettingsOverrideFunc: test.ComposeSettings(
 			test.SystemTestSettings(),
 			func(settings *settings.Settings) {
+				settings.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				settings.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				settings.P2P.StaticPeers = []string{}
 			},
@@ -214,9 +318,11 @@ func TestLegacySync(t *testing.T) {
 	require.NoError(t, err)
 
 	// Find peer connected to svnode's P2P port
+	svPort := p2pPortSuffix(t, sv)
+
 	var legacyPeers []string
 	for _, peer := range p2pResp.Result {
-		if strings.Contains(peer.Addr, ":18333") {
+		if strings.HasSuffix(peer.Addr, svPort) {
 			legacyPeers = append(legacyPeers, peer.Addr)
 		}
 	}
@@ -230,7 +336,7 @@ func TestLegacySync(t *testing.T) {
 //
 // This test:
 // 1. Starts teranode without legacy, generates and persists blocks
-// 2. Stops teranode, restarts with legacy listening on port 18444
+// 2. Stops teranode, restarts with legacy listening on a free port
 // 3. Starts svnode with -connect flag pointing to teranode's legacy listener
 // 4. Verifies svnode syncs teranode's blocks via IBD over the outbound connection
 //
@@ -242,6 +348,7 @@ func TestSVNodeSyncFromTeranode(t *testing.T) {
 	defer legacySyncTestLock.Unlock()
 
 	ctx := t.Context()
+	legacyListen, legacyConnect := freeLegacyListener(t)
 
 	// Start teranode without legacy to generate and persist blocks
 	td := daemon.NewTestDaemon(t, daemon.TestOptions{
@@ -295,7 +402,7 @@ func TestSVNodeSyncFromTeranode(t *testing.T) {
 			func(s *settings.Settings) {
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
 				// s.Legacy.AdvertiseFullNode = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{legacyListen}
 				s.P2P.StaticPeers = []string{}
 			},
 		),
@@ -304,15 +411,15 @@ func TestSVNodeSyncFromTeranode(t *testing.T) {
 	defer func() { td.Stop(t) }()
 
 	td.WaitForBlockHeight(t, minedBlocks[len(minedBlocks)-1], 30*time.Second)
-	waitForLegacyListener(t, teranodeLegacyConnectAddr, 10*time.Second)
+	waitForLegacyListener(t, legacyConnect, 10*time.Second)
 
 	// Connect svnode and attempt sync. Teranode correctly serves blocks
 	// (confirmed: VERSION announces correct height, getheaders responds with
 	// correct headers, getdata serves block data). SV Node 1.2.0 has an
 	// intermittent bug where it receives valid headers but never sends getdata.
 	// If svnode syncs, we get full validation. If not, teranode still did its job.
-	opts := svnode.DefaultOptions()
-	opts.ConnectTo = []string{teranodeLegacyConnectAddr}
+	opts := svNodeOptions()
+	opts.ConnectTo = []string{legacyConnect}
 	sv := svnode.New(opts)
 	err = sv.Start(ctx)
 	require.NoError(t, err, errStartSVNode)
@@ -350,6 +457,7 @@ func TestBidirectionalSync(t *testing.T) {
 	defer legacySyncTestLock.Unlock()
 
 	ctx := t.Context()
+	legacyListen, legacyConnect := freeLegacyListener(t)
 
 	// Start svnode in Docker
 	sv := newSVNode()
@@ -378,6 +486,7 @@ func TestBidirectionalSync(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -389,6 +498,8 @@ func TestBidirectionalSync(t *testing.T) {
 	require.NoError(t, err, "Teranode failed to sync initial blocks")
 
 	t.Log("Teranode synced initial blocks from SVNode")
+
+	p2pKey := requireOwnStorageFiles(t, td)
 
 	// wait for teranode to persist blocks
 	// get block at each height and check for persistence
@@ -418,6 +529,7 @@ func TestBidirectionalSync(t *testing.T) {
 
 	err = td.BlockchainClient.Run(td.Ctx, "test")
 	require.NoError(t, err, "failed to initialize blockchain")
+	require.Equal(t, p2pKey, requireOwnStorageFiles(t, td), "a restarted daemon should keep the P2P key it wrote before")
 
 	// Generate blocks on teranode (without legacy connection)
 	const teranodeBlocks = 5
@@ -462,7 +574,7 @@ func TestBidirectionalSync(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{legacyListen}
 				s.P2P.StaticPeers = []string{}
 			},
 		),
@@ -471,10 +583,10 @@ func TestBidirectionalSync(t *testing.T) {
 	defer func() { td.Stop(t) }()
 
 	td.WaitForBlockHeight(t, teranodeMinedBlocks[len(teranodeMinedBlocks)-1], 30*time.Second)
-	waitForLegacyListener(t, teranodeLegacyConnectAddr, 10*time.Second)
+	waitForLegacyListener(t, legacyConnect, 10*time.Second)
 
-	opts := svnode.DefaultOptions()
-	opts.ConnectTo = []string{teranodeLegacyConnectAddr}
+	opts := svNodeOptions()
+	opts.ConnectTo = []string{legacyConnect}
 	sv = svnode.New(opts)
 	err = sv.Start(ctx)
 	require.NoError(t, err, errStartSVNode)
@@ -508,7 +620,7 @@ func TestBidirectionalSync(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{legacyListen}
 				s.Legacy.ConnectPeers = []string{svP2PHost}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -583,6 +695,7 @@ func TestMultistreamLegacySync(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -601,13 +714,15 @@ func TestMultistreamLegacySync(t *testing.T) {
 	resp, err := td.CallRPC(ctx, "getpeerinfo", []any{})
 	require.NoError(t, err)
 
+	svPort := p2pPortSuffix(t, sv)
+
 	var p2pResp helper.P2PRPCResponse
 	err = json.Unmarshal([]byte(resp), &p2pResp)
 	require.NoError(t, err)
 
 	var legacyPeers []string
 	for _, peer := range p2pResp.Result {
-		if strings.Contains(peer.Addr, ":18333") {
+		if strings.HasSuffix(peer.Addr, svPort) {
 			legacyPeers = append(legacyPeers, peer.Addr)
 		}
 	}
@@ -617,7 +732,7 @@ func TestMultistreamLegacySync(t *testing.T) {
 
 	// Verify per-stream byte counts are exposed via getpeerinfo
 	for _, peer := range p2pResp.Result {
-		if !strings.Contains(peer.Addr, ":18333") {
+		if !strings.HasSuffix(peer.Addr, svPort) {
 			continue
 		}
 		require.GreaterOrEqual(t, len(peer.Streams), 2, "multistream peer should have at least GENERAL and DATA1 streams")
@@ -638,7 +753,7 @@ func TestMultistreamLegacySync(t *testing.T) {
 //
 // This test uses the persist pattern:
 // 1. Starts teranode without legacy, generates and persists blocks
-// 2. Stops teranode, restarts with legacy + AllowBlockPriority listening on 18444
+// 2. Stops teranode, restarts with legacy + AllowBlockPriority listening on a free port
 // 3. Starts svnode with -multistreams=1 and -connect to teranode's legacy listener
 // 4. Verifies svnode syncs teranode's blocks via the multistream connection
 func TestMultistreamSVNodeSyncFromTeranode(t *testing.T) {
@@ -646,6 +761,7 @@ func TestMultistreamSVNodeSyncFromTeranode(t *testing.T) {
 	defer legacySyncTestLock.Unlock()
 
 	ctx := t.Context()
+	legacyListen, legacyConnect := freeLegacyListener(t)
 
 	// Phase 1: Start teranode without legacy to generate and persist blocks
 	td := daemon.NewTestDaemon(t, daemon.TestOptions{
@@ -696,7 +812,7 @@ func TestMultistreamSVNodeSyncFromTeranode(t *testing.T) {
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{legacyListen}
 				s.P2P.StaticPeers = []string{}
 			},
 		),
@@ -705,11 +821,11 @@ func TestMultistreamSVNodeSyncFromTeranode(t *testing.T) {
 	defer func() { td.Stop(t) }()
 
 	td.WaitForBlockHeight(t, minedBlocks[len(minedBlocks)-1], 30*time.Second)
-	waitForLegacyListener(t, teranodeLegacyConnectAddr, 10*time.Second)
+	waitForLegacyListener(t, legacyConnect, 10*time.Second)
 
 	// Start multistream svnode connecting to teranode
-	opts := svnode.DefaultOptions()
-	opts.ConnectTo = []string{teranodeLegacyConnectAddr}
+	opts := svNodeOptions()
+	opts.ConnectTo = []string{legacyConnect}
 	opts.AdditionalArgs = multistreamArgs
 	sv := svnode.New(opts)
 	err = sv.Start(ctx)
@@ -806,6 +922,7 @@ func TestMultistreamBackwardCompatibility(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = false
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -874,6 +991,7 @@ func TestMultistreamDisabledRejectsConnection(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = false // Explicitly disabled
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -918,11 +1036,9 @@ func TestMultistreamMixedPeers(t *testing.T) {
 
 	ctx := t.Context()
 
-	// Port allocation for parallel SVNodes (host networking mode):
-	// - SVNode1 (standard):    P2P=18333, RPC=18332
-	// - SVNode2 (multistream): P2P=18334, RPC=18335
+	// Both SVNodes run in host networking mode on ports picked free at start.
 
-	// Start standard (non-multistream) svnode on default port 18333
+	// Start standard (non-multistream) svnode
 	sv1 := newSVNode()
 	err := sv1.Start(ctx)
 	require.NoError(t, err, "Failed to start standard svnode")
@@ -938,9 +1054,7 @@ func TestMultistreamMixedPeers(t *testing.T) {
 	t.Logf("SVNode1 (standard) generated %d blocks", totalBlocks)
 
 	// Start multistream svnode with custom ports, connecting to sv1 to sync the same chain
-	opts := svnode.DefaultOptions()
-	opts.P2PPort = 18334
-	opts.RPCPort = 18335
+	opts := svNodeOptions()
 	opts.ConnectTo = []string{sv1.P2PHost()} // Connect to sv1 to sync blocks
 	opts.AdditionalArgs = multistreamArgs
 	sv2 := svnode.New(opts)
@@ -968,9 +1082,10 @@ func TestMultistreamMixedPeers(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{
-					// sv1.P2PHost(), // localhost:18333 - standard
-					sv2.P2PHost(), // localhost:18334 - multistream
+					// sv1.P2PHost(), // standard
+					sv2.P2PHost(), // multistream
 				}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -989,6 +1104,8 @@ func TestMultistreamMixedPeers(t *testing.T) {
 	resp, err := td.CallRPC(ctx, "getpeerinfo", []any{})
 	require.NoError(t, err)
 
+	sv1Port, sv2Port := p2pPortSuffix(t, sv1), p2pPortSuffix(t, sv2)
+
 	var p2pResp helper.P2PRPCResponse
 	err = json.Unmarshal([]byte(resp), &p2pResp)
 	require.NoError(t, err)
@@ -996,9 +1113,9 @@ func TestMultistreamMixedPeers(t *testing.T) {
 	// var standardPeer *helper.P2PNode
 	var multistreamPeer *helper.P2PNode
 	for i, peer := range p2pResp.Result {
-		if strings.Contains(peer.Addr, ":18333") {
+		if strings.HasSuffix(peer.Addr, sv1Port) {
 			// standardPeer = &p2pResp.Result[i]
-		} else if strings.Contains(peer.Addr, ":18334") {
+		} else if strings.HasSuffix(peer.Addr, sv2Port) {
 			multistreamPeer = &p2pResp.Result[i]
 		}
 	}
@@ -1066,6 +1183,7 @@ func TestMultistreamOnlyStandardPeer(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true // Multistream enabled
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -1129,6 +1247,7 @@ func TestMultistreamOnlyMultistreamPeer(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -1209,9 +1328,7 @@ func TestMultistreamLongestChainSelection(t *testing.T) {
 	t.Logf("SVNode1 (standard) generated %d blocks", shorterChainHeight)
 
 	// Start multistream svnode with longer chain (45 blocks)
-	opts := svnode.DefaultOptions()
-	opts.P2PPort = 18334
-	opts.RPCPort = 18335
+	opts := svNodeOptions()
 	opts.AdditionalArgs = multistreamArgs
 	opts.ConnectTo = []string{sv1.P2PHost()}
 	sv2 := svnode.New(opts)
@@ -1246,6 +1363,7 @@ func TestMultistreamLongestChainSelection(t *testing.T) {
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
 				s.Legacy.AllowBlockPriority = true
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{
 					sv1.P2PHost(), // Standard peer, 30 blocks
 					sv2.P2PHost(), // Multistream peer, 45 blocks
@@ -1267,15 +1385,17 @@ func TestMultistreamLongestChainSelection(t *testing.T) {
 	resp, err := td.CallRPC(ctx, "getpeerinfo", []any{})
 	require.NoError(t, err)
 
+	sv1Port, sv2Port := p2pPortSuffix(t, sv1), p2pPortSuffix(t, sv2)
+
 	var p2pResp helper.P2PRPCResponse
 	err = json.Unmarshal([]byte(resp), &p2pResp)
 	require.NoError(t, err)
 
 	var standardPeer, multistreamPeer *helper.P2PNode
 	for i, peer := range p2pResp.Result {
-		if strings.Contains(peer.Addr, ":18333") {
+		if strings.HasSuffix(peer.Addr, sv1Port) {
 			standardPeer = &p2pResp.Result[i]
-		} else if strings.Contains(peer.Addr, ":18334") {
+		} else if strings.HasSuffix(peer.Addr, sv2Port) {
 			multistreamPeer = &p2pResp.Result[i]
 		}
 	}
@@ -1307,6 +1427,7 @@ func TestSVNodeValidatesTeranodeBlocks(t *testing.T) {
 	defer legacySyncTestLock.Unlock()
 
 	ctx := t.Context()
+	legacyListen, legacyConnect := freeLegacyListener(t)
 
 	// Phase 1: Start teranode WITHOUT legacy to generate blocks with persister
 	td := daemon.NewTestDaemon(t, daemon.TestOptions{
@@ -1371,7 +1492,7 @@ func TestSVNodeValidatesTeranodeBlocks(t *testing.T) {
 			func(s *settings.Settings) {
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
 				// s.Legacy.AdvertiseFullNode = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{legacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -1385,10 +1506,10 @@ func TestSVNodeValidatesTeranodeBlocks(t *testing.T) {
 	t.Log("Teranode loaded blockchain, waiting for legacy listener...")
 
 	// Wait for the legacy P2P listener to start accepting connections
-	waitForLegacyListener(t, teranodeLegacyConnectAddr, 10*time.Second)
+	waitForLegacyListener(t, legacyConnect, 10*time.Second)
 
 	// Have svnode create an outbound connection to teranode
-	err = sv.AddNode(teranodeLegacyConnectAddr, "add")
+	err = sv.AddNode(legacyConnect, "add")
 	require.NoError(t, err, errAddTeranodePeer)
 
 	err = waitForOutboundPeer(ctx, sv, 30*time.Second)
@@ -1403,11 +1524,11 @@ func TestSVNodeValidatesTeranodeBlocks(t *testing.T) {
 	syncErr := sv.WaitForBlockHeight(ctx, finalHeight, 60*time.Second)
 	if syncErr != nil {
 		t.Logf("Sync attempt failed, retrying: %v", syncErr)
-		_ = sv.AddNode(teranodeLegacyConnectAddr, "remove")
-		_ = sv.DisconnectNode(teranodeLegacyConnectAddr)
+		_ = sv.AddNode(legacyConnect, "remove")
+		_ = sv.DisconnectNode(legacyConnect)
 		time.Sleep(2 * time.Second)
 
-		err = sv.AddNode(teranodeLegacyConnectAddr, "add")
+		err = sv.AddNode(legacyConnect, "add")
 		require.NoError(t, err, errAddTeranodePeer)
 
 		err = waitForOutboundPeer(ctx, sv, 30*time.Second)
@@ -1482,6 +1603,7 @@ func TestSimpleTransaction_SVNodeFirst(t *testing.T) {
 		SettingsOverrideFunc: test.ComposeSettings(
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 				s.ChainCfgParams.CoinbaseMaturity = 2 // Short maturity for faster tests
@@ -1592,6 +1714,7 @@ func TestFloatingBlock_SubmitToBSVFirst(t *testing.T) {
 		SettingsOverrideFunc: test.ComposeSettings(
 			test.SystemTestSettings(),
 			func(s *settings.Settings) {
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.P2P.StaticPeers = []string{}
 			},
@@ -1709,7 +1832,7 @@ func TestFloatingBlock_SubmitToTeranodeFirst(t *testing.T) {
 			func(s *settings.Settings) {
 				s.Legacy.ConnectPeers = []string{sv.P2PHost()}
 				s.Legacy.AllowSyncCandidateFromLocalPeers = true
-				s.Legacy.ListenAddresses = []string{teranodeLegacyListenAddr}
+				s.Legacy.ListenAddresses = []string{outboundOnlyLegacyListen}
 				s.P2P.StaticPeers = []string{}
 			},
 		),

@@ -32,7 +32,7 @@ import (
 // Height 547 is the one the two routes treat differently. It sits above the
 // checkpoint the run matched and below testnet's last pinned checkpoint, so
 // unifiedRoute(547) is true while the 546-header run proves nothing above 546.
-// With the route flags off it takes full validation, unproven, and no
+// With quick validation off it takes full validation, unproven, and no
 // checkpoint proof travels on that RPC: the historical difficulty calculator
 // must work with release/v0.15's stricter proof gate too. On the unified route
 // HandleConvertedBlock refuses to commit it, the retry-later shape that keeps
@@ -40,24 +40,29 @@ import (
 // production Wantable would not have asked for it before then, and this test
 // hands it over unasked to pin that refusal.
 //
-// Two subtests, the shipped default first, each over its own stack:
+// Four subtests, each over its own stack:
 //
-//   - "default-settings": both route flags false, the configuration an unmodified
-//     node runs. Every block takes ValidateBlockWithOptions, which is the route PR
+//   - "full-validation": quick validation off (blockvalidation_quick_validate_below_checkpoint
+//     false, as svnode's -assumevalid=0). Every block takes ValidateBlockWithOptions, which is the route PR
 //     1732 wrote this test for: the expected-nBits rule it added lives there and
 //     nowhere on the quick route, so this subtest is the one that exercises it
 //     over real testnet headers. Ends at height 547.
-//   - "unified-below-checkpoint": both true, the configuration the Hetzner nodes
-//     soak. Heights 1 to 546 take quickValidateBlock on real testnet shapes for
+//   - "unified-below-checkpoint": quick validation on, in outpoint-only mode, the
+//     configuration the Hetzner SQL nodes soak. Heights 1 to 546 take quickValidateBlock on real testnet shapes for
 //     the first time in a test: 380 coinbase-only bodies through the zero-subtree
 //     AssignBlockID branch, then 112 blocks of two to forty-nine
 //     transactions from height 381 on, through bindSubtreeBodyToHeader over
 //     sink-written .subtreeToCheck files, spending coinbases and each other.
 //     Height 547 is refused, kept parked and stamped; the chain ends at 546.
+//   - "quick-reading-parents": quick validation on, outpoint-only off, the default and
+//     Aerospike's only mode. The same heights, reading every parent output and
+//     recording real fees, with the parent-mined wait skipped for proven blocks.
+//   - "quick-on-aerospike": the same on an Aerospike UTXO store, with outpoint-only
+//     spends switched on, which Aerospike cannot honour, so it reads the parents.
 //
-// Each committed height asserts which route block validation took, by its
-// outpoint-only blocks counter (outpointOnlyBlocks): one more on the unified
-// subtest, none on the default one. Without it both subtests passed with the
+// Each committed height asserts which route block validation took, by its quick
+// commit histogram (quickCommits), and which spend mode, by its outpoint-only
+// blocks counter (outpointOnlyBlocks). Without it both subtests passed with the
 // server's unified route switched off, because a block that commits looks the
 // same in the chain on either route.
 //
@@ -77,11 +82,15 @@ import (
 // block's parent-mined wait on the default route reads that flag, and its spends
 // of this block's transactions need the stamps.
 func TestLegacyHistoricalTestnetSync(t *testing.T) {
-	t.Run("default-settings", func(t *testing.T) { runHistoricalTestnetSync(t, false) })
-	t.Run("unified-below-checkpoint", func(t *testing.T) { runHistoricalTestnetSync(t, true) })
+	t.Run("full-validation", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{}) })
+	t.Run("unified-below-checkpoint", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{quick: true, outpointOnly: true}) })
+	t.Run("quick-reading-parents", func(t *testing.T) { runHistoricalTestnetSync(t, seamRoute{quick: true}) })
+	t.Run("quick-on-aerospike", func(t *testing.T) {
+		runHistoricalTestnetSync(t, seamRoute{quick: true, outpointOnly: true, aerospike: true})
+	})
 }
 
-func runHistoricalTestnetSync(t *testing.T, unified bool) {
+func runHistoricalTestnetSync(t *testing.T, route seamRoute) {
 	t.Helper()
 
 	started := time.Now()
@@ -93,16 +102,22 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 	s.BlockValidation.IsParentMinedRetryMaxRetry = 1
 	s.BlockAssembly.Disabled = true
 	s.GlobalBlockHeightRetention = 1000
-	s.BlockValidation.OutpointOnlyBelowCheckpoint = unified
-	s.BlockValidation.LegacyUnifiedBelowCheckpoint = unified
+	s.BlockValidation.OutpointOnlyBelowCheckpoint = route.outpointOnly
+	s.BlockValidation.QuickValidateBelowCheckpoint = route.quick
 
-	stack := newLegacyValidationStack(t, s)
+	var stack *legacyValidationStack
+	if route.aerospike {
+		stack = newLegacyValidationStack(t, s, openSeamAerospike(t, s))
+	} else {
+		stack = newLegacyValidationStack(t, s)
+	}
+
 	ctx := stack.ctx
 	sm := newLegacySyncManager(t, stack, s, &params)
 
 	// The route netsync's own gates will take below the checkpoint; the server
 	// reads the same settings and store, so this pins which subtest proves what.
-	require.Equal(t, unified, sm.unifiedRoute(1), "the route flags must select the route this subtest names")
+	require.Equal(t, route.quick, sm.unifiedRoute(1), "the settings must select the route this subtest names")
 
 	// Outbound and asked: below the last checkpoint only a peer this node sent
 	// a getheaders to may fill the header cache, and only outbound peers are
@@ -180,7 +195,7 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 		entry, ok := sm.blockPark.Take(hash)
 		require.True(t, ok, "height %d must be taken", height)
 
-		if unified && height == 547 {
+		if route.quick && height == 547 {
 			// Below testnet's last pinned checkpoint and unproven, so the
 			// unified route applies and HandleConvertedBlock refuses the commit.
 			// The disposition is retry-later: the record is kept, the entry goes
@@ -203,17 +218,24 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 
 		// The commit runs the disposition that deletes the record, so the park
 		// does not accumulate 547 entries over the run.
-		quickBefore := outpointOnlyBlocks(t)
+		quickBefore := quickCommits(t)
+		outpointOnlyBefore := outpointOnlyBlocks(t)
 
 		require.True(t, sm.commitParkedBlock(entry), "height %d must commit", height)
 
-		// Which route block validation took for this height. The chain looks the
-		// same after either, so this is the one assertion that tells them apart.
-		if unified {
-			require.Equal(t, quickBefore+1, outpointOnlyBlocks(t), "height %d must take quickValidateBlock on the unified route", height)
-		} else {
-			require.Equal(t, quickBefore, outpointOnlyBlocks(t), "height %d must not take quickValidateBlock on the default route", height)
+		// Which route and spend mode block validation took for this height. The chain
+		// looks the same after any of them, so these are the assertions that tell them apart.
+		wantQuick, wantOutpointOnly := uint64(0), 0.0
+		if route.quick {
+			wantQuick = 1
 		}
+
+		if route.quick && route.outpointOnly && !route.aerospike {
+			wantOutpointOnly = 1
+		}
+
+		require.Equal(t, quickBefore+wantQuick, quickCommits(t), "height %d: quick commits", height)
+		require.Equal(t, outpointOnlyBefore+wantOutpointOnly, outpointOnlyBlocks(t), "height %d: outpoint-only entries", height)
 
 		_, meta, err := stack.chain.GetBlockHeader(ctx, &hash)
 		require.NoError(t, err, "height %d must be in the chain", height)
@@ -230,7 +252,7 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 	}
 
 	wantBest := uint32(547)
-	if unified {
+	if route.quick {
 		wantBest = 546
 	}
 
@@ -238,5 +260,5 @@ func runHistoricalTestnetSync(t *testing.T, unified bool) {
 	require.NoError(t, err)
 	require.Equal(t, wantBest, best.Height)
 
-	t.Logf("replayed 547 testnet blocks, committed %d (unified=%v) in %s", wantBest, unified, time.Since(started).Round(time.Second))
+	t.Logf("replayed 547 testnet blocks, committed %d (%+v) in %s", wantBest, route, time.Since(started).Round(time.Second))
 }
