@@ -13,7 +13,9 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jarcoal/httpmock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -44,9 +46,11 @@ type promotionAuthorityClient struct {
 	cachedReads int
 	cachedState *blockchain.FSMStateType
 	bestErr     error
+	bestBounded bool
 }
 
 func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	_, c.bestBounded = ctx.Deadline()
 	if c.bestErr != nil {
 		return nil, nil, c.bestErr
 	}
@@ -259,6 +263,39 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 
 			requirePromotionState(t, client, store, tc.want)
 			require.Equal(t, tc.runCalls, client.runCalls)
+			require.Equal(t, tc.catchupErr != nil, client.bestBounded, "the tip read holds the catchup slot, so it must have a deadline")
 		})
 	}
+}
+
+// The same decision through the real run: a block fetch that fails eleven blocks below the target
+// records the run's error before its deferred restore, so the node stays in CATCHINGBLOCKS.
+func TestFetchAndValidateBlocks_FailedFetchFarBelowTargetStaysCatching(t *testing.T) {
+	server, client, store, _ := newPromotionAuthority(t)
+	_, err := client.authority.SendFSMEvent(context.Background(), &blockchain_api.SendFSMEventRequest{Event: blockchain_api.FSMEventType_RUN})
+	require.NoError(t, err)
+	client.runCalls = 0
+	blocks := testhelpers.CreateTestBlockChain(t, 12)
+	headers := make([]*model.BlockHeader, 0, 11)
+	for _, block := range blocks[1:] {
+		headers = append(headers, block.Header)
+	}
+	catchupCtx := &CatchupContext{
+		blockUpTo:          blocks[11],
+		baseURL:            "http://peer",
+		peerID:             "peer",
+		blockHeaders:       headers,
+		commonAncestorMeta: &model.BlockHeaderMeta{Height: 0},
+	}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	defer httpmock.DeactivateAndReset()
+	httpmock.RegisterNoResponder(httpmock.NewStringResponder(500, "peer data unavailable"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	require.Error(t, server.fetchAndValidateBlocks(ctx, catchupCtx))
+
+	require.Zero(t, client.runCalls)
+	requirePromotionState(t, client, store, blockchain.FSMStateCATCHINGBLOCKS)
 }

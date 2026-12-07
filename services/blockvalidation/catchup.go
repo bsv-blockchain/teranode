@@ -2470,12 +2470,18 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 // still ask for RUN. It is legacy sync's threshold for moving to CATCHINGBLOCKS (startSync).
 const catchupBehindAfterFailureBlocks = 10
 
+// catchupTipReadTimeout bounds the tip read after a failed run, which happens while the run still
+// holds the catchup slot. When it expires the run asks for RUN, as it did before the read existed.
+const catchupTipReadTimeout = 10 * time.Second
+
 // catchupFailedBehindTarget reports whether a failed run left the tip more than
 // catchupBehindAfterFailureBlocks below the last header it fetched. Such a node is still catching
 // up: in RUNNING, subtree validation would send its next blocks through the per-transaction level
 // path, handing every transaction to block assembly, instead of the batch path. A successful run,
-// or a failed one that ends near the tip, still asks for RUN, so a failed fork fetch never leaves a
-// node at the tip in CATCHINGBLOCKS. A tip that cannot be read keeps the request, as before.
+// or a failed one whose last header is within catchupBehindAfterFailureBlocks of the tip, still asks
+// for RUN. A failed fetch of a fork that reaches further than that leaves the node in
+// CATCHINGBLOCKS until a later run succeeds or legacy sync promotes it. A tip that cannot be read in
+// catchupTipReadTimeout keeps the request, as before.
 func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *CatchupContext) bool {
 	if catchupCtx.catchupError == nil || len(catchupCtx.blockHeaders) == 0 ||
 		(catchupCtx.firstBlockHeight == 0 && catchupCtx.commonAncestorMeta == nil) {
@@ -2484,7 +2490,10 @@ func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *Catc
 
 	lastHeaderHeight := catchupFirstBlockHeight(catchupCtx) + uint32(len(catchupCtx.blockHeaders)) - 1 //nolint:gosec // a header run is far shorter than 2^32
 
-	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
+	defer cancel()
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(readCtx)
 	if err != nil || tipMeta == nil {
 		u.logger.Warnf("[catchup][%s] could not read the tip after a failed catchup, asking for RUN as before: %v", catchupCtx.blockUpTo.Hash().String(), err)
 		return false
