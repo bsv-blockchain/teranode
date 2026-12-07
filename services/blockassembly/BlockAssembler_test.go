@@ -3890,6 +3890,7 @@ func TestLowerProcessedBlockBelow(t *testing.T) {
 	}{
 		{name: "nothing published stays unpublished", moveBack: moveBack},
 		{name: "above the ancestor is lowered to it", publishedAt: 5, moveBack: moveBack, wantHeight: 2, wantHash: parent.Hash(), wantBumped: true, wantPublished: true},
+		{name: "at the lowest moved-back block is lowered to the ancestor", publishedAt: 3, moveBack: moveBack, wantHeight: 2, wantHash: parent.Hash(), wantBumped: true, wantPublished: true},
 		{name: "at the ancestor keeps its block", publishedAt: 2, moveBack: moveBack, wantHeight: 2, wantHash: child.Hash(), wantBumped: true, wantPublished: true},
 		{name: "nothing moved back changes nothing", publishedAt: 5, wantHeight: 5, wantHash: child.Hash(), wantPublished: true},
 	} {

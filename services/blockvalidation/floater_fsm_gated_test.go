@@ -439,17 +439,23 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: chain[2].Hash()}}
 	otherBranch := chainhash.Hash{0x0b}
 
+	// Block assembly at height 1 is below the window; the depth to it wraps if computed.
+	wrapped := uint32(1)
+	wrapped -= 2
+
 	for _, tc := range []struct {
 		name     string
 		hash     chainhash.Hash
 		height   uint32
 		ancestor *chainhash.Hash // block assembly's block at the window's bottom, for blockAssemblyHash
+		depth    int             // the only depth the stub answers ancestor for
 		want     bool
 	}{
 		{name: "level with the block's parent", hash: *chain[2].Hash(), height: 3, want: true},
-		{name: "on a branch that forks above the window", hash: blockAssemblyHash, height: 5, ancestor: chain[1].Hash(), want: true},
-		{name: "on a branch that forks below the window", hash: blockAssemblyHash, height: 5, ancestor: &otherBranch},
-		{name: "below the window", hash: blockAssemblyHash, height: 1, ancestor: chain[1].Hash()},
+		{name: "on a branch that forks above the window", hash: blockAssemblyHash, height: 5, ancestor: chain[1].Hash(), depth: 3, want: true},
+		{name: "on a branch that forks below the window", hash: blockAssemblyHash, height: 5, ancestor: &otherBranch, depth: 3},
+		// The stub answers even the wrapped depth, so only the below-window check refuses.
+		{name: "below the window", hash: blockAssemblyHash, height: 1, ancestor: chain[1].Hash(), depth: int(wrapped)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			processed := blockassembly.ProcessedBlock{Hash: tc.hash, Height: tc.height, Generation: 9, GenerationKnown: true}
@@ -460,7 +466,7 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 
 			var client blockchain.ClientI = localClient
 			if tc.ancestor != nil {
-				client = &blockAssemblyBranchClient{ClientI: localClient, blockAssemblyHash: blockAssemblyHash, ancestor: *tc.ancestor}
+				client = &blockAssemblyBranchClient{ClientI: localClient, blockAssemblyHash: blockAssemblyHash, ancestor: *tc.ancestor, depth: tc.depth}
 			}
 
 			blockValidation := &BlockValidation{settings: tSettings, blockchainClient: client, blockAssemblyClient: blockAssembly}
@@ -510,16 +516,22 @@ func floaterBlockAssembly(t *testing.T, genesis chainhash.Hash, reads []blockAss
 }
 
 // blockAssemblyBranchClient answers GetHashOfAncestorBlock for blockAssemblyHash, which the
-// sqlitememory chain does not hold, with ancestor.
+// sqlitememory chain does not hold, with ancestor at depth and an error at any other depth.
 type blockAssemblyBranchClient struct {
 	blockchain.ClientI
 	blockAssemblyHash chainhash.Hash
 	ancestor          chainhash.Hash
+	depth             int
 }
 
 func (c *blockAssemblyBranchClient) GetHashOfAncestorBlock(ctx context.Context, hash *chainhash.Hash, depth int) (*chainhash.Hash, error) {
 	if hash.IsEqual(&c.blockAssemblyHash) {
+		if depth != c.depth {
+			return nil, errors.NewProcessingError("block assembly's block asked at depth %d, stub answers %d", depth, c.depth)
+		}
+
 		ancestor := c.ancestor
+
 		return &ancestor, nil
 	}
 
@@ -671,7 +683,7 @@ func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) 
 			lifecycleCancel()
 
 			blockValidation := NewBlockValidation(lifecycleCtx, ulogger.TestLogger{}, tSettings, tracker, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient, opts...)
-			blockValidation.revalidateParentNotMinedDelay = time.Millisecond
+			blockValidation.revalidateParentNotMinedDelay = 50 * time.Millisecond
 
 			withheld := tc.withheld
 			if withheld < 0 {
@@ -680,6 +692,8 @@ func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) 
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+
+			start := time.Now()
 
 			blockValidation.processRevalidation(ctx, revalidateBlockData{
 				block:                  block,
@@ -707,6 +721,10 @@ func TestProcessRevalidation_CaughtUpFloaterWaitsForBlockAssembly(t *testing.T) 
 				}
 
 				require.Equal(t, wantWithheld, requeued.floaterWithheldRetries)
+
+				if !tc.requeued.floaterVerdictForced {
+					require.GreaterOrEqual(t, time.Since(start), blockValidation.revalidateParentNotMinedDelay, "a withheld verdict is checked again only after the delay")
+				}
 				require.Equal(t, tc.requeued.floaterVerdictForced, requeued.floaterVerdictForced)
 				require.Zero(t, requeued.retries, "a withheld verdict must not spend the ordinary retry budget")
 				require.True(t, requeued.optimisticallyAdded, "the re-queue must keep the block's flags")

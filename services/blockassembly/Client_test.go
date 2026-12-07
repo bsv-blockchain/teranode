@@ -1292,6 +1292,26 @@ func TestClient_GetBlockAssemblyProcessedBlock(t *testing.T) {
 			want: ProcessedBlock{Hash: hash, Height: 844417},
 		},
 		{
+			name: "an older block assembly's state error is returned",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
+				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
+					Return(nil, status.Error(codes.Unavailable, "block assembly unavailable"))
+			},
+			wantErr: true,
+		},
+		{
+			name: "an older block assembly's malformed hash is an error",
+			setup: func(m *mockBlockAssemblyAPIClient) {
+				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
+					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
+				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
+					Return(&blockassembly_api.StateMessage{CurrentHeight: 1, CurrentHash: "not a hash"}, nil)
+			},
+			wantErr: true,
+		},
+		{
 			name: "any other error is returned, without the fallback",
 			setup: func(m *mockBlockAssemblyAPIClient) {
 				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
