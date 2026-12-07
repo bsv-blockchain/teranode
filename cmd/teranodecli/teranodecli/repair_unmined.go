@@ -53,8 +53,9 @@ create or migrate an SQL store's schema, --list and --check-only write nothing.
 source outside this node, such as a block explorer. For each block it checks that the block is on
 this node's main chain with at least --min-depth blocks on top of it, then reads each record again
 and marks mined only a record that still has the unmined mark and no block id, through the store's
-own mined write (SetMinedMulti, on the longest chain). Every other record is reported and left
-alone. The tip is read again for each block. The checks, the write and any removal are separate
+own mined write (SetMinedMulti, on the longest chain), coinbases included. A record flagged
+conflicting lost a double spend on this node, so it is reported, left alone and fails the run.
+Every other record is reported and left alone. The tip is read again for each block. The checks, the write and any removal are separate
 calls, and the command does not hold the chain still between them. The depth rule makes a reorg in
 those gaps that moves the block off the main chain unlikely, but does not prevent one.
 If a block is not confirmed on the main chain after its write, the command tries to take its
@@ -64,11 +65,12 @@ this is needed.
 
 --remove-from-block-assembly, with --apply, then asks the running block assembly to drop each
 transaction of the file that is now mined in a main-chain block at least --min-depth below the
-tip and that block assembly holds
-(RemoveTx), at most --remove-rate a second, and waits up to 30 seconds for block assembly to stop
-holding them. A
-marked record is no longer read by block assembly's reload, but stays in the memory of the one
-already running.
+tip and that block assembly holds (RemoveTx), at most --remove-rate a second. It then reads block
+assembly's list again every 5 seconds, for up to 30 seconds, until it holds none of them. Each read
+copies every transaction hash block assembly holds while its main loop waits, so on a node holding
+millions, run the removal in a quiet period. The list leaves out transactions still queued for
+block assembly, so a queued one is neither removed nor seen as held. A marked record is no longer
+read by block assembly's reload, but stays in the memory of the one already running.
 
 The command runs beside a running node. --apply exits 1 when a line's record was missing or could
 not be read or written, when a block was refused or not confirmed on the main chain after its
@@ -151,6 +153,7 @@ type repairUnminedResult struct {
 	Marked       int // marked mined, or would be with --check-only
 	AlreadyMined int // the record has a block id or no unmined mark: left alone
 	NotFound     int // the store has no record
+	Conflicting  int // the record is flagged conflicting: left for an operator
 	BlockRefused int // the block is unknown or not on the main chain
 	Failed       int // a read or write failed
 	Reorged      int // marked in a block not confirmed on the main chain after the write, then taken back
@@ -557,7 +560,7 @@ type repairApplyOptions struct {
 // and removeVerifyPoll how often it looks; a variable so tests can shorten it.
 var (
 	removeVerifyWait = 30 * time.Second
-	removeVerifyPoll = time.Second
+	removeVerifyPoll = 5 * time.Second
 )
 
 // applyUnminedRepair marks mined each line's transaction whose record still has the unmined mark and
@@ -638,12 +641,12 @@ func applyUnminedRepair(ctx context.Context, chain repairUnminedChain, store utx
 		}
 	}
 
-	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d in a refused block, %d failed, %d in a block not confirmed on the main chain (%d not taken back); %d held by block assembly, %d removed, %d removals failed\n",
-		len(lines), result.Marked, markVerb(opts.checkOnly), result.AlreadyMined, result.NotFound, result.BlockRefused, result.Failed, result.Reorged, result.UndoFailed, result.Held, result.Removed, result.RemoveFailed)
+	_, _ = fmt.Fprintf(out, "%d line(s): %d %s, %d already mined, %d not found, %d conflicting, %d in a refused block, %d failed, %d in a block not confirmed on the main chain (%d not taken back); %d held by block assembly, %d removed, %d removals failed\n",
+		len(lines), result.Marked, markVerb(opts.checkOnly), result.AlreadyMined, result.NotFound, result.Conflicting, result.BlockRefused, result.Failed, result.Reorged, result.UndoFailed, result.Held, result.Removed, result.RemoveFailed)
 
-	if result.Failed > 0 || result.NotFound > 0 || result.BlockRefused > 0 || result.Reorged > 0 || result.RemoveFailed > 0 {
-		return errors.NewProcessingError("%d line(s) failed, %d not found, %d in a refused block, %d in a block not confirmed on the main chain, %d removal(s) failed",
-			result.Failed, result.NotFound, result.BlockRefused, result.Reorged, result.RemoveFailed)
+	if result.Failed > 0 || result.NotFound > 0 || result.Conflicting > 0 || result.BlockRefused > 0 || result.Reorged > 0 || result.RemoveFailed > 0 {
+		return errors.NewProcessingError("%d line(s) failed, %d not found, %d conflicting, %d in a refused block, %d in a block not confirmed on the main chain, %d removal(s) failed",
+			result.Failed, result.NotFound, result.Conflicting, result.BlockRefused, result.Reorged, result.RemoveFailed)
 	}
 
 	return nil
@@ -665,6 +668,8 @@ func classifyRepairRecord(ctx context.Context, chain repairUnminedChain, store u
 		return &txID, nil, true
 	case state == "not_found":
 		result.NotFound++
+	case state == "conflicting":
+		result.Conflicting++
 	default:
 		result.AlreadyMined++
 	}
@@ -835,13 +840,19 @@ func unminedRecordState(ctx context.Context, store utxostore.Store, txID *chainh
 	callCtx, cancel := context.WithTimeout(ctx, repairUnminedTimeout)
 	defer cancel()
 
-	data, err := store.Get(callCtx, txID, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince)
+	data, err := store.Get(callCtx, txID, fields.BlockIDs, fields.BlockHeights, fields.UnminedSince, fields.Conflicting)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) {
 			return "not_found", nil, nil, nil
 		}
 
 		return "", nil, nil, err
+	}
+
+	// A conflicting record lost a double spend on this node. Marking it mined would contradict that,
+	// and clearing the flag is the reorg code's job, so the command leaves it for an operator.
+	if data.Conflicting {
+		return "conflicting", nil, nil, nil
 	}
 
 	if len(data.BlockIDs) > 0 {

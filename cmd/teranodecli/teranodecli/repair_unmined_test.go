@@ -72,6 +72,7 @@ type recordingRemover struct {
 	fail    map[chainhash.Hash]bool
 	sticky  map[chainhash.Hash]bool
 	onCall  func()
+	onList  func()
 }
 
 func newRecordingRemover(held ...chainhash.Hash) *recordingRemover {
@@ -84,6 +85,10 @@ func newRecordingRemover(held ...chainhash.Hash) *recordingRemover {
 }
 
 func (r *recordingRemover) GetTransactionHashes(context.Context) ([]string, error) {
+	if r.onList != nil {
+		r.onList()
+	}
+
 	held := make([]string, 0, len(r.held))
 	for hash := range r.held {
 		held = append(held, hash.String())
@@ -117,6 +122,8 @@ type repairStore struct {
 	getOverride   map[chainhash.Hash]*meta.Data
 	failSetMined  bool
 	afterSetMined func()
+	// failAfterWriteOnce makes the next SetMinedMulti write and then fail, as a partial batch can.
+	failAfterWriteOnce bool
 }
 
 func (s *repairStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {
@@ -130,6 +137,17 @@ func (s *repairStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames 
 func (s *repairStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxostore.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
 	if s.failSetMined {
 		return nil, errors.NewStorageError("store down")
+	}
+
+	if s.failAfterWriteOnce {
+		s.failAfterWriteOnce = false
+		_, _ = s.Store.SetMinedMulti(ctx, hashes, info)
+
+		if s.afterSetMined != nil {
+			s.afterSetMined()
+		}
+
+		return nil, errors.NewStorageError("store failed after writing")
 	}
 
 	res, err := s.Store.SetMinedMulti(ctx, hashes, info)
@@ -243,7 +261,7 @@ func TestApplyUnminedRepair(t *testing.T) {
 
 	err = applyUnminedRepair(ctx, chain, store, nil, lines, checkOnly, &out)
 	require.ErrorContains(t, err, "3 in a refused block")
-	require.Contains(t, out.String(), "9 line(s): 2 would be marked, 3 already mined, 1 not found, 3 in a refused block, 0 failed, 0 in a block not confirmed on the main chain")
+	require.Contains(t, out.String(), "9 line(s): 2 would be marked, 3 already mined, 1 not found, 0 conflicting, 3 in a refused block, 0 failed, 0 in a block not confirmed on the main chain")
 	require.Contains(t, out.String(), "REFUSED   block "+repairSideBlock.String()+": not on the main chain")
 	require.Contains(t, out.String(), "REFUSED   block "+repairUnknownBlock.String()+": not found")
 	require.Contains(t, out.String(), "REFUSED   block "+repairShallowBlock.String()+": height 950 is fewer than 100 blocks below the tip 1000")
@@ -268,7 +286,7 @@ func TestApplyUnminedRepair(t *testing.T) {
 	require.Contains(t, out.String(), "BLOCKASM  holds 6 transaction(s), 3 of them mined per the file")
 	require.Contains(t, out.String(), "ERROR     block assembly still holds "+mined.String()+" after RemoveTx")
 	require.Contains(t, out.String(), "ERROR     remove "+stale2.String()+" from block assembly: ")
-	require.Contains(t, out.String(), "5 line(s): 2 marked, 3 already mined, 0 not found, 0 in a refused block, 0 failed, 0 in a block not confirmed on the main chain (0 not taken back); 3 held by block assembly, 1 removed, 2 removals failed")
+	require.Contains(t, out.String(), "5 line(s): 2 marked, 3 already mined, 0 not found, 0 conflicting, 0 in a refused block, 0 failed, 0 in a block not confirmed on the main chain (0 not taken back); 3 held by block assembly, 1 removed, 2 removals failed")
 	require.ElementsMatch(t, []chainhash.Hash{mined, stale}, remover.removed, "a side-chain block id or no unmined mark is not a reason to remove")
 
 	for _, hash := range []chainhash.Hash{stale, stale2} {
@@ -316,6 +334,64 @@ func TestApplyUnminedRepair(t *testing.T) {
 
 	store.afterSetMined = nil
 	*chain.tip = 1000
+
+	// A conflicting record is left for an operator and fails the run; a coinbase is marked like any record.
+	parent := newTx(13)
+	flagged := map[string]utxostore.CreateOption{"conflicting": utxostore.WithConflicting(true), "coinbase": utxostore.WithSetCoinbase(true)}
+	created := map[string]chainhash.Hash{}
+
+	for vout, name := range []string{"conflicting", "coinbase"} {
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(parent.String(), uint32(vout), "51", 9_000)) //nolint:gosec // two outputs
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 8_000))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+
+		_, err = store.Create(ctx, tx, 100, flagged[name])
+		require.NoError(t, err, name)
+
+		created[name] = *tx.TxIDChainHash()
+	}
+
+	out.Reset()
+
+	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: created["conflicting"], blockHash: repairMainBlock}, {txID: created["coinbase"], blockHash: repairMainBlock}}, repairOpts, &out)
+	require.ErrorContains(t, err, "1 conflicting")
+	require.Contains(t, out.String(), "SKIPPED   "+created["conflicting"].String()+": conflicting")
+
+	conflictingTx, coinbaseTx := created["conflicting"], created["coinbase"]
+
+	data, err = store.Get(ctx, &conflictingTx)
+	require.NoError(t, err)
+	require.Empty(t, data.BlockIDs, "a conflicting record is not marked")
+	require.NotZero(t, data.UnminedSince)
+
+	data, err = store.Get(ctx, &coinbaseTx)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{5}, data.BlockIDs, "a coinbase is marked")
+	require.Zero(t, data.UnminedSince)
+
+	// A block with more transactions than one mined write takes is marked in several writes.
+	many := make([]repairUnminedLine, 0, repairUnminedBatch+1)
+	for seed := uint32(1000); seed <= 1000+repairUnminedBatch; seed++ {
+		many = append(many, repairUnminedLine{txID: newTx(seed), blockHash: repairMainBlock})
+	}
+
+	out.Reset()
+	require.NoError(t, applyUnminedRepair(ctx, chain, store, nil, many, repairOpts, &out))
+
+	last := many[len(many)-1].txID
+	data, err = store.Get(ctx, &last)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{5}, data.BlockIDs, "the second write marks the rest")
+
+	// A block above the tip is refused.
+	aboveTip := chainhash.Hash{0x78}
+	chain.headers[aboveTip] = &model.BlockHeaderMeta{ID: 12, Height: 1001}
+	chain.mainChain[12] = true
+
+	out.Reset()
+	require.Error(t, applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: newTx(1600), blockHash: aboveTip}}, repairOpts, &out))
+	require.Contains(t, out.String(), "REFUSED   block "+aboveTip.String()+": height 1001 is fewer than 100 blocks below the tip 1000")
 }
 
 // A failed mined write, a missing record, a block that leaves the main chain after its write and a
@@ -334,7 +410,7 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 
 	err := applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: failing, blockHash: repairMainBlock}}, repairOpts, &out)
 	require.ErrorContains(t, err, "1 line(s) failed")
-	require.Contains(t, out.String(), "1 line(s): 0 marked, 0 already mined, 0 not found, 0 in a refused block, 1 failed")
+	require.Contains(t, out.String(), "1 line(s): 0 marked, 0 already mined, 0 not found, 0 conflicting, 0 in a refused block, 1 failed")
 
 	store.failSetMined = false
 
@@ -448,6 +524,39 @@ func TestApplyUnminedRepairFailures(t *testing.T) {
 
 	// A cancelled run stops before its first block.
 	require.Error(t, applyUnminedRepair(cancelled, chain, store, nil, []repairUnminedLine{{txID: first, blockHash: repairMainBlock}}, repairOpts, &out))
+
+	// A batch that writes and then fails is still checked after the write, and taken back off a block
+	// that left the main chain.
+	partial := newTx(20)
+	store.failAfterWriteOnce = true
+	store.afterSetMined = func() { chain.mainChain[5] = false }
+
+	out.Reset()
+
+	err = applyUnminedRepair(ctx, chain, store, nil, []repairUnminedLine{{txID: partial, blockHash: repairMainBlock}}, repairOpts, &out)
+	require.ErrorContains(t, err, "1 line(s) failed")
+	require.Contains(t, out.String(), "REORGED")
+
+	data, err = store.Get(ctx, &partial)
+	require.NoError(t, err)
+	require.Empty(t, data.BlockIDs, "the partial write is taken back")
+
+	store.afterSetMined = nil
+	chain.mainChain[5] = true
+
+	// A failed main-chain check just before a removal leaves the transaction in block assembly.
+	held := newTx(21)
+	heldRemover := newRecordingRemover(held)
+	heldRemover.onList = func() { chain.failIDs[5] = true }
+
+	out.Reset()
+
+	err = applyUnminedRepair(ctx, chain, store, heldRemover, []repairUnminedLine{{txID: held, blockHash: repairMainBlock}}, repairOpts, &out)
+	require.ErrorContains(t, err, "1 removal(s) failed")
+	require.Contains(t, out.String(), "ERROR     not removing "+held.String()+": its block is no longer confirmed on the main chain")
+	require.Empty(t, heldRemover.removed)
+
+	chain.failIDs[5] = false
 }
 
 // --list writes the header and one line per unmined record; a mined record is not listed.
@@ -466,7 +575,8 @@ func TestListUnmined(t *testing.T) {
 	require.Equal(t, [][]string{unminedListHeader}, rows)
 
 	unmined, mined := newTx(1), newTx(2)
-	wantRows := [][]string{{unmined.String(), "100", "7 9", "true", "", "", "", "", ""}}
+	wantRows := make([][]string, 0, 3)
+	wantRows = append(wantRows, []string{unmined.String(), "100", "7 9", "true", "", "", "", "", ""})
 
 	for i, tc := range []struct {
 		name string
@@ -593,4 +703,10 @@ func TestRepairUnminedIsDispatched(t *testing.T) {
 	out, err = runCLIChild("TestRepairUnminedIsDispatched", repairUnminedCommand)
 	require.Error(t, err)
 	require.Contains(t, out, "exactly one of --list and --apply")
+}
+
+// Only a block id whose height is known, not above the tip and at least minDepth below it counts.
+func TestDeepBlockIDs(t *testing.T) {
+	require.Equal(t, []uint32{2}, deepBlockIDs([]uint32{1, 2, 3}, []uint32{1200, 100}, 1000, 100))
+	require.Empty(t, deepBlockIDs([]uint32{4}, []uint32{950}, 1000, 100))
 }
