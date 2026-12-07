@@ -1,11 +1,11 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index c4ce66603..d5424a7bc 100644
+index 4a068378e..79a7b90ac 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6306,10 +6306,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
- 	// them: that result covers the subtree file only, and their meta can still be in flight (PR 4b
- 	// sends once). A send that writes the subtree is settled when its meta part is too, so a meta
- 	// failure or its write time counts against the deadline there.
+@@ -6496,10 +6496,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	// resized them (no forward block has subtrees) nothing was sent, as the bulk build does not
+ 	// send, so this is the first write of every subtree. A send that writes the subtree is settled
+ 	// when its meta part is too, so a meta failure or its write time counts against the deadline there.
 -	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 -		return err
 -	}
@@ -13,7 +13,7 @@ index c4ce66603..d5424a7bc 100644
  	stp.phases.done("store_wait")
  
  	// Run mark(true) and mark(false) concurrently — they operate on disjoint tx hash sets
-@@ -6335,6 +6331,11 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+@@ -6525,6 +6521,11 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  		return err
  	}
  

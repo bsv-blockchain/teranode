@@ -1,15 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index d63c4e355..f73d01239 100644
+index 4a068378e..e4621d413 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6319,21 +6319,21 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
- 		markOnLongestChain = make([]chainhash.Hash, 0, 1024)
- 		rawLosingTxHashes  = make([]chainhash.Hash, 0, 1024)
- 	)
- 
- 	stp.reorgForwardTxMapSubtrees = []chainhash.Hash{}
- 	defer func() { stp.reorgForwardTxMapSubtrees = nil }()
- 
+@@ -6327,7 +6327,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  	for blockIdx, block := range moveForwardBlocks {
  		stp.reportProgressUnlessDone(ctx)
  
@@ -18,10 +11,3 @@ index d63c4e355..f73d01239 100644
  		// we skip the notifications for now and do them all at the end
  		// transactionMap is returned so we can check which transactions need to be marked as on the longest chain
  		//
- 		// Every step asks to drain the queue, not only the last. A step whose
- 		// block has no subtrees, or only ones block assembly already holds,
- 		// skips the drain, and has no mined tx to filter against. The drain above took
- 		// the backlog from before the reorg; what arrived since is filtered
- 		// against the block whose step drains it, and once in the subtrees,
- 		// by each later block's remainder pass. Draining on the last step
- 		// alone filtered those arrivals against the last block, and a tx an
