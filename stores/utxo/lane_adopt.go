@@ -111,8 +111,8 @@ func AdoptedLanePosition(spends []*Spend, proposed uint64) (adopted uint64, rewr
 
 // adoptLanePosition applies the first-input rule for SequentialSpendAndCreate once spends, which
 // carried proposed, are in, and returns the position the create carries. It sends nothing: the
-// slots move after the create (moveSlotLanePositions), so a slow rewrite never holds the create or
-// spends its deadline.
+// slots move after the create (moveSlotLanePositions), so a slow rewrite never holds the create
+// back; it still runs within the caller's remaining deadline.
 func adoptLanePosition(spends []*Spend, proposed uint64, caller Caller) uint64 {
 	position, _ := AdoptedLanePosition(spends, proposed)
 	if position != proposed {

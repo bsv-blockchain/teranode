@@ -1693,6 +1693,21 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 			require.Equal(t, lane.None, slotLanes(t, v)[0], "the refused call's spend of P1 was rolled back")
 		}
 	})
+
+	// One batch can move slots to different records' positions, as the grouped spend wave sends it.
+	t.Run("one batch writes each rewrite's own target", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 62, batch)
+
+		spends, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0, 1)
+		require.NoError(t, err)
+
+		first, second := lane.Pack(50, 5), lane.Pack(51, 6)
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: spends[0], From: pod9, To: first},
+			{Spend: spends[1], From: pod9, To: second},
+		}))
+		require.Equal(t, [2]uint64{first, second}, slots(t, p1, p2))
+	})
 }
 
 // A below-checkpoint list's combined call proposes its bulk-taken position: another validator's
