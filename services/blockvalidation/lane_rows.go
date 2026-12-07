@@ -162,8 +162,9 @@ func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block,
 }
 
 // refuseMinedStep counts n strict refusals of block's mined step for reason and returns the error
-// that leaves the block not yet mined, with no rows inserted. The block is not marked invalid: the
-// setMined retry runs the step again, and it halts there until the fault is cleared.
+// that leaves the block not yet mined; the refused attempt inserts no rows, and rows an earlier
+// attempt inserted stay. The block is not marked invalid: the setMined retry runs the step again,
+// and it halts there until the fault is cleared.
 func refuseMinedStep(block *model.Block, reason string, n int, cause error) error {
 	lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, reason, n)
 
