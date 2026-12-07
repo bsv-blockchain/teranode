@@ -77,6 +77,14 @@ func (u *Server) CreateSubtreeDataFileStreaming(ctx context.Context, subtreeHash
 		}
 	}
 
+	// Cancel any deletion still queued for the data file. The pruner keeps one for a few passes
+	// when it finds the file missing, and a write with no delete-at-height leaves it in place, so
+	// it would delete the permanent file this writes. Cancelled before the write, so no pass can
+	// find the file published with its deletion still queued.
+	if err = u.subtreeStore.SetDAH(ctx, subtreeHash.CloneBytes(), fileformat.FileTypeSubtreeData, 0); err != nil {
+		return errors.NewStorageError("[BlockPersister] error cancelling the queued deletion of subtree data for %s", subtreeHash.String(), err)
+	}
+
 	// 3. Create FileStorer for streaming writes
 	storer, err := filestorer.NewFileStorer(ctx, u.logger, u.settings, u.subtreeStore, subtreeHash.CloneBytes(), fileformat.FileTypeSubtreeData)
 	if err != nil {
