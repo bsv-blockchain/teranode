@@ -347,7 +347,7 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
 		})
 
-		// A create without inputs, as the seeder writes, must not replace a complete file with its subset.
+		// A create without inputs, as the seeder writes, must leave an .outputs file already there as it is.
 		t.Run("keeps an .outputs file already there for a create without inputs, "+layout.name, func(t *testing.T) {
 			store := newTrimTestStore(t, true)
 			if layout.pageOf > 0 {
