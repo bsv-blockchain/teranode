@@ -1733,6 +1733,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	s.setSlotLanePositions(res, batchByKey, batch)
 	setParentLanePositions(res, batchByKey, batch, s.onMasterRecord)
 
 	if res.Signal != "" {
@@ -1781,6 +1782,40 @@ func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue
 			b.spend.ParentLanePosition = res.LanePosition
 		case res.NoLanePosition && onMaster(b.spend.Vout):
 			b.spend.ParentHasNoLanePosition = true
+		}
+	}
+}
+
+// setSlotLanePositions gives each idempotent spend of one record that carried the spender's lane
+// position what the reply says its slot holds (utxo.Spend.SlotLaneHeld). It runs after
+// markIdempotentSpends and before any item is completed. A repeat the reply says nothing about,
+// from a server that does not report slots, is counted, and its caller keeps the position it
+// proposed, as before this reply existed.
+func (s *Store) setSlotLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
+	if len(res.Idempotent) == 0 {
+		return
+	}
+
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if !b.idempotent || b.lanePos == lane.None {
+			continue
+		}
+
+		position, ok := res.IdempotentLanePositions[item["idx"].(int)]
+		if !ok {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatUnreported)
+
+			continue
+		}
+
+		b.spend.SlotLanePosition = position
+		b.spend.SlotLaneHeld = true
+
+		if position == b.lanePos {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatSame)
+		} else {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatOther)
 		}
 	}
 }
