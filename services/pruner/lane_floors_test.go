@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -24,9 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// floorChain is a SQLite blockchain store holding a mined chain whose block at height h takes lane 7
+// floorChain is a blockchain store holding a mined chain whose block at height h takes lane 7
 // positions 10h to 10h+9, all but 10h+5 for every h divisible by 50, which stay listed with 1 to 9.
-// Block 10 also takes lane 9 positions 1 to 3.
+// Block 10 also takes lane 9 positions 1 to 3. Its retention is 10, so it keeps 200 blocks of floors.
 type floorChain struct {
 	store  blockchainstore.Store
 	client blockchain.ClientI
@@ -36,12 +37,21 @@ type floorChain struct {
 func newFloorChain(t testing.TB, height uint32) *floorChain {
 	t.Helper()
 
+	return newFloorChainOn(t, "sqlitememory:///", height, 0)
+}
+
+// newFloorChainOn builds the chain in the store at storeURL, with extraLanes more lanes, 10 and up,
+// each taking what lane 7 takes.
+func newFloorChainOn(t testing.TB, storeURL string, height uint32, extraLanes uint8) *floorChain {
+	t.Helper()
+
 	ctx := context.Background()
 
-	u, err := url.Parse("sqlitememory:///")
+	u, err := url.Parse(storeURL)
 	require.NoError(t, err)
 
 	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.GlobalBlockHeightRetention = 10
 
 	store, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)
@@ -88,6 +98,13 @@ func newFloorChain(t testing.TB, height uint32) *floorChain {
 
 		rows, err := lane.BuildMapRows(7, taken)
 		require.NoError(t, err)
+
+		for l := uint8(10); l < 10+extraLanes; l++ {
+			more, err := lane.BuildMapRows(l, taken)
+			require.NoError(t, err)
+
+			rows = append(rows, more...)
+		}
 
 		if h == 10 {
 			lane9, err := lane.BuildMapRows(9, roaring64.BitmapOf(1, 2, 3))
@@ -167,9 +184,10 @@ func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration)
 	}
 }
 
-// Floors are computed once per 144 blocks, 100 below the multiple of 144, whatever tips the cycles
-// see; a restart computes its period again and stores nothing new; at off nothing is computed.
-func TestLaneFloorWriterWritesOncePerPeriod(t *testing.T) {
+// A floor is computed on every block, 100 below the tip, for every lane, moved or not; a cycle
+// whose anchor is not above the last stored one computes nothing, a restart computes its block
+// again and stores nothing new, and at off nothing is computed. Floors 200 below a lane's newest go.
+func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
 	c := newFloorChain(t, 440)
 	client := &floorClient{ClientI: c.client}
 	s := newFloorServer(client, settings.LaneMigrationShadow)
@@ -180,39 +198,45 @@ func TestLaneFloorWriterWritesOncePerPeriod(t *testing.T) {
 		runs    int32
 		anchors []uint32
 	}{
-		{tip: 143, runs: 0},
-		{tip: 144, runs: 1, anchors: []uint32{44}},
-		{tip: 200, runs: 1, anchors: []uint32{44}},
-		{tip: 287, runs: 1, anchors: []uint32{44}},
-		{tip: 290, runs: 2, anchors: []uint32{188, 44}},
-		// Cycles that skip a period, as the latest-signal channel can, anchor at the newest one.
-		{tip: 440, runs: 3, anchors: []uint32{332, 188, 44}},
-		{tip: 300, runs: 3, anchors: []uint32{332, 188, 44}},
+		{tip: 100, runs: 0},
+		{tip: 101, runs: 1, anchors: []uint32{1}},
+		{tip: 101, runs: 1, anchors: []uint32{1}},
+		{tip: 150, runs: 2, anchors: []uint32{50, 1}},
+		{tip: 151, runs: 3, anchors: []uint32{51, 50, 1}},
+		{tip: 120, runs: 3, anchors: []uint32{51, 50, 1}},
+		// A cycle that skips blocks, as the latest-signal channel can, anchors at its own tip, and
+		// the floors more than 200 below it go.
+		{tip: 440, runs: 4, anchors: []uint32{340}},
 	} {
 		s.writeLaneFloors(ctx, c.sig(step.tip))
 		require.Equal(t, step.runs, client.runs.Load(), "runs at tip %d", step.tip)
 		require.Equal(t, step.anchors, c.anchors(t), "anchors at tip %d", step.tip)
 	}
 
-	floor, err := c.store.LaneFloor(ctx, 7, mustID(t, c, 332))
+	floor, err := c.store.LaneFloor(ctx, 7, mustID(t, c, 340))
 	require.NoError(t, err)
-	require.Equal(t, uint64(3_330), floor.Position, "block 332 took up to 3,329")
+	require.Equal(t, uint64(3_410), floor.Position, "block 340 took up to 3,409")
 
 	listedPositions, err := floor.Check()
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 505, 1_005, 1_505, 2_005, 2_505, 3_005}, listedPositions.ToArray())
 
-	// A restart computes its period again, and the store takes the same floors as nothing new.
+	idle, err := c.store.LaneFloor(ctx, 9, mustID(t, c, 340))
+	require.NoError(t, err)
+	require.NotNil(t, idle, "lane 9 took nothing since block 10 and still gets a floor at every anchor")
+	require.Equal(t, uint64(4), idle.Position)
+
+	// A restart computes its block again, and the store takes the same floors as nothing new.
 	restarted := newFloorServer(client, settings.LaneMigrationShadow)
 	restarted.writeLaneFloors(ctx, c.sig(440))
-	require.Equal(t, int32(4), client.runs.Load())
+	require.Equal(t, int32(5), client.runs.Load())
 	require.True(t, restarted.laneFloorsWritten)
-	require.Equal(t, []uint32{332, 188, 44}, c.anchors(t))
+	require.Equal(t, []uint32{340}, c.anchors(t))
 
 	// At off the writer computes nothing.
 	off := newFloorServer(client, settings.LaneMigrationOff)
 	off.writeLaneFloors(ctx, c.sig(440))
-	require.Equal(t, int32(4), client.runs.Load())
+	require.Equal(t, int32(5), client.runs.Load())
 }
 
 func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
@@ -302,8 +326,8 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 	defer mu.Unlock()
 
 	require.Equal(t, []string{"reads timed out", "deletes", "floors timed out", "deletes", "floors", "deletes"}, order)
-	require.Equal(t, []uint32{44}, c.anchors(t))
-	require.Positive(t, testutil.ToFloat64(prunerLaneFloors.WithLabelValues(laneFloorWritten)))
+	require.Equal(t, []uint32{47}, c.anchors(t))
+	require.Positive(t, testutil.ToFloat64(prunerLaneFloors.WithLabelValues(laneFloorMoved)))
 }
 
 // notingPruner notes each delete pass as it starts.
@@ -359,7 +383,7 @@ func TestLaneFloorWriterFinishesAWriteStoppedPartWay(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored, 2)
 
-	lane9, err := c.store.LaneFloor(ctx, 9, mustID(t, c, 44))
+	lane9, err := c.store.LaneFloor(ctx, 9, mustID(t, c, 50))
 	require.NoError(t, err)
 	require.Equal(t, uint64(4), lane9.Position)
 }
@@ -413,42 +437,66 @@ func TestTwoLaneFloorWritersAtOneAnchor(t *testing.T) {
 	require.Equal(t, errsBefore, getCounterValue(t, prunerErrors, "lane_floors"))
 	require.True(t, writers[0].laneFloorsWritten)
 	require.True(t, writers[1].laneFloorsWritten)
-	require.Equal(t, []uint32{44}, c.anchors(t))
+	require.Equal(t, []uint32{50}, c.anchors(t))
 }
 
-// BenchmarkLaneFloorWriter times one floor run: a period computed from the floor 144 blocks below
-// it, and a first run, which walks 1,000 blocks to genesis with no floor stored.
+// BenchmarkLaneFloorWriter times one floor run with 26 lanes: a block's run from the floor one block
+// below it, and a first run, which walks 1,000 blocks to genesis with no floor stored. It runs on
+// SQLite in memory and on Postgres, through a local client.
 func BenchmarkLaneFloorWriter(b *testing.B) {
-	b.Run("period", func(b *testing.B) {
-		c := newFloorChain(b, 432)
-		newFloorServer(c.client, settings.LaneMigrationShadow).writeLaneFloors(b.Context(), c.sig(290))
-
-		b.ResetTimer()
-
-		for range b.N {
-			s := newFloorServer(c.client, settings.LaneMigrationShadow)
-			s.writeLaneFloors(b.Context(), c.sig(432))
-
-			if !s.laneFloorsWritten {
-				b.Fatal("no floors written")
+	stores := map[string]func(b *testing.B) string{
+		"sqlite": func(*testing.B) string { return "sqlitememory:///" },
+		"postgres": func(b *testing.B) string {
+			connStr, teardown, err := postgres.SetupTestPostgresContainer()
+			if err != nil {
+				b.Skipf("PostgreSQL container not available: %v", err)
 			}
-		}
-	})
 
-	b.Run("first run, 1,000 blocks", func(b *testing.B) {
-		c := newFloorChain(b, 1_100)
+			b.Cleanup(func() { _ = teardown() })
 
-		b.ResetTimer()
+			return connStr
+		},
+	}
 
-		for range b.N {
+	for engine, storeURL := range stores {
+		b.Run(engine+"/per block", func(b *testing.B) {
+			from := uint32(200)
+			c := newFloorChainOn(b, storeURL(b), from+uint32(b.N), 25) //nolint:gosec // b.N is small
+			newFloorServer(c.client, settings.LaneMigrationShadow).writeLaneFloors(b.Context(), c.sig(from))
+
 			s := newFloorServer(c.client, settings.LaneMigrationShadow)
-			s.writeLaneFloors(b.Context(), c.sig(1_100))
 
-			if !s.laneFloorsWritten {
-				b.Fatal("no floors written")
+			b.ResetTimer()
+
+			for i := range b.N {
+				s.writeLaneFloors(b.Context(), c.sig(from+1+uint32(i))) //nolint:gosec // b.N is small
+
+				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lane.DefaultSettleDepth { //nolint:gosec // b.N is small
+					b.Fatal("no floors written")
+				}
 			}
-		}
-	})
+		})
+
+		b.Run(engine+"/first run, 1,000 blocks", func(b *testing.B) {
+			c := newFloorChainOn(b, storeURL(b), 1_100, 25)
+
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+				_, err := c.store.(*blockchainsql.SQL).GetDB().ExecContext(b.Context(), "DELETE FROM lane_floor")
+				require.NoError(b, err)
+				b.StartTimer()
+
+				s := newFloorServer(c.client, settings.LaneMigrationShadow)
+				s.writeLaneFloors(b.Context(), c.sig(1_100))
+
+				if !s.laneFloorsWritten {
+					b.Fatal("no floors written")
+				}
+			}
+		})
+	}
 }
 
 // stallingClient answers no call until its context ends.

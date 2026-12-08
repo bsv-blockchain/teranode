@@ -212,6 +212,9 @@ type SQL struct {
 	// waits for them until its context's deadline, so none logs or queries the closed database
 	// after Close returns unless that deadline passed first.
 	background sync.WaitGroup
+	// laneFloorKeep is how many blocks of lane floors a lane keeps below its newest one
+	// (laneFloorKeepBlocks). Read once at construction from settings.
+	laneFloorKeep uint32
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
 	// Read once at construction from settings; not changed at runtime.
@@ -377,6 +380,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		catchupCheckpointHeight: catchupCheckpointHeight(tSettings),
 		rawMinerTag:             tSettings.BlockChain.RawMinerTag,
 		useInMemoryChainCheck:   useInMemory,
+		laneFloorKeep:           laneFloorKeepBlocks(tSettings),
 		chainCheckShadowCompare: tSettings.BlockChain.ChainCheckShadowCompare,
 		blockTimestampCache:     newBlockTimestampCache(),
 		unlockedFullRepair:      util.SQLEngine(storeURL.Scheme) == util.Postgres,

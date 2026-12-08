@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -27,8 +29,9 @@ import (
 //
 // lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
 // an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
-// InsertLaneFloors writes them, insert-only; a late row insert deletes the floors above its block
-// (markLateRows), the one delete they get. LaneFloorAnchors lists them without their lists, and
+// InsertLaneFloors writes them and deletes its lanes' floors more than laneFloorKeep blocks below
+// the new one (deleteOldLaneFloors); a late row insert deletes the floors above its block
+// (markLateRows). Nothing else changes a floor. LaneFloorAnchors lists them without their lists, and
 // LaneFloor reads one with its list.
 // lane_gap holds the stretches a restore procedure jumps over, insert-only too. Its writer comes
 // later; this build installs it so the schema exists before any historical numbering.
@@ -570,8 +573,55 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRo
 		}
 	}
 
+	if err = s.deleteOldLaneFloors(ctx, tx, anchorBlockID, floors); err != nil {
+		return err
+	}
+
 	if err = tx.Commit(); err != nil {
 		return errors.NewStorageError("commit lane floors at anchor block %d", anchorBlockID, err)
+	}
+
+	return nil
+}
+
+// laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the
+// settle depth (200), or the retention height (global_blockHeightRetention) where that is longer.
+// A reader judges a block at most 100 below the tip, a fork's depth, against a floor up to 100
+// below that, the settle depth, so no reader reaches a floor 200 below the newest one.
+func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
+	return max(2*lane.DefaultSettleDepth, tSettings.GlobalBlockHeightRetention)
+}
+
+// deleteOldLaneFloors deletes the floors of the inserted floors' lanes anchored more than
+// laneFloorKeep blocks below anchorBlockID, in the insert's transaction. Take keep 288 and lane 7's
+// new floor at block 5,000: its floors at 4,712 and above stay, those below go. A lane with no new
+// floor keeps every floor it has, so a lane whose floor could not be made keeps its last one.
+func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID uint32, floors []lane.Floor) error {
+	var height int64
+
+	if err := tx.QueryRowContext(ctx, `SELECT height FROM blocks WHERE id = $1`, int64(anchorBlockID)).Scan(&height); err != nil {
+		return errors.NewStorageError("read the height of lane floor anchor block %d", anchorBlockID, err)
+	}
+
+	below := height - int64(s.laneFloorKeep)
+	if below <= 0 {
+		return nil
+	}
+
+	args := []any{below}
+	query := `DELETE FROM lane_floor WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height < $1) AND lane IN (`
+
+	for i, f := range floors {
+		if i > 0 {
+			query += ", "
+		}
+
+		args = append(args, int(f.Lane))
+		query += fmt.Sprintf("$%d", len(args))
+	}
+
+	if _, err := tx.ExecContext(ctx, query+")", args...); err != nil {
+		return errors.NewStorageError("delete lane floors anchored below height %d", below, err)
 	}
 
 	return nil

@@ -12,59 +12,56 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
-// THE LANE FLOOR WRITER. At utxostore_laneMigration shadow and later, once per 144 blocks, the
-// pruner computes each lane's floor from the lane map alone (lanereader.ComputeFloors) and stores
-// every lane's floor that moved or whose list changed. It runs at the start of the pruner's cycle,
-// before any delete, on the processor's own goroutine, for every UTXO store. Nothing reads the
-// floors yet; readers start from them in a later step.
+// THE LANE FLOOR WRITER. At utxostore_laneMigration shadow and later, on every block, the pruner
+// computes each lane's floor from the lane map alone (lanereader.ComputeFloors) at the anchor 100
+// blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
+// floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
+// one block in normal running, and lets readers hold only 100 blocks of rows. The store deletes a
+// lane's floors more than 200 blocks, or the retention height, below its newest one. It runs at the
+// start of the pruner's cycle, before any delete, on the processor's own goroutine, for every UTXO
+// store. Nothing reads the floors yet; readers start from them in a later step.
 //
-// Take a cycle at tip 1,450. The newest multiple of 144 at or below it is 1,440, so the anchor is
-// the tip's ancestor at 1,340, the settle depth (100) below 1,440. Later cycles compute nothing until
-// the tip reaches 1,584. Every writer, and the same writer after a restart, picks height 1,340 for
-// that period, and the same block there whenever their tips share that ancestor, so a second write
-// of a period finds its floors stored and writes nothing. A reorg deeper than the anchor after a
-// period's floors are stored leaves that period's floors on the old chain; the next period computes
-// on the new one from its own ancestors' floors.
+// Take a cycle at tip 1,450: the anchor is the tip's ancestor at 1,350. Every writer, and the same
+// writer after a restart, picks height 1,350 for that tip, and the same block there whenever their
+// tips share that ancestor, so a second write finds its floors stored and writes nothing. Cycles
+// coalesce while the pruner is busy; a cycle that skips blocks anchors at its own tip and walks the
+// blocks it skipped.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
 // store refuses floors computed before that bump. The next cycle computes again.
 //
 // A failed run never holds back the cycle's deletes: it is logged and counted, and the next cycle
-// tries the period again. Every call the run makes to the blockchain service, the floor insert's
-// wait for the store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled
-// service or a stuck lock holder cannot stop the deletes either. The walk as a whole has no limit:
-// a first run walks to genesis. A lane whose floor cannot be
-// made keeps its older floor until the next period; the others are stored.
-
-// laneFloorPeriod is how many blocks apart floors are computed: once a day.
-const laneFloorPeriod uint32 = 144
+// tries again. Every call the run makes to the blockchain service, the floor insert's wait for the
+// store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled service or a stuck
+// lock holder cannot stop the deletes either. The walk as a whole has no limit: a first run walks to
+// genesis. A lane whose floor cannot be made keeps its older floor; the others are stored.
 
 // laneFloorCallTimeout bounds each call the floor run makes to the blockchain service, the floor
 // insert's wait on the store's floor lock included. A var so a test can shorten it.
 var laneFloorCallTimeout = time.Minute
 
-// The lane floor writer's outcomes per lane, the outcome label of teranode_pruner_lane_floors_total.
+// The lane floor writer's outcomes per lane, the outcome label of teranode_pruner_lane_floors_total:
+// a floor that moved, one stored again at the new anchor unchanged, and a lane given no floor.
 const (
-	laneFloorWritten   = "written"
+	laneFloorMoved     = "moved"
 	laneFloorUnchanged = "unchanged"
 	laneFloorRefused   = "refused"
 )
 
-// laneFloorAnchorHeight returns the anchor height for a cycle at tip: the settle depth (100) below
-// the newest multiple of 144 at or below the tip. It returns false below the first period with a
-// block to anchor at.
+// laneFloorAnchorHeight returns the anchor height for a cycle at tip, the settle depth (100) below
+// it, and false while the tip is not above it.
 func laneFloorAnchorHeight(tip uint32) (uint32, bool) {
-	period := tip / laneFloorPeriod * laneFloorPeriod
-	if period <= lane.DefaultSettleDepth {
+	if tip <= lane.DefaultSettleDepth {
 		return 0, false
 	}
 
-	return period - lane.DefaultSettleDepth, true
+	return tip - lane.DefaultSettleDepth, true
 }
 
-// writeLaneFloors writes the lane floors for the cycle at sig once per period. It runs on the
-// pruner processor's goroutine only, which owns laneFloorsAnchor.
+// writeLaneFloors writes the lane floors for the cycle at sig, unless a floor at its anchor height or
+// above is already stored. It runs on the pruner processor's goroutine only, which owns
+// laneFloorsAnchor.
 func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 	if s.blockchainClient == nil || s.settings == nil || !s.settings.UtxoStore.LaneMigration.Stamps() {
 		return
@@ -100,13 +97,13 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 		}
 	}
 
-	s.logger.Infof("[pruner][%s:%d] lane floors at anchor %s height %d: %d written, %d unchanged, %d refused, in %s",
+	s.logger.Infof("[pruner][%s:%d] lane floors at anchor %s height %d: %d moved, %d unchanged, %d refused, in %s",
 		sig.blockHash.String(), sig.blockHeight, anchor.String(), anchorHeight,
-		counts[laneFloorWritten], counts[laneFloorUnchanged], counts[laneFloorRefused], elapsed)
+		counts[laneFloorMoved], counts[laneFloorUnchanged], counts[laneFloorRefused], elapsed)
 }
 
 // computeAndInsertLaneFloors computes the floors at the anchor at anchorHeight below sig's block
-// and stores the changed ones, returning how many lanes had each outcome.
+// and stores every lane's, returning how many lanes had each outcome.
 func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedFloorClient, sig pruneSignal, anchorHeight uint32) (map[string]int, chainhash.Hash, error) {
 	// Read before any floor or row, so a late row insert after any of those reads changes it.
 	lateRows, err := client.LaneLateRows(ctx)
@@ -129,24 +126,27 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 	}
 
 	counts := map[string]int{}
-	changed := make([]lane.Floor, 0, len(floors))
+	store := make([]lane.Floor, 0, len(floors))
 
 	for _, f := range floors {
 		switch {
 		case f.Err != nil:
 			counts[laneFloorRefused]++
 			s.logger.Warnf("[pruner][%s:%d] lane %d gets no floor at anchor %s, it keeps its older one: %v", sig.blockHash.String(), sig.blockHeight, f.Lane, anchor.String(), f.Err)
+
+			continue
 		case f.Changed:
-			counts[laneFloorWritten]++
-			changed = append(changed, f.Floor)
+			counts[laneFloorMoved]++
 		default:
 			counts[laneFloorUnchanged]++
 		}
+
+		store = append(store, f.Floor)
 	}
 
-	if len(changed) > 0 {
-		if err = client.InsertLaneFloors(ctx, &anchor, lateRows, changed); err != nil {
-			return nil, anchor, errors.NewServiceError("storing %d lane floors at anchor %s", len(changed), anchor.String(), err)
+	if len(store) > 0 {
+		if err = client.InsertLaneFloors(ctx, &anchor, lateRows, store); err != nil {
+			return nil, anchor, errors.NewServiceError("storing %d lane floors at anchor %s", len(store), anchor.String(), err)
 		}
 	}
 

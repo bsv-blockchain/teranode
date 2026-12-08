@@ -1171,6 +1171,67 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	}
 }
 
+// A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other
+// lanes' alone, so a lane whose floor could not be made keeps its last one. Keep is twice the settle
+// depth (200), or the retention height where that is longer.
+func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	retention := test.CreateBaseTestSettings(t)
+	retention.GlobalBlockHeightRetention = 10
+	require.Equal(t, uint32(200), laneFloorKeepBlocks(retention), "a short retention still keeps 200 blocks")
+	retention.GlobalBlockHeightRetention = 288
+	require.Equal(t, uint32(288), laneFloorKeepBlocks(retention))
+
+	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		chain := mtpTestChain(t, ctx, s, 103)
+		requireStored(t, ctx, s, chain[1:]...)
+
+		id := func(height int) uint32 {
+			_, meta, err := s.GetBlockHeader(ctx, chain[height].Hash())
+			require.NoError(t, err)
+
+			return meta.ID
+		}
+
+		anchors := func(laneNum uint8) []uint32 {
+			got, err := s.LaneFloorAnchors(ctx, 0)
+			require.NoError(t, err)
+
+			var heights []uint32
+
+			for _, a := range got {
+				if a.Lane == laneNum {
+					heights = append(heights, a.AnchorHeight)
+				}
+			}
+
+			return heights
+		}
+
+		s.laneFloorKeep = 50
+
+		for _, h := range []int{10, 49, 50} {
+			require.NoError(t, s.InsertLaneFloors(ctx, id(h), 0, []lane.Floor{{Lane: 7, Position: uint64(h)}}))
+		}
+
+		require.NoError(t, s.InsertLaneFloors(ctx, id(10), 0, []lane.Floor{{Lane: 9, Position: 10}}))
+		require.Equal(t, []uint32{50, 49, 10}, anchors(7), "nothing is 50 below a floor yet")
+
+		// Lane 7's floor at 100 keeps its floors at 50 and above; lane 9 had no new floor.
+		require.NoError(t, s.InsertLaneFloors(ctx, id(100), 0, []lane.Floor{{Lane: 7, Position: 100}}))
+		require.Equal(t, []uint32{100, 50}, anchors(7))
+		require.Equal(t, []uint32{10}, anchors(9))
+
+		// Both lanes' floors at 103: lane 9's floor at 10 goes too.
+		require.NoError(t, s.InsertLaneFloors(ctx, id(103), 0, []lane.Floor{{Lane: 7, Position: 103}, {Lane: 9, Position: 103}}))
+		require.Equal(t, []uint32{103, 100}, anchors(7))
+		require.Equal(t, []uint32{103}, anchors(9))
+	})
+}
+
 // refuseLaneFloorDeletes makes every delete from lane_floor fail, as a kill between a row insert
 // and its floor delete would stop it.
 func refuseLaneFloorDeletes(t *testing.T, s *SQL) {

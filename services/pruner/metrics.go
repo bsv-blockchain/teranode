@@ -98,7 +98,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "pruner",
 			Name:      "lane_floors_total",
-			Help:      "Lanes the lane floor writer computed a floor for, by outcome: written, unchanged, or refused (no floor could be made)",
+			Help:      "Lanes the lane floor writer computed a floor for, by outcome: moved, unchanged (stored again at the new anchor), or refused (no floor could be made)",
 		},
 		[]string{"outcome"},
 	)
