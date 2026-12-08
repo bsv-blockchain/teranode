@@ -288,7 +288,8 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 	}
 
 	// An unfinished record: the spends of its transaction may never have landed, so block
-	// assembly's load leaves it out, and its children with it, as for a missing external file.
+	// assembly's load leaves it out in both modes. Its children are left out only by the load's
+	// parent-chain check, as for a missing external file.
 	if r.creating {
 		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record is unfinished", r.txid.String())
 

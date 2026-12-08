@@ -136,7 +136,7 @@ func TestStore_GetSpendUnfinished(t *testing.T) {
 	ctx := context.Background()
 	const height = 1400
 
-	w := tests.BuildMultiWorkload(t, 0xd3, 1, 1)
+	w := tests.BuildMultiWorkload(t, 0xec, 1, 1)
 	w.StoreRoots(t, store, height-1)
 	tx := w.Txs[0]
 

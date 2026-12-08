@@ -111,10 +111,11 @@ func unfinishedFilter() *aerospike.Expression {
 // WriteClaims implements utxo.UnfinishedListWriter. One write per parent sets each claimed output
 // spent as the Lua spend writes it (the utxos entry with the spending data appended, spentUtxos, the
 // spend height and the spender's lane position), on condition that the record is still unfinished and
-// every claimed output still holds its bare unspent entry, and the parent is not conflicting.
-// A frozen output or a claim a retry already landed fails that condition, so nothing
-// is written twice or over a freeze. A finished parent answers ErrTxExists, and its
-// children spend those outputs as ordinary spends.
+// every claimed output still holds its bare unspent entry, and the parent is not conflicting. A
+// finished or conflicting parent, a frozen output or a claim a retry already landed fails that
+// condition, so nothing is written twice or over a freeze, and the parent answers ErrTxExists. Its
+// children then spend those outputs as ordinary spends, which a still-unfinished parent refuses as
+// creating.
 func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxo.PrefilledSpend, blockHeight uint32) []error {
 	errs := make([]error, len(parents))
 	if len(claims) != len(parents) {

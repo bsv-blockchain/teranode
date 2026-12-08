@@ -590,6 +590,38 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
 	})
 
+	t.Run("a claim written before the conflict mark is found by SetConflicting", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+		const height = 1760
+
+		w := deepWorkload(t, 0x3e, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		root, parent, child := w.Txs[0], w.Txs[1], w.Txs[2]
+
+		_, _, err := store.SpendAndCreate(ctx, root, height)
+		require.NoError(t, err)
+		_, err = store.CreateUnfinished(ctx, parent, height)
+		require.NoError(t, err)
+		_, err = store.CreateUnfinished(ctx, child, height)
+		require.NoError(t, err)
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+		}}, height)
+		require.NoError(t, errs[0])
+		require.Equal(t, 1, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
+
+		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+		require.NoError(t, err)
+		require.Equal(t, int(utxostore.Status_SPENT), resp.Status)
+		require.Equal(t, *child.TxIDChainHash(), *resp.SpendingData.TxID)
+
+		_, spenders, err := store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+		require.NoError(t, err)
+		require.Contains(t, spenders, *child.TxIDChainHash())
+	})
+
 	t.Run("a parent another writer finished first refuses the claims, and the children spend it instead", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -871,8 +903,6 @@ func TestNettedListWriteKillPoints(t *testing.T) {
 func requireEveryClaimBacked(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, w *tests.MultiWorkload) {
 	t.Helper()
 
-	ctx := context.Background()
-
 	for _, tx := range w.Txs {
 		raw := readRaw(t, client, store, tx.TxIDChainHash())
 		if !raw.Exists {
@@ -883,12 +913,9 @@ func requireEveryClaimBacked(t *testing.T, client *uaerospike.Client, store *ter
 			utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // test data
 			require.NoError(t, err)
 
-			resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: tx.TxIDChainHash(), Vout: uint32(vout), UTXOHash: utxoHash}) //nolint:gosec // test data
-			require.NoError(t, err)
-
-			if resp.SpendingData != nil {
-				require.True(t, readRaw(t, client, store, resp.SpendingData.TxID).Exists,
-					"%s:%d is claimed by %s, which has no record", tx.TxIDChainHash(), vout, resp.SpendingData.TxID)
+			if spender := rawSpender(t, client, store, tx.TxIDChainHash(), vout, utxoHash); spender != nil {
+				require.True(t, readRaw(t, client, store, spender.TxID).Exists,
+					"%s:%d is claimed by %s, which has no record", tx.TxIDChainHash(), vout, spender.TxID)
 			}
 		}
 
@@ -901,12 +928,39 @@ func requireEveryClaimBacked(t *testing.T, client *uaerospike.Client, store *ter
 			utxoHash, err := util.UTXOHashFromOutput(in.PreviousTxIDChainHash(), parent.Outputs[0], in.PreviousTxOutIndex)
 			require.NoError(t, err)
 
-			resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex, UTXOHash: utxoHash})
-			require.NoError(t, err)
-			require.NotNil(t, resp.SpendingData, "finished %s input %d is not spent", tx.TxIDChainHash(), vin)
-			require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID, "finished %s input %d", tx.TxIDChainHash(), vin)
+			spender := rawSpender(t, client, store, in.PreviousTxIDChainHash(), int(in.PreviousTxOutIndex), utxoHash)
+			require.NotNil(t, spender, "finished %s input %d is not spent", tx.TxIDChainHash(), vin)
+			require.Equal(t, *tx.TxIDChainHash(), *spender.TxID, "finished %s input %d", tx.TxIDChainHash(), vin)
 		}
 	}
+}
+
+// rawSpender reads the spender of txid:vout from its utxos entry, nil when it is unspent. GetSpend
+// answers not found for an unfinished record, so the claims it holds are read raw.
+func rawSpender(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, txid *chainhash.Hash, vout int, utxoHash *chainhash.Hash) *spend.SpendingData {
+	t.Helper()
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), txid[:])
+	require.NoError(t, err)
+
+	rec, aErr := client.Get(nil, key, fields.Utxos.String())
+	require.Nil(t, aErr, "reading %s", txid)
+
+	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
+	require.Greater(t, len(utxos), vout, "%s has no output %d", txid, vout)
+
+	entry, _ := utxos[vout].([]byte)
+	require.GreaterOrEqual(t, len(entry), chainhash.HashSize, "%s:%d", txid, vout)
+	require.Equal(t, utxoHash[:], entry[:chainhash.HashSize], "%s:%d utxo hash", txid, vout)
+
+	if len(entry) == chainhash.HashSize {
+		return nil
+	}
+
+	sd, sdErr := spend.NewSpendingDataFromBytes(entry[chainhash.HashSize:])
+	require.NoError(t, sdErr)
+
+	return sd
 }
 
 // requireWavesInOrder checks that no call of a wave started before every call of an earlier wave
