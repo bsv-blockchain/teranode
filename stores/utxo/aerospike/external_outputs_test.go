@@ -562,9 +562,6 @@ type allocObject struct {
 // allocSink and noiseSink keep the objects on the heap; each has one writer.
 var allocSink, noiseSink *allocObject
 
-// TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
-// over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from
-// the cache and a refused blob never is, plus the byte budget's: a parent larger than it is not kept.
 // A lookup that waits for another's read of the same parent closes the file it opened first, so
 // its file permit is free for that read, which may reopen the file.
 func TestExternalParentOutputs_AWaiterClosesItsFileFirst(t *testing.T) {
@@ -621,6 +618,9 @@ func (c *closeSignal) Close() error {
 	return nil
 }
 
+// TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
+// over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from
+// the cache and a refused blob never is, plus the byte budget's: a parent larger than it is not kept.
 func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T) {
 	ctx := context.Background()
 

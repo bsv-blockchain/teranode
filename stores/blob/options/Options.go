@@ -273,7 +273,8 @@ func WithAllowOverwrite(allowOverwrite bool) FileOption {
 
 // WithFormatVersion makes a write give the file the header of format version for its file type
 // (fileformat.NewHeaderVersion). The file, memory and S3 stores refuse the write when the file type
-// has no such version, except that a write with WithSkipHeader has no header and is not checked.
+// has no such version. The file store skips the header, and this check, for a write with
+// WithSkipHeader; the memory and S3 stores write and check the header either way.
 // It sets only the header: the caller writes the body that version describes.
 func WithFormatVersion(version int) FileOption {
 	return func(s *Options) {
