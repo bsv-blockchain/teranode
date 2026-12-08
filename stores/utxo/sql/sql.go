@@ -3030,21 +3030,6 @@ func (s *Store) sendSpendBatch(batch []*batchSpend) {
 			}
 		}
 	}()
-	batch = utxo.FilterConflictingDuplicateSpendClaims(batch,
-		func(item *batchSpend) *utxo.Spend {
-			if item == nil {
-				return nil
-			}
-			return item.spend
-		},
-		func(item *batchSpend, err error) {
-			item.errCh <- err
-		},
-	)
-	if len(batch) == 0 {
-		return
-	}
-
 	s.retrySpendBatchContext(ctx, batch, func(batch []*batchSpend) bool {
 		return s.trySendSpendBatch(ctx, batch)
 	})
@@ -3418,6 +3403,9 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		spendingData []byte
 	}
 	seenKeys := make(map[utxoKey]seenEntry, len(toUpdate)) // key -> first entry
+	// These conflicts name a winner from this transaction, so they cannot
+	// survive any failure after the UPDATE that rolls its writes back.
+	uncommittedConflicts := make(map[int]struct{})
 	var dedupedUpdate []spendUpdateRow
 	for _, u := range toUpdate {
 		key := utxoKey{u.transactionID, u.vout}
@@ -3431,6 +3419,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 					validationErrors[u.batchIdx] = errors.NewProcessingError(errFailedCreateSpendingData, parseErr)
 				} else {
 					validationErrors[u.batchIdx] = errors.NewUtxoSpentError(*spend.TxID, spend.Vout, *spend.UTXOHash, existingSpendData)
+					uncommittedConflicts[u.batchIdx] = struct{}{}
 				}
 			}
 			// else: same spending data — idempotent re-spend, will be marked successful after UPDATE
@@ -3629,7 +3618,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 			if isDeadlock(err) {
 				return true
 			}
-			failSpendBatch(batch, validationErrors, "[Spend] failed: bulk UPDATE outputs", err)
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: bulk UPDATE outputs", err)
 			return false
 		}
 
@@ -3646,7 +3635,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: scanning bulk UPDATE results", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: scanning bulk UPDATE results", err)
 				return false
 			}
 			if wasIdem && bIdx >= 0 && bIdx < len(batch) && batch[bIdx] != nil {
@@ -3660,7 +3649,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 			if isDeadlock(err) {
 				return true
 			}
-			failSpendBatch(batch, validationErrors, "[Spend] failed: closing bulk UPDATE results", err)
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: closing bulk UPDATE results", err)
 			return false
 		}
 
@@ -3731,7 +3720,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: concurrent-idempotent re-check", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: concurrent-idempotent re-check", err)
 				return false
 			}
 			for iRows.Next() {
@@ -3747,7 +3736,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 					if isDeadlock(err) {
 						return true
 					}
-					failSpendBatch(batch, validationErrors, "[Spend] failed: scanning concurrent-idempotent re-check", err)
+					failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: scanning concurrent-idempotent re-check", err)
 					return false
 				}
 				if !idem.Valid { // spending_data IS NULL: unspent now
@@ -3770,7 +3759,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: closing concurrent-idempotent re-check", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: closing concurrent-idempotent re-check", err)
 				return false
 			}
 		}
@@ -3877,7 +3866,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed to recompute DAH for bulk spend fallback", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed to recompute DAH for bulk spend fallback", err)
 				return false
 			}
 
@@ -3905,7 +3894,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		if isDeadlock(err) {
 			return true
 		}
-		failSpendBatch(batch, validationErrors, "[Spend] failed to commit transaction", err)
+		failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed to commit transaction", err)
 		return false
 	}
 
@@ -3922,13 +3911,19 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 
 // failSpendBatch answers every item of a bulk spend batch after a statement of
 // the batch failed. An item the batch has already refused keeps its refusal,
-// and every other item gets a storage error built from msg and err. Every
+// except a conflict in uncommittedConflicts: it names a winner whose write the
+// rollback undoes, so it gets the storage error. Every other item gets a
+// storage error built from msg and err. Every
 // failure arm of the bulk path that runs once validationErrors exists goes
 // through here. Overwriting a refusal with a storage error turned a final
 // rejection into one the caller retries, and it hid a pruned-replay answer from
 // utxo.AnyPrunedReplay, so the rollback reversed idempotent matches that are
 // confirmed historical spends (utxo.RollbackSet).
-func failSpendBatch(batch []*batchSpend, validationErrors map[int]error, msg string, err error) {
+func failSpendBatch(batch []*batchSpend, validationErrors map[int]error, uncommittedConflicts map[int]struct{}, msg string, err error) {
+	for i := range uncommittedConflicts {
+		delete(validationErrors, i)
+	}
+
 	for i, item := range batch {
 		if valErr, ok := validationErrors[i]; ok {
 			item.errCh <- valErr
@@ -4009,6 +4004,20 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 	validationErrors := make(map[int]error)               // index -> validation error (non-retryable)
 	aborted := false
 
+	// q1 reads this transaction's own uncommitted writes, so a later claim on an
+	// output written earlier in the batch gets a conflict naming that winner. Such
+	// a conflict cannot survive a rollback of the winner's write.
+	type writtenOutput struct{ transactionID, vout int }
+	writtenOutputs := make(map[writtenOutput]struct{}, len(batch))
+	uncommittedConflicts := make(map[int]struct{})
+	// A rollback replaces each such conflict with a storage error, answered once.
+	dropUncommittedConflicts := func(batchItems []*batchSpend, message string, cause error) {
+		for i := range uncommittedConflicts {
+			delete(validationErrors, i)
+			batchItems[i].errCh <- errors.NewStorageError(message, cause)
+		}
+	}
+
 	// Phase 1: SELECT + validate + UPDATE outputs
 	for i, item := range batch {
 		if aborted {
@@ -4084,6 +4093,9 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 				continue
 			}
 			validationErrors[i] = errors.NewUtxoSpentError(*spend.TxID, spend.Vout, *spend.UTXOHash, existingSpendData)
+			if _, written := writtenOutputs[writtenOutput{transactionID, int(spend.Vout)}]; written {
+				uncommittedConflicts[i] = struct{}{}
+			}
 			continue
 		}
 
@@ -4209,6 +4221,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 			continue
 		}
 
+		writtenOutputs[writtenOutput{transactionID, int(spend.Vout)}] = struct{}{}
 		successItems = append(successItems, item)
 		parentOfItem[item] = transactionID
 		spentParentIDs[transactionID] = struct{}{}
@@ -4216,6 +4229,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 
 	// If aborted, roll back — send errors for items not yet notified
 	if aborted {
+		dropUncommittedConflicts(batch, "[Spend] batch rolled back due to DB error", nil)
 		for i, item := range batch {
 			if valErr, ok := validationErrors[i]; ok {
 				item.errCh <- valErr
@@ -4248,6 +4262,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 			if isDeadlock(err) {
 				return true
 			}
+			dropUncommittedConflicts(batch, "[Spend] failed to recompute DAH", err)
 			for i, item := range batch {
 				if valErr, ok := validationErrors[i]; ok {
 					item.errCh <- valErr
@@ -4278,6 +4293,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 		if isDeadlock(err) {
 			return true // retryable
 		}
+		dropUncommittedConflicts(batch, "[Spend] failed to commit transaction", err)
 		for i, item := range batch {
 			if valErr, ok := validationErrors[i]; ok {
 				item.errCh <- valErr

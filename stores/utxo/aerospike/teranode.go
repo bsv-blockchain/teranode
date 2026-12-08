@@ -154,7 +154,14 @@ const (
 	LuaPreserve LuaReturnValue = "PRESERVE"
 )
 
-// registeredUDFContent returns the body the cluster holds for a registered UDF file.
+const (
+	// udfPropagationTimeout is the polling deadline for a registered UDF body to reach every node.
+	// A round of node reads already in progress when it passes can overrun it.
+	udfPropagationTimeout = 10 * time.Second
+	udfPropagationPoll    = 100 * time.Millisecond
+)
+
+// registeredUDFContent returns the body the first cluster node holds for a registered UDF file.
 // The udf-list hash is not a plain digest of the file bytes, so content is compared
 // directly rather than by hash.
 func registeredUDFContent(client *uaerospike.Client, filename string) ([]byte, error) {
@@ -163,9 +170,14 @@ func registeredUDFContent(client *uaerospike.Client, filename string) ([]byte, e
 		return nil, errors.NewProcessingError("no aerospike nodes available to read UDF %s", filename)
 	}
 
+	return udfContentOnNode(nodes[0], filename)
+}
+
+// udfContentOnNode returns the body one node holds for a registered UDF file.
+func udfContentOnNode(node *aerospike.Node, filename string) ([]byte, error) {
 	command := "udf-get:filename=" + filename + ";"
 
-	response, err := nodes[0].RequestInfo(aerospike.NewInfoPolicy(), command)
+	response, err := node.RequestInfo(aerospike.NewInfoPolicy(), command)
 	if err != nil {
 		return nil, errors.NewProcessingError("failed to read UDF %s", filename, err)
 	}
@@ -182,6 +194,46 @@ func registeredUDFContent(client *uaerospike.Client, filename string) ([]byte, e
 	}
 
 	return nil, errors.NewProcessingError("UDF %s response carries no content", filename)
+}
+
+// udfOnEveryNode reports whether every node holds want, returning the first differing body
+// or read error otherwise. No nodes is not a match.
+func udfOnEveryNode[N any](nodes []N, want []byte, read func(N) ([]byte, error)) (bool, []byte, error) {
+	if len(nodes) == 0 {
+		return false, nil, errors.NewProcessingError("no aerospike nodes available to read UDF")
+	}
+
+	for _, node := range nodes {
+		body, err := read(node)
+		if err != nil {
+			return false, nil, err
+		}
+
+		if !bytes.Equal(body, want) {
+			return false, body, nil
+		}
+	}
+
+	return true, nil, nil
+}
+
+// waitForUDFOnEveryNode polls until every node holds want. RegisterTask.OnComplete only checks
+// that each node lists the filename, which an old body under the same name already satisfies.
+func waitForUDFOnEveryNode[N any](nodes func() []N, want []byte, read func(N) ([]byte, error), timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+
+	for {
+		ok, _, err := udfOnEveryNode(nodes(), want, read)
+		if ok {
+			return nil
+		}
+
+		if time.Until(deadline) < poll {
+			return errors.NewProcessingError("UDF body did not reach every aerospike node within %v", timeout, err)
+		}
+
+		time.Sleep(poll)
+	}
 }
 
 func luaDigest(body []byte) string {
@@ -237,42 +289,74 @@ func registerLuaIfNecessary(logger ulogger.Logger, client *uaerospike.Client, fu
 		return listErr
 	}
 
-	foundScript := false
+	listed, listedHash := false, ""
 
 	for _, udf := range udfs {
-		if udf.Filename != funcName+".lua" {
-			continue
-		}
-
-		registered, readErr := registeredUDFContent(client, funcName+".lua")
-		if readErr == nil && bytes.Equal(registered, funcBytes) {
-			logger.Infof("LUA script %s already registered", funcName)
-
-			foundScript = true
+		if udf.Filename == funcName+".lua" {
+			listed, listedHash = true, udf.Hash
 
 			break
 		}
-
-		logger.Warnf("LUA script %s is registered with different content (registered sha1 %s, embedded sha1 %s, listed hash %s, read error %v) - re-registering", funcName, luaDigest(registered), luaDigest(funcBytes), udf.Hash, readErr)
-
-		break
 	}
 
-	if !foundScript {
-		logger.Infof("LUA script %s not registered - registering", funcName)
+	cluster := udfCluster[*aerospike.Node]{
+		nodes: client.GetNodes,
+		read:  func(node *aerospike.Node) ([]byte, error) { return udfContentOnNode(node, funcName+".lua") },
+		register: func() error {
+			registerLua, err := client.RegisterUDF(nil, funcBytes, funcName+".lua", aerospike.LUA)
+			if err != nil {
+				return err
+			}
 
-		registerLua, err := client.RegisterUDF(nil, funcBytes, funcName+".lua", aerospike.LUA)
-		if err != nil {
-			return err
-		}
+			if err = <-registerLua.OnComplete(); err != nil {
+				return err
+			}
 
-		err = <-registerLua.OnComplete()
-		if err != nil {
-			return err
-		}
-
-		logger.Infof("LUA script %s registered successfully", funcName)
+			return nil
+		},
+		timeout: udfPropagationTimeout,
+		poll:    udfPropagationPoll,
 	}
+
+	return ensureUDFBody(logger, listed, listedHash, funcName, funcBytes, cluster)
+}
+
+// udfCluster is what ensureUDFBody needs from a cluster: its nodes, a per-node body read and a
+// register call that returns once every node lists the file.
+type udfCluster[N any] struct {
+	nodes    func() []N
+	read     func(N) ([]byte, error)
+	register func() error
+	timeout  time.Duration
+	poll     time.Duration
+}
+
+// ensureUDFBody registers funcBytes unless every node already holds it, then waits for every
+// node to hold it. Nodes are read one after another, so two processes embedding different bodies
+// under one package name still overwrite each other: bump LuaPackage whenever the Lua changes.
+func ensureUDFBody[N any](logger ulogger.Logger, listed bool, listedHash, funcName string, funcBytes []byte, cluster udfCluster[N]) error {
+	if listed {
+		matches, registered, readErr := udfOnEveryNode(cluster.nodes(), funcBytes, cluster.read)
+		if matches {
+			logger.Infof("LUA script %s already registered", funcName)
+
+			return nil
+		}
+
+		logger.Warnf("LUA script %s is registered with different content (registered sha1 %s, embedded sha1 %s, listed hash %s, read error %v) - re-registering", funcName, luaDigest(registered), luaDigest(funcBytes), listedHash, readErr)
+	}
+
+	logger.Infof("LUA script %s not registered - registering", funcName)
+
+	if err := cluster.register(); err != nil {
+		return err
+	}
+
+	if err := waitForUDFOnEveryNode(cluster.nodes, funcBytes, cluster.read, cluster.timeout, cluster.poll); err != nil {
+		return err
+	}
+
+	logger.Infof("LUA script %s registered successfully", funcName)
 
 	return nil
 }
