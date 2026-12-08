@@ -1040,6 +1040,43 @@ func TestBatchDecorate_CachesCompleteInpoints(t *testing.T) {
 		"the store's error is returned")
 }
 
+// SQL reads the call's field list and Aerospike an item's own, so a coinbase read whose two lists
+// disagree about the inpoints is not cached: either store may have left them out.
+func TestBatchDecorate_CoinbaseWithDifferingFieldListsIsNotCached(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///test")
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(ctx, logger, test.CreateBaseTestSettings(t), utxoStoreURL)
+	require.NoError(t, err)
+
+	_, _, err = utxoStore.SpendAndCreate(ctx, coinbaseTx, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	c, err := NewTxMetaCache(ctx, settings.NewSettings(), logger, utxoStore, Unallocated)
+	require.NoError(t, err)
+
+	cache := c.(*TxMetaCache)
+	hash := *coinbaseTx.TxIDChainHash()
+
+	item := &utxo.UnresolvedMetaData{Hash: hash, Fields: []fields.FieldName{fields.TxInpoints}}
+	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{item}, fields.IsCoinbase))
+	require.NoError(t, item.Err)
+	require.NotNil(t, item.Data)
+	require.True(t, item.Data.IsCoinbase)
+
+	_, found := cache.GetMetaCached(ctx, hash)
+	require.False(t, found, "a coinbase read with the inpoints in only one of its field lists was cached")
+
+	// Both lists naming them, it is cached.
+	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: hash, Fields: []fields.FieldName{fields.TxInpoints}}}, fields.IsCoinbase, fields.TxInpoints))
+
+	_, found = cache.GetMetaCached(ctx, hash)
+	require.True(t, found)
+}
+
 func Test_TxMetaCache_MiningOperations(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
