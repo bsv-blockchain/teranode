@@ -1,0 +1,829 @@
+package aerospike_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/stretchr/testify/require"
+)
+
+// The calls of a netted list, by wave.
+const (
+	callCombined   = "SpendAndCreate"
+	callCreate     = "CreateUnfinished"
+	callClaims     = "WriteClaims"
+	callSpend      = "SpendInputs"
+	callFinish     = "FinishUnfinished"
+	callUnwind     = "UnwindUnfinished"
+	callFinishSeen = "FinishFoundUnfinished"
+)
+
+var nettedWave = map[string]int{callCombined: 1, callCreate: 1, callClaims: 2, callSpend: 2, callFinish: 3, callFinishSeen: 3, callUnwind: 3}
+
+type nettedCall struct {
+	kind       string
+	start, end time.Time
+}
+
+// nettedRecorder wraps a real store for DefaultSpendAndCreateMulti, records the netted calls, and
+// can kill the process at a point: kill[kind] = n kills that kind's calls from its nth on. Once a
+// kill fires, every call of a later wave fails without reaching the store; the other kinds of the
+// same wave still run, as calls already in flight would. finishOnly, when set, lets the first finish
+// reach the store for the txids it accepts only, and then kills.
+type nettedRecorder struct {
+	*teranode_aerospike.Store
+
+	kill       map[string]int
+	finishOnly func(chainhash.Hash) bool
+	failSpend  *chainhash.Hash
+
+	mu         sync.Mutex
+	calls      []nettedCall
+	counts     map[string]int
+	killedWave int
+}
+
+func newNettedRecorder(store *teranode_aerospike.Store) *nettedRecorder {
+	return &nettedRecorder{Store: store, counts: map[string]int{}}
+}
+
+var errKilled = errors.NewStorageError("the process was killed")
+
+// enter reports whether the call is killed.
+func (r *nettedRecorder) enter(kind string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	n := r.counts[kind]
+	r.counts[kind]++
+
+	if r.killedWave > 0 && nettedWave[kind] > r.killedWave {
+		return true
+	}
+
+	if from, ok := r.kill[kind]; ok && n >= from {
+		if r.killedWave == 0 {
+			r.killedWave = nettedWave[kind]
+		}
+
+		return true
+	}
+
+	return false
+}
+
+func (r *nettedRecorder) record(kind string, start time.Time) {
+	r.mu.Lock()
+	r.calls = append(r.calls, nettedCall{kind: kind, start: start, end: time.Now()})
+	r.mu.Unlock()
+}
+
+func (r *nettedRecorder) count(kind string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	n := 0
+
+	for _, c := range r.calls {
+		if c.kind == kind {
+			n++
+		}
+	}
+
+	return n
+}
+
+func (r *nettedRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
+	if r.enter(callCombined) {
+		return nil, nil, errKilled
+	}
+
+	defer r.record(callCombined, time.Now())
+
+	return r.Store.SpendAndCreate(ctx, tx, h, opts...)
+}
+
+func (r *nettedRecorder) CreateUnfinished(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, error) {
+	if r.enter(callCreate) {
+		return nil, errKilled
+	}
+
+	defer r.record(callCreate, time.Now())
+
+	return r.Store.CreateUnfinished(ctx, tx, h, opts...)
+}
+
+func (r *nettedRecorder) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32) []error {
+	if r.enter(callClaims) {
+		return killedAll(len(parents))
+	}
+
+	defer r.record(callClaims, time.Now())
+
+	return r.Store.WriteClaims(ctx, parents, claims, h)
+}
+
+func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, lanePos uint64, inputs []bool, flags utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
+	if r.enter(callSpend) {
+		return nil, errKilled
+	}
+
+	defer r.record(callSpend, time.Now())
+
+	if r.failSpend != nil && *tx.TxIDChainHash() == *r.failSpend {
+		return nil, errors.NewStorageError("injected spend failure")
+	}
+
+	return r.Store.SpendInputs(ctx, tx, h, lanePos, inputs, flags)
+}
+
+func (r *nettedRecorder) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []error {
+	if r.finishOnly != nil {
+		var some []chainhash.Hash
+
+		for _, id := range txids {
+			if r.finishOnly(id) {
+				some = append(some, id)
+			}
+		}
+
+		r.Store.FinishUnfinished(ctx, some)
+		r.kill = map[string]int{callFinish: 0}
+	}
+
+	if r.enter(callFinish) {
+		return killedAll(len(txids))
+	}
+
+	defer r.record(callFinish, time.Now())
+
+	return r.Store.FinishUnfinished(ctx, txids)
+}
+
+func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
+	if r.enter(callUnwind) {
+		return errKilled
+	}
+
+	defer r.record(callUnwind, time.Now())
+
+	return r.Store.UnwindUnfinished(ctx, txs, txids)
+}
+
+func killedAll(n int) []error {
+	errs := make([]error, n)
+	for k := range errs {
+		errs[k] = errKilled
+	}
+
+	return errs
+}
+
+func newNettedStore(t *testing.T) (*uaerospike.Client, *teranode_aerospike.Store) {
+	t.Helper()
+	t.Parallel()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	return client, store
+}
+
+// rawRecord is the bins of a record that a spend writes, the txids inside the utxos entries left out
+// (they differ between two workloads of the same shape).
+type rawRecord struct {
+	Exists                   bool
+	Creating                 bool
+	SpentUtxos, RecordUtxos  int
+	UtxoEntryLengths         []int
+	SpendHeights, LaneSlots  []byte
+	UnminedSince, TotalExtra int
+}
+
+func readRaw(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, txid *chainhash.Hash) rawRecord {
+	t.Helper()
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), txid[:])
+	require.NoError(t, err)
+
+	rec, aErr := client.Get(nil, key)
+	if aErr != nil {
+		require.True(t, aErr.Matches(types.KEY_NOT_FOUND_ERROR), "reading %s: %v", txid, aErr)
+
+		return rawRecord{}
+	}
+
+	r := rawRecord{Exists: true}
+	r.Creating, _ = rec.Bins[fields.Creating.String()].(bool)
+	r.SpentUtxos, _ = rec.Bins[fields.SpentUtxos.String()].(int)
+	r.RecordUtxos, _ = rec.Bins[fields.RecordUtxos.String()].(int)
+	r.UnminedSince, _ = rec.Bins[fields.UnminedSince.String()].(int)
+	r.TotalExtra, _ = rec.Bins[fields.TotalExtraRecs.String()].(int)
+	r.SpendHeights, _ = rec.Bins[fields.SpendHeights.String()].([]byte)
+	r.LaneSlots, _ = rec.Bins[fields.SpendingLanePositions.String()].([]byte)
+
+	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
+	for _, u := range utxos {
+		b, _ := u.([]byte)
+		r.UtxoEntryLengths = append(r.UtxoEntryLengths, len(b))
+	}
+
+	return r
+}
+
+func rawRecords(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, txs []*bt.Tx) []rawRecord {
+	t.Helper()
+
+	out := make([]rawRecord, len(txs))
+	for i, tx := range txs {
+		out[i] = readRaw(t, client, store, tx.TxIDChainHash())
+	}
+
+	return out
+}
+
+func TestNettedListWrite(t *testing.T) {
+	t.Parallel()
+
+	t.Run("leaves every bin a loop of SpendAndCreate leaves", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1200
+
+		loop := tests.BuildMultiWorkload(t, 0xc0, 5, 7)
+		netted := tests.BuildMultiWorkload(t, 0xc1, 5, 7)
+
+		loop.StoreRoots(t, store, height-1)
+		netted.StoreRoots(t, store, height-1)
+
+		for _, tx := range loop.Txs {
+			_, _, err := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+		}
+
+		rec := newNettedRecorder(store)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), netted.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+			require.Len(t, r.Spends, len(netted.Txs[i].Inputs), "tx %d", i)
+
+			for vin, sp := range r.Spends {
+				require.NotNil(t, sp, "tx %d input %d", i, vin)
+				require.Equal(t, *netted.Txs[i].Inputs[vin].PreviousTxIDChainHash(), *sp.TxID, "tx %d input %d", i, vin)
+			}
+		}
+
+		require.Equal(t, len(netted.Txs)-7, rec.count(callCreate), "every transaction with a parent in the list is created unfinished")
+		require.Equal(t, loop.Records(t, store), netted.Records(t, store))
+		require.Equal(t, loop.RootSpends(t, store), netted.RootSpends(t, store))
+		require.Equal(t, rawRecords(t, client, store, loop.Txs), rawRecords(t, client, store, netted.Txs))
+
+		loop.MarkMined(t, store, 1201, height)
+		netted.MarkMined(t, store, 1201, height)
+
+		require.Equal(t, loop.Records(t, store), netted.Records(t, store), "after the record-mined write")
+		require.Equal(t, rawRecords(t, client, store, loop.Txs), rawRecords(t, client, store, netted.Txs), "after the record-mined write")
+	})
+
+	for _, shape := range []struct {
+		name          string
+		levels, width int
+	}{
+		{"344 levels in three rounds", 344, 3},
+		{"a chain of 7,437 in three rounds", 7437, 1},
+	} {
+		seed := byte(shape.width)
+
+		t.Run(shape.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 1300
+
+			w := deepWorkload(t, seed, shape.levels, shape.width)
+			w.StoreRoots(t, store, height-1)
+
+			rec := newNettedRecorder(store)
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(256), w.Txs, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+
+			for i, r := range results {
+				require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+			}
+
+			// The first level spends outside coins, the second spends the first level's outputs, and
+			// every deeper input is a claim: the depth adds no call and no round.
+			require.Equal(t, shape.width, rec.count(callCombined))
+			require.Equal(t, len(w.Txs)-shape.width, rec.count(callCreate))
+			require.Equal(t, min(shape.width, len(w.Txs)-shape.width), rec.count(callSpend))
+			require.Equal(t, 1, rec.count(callClaims))
+			require.Equal(t, 1, rec.count(callFinish))
+			require.Zero(t, rec.count(callUnwind))
+
+			requireWavesInOrder(t, rec.calls)
+
+			for _, i := range []int{0, len(w.Txs) / 2, len(w.Txs) - 1} {
+				raw := readRaw(t, client, store, w.Txs[i].TxIDChainHash())
+				require.True(t, raw.Exists, "tx %d", i)
+				require.False(t, raw.Creating, "tx %d is still unfinished", i)
+			}
+
+			for _, i := range []int{0, len(w.Txs) / 2, len(w.Txs) - 1 - shape.width} {
+				requireSpender(t, store, w.Txs[i], 0, w.Txs[i+shape.width], 0)
+			}
+		})
+	}
+
+	t.Run("an unfinished record answers as missing to every reader", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1400
+
+		w := tests.BuildMultiWorkload(t, 0xc3, 2, 2)
+		w.StoreRoots(t, store, height-1)
+
+		first, second := w.Txs[0], w.Txs[2]
+
+		_, _, err := store.SpendAndCreate(ctx, first, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, second, height)
+		require.NoError(t, err)
+
+		md, err := store.Get(ctx, second.TxIDChainHash(), fields.Creating, fields.Fee)
+		require.NoError(t, err)
+		require.True(t, md.Creating, "the subtree pre-check reads the creating flag")
+
+		// A spend refuses it whatever the caller's flags.
+		child := nettedSpendOutput(t, second, 0)
+		_, _, err = store.SpendAndCreate(ctx, child, height, utxostore.WithIgnoreLocked(true))
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrTxCreating), "got %v", err)
+
+		// The parent-output read answers not found.
+		answers, err := store.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *second.TxIDChainHash(), Vout: 0}})
+		require.NoError(t, err)
+		require.NoError(t, answers[0].Err)
+		require.Equal(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
+
+		// The unmined reload leaves it out.
+		require.True(t, waitUnminedIteratorHas(t, ctx, store, first.TxIDChainHash(), 30*time.Second))
+		require.True(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload yielded the unfinished record")
+
+		require.Nil(t, store.FinishUnfinished(ctx, []chainhash.Hash{*second.TxIDChainHash()})[0])
+
+		answers, err = store.ParentOutputsForValidation(ctx, []utxostore.Outpoint{{TxID: *second.TxIDChainHash(), Vout: 0}})
+		require.NoError(t, err)
+		require.NoError(t, answers[0].Err)
+		require.NotEqual(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
+		require.False(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload left out the finished record")
+	})
+
+	t.Run("a found record keeps only claims whose spender has a record", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1500
+
+		w := tests.BuildMultiWorkload(t, 0xc4, 1, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent := w.Txs[0]
+		backed := nettedSpendOutput(t, parent, 1)
+
+		_, err := store.CreateUnfinished(ctx, parent, height)
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, backed, height)
+		require.NoError(t, err)
+
+		var nobody chainhash.Hash
+		nobody[0] = 0xee
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(&nobody, 0), SpenderLanePosition: lane.None},
+			{Vout: 1, SpendingData: spend.NewSpendingData(backed.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+		}}, height)
+		require.NoError(t, errs[0])
+
+		// The repeat of the parent: its spends land again, the record exists, and is finished.
+		_, _, err = store.SpendAndCreate(ctx, parent, height, utxostore.WithIgnoreLocked(true))
+		require.True(t, errors.Is(err, errors.ErrTxExists), "got %v", err)
+
+		md, err := store.Get(ctx, parent.TxIDChainHash(), fields.Creating)
+		require.NoError(t, err)
+		require.False(t, md.Creating)
+
+		requireUnspent(t, store, parent, 0)
+		requireSpender(t, store, parent, 1, backed, 0)
+
+		// A claim write on a finished record writes nothing.
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(&nobody, 0), SpenderLanePosition: lane.None},
+		}}, height)
+		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
+		requireUnspent(t, store, parent, 0)
+	})
+
+	t.Run("a failed outside spend unwinds the transaction and its descendants", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1600
+
+		w := tests.BuildMultiWorkload(t, 0xc5, 4, 3)
+		w.StoreRoots(t, store, height-1)
+
+		rec := newNettedRecorder(store)
+		rec.failSpend = w.Txs[3].TxIDChainHash() // second level, first chain
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		require.Equal(t, utxostore.MultiTxFailed, results[3].Status)
+		require.Equal(t, utxostore.MultiTxParentFailed, results[6].Status)
+		require.Equal(t, utxostore.MultiTxParentFailed, results[9].Status)
+		require.Equal(t, utxostore.MultiTxCreated, results[4].Status, "an unrelated chain is written: %v", results[4].Err)
+
+		for _, i := range []int{3, 6, 9} {
+			require.False(t, readRaw(t, client, store, w.Txs[i].TxIDChainHash()).Exists, "tx %d was not unwound", i)
+		}
+
+		// Its first-level parent stays written with the output it would have spent unspent, and the
+		// claim of its child on it is gone with the child.
+		requireUnspent(t, store, w.Txs[0], 0)
+		requireUnspent(t, store, w.Txs[3], 0)
+
+		// The caller's fallback writes the rest level by level.
+		for _, i := range []int{3, 6, 9} {
+			_, _, err := store.SpendAndCreate(ctx, w.Txs[i], height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err, "tx %d", i)
+		}
+
+		requireSpender(t, store, w.Txs[0], 0, w.Txs[3], 0)
+		requireSpender(t, store, w.Txs[6], 0, w.Txs[9], 0)
+	})
+}
+
+// TestNettedListWriteKillPoints kills the process at every point of a netted list, checks what it
+// leaves, and repeats it as the caller does, as one list and level by level (the fallback): the
+// store ends exactly as a clean run leaves it.
+func TestNettedListWriteKillPoints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		height = 1700
+		levels = 4
+		width  = 5
+	)
+
+	kills := []struct {
+		name       string
+		kill       map[string]int
+		finishOnly func(w *tests.MultiWorkload) func(chainhash.Hash) bool
+		failSpend  int
+	}{
+		{name: "first wave, half the creates", kill: map[string]int{callCreate: (levels - 1) * width / 2}, failSpend: -1},
+		{name: "second wave, claims written and no outside spend", kill: map[string]int{callSpend: 0}, failSpend: -1},
+		{name: "second wave, outside spends made and no claim", kill: map[string]int{callClaims: 0}, failSpend: -1},
+		{name: "second wave, half the outside spends", kill: map[string]int{callSpend: width / 2}, failSpend: -1},
+		{name: "before the third wave", kill: map[string]int{callFinish: 0}, failSpend: -1},
+		{name: "third wave, children finished and parents not", finishOnly: func(w *tests.MultiWorkload) func(chainhash.Hash) bool {
+			last := map[chainhash.Hash]bool{}
+			for _, tx := range w.Txs[(levels-1)*width:] {
+				last[*tx.TxIDChainHash()] = true
+			}
+
+			return func(id chainhash.Hash) bool { return last[id] }
+		}, failSpend: -1},
+		{name: "during the unwind of a failed spend", kill: map[string]int{callUnwind: 0}, failSpend: width},
+	}
+
+	for k, kill := range kills {
+		for _, repeat := range []string{"as one list", "level by level"} {
+			t.Run(kill.name+", repeated "+repeat, func(t *testing.T) {
+				client, store := newNettedStore(t)
+				ctx := context.Background()
+
+				seed := byte(0xd0 + 2*k)
+				if repeat == "level by level" {
+					seed++
+				}
+
+				reference := tests.BuildMultiWorkload(t, seed+0x20, levels, width)
+				reference.StoreRoots(t, store, height-1)
+
+				for _, tx := range reference.Txs {
+					_, _, err := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+					require.NoError(t, err)
+				}
+
+				w := tests.BuildMultiWorkload(t, seed, levels, width)
+				w.StoreRoots(t, store, height-1)
+
+				rec := newNettedRecorder(store)
+				rec.kill = kill.kill
+
+				if kill.finishOnly != nil {
+					rec.finishOnly = kill.finishOnly(w)
+				}
+
+				if kill.failSpend >= 0 {
+					rec.failSpend = w.Txs[kill.failSpend].TxIDChainHash()
+				}
+
+				_, _ = utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), w.Txs, height, utxostore.WithIgnoreLocked(true))
+
+				requireEveryClaimBacked(t, client, store, w)
+
+				if kill.finishOnly != nil {
+					// A finished child of an unfinished parent: the parent's output stays spent by it.
+					child := w.Txs[(levels-1)*width]
+					parent := w.Txs[(levels-2)*width]
+					require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
+					require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+					requireSpender(t, store, parent, 0, child, 0)
+				}
+
+				// The caller's pre-check: an unfinished record is missing.
+				var remaining []*bt.Tx
+
+				for _, tx := range w.Txs {
+					md, err := store.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+					if errors.Is(err, errors.ErrTxNotFound) || (err == nil && md.Creating) {
+						remaining = append(remaining, tx)
+						continue
+					}
+
+					require.NoError(t, err)
+				}
+
+				if repeat == "as one list" {
+					results, err := store.SpendAndCreateMulti(ctx, remaining, height, utxostore.WithIgnoreLocked(true))
+					require.NoError(t, err)
+
+					for i, r := range results {
+						require.Contains(t, []utxostore.SpendAndCreateMultiStatus{utxostore.MultiTxCreated, utxostore.MultiTxExisted}, r.Status,
+							"tx %d of the repeat: %v", i, r.Err)
+					}
+				} else {
+					for i, tx := range remaining {
+						_, _, err := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+						if err != nil {
+							require.True(t, errors.Is(err, errors.ErrTxExists), "tx %d of the repeat: %v", i, err)
+						}
+					}
+				}
+
+				require.Equal(t, reference.Records(t, store), w.Records(t, store))
+				require.Equal(t, reference.RootSpends(t, store), w.RootSpends(t, store))
+				require.Equal(t, rawRecords(t, client, store, reference.Txs), rawRecords(t, client, store, w.Txs))
+			})
+		}
+	}
+}
+
+// requireEveryClaimBacked checks that every output of the list spent by a transaction of the list is
+// spent by one that has a record, finished or unfinished, and that every finished record's inputs
+// are all spent by it.
+func requireEveryClaimBacked(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, w *tests.MultiWorkload) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	for _, tx := range w.Txs {
+		raw := readRaw(t, client, store, tx.TxIDChainHash())
+		if !raw.Exists {
+			continue
+		}
+
+		for vout, out := range tx.Outputs {
+			utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // test data
+			require.NoError(t, err)
+
+			resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: tx.TxIDChainHash(), Vout: uint32(vout), UTXOHash: utxoHash}) //nolint:gosec // test data
+			require.NoError(t, err)
+
+			if resp.SpendingData != nil {
+				require.True(t, readRaw(t, client, store, resp.SpendingData.TxID).Exists,
+					"%s:%d is claimed by %s, which has no record", tx.TxIDChainHash(), vout, resp.SpendingData.TxID)
+			}
+		}
+
+		if raw.Creating {
+			continue
+		}
+
+		for vin, in := range tx.Inputs {
+			parent := &bt.Tx{Outputs: []*bt.Output{{Satoshis: in.PreviousTxSatoshis, LockingScript: in.PreviousTxScript}}}
+			utxoHash, err := util.UTXOHashFromOutput(in.PreviousTxIDChainHash(), parent.Outputs[0], in.PreviousTxOutIndex)
+			require.NoError(t, err)
+
+			resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex, UTXOHash: utxoHash})
+			require.NoError(t, err)
+			require.NotNil(t, resp.SpendingData, "finished %s input %d is not spent", tx.TxIDChainHash(), vin)
+			require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID, "finished %s input %d", tx.TxIDChainHash(), vin)
+		}
+	}
+}
+
+// requireWavesInOrder checks that no call of a wave started before every call of an earlier wave
+// had returned.
+func requireWavesInOrder(t *testing.T, calls []nettedCall) {
+	t.Helper()
+
+	for _, a := range calls {
+		for _, b := range calls {
+			if nettedWave[a.kind] < nettedWave[b.kind] {
+				require.False(t, b.start.Before(a.end), "a %s started before a %s returned", b.kind, a.kind)
+			}
+		}
+	}
+}
+
+func nettedSpendOutput(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	tx.LockTime = 0xbeef
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+		TxIDHash:      parent.TxIDChainHash(),
+		Vout:          vout,
+		LockingScript: parent.Outputs[vout].LockingScript,
+		Satoshis:      parent.Outputs[vout].Satoshis,
+	}))
+	tx.Inputs[0].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", parent.Outputs[vout].Satoshis-200))
+
+	return tx
+}
+
+func spendState(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx, vout uint32) *utxostore.SpendResponse {
+	t.Helper()
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+	require.NoError(t, err)
+
+	resp, err := store.GetSpend(context.Background(), &utxostore.Spend{TxID: parent.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+	require.NoError(t, err)
+
+	return resp
+}
+
+func requireSpender(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx, vout uint32, child *bt.Tx, vin int) {
+	t.Helper()
+
+	resp := spendState(t, store, parent, vout)
+	require.NotNil(t, resp.SpendingData, "%s:%d is unspent", parent.TxIDChainHash(), vout)
+	require.Equal(t, *child.TxIDChainHash(), *resp.SpendingData.TxID, "%s:%d", parent.TxIDChainHash(), vout)
+	require.Equal(t, vin, resp.SpendingData.Vin)
+}
+
+func requireUnspent(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx, vout uint32) {
+	t.Helper()
+
+	require.Nil(t, spendState(t, store, parent, vout).SpendingData, "%s:%d is spent", parent.TxIDChainHash(), vout)
+}
+
+// unminedSkips reports whether block assembly's reload yields hash as left out.
+func unminedSkips(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, hash *chainhash.Hash) bool {
+	t.Helper()
+
+	it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, it.Close()) }()
+
+	skipped, seen := false, false
+
+	for {
+		batch, err := it.Next(ctx)
+		require.NoError(t, err)
+
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, tx := range batch {
+			if tx.Hash == *hash {
+				seen = true
+				skipped = tx.Skip
+			}
+		}
+	}
+
+	require.True(t, seen, "%s was not yielded at all", hash)
+
+	return skipped
+}
+
+// deepWorkload is tests.BuildMultiWorkload's shape at any depth: each transaction pays a fee of 10
+// satoshis and one satoshi to its second output, instead of halving its value at every level.
+func deepWorkload(t *testing.T, seed byte, levels, width int) *tests.MultiWorkload {
+	t.Helper()
+
+	w := &tests.MultiWorkload{}
+
+	for i := 0; i < width; i++ {
+		root := bt.NewTx()
+
+		var prev chainhash.Hash
+		prev[0] = seed
+		prev[1] = byte(i)
+		prev[3] = 0xde
+
+		require.NoError(t, root.FromUTXOs(&bt.UTXO{
+			TxIDHash:      &prev,
+			LockingScript: tests.Tx.Inputs[0].PreviousTxScript,
+			Satoshis:      4_000_000_000,
+		}))
+		root.Inputs[0].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+
+		for o := 0; o < 2; o++ {
+			require.NoError(t, root.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000_000))
+		}
+
+		w.Roots = append(w.Roots, root)
+	}
+
+	prevLevel := w.Roots
+
+	for level := 0; level < levels; level++ {
+		row := make([]*bt.Tx, width)
+
+		for i := 0; i < width; i++ {
+			tx := bt.NewTx()
+			tx.LockTime = uint32(seed)<<24 | uint32(level) //nolint:gosec // test data
+
+			inputs := []struct {
+				parent *bt.Tx
+				vout   uint32
+			}{{prevLevel[i], 0}}
+
+			if level == 0 && i%2 == 0 {
+				inputs = append(inputs, struct {
+					parent *bt.Tx
+					vout   uint32
+				}{prevLevel[i], 1})
+			}
+
+			if level > 0 && i%3 == 0 && i+1 < width {
+				inputs = append(inputs, struct {
+					parent *bt.Tx
+					vout   uint32
+				}{prevLevel[i+1], 1})
+			}
+
+			var in uint64
+
+			for _, input := range inputs {
+				out := input.parent.Outputs[input.vout]
+				require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+					TxIDHash:      input.parent.TxIDChainHash(),
+					Vout:          input.vout,
+					LockingScript: out.LockingScript,
+					Satoshis:      out.Satoshis,
+				}))
+				tx.Inputs[len(tx.Inputs)-1].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+				in += out.Satoshis
+			}
+
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", in-11))
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+
+			row[i] = tx
+			w.Txs = append(w.Txs, tx)
+		}
+
+		prevLevel = row
+	}
+
+	return w
+}

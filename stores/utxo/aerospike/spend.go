@@ -626,6 +626,12 @@ func (s *Store) spendWaitTimeout() time.Duration {
 // prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
 // circuit breaker. An item the breaker refuses is completed here and left out of toEnqueue.
 func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
+	return s.prepareSpendCallInputs(tx, blockHeight, lanePos, nil, ignoreFlags...)
+}
+
+// prepareSpendCallInputs is prepareSpendCall for the inputs of tx that inputs marks, or every input
+// when inputs is nil.
+func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
 	}
@@ -640,6 +646,22 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 	spends, err := utxo.GetSpends(tx)
 	if err != nil {
 		return nil, err
+	}
+
+	if inputs != nil {
+		if len(inputs) != len(spends) {
+			return nil, errors.NewProcessingError("[SPEND] %d input marks for %d inputs", len(inputs), len(spends))
+		}
+
+		marked := make([]*utxo.Spend, 0, len(spends))
+
+		for k, sp := range spends {
+			if inputs[k] {
+				marked = append(marked, sp)
+			}
+		}
+
+		spends = marked
 	}
 
 	items := make([]*batchSpend, len(spends))

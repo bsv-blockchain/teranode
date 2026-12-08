@@ -1510,6 +1510,16 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 							return nil, err
 						}
 
+						// An unfinished record (utxo.UnfinishedListWriter) is an above-checkpoint list's write that
+						// did not finish: it is neither this conflicting transaction nor a validated one. The
+						// block is retried, and the list's repeat unwinds or finishes it.
+						if txMetaData.Creating {
+							err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID)
+							span.RecordError(err)
+
+							return nil, err
+						}
+
 						// No lane position is read here: under strict lane input a failed or missing read
 						// would return before the mark below and leave the record and its descendants
 						// unmarked. The answer is a conflicting verdict; subtree validation, the one caller

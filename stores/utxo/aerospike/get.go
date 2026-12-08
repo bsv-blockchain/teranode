@@ -1941,6 +1941,14 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 			continue
 		} else {
+			// A single record still creating is an unfinished one (utxo.UnfinishedListWriter): its
+			// transaction's spends may not have landed, so it is read as missing, never as a parent.
+			if creating, _ := bins[fields.Creating.String()].(bool); creating {
+				txErrors[previousTxHash] = errors.NewTxNotFoundError("transaction %s is unfinished", previousTxHash.String())
+
+				continue
+			}
+
 			previousTx, err = outputsFromBins(bins)
 			if err != nil {
 				txErrors[previousTxHash] = classifyRecordError("invalid tx", err)
@@ -2713,8 +2721,8 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
 // and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Creating}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase, fields.Creating}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

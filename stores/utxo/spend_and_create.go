@@ -311,6 +311,13 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
+			// The record exists and this call's spends of every input have landed, so the
+			// transaction is whole: a record an above-checkpoint list left unfinished is finished
+			// here, and one that cannot be is not reported as existing.
+			if finishErr := finishFoundRecord(ctx, s, tx, options); finishErr != nil {
+				return nil, spends, finishErr
+			}
+
 			// the tx already exists; leave the spends in place for the caller to decide
 			return nil, spends, err
 		}
@@ -330,6 +337,31 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	return md, spends, nil
+}
+
+// finishFoundRecord finishes the record a combined SpendAndCreate found existing once its own
+// spends landed, when the store writes unfinished records and tx's record is one it could have
+// left so. A create-only call made no spends and finishes nothing.
+func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, options *CreateOptions) error {
+	if options.CreateOnly {
+		return nil
+	}
+
+	w, ok := s.(UnfinishedListWriter)
+	if !ok || !w.UnfinishedRecordFits(tx) {
+		return nil
+	}
+
+	txid := tx.TxIDChainHash()
+	if options.TxID != nil {
+		txid = options.TxID
+	}
+
+	if err := w.FinishFoundUnfinished(ctx, tx, *txid); err != nil {
+		return errors.NewProcessingError("SpendAndCreate: %s exists unfinished and could not be finished", txid, err)
+	}
+
+	return nil
 }
 
 // ParentLanePositions turns one lane position per input into one per distinct parent, in the order
