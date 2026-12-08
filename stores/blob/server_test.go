@@ -772,6 +772,48 @@ func TestHTTPBlobServer_ClientTellsMissFromFault(t *testing.T) {
 	}
 }
 
+// A 2.0 write through the HTTP client reaches the server's file store as a 2.0 file, so its
+// output index is read by position there, not hidden behind a 1.0 header.
+func TestHTTPBlobServer_KeepsTheFormatVersion(t *testing.T) {
+	const authToken = "format-version-token"
+
+	tempDir := t.TempDir()
+
+	storeURL, err := url.Parse("file://" + tempDir)
+	require.NoError(t, err)
+
+	blobServer, err := NewHTTPBlobServer(ulogger.TestLogger{}, storeURL, authToken)
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(blobServer)
+	t.Cleanup(ts.Close)
+
+	serverURL, err := url.Parse(ts.URL)
+	require.NoError(t, err)
+
+	client, err := blobhttp.New(ulogger.TestLogger{}, serverURL, options.WithHTTPAuthToken(authToken))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, client.SetFromReader(ctx, []byte("v2"), fileformat.FileTypeTx, io.NopCloser(strings.NewReader("body")),
+		options.WithFormatVersion(fileformat.FormatVersion2)))
+
+	var magic []byte
+
+	require.NoError(t, filepath.WalkDir(tempDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != "."+fileformat.FileTypeTx.String() {
+			return err
+		}
+
+		raw, readErr := os.ReadFile(path)
+		magic = raw[:8]
+
+		return readErr
+	}))
+
+	require.Equal(t, "T-2.0   ", string(magic))
+}
+
 // TestServerRejectsUnsafeFilename drives the real HTTPBlobServer end-to-end over a file store
 // and asserts that a traversal filename on the query string is rejected with 400 on every
 // method before it reaches the backend, while a plain basename still works. Every request
