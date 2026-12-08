@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -391,7 +392,7 @@ func (s *IndexSnapshot) resident(r *indexRow) (*indexRow, error) {
 		return r, nil
 	}
 
-	return s.over.row(r)
+	return s.over.row(r, overflowLookupTimeout)
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -595,14 +596,13 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 
 	var (
 		a Answer
-		// unread is a row on the chain that may take p but whose spilled hole data could not be
-		// read back.
-		unread bool
+		// spilled is a spilled row on the chain whose hole data would decide p.
+		spilled bool
 	)
 
 	ls.covering(p, func(r *indexRow) bool {
 		// The bitmap first: of the rows covering p usually only one took it, so the chain test
-		// runs about once. A spilled row is read back only once it is on the chain.
+		// runs about once.
 		taken, known := r.takes(p)
 		if !taken {
 			return true
@@ -614,16 +614,9 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 		}
 
 		if !known {
-			full, err := v.snap.resident(r)
-			if err != nil {
-				unread = true
+			spilled = true
 
-				return true
-			}
-
-			if taken, _ = full.takes(p); !taken {
-				return true
-			}
+			return true
 		}
 
 		a = Answer{Mined: true, Via: ViaRow, BlockID: r.blockID, Height: h, Seeded: r.seeded}
@@ -631,10 +624,47 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 		return false
 	})
 
-	// One row on a chain takes a position, so a row read says mined whatever an unread one holds.
-	if !a.Mined && unread {
-		return Answer{Via: ViaUnread}
+	// One row on a chain takes a position, so a held row's answer needs no spilled row read.
+	if a.Mined || !spilled {
+		return a
 	}
+
+	return v.lookupSpilled(ls, p)
+}
+
+// lookupSpilled answers p from the spilled rows of the chain that cover it, reading each back, once no
+// held row took p. Its reads share one overflowLookupTimeout, and it answers ViaUnread at the first row
+// it cannot read.
+func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
+	var a Answer
+
+	deadline := time.Now().Add(overflowLookupTimeout)
+
+	ls.covering(p, func(r *indexRow) bool {
+		if _, known := r.takes(p); known {
+			return true
+		}
+
+		h, onChain := v.Height(r.blockID)
+		if !onChain {
+			return true
+		}
+
+		full, err := v.snap.over.row(r, time.Until(deadline))
+		if err != nil {
+			a = Answer{Via: ViaUnread}
+
+			return false
+		}
+
+		if taken, _ := full.takes(p); !taken {
+			return true
+		}
+
+		a = Answer{Mined: true, Via: ViaRow, BlockID: r.blockID, Height: h, Seeded: r.seeded}
+
+		return false
+	})
 
 	return a
 }
@@ -1418,16 +1448,16 @@ func (x *Index) SetTip(hash chainhash.Hash) error {
 
 	due := x.due(main, x.blocks[tipID].Height)
 
-	// A spilled row is read back before anything changes, so a failed read leaves the index as it
-	// was and the caller tries again.
-	read, err := x.readSpilled(due)
+	// The floors fold into copies before anything changes, so a spilled row that cannot be read back
+	// leaves the index as it was and the caller tries again.
+	folds, err := x.foldDue(due)
 	if err != nil {
 		return err
 	}
 
 	x.main, x.tipID, x.tipHeight = main, tipID, x.blocks[tipID].Height
 
-	x.fold(due, read)
+	x.commitFold(due, folds)
 	x.forget()
 	x.publish()
 
@@ -1455,45 +1485,16 @@ func (x *Index) due(main map[uint32]uint32, tipHeight uint32) []*indexBlockState
 	return due
 }
 
-// readSpilled reads back the hole data of the spilled rows of blocks, by row.
-func (x *Index) readSpilled(blocks []*indexBlockState) (map[*indexRow]*indexRow, error) {
-	var read map[*indexRow]*indexRow
-
-	for _, b := range blocks {
-		for _, r := range b.rows {
-			if !r.spilled {
-				continue
-			}
-
-			full, err := x.over.row(r)
-			if err != nil {
-				return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
-			}
-
-			if read == nil {
-				read = map[*indexRow]*indexRow{}
-			}
-
-			read[r] = full
-		}
-	}
-
-	return read, nil
+// laneFold is one lane's floor with due blocks folded in, and the rows those blocks leave the tree.
+type laneFold struct {
+	fl   *laneFloor
+	drop map[*indexRow]bool
 }
 
-// fold folds the due blocks into the floors, lowest first; read holds the hole data of their spilled
-// rows.
-func (x *Index) fold(due []*indexBlockState, read map[*indexRow]*indexRow) {
-	if len(due) == 0 {
-		return
-	}
-
-	// Fold every due block into fresh floors, then rebuild each lane it touched once.
-	type laneFold struct {
-		fl   *laneFloor
-		drop map[*indexRow]bool
-	}
-
+// foldDue folds the due blocks' rows into copies of their lanes' floors, lowest first. A spilled row
+// is read back when its turn comes and let go once folded, so one read-back row is held at a time
+// beside the cache. It changes nothing in x.
+func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
 	folds := map[uint8]*laneFold{}
 
 	for _, b := range due {
@@ -1506,15 +1507,26 @@ func (x *Index) fold(due []*indexBlockState, read map[*indexRow]*indexRow) {
 				folds[l] = f
 			}
 
-			if full, ok := read[r]; ok {
-				f.fl.fold(full)
-			} else {
-				f.fl.fold(r)
+			full := r
+
+			if r.spilled {
+				var err error
+				if full, err = x.over.row(r, x.over.timeout); err != nil {
+					return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
+				}
 			}
 
+			f.fl.fold(full)
 			f.drop[r] = true
 		}
+	}
 
+	return folds, nil
+}
+
+// commitFold marks the due blocks folded and gives each lane its folded floor and the rows left.
+func (x *Index) commitFold(due []*indexBlockState, folds map[uint8]*laneFold) {
+	for _, b := range due {
 		b.folded = true
 		b.rows, b.lanes = nil, nil
 

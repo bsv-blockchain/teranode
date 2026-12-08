@@ -34,8 +34,12 @@ const (
 	overflowReadsAtOnce = 2
 	// overflowRetryAfter is how long a row whose read failed answers "cannot judge" without a read.
 	overflowRetryAfter = 5 * time.Second
-	// overflowMaxFailed bounds the rows remembered as failed; past it the expired ones go.
+	// overflowMaxFailed bounds the rows remembered as failed; past it the expired ones go, then the
+	// one whose retry comes first.
 	overflowMaxFailed = 1_024
+	// overflowLookupTimeout bounds how long a lookup waits for spilled rows: the validator's
+	// comparison waits for it. A fold waits the overflow's own timeout.
+	overflowLookupTimeout = 2 * time.Second
 )
 
 // Overflow holds an index's byte budget for hole data and the bounded cache that serves the rows past
@@ -121,9 +125,9 @@ func (o *Overflow) Stats() OverflowStats {
 // errOverflowRecent is row's answer for a row whose read failed within overflowRetryAfter.
 var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole data could not be read moments ago")
 
-// row returns the spilled row r with its hole data, from the cache or read from the store. Lookups of
-// one row share one read.
-func (o *Overflow) row(r *indexRow) (*indexRow, error) {
+// row returns the spilled row r with its hole data, from the cache or read from the store, waiting at
+// most wait. Lookups of one row share one read.
+func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 	key := rowKey{blockID: r.blockID, lane: r.lane, first: r.first}
 
 	o.mu.Lock()
@@ -145,16 +149,23 @@ func (o *Overflow) row(r *indexRow) (*indexRow, error) {
 
 	if f, ok := o.inflight[key]; ok {
 		o.mu.Unlock()
-		<-f.done
 
-		return f.row, f.err
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+
+		select {
+		case <-f.done:
+			return f.row, f.err
+		case <-timer.C:
+			return nil, errors.NewProcessingError("lane index: waited %s for block %d lane %d row %d", wait, r.blockID, r.lane, r.first)
+		}
 	}
 
 	f := &overflowFlight{done: make(chan struct{})}
 	o.inflight[key] = f
 	o.mu.Unlock()
 
-	f.row, f.err = o.load(r)
+	f.row, f.err = o.load(r, wait)
 
 	o.mu.Lock()
 	delete(o.inflight, key)
@@ -174,9 +185,9 @@ func (o *Overflow) row(r *indexRow) (*indexRow, error) {
 	return f.row, f.err
 }
 
-// load reads r's block's rows and parses r's.
-func (o *Overflow) load(r *indexRow) (*indexRow, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+// load reads r's block's rows and parses r's, holding a read permit until the block's rows can go.
+func (o *Overflow) load(r *indexRow, wait time.Duration) (*indexRow, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 
 	select {
@@ -185,10 +196,9 @@ func (o *Overflow) load(r *indexRow) (*indexRow, error) {
 		return nil, errors.NewProcessingError("lane index: waiting to read block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
 	}
 
+	defer func() { <-o.reads }()
+
 	rows, err := o.read(ctx, r.blockID)
-
-	<-o.reads
-
 	if err != nil {
 		return nil, errors.NewProcessingError("lane index: reading block %d's rows for its lane %d row %d", r.blockID, r.lane, r.first, err)
 	}
@@ -223,20 +233,29 @@ func (o *Overflow) admit(key rowKey, row *indexRow) {
 	o.bytes += n
 }
 
-// rememberFailed records key's failed read, forgetting expired ones once overflowMaxFailed are held.
-// The caller holds the mutex.
+// rememberFailed records key's failed read. Once overflowMaxFailed are held it forgets the expired
+// ones, then the one whose retry comes first. The caller holds the mutex.
 func (o *Overflow) rememberFailed(key rowKey) {
 	now := o.now()
 
 	if len(o.failed) >= overflowMaxFailed {
+		var (
+			first      rowKey
+			firstUntil time.Time
+		)
+
 		for k, until := range o.failed {
 			if !now.Before(until) {
 				delete(o.failed, k)
+			} else if firstUntil.IsZero() || until.Before(firstUntil) {
+				first, firstUntil = k, until
 			}
+		}
+
+		if len(o.failed) >= overflowMaxFailed {
+			delete(o.failed, first)
 		}
 	}
 
-	if len(o.failed) < overflowMaxFailed {
-		o.failed[key] = now.Add(overflowRetryAfter)
-	}
+	o.failed[key] = now.Add(overflowRetryAfter)
 }

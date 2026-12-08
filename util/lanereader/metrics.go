@@ -122,7 +122,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "overflow_reads_total",
-			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row reads it once into a cache of a quarter of the budget; a row whose read failed answers not_loaded without a read for 5 s",
+			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row reads it once into a cache of a quarter of the budget; a row whose read failed answers not_loaded without a read for up to 5 s",
 		}, []string{"outcome"})
 		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",

@@ -2164,7 +2164,8 @@ func TestBlockParentsHoldsUpToItsCapWhileTheChainLoads(t *testing.T) {
 	require.Equal(t, agree+held, answers(ReaderBlockParent, KindAgree, lane.ViaRow), "each held parent answered once")
 }
 
-// A load for block validation publishes the index's size, though the tip has not moved.
+// A load for block validation publishes the index's size, though the tip has not moved. Under a
+// budget of zero the follower's index spills the side block's row.
 func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
@@ -2172,10 +2173,11 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	b1 := c.add(nil)
 
 	r := newReader(ulogger.TestLogger{}, store, 100)
+	r.over = lane.NewOverflow(0, r.readSpilled, time.Second)
 	follow(t, r)
 
 	c.add(b1)
-	fork := c.add(b1, takes(t, 3, 4)) // a side block; the best tip stays the first block at its height
+	fork := c.add(b1, takes(t, 3, 4, 9)) // a side block; the best tip stays the first block at its height
 
 	_, ok := prepareView(r, context.Background(), fork.hash)
 	require.True(t, ok)
@@ -2184,6 +2186,8 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Equal(t, float64(st.Blocks), testutil.ToFloat64(prometheusLaneReaderIndexBlocks))
 	require.Equal(t, float64(st.Rows), testutil.ToFloat64(prometheusLaneReaderIndexRows))
 	require.Equal(t, float64(st.Bytes), testutil.ToFloat64(prometheusLaneReaderIndexBytes))
+	require.Equal(t, 1, st.Spilled)
+	require.Equal(t, float64(1), testutil.ToFloat64(prometheusLaneReaderSpilledRows))
 }
 
 // The parent check's shadow gives up on its own deadline while another load holds the token, and

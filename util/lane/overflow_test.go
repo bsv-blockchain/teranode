@@ -84,24 +84,48 @@ func holed(t *testing.T, laneNum uint8, first, last uint64) []MapRow {
 	return rows
 }
 
+// fresh is holed's pattern for first to last less the positions took holds, which it then adds: a
+// position is taken once on a chain.
+func fresh(t *testing.T, took *roaring64.Bitmap, laneNum uint8, first, last uint64) []MapRow {
+	bm := roaring64.New()
+
+	for p := first; p <= last; p++ {
+		if (p < first+10 || (p-first)%5 != 0 || p == last) && !took.Contains(p) {
+			bm.Add(p)
+		}
+	}
+
+	took.Or(bm)
+
+	rows, err := BuildMapRows(laneNum, bm)
+	require.NoError(t, err)
+
+	return rows
+}
+
 // overflowChain builds one chain on c: overlapping holed rows on lanes 3 and 4, a range row, and a
 // fork block at height 3 that took the holes of block 2's lane 3 row.
 func overflowChain(t *testing.T, add func(id, parent, height uint32, rows ...[]MapRow)) {
-	add(1, 0, 1, holed(t, 3, 1, 500), holed(t, 4, 1, 300))
-	add(2, 1, 2, holed(t, 3, 400, 900), rangeRows(t, 5, 1, 50))
-	add(3, 2, 3, holed(t, 3, 850, 1200), holed(t, 4, 250, 700))
+	took3, took4 := roaring64.New(), roaring64.New()
+
+	add(1, 0, 1, fresh(t, took3, 3, 1, 500), fresh(t, took4, 4, 1, 300))
+	add(2, 1, 2, fresh(t, took3, 3, 400, 900), rangeRows(t, 5, 1, 50))
 
 	forkTook := roaring64.New()
 	for p := uint64(410); p < 900; p += 5 {
 		forkTook.Add(p)
 	}
 
+	forkTook.AndNot(took3)
+
+	add(3, 2, 3, fresh(t, took3, 3, 850, 1200), fresh(t, took4, 4, 250, 700))
+
 	forkRows, err := BuildMapRows(3, forkTook)
 	require.NoError(t, err)
 	add(103, 2, 3, forkRows)
 
 	for h := uint32(4); h <= 6; h++ {
-		add(h, h-1, h, holed(t, 3, uint64(h)*300, uint64(h)*300+400))
+		add(h, h-1, h, fresh(t, took3, 3, uint64(h)*300, uint64(h)*300+400))
 	}
 }
 
@@ -216,7 +240,8 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 }
 
 // TestOverflowKeepsTheNewestRows checks that the index spills its oldest rows first, so the newest
-// block's rows stay in memory and answer without a read.
+// block's rows stay in memory and answer without a read; that rows filled late spill too; and that a
+// published snapshot keeps the rows it held.
 func TestOverflowKeepsTheNewestRows(t *testing.T) {
 	newest := holed(t, 3, 2_001, 3_000)
 
@@ -228,6 +253,10 @@ func TestOverflowKeepsTheNewestRows(t *testing.T) {
 	c := newSpillChain(t, 100, oneBlock)
 	c.add(1, 0, 1, holed(t, 3, 1, 1_000))
 	c.add(2, 1, 2, holed(t, 3, 1_001, 2_000))
+	c.tip(2)
+
+	held := c.idx.Snapshot()
+
 	c.add(3, 2, 3, newest)
 	c.tip(3)
 
@@ -240,6 +269,75 @@ func TestOverflowKeepsTheNewestRows(t *testing.T) {
 
 	require.False(t, c.main().Lookup(Pack(3, 16)).Mined)
 	require.Equal(t, 1, c.store.readsOf(1), "the oldest block's row was spilled")
+
+	_, _, _, judged := held.Main().TakenBefore(2)
+	require.True(t, judged)
+	require.Zero(t, c.store.readsOf(2), "the snapshot published before block 2 spilled still holds its row")
+
+	c.add(4, 3, 4)
+	got, err := c.idx.FillRows(4, holed(t, 3, 3_001, 4_000))
+	require.NoError(t, err)
+	require.True(t, got)
+	c.idx.Publish()
+	require.Equal(t, 3, c.idx.Snapshot().Stats().Spilled, "rows filled late push block 3's out")
+}
+
+// TestOverflowJoinerWaitsItsOwnTime checks that a lookup joining another's slow read gives up at its
+// own wait, while the read carries on for its first caller.
+func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
+	rows := holed(t, 3, 1, 100)
+	release := make(chan struct{})
+
+	o := NewOverflow(0, func(context.Context, uint32) ([]MapRow, error) {
+		<-release
+
+		return rows, nil
+	}, time.Minute)
+
+	full, err := loadRow(1, rows[0])
+	require.NoError(t, err)
+
+	r := full.spilledCopy()
+
+	first := make(chan error, 1)
+
+	go func() {
+		_, err := o.row(r, time.Minute)
+		first <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+
+		return len(o.inflight) == 1
+	}, 5*time.Second, time.Millisecond)
+
+	_, err = o.row(r, 20*time.Millisecond)
+	require.Error(t, err)
+
+	close(release)
+	require.NoError(t, <-first)
+	require.Equal(t, uint64(1), o.Stats().Loads)
+}
+
+// TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new
+// failure, dropping the one whose retry comes first.
+func TestOverflowRemembersFailuresPastItsBound(t *testing.T) {
+	o := NewOverflow(0, nil, time.Second)
+
+	now := time.Now()
+	o.now = func() time.Time { return now }
+
+	for i := range uint32(overflowMaxFailed) {
+		o.rememberFailed(rowKey{blockID: i})
+		now = now.Add(time.Millisecond)
+	}
+
+	o.rememberFailed(rowKey{blockID: overflowMaxFailed})
+	require.Equal(t, overflowMaxFailed, len(o.failed))
+	require.Contains(t, o.failed, rowKey{blockID: overflowMaxFailed})
+	require.NotContains(t, o.failed, rowKey{blockID: 0}, "the retry due first goes")
 }
 
 // TestOverflowFailedReadCannotJudge checks that a spilled row that cannot be read back gives "cannot
@@ -259,6 +357,7 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	v := c.main()
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1, Height: 1}, v.Lookup(Pack(3, 5)), "below the first hole")
 	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 16)), "block 2's entry answers whatever block 1's unread row holds")
+	require.Zero(t, c.store.readsOf(1), "a held answer needs no spilled row read")
 	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 21)), "both rows may take 21")
 
 	reads := c.store.readsOf(1)
