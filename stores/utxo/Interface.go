@@ -182,6 +182,29 @@ type Spend struct {
 	// TxID is the transaction ID that created this UTXO
 	TxID *chainhash.Hash `json:"txId"`
 
+	// ParentLanePosition is the lane position (util/lane) of TxID's own record as the spend found
+	// it, 0 when the spend reported none: lane positions off, a route or server that does not
+	// report it, a record without a position, or an output on an Aerospike page record that holds
+	// none (see fields.LanePosition). A store fills it only at utxostore_laneMigration
+	// shadow, for a spend that carried the spender's lane position, or on any spend of a route that
+	// reads it at shadow.
+	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
+
+	// SlotLanePosition is the spender position the parent output's slot holds; see SlotLaneHeld.
+	SlotLanePosition uint64 `json:"-"`
+
+	// ParentHasNoLanePosition is true when the spend asked for TxID's lane position and its record
+	// answered that it holds none, as against a route, server or page that could not say. Only
+	// Aerospike sets it.
+	ParentHasNoLanePosition bool `json:"-"`
+
+	// SlotLaneHeld is true when a spend that carried the spender's lane position found the output
+	// already spent by the same spender, wrote nothing, and its store reported what the slot holds:
+	// SlotLanePosition, 0 for none. A fresh spend writes the position it carried, so it reports
+	// nothing. Only Aerospike sets it. SequentialSpendAndCreate reads it so two validators of one
+	// transaction converge on one position (AdoptedLanePosition).
+	SlotLaneHeld bool `json:"-"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -207,8 +230,13 @@ func (s *Spend) Clone() *Spend {
 	}
 
 	clone := &Spend{
-		Vout: s.Vout,
-		Err:  s.Err,
+		Vout:               s.Vout,
+		Err:                s.Err,
+		ParentLanePosition: s.ParentLanePosition,
+
+		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
+		SlotLanePosition:        s.SlotLanePosition,
+		SlotLaneHeld:            s.SlotLaneHeld,
 	}
 
 	if s.TxID != nil {
@@ -304,15 +332,21 @@ type CreateOptions struct {
 	SubtreeIdxs        []int            // SpendAndCreateMulti only: one subtree index per transaction of the list
 	IsCoinbase         *bool
 	BelowCheckpoint    bool // SpendAndCreateMulti only: the list is from a block the caller already knows is valid
+	CheckpointProven   bool // per transaction: block validation's checkpoint quick path created it; see WithCheckpointProven
 	Frozen             bool
 	Conflicting        bool
 	Locked             bool
 	SkipExtendedInputs bool
 
 	// SpendAndCreate-specific options.
-	CreateOnly  bool        // skip the spend phase
-	SpendOnly   bool        // skip the create phase
-	IgnoreFlags IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	CreateOnly bool // skip the spend phase
+	SpendOnly  bool // skip the create phase
+	// ProposedLanePosition marks LanePosition as a proposal the caller took, as a below-checkpoint
+	// list takes its positions in bulk: like a position the store takes itself, it gives way to
+	// the first input's slot position when another validator of the same transaction spent first
+	// (AdoptedLanePosition). Without it a named position is pinned.
+	ProposedLanePosition bool
+	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.
@@ -334,6 +368,14 @@ type CreateOptions struct {
 	// count, and leaves a list too long for the record off. The SQL column is installed and not
 	// written in this build. A store never reads a parent to fill it.
 	ParentLanePositions []uint64
+
+	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a
+	// lane position other than the one the create carries, which the create records on the record
+	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
+	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// Aerospike writes it; a list ignores it.
+	SlotMovesOwed *[]uint32
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -380,6 +422,20 @@ func WithBelowCheckpoint() CreateOption {
 	}
 }
 
+// WithCheckpointProven tells the store that block validation's quick path supplied the mined-block
+// information. Quick validation runs only for a block whose header run reaches a pinned checkpoint
+// hash, so the block is on the chain the hardcoded checkpoints pin. Unlike WithBelowCheckpoint it is
+// kept per transaction, on SpendAndCreate and on every transaction of a SpendAndCreateMulti list.
+// Only at or below the highest hardcoded checkpoint, and never while a catch-up checkpoint is
+// configured, the aerospike store then skips an inline transaction's body
+// (utxostore_skipTxBodyBelowCheckpoint) and trims a large transaction's external file to its
+// spendable outputs (utxostore_trimExternalBelowCheckpoint).
+func WithCheckpointProven() CreateOption {
+	return func(o *CreateOptions) {
+		o.CheckpointProven = true
+	}
+}
+
 // ItemOptions returns the options transaction i of a SpendAndCreateMulti list is written with: a
 // copy carrying its own subtree index on the mined-block info, with the list-only fields, which
 // describe the whole list, cleared.
@@ -389,6 +445,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
 		copy(c.MinedBlockInfos, o.MinedBlockInfos)
@@ -464,12 +521,29 @@ func WithLanePosition(position uint64) CreateOption {
 	}
 }
 
+// WithProposedLanePosition names position as WithLanePosition does, as a proposal the caller took
+// for the record: see CreateOptions.ProposedLanePosition.
+func WithProposedLanePosition(position uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.LanePosition = position
+		o.ProposedLanePosition = true
+	}
+}
+
 // WithParentLanePositions names the lane positions of the record's distinct parents, in
 // TxInpoints parent order; see CreateOptions.ParentLanePositions. A list ignores it, because it
 // describes one record.
 func WithParentLanePositions(positions []uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.ParentLanePositions = positions
+	}
+}
+
+// WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
+// CreateOptions.SlotMovesOwed.
+func WithSlotMovesOwed(inputs []uint32) CreateOption {
+	return func(o *CreateOptions) {
+		o.SlotMovesOwed = &inputs
 	}
 }
 
@@ -604,13 +678,12 @@ type ParentOutput struct {
 	// Height is the creation height, valid only when Status is ParentOutputMined.
 	Height uint32
 	// LanePosition is the parent transaction's own lane position (util/lane), read in the same
-	// call. Zero means the store did not read it or holds none: a store reads it only with lane
-	// positions on (utxostore_laneMigration shadow), and a parent created before that has none.
+	// call. Zero means the store did not read it or holds none, as for a parent created before
+	// lane positions were on.
 	LanePosition uint64
 	// IsCoinbase is whether the parent is a coinbase, read in the same call, for the lanes shadow
-	// only. Like LanePosition it is filled only with lane positions on, by the stores that give
-	// positions (utxoset, Aerospike), and is false otherwise, so it must not decide anything such
-	// as coinbase maturity.
+	// only. The stores that give positions fill it: utxoset and Aerospike with lane positions on,
+	// SQL always. It is false otherwise, so it must not decide anything such as coinbase maturity.
 	IsCoinbase bool
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
@@ -629,6 +702,11 @@ type MinedBlockInfo struct {
 	SubtreeIdx     int
 	OnLongestChain bool
 	UnsetMined     bool // if true, the mined info will be removed from the tx
+	// LanePositions, set only at utxostore_laneMigration shadow and never with UnsetMined, asks the
+	// store to report each record's own lane position from the mined write's reply into it, for
+	// block validation's lanes membership check. Nil asks nothing: the write and its reply are as
+	// before. The SQL store ignores it.
+	LanePositions *MinedLanePositions
 }
 
 // Store defines the interface for UTXO management operations.

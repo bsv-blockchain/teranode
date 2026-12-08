@@ -30,6 +30,7 @@ local BIN_LAST_SPENT_STATE = "lastSpentState"  -- Tracks last signaled state: "A
 local BIN_DELETED_CHILDREN = "deletedChildren"  -- Tracks which child transactions have already been deleted
 local BIN_SPEND_HEIGHTS = "spendHeights"  -- 4 little-endian bytes per output: the block height of its spend
 local BIN_SPEND_LANE_POS = "spendLanePos"  -- 8 little-endian bytes per output: the lane position of its spender
+local BIN_LANE_POS = "lanePos"  -- the transaction's own lane position, an integer; on the master, and on a page record its create finished
 
 -- Status constants
 local STATUS_OK = "OK"
@@ -96,6 +97,8 @@ local FIELD_CONFLICTING = "conflicting"
 local FIELD_SPENDING_DATA = "spendingData"
 local FIELD_IDEMPOTENT = "idempotent"      -- spend: indexes whose utxo already recorded exactly this spend (nothing written)
 local FIELD_IDEMPOTENT_HEIGHTS = "idempotentHeights" -- spend: index -> block height recorded with that spend; absent for an entry written without one
+local FIELD_LANE_POS = "lanePos"            -- spend and setMined: the record's own lane position; see reportLanePos and setMined
+local FIELD_IDEMPOTENT_LANE_POS = "idempotentLanePos" -- spend: index -> the spender position the slot holds, for a repeat that carried one; see getSlotLanePos
 
 -- Assigns the record's deleteAtHeight and bumps the master's version. Every writer of the bin
 -- goes through here so the version orders the writes; a nil height clears the bin. A pagination
@@ -342,6 +345,24 @@ local function setSlotLanePos(lanes, offset, position)
     return lanes
 end
 
+-- The spender position the slot holds for the output at offset (0-based), 0 when it holds none.
+-- A spend repeated by the same spender writes nothing, so its reply names what the slot holds
+-- (FIELD_IDEMPOTENT_LANE_POS): when two validators spent one transaction's inputs with different
+-- proposed positions, teranode adopts the first input's and rewrites the others.
+local function getSlotLanePos(lanes, offset)
+    if lanes == nil then
+        return 0
+    end
+
+    local base = offset * SLOT_LANE_POS_SIZE
+
+    if bytes_size(lanes) < base + SLOT_LANE_POS_SIZE then
+        return 0
+    end
+
+    return bytes_get_int64_le(lanes, base + 1)
+end
+
 -- Zeroes the position recorded for the output at offset (0-based). Returns the bin to write back,
 -- or nil when the bin does not cover the output, so there is nothing to clear.
 local function clearSlotLanePos(lanes, offset)
@@ -434,6 +455,30 @@ end
 -- |___/ .__/ \___|_| |_|\__,_|
 --     |_|
 --
+-- Lane positions in the reply (util/lane in teranode). A spend reply carries the spent record's own
+-- lane position, the lanePos bin, so the spender can store a copy of it without reading the record,
+-- or 0 when the record has no such bin, so the spender learns the record holds none. It is sent only
+-- when a spend item of the call carries a non-zero lanePos, which teranode sends only with
+-- utxostore_laneMigration at shadow, so with lane positions off the reply is exactly as before. It
+-- goes on every reply after the record was found, errors included. A page record can hold no
+-- lanePos while its master holds one, so a 0 from a page says nothing about the transaction.
+local function reportLanePos(response, rec, spends)
+    local lanePos = rec[BIN_LANE_POS]
+    if lanePos == nil then
+        lanePos = 0
+    end
+
+    for i = 1, #spends do
+        local spenderPos = spends[i]['lanePos']
+        if spenderPos ~= nil and spenderPos ~= 0 then
+            response[FIELD_LANE_POS] = lanePos
+            return response
+        end
+    end
+
+    return response
+end
+
 function spend(rec, offset, utxoHash, spendingData, ignoreConflicting, ignoreLocked, currentBlockHeight, blockHeightRetention)
     -- Create a single spend item for spendMulti
     local spend = map()
@@ -479,7 +524,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_CREATING
         response[FIELD_MESSAGE] = MSG_CREATING
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     if not ignoreConflicting then
@@ -488,7 +533,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
             response[FIELD_ERROR_CODE] = ERROR_CODE_CONFLICTING
             response[FIELD_MESSAGE] = MSG_CONFLICTING
 
-            return response
+            return reportLanePos(response, rec, spends)
         end
     end
 
@@ -498,7 +543,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
             response[FIELD_ERROR_CODE] = ERROR_CODE_LOCKED
             response[FIELD_MESSAGE] = MSG_LOCKED
 
-            return response
+            return reportLanePos(response, rec, spends)
         end
     end
 
@@ -508,7 +553,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_COINBASE_IMMATURE
         response[FIELD_MESSAGE] = MSG_COINBASE_IMMATURE .. ", spendable in block " .. coinbaseSpendingHeight .. " or greater. Current block height is " .. currentBlockHeight
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     local utxos = rec[BIN_UTXOS]
@@ -517,7 +562,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         response[FIELD_ERROR_CODE] = ERROR_CODE_UTXOS_NOT_FOUND
         response[FIELD_MESSAGE] = ERR_UTXOS_NOT_FOUND
 
-        return response
+        return reportLanePos(response, rec, spends)
     end
 
     local blockIDs = rec[BIN_BLOCK_IDS]
@@ -530,6 +575,9 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
     -- idx -> the block height recorded with the matched spend; absent for an output that has none.
     -- The caller applies the age rule (utxo.IsHistoricalSpend) to it.
     local idempotentHeights = map()
+    -- idx -> the spender position the slot holds, for an idempotent match whose item carried one.
+    -- Only a repeat is reported: a fresh spend wrote the position its item carried.
+    local idempotentLanes = nil
     local spendHeights = rec[BIN_SPEND_HEIGHTS]
     local spendHeightsChanged = false
     local deletedChildren = rec[BIN_DELETED_CHILDREN]
@@ -599,6 +647,21 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
                 local existingSpendHeight = getSpendHeight(spendHeights, offset)
                 if existingSpendHeight ~= nil then
                     idempotentHeights[idx] = existingSpendHeight
+                end
+
+                local repeatLanePos = spend['lanePos']
+                if repeatLanePos ~= nil and repeatLanePos ~= 0 then
+                    if idempotentLanes == nil then
+                        idempotentLanes = map()
+                    end
+
+                    -- This call may already have written the bin for an earlier item.
+                    local current = slotLanes
+                    if not slotLanesChanged then
+                        current = rec[BIN_SPEND_LANE_POS]
+                    end
+
+                    idempotentLanes[idx] = getSlotLanePos(current, offset)
                 end
 
                 goto continue
@@ -677,6 +740,10 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         if map.size(idempotentHeights) > 0 then
             response[FIELD_IDEMPOTENT_HEIGHTS] = idempotentHeights
         end
+
+        if idempotentLanes ~= nil then
+            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes
+        end
     end
 
     if blockIDs then
@@ -699,7 +766,7 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         end
     end
 
-    return response
+    return reportLanePos(response, rec, spends)
 end
 
 -- Reports a paginated master's page state and deleteAtHeight version so the caller can bring
@@ -826,8 +893,16 @@ function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight
     return response
 end
 
---
-function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blockHeightRetention, onLongestChain, unsetMined)
+-- Lane positions in the setMined reply (util/lane in teranode). laneReply is a bit mask teranode
+-- sends only with utxostore_laneMigration at shadow, and never with unsetMined; without it the
+-- reply is exactly as before. Bit 0 (1) asks for the record's own lane position: lanePos, the
+-- lanePos bin, or 0 when the record has none, so block validation can check the block's rows hold
+-- exactly its members' positions. Bit 1 (2) is reserved for the record's copy of its parents'
+-- positions and is not answered yet. A server that predates laneReply ignores it and sends no
+-- lanePos, which teranode counts as a route that cannot say.
+local LANE_REPLY_OWN = 1
+
+function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blockHeightRetention, onLongestChain, unsetMined, laneReply)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -989,6 +1064,14 @@ function setMined(rec, blockID, blockHeight, subtreeIdx, currentBlockHeight, blo
         -- left one) on a later mine, a repeat of the same block included.
         if rec[BIN_EXTERNAL] then
             reportPageState(response, rec)
+        end
+
+        if laneReply ~= nil and laneReply % 2 == LANE_REPLY_OWN then
+            local lanePos = rec[BIN_LANE_POS]
+            if lanePos == nil then
+                lanePos = 0
+            end
+            response[FIELD_LANE_POS] = lanePos
         end
     end
 

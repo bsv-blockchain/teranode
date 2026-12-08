@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -402,11 +403,14 @@ func TestLaneCoverageCountsCarriedPositions(t *testing.T) {
 	require.Equal(t, recordsBefore["own/yes"]+1, recordsAfter["own/yes"])
 	require.Equal(t, recordsBefore["parents/yes"]+1, recordsAfter["parents/yes"])
 
-	// A child whose parent read gave no position is counted without parents.
+	// A child whose caller names no copy takes it from its spends' answers, and counts as carrying it.
 	other := childOf(t, child, 0)
 	_, _, err = s.SpendAndCreate(ctx, other, 102, utxo.WithLanePosition(lane.Pack(7, 3)))
 	require.NoError(t, err)
-	require.Equal(t, recordsAfter["parents/no"]+1, readLaneRecordCoverage(t)["parents/no"])
+
+	recordsLast := readLaneRecordCoverage(t)
+	require.Equal(t, recordsAfter["parents/yes"]+1, recordsLast["parents/yes"])
+	require.Equal(t, recordsAfter["parents/no"], recordsLast["parents/no"])
 }
 
 // A list that creates and spends an output inside itself writes that spend straight to the journal,
@@ -667,4 +671,194 @@ func TestPreservedCopyFromACoinRowCarriesItsPosition(t *testing.T) {
 	require.True(t, ok, "the coin row gives a preserved copy")
 	require.False(t, null)
 	require.Equal(t, lane.ToSigned(want), v)
+}
+
+// expectedParentLanes is the copy a child should hold: each distinct parent's own lane position, in
+// the child's inpoint order, read from the parents' records.
+func expectedParentLanes(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) []byte {
+	t.Helper()
+
+	inputLanes := make([]uint64, len(tx.Inputs))
+
+	for vin, in := range tx.Inputs {
+		md, err := s.Get(ctx, in.PreviousTxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.True(t, lane.Valid(md.LanePosition), "parent of input %d has a position", vin)
+
+		inputLanes[vin] = md.LanePosition
+	}
+
+	return lane.AppendPositions(nil, utxo.ParentLanePositions(tx, inputLanes))
+}
+
+// A child written with no copy from its caller takes one from its own spends, which answer each
+// parent's position: on the batched path, on the single path, and on the netted list's families,
+// where a parent in the same list answers the position the list took for it.
+func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+	require.NotNil(t, s.spendAndCreateBatcher, "the test store batches, as production does")
+
+	positions := make([]uint64, 200)
+	for i := range positions {
+		positions[i] = lane.Pack(12, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	s.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	t.Cleanup(func() { s.SetLanePositionSource(nil) })
+
+	t.Run("batched", func(t *testing.T) {
+		parent := mkTx(t, 2, 5_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 1)
+		_, _, err = s.SpendAndCreate(ctx, child, 101)
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, expectedParentLanes(t, s, ctx, child), got)
+	})
+
+	t.Run("single", func(t *testing.T) {
+		parent := mkTx(t, 1, 6_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 0)
+		md, err := s.Get(ctx, parent.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+
+		options := &utxo.CreateOptions{LanePosition: lane.Pack(12, 199)}
+		_, _, err = s.spendAndCreateOne(ctx, child, 101, options, utxo.WithLanePosition(options.LanePosition))
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, lane.AppendPositions(nil, []uint64{md.LanePosition}), got)
+	})
+
+	t.Run("a spend repeated by the same transaction answers from the journal", func(t *testing.T) {
+		parent := mkTx(t, 1, 7_500)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		child := childOf(t, parent, 0)
+		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly())
+		require.NoError(t, err)
+
+		_, spends, err := s.SpendAndCreate(ctx, child, 101)
+		require.NoError(t, err)
+
+		want := expectedParentLanes(t, s, ctx, child)
+		require.Equal(t, want, lane.AppendPositions(nil, utxo.SpendLanePositions(child, spends)), "the replay answers the parent's position")
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("a copy the caller names wins", func(t *testing.T) {
+		parent := mkTx(t, 1, 7_000)
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		named := lane.Pack(3, 3)
+		child := childOf(t, parent, 0)
+		_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithParentLanePositions([]uint64{named}))
+		require.NoError(t, err)
+
+		got, ok := parentLanes(t, s, ctx, "tx_ident", child)
+		require.True(t, ok)
+		require.Equal(t, lane.AppendPositions(nil, []uint64{named}), got)
+	})
+
+	t.Run("families", func(t *testing.T) {
+		w := tests.BuildMultiWorkload(t, 0xe7, 3, 3)
+		w.StoreRoots(t, s, 920)
+
+		results, err := s.SpendAndCreateMulti(ctx, w.Txs, 921, utxo.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, tx := range w.Txs {
+			require.NoError(t, results[i].Err)
+
+			got, ok := parentLanes(t, s, ctx, "tx_ident", tx)
+			require.True(t, ok)
+			require.Equal(t, expectedParentLanes(t, s, ctx, tx), got, "transaction %d", i)
+		}
+	})
+}
+
+// Two validators of one transaction cannot leave it two positions on utxoset: a transaction's spends
+// and its create commit in one database transaction, and the pruner judges a spender by its own
+// record's position, not by a copy beside the spent output. So whichever validator commits first
+// gives the transaction its position, the other changes nothing, and the store needs no slot rewrite.
+func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+
+	_, isRewriter := any(s).(utxo.SlotLaneRewriter)
+	require.False(t, isRewriter, "utxoset keeps no spender position beside a spent output")
+
+	pod3, pod9 := lane.Pack(7, 41_000), lane.Pack(13, 600)
+
+	for round := range 20 {
+		parent := mkTx(t, 2, uint64(5_000+round))                                                                                  //nolint:gosec // a small round
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(2, uint64(round)))) //nolint:gosec // a small round
+		require.NoError(t, err)
+
+		child := bt.NewTx()
+		for vout := uint32(0); vout < 2; vout++ {
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          vout,
+				LockingScript: parent.Outputs[vout].LockingScript,
+				Satoshis:      parent.Outputs[vout].Satoshis,
+			}))
+		}
+
+		child.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: parent.Outputs[0].LockingScript})
+
+		errs := make([]error, 2)
+		positions := []uint64{pod3, pod9}
+
+		var wg sync.WaitGroup
+
+		for pod := range positions {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				_, _, errs[pod] = s.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(positions[pod]))
+			}()
+		}
+
+		wg.Wait()
+
+		winners := 0
+
+		var winner uint64
+
+		for pod, err := range errs {
+			if err == nil {
+				winners++
+				winner = positions[pod]
+			}
+		}
+
+		require.Equal(t, 1, winners, "round %d: one validator creates the transaction: %v", round, errs)
+
+		v, ok := coinLane(t, s, ctx, child, 0)
+		requireLaneValue(t, winner, v, ok, "the transaction holds the winner's position")
+
+		for vout := uint32(0); vout < 2; vout++ {
+			v, ok = journalLane(t, s, ctx, parent, vout)
+			requireLaneValue(t, lane.Pack(2, uint64(round)), v, ok, "a spent output keeps its parent's position, never a spender's") //nolint:gosec // a small round
+		}
+	}
 }

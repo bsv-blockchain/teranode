@@ -49,6 +49,9 @@ func NewSettings(alternativeContext ...string) *Settings {
 
 	blacklistMap := getMultiStringMap("subtreevalidation_blacklisted_baseurls", "|", []string{}, alternativeContext...)
 
+	warnRemovedKey("blockvalidation_legacy_unified_below_checkpoint",
+		"blockvalidation_quick_validate_below_checkpoint now decides whether legacy blocks below the checkpoint are quick-validated; it defaults to true, and setting it to false keeps full validation of those blocks, apart from finishing an interrupted quick validation, on every UTXO store except one that nets below the checkpoint (utxoset)", alternativeContext...)
+
 	return &Settings{
 		Commit:              gocore.GetCommit(),
 		Version:             gocore.GetVersion(),
@@ -329,6 +332,9 @@ func NewSettings(alternativeContext ...string) *Settings {
 		},
 		BlockAssembly: BlockAssemblySettings{
 			LivenessStallTimeout:                 getDuration("blockassembly_livenessStallTimeout", 0, alternativeContext...),
+			ReorgStoreDeadline:                   getDuration("blockassembly_reorgStoreDeadline", 0, alternativeContext...),
+			StoreQueueMaxMB:                      getInt("blockassembly_storeQueueMaxMB", 4096, alternativeContext...),
+			StoredPrefixTemplate:                 getBool("blockassembly_storedPrefixTemplate", false, alternativeContext...),
 			ReconcileInterval:                    getDuration("blockassembly_reconcileInterval", 30*time.Second, alternativeContext...),
 			Disabled:                             getBool("blockassembly_disabled", false, alternativeContext...),
 			GenerateTipWaitTimeout:               getDuration("blockassembly_generateTipWaitTimeout", DefaultGenerateTipWaitTimeout, alternativeContext...),
@@ -472,9 +478,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			QuickValidateNetRange:                 getInt("blockvalidation_quick_validate_net_range", 65536, alternativeContext...),
 			SkipUnspendableTxStorageDuringCatchup: getBool("blockvalidation_skipUnspendableTxStorageDuringCatchup", false, alternativeContext...),
 			QuickValidateCreateConcurrency:        getInt("blockvalidation_quick_validate_create_concurrency", 0, alternativeContext...),
-			CatchupAllowQuickValidation:           getBool("blockvalidation_catchup_allow_quick_validation", true, alternativeContext...),
+			QuickValidateBelowCheckpoint:          getBoolRenamed("blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation", true, alternativeContext...),
 			OutpointOnlyBelowCheckpoint:           getBool("blockvalidation_outpoint_only_below_checkpoint", false, alternativeContext...),
-			LegacyUnifiedBelowCheckpoint:          getBool("blockvalidation_legacy_unified_below_checkpoint", false, alternativeContext...),
 			// Catchup circuit breaker configuration
 			CircuitBreakerFailureThreshold: getInt("blockvalidation_circuit_breaker_failure_threshold", 5, alternativeContext...),
 			CircuitBreakerSuccessThreshold: getInt("blockvalidation_circuit_breaker_success_threshold", 2, alternativeContext...),
@@ -550,8 +555,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SpendBatcherDurationMillis:              getInt("utxostore_spendBatcherDurationMillis", 100, alternativeContext...),
 			SpendBatcherSize:                        getInt("utxostore_spendBatcherSize", 100, alternativeContext...),
 			SpendBatcherConcurrency:                 getInt("utxostore_spendBatcherConcurrency", 32, alternativeContext...),
-			SpendWaitTimeout:                        getDuration("utxostore_spendWaitTimeout", 30*time.Second, alternativeContext...),
-			SpendRollbackTimeout:                    getDuration("utxostore_spendRollbackTimeout", 120*time.Second, alternativeContext...),
+			SpendWaitTimeout:                        getDuration("utxostore_spendWaitTimeout", DefaultSpendWaitTimeout, alternativeContext...),
+			SpendRollbackTimeout:                    getDuration("utxostore_spendRollbackTimeout", DefaultSpendRollbackTimeout, alternativeContext...),
 			SpendCircuitBreakerFailureCount:         getInt("utxostore_spendCircuitBreakerFailureCount", 10, alternativeContext...),
 			SpendCircuitBreakerCooldown:             getDuration("utxostore_spendCircuitBreakerCooldown", 30*time.Second, alternativeContext...),
 			SpendCircuitBreakerHalfOpenMax:          getInt("utxostore_spendCircuitBreakerHalfOpenMax", 4, alternativeContext...),
@@ -581,6 +586,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			DBTimeout:                               getDuration("utxostore_dbTimeoutDuration", 5*time.Second, alternativeContext...),
 			UseExternalTxCache:                      getBool("utxostore_useExternalTxCache", true, alternativeContext...),
 			ExternalTxCacheMaxItems:                 getInt("utxostore_externalTxCacheMaxItems", 1024, alternativeContext...),
+			ExternalOutputsCacheMaxBytes:            getInt64("utxostore_externalOutputsCacheMaxBytes", 256<<20, alternativeContext...),
 			ExternalizeAllTransactions:              getBool("utxostore_externalizeAllTransactions", false, alternativeContext...),
 			ExternalStoreConcurrency:                getInt("utxostore_externalStoreConcurrency", 16, alternativeContext...),
 			PostgresPool:                            getPostgresPoolSettings("utxostore", alternativeContext...),
@@ -591,6 +597,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			BatchSQLOperations:                      getBool("utxostore_batch_sql_operations", true, alternativeContext...),
 			DisableDAHCleaner:                       getBool("utxostore_disableDAHCleaner", false, alternativeContext...),
 			SkipTxBodyBelowCheckpoint:               getBool("utxostore_skipTxBodyBelowCheckpoint", false, alternativeContext...),
+			TrimExternalBelowCheckpoint:             getBool("utxostore_trimExternalBelowCheckpoint", false, alternativeContext...),
 			NettedBelowWorkers:                      getInt("utxostore_nettedBelowWorkers", 16, alternativeContext...),
 			RetainWindowsIndefinitely:               getBool("utxostore_retainWindowsIndefinitely", false, alternativeContext...),
 			SpendJournalRetentionBlocks:             getUint32("utxostore_spendJournalRetentionBlocks", 288, alternativeContext...),
@@ -638,6 +645,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SeenHashMaxSize:        getInt("p2p_seen_hash_max_size", 10000, alternativeContext...),
 			SeenHashTTL:            getDuration("p2p_seen_hash_ttl", 2*time.Minute, alternativeContext...),
 			SeenHashMaxPublishers:  getInt("p2p_seen_hash_max_publishers", 3, alternativeContext...),
+			RejectedTxPublishRate:  getInt("p2p_rejected_tx_publish_rate", 10, alternativeContext...),
+			RejectedTxPublishBurst: getInt("p2p_rejected_tx_publish_burst", 100, alternativeContext...),
 			// Centralized peer registry (services/blockchain) TTL+LRU cleanup
 			// configuration. Defaults match the struct tag defaults, so wiring
 			// these keys does not change behaviour for a deployment that never
@@ -856,6 +865,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			BlockDownloadWindow:       getInt("legacy_blockDownloadWindow", 1024, alternativeContext...),
 
 			StreamDedupMaxInMemoryEntries: getInt("legacy_streamDedupMaxInMemoryEntries", 1<<20, alternativeContext...),
+			ParkBackstopBytes:             getInt64("legacy_parkBackstopBytes", 100<<30, alternativeContext...),
 
 			ParkStoreTimeout:         getDuration("legacy_parkStoreTimeout", 10*time.Second, alternativeContext...),
 			PeerRegistryEnabled:      getBool("legacy_peerRegistryEnabled", true, alternativeContext...),

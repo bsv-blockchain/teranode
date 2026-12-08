@@ -2,32 +2,50 @@ package pruner
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
-// The pruner's lane rule on Aerospike, at utxostore_laneMigration shadow (lanes Phase 1, task P4).
+// The pruner's lane rule on Aerospike, at every utxostore_laneMigration step that stamps lane
+// positions: shadow, and rows and lanes, which this build refuses at start (lanes Phase 1, task P4).
 //
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
-// defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged there, on the
-// same records, after today's decisions and before the delete batch, so a paged parent's pages can
-// still be read. Nothing acts on the lane rule's answer; it is counted beside today's decision.
+// defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
+// records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
+// delete batch waits on the judging. A batch that may delete a page (markDeleted) waits only for
+// readPages: its scan of the chunk for paged parents, their page keys, and the page read within
+// lanePageReadTimeout. Any other batch does not wait; run reads the pages after it. Nothing acts on the lane rule's
+// answer; it is counted beside today's decision. The one write it makes is the slot check's repair of
+// a slot move its spender's record lists as owed (checkUnminedSlots), which deletes nothing.
 //
 // One verdict per transaction. A master record is judged with every page's slots: its own lanePos
-// bin is the parent's position, and each spent output's spendLanePos entry, on the master or the page
-// holding the output, is its spender's. The pages a master names are read in one batch per chunk,
-// only for the lane rule (teranode_lane_pruner_extra_reads_total kind page). A page record returned
-// with its master is not judged again. A page today deletes whose master the chunk does not hold is
+// bin is the parent's position, and each spendLanePos entry, on the master or the page holding the
+// output, is its spender's (appendSlotPositions). The rule does not read the utxos bin: a record's
+// spentUtxos count says how many spenders its slots must name, so a shortfall is a spender with no
+// position. The pages a master names are read in one batch per chunk, only for the lane rule
+// (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
+// judged again.
+//
+// So a long pass stops spending CPU on judging, the budget laneJudgePassBudget runs from the pass's
+// start. readPages, once the index is ready, checks it before it builds the page read and skips the
+// read if it is spent. run checks it before judging and, if it is spent, counts the chunk's records
+// unjudged budget, whatever became of the page read. A chunk past run's check finishes. The budget
+// bounds when judging may start, not its CPU: each worker's judger spends its own.
+//
+// A page today deletes whose master the chunk does not hold is
 // counted unjudged page_without_master; a page's key hashes apart from its master's, so the master is
 // often in another chunk and judged there, which makes that count an upper bound. A page
 // another worker has already deleted makes the master cannot_judge spender_unread. Outside defensive
@@ -37,6 +55,10 @@ import (
 // At off no Reader exists, newLaneShadow returns nil, the query asks for exactly the bins it asked
 // for before, and every method below does nothing.
 
+// laneJudgePassBudget is how long after a pruner pass starts a chunk may still start judging, as
+// utxoset's pruner bounds its own (stores/utxo/utxoset/lane_prune.go). A chunk already judging finishes.
+var laneJudgePassBudget = 2 * time.Minute
+
 // laneShadow judges one chunk's decisions.
 type laneShadow struct {
 	s       *Service
@@ -45,6 +67,22 @@ type laneShadow struct {
 	// deleted are the records today deletes, in chunk order: processRecordChunk keeps the chunk's
 	// order through every step, so run walks both lists together instead of hashing each record.
 	deleted []*aerospike.Result
+	// paged are the chunk's paged masters with their pages as readPages read them, before or after the
+	// delete batch (readPagesBeforeDelete); pagesRead is whether readPages ran.
+	paged     map[*aerospike.Result]*lanePaged
+	pagesRead bool
+	// deletesPages is whether the delete batch may take a page: it deletes a paged master, or a record
+	// with no totalExtraRecs, which may be a page of a master the chunk keeps (in defensive mode).
+	deletesPages bool
+}
+
+// lanePaged is one paged master's pages as readPages left them.
+type lanePaged struct {
+	keys []*aerospike.Key
+	// bins are each page's bins, in page order, once read.
+	bins []aerospike.BinMap
+	// unread is set when a page's key could not be made or a page could not be read.
+	unread bool
 }
 
 // newLaneShadow returns the chunk's judge, nil at off.
@@ -58,20 +96,112 @@ func (s *Service) newLaneShadow(chunk []*aerospike.Result) *laneShadow {
 }
 
 // laneQueryBins are the bins the lane rule needs beside today's: the parent's position and coinbase
-// flag, the slot positions and, outside defensive mode, the utxos bin, which says which outputs are
-// spent and by whom.
+// flag, the slot positions and the spent output count.
 func (s *Service) laneQueryBins(binNames []string) []string {
-	binNames = append(binNames, fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String())
-
-	if !s.defensiveEnabled {
-		binNames = append(binNames, s.fieldUtxos)
-	}
-
-	return binNames
+	return append(binNames, fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(),
+		binSpentUtxos)
 }
 
-// abandon counts the chunk's records unjudged, for a chunk whose processing failed before its delete
-// batch, and adds the counts to the metrics.
+// startLanePass starts a pruner pass's judging budget.
+func (s *Service) startLanePass() {
+	deadline := time.Now().Add(laneJudgePassBudget)
+	s.laneJudgeDeadline.Store(&deadline)
+	s.laneBudgetLogged.Store(false)
+}
+
+// overBudget reports whether the pass's judging budget is spent, logging it once a pass. A chunk
+// processed before the service's first pass has no budget; after that, the last pass's deadline holds.
+func (l *laneShadow) overBudget() bool {
+	deadline := l.s.laneJudgeDeadline.Load()
+	if deadline == nil || time.Now().Before(*deadline) {
+		return false
+	}
+
+	if l.s.laneBudgetLogged.CompareAndSwap(false, true) {
+		l.s.logger.Infof("[pruner] lane rule: the pass spent its %s judging budget, the rest of its records are counted unjudged budget", laneJudgePassBudget)
+	}
+
+	return true
+}
+
+// laneJudgerQueue is how many chunks a partition worker's judger holds; a chunk handed to a full
+// queue is counted unjudged behind rather than wait.
+const laneJudgerQueue = 8
+
+// laneJudger judges a partition worker's chunks after their delete batches on a goroutine of its own,
+// so judging one chunk never holds the worker's next delete batch.
+type laneJudger struct {
+	mu     sync.Mutex
+	closed bool
+	chunks chan *laneShadow
+	done   chan struct{}
+}
+
+// newLaneJudger starts a partition worker's judger, nil at off.
+func (s *Service) newLaneJudger() *laneJudger {
+	if lanereader.Current() == nil {
+		return nil
+	}
+
+	j := &laneJudger{chunks: make(chan *laneShadow, laneJudgerQueue), done: make(chan struct{})}
+
+	go func() {
+		defer close(j.done)
+
+		for l := range j.chunks {
+			l.run()
+		}
+	}()
+
+	return j
+}
+
+// judge judges l: on the judger's goroutine, inline with no judger, or not at all, counted unjudged
+// behind, when the judger's queue is full or closed.
+func (j *laneJudger) judge(l *laneShadow) {
+	if l == nil {
+		return
+	}
+
+	if j == nil {
+		l.run()
+
+		return
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	if !j.closed {
+		select {
+		case j.chunks <- l:
+			return
+		default:
+		}
+	}
+
+	l.judge.Unjudged("behind", len(l.records))
+	l.judge.Done()
+}
+
+// close waits for the judger to judge every chunk handed to it.
+func (j *laneJudger) close() {
+	if j == nil {
+		return
+	}
+
+	j.mu.Lock()
+	if !j.closed {
+		j.closed = true
+		close(j.chunks)
+	}
+	j.mu.Unlock()
+
+	<-j.done
+}
+
+// abandon counts the chunk's records unjudged, for a chunk whose processing failed before or in its
+// delete batch, and adds the counts to the metrics.
 func (l *laneShadow) abandon() {
 	if l == nil {
 		return
@@ -85,14 +215,26 @@ func (l *laneShadow) abandon() {
 func (l *laneShadow) markDeleted(rec *aerospike.Result) {
 	if l != nil {
 		l.deleted = append(l.deleted, rec)
+
+		if extra, isMaster := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int); !isMaster || extra > 0 {
+			l.deletesPages = true
+		}
 	}
 }
 
-// laneMaster is one master record waiting for its pages.
+// readPagesBeforeDelete reads the chunk's pages before its delete batch if that batch may delete a
+// page (deletesPages); otherwise the pages outlive the batch and run reads them on the judger.
+func (l *laneShadow) readPagesBeforeDelete() {
+	if l != nil && l.deletesPages {
+		l.readPages()
+	}
+}
+
+// laneMaster is one master record and its candidate.
 type laneMaster struct {
 	c     lanereader.PruneCandidate
 	today lanereader.PruneToday
-	pages []*aerospike.Key
+	rec   *aerospike.Result
 }
 
 // lastPageReadWarn is when a failed page read last logged, in Unix nanoseconds, so a sustained
@@ -103,13 +245,206 @@ const lanePageReadTimeout = time.Second
 
 // The lane bins' names, resolved once.
 var (
-	binLanePos      = fields.LanePosition.String()
-	binSpendLanePos = fields.SpendingLanePositions.String()
-	binIsCoinbase   = fields.IsCoinbase.String()
+	binLanePos       = fields.LanePosition.String()
+	binSpendLanePos  = fields.SpendingLanePositions.String()
+	binIsCoinbase    = fields.IsCoinbase.String()
+	binSpentUtxos    = fields.SpentUtxos.String()
+	binSlotMovesOwed = fields.SlotMovesOwed.String()
 )
 
-// run judges every master record and counts deleted pages without a master as unjudged. It must run
-// before the chunk's delete batch, so the pages it reads are still there.
+// OwedSlot is one parent output's slot whose spender's record lists its move as owed: the output
+// (Parent, Output), its utxos entry naming the spender (the output's hash, the spender's txid and
+// input index), the position the slot holds (From) and the spender record's own (To).
+type OwedSlot struct {
+	Parent chainhash.Hash
+	Output uint32
+	Entry  []byte
+	From   uint64
+	To     uint64
+}
+
+// readPages reads the pages of every paged master in the chunk, for run to judge: before the delete
+// batch if it may delete a page (readPagesBeforeDelete), otherwise from run. It reads nothing at off, before the index's first
+// snapshot (every verdict is then not_ready) and when its budget check, before it builds the read,
+// finds the pass's budget spent.
+func (l *laneShadow) readPages() {
+	if l == nil || l.pagesRead {
+		return
+	}
+
+	l.pagesRead = true
+
+	if !l.judge.Ready() || l.overBudget() {
+		return
+	}
+
+	start := time.Now()
+
+	var (
+		paged []*lanePaged
+		n     int
+	)
+
+	for _, rec := range l.records {
+		if rec.Err != nil || rec.Record == nil || rec.Record.Bins == nil {
+			continue
+		}
+
+		extra, _ := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int)
+		txID := bytesBin(rec.Record.Bins[l.s.fieldTxID])
+
+		if extra <= 0 || len(txID) != chainhash.HashSize {
+			continue
+		}
+
+		p := &lanePaged{keys: make([]*aerospike.Key, 0, extra)}
+
+		for num := 1; num <= extra; num++ {
+			key, kerr := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal((*chainhash.Hash)(txID), uint32(num))) //nolint:gosec // a page number is small
+			if kerr != nil {
+				p.unread = true
+
+				continue
+			}
+
+			p.keys = append(p.keys, key)
+		}
+
+		if l.paged == nil {
+			l.paged = make(map[*aerospike.Result]*lanePaged)
+		}
+
+		l.paged[rec] = p
+		paged = append(paged, p)
+		n += len(p.keys)
+	}
+
+	// The scan and the page keys count as the rule's time; the read's wait does not.
+	l.judge.Time(start)
+
+	if n > 0 {
+		l.readPageBins(paged, n)
+	}
+}
+
+// readPageBins reads the slot positions and spent output count of every paged master's pages in one
+// batch. A page that cannot be read leaves its master unread. The read can delay the chunk's delete
+// batch by up to lanePageReadTimeout; a read past the bound leaves its masters unread, and so does a
+// read that finds one past the bound still running when it starts.
+func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
+	readPolicy := aerospike.NewBatchReadPolicy()
+	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
+
+	bins := []string{binSpentUtxos, binSpendLanePos}
+	records := make([]aerospike.BatchRecordIfc, 0, n)
+
+	for _, p := range paged {
+		for _, key := range p.keys {
+			records = append(records, aerospike.NewBatchRead(readPolicy, key, bins))
+		}
+	}
+
+	if l.s.lanePageReadsStale.Load() > 0 {
+		// A read that outlived its bound is still running in the client, so Aerospike is struggling;
+		// no read is added to it. The masters cannot be judged settled.
+		markPagedUnread(paged)
+		l.judge.Reads("page_skipped", len(records))
+
+		return
+	}
+
+	l.judge.Reads("page", len(records))
+
+	if err := l.boundedRead(records); err != nil {
+		markPagedUnread(paged)
+
+		// Counted apart from a page another worker deleted first, so an outage shows.
+		l.judge.Reads("page_error", len(records))
+
+		// The swap lets one of several workers failing together warn.
+		if now, last := time.Now().UnixNano(), lastPageReadWarn.Load(); now-last >= int64(time.Minute) && lastPageReadWarn.CompareAndSwap(last, now) {
+			l.s.logger.Warnf("[pruner] lane rule: reading %d pages failed, their masters count spender_unread: %v", len(records), err)
+		}
+
+		return
+	}
+
+	i := 0
+
+	for _, p := range paged {
+		p.bins = make([]aerospike.BinMap, len(p.keys))
+
+		for k := range p.keys {
+			br := records[i].BatchRec()
+			i++
+
+			if br.Err != nil || br.Record == nil || br.Record.Bins == nil {
+				p.unread = true
+
+				continue
+			}
+
+			p.bins[k] = br.Record.Bins
+		}
+	}
+}
+
+// boundedRead runs one batch read of the lane rule within lanePageReadTimeout. The read runs on its
+// own goroutine so a stalled client cannot hold the delete batch, or the judger, past the bound.
+// state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given up on
+// counts as stale (lanePageReadsStale) until it returns.
+func (l *laneShadow) boundedRead(records []aerospike.BatchRecordIfc) error {
+	policy := aerospike.NewBatchPolicy()
+	if l.s.batchPolicy != nil {
+		*policy = *l.s.batchPolicy
+	}
+	policy.TotalTimeout = lanePageReadTimeout
+	policy.SocketTimeout = lanePageReadTimeout
+	policy.MaxRetries = 0
+
+	var (
+		err   error
+		state atomic.Int32
+	)
+
+	readResult := make(chan error, 1)
+
+	go func() {
+		readResult <- l.s.batchOperateWithPolicy(policy, records)
+
+		if !state.CompareAndSwap(0, 1) {
+			l.s.lanePageReadsStale.Add(-1)
+		}
+	}()
+
+	select {
+	case err = <-readResult:
+	case <-time.After(lanePageReadTimeout):
+		l.s.lanePageReadsStale.Add(1)
+
+		if state.CompareAndSwap(0, 2) {
+			err = aerospike.ErrTimeout
+		} else {
+			// It returned as the bound passed.
+			l.s.lanePageReadsStale.Add(-1)
+
+			err = <-readResult
+		}
+	}
+
+	return err
+}
+
+// markPagedUnread marks every paged master unread.
+func markPagedUnread(paged []*lanePaged) {
+	for _, p := range paged {
+		p.unread = true
+	}
+}
+
+// run judges every master record and counts deleted pages without a master as unjudged. It runs
+// after the chunk's delete batch, with the pages readPages read before it when the batch may have
+// deleted a page; otherwise it reads them itself.
 func (l *laneShadow) run() {
 	if l == nil {
 		return
@@ -117,9 +452,12 @@ func (l *laneShadow) run() {
 
 	defer l.judge.Done()
 
-	if !l.s.defensiveEnabled {
-		// Outside defensive mode the query read each record's utxos bin only for the rule.
-		l.judge.Reads("utxos_bin", len(l.records))
+	l.readPages()
+
+	if l.overBudget() {
+		l.judge.Unjudged("budget", len(l.records))
+
+		return
 	}
 
 	start := time.Now()
@@ -128,14 +466,10 @@ func (l *laneShadow) run() {
 
 	var pagesDeleted []chainhash.Hash
 
-	// Every master's spenders share one array; a page's spenders, appended later, copy that master's
-	// out of it, since each master's slice is capped at its own end.
+	// Every master's spenders share one array; each master's slice is capped at its own end.
 	spenders := make([]lanereader.PruneSpender, 0, 2*len(l.records))
 
-	var (
-		pageKeys int
-		next     int // the next record of deleted to meet
-	)
+	next := 0 // the next record of deleted to meet
 
 	for _, rec := range l.records {
 		today := lanereader.TodayKeep
@@ -174,35 +508,43 @@ func (l *laneShadow) run() {
 
 		conflicting, _ := bins[l.s.fieldConflicting].(bool)
 
-		masters = append(masters, laneMaster{today: today})
+		masters = append(masters, laneMaster{today: today, rec: rec})
 		m := &masters[len(masters)-1]
 		copy(m.c.Parent[:], txID)
 		m.c.ParentPos = binLanePosition(bins[binLanePos])
 		m.c.Conflicting = conflicting
 		m.c.Coinbase, _ = bins[binIsCoinbase].(bool)
 
-		start := len(spenders)
+		first := len(spenders)
 
-		var whole bool
+		var ok bool
 
-		spenders, whole = appendSlotSpenders(spenders, bins[l.s.fieldUtxos], bins[binSpendLanePos])
-		m.c.Spenders = spenders[start:len(spenders):len(spenders)]
-		m.c.Unread = !whole
+		spenders, ok = appendSlotPositions(spenders, 0, bins[binSpentUtxos], bins[binSpendLanePos])
+		m.c.Unread = !ok
 
 		if n, _ := extra.(int); n > 0 {
-			for num := 1; num <= n; num++ {
-				key, kerr := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal(&m.c.Parent, uint32(num))) //nolint:gosec // a page number is small
-				if kerr != nil {
-					m.c.Unread = true
+			p := l.paged[rec]
 
-					continue
+			switch {
+			case p == nil || p.unread || len(p.bins) != n:
+				// Its pages were not all read: before the index's first snapshot, where every verdict is
+				// not_ready, or a page read that failed or was skipped.
+				m.c.Unread = true
+			default:
+				for num, pageBins := range p.bins {
+					firstOutput := uint32((num + 1) * l.s.utxoBatchSize) //nolint:gosec // an output index fits
+
+					spenders, ok = appendSlotPositions(spenders, firstOutput, pageBins[binSpentUtxos], pageBins[binSpendLanePos])
+					if !ok {
+						m.c.Unread = true
+					}
 				}
-
-				m.pages = append(m.pages, key)
-				pageKeys++
 			}
 		}
+
+		m.c.Spenders = spenders[first:len(spenders):len(spenders)]
 	}
+
 	if len(pagesDeleted) > 0 {
 		// Rare, so the masters are indexed only then.
 		seen := make(map[chainhash.Hash]struct{}, len(masters))
@@ -217,136 +559,251 @@ func (l *laneShadow) run() {
 		}
 	}
 
-	// Before the index's first snapshot every verdict is not_ready, so no page is read for it.
-	if pageKeys > 0 && l.judge.Ready() {
-		// The page reads are I/O, counted as reads, not as the rule's time.
-		l.judge.Time(start)
-		l.readPages(masters, pageKeys)
-		start = time.Now()
-	}
+	var unmined []laneSlotCheck
 
 	for i := range masters {
-		l.judge.Judge(masters[i].today, &masters[i].c)
+		_, s := l.judge.JudgeSpender(masters[i].today, &masters[i].c)
+
+		if s != nil && s.Output != lanereader.UnknownOutput && lane.Valid(s.Pos) {
+			c := laneSlotCheck{parent: masters[i].c.Parent, output: s.Output, pos: s.Pos}
+			c.entry = l.entryFromBins(masters[i].rec, s.Output)
+
+			switch c.spender = spenderOfEntry(c.entry); {
+			case c.spender != nil, masters[i].today == lanereader.TodayKeep:
+				unmined = append(unmined, c)
+			default:
+				l.judge.SlotChecks(lanereader.SlotCheckParentDeleted, 1)
+			}
+		}
 	}
 
 	l.judge.Time(start)
+
+	l.checkUnminedSlots(unmined)
 }
 
-// readPages reads the utxos and slot positions of every master's pages in one batch and adds their
-// spenders to the master. A page that cannot be read leaves its master unread. The read is bounded
-// by lanePageReadTimeout, so it cannot hold the chunk's delete batch; a read past the bound, and every
-// read while one past it still runs, leaves its masters unread.
-func (l *laneShadow) readPages(masters []laneMaster, n int) {
+// entryFromBins is output's spent utxos entry, from the master's utxos bin when the query carried
+// it (defensive mode) and the output is on the master; nil otherwise.
+func (l *laneShadow) entryFromBins(rec *aerospike.Result, output uint32) []byte {
+	if rec == nil || int(output) >= l.s.utxoBatchSize {
+		return nil
+	}
+
+	list, _ := rec.Record.Bins[l.s.fieldUtxos].([]interface{})
+	if int(output) >= len(list) {
+		return nil
+	}
+
+	return spentEntry(list[output])
+}
+
+// spentEntry is v when it is a spent utxos entry (the output's hash, the spender's txid and input
+// index), nil for any other value.
+func spentEntry(v interface{}) []byte {
+	entry, _ := v.([]byte)
+	if len(entry) != 2*chainhash.HashSize+4 {
+		return nil
+	}
+
+	return entry
+}
+
+// spenderOfEntry is the spender's txid from a spent utxos entry, nil for any other value.
+func spenderOfEntry(entry []byte) *chainhash.Hash {
+	if spentEntry(entry) == nil {
+		return nil
+	}
+
+	h := chainhash.Hash(entry[chainhash.HashSize : 2*chainhash.HashSize])
+
+	return &h
+}
+
+// laneSlotCheck is one output whose spender kept its parent as spender_unmined: the slot names pos.
+// entry is the output's spent utxos entry and spender its spender's txid, when the query's bins or
+// the first read carried them, else nil.
+type laneSlotCheck struct {
+	parent  chainhash.Hash
+	output  uint32
+	pos     uint64
+	entry   []byte
+	spender *chainhash.Hash
+}
+
+// checkUnminedSlots counts, for each slot whose spender kept its parent as spender_unmined, whether
+// the spender's own record holds the position the slot names (lanereader.SlotChecks). A slot left at
+// a position its spender burned when two validators raced, which no block ever takes, keeps the
+// parent for good. When the spender's record lists that input among the slot moves it owes, its
+// create recorded the move and the pod that wrote it died before making it: the slot is counted
+// owed and moved to the record's position, and the input is settled on the record
+// (Options.MoveOwedSlots), so a later pass finds the parent naming a position that settles. Any other
+// mismatch is counted, never repaired. A verdict that settles, or keeps for any other reason, is not
+// checked, so a settled parent costs nothing. A chunk with such a verdict costs at most two batch
+// reads, each bounded by lanePageReadTimeout (boundedRead): the output's utxos entry, one list
+// element of the record that holds it, for the spender's txid unless the query's bins carried it,
+// then the spender's lanePos and slotMovesOwed bins; and, only for owed slots, one batch of moves and
+// one write per spender settled, within lanePageReadTimeout. A parent today deletes is gone by then,
+// so its slot is counted parent_deleted and not read. The check is skipped, counted unread, once the
+// pass's budget is spent or while a read outlives its bound.
+func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
+	if len(checks) == 0 {
+		return
+	}
+
+	if l.overBudget() || l.s.lanePageReadsStale.Load() > 0 {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(checks))
+
+		return
+	}
+
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeSC = aerospike.ReadModeSCSession
 
-	bins := []string{l.s.fieldUtxos, binSpendLanePos}
-	records := make([]aerospike.BatchRecordIfc, 0, n)
+	batch := max(l.s.utxoBatchSize, 1)
 
-	for i := range masters {
-		for _, key := range masters[i].pages {
-			records = append(records, aerospike.NewBatchRead(readPolicy, key, bins))
-		}
-	}
-
-	if l.s.lanePageReadsStale.Load() > 0 {
-		// A read that outlived its bound is still running in the client, so Aerospike is struggling;
-		// no read is added to it. The masters cannot be judged settled.
-		markPagedUnread(masters)
-		l.judge.Reads("page_skipped", len(records))
-
-		return
-	}
-
-	l.judge.Reads("page", len(records))
-
-	policy := aerospike.NewBatchPolicy()
-	if l.s.batchPolicy != nil {
-		*policy = *l.s.batchPolicy
-	}
-	policy.TotalTimeout = lanePageReadTimeout
-	policy.SocketTimeout = lanePageReadTimeout
-	policy.MaxRetries = 0
-
-	// The read runs on its own goroutine so a stalled client cannot hold the delete batch past the
-	// bound. state is 0 while it runs, 1 once it returned, 2 once this call gave up on it; a read given
-	// up on counts as stale until it returns.
+	// The spenders' txids the bins did not carry, from each output's utxos entry.
 	var (
-		err   error
-		state atomic.Int32
+		entries []aerospike.BatchRecordIfc
+		asked   []int
 	)
 
-	readResult := make(chan error, 1)
-
-	go func() {
-		readResult <- l.s.batchOperateWithPolicy(policy, records)
-
-		if !state.CompareAndSwap(0, 1) {
-			l.s.lanePageReadsStale.Add(-1)
+	for i := range checks {
+		c := &checks[i]
+		if c.spender != nil {
+			continue
 		}
-	}()
 
-	select {
-	case err = <-readResult:
-	case <-time.After(lanePageReadTimeout):
-		l.s.lanePageReadsStale.Add(1)
+		key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal(&c.parent, c.output/uint32(batch))) //nolint:gosec // a batch size fits
+		if err != nil {
+			continue
+		}
 
-		if state.CompareAndSwap(0, 2) {
-			err = aerospike.ErrTimeout
-		} else {
-			// It returned as the bound passed.
-			l.s.lanePageReadsStale.Add(-1)
+		entries = append(entries, aerospike.NewBatchReadOps(readPolicy, key,
+			aerospike.ListGetByIndexOp(l.s.fieldUtxos, int(c.output)%batch, aerospike.ListReturnTypeValue)))
+		asked = append(asked, i)
+	}
 
-			err = <-readResult
+	if len(entries) > 0 {
+		l.judge.Reads("slot_spender", len(entries))
+
+		if err := l.boundedRead(entries); err == nil {
+			for k, r := range entries {
+				if br := r.BatchRec(); br.Err == nil && br.Record != nil {
+					checks[asked[k]].entry = spentEntry(br.Record.Bins[l.s.fieldUtxos])
+					checks[asked[k]].spender = spenderOfEntry(checks[asked[k]].entry)
+				}
+			}
 		}
 	}
 
-	if err != nil {
-		markPagedUnread(masters)
+	spenders := make([]aerospike.BatchRecordIfc, 0, len(checks))
+	checked := make([]*laneSlotCheck, 0, len(checks))
 
-		// Counted apart from a page another worker deleted first, so an outage shows.
-		l.judge.Reads("page_error", len(records))
+	for i := range checks {
+		c := &checks[i]
 
-		if now := time.Now().UnixNano(); now-lastPageReadWarn.Load() >= int64(time.Minute) {
-			lastPageReadWarn.Store(now)
-			l.s.logger.Warnf("[pruner] lane rule: reading %d pages failed, their masters count spender_unread: %v", len(records), err)
+		if c.spender == nil {
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+
+			continue
 		}
+
+		key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal(c.spender, 0))
+		if err != nil {
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+
+			continue
+		}
+
+		// Only whether the record owes this input's move, not its whole owed list, which can near
+		// 1 MiB and is read again for each of its parents.
+		ops := []*aerospike.Operation{aerospike.GetBinOp(binLanePos)}
+		if c.entry != nil {
+			ops = append(ops, aerospike.ListGetByValueOp(binSlotMovesOwed, int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])),
+				aerospike.ListReturnTypeCount))
+		}
+
+		spenders = append(spenders, aerospike.NewBatchReadOps(readPolicy, key, ops...))
+		checked = append(checked, c)
+	}
+
+	if len(spenders) == 0 {
+		return
+	}
+
+	// The first read may have outlived its bound or spent the pass's budget.
+	if l.overBudget() || l.s.lanePageReadsStale.Load() > 0 {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(spenders))
 
 		return
 	}
 
-	i := 0
+	l.judge.Reads("spender_record", len(spenders))
 
-	for j := range masters {
-		m := &masters[j]
+	if err := l.boundedRead(spenders); err != nil {
+		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(spenders))
 
-		for range m.pages {
-			br := records[i].BatchRec()
-			i++
+		return
+	}
 
-			if br.Err != nil || br.Record == nil || br.Record.Bins == nil {
-				m.c.Unread = true
+	var owed []OwedSlot
 
-				continue
-			}
+	for k, r := range spenders {
+		br := r.BatchRec()
+		c := checked[k]
 
-			var whole bool
+		var aErr aerospike.Error
 
-			m.c.Spenders, whole = appendSlotSpenders(m.c.Spenders, br.Record.Bins[l.s.fieldUtxos], br.Record.Bins[binSpendLanePos])
-			if !whole {
-				m.c.Unread = true
+		switch {
+		case br.Err != nil && errors.As(br.Err, &aErr) && aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+			l.judge.SlotChecks(lanereader.SlotCheckNoRecord, 1)
+		case br.Err != nil || br.Record == nil:
+			l.judge.SlotChecks(lanereader.SlotCheckUnread, 1)
+		default:
+			switch own := binLanePosition(br.Record.Bins[binLanePos]); {
+			case own == c.pos:
+				l.judge.SlotChecks(lanereader.SlotCheckMatch, 1)
+			case own == lane.None:
+				l.judge.SlotChecks(lanereader.SlotCheckNoPosition, 1)
+			case c.entry != nil && owesInput(br.Record.Bins[binSlotMovesOwed]):
+				l.judge.SlotChecks(lanereader.SlotCheckOwed, 1)
+
+				owed = append(owed, OwedSlot{Parent: c.parent, Output: c.output, Entry: c.entry, From: c.pos, To: own})
+			default:
+				l.judge.SlotChecks(lanereader.SlotCheckMismatch, 1)
 			}
 		}
+	}
+
+	l.moveOwed(owed)
+}
+
+// moveOwed moves the owed slots checkUnminedSlots found, within lanePageReadTimeout, unless the
+// pass's budget is spent or a read outlives its bound; the slots stay owed for a later pass. The
+// store counts each move.
+func (l *laneShadow) moveOwed(owed []OwedSlot) {
+	if len(owed) == 0 || l.s.moveOwedSlots == nil || l.overBudget() || l.s.lanePageReadsStale.Load() > 0 {
+		return
+	}
+
+	parent := l.s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+
+	ctx, cancel := context.WithTimeout(parent, lanePageReadTimeout)
+	defer cancel()
+
+	if err := l.s.moveOwedSlots(ctx, owed); err != nil {
+		l.s.logger.Warnf("[pruner] lane rule: %d owed slot moves not all made, a later pass tries again: %v", len(owed), err)
 	}
 }
 
-// markPagedUnread marks every master with a page unread.
-func markPagedUnread(masters []laneMaster) {
-	for i := range masters {
-		if len(masters[i].pages) > 0 {
-			masters[i].c.Unread = true
-		}
-	}
+// owesInput reports whether the record read counted the checked input in its slotMovesOwed bin.
+func owesInput(count interface{}) bool {
+	n, ok := count.(int)
+
+	return ok && n > 0
 }
 
 // binLanePosition decodes a record's lanePos bin, lane.None when absent or not an integer.
@@ -369,67 +826,66 @@ func binLanePosition(v interface{}) uint64 {
 	return p
 }
 
-// An unspent utxo entry is the 32-byte utxo hash alone. utxoSpendingDataEnd is where a spent one's
-// spending data ends: the 32-byte utxo hash, the spender's 32-byte hash and its 4-byte input index.
-const (
-	utxoUnspentSize     = 32
-	utxoSpendingDataEnd = 68
-)
+// appendSlotPositions appends the spenders of one record's spent outputs: spent is the record's
+// spentUtxos bin, positions its spendLanePos bin, eight bytes per output, zero for none, and
+// firstOutput the transaction's index of the record's first output.
+//
+// Every spend adds one to spentUtxos and, when it carries a position, writes it into the output's
+// slot in the same record write; an unspend takes both back, and a freeze touches neither. So each
+// valid slot is a spender with its position, and spentUtxos less those is the number of spenders with
+// none. Those cannot be told from unspent outputs without the utxos bin, so they are appended as one
+// spender with no position, at the record's first slot without a valid position: no spender with no
+// position sits before it.
+//
+// ok is false, and the record cannot be judged settled, when spentUtxos is absent or not an integer,
+// or holds fewer spenders than the valid slots. A positions bin that is not a whole number of
+// positions gives every spender no position.
+func appendSlotPositions(dst []lanereader.PruneSpender, firstOutput uint32, spent, positions interface{}) (_ []lanereader.PruneSpender, ok bool) {
+	var count int
 
-// appendSlotSpenders appends the spender of every spent output of one record: utxos is the record's
-// utxos bin and positions its spendLanePos bin, eight bytes per output, zero for none. A frozen
-// output has no spender. A positions bin that is malformed gives every spender no position. whole is
-// false when an output entry is neither nil (unspendable), 32 bytes (unspent) nor 68 bytes (spent or
-// frozen): its spender, if any, is unknown, so the caller marks the record unread.
-func appendSlotSpenders(dst []lanereader.PruneSpender, utxos, positions interface{}) (_ []lanereader.PruneSpender, whole bool) {
-	list, _ := utxos.([]interface{})
+	switch t := spent.(type) {
+	case int:
+		count = t
+	case int64:
+		count = int(t)
+	default:
+		return dst, false
+	}
+
 	pos, _ := positions.([]byte)
+	if len(pos)%lane.PositionSize != 0 {
+		pos = nil
+	}
 
-	valid := len(pos)%lane.PositionSize == 0 && len(pos)/lane.PositionSize <= len(list)
-	whole = true
+	gap := -1 // where in dst the first slot without a valid position falls
+	valid := 0
 
-	for i, raw := range list {
-		if raw == nil {
-			continue
-		}
-
-		b, ok := raw.([]byte)
-		if !ok || (len(b) != utxoUnspentSize && len(b) != utxoSpendingDataEnd) {
-			whole = false
-
-			continue
-		}
-
-		if len(b) == utxoUnspentSize {
-			continue
-		}
-
-		spender := b[32:64]
-		if allZero(spender) || bytes.Equal(spender, subtreepkg.FrozenBytesTxHash[:]) {
-			continue
-		}
-
-		s := lanereader.PruneSpender{Pos: lane.None}
-		copy(s.Hash[:], spender)
-
-		if valid && (i+1)*lane.PositionSize <= len(pos) {
-			if p := binary.LittleEndian.Uint64(pos[i*lane.PositionSize:]); lane.CheckPosition(p) == nil {
-				s.Pos = p
+	for i := 0; i < len(pos); i += lane.PositionSize {
+		p := binary.LittleEndian.Uint64(pos[i:])
+		if p == lane.None || lane.CheckSpenderPosition(p) != nil {
+			if gap < 0 {
+				gap = len(dst)
 			}
+
+			continue
 		}
 
-		dst = append(dst, s)
+		dst = append(dst, lanereader.PruneSpender{Output: firstOutput + uint32(i/lane.PositionSize), Pos: p}) //nolint:gosec // an output index fits
+		valid++
 	}
 
-	return dst, whole
-}
-
-func allZero(b []byte) bool {
-	for _, x := range b {
-		if x != 0 {
-			return false
+	switch {
+	case valid > count:
+		return dst, false
+	case valid < count:
+		if gap < 0 {
+			gap = len(dst)
 		}
+
+		dst = append(dst, lanereader.PruneSpender{})
+		copy(dst[gap+1:], dst[gap:])
+		dst[gap] = lanereader.PruneSpender{Output: lanereader.UnknownOutput, Pos: lane.None}
 	}
 
-	return true
+	return dst, true
 }

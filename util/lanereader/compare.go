@@ -63,11 +63,14 @@ const (
 	// chain took the position, such as one a reorg replaced: the store's height is the lowest it
 	// recorded, from any chain. Not a disagreement.
 	KindOffChain = "off_chain"
-	// KindCoinbase: the parent is a coinbase. It takes a lane position like any record, but block
-	// rows leave the coinbase out, so no row holds its position and lanes cannot say it is mined.
-	// Counted for a coinbase parent whose read gives the coinbase flag, whatever the index holds,
-	// and never looked up. The validator's store answer gives it only on the stores that fill
-	// utxo.ParentOutput.IsCoinbase (utxoset, Aerospike). Not a disagreement.
+	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
+	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
+	// seeder imported. The mined step does not list such a position (a backfill row can), so the
+	// reader counts it for a coinbase parent whose read gives the coinbase flag, whatever the index
+	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
+	// like any other parent: its block's mined step lists it, unless the block kept rows stored
+	// before coinbases took the coinbase lane. The validator's store answer gives the flag only
+	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike, SQL). Not a disagreement.
 	KindCoinbase = "coinbase"
 	// KindMinedPending: lanes says a row of the best block took the position and today says not
 	// mined, while today's mined write of that block has not finished: the block's rows commit
@@ -77,9 +80,16 @@ const (
 	// or index load lengthens that lag. It counts for at most a minute after the block was stored;
 	// once the next block is read, one whose write is still running counts lanes_only.
 	KindMinedPending = "mined_pending"
+	// KindSeeded: a row the seeder wrote says mined, and today's mined block list names only block
+	// ID 0. The seeder records every imported transaction as mined in block ID 0, a stand-in for
+	// its real block below the snapshot's tip, so today names no block the row could be matched
+	// with. Not a disagreement. Only a row answer is seeded: once the row's block is settle depth
+	// deep it folds into the floor, and the same parent counts not_loaded while the index does not
+	// hold block 0.
+	KindSeeded = "seeded"
 )
 
-var kinds = []string{KindAgree, KindLanesOnly, KindTodayOnly, KindDifferentBlock, KindNoPosition, KindNoRows, KindNotLoaded, KindNotReady, KindOffChain, KindCoinbase, KindMinedPending}
+var kinds = []string{KindAgree, KindLanesOnly, KindTodayOnly, KindDifferentBlock, KindNoPosition, KindNoRows, KindNotLoaded, KindNotReady, KindOffChain, KindCoinbase, KindMinedPending, KindSeeded}
 
 // minedPendingKind counts a lanes_only answer from a row of the best block under KindMinedPending
 // while today's mined write of that block has not finished, up to the wait's deadline.
@@ -117,6 +127,14 @@ func (r *Reader) lookup(v *lane.ChainView, pos uint64) lane.Answer {
 // lookupSampleEvery is how often a lookup is timed: two clock reads and a histogram observation
 // cost about what a lookup does.
 const lookupSampleEvery = 64
+
+// UnjudgedCoinbase reports whether the reader counts a coinbase parent (CountCoinbase) in place of a
+// comparison: one whose position pos is outside the coinbase lane. The mined step lists a coinbase
+// only in the coinbase lane, though a backfill row can list one elsewhere; a coinbase in the
+// coinbase lane is compared like any other parent.
+func UnjudgedCoinbase(coinbase bool, pos uint64) bool {
+	return coinbase && !lane.InCoinbaseLane(pos)
+}
 
 // CountCoinbase counts a coinbase parent under reader, in place of a comparison (KindCoinbase).
 func (r *Reader) CountCoinbase(reader string) {
@@ -238,6 +256,10 @@ func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, 
 }
 
 func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) string {
+	if a.Via == lane.ViaRow && a.Seeded && seederStandIn(todayBlockIDs) {
+		return KindSeeded
+	}
+
 	s := v.Snapshot()
 
 	var (
@@ -334,6 +356,19 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 
 		return KindAgree
 	}
+}
+
+// seederStandIn reports whether a mined block list names only block ID 0, the seeder's stand-in for
+// an imported transaction's block. Block 0 is also genesis, whose one transaction no snapshot
+// holds, since its output cannot be spent.
+func seederStandIn(blockIDs []uint32) bool {
+	for _, id := range blockIDs {
+		if id != 0 {
+			return false
+		}
+	}
+
+	return len(blockIDs) > 0
 }
 
 // ShadowDuplicates loads the ancestry of the stored block hash, as ID blockID, and compares the

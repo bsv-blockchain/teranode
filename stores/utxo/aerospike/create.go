@@ -133,6 +133,10 @@ type BatchStoreItem struct {
 	// Conflicting indicates if this transaction is conflicting with another transaction
 	conflicting bool
 
+	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction,
+	// so an inline body may be skipped or a large transaction's external file trimmed
+	proven bool
+
 	// Locked indicates if this transaction is locked for spending
 	locked bool
 
@@ -276,8 +280,9 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		blockHeights: blockHeights,
 		subtreeIdxs:  subtreeIdxs,
 		conflicting:  createOptions.Conflicting,
+		proven:       createOptions.CheckpointProven,
 		locked:       createOptions.Locked,
-		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions),
+		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions, createOptions.SlotMovesOwed),
 		group:        group,
 	}
 
@@ -324,21 +329,29 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 	return txMeta, nil
 }
 
-// batchStoreLanes is a create's lane positions: its own and its parents'.
+// batchStoreLanes is a create's lane positions, its own and its parents', and the slot moves it
+// records as owed.
 type batchStoreLanes struct {
 	position uint64
 	parents  []uint64
+	owed     []uint32
 }
 
 // newBatchStoreLanes is the lanes a create carries, nil when it has neither its own position nor
-// valid parent positions, which is every create with lane positions off.
-func newBatchStoreLanes(position uint64, parents []uint64) *batchStoreLanes {
+// valid parent positions, which is every create with lane positions off. owed is kept only beside a
+// position of its own: a record that holds none has no position for its slots to move to.
+func newBatchStoreLanes(position uint64, parents []uint64, owed *[]uint32) *batchStoreLanes {
 	parents = validParentLanes(parents)
 	if position == lane.None && parents == nil {
 		return nil
 	}
 
-	return &batchStoreLanes{position: position, parents: parents}
+	b := &batchStoreLanes{position: position, parents: parents}
+	if owed != nil && position != lane.None {
+		b.owed = validSlotMovesOwed(*owed)
+	}
+
+	return b
 }
 
 // lanePosition is the item's own lane position, lane.None for none.
@@ -357,6 +370,31 @@ func (b *BatchStoreItem) parentLanes() []uint64 {
 	}
 
 	return b.lanes.parents
+}
+
+// slotMovesOwed is the input indexes whose slot moves the item's create records as owed, nil for
+// none.
+func (b *BatchStoreItem) slotMovesOwed() []uint32 {
+	if b.lanes == nil {
+		return nil
+	}
+
+	return b.lanes.owed
+}
+
+// maxSlotMovesOwed is the most owed slot moves a create records: the bin limit over the largest
+// input index, a 5-byte msgpack integer. A longer list is left off; the create's own moves still
+// run, and a slot they miss is repaired only by a later validation of the transaction. A variable
+// only so a test can lower it.
+var maxSlotMovesOwed = parentLanePositionsBinLimit / 5
+
+// validSlotMovesOwed is owed when it fits under maxSlotMovesOwed, nil otherwise or when empty.
+func validSlotMovesOwed(owed []uint32) []uint32 {
+	if len(owed) == 0 || len(owed) > maxSlotMovesOwed {
+		return nil
+	}
+
+	return owed
 }
 
 // parentLanePositionsBinLimit bounds the parentLanePos bin, in bytes, well under the server's write
@@ -387,19 +425,25 @@ func validParentLanes(positions []uint64) []uint64 {
 	return positions
 }
 
-// withParentLanes adds the parentLanePos bin to the master record's bins when the item carries its
-// parents' positions.
-func withParentLanes(bins [][]*aerospike.Bin, positions []uint64) ([][]*aerospike.Bin, error) {
-	if positions == nil || len(bins) == 0 {
+// withParentLanes adds to the master record's bins the parentLanePos bin when the item carries its
+// parents' positions, and the slotMovesOwed bin when it records owed slot moves.
+func withParentLanes(bins [][]*aerospike.Bin, item *BatchStoreItem) ([][]*aerospike.Bin, error) {
+	if len(bins) == 0 {
 		return bins, nil
 	}
 
-	bin, err := parentLanePositionsBin(positions)
-	if err != nil {
-		return nil, err
+	if positions := item.parentLanes(); positions != nil {
+		bin, err := parentLanePositionsBin(positions)
+		if err != nil {
+			return nil, err
+		}
+
+		bins[0] = append(bins[0], bin)
 	}
 
-	bins[0] = append(bins[0], bin)
+	if owed := item.slotMovesOwed(); owed != nil {
+		bins[0] = append(bins[0], slotMovesOwedBin(owed))
+	}
 
 	return bins, nil
 }
@@ -534,9 +578,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
-		binsToStore, err = s.GetBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
+		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.proven, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
 		if err == nil {
-			binsToStore, err = withParentLanes(binsToStore, bItem.parentLanes())
+			binsToStore, err = withParentLanes(binsToStore, bItem)
 		}
 		if err != nil {
 			bItem.complete(errors.NewProcessingError("could not get bins to store", err))
@@ -555,9 +599,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			// that outlives sendStoreBatch (and the per-batch arena). Rebuild its
 			// bins with heap-owned backing (nil arena) so the deferred arena reset
 			// cannot corrupt the bytes the goroutine still references.
-			binsToStore, err = s.GetBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.lanePosition(), nil)
+			binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.proven, bItem.lanePosition(), nil)
 			if err == nil {
-				binsToStore, err = withParentLanes(binsToStore, bItem.parentLanes())
+				binsToStore, err = withParentLanes(binsToStore, bItem)
 			}
 			if err != nil {
 				bItem.complete(errors.NewProcessingError("could not rebuild bins for external store", err))
@@ -633,11 +677,17 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				timeStart := time.Now()
 
 				// store the tx data externally, it is not in our aerospike record
+				blob, fileType := s.externalTxBlob(bItem)
+				if fileType == fileformat.FileTypeOutputs {
+					binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+				}
+
 				if err = s.externalStore.Set(
 					ctx,
 					bItem.txHash[:],
-					fileformat.FileTypeTx,
-					bItem.tx.ExtendedBytes(),
+					fileType,
+					blob,
+					externalFileOverwrite(fileType)...,
 				); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 					bItem.complete(errors.NewStorageError("[sendStoreBatch] error batch writing transaction to external store [%s]", bItem.txHash.String(), err))
 					resultHandledElsewhere[idx] = true
@@ -706,7 +756,10 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				continue
 			}
 
-			bItem.complete(err)
+			// A StorageError, not the bare client error: a bare error carries no
+			// teranode code, so quick validation would not retry it and legacy sync
+			// would read it as a verdict on the block.
+			bItem.complete(errors.NewStorageError("[STORE_BATCH][batch:%d] aerospike batch write failed", batchID, err))
 		}
 
 		// MUST return here. The previous code fell through to the per-record loop
@@ -738,9 +791,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				}
 
 				if aErr.ResultCode == types.RECORD_TOO_BIG {
-					binsToStore, err = s.GetBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].lanePosition(), nil) // true is to say this is a big record
+					binsToStore, err = s.getBinsToStore(batch[idx].tx, batch[idx].blockHeight, batch[idx].blockIDs, batch[idx].blockHeights, batch[idx].subtreeIdxs, true, batch[idx].txHash, batch[idx].isCoinbase, batch[idx].conflicting, batch[idx].locked, batch[idx].proven, batch[idx].lanePosition(), nil) // true is to say this is a big record
 					if err == nil {
-						binsToStore, err = withParentLanes(binsToStore, batch[idx].parentLanes())
+						binsToStore, err = withParentLanes(binsToStore, batch[idx])
 					}
 					if err != nil {
 						batch[idx].complete(errors.NewProcessingError("could not get bins to store", err))
@@ -957,6 +1010,13 @@ func extendedTxSize(tx *bt.Tx) int {
 //   - Any error that occurred
 func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
 	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, lanePosition uint64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
+	return s.getBinsToStore(tx, blockHeight, blockIDs, blockHeights, subtreeIdxs, external, txHash, isCoinbase, isConflicting, isLocked, false, lanePosition, arena)
+}
+
+// getBinsToStore is GetBinsToStore for a create, with checkpointProven from its options
+// (utxo.WithCheckpointProven).
+func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, subtreeIdxs []int, external bool,
+	txHash *chainhash.Hash, isCoinbase bool, isConflicting bool, isLocked bool, checkpointProven bool, lanePosition uint64, arena *bt.Arena) ([][]*aerospike.Bin, error) {
 	var (
 		fee          uint64
 		utxoHashes   []*chainhash.Hash
@@ -989,9 +1049,13 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		return nil, errors.NewProcessingError("failed to get fees and utxo hashes for %s", txHash, err)
 	}
 
+	// Decided before the inputs are built, so a body-less create never builds them. A transaction
+	// that splits into page records becomes external below and leaves this unused.
+	skipBody := !external && s.skipsTxBodyAtCreate(tx, blockHeight, blockIDs, blockHeights, isConflicting, checkpointProven)
+
 	var inputs []interface{}
 
-	if !external {
+	if !external && !skipBody {
 		// create a tx interface[] map
 		inputs = make([]interface{}, len(tx.Inputs))
 
@@ -1088,9 +1152,10 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	// add the created at bin in milliseconds to the first record
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(time.Now().UnixMilli()))))
 
-	// The lane position goes on the master record only, in the same write that
-	// creates it. lane.None writes no bin, so a record created without one is
-	// identical to what it was before lane positions existed.
+	// The lane position goes on the master record here. A page record gets it later, in the write
+	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
+	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
 	}
@@ -1100,9 +1165,16 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		external = true
 	}
 
-	if external {
+	switch {
+	case external:
 		batches[0] = append(batches[0], aerospike.NewBin(fields.External.String(), true))
-	} else {
+	case skipBody:
+		// No inputs bin, and only the outputs a spend can read, at their indexes: this record's
+		// outputs bin is the only copy of a parent output's value and script, and a spend above the
+		// checkpoint still reads them. bodyNotRetained recognises the shape.
+		batches[0] = append(batches[0], aerospike.NewBin(fields.Outputs.String(), keptOutputs(outputs, utxos)))
+		batches[0] = append(batches[0], aerospike.NewBin(binBodySkipped, true))
+	default:
 		batches[0] = append(batches[0], aerospike.NewBin(fields.Inputs.String(), inputs))
 		batches[0] = append(batches[0], aerospike.NewBin(fields.Outputs.String(), outputs))
 	}
@@ -1120,12 +1192,18 @@ func (s *Store) GetBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 //  4. Clears creating flag for all records
 //  5. Releases lock
 func (s *Store) StoreTransactionExternally(ctx context.Context, bItem *BatchStoreItem, binsToStore [][]*aerospike.Bin) {
+	blob, fileType := s.externalTxBlob(bItem)
+	if fileType == fileformat.FileTypeOutputs {
+		binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+	}
+
 	s.storeExternallyWithLock(
 		ctx,
 		bItem,
 		binsToStore,
-		bItem.tx.ExtendedBytes(),
-		fileformat.FileTypeTx,
+		blob,
+		fileType,
+		externalFileOverwrite(fileType),
 		"StoreTransactionExternally",
 	)
 }
@@ -1171,6 +1249,7 @@ func (s *Store) StorePartialTransactionExternally(ctx context.Context, bItem *Ba
 		binsToStore,
 		wrapper.Bytes(),
 		fileformat.FileTypeOutputs,
+		nil,
 		"StorePartialTransactionExternally",
 	)
 }
@@ -1270,6 +1349,7 @@ func (s *Store) storeExternallyWithLock(
 	binsToStore [][]*aerospike.Bin,
 	blobData []byte,
 	fileType fileformat.FileType,
+	fileOptions []options.FileOption,
 	funcName string,
 ) {
 	// Acquire semaphore to limit concurrent external storage operations
@@ -1339,7 +1419,8 @@ func (s *Store) storeExternallyWithLock(
 	// NOTE: Pass WithDeleteAt(0) to prevent DAH file creation. The pruner service will manage
 	// deletion of external files directly when pruning Aerospike records.
 	timeStart := time.Now()
-	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	writeOptions := append([]options.FileOption{options.WithDeleteAt(0)}, fileOptions...)
+	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}
@@ -1372,7 +1453,7 @@ func (s *Store) storeExternallyWithLock(
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
 	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
-		failErr := errors.NewProcessingError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
+		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
 		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
 			return
@@ -1397,7 +1478,7 @@ func (s *Store) storeExternallyWithLock(
 		// Do NOT clean up partial records - leave them for the next attempt to complete
 		// The creating bin in each record prevents UTXO spending until all records exist
 		// The defer will release the lock, allowing another process to finish the creation
-		failErr := errors.NewProcessingError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
+		failErr := errors.NewStorageError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
 		if recordMayExist(batchRecords[0].BatchRec()) {
 			// The master record makes the transaction exist, creating, so its
 			// spends must stay for the next attempt to complete it.
@@ -1424,7 +1505,9 @@ func (s *Store) storeExternallyWithLock(
 		//
 		// Without this cleanup attempt, creating flags would remain set indefinitely, requiring
 		// manual intervention. This ensures eventual consistency through automatic recovery.
-		clearErr := s.clearCreatingFlag(bItem.txHash, len(binsToStore))
+		// The master is another attempt's, so this one does not know its lane position: the
+		// pages it clears get none.
+		clearErr := s.clearCreatingFlag(bItem.txHash, len(binsToStore), lane.None)
 		if clearErr != nil {
 			// A mined create's caller may read ErrTxExists as done: the seeder and
 			// block assembly's coinbase store do. See creatingNotClearedError.
@@ -1439,7 +1522,7 @@ func (s *Store) storeExternallyWithLock(
 		return
 	}
 
-	clearErr := s.clearCreatingFlag(bItem.txHash, len(binsToStore))
+	clearErr := s.clearCreatingFlag(bItem.txHash, len(binsToStore), bItem.lanePosition())
 	if clearErr != nil && len(bItem.blockIDs) > 0 {
 		// A create that carries mined block info is not reliably reached by the
 		// recovery paths listed below. See creatingNotClearedError.
@@ -1544,8 +1627,20 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 		if isKeyExists(err) {
 			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
 		}
+		if isInDoubt(err) {
+			// The lock may have been written before the timeout. The token fence
+			// removes only this attempt's lock, so a retry can usually create the
+			// records. A write the server applies after this delete leaves the lock
+			// until its TTL, as a failed release does.
+			if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
+				s.logger.Warnf("[acquireLock] Failed to release uncertain lock: %v", releaseErr)
+			}
+		}
 
-		return nil, "", errors.NewProcessingError("failed to acquire lock", err)
+		// Any other failure is this node's store not answering (a permit wait, a
+		// timeout, an overloaded server), never a judgement on the transaction. A
+		// StorageError is retried by quick validation and keeps a legacy block parked.
+		return nil, "", errors.NewStorageError("failed to acquire lock", err)
 	}
 
 	return lockKey, token, nil
@@ -1578,7 +1673,17 @@ func (s *Store) releaseLock(lockKey *aerospike.Key, token string) error {
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.FilterExpression = aerospike.ExpEq(aerospike.ExpStringBin("lock_token"), aerospike.ExpStringVal(token))
 
-	existed, err := s.client.Delete(policy, lockKey)
+	var (
+		existed bool
+		err     aerospike.Error
+	)
+
+	if s.lockDeleteFn != nil {
+		existed, err = s.lockDeleteFn(policy, lockKey)
+	} else {
+		existed, err = s.client.Delete(policy, lockKey)
+	}
+
 	if err != nil {
 		if isFilteredOut(err) {
 			s.logger.Debugf("[releaseLock] Lock record for key %v is now held by a different token; not ours to delete", lockKey)
@@ -1661,7 +1766,10 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 // clearCreatingFlag removes the creating flag from all records for a transaction
 // This is called after all records have been successfully created to allow UTXO spending
 // Uses expression filtering to only clear the bin on records that have it set
-func (s *Store) clearCreatingFlag(txHash *chainhash.Hash, numRecords int) error {
+// A pageLanePosition other than lane.None, which only the create that wrote the master passes,
+// is written onto each page record in the same write, so a page holds the master's position
+// before it can be spent.
+func (s *Store) clearCreatingFlag(txHash *chainhash.Hash, numRecords int, pageLanePosition uint64) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
 	// Expression filter: only update records where creating bin exists
@@ -1686,8 +1794,12 @@ func (s *Store) clearCreatingFlag(txHash *chainhash.Hash, numRecords int) error 
 
 		// Delete the creating bin entirely by setting to nil
 		// This saves storage space and makes absence of bin = not creating
-		op := aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))
-		writeOp := aerospike.NewBatchWrite(writePolicy, key, op)
+		ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))}
+		if i > 0 && pageLanePosition != lane.None {
+			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(pageLanePosition))))))
+		}
+
+		writeOp := aerospike.NewBatchWrite(writePolicy, key, ops...)
 
 		if i == 0 {
 			masterWrite = writeOp

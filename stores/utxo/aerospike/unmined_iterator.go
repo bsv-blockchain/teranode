@@ -34,7 +34,10 @@ type unminedTxIterator struct {
 	conflictingMode bool   // when true, emits records where conflicting=true regardless of unminedSince
 	// skipMissingExternal leaves out an external record whose file is not found,
 	// rather than failing the scan. Only block assembly's load asks for it.
-	skipMissingExternal    bool
+	skipMissingExternal bool
+	// bodylessSkipped counts the records with no inputs bin that skipMissingExternal also
+	// leaves out (see utxostore_skipTxBodyBelowCheckpoint).
+	bodylessSkipped        atomic.Int64
 	missingExternalSkipped atomic.Int64
 	err                    error
 	done                   bool
@@ -236,6 +239,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.UnminedSince.String(),
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 	case it.conflictingMode:
 		// Conflicting mode: full scan, no server-side index filter. Client-side
@@ -252,6 +256,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.IsCoinbase.String(),
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 	default:
 		// Non-pruner mode: always apply unmined filter (index-based query)
@@ -278,6 +283,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			// blockassembly_storeTxInpointsForSubtreeMeta says
 			fields.External.String(),
 			fields.Inputs.String(),
+			binBodySkipped,
 		}
 
 		// At utxostore_laneMigration shadow block assembly keeps each tx's own lane position in
@@ -664,6 +670,13 @@ func (it *unminedTxIterator) processPrunerRecord(ctx context.Context, bins map[s
 
 	txInpoints, err := it.processTransactionInpoints(ctx, &transactionData{hash: hash, unminedSince: unminedSince}, bins)
 	if err != nil {
+		if bodyNotRetained(bins) {
+			// Stored without its inputs below the checkpoint (utxostore_skipTxBodyBelowCheckpoint,
+			// or trimmed with more inputs than it keeps references for) and since un-mined: its
+			// parents are unknown, so they cannot be preserved.
+			it.store.logger.Warnf("[unminedTxIterator][%s] unmined transaction stored without its inputs: its parents cannot be preserved", hash.String())
+		}
+
 		// In pruner mode, skip records with inpoint errors rather than failing
 		return nil, nil
 	}
@@ -753,6 +766,10 @@ func (it *unminedTxIterator) Next(ctx context.Context) ([]*utxo.UnminedTransacti
 					it.store.logger.Errorf("[unminedTxIterator] left out %d unmined transactions whose external file is missing; if that is every external transaction, check the external store is mounted and configured", skipped)
 				}
 
+				if skipped := it.bodylessSkipped.Load(); skipped > 0 {
+					it.store.logger.Warnf("[unminedTxIterator] left out %d unmined transactions stored without their inputs", skipped)
+				}
+
 				it.closeWithLogging()
 				return nil, nil
 			}
@@ -837,6 +854,16 @@ func (it *unminedTxIterator) processTransactionInpoints(ctx context.Context, txD
 	external, ok := bins[fields.External.String()].(bool)
 	if !ok || !external {
 		return it.processInternalTransactionInpoints(bins)
+	}
+
+	// A record trimmed below the checkpoint keeps its parents in the inputs bin; .outputs has none.
+	if bins[fields.Inputs.String()] != nil {
+		return trimmedTxInpoints(bins)
+	}
+
+	// Trimmed with more inputs than it keeps references for: its parents are not recorded anywhere.
+	if bodyNotRetained(bins) {
+		return subtree.TxInpoints{}, errors.NewProcessingError("[unminedTxIterator][%s] the record holds no inputs, so its parents cannot be resolved", txData.hash.String())
 	}
 
 	return it.processExternalTransactionInpoints(ctx, &txData.hash)

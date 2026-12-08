@@ -335,9 +335,8 @@ type Server struct {
 	catchupPrefetchBudget      *semaphore.Weighted
 	catchupPrefetchBudgetBytes int64
 
-	// fetchSubtreeDataForBlockFn is the function used by blockWorker to fetch
-	// subtree data for a block. Production code always uses the real method;
-	// tests override this field before dispatching work to blockWorker.
+	// fetchSubtreeDataForBlockFn, when set, replaces fetchSubtreeDataForCatchup in blockWorker.
+	// Production leaves it nil; tests set it before dispatching work to blockWorker.
 	fetchSubtreeDataForBlockFn func(ctx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error)
 
 	// peerCircuitBreakers manages circuit breakers for each peer to prevent
@@ -574,7 +573,6 @@ func New(
 		p2pClient:           p2pClient,
 	}
 
-	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
 	bVal.catchupFunc = bVal.catchup
 
 	// Seed the cache-bust token randomly so a restarted node does not request
@@ -861,7 +859,7 @@ func (u *Server) Init(ctx context.Context) (err error) {
 	// that served a corrupt block body (bitcoin-sv/teranode#4692) with correct attribution to
 	// the serving peer — wired inside the constructor before any worker goroutine starts.
 	if u.blockValidation == nil {
-		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient)
+		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient, &peerSubtreeRecovery{server: u})
 	}
 
 	u.wireValidationInFlight()
@@ -2135,14 +2133,14 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	block.Height = settledHeight
 
 	// Unified below-checkpoint route: legacy blocks go through the same quick-validation
-	// machinery as native catchup (default off). Re-evaluated on the settled height, which is
-	// what every consumer downstream reads.
+	// machinery as native catchup. Re-evaluated on the settled height, which is what every
+	// consumer downstream reads.
 	unifiedRoute := u.legacyUnifiedRoute(block, baseURL, headerProven)
 
 	// Reaching full validation for an eligible block is meant to be rare: netsync refuses to
 	// commit an unproven eligible record before it makes this call (HandleConvertedBlock), so
-	// this is the cache-replace race, a direct RPC, or a netsync whose route flags disagree
-	// with this service's. It is logged because it is the slow, correct path, and an operator
+	// this is the cache-replace race, a direct RPC, or a netsync whose copy of
+	// blockvalidation_quick_validate_below_checkpoint disagrees with this service's. It is logged because it is the slow, correct path, and an operator
 	// seeing it at volume has a provenance problem to look at, not a validation one.
 	if !unifiedRoute && !headerProven && u.legacyUnifiedEligible(block, baseURL) {
 		u.logger.Warnf("[processBlockFound][%s] legacy block at height %d is eligible for the unified route but carries no header proof; taking full validation", hash.String(), block.Height)
@@ -2150,13 +2148,13 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 
 	// Wait for block assembly to be ready before processing the block
 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, u.logger, u.blockAssemblyClient, block.Height, u.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
-		if u.legacyUnifiedEligible(block, baseURL) {
-			// A parked gate is a local condition for every eligible legacy block, proven or
-			// not, so this keys on eligibility rather than on the route taken: the wait
-			// returns a ProcessingError, which legacy sync's park reads as a rejection and
-			// answers by deleting its only copy of the block. Wrap so legacy sync neither
-			// rejects the block nor rotates the peer.
-			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d on the unified route", hash.String(), block.Height, err)
+		if baseURL == "legacy" {
+			// A parked gate is a local condition for every legacy block, on any route and
+			// proven or not: when the wait runs out of retries it returns a ProcessingError,
+			// which legacy sync's park reads as a rejection and answers by deleting its only
+			// copy of the block. Wrap every wait failure so legacy sync neither rejects the
+			// block nor rotates the peer. Other callers keep the wait's own error.
+			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d", hash.String(), block.Height, err)
 		}
 
 		// block-assembly is still behind, so we cannot process this block
@@ -2308,8 +2306,8 @@ func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Bloc
 // computed by netsync's header cache (headerCache.Proven: the hash sits in an
 // internally linked header run at or below a height a matched pinned checkpoint
 // commits) and carried on the request because block bytes cannot carry it. This
-// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's
-// quickValidationAllowed is the other half.
+// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's refusal of an
+// unproven record before this RPC (HandleConvertedBlock) is the other half.
 //
 // An eligible block without the proof falls to ValidateBlockWithOptions. That is
 // correct for a legacy record because netsync writes its structure files as
@@ -2324,32 +2322,29 @@ func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerPr
 	return headerProven && u.legacyUnifiedEligible(block, baseURL)
 }
 
-// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute:
-// legacy-sourced, operator opted into both the outpoint-only fast path and the
-// unified route, and the shared eligibility gate holds (store capability +
-// hardcoded checkpoint boundary via model.OutpointOnlyEligible, never the
-// operator catchup override). It says nothing about which chain the block is on;
-// legacyUnifiedRoute adds that. The parent-missing guard in processBlockFound
-// reads this one on purpose, so an unproven legacy orphan is refused rather than
-// diverted to catch-up.
+// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute: the
+// block is legacy-sourced, at or below the highest HARDCODED checkpoint (never the
+// operator catch-up override), and quick validation is not switched off. It holds on
+// every UTXO store: quick validation chooses its spend mode separately
+// (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
+// chain the block is on; legacyUnifiedRoute adds that.
 //
-// On a store that nets below the checkpoint (model.NettedRouteAt) this service's own copy of
-// blockvalidation_legacy_unified_below_checkpoint is not read: full validation of such a block
-// is not possible. Netsync's unifiedRoute and model.OutpointOnlyEligible ignore both route
-// settings on such a store too, so legacy and block validation agree on the route whatever
-// either service's copies say (per-service overrides or split pods).
+// blockvalidation_quick_validate_below_checkpoint off sends legacy blocks below the checkpoint
+// to full validation, as it does catch-up blocks; a block whose quick validation started and
+// did not finish is still finished by quick validation (processBlockFound). A store that nets below the
+// checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
+// possible; netsync's unifiedRoute ignores it there too, so legacy and block validation agree
+// on the route whatever either service's copy says.
 func (u *Server) legacyUnifiedEligible(block *model.Block, baseURL string) bool {
-	// The return below requires model.OutpointOnlyEligible, so "the store nets" alone here is
-	// model.NettedRouteAt.
-	if !u.settings.BlockValidation.LegacyUnifiedBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
-		return false
-	}
-
 	if baseURL != "legacy" {
 		return false
 	}
 
-	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
+	if !u.settings.BlockValidation.QuickValidateBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
+		return false
+	}
+
+	return u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height)
 }
 
 // checkParentProcessingComplete ensures that a block's parent has completed validation

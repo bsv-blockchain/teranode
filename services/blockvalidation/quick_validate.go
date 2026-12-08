@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -24,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
@@ -2694,12 +2696,17 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 
 	// A record found already written means an earlier attempt or another route wrote this batch.
 	// Full validation also writes the unspendable transactions this list skips, so those that have
-	// a record are restamped too.
+	// a record are restamped too. With none found, the unspendable transactions are not looked up,
+	// and those count as stored without a record.
+	listedExisting := existingCount
+
 	if existingCount > 0 && len(unspendableTxs) > 0 {
 		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, collectExisting); err != nil {
 			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to look up the records of %d unspendable txs", block.Hash().String(), len(unspendableTxs), err)
 		}
 	}
+
+	unspendableWithoutRecord := len(unspendableTxs) - (existingCount - listedExisting)
 
 	// Update mined info for transactions that already existed. This handles the case where a
 	// previous attempt created UTXOs with a different block ID. Chunked via the shared helper
@@ -2721,7 +2728,7 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		}
 	}
 
-	u.readBatchLanePositions(ctx, existingTxHashes, unspendableTxs, unspendableIdx)
+	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
 
 	return nil
 }
@@ -2801,31 +2808,49 @@ func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []
 }
 
 // readBatchLanePositions reads back, at shadow, the lane positions of a batch's records that the
-// store did not create on this attempt, under one deadline (quickLaneReadTimeout). The position
-// the store took for an existing transaction was burned, so its record's own is read; a
-// transaction skipped as unspendable has a record only if it was stored before
-// (readSkippedLanePositions).
-func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, skippedTxs []*bt.Tx, skippedIdx []int) {
+// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and counts
+// withoutRecord transactions skipped as unspendable as stored without a record. The position the
+// store took for an existing transaction was burned, so its record's own is read. existing holds
+// the unspendable transactions the batch found a record for (collectWrittenUnspendables), so their
+// positions are read with the rest. The others are not read: the batch looks an unspendable
+// transaction up only when it found records already written, as the restamp with the block's ID
+// does, so the rows leave out exactly the records that restamp leaves out.
+func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, withoutRecord int) {
 	lanes := quickLanePositionsFrom(ctx)
-	if lanes == nil || (len(existing) == 0 && len(skippedTxs) == 0) {
+	if lanes == nil {
+		return
+	}
+
+	lanes.addNoRecord(withoutRecord)
+
+	countQuickLaneRecords(quickLaneWithoutRecord, withoutRecord)
+
+	if len(existing) == 0 {
 		return
 	}
 
 	laneCtx, cancel := context.WithTimeout(ctx, quickLaneReadTimeout)
 	defer cancel()
 
-	skipped := make(map[int][]*chainhash.Hash)
-	for i, tx := range skippedTxs {
-		skipped[skippedIdx[i]] = append(skipped[skippedIdx[i]], tx.TxIDChainHash())
-	}
-
-	for subtreeIdx, hashes := range skipped {
-		u.readSkippedLanePositions(laneCtx, lanes, subtreeIdx, hashes)
-	}
-
 	for subtreeIdx, hashes := range existing {
 		u.readExistingLanePositions(laneCtx, lanes, subtreeIdx, hashes)
 	}
+}
+
+// Outcomes of prometheusBlockValidationQuickLaneRecords.
+const (
+	quickLaneReadBack      = "read_back"
+	quickLaneWithoutRecord = "without_record"
+)
+
+// countQuickLaneRecords adds n records to outcome's count.
+func countQuickLaneRecords(outcome string, n int) {
+	if n <= 0 {
+		return
+	}
+
+	initPrometheusMetrics()
+	prometheusBlockValidationQuickLaneRecords.WithLabelValues(outcome).Add(float64(n))
 }
 
 // txApply is one transaction applyTxsWithRetry has to apply.
@@ -2834,26 +2859,21 @@ type txApply struct {
 }
 
 // detachedStoreCallBoundDefault is detachedStoreCallBound when no settings are wired: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and utxostore_spendRollbackTimeout
-// (120s).
-const detachedStoreCallBoundDefault = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const detachedStoreCallBoundDefault = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // detachedStoreCallBound is how long one store call of applyTxsWithRetry may run once it no
 // longer follows its caller's cancellation. The call is a spend-only SpendAndCreate: a batched
 // spend and, when that spend fails part-way, the rollback of the spends that succeeded. So the
-// bound is the spend's own budget (SpendWaitTimeout) plus the rollback's (SpendRollbackTimeout),
-// whose documentation names it the longest a failed or cancelled spend can block its caller.
+// bound is the spend's own budget plus the rollback's, whose documentation names it the longest a
+// failed or cancelled spend can block its caller, each as the stores resolve it: a setting of zero
+// or less takes its default.
 func (u *BlockValidation) detachedStoreCallBound() time.Duration {
 	if u.settings == nil {
 		return detachedStoreCallBoundDefault
 	}
 
-	bound := u.settings.UtxoStore.SpendWaitTimeout + u.settings.UtxoStore.SpendRollbackTimeout
-	if bound <= 0 {
-		return detachedStoreCallBoundDefault
-	}
-
-	return bound
+	return u.settings.UtxoStore.EffectiveSpendWaitTimeout() + u.settings.UtxoStore.EffectiveSpendRollbackTimeout()
 }
 
 // spendRetryBackoffDefault is the pause between spend retry attempts. Matches the
@@ -3025,9 +3045,62 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 	limit := u.settings.UtxoStore.SpendBatcherSize * u.settings.UtxoStore.SpendBatcherConcurrency * 2
 
-	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(ctx context.Context, item txApply) error {
-		if _, _, err := u.utxoStore.SpendAndCreate(ctx, item.tx, block.Height, utxo.WithSpendOnly(),
-			utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)); err != nil {
+	opts := []utxo.CreateOption{utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)}
+
+	// Quick validation creates no record for these transactions, so they have no lane position from
+	// it (full validation may have stored one earlier; a spend it already made is repeated here,
+	// and a repeat writes nothing to the slot). At shadow their spends send the checkpoint marker,
+	// which the Lua and native routes write into each parent's slot; the expression route, like
+	// every spend it makes, writes no slot, so its slots stay empty. Quick validation takes only blocks of a
+	// header chain proven against a hardcoded checkpoint (catchup's verifyCheckpointsAgainstHeaders,
+	// legacy sync's header proof), so a block at or below the highest checkpoint here is an ancestor
+	// of it and cannot be reorged, and the pruner's lane rule can take the spender as settled. An
+	// empty slot then still means a spend made without lanes.
+	// A catch-up checkpoint override replaces the hardcoded checkpoints in catch-up's header proof,
+	// so with one set the proof may not cover them, and the spends send no marker.
+	overridden := u.settings.BlockValidation.CatchupCheckpointHash != "" && u.settings.BlockValidation.CatchupCheckpointHeight != 0
+	if u.settings.UtxoStore.LaneMigration.Stamps() && !overridden && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
+	}
+
+	// A store that spends many transactions in one call gets them all first, in calls of about
+	// groupedSpendChunkSpends spends, so it can send the spends of one parent record together. A
+	// transaction that fails there goes through the per-transaction path below, as on any other
+	// store; a repeat of a spend it made is matched.
+	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
+		items = spendGroupedFirst(ctx, u.detachedStoreCallBound(), multi, block.Height, items, opts)
+
+		// The grouped call is detached, so a cancel during it is reported here rather than lost
+		// when every spend succeeded.
+		if err := ctx.Err(); err != nil {
+			return errors.NewContextCanceledError("[spendBatchWithRetry][%s] context cancelled during the grouped spend", block.Hash().String(), err)
+		}
+	}
+
+	checks := u.refusedSpendChecksBudget(ctx)
+	defer checks.stop()
+
+	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(storeCtx context.Context, item txApply) error {
+		spend := func(callCtx context.Context) ([]*utxo.Spend, error) {
+			_, spends, err := u.utxoStore.SpendAndCreate(callCtx, item.tx, block.Height, opts...)
+
+			return spends, err
+		}
+
+		spends, err := spend(storeCtx)
+		// A retry starts a new store call, so not once the block's context is done.
+		// The check runs under the call's check budget, not under the store call's bound, which the
+		// first spend may have used up.
+		if err != nil && u.retryAfterStuckFlags(checks, spends) && ctx.Err() == nil {
+			// The retry gets a store-call bound of its own, since the first spend and the check
+			// may have used up the one storeCtx carries.
+			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(storeCtx), u.detachedStoreCallBound())
+			defer cancel()
+
+			_, err = spend(retryCtx)
+		}
+
+		if err != nil {
 			if errors.IsRetryableError(err) {
 				return err
 			}
@@ -3037,6 +3110,52 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 		return nil
 	})
+}
+
+// groupedSpendChunkSpends is the spend count at which spendGroupedFirst closes a call, the same as
+// an Aerospike SpendMulti part. Whole transactions may carry a call over it.
+var groupedSpendChunkSpends = 1 << 18
+
+// spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
+// groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
+// Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
+// call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
+// before each call, as before each per-transaction call, so a cancel after that check does not stop
+// that call.
+func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+	failed := items[:0:0]
+
+	for start := 0; start < len(items); {
+		end, count := start, 0
+		for end < len(items) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(items[end].tx.Inputs)
+			end++
+		}
+
+		txs := make([]*bt.Tx, end-start)
+		for i, item := range items[start:end] {
+			txs[i] = item.tx
+		}
+
+		if ctx.Err() != nil {
+			return append(failed, items[start:]...)
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+		cancel()
+
+		for i, result := range results {
+			if result.Err != nil {
+				failed = append(failed, items[start+i])
+			}
+		}
+
+		start = end
+	}
+
+	return failed
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call
@@ -3070,6 +3189,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			utxo.WithSubtreeIdxs(subtreeIdxs),
 			utxo.WithTXIDs(txids),
 			utxo.WithBelowCheckpoint(),
+			utxo.WithCheckpointProven(),
 			utxo.WithLocked(lockUTXOs),
 			utxo.WithIgnoreLocked(true),
 			utxo.WithSkipExtendedInputs(outpointOnly),
@@ -3082,6 +3202,10 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 	failed := total + 1 // no pass has failed anything yet, so the first is progress
 
 	var lastErr error
+
+	// stuckChecked records a transaction and a refused parent once a check of that parent counts, so
+	// the parent is not checked again on every pass (retryAfterStuckFlagsOnce says what counts).
+	stuckChecked := make(map[stuckCheck]bool)
 
 	// carried marks, on a retry, the parents withParentsInList put back beside a failed child.
 	// They went through on an earlier pass of this call, so when they come back Existed they
@@ -3105,9 +3229,17 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		return errors.NewProcessingError(format+" (last retryable failure: %v)", append(params, retryable, lastHard)...)
 	}
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	// budget is maxRetries, plus one pass for each clear made on what would have been the last.
+	budget := maxRetries
+
+	// passChecks bounds the stuck-flag checks of one pass together, however many transactions the
+	// pass refuses.
+	passChecks := u.refusedSpendChecksBudget(ctx)
+	defer func() { passChecks.stop() }()
+
+	for attempt := 0; attempt <= budget; attempt++ {
 		if attempt > 0 {
-			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, maxRetries, len(txs), total, lastErr)
+			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, budget, len(txs), total, lastErr)
 			sleepUnlessDone(ctx, backoff)
 		}
 
@@ -3147,6 +3279,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		// existing without collecting them again (carried) or reads them back (collectExisting).
 		quickLanePositionsFrom(ctx).addCreated(results, subtreeIdxs)
 
+		passChecks.stop()
+		passChecks = u.refusedSpendChecksBudget(ctx)
+
 		// A retryable failure keeps its transaction for the next pass, and so does every
 		// transaction the store failed or skipped beside it, including the children it failed
 		// as ParentFailed, which are not retryable on their own. With no retryable failure, the
@@ -3154,6 +3289,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		var (
 			retryable, hard, passHard error
 			retry                     []int
+			// cleared is whether this pass cleared a refused parent's stuck flag, which earns its
+			// transaction one more pass even when no fewer transactions failed.
+			cleared bool
+			// stuckFree is this pass's answer for each refused parent checked, so the other children
+			// refused on it in the same pass reuse the answer instead of reading the parent again.
+			stuckFree = make(map[chainhash.Hash]bool)
 		)
 
 		for i, r := range results {
@@ -3166,6 +3307,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
+			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(passChecks, stuckChecked, stuckFree, txids[i], r.Spends):
+				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
+				// before the retryable case, since a storage error on another input puts a retryable
+				// code in the same error.
+				retryable = r.Err
+				cleared = true
 			case r.Err != nil && errors.IsRetryableError(r.Err):
 				retryable = r.Err
 			default:
@@ -3198,8 +3345,14 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			return nil
 		}
 
-		if len(retry) >= failed {
+		if len(retry) >= failed && !cleared {
 			return giveUp("[applyList][%s] %d of %d transactions failed again with no progress, giving up", retryable, block.Hash().String(), len(retry), total)
+		}
+
+		// A clear on the last pass still earns its pass. Each pair of a transaction and a parent
+		// it was refused on clears at most once, so this adds at most one pass per pair.
+		if cleared && attempt == budget {
+			budget++
 		}
 
 		failed = len(retry)
@@ -3225,7 +3378,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		txs, txids, subtreeIdxs, carried = nextTxs, nextTxIDs, nextIdxs, nextCarried
 	}
 
-	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, maxRetries)
+	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, budget)
 }
 
 // withParentsInList returns the positions in failed, with the position of every parent in the
@@ -3277,14 +3430,34 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 
 	storeCallBound := u.detachedStoreCallBound()
 
+	checks := u.refusedSpendChecksBudget(ctx)
+	defer checks.stop()
+
 	for i, tx := range txs {
 		var (
 			err     error
 			created *meta.Data
+			spends  []*utxo.Spend
 		)
 
 		// A transient store error is retried, as the per-transaction waves retried it; a
 		// repeat of the same transaction is accepted as the same spends and create.
+		// A call, once started, runs to its end, as on the list and the spend path: a combined
+		// call cancelled between its spend and its create would leave the create's outcome unknown.
+		apply := func() {
+			callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCallBound)
+			defer cancel()
+
+			created, spends, err = u.utxoStore.SpendAndCreate(callCtx, tx, block.Height,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height, SubtreeIdx: subtreeIdxs[i]}),
+				utxo.WithCheckpointProven(),
+				utxo.WithLocked(lockUTXOs),
+				utxo.WithIgnoreLocked(true),
+				utxo.WithSkipExtendedInputs(outpointOnly),
+				utxo.WithSkipUTXOHashCheck(outpointOnly),
+				utxo.WithCaller(utxo.CallerBlockValidation))
+		}
+
 		for attempt := 0; attempt <= maxRetries; attempt++ {
 			if attempt > 0 {
 				sleepUnlessDone(ctx, backoff)
@@ -3294,23 +3467,16 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 				return errors.NewContextCanceledError("[applyOneByOne][%s] context cancelled", block.Hash().String(), ctx.Err())
 			}
 
-			// A call, once started, runs to its end, as on the list and the spend path: a
-			// combined call cancelled between its spend and its create would leave the
-			// create's outcome unknown.
-			callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCallBound)
-			created, _, err = u.utxoStore.SpendAndCreate(callCtx, tx, block.Height,
-				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height, SubtreeIdx: subtreeIdxs[i]}),
-				utxo.WithLocked(lockUTXOs),
-				utxo.WithIgnoreLocked(true),
-				utxo.WithSkipExtendedInputs(outpointOnly),
-				utxo.WithSkipUTXOHashCheck(outpointOnly),
-				utxo.WithCaller(utxo.CallerBlockValidation))
-
-			cancel()
+			apply()
 
 			if err == nil || !errors.IsRetryableError(err) {
 				break
 			}
+		}
+
+		// A spend refused for a parent's stuck flag gets one more call once the flag is cleared.
+		if err != nil && !errors.Is(err, errors.ErrTxExists) && u.retryAfterStuckFlags(checks, spends) && ctx.Err() == nil {
+			apply()
 		}
 
 		switch {
@@ -3872,4 +4038,135 @@ func (u *BlockValidation) mustStayOnQuickValidation(block *model.Block) bool {
 // read, so the runtime refusal and the startup refusal cannot drift apart.
 func (u *BlockValidation) mustStayOnQuickValidationAt(height uint32) bool {
 	return model.NettedRouteAt(u.settings, u.utxoStore, height)
+}
+
+// refusedSpendCheck is the stuck-flag check for a block's spend the store refused. Block validation
+// spends with IgnoreLocked, so only TX_CREATING reaches it, and only Aerospike returns it
+// (utxo.NewRefusedSpendCheck says what each lane migration step does).
+func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
+	if u.settings == nil {
+		return utxo.RefusedSpendCheck{}
+	}
+
+	check := utxo.NewRefusedSpendCheck(u.utxoStore, u.settings.UtxoStore.LaneMigration, u.blockchainClient, lanereader.Current(), utxo.CallerBlockValidation.String())
+	if u.stuckFlagJudge != nil && check.Active() {
+		check.Judge = u.stuckFlagJudge
+	}
+
+	check.Timeout = u.stuckFlagCheckTimeout
+
+	return check
+}
+
+// refusedSpendChecksBudget bounds a site's stuck-flag checks together by one check's bound, so a
+// block with many refused transactions waits on its checks for that long at most, per call or pass.
+// The bound starts at the first check, so the spends before it do not use it up. A check started
+// after it has passed stops at once, and its transaction keeps its error.
+func (u *BlockValidation) refusedSpendChecksBudget(ctx context.Context) *refusedSpendChecks {
+	bound := u.stuckFlagCheckTimeout
+	if bound <= 0 {
+		bound = utxo.RefusedSpendCheckTimeout
+	}
+
+	return &refusedSpendChecks{parent: ctx, bound: bound}
+}
+
+// refusedSpendChecks is the shared budget refusedSpendChecksBudget returns.
+type refusedSpendChecks struct {
+	once   sync.Once
+	parent context.Context
+	bound  time.Duration
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// context returns the budget's context, starting its bound on the first call.
+func (c *refusedSpendChecks) context() context.Context {
+	c.once.Do(func() { c.ctx, c.cancel = context.WithTimeout(c.parent, c.bound) })
+
+	return c.ctx
+}
+
+// stop releases the budget's timer, if a check started it.
+func (c *refusedSpendChecks) stop() {
+	c.once.Do(func() {})
+
+	if c.cancel != nil {
+		c.cancel()
+	}
+}
+
+// retryAfterStuckFlags checks the parents of the spends the store refused for a stuck flag, and
+// reports whether the spend should be tried once more: only at lanes, after every refused parent was
+// cleared or found already clear. At shadow and rows the check clears nothing and it reports false.
+func (u *BlockValidation) retryAfterStuckFlags(checks *refusedSpendChecks, spends []*utxo.Spend) bool {
+	parents := utxo.RefusedSpendParents(spends)
+	if len(parents) == 0 {
+		return false
+	}
+
+	return u.refusedSpendCheck().Check(checks.context(), u.logger, parents)
+}
+
+// stuckCheck is one refused parent of one transaction of a list.
+type stuckCheck struct {
+	tx, parent chainhash.Hash
+}
+
+// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A parent the
+// transaction's spends were refused on is checked on each pass that names it until a check counts:
+// at lanes one that leaves it free, cleared or found already clear, which earns a pass, so the passes
+// this earns are bounded; at shadow and rows the first, so each parent is counted once. A check that
+// leaves it stuck at lanes runs again, since a creation lock held at the first check may have expired
+// by the next pass.
+func (u *BlockValidation) retryAfterStuckFlagsOnce(checks *refusedSpendChecks, checked map[stuckCheck]bool, passFree map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
+	check := u.refusedSpendCheck()
+
+	var (
+		unchecked bool
+		toCheck   []chainhash.Hash
+		retry     = check.Clears()
+	)
+
+	// note records a parent's answer for this transaction: at lanes a parent left free is checked
+	// for it, at shadow and rows any parent the check reached is.
+	note := func(parent chainhash.Hash, free bool) {
+		if free || !check.Clears() {
+			checked[stuckCheck{tx: txid, parent: parent}] = true
+		}
+
+		retry = retry && free
+	}
+
+	for _, parent := range utxo.RefusedSpendParents(spends) {
+		if checked[stuckCheck{tx: txid, parent: parent}] {
+			continue
+		}
+
+		unchecked = true
+
+		if free, answered := passFree[parent]; answered {
+			note(parent, free)
+		} else {
+			toCheck = append(toCheck, parent)
+		}
+	}
+
+	if !unchecked {
+		return false
+	}
+
+	if len(toCheck) > 0 {
+		free, reached := check.CheckEach(checks.context(), u.logger, toCheck)
+		for i, parent := range toCheck[:reached] {
+			passFree[parent] = free[i]
+			note(parent, free[i])
+		}
+
+		if reached < len(toCheck) {
+			retry = false
+		}
+	}
+
+	return retry
 }

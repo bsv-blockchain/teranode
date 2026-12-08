@@ -64,6 +64,12 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 				return err
 			}
 
+			// A record without its body (below the checkpoint with utxostore_skipTxBodyBelowCheckpoint
+			// on) names no parents, so they cannot be updated; refuse it rather than mark half of it.
+			if txMeta.Tx == nil {
+				return errors.NewProcessingError("[SetConflicting][%s] the store holds no body for this transaction, so its parents cannot be updated", txHash.String())
+			}
+
 			txs[idx] = txMeta.Tx
 
 			return nil
@@ -72,6 +78,16 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
+	}
+
+	// A trimmed record's transaction has no inputs: its txid cannot be recomputed and the parent
+	// spends to release are not known, so it is refused before anything is written.
+	for idx, tx := range txs {
+		if tx != nil {
+			if err := utxo.RequireRecordedInputs(tx, &txHashes[idx]); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
@@ -234,8 +250,14 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 		return nil, err
 	}
 
-	if txMeta == nil || txMeta.Tx == nil {
+	if txMeta == nil {
 		return nil, errors.NewTxNotFoundError("[SpendsMadeBy][%s] no transaction", txHash.String())
+	}
+
+	if txMeta.Tx == nil {
+		// Present, but stored without its body (utxostore_skipTxBodyBelowCheckpoint): its spends
+		// are unknown, which is not the same answer as a transaction that is not there.
+		return nil, errors.NewProcessingError("[SpendsMadeBy][%s] the store holds no body for this transaction, so its spends cannot be listed", txHash.String())
 	}
 
 	return utxo.SpendsForTx(txMeta.Tx)

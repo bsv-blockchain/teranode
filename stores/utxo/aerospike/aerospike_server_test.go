@@ -1658,6 +1658,16 @@ func TestSmokeTests(t *testing.T) {
 		tests.Spend(t, store)
 	})
 
+	t.Run("aerospike_stuck_locked_flag", func(t *testing.T) {
+		store := newStore(t, false)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		tests.StuckLockedFlag(t, ctx, store)
+		tests.StuckLockedFlagByLaneRow(t, ctx, store)
+	})
+
 	t.Run("aerospike_reset", func(t *testing.T) {
 		store := newStore(t, true)
 
@@ -1680,6 +1690,7 @@ func TestSmokeTests(t *testing.T) {
 		store := newStore(t, true)
 
 		tests.SetMined(t, store)
+		tests.SetMinedMissingRecord(t, store)
 	})
 
 	t.Run("aerospike_conflicting", func(t *testing.T) {

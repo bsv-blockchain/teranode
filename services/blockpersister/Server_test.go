@@ -832,7 +832,23 @@ func (m *MockBlockchainClient) LaneMapRows(context.Context, uint32) ([]lane.MapR
 func (m *MockBlockchainClient) InsertLaneMapRows(context.Context, *chainhash.Hash, []lane.MapRow) error {
 	return nil
 }
+func (m *MockBlockchainClient) LaneConversionFinished(context.Context) (bool, error) {
+	return false, nil
+}
+
 func (m *MockBlockchainClient) LaneCapGrants(context.Context, uint32) ([]lane.CapGrant, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) InsertLaneFloors(context.Context, *chainhash.Hash, []lane.Floor) error {
+	return nil
+}
+func (m *MockBlockchainClient) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+func (m *MockBlockchainClient) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
 	return nil, nil
 }
 func (m *MockBlockchainClient) IsFullyReady(ctx context.Context) (bool, error) { return true, nil }
@@ -879,6 +895,10 @@ func (m *MockBlockchainClient) ScheduleBlobDeletion(ctx context.Context, blobKey
 }
 
 func (m *MockBlockchainClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	return false, nil
+}
+
+func (m *MockBlockchainClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
 	return false, nil
 }
 

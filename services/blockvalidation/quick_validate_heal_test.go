@@ -286,15 +286,20 @@ func (h *preBindHarness) cutQuickValidation(f interruptedBlock, cut interruption
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 
-	store := h.bv.utxoStore
-	h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
-
-	defer func() { h.bv.utxoStore = store }()
-
 	h.bv.settings.BlockValidation.SubtreeBatchPrefetchDepth = 0
 
-	_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
-	require.Error(h.t, err, "precondition: the cut must stop the run")
+	if cut == notCut {
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		require.NoError(h.t, err, "precondition: the run finishes")
+	} else {
+		store := h.bv.utxoStore
+		h.bv.utxoStore = &cutStore{Store: store, firstWave: cut.firstWave, spends: cut.spends, onCut: cancel}
+
+		_, err := h.bv.processBlockSubtrees(ctx, f.block, false, nil)
+		h.bv.utxoStore = store
+
+		require.Error(h.t, err, "precondition: the cut must stop the run")
+	}
 
 	root := f.block.Subtrees[0]
 
@@ -311,11 +316,29 @@ type interruptionCut struct {
 	spends    int
 }
 
+// notCut is a run that finishes: quick validation writes every record it does not skip.
+var notCut = interruptionCut{name: "not cut", firstWave: -1}
+
 var interruptionCuts = []interruptionCut{
 	{name: "cut after zero creates", firstWave: 0},
 	{name: "cut after three creates", firstWave: 3},
 	{name: "cut after all creates", firstWave: 7},
 	{name: "cut during the spends", firstWave: 7, spends: 2},
+}
+
+// interruptionCutNamed returns the interruptionCut called name.
+func interruptionCutNamed(t *testing.T, name string) interruptionCut {
+	t.Helper()
+
+	for _, cut := range interruptionCuts {
+		if cut.name == name {
+			return cut
+		}
+	}
+
+	t.Fatalf("no interruption cut named %q", name)
+
+	return interruptionCut{}
 }
 
 // outputSpenders reads who spends each output f's transactions spend: the stored parents' and
@@ -435,11 +458,11 @@ func TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock(t *testing.T
 }
 
 // finishByCatchupWithQuickValidationOff runs block through catch-up's block loop with
-// blockvalidation_catchup_allow_quick_validation off and a checkpoint proven at the block's height.
+// blockvalidation_quick_validate_below_checkpoint off and a checkpoint proven at the block's height.
 func (h *preBindHarness) finishByCatchupWithQuickValidationOff(block *model.Block) error {
 	h.t.Helper()
 
-	h.bv.settings.BlockValidation.CatchupAllowQuickValidation = false
+	h.bv.settings.BlockValidation.QuickValidateBelowCheckpoint = false
 	h.bv.settings.BlockValidation.OptimisticMining = false
 	subtrees := &subtreevalidation.MockSubtreeValidation{}
 	subtrees.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -751,6 +774,47 @@ func TestSetMined_StoredWithoutItsRecords_HealsByRewritingThem(t *testing.T) {
 		require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
 		h.requireEveryRecordTagged(f)
 	})
+
+	// Quick validation writes no record for an unspendable transaction and spends its input after the
+	// batch's creates. Finished or cut before that spend, setMined fails on the missing record, and the
+	// heal writes it with its input spent by it.
+	for _, tc := range []struct {
+		name string
+		cut  interruptionCut
+		// inputSpent is whether the run spent the unspendable transaction's input before the heal.
+		inputSpent bool
+	}{
+		{name: "a finished run's skipped record is written by the heal", cut: notCut, inputSpent: true},
+		{name: "cut before the unspendable transaction's spend, the heal spends its input", cut: interruptionCutNamed(t, "cut after all creates")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPreBindHarness(t, nil)
+			h.useCheckpointAbove()
+			h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+			h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+			f := h.interruptedBlockBuilt(-1, true)
+			h.storedWithoutItsRecords(f, tc.cut)
+
+			unspendable := f.txs[7]
+			in := unspendable.Inputs[0]
+			spent := fmt.Sprintf("%s:%d", in.PreviousTxIDStr(), in.PreviousTxOutIndex)
+
+			spenderBefore := ""
+			if tc.inputSpent {
+				spenderBefore = unspendable.TxID()
+			}
+
+			require.Equal(t, spenderBefore, h.outputSpenders(f)[spent], "precondition: the input's spender before the heal")
+
+			err := h.bv.setTxMinedStatus(h.ctx, f.block.Hash())
+			require.Error(t, err, "precondition: setMined fails on the missing record")
+
+			require.NoError(t, h.bv.retrySetMinedAfterHeal(h.ctx, f.block.Hash(), err))
+			h.requireEveryRecordTagged(f)
+			require.Equal(t, unspendable.TxID(), h.outputSpenders(f)[spent], "the input is spent by the unspendable transaction")
+		})
+	}
 
 	// Each case leaves setMined's failure and then heals the block with a second call where it says.
 	for _, tc := range []struct {
@@ -1348,7 +1412,7 @@ func crashRun(t *testing.T, mode crashMode, at int, lostReply bool, recoverBlock
 // crashRunOf is crashRun, on a block with an unspendable transaction when unspendable, with quick
 // validation skipping such a transaction's record as blockvalidation_skipUnspendableTxStorageDuringCatchup does.
 func crashRunOf(t *testing.T, mode crashMode, unspendable bool, at int, lostReply bool, recoverBlock func(h *preBindHarness, f interruptedBlock) error) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = unspendable
 	h.openFileChain()
@@ -1457,6 +1521,8 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error { return h.recoverByCatchup(f.block) })
 					require.Empty(t, failure)
 				})
@@ -1469,7 +1535,7 @@ func TestQuickValidate_KillAtEveryWrite_CatchupRecovers(t *testing.T) {
 // stored without the records its cut quick validation never wrote, then runs the step again in the
 // next process.
 func crashHealRun(t *testing.T, mode crashMode, leave func(h *preBindHarness, f interruptedBlock), at int, lostReply bool) (names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 
 	f := h.interruptedBlock()
 	leave(h, f)
@@ -1538,6 +1604,8 @@ func TestSetMined_KillAtEveryWriteOfTheHeal_NextRunRecovers(t *testing.T) {
 				for at := 1; at <= len(names); at++ {
 					for _, lostReply := range []bool{false, true} {
 						t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+							t.Parallel() // each kill run has stores of its own
+
 							_, failure := crashHealRun(t, mode, start.leave, at, lostReply)
 							require.Empty(t, failure)
 						})
@@ -1558,6 +1626,8 @@ func TestQuickValidate_KillAtEveryWrite_LegacyAloneRecovers(t *testing.T) {
 		for at := 1; at <= len(names); at++ {
 			for _, lostReply := range []bool{false, true} {
 				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
 					_, failure := crashRunOf(t, mode, true, at, lostReply, func(h *preBindHarness, f interruptedBlock) error {
 						if stored, _ := h.chain.GetBlockExists(h.ctx, f.block.Hash()); !stored {
 							h.fullValidationCreates(f)
@@ -1614,11 +1684,22 @@ func forEachCrashModeOn(t *testing.T, backends []string, fn func(t *testing.T, m
 
 // newCrashHarness is a preBindHarness on mode's store and lock setting.
 func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
-	h := newPreBindHarness(t, nil)
+	h := newCrashHarnessWithoutChain(t, mode)
+	h.openMemoryChain()
+
+	return h
+}
+
+// newCrashHarnessWithoutChain is newCrashHarness with no blockchain store, for a kill run, which
+// opens its own in a file before it stores a block.
+func newCrashHarnessWithoutChain(t *testing.T, mode crashMode) *preBindHarness {
+	h := newPreBindHarnessWithoutStores(t, nil)
 	h.useCheckpointAbove()
 	h.bv.settings.BlockValidation.QuickValidateSkipUtxoLock = mode.skipLock
 
 	if mode.backend != "aerospike" {
+		h.useUtxoStore(h.openSQLUtxoStore())
+
 		return h
 	}
 
@@ -1628,8 +1709,7 @@ func newCrashHarness(t *testing.T, mode crashMode) *preBindHarness {
 	require.NoError(t, err)
 	require.NoError(t, store.SetBlockHeight(preBindHeight))
 
-	h.utxoStore = store
-	h.bv.utxoStore = store
+	h.useUtxoStore(store)
 
 	return h
 }
@@ -1880,6 +1960,8 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 							}
 
 							t.Run(fmt.Sprintf("%s lost reply %t", name, lostReply), func(t *testing.T) {
+								t.Parallel() // each kill run has stores of its own
+
 								got, _, failure := wideCrashRun(t, mode, wide.tx, order, name, lostReply, waitTTL)
 								require.Empty(t, failure)
 								require.Equal(t, want, got, "every record and spend must match a clean run")
@@ -1899,7 +1981,7 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 // wideCrashRun is crashRun with txs[wideTx] three records long on an Aerospike store, killed at
 // the write named target, or never when target is "". It returns the recovered records and spends.
 func wideCrashRun(t *testing.T, mode crashMode, wideTx int, order []int, target string, lostReply, waitTTL bool) (got map[string]string, names []string, failure string) {
-	h := newCrashHarness(t, mode)
+	h := newCrashHarnessWithoutChain(t, mode)
 	h.bv.settings.DataFolder = t.TempDir()
 	h.openFileChain()
 
@@ -2327,7 +2409,7 @@ func TestHealIncompleteQuickValidation_RewritesLaneBitmaps(t *testing.T) {
 			}
 
 			require.True(t, blockMined(t, f))
-			require.Equal(t, rowsOf(t, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position")
+			require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, f.txs)), storedRows(t, f), "rows hold every record's position and the coinbase's")
 		})
 	}
 }
