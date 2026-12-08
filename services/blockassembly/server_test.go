@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -420,13 +422,19 @@ func setupServer(t *testing.T) (*BlockAssembly, *memory.Memory) {
 }
 
 func setupServerWithSettings(t *testing.T, configure func(*settings.Settings)) (*BlockAssembly, *memory.Memory) {
+	return setupServerWithContext(t, context.Background(), configure)
+}
+
+// setupServerWithContext is setupServerWithSettings under parent, for a caller whose t never runs its
+// cleanups (a benchmark's): ending parent stops the server's background goroutines.
+func setupServerWithContext(t *testing.T, parent context.Context, configure func(*settings.Settings)) (*BlockAssembly, *memory.Memory) {
 	common := testutil.NewCommonTestSetup(t)
 	configure(common.Settings)
 
 	subtreeStore := testutil.NewMemoryBlobStore()
 
 	// Create a cancellable context for proper cleanup
-	ctx, cancel := context.WithCancel(common.Ctx)
+	ctx, cancel := context.WithCancel(parent)
 
 	// Use real blockchain client with memory SQLite instead of mock
 	blockchainClient := testutil.NewMemorySQLiteBlockchainClient(common.Logger, common.Settings, t)
@@ -782,6 +790,10 @@ func TestGetBlockAssemblyStateCoverage(t *testing.T) {
 			assert.GreaterOrEqual(t, resp.TxCount, uint64(0))
 			assert.GreaterOrEqual(t, resp.SubtreeCount, uint32(0))
 			assert.NotEmpty(t, resp.BlockAssemblyState)
+			// Start has published the block it resumed from.
+			require.True(t, resp.ReportsProcessedBlock)
+			require.NotNil(t, resp.ProcessedBlock)
+			require.Equal(t, resp.CurrentHeight, resp.ProcessedBlock.Height)
 		} else {
 			// Error case also provides coverage
 			assert.NotNil(t, err)
@@ -2433,28 +2445,116 @@ func TestStoreRetryErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("handleRetryLogic with context cancellation", func(t *testing.T) {
+	// a retry whose context ends, during its backoff or after it with no processor left to read the
+	// channel, is cancelled rather than left unsettled on a blocked send
+	for name, afterBackoff := range map[string]bool{"during the backoff": false, "after the backoff": true} {
+		t.Run("handleRetryLogic with context cancellation "+name, func(t *testing.T) {
+			server, _ := setupServer(t)
+			setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
+
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			subtreeRetry := &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				retries:      1,
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if !afterBackoff {
+				cancel()
+			}
+
+			server.handleRetryLogic(ctx, subtreeRetry, make(chan *subtreeRetrySend), "test-item")
+
+			if afterBackoff {
+				time.Sleep(100 * time.Millisecond) // the backoff is a few milliseconds
+				cancel()
+			}
+
+			select {
+			case res := <-result:
+				require.True(t, res.Cancelled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the retry never settled")
+			}
+		})
+	}
+
+	// what is still queued when the retry processor stops is cancelled: nothing reads it afterwards
+	t.Run("the retry processor's exit settles what is still queued", func(t *testing.T) {
 		server, _ := setupServer(t)
 
-		subtreeHash := chainhash.HashH([]byte("test-retry"))
-		subtreeRetry := &subtreeRetrySend{
-			subtreeHash:      subtreeHash,
-			subtreeBytes:     []byte("test-data"),
-			subtreeMetaBytes: []byte("test-meta"),
-			retries:          1,
-		}
-
-		subtreeRetryChan := make(chan *subtreeRetrySend, 10)
-
-		// Cancel context immediately
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		// Should handle cancellation gracefully
-		server.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "test-item")
+		// the processor's select picks its context or the queued entry at random
+		for range 20 {
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			retryChan := make(chan *subtreeRetrySend, 1)
+			retryChan <- &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			}
 
-		// Give some time for potential goroutine to process cancellation
-		time.Sleep(10 * time.Millisecond)
+			server.runSubtreeRetryProcessor(ctx, retryChan)
+
+			select {
+			case <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("an entry queued at shutdown never settled")
+			}
+		}
+	})
+
+	// a hand-off that passed its context check before the processor's exit drain must not send after it
+	t.Run("a hand-off racing the retry processor's exit settles", func(t *testing.T) {
+		// with room in the channel the late send and the context's end are both ready: a few tries catch the send
+		for range 20 {
+			server, _ := setupServer(t)
+			checked, release := make(chan struct{}), make(chan struct{})
+			server.afterRetryContextCheck = func() {
+				close(checked)
+				<-release
+			}
+
+			subtree, _ := makeSubtree(t, 1)
+			result := make(chan subtreeprocessor.StoreResult, 1)
+			retryChan := make(chan *subtreeRetrySend, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+
+			go server.sendRetry(ctx, retryChan, &subtreeRetrySend{
+				subtreeHash:  *subtree.RootHash(),
+				subtreeBytes: []byte("test-data"),
+				outcome:      newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, Result: result}, false, nil),
+			})
+			<-checked
+			cancel()
+
+			stopped := make(chan struct{})
+			go func() {
+				server.runSubtreeRetryProcessor(ctx, retryChan)
+				close(stopped)
+			}()
+
+			select { // the processor exits here unless it waits for the hand-off
+			case <-stopped:
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+
+			select {
+			case <-result:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a hand-off that raced the processor's exit never settled")
+			}
+			<-stopped
+		}
 	})
 
 	t.Run("sendSubtreeNotification with error", func(t *testing.T) {
@@ -2953,6 +3053,545 @@ func TestIngestHandsLanePositionsOnlyAtShadow(t *testing.T) {
 	})
 }
 
+// Issue 2269, plan PR W: with blockassembly_storedPrefixTemplate on, the meta builds of the store
+// workers run up to a CPU-sized width and the blob writes stay within a writer bound of their own;
+// with it off the workers do both, as before.
+
+// gatedInpoints is a parent tx map that counts the meta builds in flight and holds each build, at its
+// first read, until the gate is opened. A build is in flight from its first read to its last.
+type gatedInpoints struct {
+	subtreeprocessor.TxInpointsMap
+	gate  <-chan struct{}
+	inc   *atomic.Int32
+	max   *atomic.Int32
+	reads atomic.Int32
+	size  int32
+}
+
+func (g *gatedInpoints) Get(hash chainhash.Hash) (*subtreepkg.TxInpoints, bool) {
+	n := g.reads.Add(1)
+	if n == 1 {
+		cur := g.inc.Add(1)
+		for {
+			m := g.max.Load()
+			if cur <= m || g.max.CompareAndSwap(m, cur) {
+				break
+			}
+		}
+
+		<-g.gate
+	}
+
+	if n == g.size {
+		g.inc.Add(-1)
+	}
+
+	return g.TxInpointsMap.Get(hash)
+}
+
+func startStagedListener(t *testing.T, flag bool, metaWorkers, writers, queueMB int) *BlockAssembly {
+	t.Helper()
+
+	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
+		s.BlockAssembly.StoredPrefixTemplate = flag
+		s.BlockAssembly.StoreQueueMaxMB = queueMB
+		s.BlockAssembly.SubtreeStorageWorkers = 4
+		s.BlockAssembly.SubtreeStorageMetaWorkers = metaWorkers
+		s.BlockAssembly.SubtreeStorageWriters = writers
+	})
+
+	if flag {
+		require.NotNil(t, server.storeQueue)
+	}
+
+	return server
+}
+
+// announceTo is a blockchain client that sends the hash of every subtree notification to ch.
+func announceTo(ch chan<- chainhash.Hash) *blockchain.Mock {
+	client := &blockchain.Mock{}
+	client.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+	client.On("SendNotification", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			n, _ := args.Get(1).(*blockchain.Notification)
+			ch <- chainhash.Hash(n.Hash)
+		}).
+		Return(nil)
+
+	return client
+}
+
+func closeOnce(ch chan struct{}) func() {
+	var once sync.Once
+
+	return func() { once.Do(func() { close(ch) }) }
+}
+
+func TestStoreStages_MetaBuildsRunUpToTheMetaWidthWhileWritesStayWithinTheWriterBound(t *testing.T) {
+	const (
+		metaWidth = 6 // more than the 4 workers of the old path
+		writers   = 3
+		requests  = 24
+	)
+
+	server := startStagedListener(t, true, metaWidth, writers, 64)
+	fault := blobfault.New(server.subtreeStore)
+	writeGate := make(chan struct{})
+	entered := make(chan struct{}, 4*requests)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: writeGate, Entered: entered})
+	fault.OnSetAny(fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: writeGate, Entered: entered})
+	server.subtreeStore = fault
+
+	buildGate := make(chan struct{})
+	openBuilds, openWrites := closeOnce(buildGate), closeOnce(writeGate)
+	t.Cleanup(openBuilds)
+	t.Cleanup(openWrites)
+
+	var inFlight, maxInFlight atomic.Int32
+
+	results := make([]chan subtreeprocessor.StoreResult, 0, requests)
+
+	for seed := 1; seed <= requests; seed++ {
+		subtree, txMap := makeSubtree(t, seed)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		results = append(results, result)
+
+		server.storeQueue.Push(subtreeprocessor.NewSubtreeRequest{
+			Subtree:          subtree,
+			ParentTxMap:      &gatedInpoints{TxInpointsMap: txMap, gate: buildGate, inc: &inFlight, max: &maxInFlight, size: 16},
+			SkipNotification: true,
+			ErrChan:          make(chan error, 1),
+			Result:           result,
+		})
+	}
+
+	require.Eventually(t, func() bool { return inFlight.Load() == metaWidth }, 5*time.Second, 5*time.Millisecond,
+		"the builds fill the meta stage")
+	time.Sleep(100 * time.Millisecond)
+	require.EqualValues(t, metaWidth, maxInFlight.Load(), "no more builds than the meta width run at once")
+
+	openBuilds()
+
+	require.Eventually(t, func() bool { return len(entered) >= writers }, 5*time.Second, 5*time.Millisecond,
+		"the writes fill the writer stage")
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, writers, len(entered), "no more writes than the writer bound are in the store at once")
+	require.Positive(t, server.storeQueue.Held(), "the bytes between the stages stay charged until written")
+
+	openWrites()
+
+	for _, r := range results {
+		require.True(t, awaitResult(t, r).OK())
+	}
+
+	require.Eventually(t, func() bool { return server.storeQueue.Held() == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the queue's byte accounting balances to zero after the burst")
+}
+
+func TestStoreStages_ABurstIsAnnouncedInOrderAndLeavesNoBytesHeld(t *testing.T) {
+	const requests = 40
+
+	server := startStagedListener(t, true, 8, 2, 64)
+
+	announced := make(chan chainhash.Hash, requests)
+	server.blockchainClient = announceTo(announced)
+
+	var maxHeld atomic.Uint64
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if h := server.storeQueue.Held(); h > maxHeld.Load() {
+					maxHeld.Store(h)
+				}
+			}
+		}
+	}()
+
+	var order []chainhash.Hash
+
+	results := make([]chan subtreeprocessor.StoreResult, 0, requests)
+
+	for seed := 1; seed <= requests; seed++ {
+		subtree, txMap := makeSubtree(t, seed)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		results = append(results, result)
+		order = append(order, *subtree.RootHash())
+
+		server.storeQueue.Push(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, ErrChan: make(chan error, 1), Result: result})
+	}
+
+	for _, r := range results {
+		require.True(t, awaitResult(t, r).OK())
+	}
+
+	for _, want := range order {
+		select {
+		case got := <-announced:
+			require.Equal(t, want, got, "announcements keep the order of the requests")
+		case <-time.After(5 * time.Second):
+			t.Fatal("a stored subtree was not announced")
+		}
+	}
+
+	close(stop)
+	<-done
+
+	require.Positive(t, maxHeld.Load())
+	require.Eventually(t, func() bool { return server.storeQueue.Held() == 0 }, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestStoreStages_WithTheFlagOffTheWorkersKeepTheirOwnWidth(t *testing.T) {
+	server := startStagedListener(t, false, 1, 1, 64)
+	require.Nil(t, server.storeQueue)
+
+	fault := blobfault.New(server.subtreeStore)
+	writeGate := make(chan struct{})
+	entered := make(chan struct{}, 64)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: writeGate, Entered: entered})
+	server.subtreeStore = fault
+
+	buildGate := make(chan struct{})
+	openBuilds, openWrites := closeOnce(buildGate), closeOnce(writeGate)
+
+	p := startStorePipeline(t, server)
+
+	// registered after the pipeline's, so it runs first: the pipeline's cleanup waits for its workers
+	t.Cleanup(openBuilds)
+	t.Cleanup(openWrites)
+
+	var inFlight, maxInFlight atomic.Int32
+
+	for seed := 1; seed <= 4; seed++ {
+		subtree, txMap := makeSubtree(t, seed)
+		p.in <- subtreeprocessor.NewSubtreeRequest{
+			Subtree:          subtree,
+			ParentTxMap:      &gatedInpoints{TxInpointsMap: txMap, gate: buildGate, inc: &inFlight, max: &maxInFlight, size: 16},
+			SkipNotification: true,
+			ErrChan:          make(chan error, 1),
+		}
+	}
+
+	// the 4 workers each build at once and each has a write in flight, whatever the stage settings
+	require.Eventually(t, func() bool { return inFlight.Load() == 4 }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(entered) == 4 }, 5*time.Second, 5*time.Millisecond)
+}
+
+// With 64 writers the stages are wide, so the queue's byte limit is what bounds memory: at a limit of
+// one request's bytes, one request at a time is in the stages, charged until it is written.
+func TestStoreStages_TheByteLimitBindsWithManyWriters(t *testing.T) {
+	server := startStagedListener(t, true, 64, 64, 0)
+
+	fault := blobfault.New(server.subtreeStore)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 64)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
+	fault.OnSetAny(fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: release, Entered: entered})
+	server.subtreeStore = fault
+	openRelease := closeOnce(release)
+	t.Cleanup(openRelease)
+
+	subtree, txMap := makeSubtree(t, 1)
+	one := subtreeprocessor.StoreRequestBytes(subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap})
+
+	var results []queuedRequest
+
+	for seed := 1; seed <= 20; seed++ {
+		results = append(results, pushChain(t, server.storeQueue, seed, true))
+	}
+
+	require.Eventually(t, func() bool { return len(entered) == 2 }, 5*time.Second, 5*time.Millisecond, "the admitted request writes its subtree and its meta")
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, 2, len(entered), "the 19 others wait in the queue, not in the stages")
+	require.Equal(t, one, server.storeQueue.Held())
+
+	openRelease()
+
+	for _, r := range results {
+		require.True(t, awaitResult(t, r.result).OK())
+	}
+
+	require.Eventually(t, func() bool { return server.storeQueue.Held() == 0 }, 5*time.Second, 5*time.Millisecond)
+}
+
+// The subtree processor waits for a snapshot, so its writes must not queue behind the chain writes of a
+// reorg for a writer slot.
+func TestStoreStages_ASnapshotWriteDoesNotWaitBehindChainWrites(t *testing.T) {
+	server := startStagedListener(t, true, 2, 1, 64) // 3 workers, 1 writer slot
+
+	fault := blobfault.New(server.subtreeStore)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 16)
+	fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{Block: gate, Entered: entered})
+	fault.OnSetAny(fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: gate, Entered: entered})
+
+	snapshot, snapshotMap := makeSubtree(t, 99)
+	fault.OnSet(snapshot.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{})
+	fault.OnSet(snapshot.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{})
+
+	server.subtreeStore = fault
+	t.Cleanup(closeOnce(gate))
+
+	pushChain(t, server.storeQueue, 1, true)
+	pushChain(t, server.storeQueue, 2, true)
+
+	require.Eventually(t, func() bool { return len(entered) == 1 }, 5*time.Second, 5*time.Millisecond, "a chain write holds the writer slot")
+
+	result := make(chan subtreeprocessor.StoreResult, 1)
+	server.storeQueue.Push(subtreeprocessor.NewSubtreeRequest{
+		Subtree:     snapshot,
+		ParentTxMap: snapshotMap,
+		Class:       subtreeprocessor.StoreClassSnapshot,
+		ErrChan:     make(chan error, 1),
+		Result:      result,
+	})
+
+	select {
+	case res := <-result:
+		require.True(t, res.OK())
+	case <-time.After(5 * time.Second):
+		t.Fatal("the snapshot waited behind the chain writes")
+	}
+}
+
+// The meta slot is for the build alone: the next build starts while the previous meta is being written.
+func TestStoreStages_TheMetaSlotIsFreeOnceTheBuildIsDone(t *testing.T) {
+	server := startStagedListener(t, true, 1, 4, 64)
+
+	fault := blobfault.New(server.subtreeStore)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 16)
+	fault.OnSetAny(fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: gate, Entered: entered})
+	server.subtreeStore = fault
+	t.Cleanup(closeOnce(gate))
+
+	pushChain(t, server.storeQueue, 1, true)
+	pushChain(t, server.storeQueue, 2, true)
+
+	require.Eventually(t, func() bool { return len(entered) == 2 }, 5*time.Second, 5*time.Millisecond,
+		"both metas are being written though the meta stage is one wide")
+}
+
+func TestStoreStages_AcquireGivesUpWhenItsContextEnds(t *testing.T) {
+	stage := make(chan struct{}, 1)
+	stage <- struct{}{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := acquireStage(ctx, stage)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("acquireStage ignored its cancelled context")
+	}
+}
+
+func TestStoreStages_ACancelledWaitForTheMetaSlotCancelsTheStoreAndTimesNoBuild(t *testing.T) {
+	server := startStagedListener(t, true, 1, 1, 64)
+	server.metaSem <- struct{}{} // the only slot is taken
+
+	subtree, txMap := makeSubtree(t, 1)
+	result := make(chan subtreeprocessor.StoreResult, 1)
+	req := subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}
+	outcome := newSubtreeStoreOutcome(req, true, nil)
+	before := storeStep(t, "meta_build")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	server.storeSubtreeMeta(ctx, req, 1, outcome, make(chan *subtreeRetrySend, 1))
+	outcome.subtreeStored(false)
+
+	res := <-result
+	require.True(t, res.Cancelled, "a wait that ended with its context is cancelled, not failed")
+	require.Equal(t, before.count, storeStep(t, "meta_build").count, "no meta_build sample")
+}
+
+// A hand-off that gives up when its context ends settles the part it held as cancelled, so the
+// request still settles and the queue's byte charge ends.
+func TestStoreStages_ARetryHandOffGivesUpWhenItsContextEnds(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry func(outcome *subtreeStoreOutcome) *subtreeRetrySend
+		other func(outcome *subtreeStoreOutcome)
+	}{
+		{
+			name: "subtree write",
+			entry: func(o *subtreeStoreOutcome) *subtreeRetrySend {
+				return &subtreeRetrySend{subtreeBytes: []byte("s"), outcome: o}
+			},
+			other: func(o *subtreeStoreOutcome) { o.metaStored() },
+		},
+		{
+			name: "meta write",
+			entry: func(o *subtreeStoreOutcome) *subtreeRetrySend {
+				return &subtreeRetrySend{subtreeMetaBytes: []byte("m"), outcome: o}
+			},
+			other: func(o *subtreeStoreOutcome) { o.subtreeStored(false) },
+		},
+	}
+
+	// with room in the channel the send would also be ready: a few tries catch a random pick of it
+	for _, room := range []int{0, 1} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("%s, room %d", tc.name, room), func(t *testing.T) {
+				for range 10 {
+					subtree, txMap := makeSubtree(t, 1)
+					result := make(chan subtreeprocessor.StoreResult, 1)
+					req := subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}
+					outcome := newSubtreeStoreOutcome(req, true, nil)
+					ch := make(chan *subtreeRetrySend, room)
+
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+
+					done := make(chan struct{})
+
+					go func() {
+						(&BlockAssembly{}).sendRetry(ctx, ch, tc.entry(outcome))
+						close(done)
+					}()
+
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Fatal("sendRetry blocked on a full channel after its context ended")
+					}
+
+					require.Empty(t, ch, "nothing is sent after the context ended")
+
+					tc.other(outcome)
+
+					select {
+					case res := <-result:
+						require.True(t, res.Cancelled, "the dropped part is cancelled")
+					default:
+						t.Fatal("the dropped part never settled, so the request never did")
+					}
+				}
+			})
+		}
+	}
+}
+
+// The DAH updates of an existing subtree, the subtree's and the meta's, wait for a writer slot and
+// run holding it.
+func TestStoreStages_TheDAHUpdateOfAnExistingSubtreeTakesAWriterSlot(t *testing.T) {
+	server := startStagedListener(t, true, 1, 1, 64)
+
+	subtree, txMap := makeSubtree(t, 1)
+	require.NoError(t, server.subtreeStore.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, []byte("x")))
+
+	server.writeSem <- struct{}{} // the only slot is taken
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result := make(chan subtreeprocessor.StoreResult, 1)
+	failedBefore := promtestutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+
+	_, _, err := server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}, make(chan *subtreeRetrySend, 1))
+	require.ErrorIs(t, err, context.Canceled, "the DAH update waited for a slot")
+
+	res := <-result
+	require.True(t, res.Cancelled, "a wait that ended with its context is cancelled, not failed")
+	require.Equal(t, failedBefore, promtestutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed), "a shutdown is no store failure")
+
+	// with the slot free, both DAH updates, the subtree's and the meta's, run holding it and give the
+	// stored files the retention DAH
+	<-server.writeSem
+	require.NoError(t, server.subtreeStore.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, []byte("x")))
+
+	dah := server.blockAssembler.utxoStore.GetBlockHeight() + server.settings.GlobalBlockHeightRetention
+	require.NotZero(t, dah)
+
+	slots := &slotCheckStore{Store: server.subtreeStore, slots: server.writeSem, held: map[fileformat.FileType]uint32{}}
+	server.subtreeStore = slots
+
+	_, _, err = server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: make(chan subtreeprocessor.StoreResult, 1)}, make(chan *subtreeRetrySend, 1))
+	require.ErrorIs(t, err, errors.ErrBlobAlreadyExists, "the subtree was already stored")
+	require.Equal(t, map[fileformat.FileType]uint32{fileformat.FileTypeSubtree: dah, fileformat.FileTypeSubtreeMeta: dah}, slots.dahs())
+
+	// a shutdown between the two updates leaves the meta's retention unset: the request is cancelled,
+	// not reported stored
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+
+	server.subtreeStore = &cancelAfterSubtreeDAH{Store: slots.Store, cancel: cancel}
+	result = make(chan subtreeprocessor.StoreResult, 1)
+
+	_, _, err = server.storeSubtreeData(ctx, subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, Result: result}, make(chan *subtreeRetrySend, 1))
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, (<-result).Cancelled, "the meta's DAH update ended with the context")
+}
+
+// cancelAfterSubtreeDAH ends the context once the subtree's DAH is updated, and fails a later update
+// whose context has ended, as a store that honours it does.
+type cancelAfterSubtreeDAH struct {
+	blob.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterSubtreeDAH) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := s.Store.SetDAH(ctx, key, fileType, dah, opts...); err != nil {
+		return err
+	}
+
+	if fileType == fileformat.FileTypeSubtree {
+		s.cancel()
+	}
+
+	return nil
+}
+
+// slotCheckStore records the DAH given to each file type while a writer slot was held; an update made
+// without one records 0.
+type slotCheckStore struct {
+	blob.Store
+	slots chan struct{}
+
+	mu   sync.Mutex
+	held map[fileformat.FileType]uint32
+}
+
+func (s *slotCheckStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	s.mu.Lock()
+	s.held[fileType] = 0
+	if len(s.slots) == cap(s.slots) {
+		s.held[fileType] = dah
+	}
+	s.mu.Unlock()
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+func (s *slotCheckStore) dahs() map[fileformat.FileType]uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return maps.Clone(s.held)
+}
+
 // store requests from the store queue, which enforces its byte limit, takes the bytes of a write that
 // is retried or abandoned into account, and gives sequence numbers at pickup.
 
@@ -3173,7 +3812,9 @@ func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounc
 	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = true
 		s.BlockAssembly.StoreQueueMaxMB = 1024
-		s.BlockAssembly.SubtreeStorageWorkers = 1
+		// 2 workers (meta stage plus writer stage), both held by the requests below
+		s.BlockAssembly.SubtreeStorageMetaWorkers = 1
+		s.BlockAssembly.SubtreeStorageWriters = 1
 	})
 	q := server.storeQueue
 	require.NotNil(t, q)
@@ -3205,7 +3846,10 @@ func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounc
 	})
 
 	first := pushChain(t, q, 2, false)
-	<-entered // the only worker is writing it
+	<-entered // a worker is writing it, holding the only writer slot
+
+	second := pushChain(t, q, 5, false)
+	require.Eventually(t, func() bool { return q.Len() == 0 }, 5*time.Second, 5*time.Millisecond, "the other worker took the second request")
 
 	stale, last := pushChain(t, q, 3, false), pushChain(t, q, 4, false)
 	q.Stale(stale.subtree)
@@ -3214,12 +3858,13 @@ func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounc
 	close(release)
 
 	require.True(t, awaitResult(t, first.result).OK())
+	require.True(t, awaitResult(t, second.result).OK())
 	require.True(t, awaitResult(t, last.result).OK())
 	require.True(t, awaitResult(t, stale.result).Cancelled)
 
 	announced := map[chainhash.Hash]bool{}
 
-	for range 2 {
+	for range 3 {
 		select {
 		case h := <-p.announced:
 			announced[h] = true
@@ -3229,6 +3874,7 @@ func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounc
 	}
 
 	require.True(t, announced[*first.subtree.RootHash()])
+	require.True(t, announced[*second.subtree.RootHash()])
 	require.True(t, announced[*last.subtree.RootHash()])
 	require.False(t, announced[*stale.subtree.RootHash()], "a cancelled request is not announced")
 	require.Zero(t, fault.SetCalls(stale.subtree.RootHash()[:], fileformat.FileTypeSubtree), "and its subtree is never written")
@@ -3559,13 +4205,52 @@ func TestSubtreeStorageWorkerReleasesAnAbandonedRequestAfterItsStoreEnds(t *test
 
 		var released atomic.Int32
 
+		request := newRequest(t, &released, nil)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		request.Result = result
+
 		workChan := make(chan *subtreeStorageWork, 1)
-		workChan <- &subtreeStorageWork{request: newRequest(t, &released, nil)}
+		workChan <- &subtreeStorageWork{request: request}
 		close(workChan)
 
 		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult))
 
 		require.Equal(t, int32(1), released.Load())
+		requireSettledCancelled(t, result)
+	})
+
+	t.Run("taken from the store queue after its context ended", func(t *testing.T) {
+		ba, _ := setupServer(t)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var released atomic.Int32
+
+		request := newRequest(t, &released, nil)
+		result := make(chan subtreeprocessor.StoreResult, 1)
+		request.Result = result
+
+		queue := subtreeprocessor.NewStoreQueue(1 << 20)
+		queue.Push(request)
+		require.NotZero(t, queue.Held())
+
+		taken := false
+		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) {
+			if taken {
+				return nil, false
+			}
+
+			taken = true
+			req, seq, ok := queue.Take(ctx)
+
+			return &subtreeStorageWork{seq: seq, request: req}, ok
+		}, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult))
+
+		require.True(t, taken)
+		require.Equal(t, int32(1), released.Load())
+		requireSettledCancelled(t, result)
+		require.Zero(t, queue.Held(), "the queue stops charging the request's bytes")
 	})
 
 	t.Run("cancelled while its result waits for the notifier", func(t *testing.T) {
@@ -3608,6 +4293,44 @@ func TestSubtreeStorageWorkerReleasesAnAbandonedRequestAfterItsStoreEnds(t *test
 
 		require.Equal(t, int32(1), released.Load())
 	})
+}
+
+// A request whose subtree write waits for a writer slot still reads the subtree, so it is released
+// once, after the wait ends with the context.
+func TestSubtreeStorageWorkerReleasesARequestAfterItsWriteWaitedForASlot(t *testing.T) {
+	ba, _ := setupServer(t)
+
+	ba.writeSem = make(chan struct{}, 1)
+	ba.writeSem <- struct{}{} // the only slot is taken
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	st, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, st.AddNode(chainhash.HashH([]byte("write-waits-for-a-slot")), 1, 1))
+
+	var released atomic.Int32
+
+	workChan := make(chan *subtreeStorageWork, 1)
+	workChan <- &subtreeStorageWork{request: subtreeprocessor.NewSubtreeRequest{Subtree: st, Release: func() { released.Add(1) }}}
+	close(workChan)
+
+	workerDone := make(chan struct{})
+
+	go func() {
+		defer close(workerDone)
+
+		ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, make(chan *subtreeRetrySend, 1), make(chan *subtreeStorageResult, 1))
+	}()
+
+	require.Never(t, func() bool { return released.Load() > 0 }, 200*time.Millisecond, 20*time.Millisecond,
+		"the request was released while its write still waited for a slot")
+
+	cancel()
+	<-workerDone
+
+	require.Equal(t, int32(1), released.Load())
 }
 
 // A request the listener cannot hand to a worker before its context ends must be released, once.
@@ -3695,5 +4418,17 @@ func BenchmarkRetainedSubtrees(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// requireSettledCancelled requires a request's result to have been posted, as cancelled.
+func requireSettledCancelled(t *testing.T, result <-chan subtreeprocessor.StoreResult) {
+	t.Helper()
+
+	select {
+	case res := <-result:
+		require.True(t, res.Cancelled, "a request a shutdown left is cancelled, not failed")
+	default:
+		t.Fatal("the request never settled")
 	}
 }

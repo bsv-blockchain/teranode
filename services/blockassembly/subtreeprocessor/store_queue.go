@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -633,6 +634,9 @@ func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 	}
 
 	it.done = true
+	if res.CompletedAt.IsZero() {
+		res.CompletedAt = time.Now()
+	}
 	it.final = res
 	close(it.finished)
 

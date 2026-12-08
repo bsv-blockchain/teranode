@@ -153,7 +153,7 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 	ctx := context.Background()
 	hash := tx.TxIDChainHash()
 
-	parent, err := store.GetOutpointsFromExternalStore(ctx, *hash, height)
+	parent, err := store.ExternalParentOutputsForTest(ctx, *hash, height)
 	require.NoError(t, err)
 
 	wantLen := 1 // an outputs file with nothing in it still reads as one empty slot
