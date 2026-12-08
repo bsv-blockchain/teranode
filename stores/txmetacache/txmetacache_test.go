@@ -965,8 +965,8 @@ func TestBatchDecorate_DoesNotCachePartialInpoints(t *testing.T) {
 	_, found = cache.GetMetaCached(ctx, h)
 	require.False(t, found, "BatchDecorate must not cache a coinbase meta read without its inpoints")
 
-	// An item's own field list replaces the call's in the store, so it is judged by that list, and
-	// it reads the creating flag too.
+	// Aerospike and Pebble read an item's own field list in place of the call's, and SQL and utxoset
+	// ignore it, so the cache needs the inpoints in both lists and asks for the creating flag in both.
 	item := &utxo.UnresolvedMetaData{Hash: h, Fields: []fields.FieldName{fields.IsCoinbase}}
 	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{item}))
 	require.Contains(t, item.Fields, fields.Creating)
