@@ -12,7 +12,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
-	spenddata "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sync/errgroup"
@@ -54,7 +53,12 @@ func (s *Store) NetsAboveCheckpoint() bool {
 // A transaction this large in bytes can still come back from the server as too big for one record,
 // and its unfinished create then fails.
 func (s *Store) UnfinishedRecordFits(tx *bt.Tx) bool {
-	return len(tx.Outputs) > 0 && len(tx.Outputs) <= s.utxoBatchSize
+	return len(tx.Outputs) > 0 && len(tx.Outputs) <= s.utxoBatchSize && !s.storesExternally(tx)
+}
+
+// storesExternally reports whether sendStoreBatch keeps tx's body in the blob store, as it decides it.
+func (s *Store) storesExternally(tx *bt.Tx) bool {
+	return s.settings.UtxoStore.ExternalizeAllTransactions || extendedTxSize(tx) > MaxTxSizeInStoreInBytes
 }
 
 // CreateUnfinished implements utxo.UnfinishedListWriter.
@@ -213,18 +217,6 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 	}
 
 	return ops, key, nil
-}
-
-// utxoBytes is a utxos list entry's bytes.
-func utxoBytes(v interface{}) ([]byte, bool) {
-	switch b := v.(type) {
-	case aerospike.BytesValue:
-		return []byte(b), true
-	case []byte:
-		return b, true
-	default:
-		return nil, false
-	}
 }
 
 // SpendInputs implements utxo.UnfinishedListWriter.
@@ -410,90 +402,9 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 }
 
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,
-// so every output it holds spent is a claim WriteClaims wrote, after its spender's record was created.
-// A spender unwound since reversed its claims before its record was deleted, so a claim whose spender
-// has no record is left only by a writer that stopped between the two: each such claim is reversed,
-// and only then is the record finished. A claim whose spender has a record, finished or not, is kept.
-func (s *Store) FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error {
-	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
-	if aErr != nil {
-		return errors.NewProcessingError("[FinishFoundUnfinished] key for %s", txid, aErr)
-	}
-
-	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Creating.String(), fields.Utxos.String())
-	if aErr != nil {
-		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return errors.NewTxNotFoundError("[FinishFoundUnfinished] %s has no record", txid)
-		}
-
-		return errors.NewStorageError("[FinishFoundUnfinished] reading %s failed", txid, aErr)
-	}
-
-	if creating, _ := rec.Bins[fields.Creating.String()].(bool); !creating {
-		return nil
-	}
-
-	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
-
-	type claim struct {
-		vout uint32
-		hash []byte
-		data *spenddata.SpendingData
-	}
-
-	var claims []claim
-
-	for vout, v := range utxos {
-		entry, ok := utxoBytes(v)
-		if !ok || len(entry) != 32+36 {
-			continue
-		}
-
-		data, err := spenddata.NewSpendingDataFromBytes(entry[32:])
-		if err != nil {
-			return errors.NewProcessingError("[FinishFoundUnfinished] %s output %d holds unreadable spending data", txid, vout, err)
-		}
-
-		claims = append(claims, claim{vout: uint32(vout), hash: entry[:32], data: data}) //nolint:gosec // one record: vout < utxoBatchSize
-	}
-
-	if len(claims) > 0 {
-		records := make([]aerospike.BatchRecordIfc, len(claims))
-
-		for k, c := range claims {
-			spenderKey, err := aerospike.NewKey(s.namespace, s.setName, c.data.TxID[:])
-			if err != nil {
-				return errors.NewProcessingError("[FinishFoundUnfinished] key for %s", c.data.TxID, err)
-			}
-
-			records[k] = aerospike.NewBatchReadHeader(nil, spenderKey)
-		}
-
-		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
-			return errors.NewStorageError("[FinishFoundUnfinished] reading the spenders of %s failed", txid, err)
-		}
-
-		for k, c := range claims {
-			recErr := records[k].BatchRec().Err
-
-			switch {
-			case recErr == nil:
-				continue
-			case !recErr.Matches(types.KEY_NOT_FOUND_ERROR):
-				return errors.NewStorageError("[FinishFoundUnfinished] reading spender %s failed", c.data.TxID, recErr)
-			}
-
-			hash, err := chainhash.NewHash(c.hash)
-			if err != nil {
-				return errors.NewProcessingError("[FinishFoundUnfinished] %s output %d utxo hash", txid, c.vout, err)
-			}
-
-			if err := s.unspendLua(ctx, &utxo.Spend{TxID: &txid, Vout: c.vout, UTXOHash: hash, SpendingData: c.data}); err != nil {
-				return errors.NewStorageError("[FinishFoundUnfinished] reversing the claim of %s on %s:%d failed", c.data.TxID, txid, c.vout, err)
-			}
-		}
-	}
-
+// so every output it holds spent is a claim WriteClaims wrote after its spender's record was created.
+// Only an unwind deletes that spender, and it reverses the claim first, so every claim is kept.
+func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainhash.Hash) error {
 	if errs := s.FinishUnfinished(ctx, []chainhash.Hash{txid}); errs[0] != nil {
 		return errs[0]
 	}

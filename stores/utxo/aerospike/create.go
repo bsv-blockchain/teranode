@@ -553,6 +553,15 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
+		// The readers check an unfinished record only on the inline path, so it is never external.
+		if external && bItem.unfinishedCreate() != nil {
+			bItem.complete(errors.NewProcessingError("[sendStoreBatch] an unfinished create of %s would be stored externally", bItem.txHash))
+			resultHandledElsewhere[idx] = true
+			batchRecords[idx] = aerospike.NewBatchRead(nil, placeholderKey, nil)
+
+			continue
+		}
+
 		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.proven, bItem.lanePosition(), arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem.parentLanes())

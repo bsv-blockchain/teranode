@@ -131,16 +131,17 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 	// createdUnfinished[i]: this call created chained transaction i's record unfinished.
 	// foundExisting[i]: chained transaction i's record was already there, possibly unfinished.
-	// createFailed[i]: chained transaction i's create failed, so its record may or may not exist.
+	// refused[i]: the store refused a spend of transaction i outright (nettedRefused), so another
+	// writer of the same transaction is refused too.
 	createdUnfinished := make([]bool, len(txs))
 	foundExisting := make([]bool, len(txs))
-	createFailed := make([]bool, len(txs))
+	refused := make([]bool, len(txs))
 
 	// finished[i]: chained transaction i's record holds its spends and is finished.
 	finished := make([]bool, len(txs))
 
 	stopped := func() ([]SpendAndCreateMultiResult, error) {
-		return nettedStopped(ctx, w, bound, txs, txids, lanes, role, results, createdUnfinished, createFailed, finished)
+		return nettedStopped(ctx, lanes, role, results, finished)
 	}
 
 	notStarted := runDetachedWave(ctx, bound, widths.Create, first, func(callCtx context.Context, i int) {
@@ -148,6 +149,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
 			lanes.created(i, err == nil)
 			results[i] = levelResult(md, spends, err)
+			refused[i] = results[i].Status == MultiTxFailed && nettedRefused(err, spends)
 
 			return
 		}
@@ -163,7 +165,6 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			foundExisting[i] = true
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted}
 		default:
-			createFailed[i] = true
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Err: err}
 		}
 	})
@@ -207,6 +208,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				finished[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
 			default:
+				refused[i] = nettedRefused(err, spends)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 			}
 		})
@@ -258,7 +260,9 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			spends := alignedSpends(txs[i], txids[i], inputs[i], got, lanes, txids, parentsInList[i])
 
 			if err != nil {
+				refused[i] = nettedRefused(err, got)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
+
 				return
 			}
 
@@ -267,7 +271,11 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		<-claimsDone
 
-		// A claim not written fails its spender: its parent's output is not spent by it.
+		// A claim refused because another writer finished the parent first becomes an ordinary spend
+		// of that output (late), since a finished parent can be spent. Any other claim not written
+		// fails its spender: its parent's output is not spent by it.
+		late := make([][]bool, len(txs))
+
 		for k := range claimParents {
 			var claimErr error
 			if k < len(claimErrs) {
@@ -277,6 +285,24 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			if claimErr == nil {
+				continue
+			}
+
+			if errors.Is(claimErr, errors.ErrTxExists) {
+				parentID := txids[claimParents[k]]
+
+				for _, i := range claimants[k] {
+					if late[i] == nil {
+						late[i] = make([]bool, len(txs[i].Inputs))
+					}
+
+					for vin, in := range txs[i].Inputs {
+						if *in.PreviousTxIDChainHash() == parentID {
+							late[i][vin] = true
+						}
+					}
+				}
+
 				continue
 			}
 
@@ -301,6 +327,46 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			return stopped()
 		}
 
+		lateSpend := make([]int, 0)
+
+		for i := range txs {
+			if late[i] != nil && results[i].Status == MultiTxCreated {
+				lateSpend = append(lateSpend, i)
+			}
+		}
+
+		notStarted = runDetachedWave(ctx, bound, widths.Spend, lateSpend, func(callCtx context.Context, i int) {
+			position := lane.None
+			if md := results[i].Meta; md != nil {
+				position = md.LanePosition
+			}
+
+			got, err := w.SpendInputs(callCtx, txs[i], blockHeight, position, late[i], spendFlags)
+
+			k := 0
+
+			for vin := range late[i] {
+				if !late[i][vin] {
+					continue
+				}
+
+				if k < len(got) && vin < len(results[i].Spends) {
+					results[i].Spends[vin] = got[k]
+				}
+
+				k++
+			}
+
+			if err != nil {
+				refused[i] = nettedRefused(err, got)
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
+			}
+		})
+
+		if notStarted {
+			return stopped()
+		}
+
 		markChainedParentFailed(role, parentsInList, txids, results)
 	}
 
@@ -308,7 +374,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	// unfinished (or may have, when its create failed), before any parent is finished. A record
 	// found existing is never unwound here: a child of it may already be finished, holding a claim
 	// it backs.
-	if err := unwindNetted(ctx, w, bound, txs, txids, lanes, role, results, createdUnfinished, createFailed, finished); err != nil {
+	if err := unwindNetted(ctx, w, bound, txs, txids, parentsInList, lanes, role, results, createdUnfinished, refused, finished); err != nil {
 		// Nothing is finished: a repeat of the list finds the records and goes level by level.
 		for i := range txs {
 			if role[i] == nettedChained && !finished[i] && results[i].Status == MultiTxCreated {
@@ -378,18 +444,32 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	return results, err
 }
 
-// unwindNetted unwinds every chained transaction not finished, reported failed, and whose record
-// this call wrote or may have written.
-func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Duration, txs []*bt.Tx, txids []chainhash.Hash, lanes *listLanes,
-	role []uint8, results []SpendAndCreateMultiResult, createdUnfinished, createFailed, finished []bool) error {
+// unwindNetted unwinds every chained transaction this call created unfinished, did not finish, and
+// that is dead: the store refused one of its spends outright, or a parent of it in the list is dead.
+// Another writer of a dead transaction is refused the same way, so it cannot finish the record while
+// the unwind reverses its spends. Every other failure (a cancel, a timeout, a create or claim write
+// that failed) leaves the record unfinished, as a crash would, for the caller's fallback to finish.
+func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Duration, txs []*bt.Tx, txids []chainhash.Hash, parentsInList [][]int,
+	lanes *listLanes, role []uint8, results []SpendAndCreateMultiResult, createdUnfinished, refused, finished []bool) error {
 	var unwind []int
 
+	dead := make([]bool, len(txs))
+
 	for i := range txs {
-		if role[i] != nettedChained || finished[i] || (!createdUnfinished[i] && !createFailed[i]) {
+		if role[i] == nettedTail || finished[i] || results[i].Status == MultiTxCreated || results[i].Status == MultiTxExisted {
 			continue
 		}
 
-		if results[i].Status != MultiTxCreated {
+		dead[i] = refused[i]
+
+		for _, p := range parentsInList[i] {
+			if dead[p] {
+				dead[i] = true
+				break
+			}
+		}
+
+		if dead[i] && role[i] == nettedChained && createdUnfinished[i] {
 			unwind = append(unwind, i)
 		}
 	}
@@ -414,9 +494,7 @@ func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Durati
 	}
 
 	for _, i := range unwind {
-		if createdUnfinished[i] {
-			lanes.unwritten(i)
-		}
+		lanes.unwritten(i)
 	}
 
 	return nil
@@ -577,30 +655,39 @@ func markChainedParentFailed(role []uint8, parentsInList [][]int, txids []chainh
 }
 
 // nettedStopped ends a netted list whose context was cancelled between waves. Every chained
-// transaction this call wrote and did not finish is unwound, so nothing it leaves is unfinished; if
-// the unwind fails, a repeat of the list finds those records and goes level by level.
-func nettedStopped(ctx context.Context, w UnfinishedListWriter, bound time.Duration, txs []*bt.Tx, txids []chainhash.Hash, lanes *listLanes,
-	role []uint8, results []SpendAndCreateMultiResult, createdUnfinished, createFailed, finished []bool) ([]SpendAndCreateMultiResult, error) {
+// transaction this call wrote and did not finish stays unfinished, as after a crash: readers take it
+// as missing, and a repeat of the list finds it and finishes it level by level.
+func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results []SpendAndCreateMultiResult, finished []bool) ([]SpendAndCreateMultiResult, error) {
 	for i := range results {
 		if role[i] == nettedChained && !finished[i] && results[i].Status == MultiTxCreated {
 			results[i] = SpendAndCreateMultiResult{}
 		}
 	}
 
-	unwindErr := unwindNetted(ctx, w, bound, txs, txids, lanes, role, results, createdUnfinished, createFailed, finished)
-
 	lanes.settle(ctx, results)
 
-	err := ctx.Err()
-	if err == nil {
-		err = errors.NewProcessingError("SpendAndCreateMulti: the list stopped before it was written")
+	if err := ctx.Err(); err != nil {
+		return results, err
 	}
 
-	if unwindErr != nil {
-		return results, errors.NewProcessingError("SpendAndCreateMulti: the list stopped before it was written (%v)", err, unwindErr)
+	return results, errors.NewProcessingError("SpendAndCreateMulti: the list stopped before it was written")
+}
+
+// nettedRefused reports whether a failed spend was refused outright, so a concurrent writer of the
+// same transaction is refused too. A locked or creating parent is refused only for now, and a
+// timeout, an unavailable store or a cancel refused nothing.
+func nettedRefused(err error, spends []*Spend) bool {
+	if !RefusedSpend(err, spends) {
+		return false
 	}
 
-	return results, err
+	for _, sp := range spends {
+		if sp != nil && sp.Err != nil && (errors.Is(sp.Err, errors.ErrTxLocked) || errors.Is(sp.Err, errors.ErrTxCreating)) {
+			return false
+		}
+	}
+
+	return !errors.Is(err, errors.ErrTxLocked) && !errors.Is(err, errors.ErrTxCreating)
 }
 
 func anyInput(inputs []bool) bool {
