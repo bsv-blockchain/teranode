@@ -338,7 +338,9 @@ func (c *floorCalc) walk(ctx context.Context) error {
 	for c.next > c.stopHeight() {
 		from, next := c.from, c.next
 
-		headers, metas, err := c.src.GetBlockHeaders(ctx, &from, floorWalkBatch)
+		// Ask only for the headers down to where the walk stops now; a lane or an older row met on
+		// the way can lower the stop, and the loop then reads on.
+		headers, metas, err := c.src.GetBlockHeaders(ctx, &from, uint64(min(int64(floorWalkBatch), next-c.stopHeight()))) //nolint:gosec // next is above the stop
 		if err != nil {
 			return errors.NewServiceError("reading the headers below %s", from.String(), err)
 		}

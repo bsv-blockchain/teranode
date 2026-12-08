@@ -86,6 +86,18 @@ func (noFloors) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, e
 	return nil, nil
 }
 
+// headerCounts records how many headers each GetBlockHeaders call asks for.
+type headerCounts struct {
+	FloorSource
+	asked *[]uint64
+}
+
+func (s headerCounts) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	*s.asked = append(*s.asked, n)
+
+	return s.FloorSource.GetBlockHeaders(ctx, blockHash, n)
+}
+
 // goneFloors lists the stored anchors but finds no floor at any of them, as when each anchor block
 // is deleted between the listing and the read. Only a lane whose newest floor is a fork's is read so.
 type goneFloors struct{ FloorSource }
@@ -197,9 +209,12 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.Equal(t, a1.id, again[7].Prev.AnchorBlockID)
 		writeFloors(t, c.store, a2, again)
 
-		// With nothing new, the next anchor's floor is unchanged.
+		// With nothing new, the next anchor's floor is unchanged, and the walk asks only for the two
+		// headers above the floor's anchor and the anchor's own, which proves it is on the chain.
 		a3 := c.minedLine(a2, 2)
-		require.False(t, computeFloors(t, c.store, a3)[7].Changed)
+		var asked []uint64
+		require.False(t, computeFloors(t, headerCounts{FloorSource: c.store, asked: &asked}, a3)[7].Changed)
+		require.Equal(t, []uint64{3}, asked)
 	})
 }
 

@@ -680,7 +680,8 @@ func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
 // of every lane with a floor at anchorBlockID, in the insert's transaction. Take keep 288 and lane
 // 7's new floor at block 5,000: its floors at 4,712 and above stay, those below go. A lane with no
 // floor at the new anchor keeps every floor it has, so a lane whose floor could not be made keeps
-// its last one.
+// its last one. A floor whose anchor block is no longer stored, as the rewind tool's DeleteBlock
+// leaves, goes with the old ones: no read returns it, and nothing else would delete it.
 func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID uint32) error {
 	var height int64
 
@@ -688,14 +689,12 @@ func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID
 		return errors.NewStorageError("read the height of lane floor anchor block %d", anchorBlockID, err)
 	}
 
-	below := height - int64(s.laneFloorKeep)
-	if below <= 0 {
-		return nil
-	}
+	// Below 0 nothing is old enough, but a floor whose anchor block is gone still goes.
+	below := max(height-int64(s.laneFloorKeep), 0)
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM lane_floor
-		WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height < $1)
-		AND lane IN (SELECT lane FROM lane_floor WHERE anchor_block_id = $2)`, below, int64(anchorBlockID)); err != nil {
+		WHERE lane IN (SELECT lane FROM lane_floor WHERE anchor_block_id = $2)
+		AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $1)`, below, int64(anchorBlockID)); err != nil {
 		return errors.NewStorageError("delete lane floors anchored below height %d", below, err)
 	}
 
