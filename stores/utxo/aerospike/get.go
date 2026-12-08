@@ -246,6 +246,7 @@ func (it *batchGetItem) complete(data batchGetItemData) {
 type batchOutpoint struct {
 	outpoints []*bt.Input       // decorate item: one transaction's inputs that spend this parent, at least one
 	parent    *utxo.Outpoint    // parent-output item: the outpoint to answer
+	ctx       context.Context   // parent-output item's caller; nil for legacy decorate items
 	answer    utxo.ParentOutput // parent-output item: written before complete, read after the group wait
 	group     *completion.Group // Shared completion group for the submitting decorate call
 	completed atomic.Bool       // guards exactly-once completion
@@ -1782,6 +1783,36 @@ func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) 
 	return g.Wait()
 }
 
+// externalOutpointReadContext stops a shared parent read once every caller
+// waiting for that parent has cancelled. Legacy decorate items have no caller
+// context, so their reads continue until the store closes.
+func (s *Store) externalOutpointReadContext(items []*batchOutpoint) (context.Context, func()) {
+	for _, item := range items {
+		if item.ctx == nil {
+			return s.ctx, func() {}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(s.ctx)
+	var remaining atomic.Int64
+	remaining.Store(int64(len(items)))
+	stops := make([]func() bool, 0, len(items))
+	for _, item := range items {
+		stops = append(stops, context.AfterFunc(item.ctx, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		}))
+	}
+
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
+
 func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	// go-batcher recovers panics in this fn; complete every item on panic so a
 	// crash mid-decoration cannot orphan the waiting submitters.
@@ -1928,7 +1959,12 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// a decoded transaction: a fan-out parent of 180,000 outputs was about half a
 			// million objects per decode, which on a block spending from many of them
 			// kept the garbage collector running back to back.
-			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
+			outputs, readErr := func() (*externalOutputs, error) {
+				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
+				defer stopRead()
+
+				return s.externalParentOutputs(readCtx, previousTxHash, creationHeight)
+			}()
 
 			// Its items are answered now and the parent dropped, so a batch holds at most one
 			// parent the cache does not, beyond the scripts its answers hand to the inputs (a

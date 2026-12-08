@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +62,22 @@ func (s sizedReads) GetIoReader(ctx context.Context, key []byte, fileType filefo
 type sizedReader struct{ *bytes.Reader }
 
 func (sizedReader) Close() error { return nil }
+
+type cancelledLeaderReads struct {
+	blob.Store
+	reads   atomic.Int32
+	started chan struct{}
+}
+
+func (s *cancelledLeaderReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) == 1 {
+		close(s.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
 
 // fanOutParent is a parent with outputs P2PKH-like outputs, each script and value distinct.
 // Every spendable output is cheap to build, so a test can make one as large as a mainnet
@@ -422,6 +439,56 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+
+	t.Run("an active caller retries after the cache leader is cancelled", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &cancelledLeaderReads{Store: s.externalStore, started: make(chan struct{})}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		leaderCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(leaderCtx, parentHash, postGenesisHeight)
+			leaderDone <- err
+		}()
+
+		select {
+		case <-reader.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cache leader did not start reading")
+		}
+
+		waiterDone := make(chan error, 1)
+		go func() {
+			outputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			if err == nil && outputs.output(0) == nil {
+				err = fmt.Errorf("active caller lost the parent output")
+			}
+			waiterDone <- err
+		}()
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-leaderDone:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancelled cache leader did not return")
+		}
+		select {
+		case err := <-waiterDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("active cache waiter did not return")
+		}
+	})
 }
 
 // A hundred concurrent lookups of one parent open its blob as often as one lookup does: the
