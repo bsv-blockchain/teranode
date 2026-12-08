@@ -916,6 +916,9 @@ type Index struct {
 	// over is the byte budget for held rows' hole data and the cache that reads spilled rows back;
 	// nil holds every row's hole data.
 	over *Overflow
+	// heldHoleBytes is the hole data of the blocks' rows, kept as rows come and go so a load under the
+	// budget does not walk them.
+	heldHoleBytes uint64
 }
 
 type indexBlockState struct {
@@ -989,6 +992,7 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 	// complete. Since then it has its coinbase's row, which can land after the load.
 	st := &indexBlockState{IndexBlock: b, hasRows: len(rows) > 0 || (b.TxCount == 1 && !b.RowsPending), rows: loaded, lanes: lanes}
 	x.blocks[b.ID] = st
+	x.heldHoleBytes += rowsHoleBytes(loaded)
 	x.byHash[b.Hash] = b.ID
 
 	byLane := map[uint8][]*indexRow{}
@@ -1010,7 +1014,7 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 // replaces its row in the block and the lane, so a published snapshot never changes. The caller holds
 // the mutex.
 func (x *Index) spill() {
-	if x.over == nil {
+	if x.over == nil || x.heldHoleBytes <= x.over.budget {
 		return
 	}
 
@@ -1033,6 +1037,8 @@ func (x *Index) spill() {
 			}
 		}
 	}
+
+	x.heldHoleBytes = total
 
 	if total <= x.over.budget {
 		return
@@ -1080,9 +1086,22 @@ func (x *Index) spill() {
 		total -= h.bytes
 	}
 
+	x.heldHoleBytes = total
+
 	for l, d := range drops {
 		x.replaceLane(l, adds[l], d)
 	}
+}
+
+// rowsHoleBytes is the hole data rows hold in memory.
+func rowsHoleBytes(rows []*indexRow) uint64 {
+	var n uint64
+
+	for _, r := range rows {
+		n += r.holeBytes()
+	}
+
+	return n
 }
 
 // FillRows gives rows to block id, loaded with none, for rows its store inserted after the index
@@ -1125,6 +1144,7 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	}
 
 	b.rows, b.lanes = loaded, lanes
+	x.heldHoleBytes += rowsHoleBytes(loaded)
 
 	byLane := map[uint8][]*indexRow{}
 	for i, r := range loaded {
@@ -1534,6 +1554,7 @@ func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
 // commitFold marks the due blocks folded and gives each lane its folded floor and the rows left.
 func (x *Index) commitFold(due []*indexBlockState, folds map[uint8]*laneFold) {
 	for _, b := range due {
+		x.heldHoleBytes -= rowsHoleBytes(b.rows)
 		b.folded = true
 		b.rows, b.lanes = nil, nil
 
@@ -1577,6 +1598,7 @@ func (x *Index) forget() {
 				drops[b.lanes[i]][r] = true
 			}
 
+			x.heldHoleBytes -= rowsHoleBytes(b.rows)
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 

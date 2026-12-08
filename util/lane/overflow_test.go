@@ -153,6 +153,8 @@ func TestOverflowAnswersAsHeld(t *testing.T) {
 
 				refSnap, snap := ref.idx.Snapshot(), c.idx.Snapshot()
 				require.LessOrEqual(t, snap.Stats().HoleBytes, tc.budget)
+				require.Equal(t, ref.idx.recountHoleBytes(), ref.idx.heldHoleBytes)
+				require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
 
 				// The fork block is forgotten once the floors pass its height; the main chain then
 				// stands in for it.
@@ -280,6 +282,18 @@ func TestOverflowKeepsTheNewestRows(t *testing.T) {
 	require.True(t, got)
 	c.idx.Publish()
 	require.Equal(t, 3, c.idx.Snapshot().Stats().Spilled, "rows filled late push block 3's out")
+	require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
+}
+
+// recountHoleBytes is heldHoleBytes counted afresh from the blocks' rows.
+func (x *Index) recountHoleBytes() uint64 {
+	var n uint64
+
+	for _, b := range x.blocks {
+		n += rowsHoleBytes(b.rows)
+	}
+
+	return n
 }
 
 // TestOverflowJoinerWaitsItsOwnTime checks that a lookup joining another's slow read gives up at its
@@ -330,6 +344,19 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	require.Error(t, err)
 	stats := o.Stats()
 	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
+
+	// A caller out of time waiting for a read permit has not asked the store: the row is not failed.
+	o.reads <- struct{}{}
+	o.reads <- struct{}{}
+
+	_, err = o.row(other.spilledCopy(), 20*time.Millisecond)
+	require.Error(t, err)
+
+	<-o.reads
+	<-o.reads
+
+	_, err = o.row(other.spilledCopy(), time.Second)
+	require.NoError(t, err)
 }
 
 // TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new

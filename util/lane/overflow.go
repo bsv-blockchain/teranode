@@ -177,15 +177,20 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 	o.inflight[key] = f
 	o.mu.Unlock()
 
-	f.row, f.err = o.load(r, wait)
+	var read bool
+
+	f.row, read, f.err = o.load(r, wait)
 
 	o.mu.Lock()
 	delete(o.inflight, key)
 
-	if f.err != nil {
+	switch {
+	case f.err != nil && read:
 		o.failures.Add(1)
 		o.rememberFailed(key)
-	} else {
+	case f.err != nil:
+		// Out of time waiting for a read permit: the store was not asked, so the row is not failed.
+	default:
 		o.loads.Add(1)
 		delete(o.failed, key)
 		o.admit(key, f.row)
@@ -198,18 +203,26 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 }
 
 // load reads r's block's rows and parses r's, holding a read permit until the block's rows can go.
-func (o *Overflow) load(r *indexRow, wait time.Duration) (*indexRow, error) {
+// read is whether the store was asked: false when the wait for a permit ran out.
+func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, read bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 
 	select {
 	case o.reads <- struct{}{}:
 	case <-ctx.Done():
-		return nil, errors.NewProcessingError("lane index: waiting to read block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
+		return nil, false, errors.NewProcessingError("lane index: waiting to read block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
 	}
 
 	defer func() { <-o.reads }()
 
+	row, err = o.parse(ctx, r)
+
+	return row, true, err
+}
+
+// parse reads r's block's rows and parses r's.
+func (o *Overflow) parse(ctx context.Context, r *indexRow) (*indexRow, error) {
 	rows, err := o.read(ctx, r.blockID)
 	if err != nil {
 		return nil, errors.NewProcessingError("lane index: reading block %d's rows for its lane %d row %d", r.blockID, r.lane, r.first, err)
