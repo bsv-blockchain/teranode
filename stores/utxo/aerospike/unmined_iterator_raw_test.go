@@ -194,17 +194,27 @@ func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) 
 		name                string
 		skipMissingExternal bool
 		totalExtraRecs      int64
+		external            bool
 		wantSkip            bool
 	}{
-		{"ordinary iterator", false, 0, true},
-		{"missing-file iterator", true, 0, true},
-		{"multi-record create still holding the bin loads", false, 2, false},
+		{"ordinary iterator", false, 0, false, true},
+		{"missing-file iterator", true, 0, false, true},
+		{"multi-record create still holding the bin loads", false, 2, false, false},
+		{"external create still holding the bin loads", false, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it, h := newRawTestHandler(t)
 			it.skipMissingExternal = tc.skipMissingExternal
 
-			bins := append(rawMainRecordBins(1), rawBin{fields.Creating.String(), particle_type.BOOL, encBool(true)})
+			base := rawMainRecordBins(1)
+			if tc.external {
+				// Its parents come from a bin of references, so no external store is read.
+				parent := rawParentOf(1)
+				reference := binary.LittleEndian.AppendUint32(parent.CloneBytes(), 0)
+				base = append(rawExternalRecordBins(1), rawBin{fields.Inputs.String(), particle_type.LIST, encInputs(reference)})
+			}
+
+			bins := append(base, rawBin{fields.Creating.String(), particle_type.BOOL, encBool(true)})
 			if tc.totalExtraRecs > 0 {
 				bins = append(bins, rawBin{fields.TotalExtraRecs.String(), particle_type.INTEGER, encInt(tc.totalExtraRecs)})
 			}

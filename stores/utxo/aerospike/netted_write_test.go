@@ -653,6 +653,48 @@ func TestNettedListWriteRaces(t *testing.T) {
 		requireSpender(t, store, parent, 0, child, 0)
 	})
 
+	t.Run("a late spend another validator made first moves the slot to the child's record position", func(t *testing.T) {
+		client, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+		ctx := context.Background()
+
+		const height = 1850
+
+		w := deepWorkload(t, 0x3c, 3, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent, child := w.Txs[1], w.Txs[2]
+		pod9 := lane.Pack(13, 0x3c)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 0x3c0), lane.Pack(202, 0x3c1), lane.Pack(202, 0x3c2)))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		// Another writer finishes the parent, and another validator spends the child's input at its
+		// own position, before the claims: the claim is refused and the child's spend is a repeat.
+		rec := newNettedRecorder(store)
+		rec.onCall = func(kind string) {
+			if kind == callClaims {
+				require.Nil(t, store.FinishUnfinished(ctx, []chainhash.Hash{*parent.TxIDChainHash()})[0])
+
+				_, err := store.SpendInputsWithLanePosition(ctx, child, height, pod9, 0)
+				require.NoError(t, err)
+			}
+		}
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+		}
+
+		own := results[2].Meta.LanePosition
+		require.NotEqual(t, pod9, own)
+
+		v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.True(t, ok)
+		require.Equal(t, own, slotLanes(t, v)[0], "the raced slot follows the child's record position")
+	})
+
 	t.Run("a transaction too big for one record is written after the waves", func(t *testing.T) {
 		client, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = 2 })
 		ctx := context.Background()
