@@ -551,7 +551,7 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.True(t, answers[0].IsCoinbase, "the parent read says the parent is a coinbase")
 	require.Equal(t, lane.Pack(7, 99), answers[0].LanePosition)
 
-	// The block parent check's Get and the subtree prefetch's BatchDecorate read the flag too.
+	// The block parent check's Get and a BatchDecorate read the flag too.
 	for _, tx := range []*bt.Tx{parent, coinbase} {
 		md, err := store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition, fields.IsCoinbase)
 		require.NoError(t, err)
@@ -560,7 +560,7 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 		items := []*utxo.UnresolvedMetaData{{Hash: *tx.TxIDChainHash()}}
 		require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs, fields.LanePosition, fields.IsCoinbase))
 		require.NoError(t, items[0].Err)
-		require.Equal(t, tx.IsCoinbase(), items[0].Data.IsCoinbase, "prefetch read")
+		require.Equal(t, tx.IsCoinbase(), items[0].Data.IsCoinbase, "batch read")
 	}
 
 	// The parent read takes a record without the coinbase bin as not a coinbase.
