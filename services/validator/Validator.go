@@ -1651,8 +1651,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 		// At utxostore_laneMigration shadow block assembly builds its subtrees' lane bitmaps from
 		// the LanePosition on the meta the create returned, which each store sets to the position it
-		// wrote. A record created without one hands over 0, which block assembly counts, and the tx
-		// is still mined.
+		// wrote. A record created without one hands over 0: below strict lane input block assembly
+		// counts it and the tx is still mined; under strict it refuses the handoff.
 		if v.laneShadow() {
 			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}

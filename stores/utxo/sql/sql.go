@@ -2440,10 +2440,7 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 				handleSpendPanic(recover(), &spends[idx].Err, s.logger)
 			}()
 
-			spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-			if spendTimeout <= 0 {
-				spendTimeout = 30 * time.Second
-			}
+			spendTimeout := s.settings.UtxoStore.EffectiveSpendWaitTimeout()
 			errCh := make(chan error, 1)
 			item := &batchSpend{
 				call:              call,
@@ -2749,12 +2746,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, rollback []*utxo.Spend) {
 // spendRollbackContext is the bounded, detached context a rollback runs under;
 // see probeAndRollbackPartialSpends for why.
 func (s *Store) spendRollbackContext() (context.Context, context.CancelFunc) {
-	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
-	if rbTimeout <= 0 {
-		rbTimeout = 120 * time.Second
-	}
-
-	return context.WithTimeout(context.Background(), rbTimeout)
+	return context.WithTimeout(context.Background(), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }
 
 // unspendRollback reverses rollback in chunks and reports the outcome.

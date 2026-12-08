@@ -69,7 +69,7 @@ func newNettedRecorder(store *teranode_aerospike.Store) *nettedRecorder {
 	return &nettedRecorder{Store: store, counts: map[string]int{}}
 }
 
-var errKilled = errors.NewStorageError("injected failure simulating a crash")
+var errCrashed = errors.NewStorageError("injected failure simulating a crash")
 
 // enter reports whether the call fails as a simulated crash.
 func (r *nettedRecorder) enter(kind string) bool {
@@ -121,7 +121,7 @@ func (r *nettedRecorder) count(kind string) int {
 
 func (r *nettedRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
 	if r.enter(callCombined) {
-		return nil, nil, errKilled
+		return nil, nil, errCrashed
 	}
 
 	defer r.record(callCombined, time.Now())
@@ -131,7 +131,7 @@ func (r *nettedRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32
 
 func (r *nettedRecorder) CreateUnfinished(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, error) {
 	if r.enter(callCreate) {
-		return nil, errKilled
+		return nil, errCrashed
 	}
 
 	defer r.record(callCreate, time.Now())
@@ -155,7 +155,7 @@ func (r *nettedRecorder) WriteClaims(ctx context.Context, parents []*bt.Tx, clai
 
 func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, lanePos uint64, inputs []bool, flags utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
 	if r.enter(callSpend) {
-		return nil, errKilled
+		return nil, errCrashed
 	}
 
 	defer r.record(callSpend, time.Now())
@@ -197,7 +197,7 @@ func (r *nettedRecorder) FinishUnfinished(ctx context.Context, txids []chainhash
 
 func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
 	if r.enter(callUnwind) {
-		return errKilled
+		return errCrashed
 	}
 
 	defer r.record(callUnwind, time.Now())
@@ -208,7 +208,7 @@ func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txi
 func killedAll(n int) []error {
 	errs := make([]error, n)
 	for k := range errs {
-		errs[k] = errKilled
+		errs[k] = errCrashed
 	}
 
 	return errs

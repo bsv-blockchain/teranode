@@ -897,8 +897,10 @@ NEXT_BATCH_RECORD:
 
 		// A record created below the checkpoint with utxostore_skipTxBodyBelowCheckpoint on holds no
 		// inputs and carries the marker. It answers like a utxoset record without a body: Tx nil and
-		// no inpoints, no error. A missing inputs bin without the marker reads as before: an inpoints
-		// read fails, and fields.Tx answers a transaction with no inputs.
+		// no inpoints, no error. An external record trimmed with more inputs than it keeps references
+		// for carries the marker too: no inpoints, and fields.Tx answers the outputs-only transaction.
+		// A missing inputs bin without the marker reads as before: an inpoints read fails, and
+		// fields.Tx answers a transaction with no inputs.
 		bodyless := bodyNotRetained(bins)
 
 		if ok && external {
@@ -1059,6 +1061,14 @@ NEXT_BATCH_RECORD:
 
 			case fields.TxInpoints:
 				if external {
+					if bins[fields.Inputs.String()] != nil {
+						items[idx].Data.TxInpoints, err = trimmedTxInpoints(bins)
+						if err != nil {
+							items[idx].Err = err
+							continue NEXT_BATCH_RECORD
+						}
+						continue
+					}
 					// If we already fetched the full external tx (for fields.Tx or fields.Inputs), reuse it
 					// Otherwise use optimized function that skips scripts (90%+ memory savings)
 					if externalTx != nil {
@@ -2042,6 +2052,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 // the parent's own lane position and coinbase flag, for parent-output items.
 func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs *externalOutputs, readErr error,
 	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
+	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
+	// share one copy of its script (see oncePerIndex for which scripts).
+	outputAt := outputs.oncePerIndex()
+
 	for _, item := range items {
 		if item.parent != nil {
 			item.answer = externalParentOutputAnswer(item.parent.Vout, outputs, readErr, heights, heightsErr)
@@ -2065,7 +2079,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 			// blob was re-hashed against its key; an outputs-only blob was checked only for the
 			// txid it declares, so a corrupt one that drops an output is still reported here as
 			// a missing index.
-			item.complete(decorateInputs(item.outpoints, parentTxID, outputs.output))
+			item.complete(decorateInputs(item.outpoints, parentTxID, outputAt))
 		}
 	}
 }

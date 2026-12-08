@@ -238,6 +238,7 @@ type PruneJudge struct {
 	checkpointSpenders uint64
 	reads              map[string]uint64
 	unjudged           map[string]uint64
+	slotChecks         map[string]uint64
 	// elapsed is the time the store reported in the lane rule (Time).
 	elapsed time.Duration
 	// gateKeys are the disagreement log's keys for this store, today-only then lanes-only.
@@ -273,8 +274,18 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
+	v, _ := j.JudgeSpender(today, c)
+
+	return v
+}
+
+// JudgeSpender is Judge that also returns the spender that kept the parent when the reason is
+// spender_unmined, nil otherwise; it points into c.Spenders. A store may check that its slot names
+// the spender record's own position (SlotChecks): a slot left at a position its spender burned when
+// two validators raced keeps the parent for good, since no block ever takes it.
+func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
 	if j == nil {
-		return PruneVerdict{}
+		return PruneVerdict{}, nil
 	}
 
 	lanes, reason, d := j.decide(c)
@@ -290,7 +301,11 @@ func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 		j.logDisagreement(1, c, v, d)
 	}
 
-	return v
+	if reason == reasonSpenderUnmined {
+		return v, d.spender
+	}
+
+	return v, nil
 }
 
 // decide is the lane rule: the lanes index, the reason and the position that decided.
@@ -428,6 +443,44 @@ func (j *PruneJudge) Reads(kind string, n int) {
 	j.reads[kind] += uint64(n) //nolint:gosec // n is positive
 }
 
+// What a store found when it checked an unmined spender's slot against the spender's record
+// (SlotChecks).
+const (
+	// SlotCheckMatch: the spender's record holds the position its slot names.
+	SlotCheckMatch = "match"
+	// SlotCheckMismatch: the spender's record holds another position, so the slot names one its
+	// spender burned, and lists no owed move for it. Counted, never repaired.
+	SlotCheckMismatch = "mismatch"
+	// SlotCheckOwed: the spender's record holds another position and lists the slot's input among
+	// the slot moves its create recorded as owed, so the pruner moves the slot to the record's
+	// position.
+	SlotCheckOwed = "owed"
+	// SlotCheckNoRecord: the slot's spender has no record.
+	SlotCheckNoRecord = "no_record"
+	// SlotCheckNoPosition: the spender's record holds no position, as one written before lane
+	// positions does.
+	SlotCheckNoPosition = "no_position"
+	// SlotCheckUnread: the slot's spender or its record could not be read.
+	SlotCheckUnread = "unread"
+	// SlotCheckParentDeleted: today's rule deleted the parent before the check, so the slot's spender
+	// was not read. At shadow this is most spender_unmined verdicts: a parent today deletes at its
+	// delete-at height whatever its slots say.
+	SlotCheckParentDeleted = "parent_deleted"
+)
+
+// SlotChecks counts n checks of an unmined spender's slot against its record, by outcome.
+func (j *PruneJudge) SlotChecks(outcome string, n int) {
+	if j == nil || n <= 0 {
+		return
+	}
+
+	if j.slotChecks == nil {
+		j.slotChecks = map[string]uint64{}
+	}
+
+	j.slotChecks[outcome] += uint64(n) //nolint:gosec // n is positive
+}
+
 // Unjudged counts n records today decided on that the lane rule did not judge, by reason.
 func (j *PruneJudge) Unjudged(reason string, n int) {
 	if j == nil || n <= 0 {
@@ -497,6 +550,10 @@ func (j *PruneJudge) Done() {
 
 	for reason, n := range j.unjudged {
 		prometheusLanePrunerUnjudged.WithLabelValues(j.store, reason).Add(float64(n))
+	}
+
+	for outcome, n := range j.slotChecks {
+		prometheusLanePrunerSlotChecks.WithLabelValues(j.store, outcome).Add(float64(n))
 	}
 
 	prometheusLanePrunerSeconds.WithLabelValues(j.store).Add(j.elapsed.Seconds())

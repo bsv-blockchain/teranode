@@ -78,29 +78,11 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 
 	collector := newRemovalCollector()
 
-	// Iterate subtrees in REVERSE, nodes in REVERSE. Skip the coinbase
-	// placeholder at subtree 0 index 0 (handled separately via block.CoinbaseTx).
-	for si := len(subtrees) - 1; si >= 0; si-- {
-		st := subtrees[si]
-		if st == nil {
-			continue
-		}
-
-		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
-			node := st.Nodes[ni]
-
-			if si == 0 && ni == 0 {
-				continue
-			}
-			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
-				continue
-			}
-
-			hash := node.Hash
-			if _, err = e.deleteTxWithParents(ctx, &hash, pf, collector); err != nil {
-				return err
-			}
-		}
+	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
+		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector)
+		return delErr
+	}); err != nil {
+		return err
 	}
 
 	if block.CoinbaseTx != nil {
@@ -121,6 +103,36 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("DeleteBlock", err)
 	}
 	e.stats.BlocksDeleted++
+
+	return nil
+}
+
+// forEachBlockTx calls fn for every transaction of a block's subtrees except the coinbase, in the
+// order rewindOneBlock deletes them: subtrees in reverse, nodes in reverse. The coinbase placeholder
+// at subtree 0 index 0 is skipped; the coinbase itself is handled through block.CoinbaseTx.
+func forEachBlockTx(subtrees []*subtree.Subtree, fn func(hash *chainhash.Hash) error) error {
+	for si := len(subtrees) - 1; si >= 0; si-- {
+		st := subtrees[si]
+		if st == nil {
+			continue
+		}
+
+		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
+			node := st.Nodes[ni]
+
+			if si == 0 && ni == 0 {
+				continue
+			}
+			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
+				continue
+			}
+
+			hash := node.Hash
+			if err := fn(&hash); err != nil {
+				return err
+			}
+		}
+	}
 
 	return nil
 }

@@ -216,6 +216,11 @@ type Store struct {
 	// counted (countLaneParentPositions).
 	laneParentReplies atomic.Bool
 
+	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
+	// spender, the position the slot holds, which the same start-up probe checks. Without it two
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	laneSlotReplies atomic.Bool
+
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
 	// metric does for every store.
 	conflictWALScans atomic.Int64
@@ -238,7 +243,13 @@ type Store struct {
 
 	lockedBatcher batcherIfc[batchLocked]
 	externalStore blob.Store
-	utxoBatchSize int
+	// trimOutputBoundForTest, when set, replaces the reader bound TrimExternalTx and the trim at
+	// create check kept output indexes against (trimOutputBound).
+	trimOutputBoundForTest uint64
+	// trimInputLimitForTest, when set, replaces the input count above which nothing is trimmed
+	// (trimInputLimit).
+	trimInputLimitForTest int
+	utxoBatchSize         int
 
 	// externalTxCache caches whatever GetTxFromExternalStore returned for a txid:
 	// the full externally-stored transaction when a .tx blob exists, otherwise the
