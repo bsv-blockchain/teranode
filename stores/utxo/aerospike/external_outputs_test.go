@@ -700,7 +700,7 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 		go func() {
 			outputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
 			if err == nil && outputs.output(0) == nil {
-				err = fmt.Errorf("active caller lost the parent output")
+				err = errors.NewProcessingError("active caller lost the parent output")
 			}
 			waiterDone <- err
 		}()
