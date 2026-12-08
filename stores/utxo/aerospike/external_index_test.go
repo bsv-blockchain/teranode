@@ -206,6 +206,11 @@ func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
 				inpoints, err := s.GetTxInpointsFromExternalStore(ctx, txid)
 				require.NoError(t, err)
 				require.Len(t, inpoints.ParentTxHashes, 1)
+				require.Equal(t, *tc.tx.Inputs[0].PreviousTxIDChainHash(), inpoints.ParentTxHashes[0])
+
+				vouts, err := inpoints.GetParentVoutsAtIndex(0)
+				require.NoError(t, err)
+				require.Equal(t, []uint32{tc.tx.Inputs[0].PreviousTxOutIndex}, vouts)
 			}
 		})
 	}
