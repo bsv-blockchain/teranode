@@ -553,7 +553,7 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 	}
 
 	if hasAnchor && base == nil {
-		floors, gone, err := newestFloors(ctx, r.source, anchorHeight+1, isAncestor)
+		floors, gone, err := newestFloors(ctx, timedFloors{r.source}, anchorHeight+1, isAncestor)
 		if err != nil {
 			return nil, nil, st, err
 		}
@@ -757,6 +757,23 @@ func (r *Reader) lowestOlderRow(ctx context.Context, f *lane.StoredFloor) (uint3
 	}
 
 	return lowest, found, nil
+}
+
+// timedFloors gives each floor read of a build its own deadline, as the build's other reads have.
+type timedFloors struct{ Source }
+
+func (s timedFloors) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.LaneFloorAnchors(readCtx, minAnchorHeight)
+}
+
+func (s timedFloors) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	return s.Source.LaneFloor(readCtx, laneNum, anchorBlockID)
 }
 
 // indexBlock is the block with header h and metadata m as the index takes it.

@@ -682,14 +682,18 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok bool) {
 // BeforeStart reports whether the packed lane position pos lies below everything the index saw of
 // its lane, so it cannot say whether a block took it: the lane has no row or floor in the index, or
 // pos is below both the lane's first folded row and its lowest held row, and no later block that
-// folded took it. A lane started from a stored floor or from genesis has nothing before its start,
-// and with the chain held from genesis a lane with no row has no row on the chain at all.
+// folded took it. A lane started from a stored floor has nothing before its start, and an index
+// that holds the chain from genesis has nothing before its start in any lane.
 func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
+	if s.fromGenesis {
+		return false
+	}
+
 	laneNum, p := Unpack(pos)
 
 	ls := s.lanes[laneNum]
 	if ls == nil {
-		return !s.fromGenesis
+		return true
 	}
 
 	lowest := uint64(MaxPosition) + 1

@@ -1837,7 +1837,8 @@ func TestReaderWalksToGenesisForALaneWithNoFloor(t *testing.T) {
 		b1 := c.mined(nil, takes(t, 3, 5, 6))
 		anchor := c.minedLine(b1, 3)
 		seedFloor(t, store, anchor) // lane 0's floor only
-		c.minedLine(c.mined(anchor, takes(t, 3, 7)), 2)
+		top := c.minedLine(c.mined(anchor, takes(t, 3, 7)), 2)
+		c.mined(top, takes(t, 5, 50))
 
 		source := &countingRows{Store: store, reads: map[uint32]int{}}
 		r := newReader(ulogger.TestLogger{}, source, 2)
@@ -1852,6 +1853,8 @@ func TestReaderWalksToGenesisForALaneWithNoFloor(t *testing.T) {
 		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(3, 1)))
 		require.False(t, r.Snapshot().BeforeStart(lane.Pack(3, 1)), "listed from position 1, not before the start")
 		require.False(t, r.Snapshot().BeforeStart(lane.Pack(9, 1)), "a lane with no row on the chain")
+		require.False(t, r.Snapshot().BeforeStart(lane.Pack(5, 1)), "a lane with only a held row")
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: r.Snapshot().TipID(), Height: r.Snapshot().TipHeight()}, v.Lookup(lane.Pack(5, 50)))
 	})
 }
 
@@ -2168,6 +2171,22 @@ func (h *hangingSource) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapR
 	return h.Source.LaneMapRows(ctx, id)
 }
 
+func (h *hangingSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	if err := h.hold(ctx, "anchors"); err != nil {
+		return nil, err
+	}
+
+	return h.Source.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (h *hangingSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	if err := h.hold(ctx, "floor"); err != nil {
+		return nil, err
+	}
+
+	return h.Source.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
 // within runs fn and fails the test if it has not returned within five seconds.
 func within(t *testing.T, fn func()) {
 	t.Helper()
@@ -2206,16 +2225,18 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 		r.unlockLoad()
 	}
 
-	for _, method := range []string{"best", "headers", "rows"} {
+	for _, method := range []string{"best", "headers", "rows", "anchors", "floor"} {
 		t.Run("follower "+method, func(t *testing.T) {
 			store := newStore(t, "sqlite")
 			c := newChain(t, store)
-			c.line(c.add(nil, takes(t, 2, 7)), 3)
+			anchor := c.line(c.add(nil, takes(t, 2, 7)), 1)
+			seedFloor(t, store, anchor)
+			c.line(anchor, 2)
 
 			source := &hangingSource{Source: store}
 			source.hang.Store(method)
 
-			r := newReader(ulogger.TestLogger{}, source, 100)
+			r := newReader(ulogger.TestLogger{}, source, 2)
 
 			within(t, func() {
 				_, err := r.step(context.Background(), chainhash.Hash{})
