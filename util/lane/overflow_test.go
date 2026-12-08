@@ -316,7 +316,7 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	start := time.Now()
 	_, err = o.row(r, 20*time.Millisecond)
 	require.Error(t, err)
-	require.Less(t, time.Since(start), 5*time.Second, "the joiner waited its own time, not the first caller's")
+	require.Less(t, time.Since(start), time.Second, "the joiner waited about its own 20 ms, not the first caller's minute")
 
 	close(release)
 	require.NoError(t, <-first)

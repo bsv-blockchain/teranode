@@ -38,8 +38,8 @@ const (
 	// one whose retry comes first.
 	overflowMaxFailed = 1_024
 	// overflowLookupTimeout bounds how long a lookup waits for spilled rows' reads: the validator's
-	// comparison waits for it. Parsing a row that arrived in time comes on top. A fold waits the
-	// overflow's own timeout.
+	// comparison waits for it. Converting and parsing rows that arrived in time come on top. A fold
+	// waits the overflow's own timeout.
 	overflowLookupTimeout = 2 * time.Second
 )
 
@@ -129,8 +129,9 @@ var errOverflowNoTime = errors.NewProcessingError("lane index: no time left to r
 // errOverflowRecent is row's answer for a row whose read failed within overflowRetryAfter.
 var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole data could not be read moments ago")
 
-// row returns the spilled row r with its hole data, from the cache or read from the store, waiting at
-// most wait. Lookups of one row share one read.
+// row returns the spilled row r with its hole data, from the cache or read from the store. wait bounds
+// a joiner's wait and the context of the read; the first caller also converts and parses the rows the
+// read returned, which can take it past wait. Lookups of one row share one read.
 func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 	key := rowKey{blockID: r.blockID, lane: r.lane, first: r.first}
 
