@@ -7668,22 +7668,10 @@
 <td>the state of the block assembly service</td>
 </tr>
 <tr>
-<td>subtreeProcessorState</td>
-<td><a href="#string">string</a></td>
-<td></td>
-<td>the state of the block assembly subtree processor</td>
-</tr>
-<tr>
 <td>subtreeCount</td>
 <td><a href="#uint32">uint32</a></td>
 <td></td>
 <td>the number of subtrees</td>
-</tr>
-<tr>
-<td>subtreeSize</td>
-<td><a href="#uint32">uint32</a></td>
-<td></td>
-<td>the size of each subtree</td>
 </tr>
 <tr>
 <td>txCount</td>
@@ -7701,28 +7689,23 @@
 <td>currentHeight</td>
 <td><a href="#uint32">uint32</a></td>
 <td></td>
-<td>the height of the chaintip</td>
+<td>the height of the current block, set when a move starts</td>
 </tr>
 <tr>
-<td>currentHash</td>
-<td><a href="#string">string</a></td>
+<td>processedBlock</td>
+<td>ProcessedBlockMessage</td>
 <td></td>
-<td>the hash of the chaintip</td>
+<td>the block block assembly last finished moving to (height, hash, generation); unset until Start has published it</td>
 </tr>
 <tr>
-<td>removeMapCount</td>
-<td><a href="#uint32">uint32</a></td>
+<td>reportsProcessedBlock</td>
+<td><a href="#bool">bool</a></td>
 <td></td>
-<td>the number of transactions in the remove map</td>
-</tr>
-<tr>
-<td>subtrees</td>
-<td><a href="#string">string</a></td>
-<td>repeated</td>
-<td>the hashes of the current subtrees</td>
+<td>true from a block assembly that sets processedBlock</td>
 </tr>
 </tbody>
 </table>
+<p>Fields 2, 4, 8, 9, 10 and 11 (subtreeProcessorState, subtreeSize, currentHash, removeMapCount, subtrees, queueHeadAgeMillis) are reserved: nothing read them, and the subtree hashes made the call wait on the subtree processor's main loop. GetBlockAssemblyQueueStats reports the queue head age.</p>
 <p><a name="SubmitMiningSolutionRequest"></a></p>
 <h3 id="submitminingsolutionrequest">SubmitMiningSolutionRequest<a class="headerlink" href="#submitminingsolutionrequest" title="Permanent link">&para;</a></h3>
 <p>Request for submitting a mining solution to the blockchain.</p>
@@ -7914,7 +7897,7 @@
 <td>GetBlockAssemblyState</td>
 <td><a href="#blockassembly_api-EmptyMessage">EmptyMessage</a></td>
 <td><a href="#blockassembly_api-StateMessage">StateMessage</a></td>
-<td>Retrieves the current state of block assembly. Provides detailed information about the assembly process status.</td>
+<td>Retrieves the current state of block assembly. Every field is an atomic read, so it never waits on the subtree processor's main loop.</td>
 </tr>
 <tr>
 <td>GenerateBlocks</td>
