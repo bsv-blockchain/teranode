@@ -3793,8 +3793,9 @@ func (b *BlockAssembler) getNextNbits(baBestBlockHeader *model.BlockHeader, next
 //
 // Returns:
 //   - []*utxo.UnminedTransaction: List of transactions. Invalid parent chains are filtered only if
-//     OnRestartRemoveInvalidParentChainTxs is enabled; a tx dropped for ordering, and its descendants,
-//     are removed whether or not it is.
+//     OnRestartRemoveInvalidParentChainTxs is enabled. A tx that sorts before its unmined parent,
+//     and its descendants, are dropped when this function runs. With filtering
+//     off, a failing parent listed before the unmined parent skips the direct ordering check.
 //   - error: Context cancellation error if cancelled, nil otherwise
 func (b *BlockAssembler) validateParentChain(
 	ctx context.Context,
@@ -4084,7 +4085,7 @@ func (b *BlockAssembler) validateParentChain(
 
 				// Same drop-set bookkeeping as the invalid-parent branch below, so a queued
 				// copy of a child of a skipped parent is dropped whatever the order of the parents.
-				if filteringEnabled && !allParentsValid && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+				if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
 					b.unminedDropHashes[tx.Hash] = struct{}{}
 				}
 

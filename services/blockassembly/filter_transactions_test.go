@@ -803,10 +803,9 @@ func TestLoadUnminedTransactions_GrandchildOfOrderingDropIsDropped(t *testing.T)
 	}
 }
 
-// T spends an ordering-dropped tx C and one other parent. Whatever the order of its parents,
-// the other parent's verdict must still count (a conflicting parent marks T conflicting, a
-// skipped parent puts T in the drop set), and with filtering off T must still go because C did.
-// T's child K goes with it.
+// T spends an ordering-dropped tx C and one other parent: the other parent's verdict still
+// counts in either parent order (conflicting marks T, skipped puts T and its child K in the
+// drop set), and with filtering off T and K still go because C did.
 func TestLoadUnminedTransactions_OrderingDropParentKeepsOtherVerdicts(t *testing.T) {
 	const (
 		ordering  = "ordering-dropped"
@@ -871,6 +870,7 @@ func TestLoadUnminedTransactions_OrderingDropParentKeepsOtherVerdicts(t *testing
 
 			if tc.wantDropSet {
 				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *tx.TxIDChainHash(), "a queued copy of a child of a skipped parent must be dropped")
+				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *k.TxIDChainHash(), "a queued copy of a grandchild of a skipped parent must be dropped")
 			} else {
 				require.NotContains(t, f.items.blockAssembler.unminedDropHashes, *tx.TxIDChainHash())
 			}
