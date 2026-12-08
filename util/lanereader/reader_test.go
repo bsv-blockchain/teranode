@@ -512,13 +512,20 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		r.rereadRows(ctx)
 		require.Equal(t, 4, source.of(empty.id), "no time limit")
 
+		// A read during which the block's mined_set is cleared keeps it: the mined step runs again.
+		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
+		r.source = &clearOnRowRead{Store: source, clear: empty}
+		r.rereadRows(ctx)
+		r.source = source
+		require.Equal(t, 5, source.of(empty.id))
+
 		finished := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows"))
 		ok := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
 
 		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
 		r.rereadRows(ctx)
 		r.rereadRows(ctx)
-		require.Equal(t, 5, source.of(empty.id), "dropped once its mined step finished without rows")
+		require.Equal(t, 6, source.of(empty.id), "dropped once its mined step finished without rows")
 		require.InDelta(t, finished+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows")), 0)
 		require.InDelta(t, ok+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "the read that drops the block also counts ok")
 		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
@@ -1850,7 +1857,8 @@ func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
 	c := newChain(t, store)
 
 	b1 := c.mined(nil, takes(t, 6, 1))
-	old := c.minedLine(b1, 3)
+	pending := c.add(b1)
+	old := c.minedLine(pending, 3)
 
 	source := &countingRows{Store: store, reads: map[uint32]int{}}
 	r := newReader(ulogger.TestLogger{}, source, 2)
@@ -1869,6 +1877,12 @@ func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
 	require.Equal(t, 1, source.of(b1.id), "below the old anchor: not read again")
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 1)))
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 2)))
+
+	// A block below the old anchor still waiting for its rows takes them after the gap.
+	require.NoError(t, store.InsertLaneMapRows(t.Context(), pending.id, takes(t, 6, 3)))
+	require.NoError(t, store.SetBlockMinedSet(t.Context(), &pending.hash, nil))
+	r.rereadRows(t.Context())
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 3)))
 }
 
 // A block loaded before its mined step and folded with no rows takes them when they land, however
@@ -1931,6 +1945,15 @@ func TestReaderJudgesADeepForkFromAnOlderFloor(t *testing.T) {
 		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 4)), "the main chain took it above the fork point")
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: f4.id, Height: f4.height}, v.Lookup(lane.Pack(7, 6)))
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(7, 4)), "the main index is unchanged")
+
+		// f5's rows land after the side index was built.
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), f5.id, takes(t, 7, 8)))
+		require.NoError(t, store.SetBlockMinedSet(context.Background(), &f5.hash, nil))
+		r.rereadRows(context.Background())
+
+		v, ok = prepareView(r, context.Background(), f5.hash)
+		require.True(t, ok)
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: f5.id, Height: f5.height}, v.Lookup(lane.Pack(7, 8)))
 	})
 }
 

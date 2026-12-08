@@ -494,6 +494,8 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessBlock(t *testing.T) {
 	c.add(5, 4, 5)
 	c.tip(5) // blocks 1 to 3 fold
 
+	require.Error(t, c.idx.FoldSettled([]IndexBlock{{ID: 9, Height: 1}}, nil, 0), "rows for every block")
+
 	for _, tc := range []struct {
 		name string
 		id   uint32

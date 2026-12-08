@@ -86,7 +86,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "block_loads_total",
-			Help:      "Reads of a block's lane map rows by the lane index, by outcome (ok, error). outcome expired counts blocks instead: a block loaded without rows that still had none at a read a minute or more after its load, which the index stops reading again until its next rebuild. That read also counts ok",
+			Help:      "Reads of a block's lane map rows by the lane index, by outcome (ok, error; error also counts a failed read of the metadata of a block read again for its rows). outcome mined_without_rows counts blocks instead: a block loaded without rows whose read again found none after its mined step finished, which the index stops reading again. That read also counts ok",
 		}, []string{"outcome"})
 		prometheusLaneReaderRebuilds = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

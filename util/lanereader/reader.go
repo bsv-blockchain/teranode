@@ -449,6 +449,14 @@ func (r *Reader) rebuild(ctx context.Context, tip chainhash.Hash, reason string,
 		return err
 	}
 
+	// A block the old index was still waiting on stays due: one the new index holds takes its rows,
+	// and the next reread drops the rest.
+	for id, hash := range r.rowsDue {
+		if _, ok := due[id]; !ok {
+			due[id] = hash
+		}
+	}
+
 	r.idx.Store(idx)
 	r.rowsDue = due
 	prometheusLaneReaderRebuilds.WithLabelValues(reason).Inc()
@@ -829,31 +837,44 @@ func (r *Reader) walkLimit() int {
 	return (r.maxWalk + batch - 1) / batch * batch
 }
 
-// load reads the rows of each block and adds the blocks to idx. A block of the process's index
-// loaded without rows whose mined step may still insert them goes in rowsDue.
+// load reads the rows of each block and adds the blocks to idx. A block loaded without rows whose
+// mined step may still insert them goes in idx's due blocks (dueFor).
 func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.BlockHeader, metas []*model.BlockHeaderMeta) error {
 	rows, pending, err := r.readRows(ctx, headers, metas)
 	if err != nil {
 		return err
 	}
 
-	main := idx == r.idx.Load()
+	due := r.dueFor(idx)
 
 	for i, h := range headers {
 		if err := idx.AddBlock(indexBlock(h, metas[i], pending[i]), rows[i]); err != nil {
 			return err
 		}
 
-		if main && len(rows[i]) == 0 && pending[i] && metas[i].TxCount > 0 {
-			if r.rowsDue == nil {
-				r.rowsDue = map[uint32]chainhash.Hash{}
-			}
-
-			r.rowsDue[metas[i].ID] = *h.Hash()
+		if due != nil && len(rows[i]) == 0 && pending[i] && metas[i].TxCount > 0 {
+			due[metas[i].ID] = *h.Hash()
 		}
 	}
 
 	return nil
+}
+
+// dueFor is the map of blocks waiting for rows of idx, the main index or the side index, and nil
+// for another index, such as one a build is making. The caller holds the load token.
+func (r *Reader) dueFor(idx *lane.Index) map[uint32]chainhash.Hash {
+	switch {
+	case idx == r.idx.Load():
+		if r.rowsDue == nil {
+			r.rowsDue = map[uint32]chainhash.Hash{}
+		}
+
+		return r.rowsDue
+	case r.side != nil && idx == r.side.idx:
+		return r.side.due
+	default:
+		return nil
+	}
 }
 
 // readRows reads the rows of each block, and whether its mined step may still insert rows: its
@@ -948,34 +969,45 @@ func (r *Reader) minedSetHeld(ctx context.Context, h *model.BlockHeader, before 
 	return before.MinedSet && after.MinedSet && before.MinedSetGeneration == after.MinedSetGeneration, nil
 }
 
-// rereadRows reads the rows of each block in rowsDue, after a poll found the best block mined, and
-// gives the index those it finds (Index.FillRows); a folded block's rows fold into the floors. A
-// read that finds rows drops the block. So does one that finds none after the block's mined step
-// finished: mined_set set, by the same write, both before and after the read, as for a block quick
-// validation took at shadow. A block the index no longer holds is dropped too. A read that fails,
-// or finds no rows while the mined step may still insert some, keeps the block for the next poll,
-// however long that takes.
+// rereadRows reads the rows of each block the main and the side index wait for, after a poll found
+// the best block mined (rereadInto).
 func (r *Reader) rereadRows(ctx context.Context) {
 	if !r.bestMined || !r.lockLoad(ctx) {
 		return
 	}
 	defer r.unlockLoad()
 
-	if len(r.rowsDue) == 0 {
-		return
+	if r.rereadInto(ctx, r.idx.Load(), r.rowsDue) {
+		r.publishMetrics()
 	}
 
-	idx := r.idx.Load()
+	if r.side != nil {
+		r.rereadInto(ctx, r.side.idx, r.side.due)
+	}
+}
+
+// rereadInto reads the rows of each block in due and gives idx those it finds (Index.FillRows); a
+// folded block's rows fold into the floors. A read that finds rows drops the block. So does one that
+// finds none after the block's mined step finished: mined_set set, by the same write, both before and
+// after the read, as for a block quick validation took at shadow. A block idx no longer holds is
+// dropped too. A read that fails, or finds no rows while the mined step may still insert some, keeps
+// the block for the next poll, however long that takes. It reports whether idx took any rows, and
+// publishes them. The caller holds the load token.
+func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32]chainhash.Hash) bool {
+	if len(due) == 0 {
+		return false
+	}
+
 	s := idx.Snapshot()
 	filled := false
 
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	for id, hash := range r.rowsDue {
+	for id, hash := range due {
 		if s != nil {
 			if state, _ := s.Block(id); state != lane.BlockNoRows {
-				delete(r.rowsDue, id)
+				delete(due, id)
 
 				continue
 			}
@@ -983,6 +1015,8 @@ func (r *Reader) rereadRows(ctx context.Context) {
 
 		before, err := r.blockMetaByHash(readCtx, hash)
 		if err != nil {
+			prometheusLaneReaderLoads.WithLabelValues("error").Inc()
+
 			continue
 		}
 
@@ -1003,17 +1037,23 @@ func (r *Reader) rereadRows(ctx context.Context) {
 			}
 
 			after, err := r.blockMetaByHash(readCtx, hash)
-			if err != nil || !after.MinedSet || after.MinedSetGeneration != before.MinedSetGeneration {
+			if err != nil {
+				prometheusLaneReaderLoads.WithLabelValues("error").Inc()
+
 				continue
 			}
 
-			delete(r.rowsDue, id)
+			if !after.MinedSet || after.MinedSetGeneration != before.MinedSetGeneration {
+				continue
+			}
+
+			delete(due, id)
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
 			continue
 		}
 
-		delete(r.rowsDue, id)
+		delete(due, id)
 
 		got, err := idx.FillRows(id, rows)
 		if err != nil {
@@ -1031,15 +1071,17 @@ func (r *Reader) rereadRows(ctx context.Context) {
 
 	if filled {
 		idx.Publish()
-		r.publishMetrics()
 	}
+
+	return filled
 }
 
-// sideIndex is an index built for a chain the main index's floors do not hold, and the main tip's
-// height when it was built.
+// sideIndex is an index built for a chain the main index's floors do not hold, the main tip's height
+// when it was built, and its blocks waiting for rows.
 type sideIndex struct {
 	idx     *lane.Index
 	builtAt uint32
+	due     map[uint32]chainhash.Hash
 }
 
 // dropOldSide drops the side index once the main tip is the settle depth past the tip it was built
@@ -1100,7 +1142,7 @@ func (r *Reader) sideView(ctx context.Context, hash chainhash.Hash) *lane.ChainV
 
 	start := time.Now()
 
-	idx, _, st, err := r.build(ctx, hash, nil)
+	idx, due, st, err := r.build(ctx, hash, nil)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.prepareFailed("fallback_error", "[lanereader] building the lane index of the chain ending at %s, which the main index's floors do not hold, from the stored floors: %v", hash.String(), err)
@@ -1114,7 +1156,7 @@ func (r *Reader) sideView(ctx context.Context, hash chainhash.Hash) *lane.ChainV
 		builtAt = s.TipHeight()
 	}
 
-	r.side = &sideIndex{idx: idx, builtAt: builtAt}
+	r.side = &sideIndex{idx: idx, builtAt: builtAt, due: due}
 	prometheusLaneReaderRebuilds.WithLabelValues("fork_fallback").Inc()
 
 	s := idx.Snapshot()
