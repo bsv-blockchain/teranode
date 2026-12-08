@@ -1696,6 +1696,11 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
 			nil,
 		)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).Return(
+			blocks[17].Header,
+			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
+			nil,
+		)
 
 		// Mock GetBlockLocator - use blocks going back from our best block (17)
 		// This helps the common ancestor finder locate the fork point
