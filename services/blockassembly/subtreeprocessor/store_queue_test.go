@@ -1760,4 +1760,50 @@ func TestStoreQueue_AwaitOneRejectsASuccessAfterTheDeadline(t *testing.T) {
 		_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Second, expired, past)
 		require.ErrorContains(t, err, "did not finish storing within")
 	}
+
+	t.Run("completed before deadline but read afterward", func(t *testing.T) {
+		it := q.Push(chainRequest(t, 1))
+		taken, _, ok := q.Take(t.Context())
+		require.True(t, ok)
+		taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true})
+		deadline := time.Now().Add(50 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+		expired := make(chan time.Time, 1)
+		expired <- deadline
+
+		_, err := stp.awaitOne(t.Context(), "test", 0, it, 50*time.Millisecond, expired, deadline)
+		require.NoError(t, err)
+	})
+
+	// awaitQueuedStores passes one timer to every wait: a wait that read it with a finished request
+	// must not leave a later hung store unbounded
+	t.Run("a hung store after the timer was read", func(t *testing.T) {
+		deadline := time.Now().Add(20 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 5*time.Millisecond)
+
+		for range 20 {
+			done := q.Push(chainRequest(t, 1))
+			taken, _, ok := q.Take(t.Context())
+			require.True(t, ok)
+			taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true, CompletedAt: deadline.Add(-time.Millisecond)})
+
+			hung := q.Push(chainRequest(t, 2))
+
+			expired := make(chan time.Time, 1)
+			expired <- deadline
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err := stp.awaitOne(ctx, "test", 0, done, 20*time.Millisecond, expired, deadline)
+			require.NoError(t, err)
+
+			_, err = stp.awaitOne(ctx, "test", 1, hung, 20*time.Millisecond, expired, deadline)
+			cancel()
+
+			require.ErrorContains(t, err, "subtree 1 did not finish storing within")
+
+			taken, _, ok = q.Take(t.Context())
+			require.True(t, ok)
+			taken.SettledFunc()(StoreResult{Cancelled: true})
+		}
+	})
 }

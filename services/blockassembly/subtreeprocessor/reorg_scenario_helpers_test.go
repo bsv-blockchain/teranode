@@ -1187,7 +1187,7 @@ func (sc *reorgScenario) startIntake(tps int) (stop func() int) {
 // answerStored answers a store request as a store that stored it.
 func answerStored(req NewSubtreeRequest) {
 	if req.Result != nil {
-		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true, CompletedAt: time.Now()}
 	}
 
 	if req.ErrChan != nil {
