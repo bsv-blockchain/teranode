@@ -815,6 +815,77 @@ func TestLaneConversionSegmentWaitsForTheSegmentLock(t *testing.T) {
 	})
 }
 
+// A floor write takes its anchor's floor lock before it reads what is stored: on Postgres the
+// floor advisory lock, on SQLite laneWriteMu. Held here while the holder stores lane 1's floor, the
+// lock keeps a second writer from reading too early and storing a different floor beside it.
+func TestLaneFloorsWaitForTheFloorLock(t *testing.T) {
+	runLaneHandoutTests(t, "floor lock", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		anchorID, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		const insertHeldFloor = `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES (1, $1, 10, NULL, CURRENT_TIMESTAMP)`
+
+		var (
+			release func() error
+			insert  func() error
+		)
+
+		if s.engine == util.Postgres {
+			holder, err := s.db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+
+			defer func() { _ = holder.Rollback() }()
+
+			_, err = holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, laneFloorLockClass, int32(anchorID)) //nolint:gosec // a test block ID
+			require.NoError(t, err)
+
+			insert = func() error {
+				_, err := holder.ExecContext(ctx, insertHeldFloor, int64(anchorID))
+				return err
+			}
+			release = holder.Commit
+		} else {
+			laneWriteMu.Lock()
+
+			var unlockOnce sync.Once
+			unlock := func() { unlockOnce.Do(laneWriteMu.Unlock) }
+			t.Cleanup(unlock) // a failed step below must not leave the package-wide mutex held
+
+			insert = func() error {
+				_, err := s.db.ExecContext(ctx, insertHeldFloor, int64(anchorID))
+				return err
+			}
+			release = func() error {
+				unlock()
+				return nil
+			}
+		}
+
+		done := make(chan error, 1)
+
+		go func() {
+			done <- s.InsertLaneFloors(ctx, uint32(anchorID), []lane.Floor{{Lane: 1, Position: 20}}) //nolint:gosec // a test block ID
+		}()
+
+		select {
+		case err := <-done:
+			require.Failf(t, "the floor insert did not wait for the floor lock", "returned %v", err)
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		require.NoError(t, insert())
+		require.NoError(t, release())
+		require.Error(t, <-done, "lane 1 already has the holder's floor at the anchor")
+
+		got, err := s.LaneFloor(ctx, 1, uint32(anchorID)) //nolint:gosec // a test block ID
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, uint64(10), got.Position)
+	})
+}
+
 // On Postgres hole_data is stored out of line with no compression attempt, on a new database and
 // on one whose lane_map an earlier build created with the default storage.
 func TestLaneMapHoleDataIsStoredExternal(t *testing.T) {
@@ -1026,6 +1097,7 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		// Retries: the same floors write nothing, a differing one fails and adds no other lane.
 		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{lane200, lane7}))
 		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 9, Position: 10}, {Lane: 7, Position: 200_000_000, Listed: listedOf(t, 1_200)}}))
+		require.Equal(t, 0, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1 AND lane = 9`, int64(anchor1)), "a failed floor batch leaves lane 9 unwritten")
 		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 200, Position: 5_001}}))
 
 		// A later call adds a lane at the same anchor, and block 2 anchors a newer lane 7 floor.
@@ -1120,13 +1192,24 @@ func TestLaneFloorsRefuseABadStoredFloor(t *testing.T) {
 			laneNum, floor int64
 			listed         []byte
 			listing        bool
+			anchorHash     []byte
 		}{
-			"lane above 255":      {257, 10, nil, true},
-			"floor 0":             {1, 0, nil, false},
-			"floor below 0":       {1, -5, nil, false},
-			"listed at the floor": {1, 10, listedOf(t, 10), false},
+			"lane above 255":              {257, 10, nil, true, nil},
+			"floor 0":                     {1, 0, nil, false, nil},
+			"floor below 0":               {1, -5, nil, false, nil},
+			"listed at the floor":         {1, 10, listedOf(t, 10), false, nil},
+			"short anchor hash, listing":  {1, 10, nil, true, block1.Hash()[:31]},
+			"short anchor hash, one read": {1, 10, nil, false, block1.Hash()[:31]},
 		} {
 			_, err = s.db.ExecContext(ctx, `DELETE FROM lane_floor`)
+			require.NoError(t, err)
+
+			anchorHash := block1.Hash()[:]
+			if c.anchorHash != nil {
+				anchorHash = c.anchorHash
+			}
+
+			_, err = s.db.ExecContext(ctx, `UPDATE blocks SET hash = $1 WHERE id = $2`, anchorHash, int64(id1)) //nolint:gosec // a test block ID
 			require.NoError(t, err)
 
 			_, err = s.db.ExecContext(ctx, `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)`,

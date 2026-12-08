@@ -84,6 +84,10 @@ func (stp *SubtreeProcessor) keepReorgDeletedTxs(ctx context.Context, block *mod
 			return nil, errors.NewProcessingError("[keepReorgDeletedTxs][%s] store returned no tx for %s", block.String(), txHashes[i].String())
 		}
 
+		if err = utxostore.RequireRecordedInputs(txMeta.Tx, &txHashes[i]); err != nil {
+			return nil, err
+		}
+
 		if err = stp.utxoStore.PreviousOutputsDecorate(ctx, txMeta.Tx); err != nil {
 			return nil, errors.NewStorageError("[keepReorgDeletedTxs][%s] error decorating previous outputs of %s", block.String(), txHashes[i].String(), err)
 		}

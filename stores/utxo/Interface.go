@@ -190,10 +190,20 @@ type Spend struct {
 	// reads it at shadow.
 	ParentLanePosition uint64 `json:"parentLanePosition,omitempty"`
 
+	// SlotLanePosition is the spender position the parent output's slot holds; see SlotLaneHeld.
+	SlotLanePosition uint64 `json:"-"`
+
 	// ParentHasNoLanePosition is true when the spend asked for TxID's lane position and its record
 	// answered that it holds none, as against a route, server or page that could not say. Only
 	// Aerospike sets it.
 	ParentHasNoLanePosition bool `json:"-"`
+
+	// SlotLaneHeld is true when a spend that carried the spender's lane position found the output
+	// already spent by the same spender, wrote nothing, and its store reported what the slot holds:
+	// SlotLanePosition, 0 for none. A fresh spend writes the position it carried, so it reports
+	// nothing. Only Aerospike sets it. SequentialSpendAndCreate reads it so two validators of one
+	// transaction converge on one position (AdoptedLanePosition).
+	SlotLaneHeld bool `json:"-"`
 
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
@@ -225,6 +235,8 @@ func (s *Spend) Clone() *Spend {
 		ParentLanePosition: s.ParentLanePosition,
 
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
+		SlotLanePosition:        s.SlotLanePosition,
+		SlotLaneHeld:            s.SlotLaneHeld,
 	}
 
 	if s.TxID != nil {
@@ -320,16 +332,21 @@ type CreateOptions struct {
 	SubtreeIdxs        []int            // SpendAndCreateMulti only: one subtree index per transaction of the list
 	IsCoinbase         *bool
 	BelowCheckpoint    bool // SpendAndCreateMulti only: the list is from a block the caller already knows is valid
-	CheckpointProven   bool // per transaction: block validation's checkpoint quick path created it
+	CheckpointProven   bool // per transaction: block validation's checkpoint quick path created it; see WithCheckpointProven
 	Frozen             bool
 	Conflicting        bool
 	Locked             bool
 	SkipExtendedInputs bool
 
 	// SpendAndCreate-specific options.
-	CreateOnly  bool        // skip the spend phase
-	SpendOnly   bool        // skip the create phase
-	IgnoreFlags IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	CreateOnly bool // skip the spend phase
+	SpendOnly  bool // skip the create phase
+	// ProposedLanePosition marks LanePosition as a proposal the caller took, as a below-checkpoint
+	// list takes its positions in bulk: like a position the store takes itself, it gives way to
+	// the first input's slot position when another validator of the same transaction spent first
+	// (AdoptedLanePosition). Without it a named position is pinned.
+	ProposedLanePosition bool
+	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.
@@ -351,6 +368,14 @@ type CreateOptions struct {
 	// count, and leaves a list too long for the record off. The SQL column is installed and not
 	// written in this build. A store never reads a parent to fill it.
 	ParentLanePositions []uint64
+
+	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a
+	// lane position other than the one the create carries, which the create records on the record
+	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
+	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A pointer, so this struct stays in its 144-byte size class (TestCreateOptionsSize). Only
+	// Aerospike writes it; a list ignores it.
+	SlotMovesOwed *[]uint32
 }
 
 // WithMinedBlockInfo returns a CreateOption that sets the block IDs for a UTXO.
@@ -398,11 +423,13 @@ func WithBelowCheckpoint() CreateOption {
 }
 
 // WithCheckpointProven tells the store that block validation's quick path supplied the mined-block
-// information. Unlike WithBelowCheckpoint it is kept per transaction, on SpendAndCreate and on every
-// transaction of a SpendAndCreateMulti list. Under utxostore_skipTxBodyBelowCheckpoint the aerospike
-// store skips a transaction's body only with it, only at or below the highest hardcoded checkpoint,
-// and never while a catch-up checkpoint is configured, on utxoset's premise that such a block is
-// not un-mined later.
+// information. Quick validation runs only for a block whose header run reaches a pinned checkpoint
+// hash, so the block is on the chain the hardcoded checkpoints pin. Unlike WithBelowCheckpoint it is
+// kept per transaction, on SpendAndCreate and on every transaction of a SpendAndCreateMulti list.
+// Only at or below the highest hardcoded checkpoint, and never while a catch-up checkpoint is
+// configured, the aerospike store then skips an inline transaction's body
+// (utxostore_skipTxBodyBelowCheckpoint) and trims a large transaction's external file to its
+// spendable outputs (utxostore_trimExternalBelowCheckpoint).
 func WithCheckpointProven() CreateOption {
 	return func(o *CreateOptions) {
 		o.CheckpointProven = true
@@ -418,6 +445,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
 		copy(c.MinedBlockInfos, o.MinedBlockInfos)
@@ -493,12 +521,29 @@ func WithLanePosition(position uint64) CreateOption {
 	}
 }
 
+// WithProposedLanePosition names position as WithLanePosition does, as a proposal the caller took
+// for the record: see CreateOptions.ProposedLanePosition.
+func WithProposedLanePosition(position uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.LanePosition = position
+		o.ProposedLanePosition = true
+	}
+}
+
 // WithParentLanePositions names the lane positions of the record's distinct parents, in
 // TxInpoints parent order; see CreateOptions.ParentLanePositions. A list ignores it, because it
 // describes one record.
 func WithParentLanePositions(positions []uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.ParentLanePositions = positions
+	}
+}
+
+// WithSlotMovesOwed names the input indexes whose slot moves the create records as owed; see
+// CreateOptions.SlotMovesOwed.
+func WithSlotMovesOwed(inputs []uint32) CreateOption {
+	return func(o *CreateOptions) {
+		o.SlotMovesOwed = &inputs
 	}
 }
 

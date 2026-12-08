@@ -57,8 +57,9 @@ func StoreRequestBytes(req NewSubtreeRequest) uint64 {
 // A request larger than the limit is admitted when nothing is held.
 //
 // Workers take snapshots first, then the chain requests that are still wanted in the order they
-// were sent, then the stale ones. A sequence number is given when a request is taken, so a request
-// removed before that leaves no gap for the in-order notification sender.
+// were sent, then the stale ones, which a worker cancels instead of storing (Take). A request a
+// worker already took before it went stale still stores. A sequence number is given when a request
+// is taken, so a request removed before that leaves no gap for the in-order notification sender.
 //
 // Known limits. A request a worker took keeps its charge until its store settles, so writes that hang
 // or are abandoned can hold the whole limit (about 23 full million-leaf subtrees at the 4096 MB
@@ -93,6 +94,13 @@ type StoreQueue struct {
 	// release of the request's pin, for the processor to run: they read the nodes of a subtree that
 	// has left the chain and may be unmapped any moment.
 	cleanups []func()
+
+	// announceLost holds the roots of dropped requests that would have announced their subtree, until
+	// a restored chain asks for them (announceWasLost) or the block movement ends (forgetAnnounceLost):
+	// the request a rollback sends again must announce too.
+	announceLost map[chainhash.Hash]struct{}
+
+	dropPasses int // dropLocked calls, for tests that pin how often the lists are scanned
 }
 
 // announceState is shared by the outstanding requests of one subtree that a reorg asked to announce:
@@ -177,12 +185,15 @@ func (q *StoreQueue) Push(req NewSubtreeRequest) *storeItem {
 }
 
 // Take returns the next request and its sequence number, waiting until there is one. It reports
-// false when ctx ends first.
+// false when ctx ends first. A chain request whose subtree has left the chain is cancelled when it
+// comes up instead of being returned: it is dropped as at the byte limit, and as it never had a
+// sequence number it leaves no gap for the in-order sender.
 func (q *StoreQueue) Take(ctx context.Context) (NewSubtreeRequest, uint64, bool) {
 	for {
 		q.mu.Lock()
 
-		if it := q.pickLocked(); it != nil {
+		it, cancelled := q.pickLocked()
+		if it != nil {
 			seq := q.seq
 			q.seq++
 			q.mu.Unlock()
@@ -191,7 +202,18 @@ func (q *StoreQueue) Take(ctx context.Context) (NewSubtreeRequest, uint64, bool)
 		}
 
 		wake := q.wake
+
+		if len(cancelled) > 0 {
+			q.signalLocked() // room was made: another worker may find a request to take
+		}
+
 		q.mu.Unlock()
+
+		if len(cancelled) > 0 {
+			finishDropped(cancelled)
+
+			continue
+		}
 
 		select {
 		case <-wake:
@@ -201,8 +223,8 @@ func (q *StoreQueue) Take(ctx context.Context) (NewSubtreeRequest, uint64, bool)
 	}
 }
 
-// Stale marks the requests for subtrees that have left the chain: they are taken last, and dropped
-// when room is needed.
+// Stale marks the requests for subtrees that have left the chain: they are taken last, and a worker
+// that comes to one cancels it. They are also dropped when room is needed.
 func (q *StoreQueue) Stale(subtrees ...*subtreepkg.Subtree) {
 	q.mu.Lock()
 
@@ -260,6 +282,36 @@ func (q *StoreQueue) takeCleanups() []func() {
 	return c
 }
 
+// noteAnnounceLost records that a request that would have announced root was dropped. q.mu is held.
+func (q *StoreQueue) noteAnnounceLost(root chainhash.Hash) {
+	if q.announceLost == nil {
+		q.announceLost = make(map[chainhash.Hash]struct{})
+	}
+
+	q.announceLost[root] = struct{}{}
+}
+
+// forgetAnnounceLost drops every record. The processor calls it when a block movement ends: a
+// rollback of that movement has run by then, and no later one restores these subtrees.
+func (q *StoreQueue) forgetAnnounceLost() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.announceLost = nil
+}
+
+// announceWasLost reports, once, whether a request that would have announced st was dropped.
+func (q *StoreQueue) announceWasLost(st *subtreepkg.Subtree) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	root := *st.RootHash()
+	_, lost := q.announceLost[root]
+	delete(q.announceLost, root)
+
+	return lost
+}
+
 // wasDropped reports whether the queue dropped the request.
 func (q *StoreQueue) wasDropped(it *storeItem) bool {
 	q.mu.Lock()
@@ -281,26 +333,38 @@ func (q *StoreQueue) entry(st *subtreepkg.Subtree) *storeItem {
 	return items[len(items)-1]
 }
 
-// pickLocked removes and returns the request a worker takes next.
-func (q *StoreQueue) pickLocked() *storeItem {
+// pickLocked removes and returns the request a worker takes next. A stale chain request is not
+// returned: it is dropped (a callback for the processor, see takeCleanups) and returned in cancelled,
+// which the caller finishes after unlocking. The callback is not run here, so the subtree is still
+// mapped: the processor runs it before it unmaps the subtree.
+func (q *StoreQueue) pickLocked() (it *storeItem, cancelled []*storeItem) {
 	if len(q.snapshots) > 0 {
 		it := q.snapshots[0]
 		q.snapshots = removeAt(q.snapshots, 0)
 		it.taken = true
 
-		return it
+		return it, nil
 	}
 
 	if len(q.ready) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	i := q.firstWantedLocked(q.ready)
-	it := q.ready[i]
+	it = q.ready[i]
+
+	if it.stale {
+		// No request of ready is wanted: drop them all in this pass, not one pass for each. Only the
+		// admitted (charged) ones: a stale request that waits is dropped when room is needed.
+		cancelled = q.dropLocked(func(other *storeItem) bool { return other.stale && other.charged })
+
+		return nil, append(cancelled, q.admitLocked()...)
+	}
+
 	q.ready = removeAt(q.ready, i)
 	it.taken = true
 
-	return it
+	return it, nil
 }
 
 // admitLocked moves waiting requests to ready while they fit, wanted ones first. When the next one
@@ -371,10 +435,11 @@ func (q *StoreQueue) dropStaleLocked() []*storeItem {
 // dropLocked removes the requests that match and have not been taken, and queues their
 // OnStorageComplete callbacks for the processor (see takeCleanups).
 func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeItem) {
+	q.dropPasses++
+
 	for _, it := range q.ready {
 		if match(it) {
 			q.held -= it.bytes
-			it.charged = false
 		}
 	}
 
@@ -391,8 +456,14 @@ func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeIt
 	for _, it := range dropped {
 		it.done = true
 		it.dropped = true
+		it.charged = false // after the match calls: a pass may match on it
 		it.final = StoreResult{Cancelled: true, Err: errors.NewStorageError("store request dropped: its subtree left the chain")}
 		q.unregisterLocked(it)
+
+		if q.announceDutyLostLocked(it) {
+			q.noteAnnounceLost(*it.req.Subtree.RootHash())
+		}
+
 		close(it.first)
 		close(it.finished)
 
@@ -408,6 +479,37 @@ func (q *StoreQueue) dropLocked(match func(*storeItem) bool) (dropped []*storeIt
 	}
 
 	return dropped
+}
+
+// announceDutyLostLocked reports whether dropping it (already unregistered) leaves its subtree's
+// announcement undone: it announced on its own, or carried the duty a fork reorg gave it
+// (AnnounceOnSuccess) and no outstanding request shares that duty. q.mu is held.
+func (q *StoreQueue) announceDutyLostLocked(it *storeItem) bool {
+	if it.req.AnnounceOnly {
+		return false
+	}
+
+	if !it.req.SkipNotification {
+		return true
+	}
+
+	if it.ann == nil || it.ann.claimed {
+		return false
+	}
+
+	// a duty the root still holds (announces) passes to the next request for the root, which
+	// announces when it stores: nothing is lost, and recording it here would announce twice
+	if q.announces[*it.req.Subtree.RootHash()] == it.ann {
+		return false
+	}
+
+	for _, other := range q.byTree[it.req.Subtree] {
+		if other.ann == it.ann {
+			return false
+		}
+	}
+
+	return true
 }
 
 // removeQueued drops the requests of st that no worker has taken, and queues their callbacks. The

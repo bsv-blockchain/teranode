@@ -1,13 +1,12 @@
 diff --git a/services/blockassembly/subtreeprocessor/store_queue.go b/services/blockassembly/subtreeprocessor/store_queue.go
-index 88b6b4ec1..148b68b74 100644
 --- a/services/blockassembly/subtreeprocessor/store_queue.go
 +++ b/services/blockassembly/subtreeprocessor/store_queue.go
-@@ -282,7 +282,7 @@ func (q *StoreQueue) pickLocked() *storeItem {
- 		return nil
+@@ -336,7 +336,7 @@
+ 		return nil, nil
  	}
  
 -	i := q.firstWantedLocked(q.ready)
 +	i := 0 // mutant: the oldest request first, wanted or not
- 	it := q.ready[i]
- 	q.ready = removeAt(q.ready, i)
- 	it.taken = true
+ 	it = q.ready[i]
+ 
+ 	if it.stale {

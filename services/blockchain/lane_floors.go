@@ -20,9 +20,9 @@ import (
 // are listed without their listed bitmaps, and a reader reads only the floor it picks, one bitmap
 // of at most lane.MaxFloorListedBytes in one message. Rows ending above a floor can come from many
 // blocks, so they, and the floor anchors, are read as parts on a stream within laneMapRowsPartBytes
-// each. Floors are written in calls of at most
-// laneMapRowsPartBytes each: every lane's floor stands alone, so the floors of one anchor need not
-// go in one call.
+// each. Floors are written in calls whose encoded floors come to at most laneMapRowsPartBytes,
+// plus the anchor hash each call carries: every lane's floor stands alone, so the floors of one
+// anchor need not go in one call.
 
 // laneFloorsToProto encodes floors for an InsertLaneFloors request. The bytes are shared.
 func laneFloorsToProto(floors []lane.Floor) []*blockchain_api.LaneFloor {
@@ -326,9 +326,10 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 	return blockMapRowsFromProto(rows)
 }
 
-// InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only, in
-// calls of at most laneMapRowsPartBytes each, after checking them all with lane.CheckFloors. No
-// floor is still one call, so the server checks the anchor. A call that fails leaves the floors of
+// InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only,
+// after checking them all with lane.CheckFloors. It sends them in calls whose encoded floors come to
+// at most laneMapRowsPartBytes each, plus the anchor hash each call carries. No floor is still one
+// call, so the server checks the anchor. A call that fails leaves the floors of
 // the calls before it stored; the insert is insert-only, so the caller's retry settles the rest.
 func (c *Client) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
 	if err := lane.CheckFloors(floors); err != nil {
