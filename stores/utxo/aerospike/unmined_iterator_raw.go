@@ -68,8 +68,8 @@ type rawUnminedRecord struct {
 	// bodySkipped is the marker of a record stored without its inputs (binBodySkipped).
 	bodySkipped bool
 
-	// creating is the creating bin: on a record that is not external, an unfinished record
-	// (utxo.UnfinishedListWriter).
+	// creating is the creating bin: an unfinished record (utxo.UnfinishedListWriter)
+	// must not be loaded into block assembly.
 	creating bool
 
 	// fastInputs is set when the inputs bin was read straight into the
@@ -289,7 +289,7 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 
 	// An unfinished record: the spends of its transaction may never have landed, so block
 	// assembly's load leaves it out, and its children with it, as for a missing external file.
-	if r.creating && !r.external && h.it.skipMissingExternal {
+	if r.creating {
 		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record is unfinished", r.txid.String())
 
 		return &utxo.UnminedTransaction{

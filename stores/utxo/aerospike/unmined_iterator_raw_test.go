@@ -189,6 +189,33 @@ func TestRawUnminedHandler_SkipsConflicting(t *testing.T) {
 	require.Empty(t, collectResults(it))
 }
 
+func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		skipMissingExternal bool
+	}{
+		{"ordinary iterator", false},
+		{"missing-file iterator", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, h := newRawTestHandler(t)
+			it.skipMissingExternal = tc.skipMissingExternal
+
+			bins := append(rawMainRecordBins(1), rawBin{fields.Creating.String(), particle_type.BOOL, encBool(true)})
+			require.NoError(t, feed(t, h, bins))
+			require.NoError(t, h.flush())
+
+			txs := collectResults(it)
+			require.Len(t, txs, 1)
+			require.True(t, txs[0].Skip)
+			require.NotNil(t, txs[0].Node)
+			var want chainhash.Hash
+			binary.LittleEndian.PutUint64(want[:], 2)
+			require.Equal(t, want, txs[0].Hash)
+		})
+	}
+}
+
 func TestRawUnminedHandler_CoinbaseYieldsSkip(t *testing.T) {
 	it, h := newRawTestHandler(t)
 
