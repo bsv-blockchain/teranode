@@ -294,8 +294,8 @@ func TestNettedListWrite(t *testing.T) {
 
 		const height = 1200
 
-		loop := tests.BuildMultiWorkload(t, 0xc0, 5, 7)
-		netted := tests.BuildMultiWorkload(t, 0xc1, 5, 7)
+		loop := tests.BuildMultiWorkload(t, 0x44, 5, 7)
+		netted := tests.BuildMultiWorkload(t, 0x45, 5, 7)
 
 		loop.StoreRoots(t, store, height-1)
 		netted.StoreRoots(t, store, height-1)
@@ -388,7 +388,7 @@ func TestNettedListWrite(t *testing.T) {
 
 		const height = 1400
 
-		w := tests.BuildMultiWorkload(t, 0xc3, 2, 2)
+		w := tests.BuildMultiWorkload(t, 0x46, 2, 2)
 		w.StoreRoots(t, store, height-1)
 
 		first, second := w.Txs[0], w.Txs[2]
@@ -433,7 +433,7 @@ func TestNettedListWrite(t *testing.T) {
 
 		const height = 1500
 
-		w := tests.BuildMultiWorkload(t, 0xc4, 1, 1)
+		w := tests.BuildMultiWorkload(t, 0x47, 1, 1)
 		w.StoreRoots(t, store, height-1)
 
 		parent := w.Txs[0]
@@ -482,7 +482,7 @@ func TestNettedListWrite(t *testing.T) {
 
 		const height = 1600
 
-		w := tests.BuildMultiWorkload(t, 0xc5, 4, 3)
+		w := tests.BuildMultiWorkload(t, 0x48, 4, 3)
 		w.StoreRoots(t, store, height-1)
 
 		rec := newNettedRecorder(store)
@@ -521,7 +521,7 @@ func TestNettedListWrite(t *testing.T) {
 
 		const height = 1650
 
-		w := tests.BuildMultiWorkload(t, 0xc6, 4, 3)
+		w := tests.BuildMultiWorkload(t, 0x49, 4, 3)
 		w.StoreRoots(t, store, height-1)
 
 		rec := newNettedRecorder(store)
@@ -861,12 +861,14 @@ func TestNettedListWriteKillPoints(t *testing.T) {
 				client, store := newNettedStore(t)
 				ctx := context.Background()
 
-				seed := byte(0xd0 + 2*k)
+				// 0x12 to 0x1f, and 0x22 to 0x2f for the references: no other workload on the
+				// shared server uses them.
+				seed := byte(0x12 + 2*k)
 				if repeat == "level by level" {
 					seed++
 				}
 
-				reference := tests.BuildMultiWorkload(t, seed+0x20, levels, width)
+				reference := tests.BuildMultiWorkload(t, seed+0x10, levels, width)
 				reference.StoreRoots(t, store, height-1)
 
 				for _, tx := range reference.Txs {
