@@ -228,7 +228,8 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 }
 
 // choosePrevOffChain picks the floors of the lanes whose newest floor is off the anchor's chain from
-// every stored anchor, and says whether one it picked was gone when read.
+// every stored anchor, and says whether a lane is left with no valid floor: none on the chain, or
+// the one it picked gone when read.
 func (c *floorCalc) choosePrevOffChain(ctx context.Context, lanes map[uint8]bool) (bool, error) {
 	if len(lanes) == 0 {
 		return false, nil
@@ -257,6 +258,22 @@ func (c *floorCalc) choosePrevOffChain(ctx context.Context, lanes map[uint8]bool
 	}
 
 	gone := false
+
+	// A lane whose every floor is a fork's has no valid floor: it starts from position 1, and the
+	// walk goes to genesis for its rows below the other lanes' floors.
+	for l := range lanes {
+		if _, chosen := picked[l]; chosen {
+			continue
+		}
+
+		b, err := lane.NewFloorBuilder(l, nil)
+		if err != nil {
+			return false, err
+		}
+
+		c.builders[l] = b
+		gone = true
+	}
 
 	for l, anchorID := range picked {
 		f, err := c.src.LaneFloor(ctx, l, anchorID)

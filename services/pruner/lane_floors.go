@@ -17,9 +17,10 @@ import (
 // blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
 // floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
 // one block in normal running, and lets readers hold only 100 blocks of rows. The store deletes a
-// lane's floors more than 200 blocks, or the retention height, below its newest one. It runs at the
-// start of the pruner's cycle, before any delete, on the processor's own goroutine, for every UTXO
-// store. Nothing reads the floors yet; readers start from them in a later step.
+// lane's floors more than 200 blocks, or the retention height, below its newest one. It runs on the
+// processor's own goroutine before the cycle's pruning phases, for every UTXO store; the blob
+// deletion worker, notified just before it, runs beside it. Nothing reads the floors yet; readers
+// start from them in a later step.
 //
 // Take a cycle at tip 1,450: the anchor is the tip's ancestor at 1,350. Every writer, and the same
 // writer after a restart, picks height 1,350 for that tip, and the same block there whenever their
@@ -31,7 +32,7 @@ import (
 // insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
 // store refuses floors computed before that bump. The next cycle computes again.
 //
-// A failed run never holds back the cycle's deletes: it is logged and counted, and the next cycle
+// A failed run never holds back the cycle's pruning phases: it is logged and counted, and the next cycle
 // tries again. Every call the run makes to the blockchain service, the floor insert's wait for the
 // store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled service or a stuck
 // lock holder cannot stop the deletes either. The walk as a whole has no limit: a first run walks to

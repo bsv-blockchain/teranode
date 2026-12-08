@@ -300,6 +300,27 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 	})
 }
 
+// A lane whose every floor is on a fork is rebuilt from the whole chain, even when another lane's
+// valid floor would stop the walk above the lane's rows.
+func TestComputeFloorsRebuildsALaneWhoseFloorsAreAllOnAFork(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+		ctx := context.Background()
+
+		b1 := c.mined(nil, takes(t, 7, span(1, 1_000)...))
+		fork := c.mined(nil)
+		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 5_000}}))
+
+		b2 := c.mined(b1, takes(t, 9, span(1, 10)...))
+		require.NoError(t, store.InsertLaneFloors(ctx, b2.id, 0, []lane.Floor{{Lane: 9, Position: 11}}))
+
+		got := computeFloors(t, c.store, c.minedLine(b2, 2))
+		require.Equal(t, b2.id, got[9].Prev.AnchorBlockID)
+		require.Nil(t, got[7].Prev)
+		require.Equal(t, uint64(1_001), got[7].Position)
+	})
+}
+
 // alwaysAncestor says every block is an ancestor, as a stale main-chain flag can.
 type alwaysAncestor struct{ FloorSource }
 
