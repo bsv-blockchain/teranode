@@ -17,6 +17,9 @@ package subtreeprocessor
 //	                        on blocks of real subtree files, where P is the winners' hashes, the lost
 //	                        block holds P times LOST_RATIO nodes, LOST_IN_F of them in the winners, and
 //	                        both sides round up to whole subtrees (the report has the real counts)
+//	                        store (a test of services/blockassembly, which has the store workers;
+//	                        this one skips) times the store step of a forward block, see
+//	                        reorg_store_stage_scale_test.go there
 //	REORG_SCALE_P           pending transactions (default 10M)
 //	REORG_SCALE_LOST_RATIO  lost block size as a multiple of P (default 1)
 //	REORG_SCALE_LOST_IN_F   fraction of the lost block in the winners (default 0.995)
@@ -184,6 +187,10 @@ func TestReorgScale(t *testing.T) {
 
 	if report.Map == "" {
 		report.Map = "memory"
+	}
+
+	if report.Case == "store" {
+		t.Skip("REORG_SCALE_CASE=store runs in services/blockassembly")
 	}
 
 	require.Contains(t, []string{"reorg", "reset", "delta"}, report.Case, "REORG_SCALE_CASE")

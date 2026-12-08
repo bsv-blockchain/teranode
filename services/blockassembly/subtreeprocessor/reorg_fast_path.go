@@ -508,7 +508,12 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	// that holds one reads its inpoints from the map.
 	// At utxostore_laneMigration shadow each goes in with the lane position the UTXO store holds for it,
 	// as in a move-back, so the subtrees built from it keep complete lane bitmaps.
-	d1Positions := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
+	d1Positions, err := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
+	if err != nil {
+		// Strict lane input only. As in moveBackBlock, the coinbase is already removed: the error
+		// goes to handleReorg's reset.
+		return nil, err
+	}
 
 	for i := range plan.d1Nodes {
 		var d1Position uint64
