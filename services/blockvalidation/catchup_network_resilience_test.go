@@ -378,15 +378,15 @@ func TestCatchup_FlappingPeer(t *testing.T) {
 				successCount++
 			}
 
-			require.Equal(t, catchup.StateClosed, breaker.GetState(), "call %d: a peer that keeps succeeding between failures was cut off", i+1)
+			state, failures, _, _ := breaker.GetStats()
+			require.Equal(t, catchup.StateClosed, state, "call %d: a peer that keeps succeeding between failures was cut off", i+1)
+			require.Equal(t, (i+1)%2, failures, "call %d: a failing call records one failure and a successful call resets the count", i+1)
 		}
 
 		// Three failures reach the threshold only if they are consecutive; each success resets the count.
 		require.Equal(t, 3, failCount)
 		require.Equal(t, 3, successCount)
 
-		_, failures, _, _ := breaker.GetStats()
-		require.Zero(t, failures, "the last call succeeded, so the failure count is reset")
 	})
 
 	t.Run("PeerEventuallyMarkedUnreliable", func(t *testing.T) {
