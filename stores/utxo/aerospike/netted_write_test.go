@@ -720,9 +720,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 	})
 }
 
-// TestNettedListWriteKillPoints kills the process at every point of a netted list, checks what it
-// leaves, and repeats it as the caller does, as one list and level by level (the fallback): the
-// store ends exactly as a clean run leaves it.
+// TestNettedListWriteKillPoints kills the process at each point the table lists, from the first wave
+// to a refused spend whose unwind never starts, and repeats the list as the caller does, as one list
+// and level by level (the fallback): the store ends exactly as a clean run leaves it.
 func TestNettedListWriteKillPoints(t *testing.T) {
 	t.Parallel()
 
