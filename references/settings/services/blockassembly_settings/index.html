@@ -7689,6 +7689,20 @@
 <td>Workers for subtree storage operations</td>
 </tr>
 <tr>
+<td>SubtreeStorageMetaWorkers</td>
+<td>int</td>
+<td>0</td>
+<td>blockassembly_subtreeStorageMetaWorkers</td>
+<td>Subtree meta builds that run at once; 0 means GOMAXPROCS; only with blockassembly_storedPrefixTemplate on</td>
+</tr>
+<tr>
+<td>SubtreeStorageWriters</td>
+<td>int</td>
+<td>0</td>
+<td>blockassembly_subtreeStorageWriters</td>
+<td>Subtree and meta blob writes that run at once; 0 means twice blockassembly_subtreeStorageWorkers; only with blockassembly_storedPrefixTemplate on</td>
+</tr>
+<tr>
 <td>SubtreeAnnouncementInterval</td>
 <td>time.Duration</td>
 <td>10s</td>
