@@ -154,6 +154,12 @@ service BlockchainAPI {
   // GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
   rpc GetLaneFloor(GetLaneFloorRequest) returns (GetLaneFloorResponse) {}
 
+  // GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
+  rpc GetNewestLaneFloors(GetNewestLaneFloorsRequest) returns (stream GetNewestLaneFloorsResponse) {}
+
+  // GetLaneMapRowsEndingAboveFloors is GetLaneMapRowsEndingAbove for several lanes at once, by lane, then block and first position.
+  rpc GetLaneMapRowsEndingAboveFloors(GetLaneMapRowsEndingAboveFloorsRequest) returns (stream GetLaneMapRowsEndingAboveResponse) {}
+
   // GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
   rpc GetLaneConversionFinished(google.protobuf.Empty) returns (GetLaneConversionFinishedResponse) {}
 
@@ -360,9 +366,9 @@ message LaneFloor {
   uint32 lane = 1;             // Lane number, 0 to 255
   uint64 floor = 2;            // The floor: no position at or above it is settled by this floor
   bytes listed = 3;            // The listed positions, a portable 64-bit Roaring bitmap; empty when none
-  uint32 anchor_block_id = 4;  // Set on GetLaneFloor only: the anchor block's ID
-  uint32 anchor_height = 5;    // Set on GetLaneFloor only: the anchor block's height
-  bytes anchor_hash = 6;       // Set on GetLaneFloor only: the anchor block's hash
+  uint32 anchor_block_id = 4;  // Set on GetLaneFloor and GetNewestLaneFloors only: the anchor block's ID
+  uint32 anchor_height = 5;    // Set on GetLaneFloor and GetNewestLaneFloors only: the anchor block's height
+  bytes anchor_hash = 6;       // Set on GetLaneFloor and GetNewestLaneFloors only: the anchor block's hash
 }
 
 // InsertLaneFloorsRequest is the floors computed at a stored anchor block, named by its hash.
@@ -393,6 +399,21 @@ message GetLaneFloorAnchorsRequest {
 // GetLaneFloorAnchorsResponse is one part of the floor anchors.
 message GetLaneFloorAnchorsResponse {
   repeated LaneFloorAnchor anchors = 1;
+}
+
+// GetNewestLaneFloorsRequest names the height the floors' anchors are below.
+message GetNewestLaneFloorsRequest {
+  uint32 below_height = 1;
+}
+
+// GetNewestLaneFloorsResponse is one part of the floors, each with its anchor fields set.
+message GetNewestLaneFloorsResponse {
+  repeated LaneFloor floors = 1;
+}
+
+// GetLaneMapRowsEndingAboveFloorsRequest names, per lane, the position and the block height GetLaneMapRowsEndingAbove takes.
+message GetLaneMapRowsEndingAboveFloorsRequest {
+  repeated GetLaneMapRowsEndingAboveRequest bounds = 1;
 }
 
 // GetLaneFloorRequest names one floor by lane and anchor block ID.

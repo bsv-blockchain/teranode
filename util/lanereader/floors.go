@@ -46,9 +46,10 @@ type FloorSource interface {
 	GetBlockByID(ctx context.Context, id uint64) (*model.Block, error)
 	CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error)
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
-	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
 }
 
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
@@ -183,25 +184,71 @@ type floorCalc struct {
 }
 
 // choosePrev picks each lane's valid floor: the newest stored floor anchored below the anchor, on
-// its chain. It lists the anchors first and reads only the floors it picks. A picked floor gone by
-// the time it is read (its anchor block deleted) leaves the lane with no valid floor: it starts from
-// position 1 and the walk goes to genesis.
+// its chain. It reads each lane's newest floor below the anchor in one call, and keeps those on the
+// chain. Only for a lane whose newest floor is off the chain (a fork's) does it list that lane's
+// anchors and read the one it picks. A picked floor gone by the time it is read (its anchor block
+// deleted) leaves the lane with no valid floor: it starts from position 1 and the walk goes to
+// genesis.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
+	newest, err := c.src.NewestLaneFloors(ctx, c.anchorHeight)
+	if err != nil {
+		return errors.NewServiceError("reading the newest stored lane floors below height %d", c.anchorHeight, err)
+	}
+
+	offChain := map[uint8]bool{}
+
+	for i := range newest {
+		f := &newest[i]
+
+		ok, err := c.isAncestor(ctx, f.AnchorBlockID)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			offChain[f.Lane] = true
+
+			continue
+		}
+
+		if err = c.startFrom(f); err != nil {
+			return err
+		}
+	}
+
+	gone, err := c.choosePrevOffChain(ctx, offChain)
+	if err != nil {
+		return err
+	}
+
+	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
+	c.toGenesis = len(c.prev) == 0 || gone
+
+	return nil
+}
+
+// choosePrevOffChain picks the floors of the lanes whose newest floor is off the anchor's chain from
+// every stored anchor, and says whether one it picked was gone when read.
+func (c *floorCalc) choosePrevOffChain(ctx context.Context, lanes map[uint8]bool) (bool, error) {
+	if len(lanes) == 0 {
+		return false, nil
+	}
+
 	anchors, err := c.src.LaneFloorAnchors(ctx, 0)
 	if err != nil {
-		return errors.NewServiceError("listing the stored lane floor anchors", err)
+		return false, errors.NewServiceError("listing the stored lane floor anchors", err)
 	}
 
 	picked := map[uint8]uint32{}
 
 	for _, a := range anchors {
-		if _, chosen := picked[a.Lane]; chosen || a.AnchorHeight >= c.anchorHeight {
+		if _, chosen := picked[a.Lane]; chosen || !lanes[a.Lane] || a.AnchorHeight >= c.anchorHeight {
 			continue
 		}
 
 		ok, err := c.isAncestor(ctx, a.AnchorBlockID)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		if ok {
@@ -214,13 +261,13 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 	for l, anchorID := range picked {
 		f, err := c.src.LaneFloor(ctx, l, anchorID)
 		if err != nil {
-			return errors.NewServiceError("reading lane %d's floor at anchor block %d", l, anchorID, err)
+			return false, errors.NewServiceError("reading lane %d's floor at anchor block %d", l, anchorID, err)
 		}
 
 		if f == nil {
 			b, err := lane.NewFloorBuilder(l, nil)
 			if err != nil {
-				return err
+				return false, err
 			}
 
 			c.builders[l] = b
@@ -229,17 +276,23 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 			continue
 		}
 
-		b, err := lane.NewFloorBuilder(l, &f.Floor)
-		if err != nil {
-			return errors.NewProcessingError("lane %d floor at anchor block %d", l, anchorID, err)
+		if err = c.startFrom(f); err != nil {
+			return false, err
 		}
-
-		c.prev[l] = f
-		c.builders[l] = b
 	}
 
-	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
-	c.toGenesis = len(c.prev) == 0 || gone
+	return gone, nil
+}
+
+// startFrom makes a lane's builder start from its picked floor.
+func (c *floorCalc) startFrom(f *lane.StoredFloor) error {
+	b, err := lane.NewFloorBuilder(f.Lane, &f.Floor)
+	if err != nil {
+		return errors.NewProcessingError("lane %d floor at anchor block %d", f.Lane, f.AnchorBlockID, err)
+	}
+
+	c.prev[f.Lane] = f
+	c.builders[f.Lane] = b
 
 	return nil
 }
@@ -422,32 +475,40 @@ func (c *floorCalc) foldOlder(ctx context.Context) error {
 	older := map[uint8][]lane.BlockMapRow{}
 	heights := map[uint32]uint32{}
 
+	bounds := make([]lane.RowsAbove, 0, len(c.prev))
 	for l, f := range c.prev {
-		rows, err := c.src.LaneMapRowsEndingAbove(ctx, l, f.Position-1, f.AnchorHeight)
-		if err != nil {
-			return errors.NewServiceError("reading lane %d rows ending above floor %d", l, f.Position, err)
+		bounds = append(bounds, lane.RowsAbove{Lane: l, Above: f.Position - 1, MaxHeight: f.AnchorHeight})
+	}
+
+	rows, err := c.src.LaneMapRowsEndingAboveFloors(ctx, bounds)
+	if err != nil {
+		return errors.NewServiceError("reading the rows of %d lanes ending above their floors", len(bounds), err)
+	}
+
+	for _, r := range rows {
+		f, asked := c.prev[r.Lane]
+		if !asked {
+			return errors.NewProcessingError("lane %d row of block %d came back unasked for", r.Lane, r.BlockID)
 		}
 
-		for _, r := range rows {
-			if _, walked := c.walked[r.BlockID]; walked || c.next < 0 {
-				continue
-			}
+		older[r.Lane] = append(older[r.Lane], r)
 
-			h, known := heights[r.BlockID]
-			if !known {
-				blk, err := c.src.GetBlockByID(ctx, uint64(r.BlockID))
-				if err != nil {
-					return errors.NewServiceError("reading block %d, whose lane %d row ends above floor %d", r.BlockID, l, f.Position, err)
-				}
-
-				h = blk.Height
-				heights[r.BlockID] = h
-			}
-
-			c.below = min(c.below, int64(h)-1)
+		if _, walked := c.walked[r.BlockID]; walked || c.next < 0 {
+			continue
 		}
 
-		older[l] = rows
+		h, known := heights[r.BlockID]
+		if !known {
+			blk, err := c.src.GetBlockByID(ctx, uint64(r.BlockID))
+			if err != nil {
+				return errors.NewServiceError("reading block %d, whose lane %d row ends above floor %d", r.BlockID, r.Lane, f.Position, err)
+			}
+
+			h = blk.Height
+			heights[r.BlockID] = h
+		}
+
+		c.below = min(c.below, int64(h)-1)
 	}
 
 	if err := c.walk(ctx); err != nil {

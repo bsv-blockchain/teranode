@@ -459,12 +459,15 @@ func BenchmarkLaneFloorWriter(b *testing.B) {
 	}
 
 	for engine, storeURL := range stores {
-		b.Run(engine+"/per block", func(b *testing.B) {
-			from := uint32(200)
+		b.Run(engine+"/per block, keep window full", func(b *testing.B) {
+			// Floors at every anchor from 1 to 300 keep the 200-block window full, as on a live node.
+			from := uint32(400)
 			c := newFloorChainOn(b, storeURL(b), from+uint32(b.N), 25) //nolint:gosec // b.N is small
-			newFloorServer(c.client, settings.LaneMigrationShadow).writeLaneFloors(b.Context(), c.sig(from))
-
 			s := newFloorServer(c.client, settings.LaneMigrationShadow)
+
+			for tip := uint32(101); tip <= from; tip++ {
+				s.writeLaneFloors(b.Context(), c.sig(tip))
+			}
 
 			b.ResetTimer()
 
@@ -529,7 +532,12 @@ func (stallingClient) LaneMapRows(ctx context.Context, _ uint32) ([]lane.MapRow,
 	return nil, ctx.Err()
 }
 
-func (stallingClient) LaneMapRowsEndingAbove(ctx context.Context, _ uint8, _ uint64, _ uint32) ([]lane.BlockMapRow, error) {
+func (stallingClient) LaneMapRowsEndingAboveFloors(ctx context.Context, _ []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) NewestLaneFloors(ctx context.Context, _ uint32) ([]lane.StoredFloor, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -572,12 +580,16 @@ func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 			_, err := b.CheckBlockIsAncestorOfBlock(ctx, []uint32{1}, hash)
 			return err
 		},
-		"LaneMapRows":            func(ctx context.Context) error { _, err := b.LaneMapRows(ctx, 1); return err },
-		"LaneMapRowsEndingAbove": func(ctx context.Context) error { _, err := b.LaneMapRowsEndingAbove(ctx, 7, 0, 1); return err },
-		"LaneFloorAnchors":       func(ctx context.Context) error { _, err := b.LaneFloorAnchors(ctx, 0); return err },
-		"LaneFloor":              func(ctx context.Context) error { _, err := b.LaneFloor(ctx, 7, 1); return err },
-		"LaneLateRows":           func(ctx context.Context) error { _, err := b.LaneLateRows(ctx); return err },
-		"InsertLaneFloors":       func(ctx context.Context) error { return b.InsertLaneFloors(ctx, hash, 0, nil) },
+		"LaneMapRows": func(ctx context.Context) error { _, err := b.LaneMapRows(ctx, 1); return err },
+		"LaneMapRowsEndingAboveFloors": func(ctx context.Context) error {
+			_, err := b.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 7}})
+			return err
+		},
+		"NewestLaneFloors": func(ctx context.Context) error { _, err := b.NewestLaneFloors(ctx, 1); return err },
+		"LaneFloorAnchors": func(ctx context.Context) error { _, err := b.LaneFloorAnchors(ctx, 0); return err },
+		"LaneFloor":        func(ctx context.Context) error { _, err := b.LaneFloor(ctx, 7, 1); return err },
+		"LaneLateRows":     func(ctx context.Context) error { _, err := b.LaneLateRows(ctx); return err },
+		"InsertLaneFloors": func(ctx context.Context) error { return b.InsertLaneFloors(ctx, hash, 0, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

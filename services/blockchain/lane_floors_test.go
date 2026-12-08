@@ -131,6 +131,18 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, none, "lane 8 has no floor")
 
+			newest, err := c.NewestLaneFloors(ctx, meta.Height+1)
+			require.NoError(t, err)
+			require.Len(t, newest, len(floors))
+
+			for i, f := range floors {
+				require.Equal(t, lane.StoredFloor{Floor: f, AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()}, newest[i])
+			}
+
+			newest, err = c.NewestLaneFloors(ctx, meta.Height)
+			require.NoError(t, err)
+			require.Empty(t, newest, "no floor anchored below the anchor")
+
 			anchors, err = c.LaneFloorAnchors(ctx, meta.Height+1)
 			require.NoError(t, err)
 			require.Empty(t, anchors, "no anchor at that height or above")
@@ -255,6 +267,14 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	none, err = c.LaneMapRowsEndingAbove(ctx, 1, 0, 0)
 	require.NoError(t, err)
 	require.Empty(t, none, "the block is above height 0")
+
+	batched, err := c.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 1, MaxHeight: 1}, {Lane: 2, MaxHeight: 1}})
+	require.NoError(t, err)
+	require.Equal(t, above, batched, "several lanes in one call, in parts")
+
+	batched, err = c.LaneMapRowsEndingAboveFloors(ctx, nil)
+	require.NoError(t, err)
+	require.Nil(t, batched)
 }
 
 // laneFloorsFlakyServer fails its first failures floor-anchor and rows-ending-above reads with
@@ -396,6 +416,15 @@ func TestGetLaneMapRowsEndingAboveRefusesWhatDoesNotFit(t *testing.T) {
 
 	_, err = stream.Recv()
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
+
+	batch, err := c.client.GetLaneMapRowsEndingAboveFloors(context.Background(), &blockchain_api.GetLaneMapRowsEndingAboveFloorsRequest{Bounds: []*blockchain_api.GetLaneMapRowsEndingAboveRequest{{Lane: 7}, {Lane: 256}}})
+	require.NoError(t, err, "the stream opens")
+
+	_, err = batch.Recv()
+	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
+
+	_, err = c.LaneMapRowsEndingAboveFloors(context.Background(), []lane.RowsAbove{{Lane: 7, Above: lane.MaxPosition + 2}})
+	require.Error(t, err, "a position past the largest floor, in one call for several lanes")
 
 	got, err := c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1, 1)
 	require.NoError(t, err, "the largest floor")

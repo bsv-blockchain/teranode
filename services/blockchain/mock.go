@@ -746,6 +746,24 @@ func (m *Mock) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint3
 	return floor, args.Error(1)
 }
 
+// NewestLaneFloors mocks the NewestLaneFloors method
+func (m *Mock) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	args := m.Called(ctx, belowHeight)
+
+	floors, _ := args.Get(0).([]lane.StoredFloor)
+
+	return floors, args.Error(1)
+}
+
+// LaneMapRowsEndingAboveFloors mocks the LaneMapRowsEndingAboveFloors method
+func (m *Mock) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, bounds)
+
+	rows, _ := args.Get(0).([]lane.BlockMapRow)
+
+	return rows, args.Error(1)
+}
+
 // LaneConversionFinished mocks the LaneConversionFinished method
 func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	args := m.Called(ctx)

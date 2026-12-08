@@ -147,6 +147,14 @@ type ClientI interface {
 	// stored or its anchor block is not stored.
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 
+	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+	// checked, in one call: where a floor calculation starts when each is on its anchor's chain.
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+
+	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+	// lanes, in one call, by lane, then block and first position.
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
+
 	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
 	// at utxostore_laneMigration shadow starts its window there.

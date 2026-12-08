@@ -291,6 +291,65 @@ func (b *Blockchain) GetLaneFloor(ctx context.Context, req *blockchain_api.GetLa
 	return &blockchain_api.GetLaneFloorResponse{Floor: storedLaneFloorToProto(f)}, nil
 }
 
+// GetNewestLaneFloors sends each lane's newest floor anchored below the requested height, with its
+// anchor, as parts within laneMapRowsPartBytes. No floor sends no part.
+func (b *Blockchain) GetNewestLaneFloors(req *blockchain_api.GetNewestLaneFloorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetNewestLaneFloorsResponse]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetNewestLaneFloors",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	floors, err := b.store.NewestLaneFloors(ctx, req.GetBelowHeight())
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	out := make([]*blockchain_api.LaneFloor, len(floors))
+	for i := range floors {
+		out[i] = storedLaneFloorToProto(&floors[i])
+	}
+
+	for _, part := range splitParts(out, laneMapRowsPartBytes) {
+		if err = stream.Send(&blockchain_api.GetNewestLaneFloorsResponse{Floors: part}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// GetLaneMapRowsEndingAboveFloors sends what GetLaneMapRowsEndingAbove sends for each lane asked,
+// by lane, as parts within laneMapRowsPartBytes. No row sends no part.
+func (b *Blockchain) GetLaneMapRowsEndingAboveFloors(req *blockchain_api.GetLaneMapRowsEndingAboveFloorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsEndingAboveResponse]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneMapRowsEndingAboveFloors",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	bounds := make([]lane.RowsAbove, len(req.GetBounds()))
+
+	for i, r := range req.GetBounds() {
+		if r.GetLane() > lane.MaxLane {
+			return errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", r.GetLane()))
+		}
+
+		bounds[i] = lane.RowsAbove{Lane: uint8(r.GetLane()), Above: r.GetAbove(), MaxHeight: r.GetMaxHeight()} //nolint:gosec // checked above
+	}
+
+	rows, err := b.store.LaneMapRowsEndingAboveFloors(ctx, bounds)
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	for _, part := range splitParts(blockMapRowsToProto(rows), laneMapRowsPartBytes) {
+		if err = stream.Send(&blockchain_api.GetLaneMapRowsEndingAboveResponse{Rows: part}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // readStream reads every part of a server stream that open starts, and returns what each part
 // holds in order. Each attempt, retried through util.RetryTransient as the connection retries a
 // one-message call, reads from the start again.
@@ -402,6 +461,60 @@ func (c *Client) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uin
 	}
 
 	return storedLaneFloorFromProto(resp.GetFloor())
+}
+
+// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+// checked, by lane.
+func (c *Client) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	floors, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetNewestLaneFloorsResponse], error) {
+		return c.client.GetNewestLaneFloors(ctx, &blockchain_api.GetNewestLaneFloorsRequest{BelowHeight: belowHeight})
+	}, (*blockchain_api.GetNewestLaneFloorsResponse).GetFloors)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]lane.StoredFloor, 0, len(floors))
+
+	for _, f := range floors {
+		sf, err := storedLaneFloorFromProto(f)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, *sf)
+	}
+
+	return out, nil
+}
+
+// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+// lanes, in one call, by lane, then block and first position, each checked.
+func (c *Client) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	if len(bounds) == 0 {
+		return nil, nil
+	}
+
+	req := &blockchain_api.GetLaneMapRowsEndingAboveFloorsRequest{Bounds: make([]*blockchain_api.GetLaneMapRowsEndingAboveRequest, len(bounds))}
+	for i, b := range bounds {
+		req.Bounds[i] = &blockchain_api.GetLaneMapRowsEndingAboveRequest{Lane: uint32(b.Lane), Above: b.Above, MaxHeight: b.MaxHeight}
+	}
+
+	rows, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetLaneMapRowsEndingAboveResponse], error) {
+		return c.client.GetLaneMapRowsEndingAboveFloors(ctx, req)
+	}, (*blockchain_api.GetLaneMapRowsEndingAboveResponse).GetRows)
+	if err != nil {
+		return nil, err
+	}
+
+	return blockMapRowsFromProto(rows)
+}
+
+func (c *LocalClient) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	return c.store.NewestLaneFloors(ctx, belowHeight)
+}
+
+func (c *LocalClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	return c.store.LaneMapRowsEndingAboveFloors(ctx, bounds)
 }
 
 func (c *LocalClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {

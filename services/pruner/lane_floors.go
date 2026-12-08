@@ -193,13 +193,6 @@ func (b boundedFloorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]
 	return b.c.LaneMapRows(ctx, blockID)
 }
 
-func (b boundedFloorClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
-}
-
 func (b boundedFloorClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
 	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
 	defer cancel()
@@ -212,6 +205,20 @@ func (b boundedFloorClient) LaneFloor(ctx context.Context, laneNum uint8, anchor
 	defer cancel()
 
 	return b.c.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+func (b boundedFloorClient) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.NewestLaneFloors(ctx, belowHeight)
+}
+
+func (b boundedFloorClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneMapRowsEndingAboveFloors(ctx, bounds)
 }
 
 func (b boundedFloorClient) LaneLateRows(ctx context.Context) (uint64, error) {

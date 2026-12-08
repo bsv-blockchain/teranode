@@ -82,15 +82,19 @@ func (noFloors) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, e
 	return nil, nil
 }
 
+func (noFloors) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
+
 // goneFloors lists the stored anchors but finds no floor at any of them, as when each anchor block
-// is deleted between the listing and the read.
+// is deleted between the listing and the read. Only a lane whose newest floor is a fork's is read so.
 type goneFloors struct{ FloorSource }
 
 func (goneFloors) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
 	return nil, nil
 }
 
-// goneLane finds no floor for one lane, and reads the others' as stored.
+// goneLane finds no floor for one lane where it lists one, and reads the others' as stored.
 type goneLane struct {
 	FloorSource
 	lane uint8
@@ -115,6 +119,10 @@ func TestComputeFloorsRebuildsALaneWhoseFloorIsGone(t *testing.T) {
 		writeFloors(t, c.store, a1, computeFloors(t, c.store, a1))
 
 		a2 := c.minedLine(c.mined(a1, takes(t, 7, span(1_001, 1_200)...)), 2)
+
+		// Newer fork floors send lanes 9 and 11 to the listing, where their own floors are gone.
+		fork := c.mined(a1)
+		require.NoError(t, store.InsertLaneFloors(context.Background(), fork.id, 0, []lane.Floor{{Lane: 9, Position: 1}, {Lane: 11, Position: 1}}))
 
 		got := computeFloors(t, goneLane{FloorSource: c.store, lane: 9}, a2)
 		require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
@@ -167,7 +175,15 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, same)
 
-		// A floor gone between listing the anchors and reading it leaves the lane with none.
+		// A floor gone between listing the anchors and reading it leaves the lane with none. A newer
+		// fork floor sends lane 7 to the listing; with its floor read, the fork floor is passed over.
+		fork := c.mined(a1)
+		require.NoError(t, store.InsertLaneFloors(context.Background(), fork.id, 0, []lane.Floor{{Lane: 7, Position: 1}}))
+
+		passed := computeFloors(t, c.store, a2)
+		require.Equal(t, second[7].Floor, passed[7].Floor)
+		require.Equal(t, a1.id, passed[7].Prev.AnchorBlockID)
+
 		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash)
 		require.NoError(t, err)
 		require.Len(t, gone, 1)

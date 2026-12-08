@@ -240,6 +240,21 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 
 		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+2, 2)
 		require.Error(t, err)
+
+		// One read for several lanes gives each lane's rows, by lane, whatever order they are asked in.
+		lane8 := lane.MapRow{Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}
+		both, err := s.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 8, MaxHeight: 2}, {Lane: 7, Above: 500, MaxHeight: 2}, {Lane: 9, MaxHeight: 2}})
+		require.NoError(t, err)
+		require.Equal(t, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: late}, {BlockID: at2, MapRow: row2}, {BlockID: at2, MapRow: lane8}}, both)
+
+		none, err := s.LaneMapRowsEndingAboveFloors(ctx, nil)
+		require.NoError(t, err)
+		require.Nil(t, none)
+
+		_, err = s.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 7, Above: lane.MaxPosition + 2}})
+		require.Error(t, err, "a position past the largest floor")
+		_, err = s.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 7}, {Lane: 7, Above: 500}})
+		require.Error(t, err, "a lane asked for twice")
 	})
 }
 
@@ -1308,6 +1323,25 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, none, "lane 200 has no floor at block 2")
 
+		// Each lane's newest floor anchored below a height, in one read.
+		at1 := func(f lane.Floor) lane.StoredFloor {
+			return lane.StoredFloor{Floor: f, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()}
+		}
+		newest, err := s.NewestLaneFloors(ctx, 3)
+		require.NoError(t, err)
+		require.Equal(t, []lane.StoredFloor{
+			{Floor: newer, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200),
+		}, newest)
+
+		newest, err = s.NewestLaneFloors(ctx, 2)
+		require.NoError(t, err)
+		require.Equal(t, []lane.StoredFloor{at1(lane7), at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200)}, newest)
+
+		newest, err = s.NewestLaneFloors(ctx, 1)
+		require.NoError(t, err)
+		require.Empty(t, newest)
+
 		anchors, err = s.LaneFloorAnchors(ctx, 2)
 		require.NoError(t, err)
 		require.Equal(t, []lane.FloorAnchor{{Lane: 7, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()}}, anchors, "only anchors at the height or above")
@@ -1322,6 +1356,10 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		none, err = s.LaneFloor(ctx, 7, anchor2)
 		require.NoError(t, err)
 		require.Nil(t, none)
+
+		newest, err = s.NewestLaneFloors(ctx, 3)
+		require.NoError(t, err)
+		require.Equal(t, at1(lane7), newest[0], "lane 7's newest floor is block 1's again")
 	})
 }
 
