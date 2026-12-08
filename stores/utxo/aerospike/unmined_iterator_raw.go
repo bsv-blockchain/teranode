@@ -46,6 +46,7 @@ var (
 	rawBinLanePosition = fields.LanePosition.String()
 	rawBinBodySkipped  = binBodySkipped
 	rawBinCreating     = fields.Creating.String()
+	rawBinTotalExtra   = fields.TotalExtraRecs.String()
 )
 
 // rawUnminedRecord holds the decoded bins of the record being delivered.
@@ -68,9 +69,12 @@ type rawUnminedRecord struct {
 	// bodySkipped is the marker of a record stored without its inputs (binBodySkipped).
 	bodySkipped bool
 
-	// creating is the creating bin: an unfinished record (utxo.UnfinishedListWriter)
-	// must not be loaded into block assembly.
+	// creating is the creating bin. On a single inline record it marks an unfinished record
+	// (utxo.UnfinishedListWriter), which must not be loaded into block assembly.
 	creating bool
+
+	// totalExtra is the totalExtraRecs bin: the record's extra pages, 0 for a single record.
+	totalExtra int
 
 	// fastInputs is set when the inputs bin was read straight into the
 	// handler's inpoints buffer. Otherwise inputs holds it decoded by the
@@ -177,6 +181,10 @@ func (h *rawUnminedHandler) Bin(name []byte, particleType int, value []byte) err
 		r.bodySkipped = rawBool(particleType, value)
 	case rawBinCreating:
 		r.creating = rawBool(particleType, value)
+	case rawBinTotalExtra:
+		if particleType == particle_type.INTEGER && len(value) == 8 {
+			r.totalExtra = int(int64(binary.BigEndian.Uint64(value))) //nolint:gosec // wire int64
+		}
 	case rawBinLanePosition:
 		// A position that does not decode is none: at shadow a lane read never fails the reload,
 		// and the tx is counted as without position when its subtree is sealed.
@@ -287,10 +295,11 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 		}
 	}
 
-	// An unfinished record: the spends of its transaction may never have landed, so block
-	// assembly's load leaves it out in both modes. Its children are left out only by the load's
-	// parent-chain check, as for a missing external file.
-	if r.creating {
+	// An unfinished record, the creating bin on a single inline record: the spends of its
+	// transaction may never have landed, so block assembly's load leaves it out in both modes. Its
+	// children are left out only by the load's parent-chain check, as for a missing external file.
+	// A multi-record or external create that still holds the bin has made its spends, and loads.
+	if r.creating && !r.external && r.totalExtra == 0 {
 		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record is unfinished", r.txid.String())
 
 		return &utxo.UnminedTransaction{

@@ -193,21 +193,28 @@ func TestRawUnminedHandler_SkipsUnfinishedWithoutMissingFileOptIn(t *testing.T) 
 	for _, tc := range []struct {
 		name                string
 		skipMissingExternal bool
+		totalExtraRecs      int64
+		wantSkip            bool
 	}{
-		{"ordinary iterator", false},
-		{"missing-file iterator", true},
+		{"ordinary iterator", false, 0, true},
+		{"missing-file iterator", true, 0, true},
+		{"multi-record create still holding the bin loads", false, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it, h := newRawTestHandler(t)
 			it.skipMissingExternal = tc.skipMissingExternal
 
 			bins := append(rawMainRecordBins(1), rawBin{fields.Creating.String(), particle_type.BOOL, encBool(true)})
+			if tc.totalExtraRecs > 0 {
+				bins = append(bins, rawBin{fields.TotalExtraRecs.String(), particle_type.INTEGER, encInt(tc.totalExtraRecs)})
+			}
+
 			require.NoError(t, feed(t, h, bins))
 			require.NoError(t, h.flush())
 
 			txs := collectResults(it)
 			require.Len(t, txs, 1)
-			require.True(t, txs[0].Skip)
+			require.Equal(t, tc.wantSkip, txs[0].Skip)
 			require.NotNil(t, txs[0].Node)
 			var want chainhash.Hash
 			binary.LittleEndian.PutUint64(want[:], 2)

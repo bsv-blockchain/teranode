@@ -201,7 +201,7 @@ type SpendAndCreateMultiStore interface {
 //  3. writes level by level, skipping (MultiTxParentFailed) any transaction whose
 //     parent in the list failed.
 //
-// It makes no read of its own. As on the per-transaction path, the caller drops
+// On the level path it makes no read of its own. As on the per-transaction path, the caller drops
 // transactions that already have a record before calling, and a record that
 // appears afterwards (propagation, a sibling block) comes back from
 // SpendAndCreate as ErrTxExists with its spends in place and is reported
@@ -216,6 +216,15 @@ type SpendAndCreateMultiStore interface {
 //
 // With WithBelowCheckpoint it writes in two waves instead; see
 // writeCreateThenSpend.
+//
+// On a store that writes unfinished records (an UnfinishedListWriter whose
+// NetsAboveCheckpoint is on), a list with no mined block information goes to
+// writeNetted instead, in about three rounds whatever its depth: unfinished
+// records, then their spends, then the finish. There a record that exists may not
+// have made its spends yet. Readers take an unfinished record as missing, and a
+// later combined SpendAndCreate of its transaction finishes it once that call's
+// own spends have landed. The unwind after a refused spend reads the records it
+// reverses.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)

@@ -284,6 +284,7 @@ func (it *unminedTxIterator) partitionWorker(ctx context.Context, policy *as.Que
 			fields.Inputs.String(),
 			binBodySkipped,
 			fields.Creating.String(),
+			fields.TotalExtraRecs.String(),
 		}
 
 		// At utxostore_laneMigration shadow block assembly keeps each tx's own lane position in

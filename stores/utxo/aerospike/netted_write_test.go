@@ -935,8 +935,8 @@ func requireEveryClaimBacked(t *testing.T, client *uaerospike.Client, store *ter
 	}
 }
 
-// rawSpender reads the spender of txid:vout from its utxos entry, nil when it is unspent. GetSpend
-// answers not found for an unfinished record, so the claims it holds are read raw.
+// rawSpender reads the spender of txid:vout straight from its stored utxos entry, nil when it is
+// unspent, whether or not the record is finished.
 func rawSpender(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, txid *chainhash.Hash, vout int, utxoHash *chainhash.Hash) *spend.SpendingData {
 	t.Helper()
 
