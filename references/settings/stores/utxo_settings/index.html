@@ -7573,6 +7573,13 @@
 <td>utxoset and aerospike - skip the transaction body at or below the hardcoded checkpoint; an aerospike record keeps only the outputs a spend can read. Affects new creates only; <code>teranode-cli rewrite-body-records</code> backfills existing aerospike records</td>
 </tr>
 <tr>
+<td>TrimExternalBelowCheckpoint</td>
+<td>bool</td>
+<td>false</td>
+<td>utxostore_trimExternalBelowCheckpoint</td>
+<td>aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only the outputs that can ever be spent, spent or not (.outputs), instead of the full transaction (.tx)</td>
+</tr>
+<tr>
 <td>SpendJournalRetentionBlocks</td>
 <td>uint32</td>
 <td>288</td>

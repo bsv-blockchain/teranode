@@ -2649,6 +2649,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#trim-external-transactions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Trim External Transactions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#logs-interactive-log-viewer" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7518,6 +7529,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#trim-external-transactions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Trim External Transactions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#logs-interactive-log-viewer" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7853,11 +7875,12 @@
 </span><span id="__span-0-32"><a id="__codelineno-0-32" name="__codelineno-0-32" href="#__codelineno-0-32"></a><span class="s1">    setfsmstate          Set the FSM State</span>
 </span><span id="__span-0-33"><a id="__codelineno-0-33" name="__codelineno-0-33" href="#__codelineno-0-33"></a><span class="s1">    settings             Settings</span>
 </span><span id="__span-0-34"><a id="__codelineno-0-34" name="__codelineno-0-34" href="#__codelineno-0-34"></a><span class="s1">    subtreebench         Benchmark SubtreeProcessor throughput with CPU and memory profiling</span>
-</span><span id="__span-0-35"><a id="__codelineno-0-35" name="__codelineno-0-35" href="#__codelineno-0-35"></a><span class="s1">    txmapbench           Benchmark CreateTransactionMap with CPU and memory profiling</span>
-</span><span id="__span-0-36"><a id="__codelineno-0-36" name="__codelineno-0-36" href="#__codelineno-0-36"></a><span class="s1">    utxopersister        Utxo Persister</span>
-</span><span id="__span-0-37"><a id="__codelineno-0-37" name="__codelineno-0-37" href="#__codelineno-0-37"></a><span class="s1">    validate-utxo-set    Validate UTXO set file</span>
-</span><span id="__span-0-38"><a id="__codelineno-0-38" name="__codelineno-0-38" href="#__codelineno-0-38"></a>
-</span><span id="__span-0-39"><a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a><span class="s1">    Use '</span>teranode-cli<span class="w"> </span>&lt;command&gt;<span class="w"> </span>--help<span class="err">'</span><span class="w"> </span><span class="k">for</span><span class="w"> </span>more<span class="w"> </span>information<span class="w"> </span>about<span class="w"> </span>a<span class="w"> </span><span class="nb">command</span>
+</span><span id="__span-0-35"><a id="__codelineno-0-35" name="__codelineno-0-35" href="#__codelineno-0-35"></a><span class="s1">    trim-external-txs    Convert Aerospike'</span>s<span class="w"> </span>external<span class="w"> </span>.tx<span class="w"> </span>files<span class="w"> </span>below<span class="w"> </span>the<span class="w"> </span>checkpoint<span class="w"> </span>to<span class="w"> </span>outputs-only<span class="w"> </span>files<span class="w"> </span><span class="o">(</span>node<span class="w"> </span>must<span class="w"> </span>be<span class="w"> </span>stopped<span class="o">)</span>
+</span><span id="__span-0-36"><a id="__codelineno-0-36" name="__codelineno-0-36" href="#__codelineno-0-36"></a><span class="w">    </span>txmapbench<span class="w">           </span>Benchmark<span class="w"> </span>CreateTransactionMap<span class="w"> </span>with<span class="w"> </span>CPU<span class="w"> </span>and<span class="w"> </span>memory<span class="w"> </span>profiling
+</span><span id="__span-0-37"><a id="__codelineno-0-37" name="__codelineno-0-37" href="#__codelineno-0-37"></a><span class="w">    </span>utxopersister<span class="w">        </span>Utxo<span class="w"> </span>Persister
+</span><span id="__span-0-38"><a id="__codelineno-0-38" name="__codelineno-0-38" href="#__codelineno-0-38"></a><span class="w">    </span>validate-utxo-set<span class="w">    </span>Validate<span class="w"> </span>UTXO<span class="w"> </span><span class="nb">set</span><span class="w"> </span>file
+</span><span id="__span-0-39"><a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a>
+</span><span id="__span-0-40"><a id="__codelineno-0-40" name="__codelineno-0-40" href="#__codelineno-0-40"></a><span class="w">    </span>Use<span class="w"> </span><span class="s1">'teranode-cli &lt;command&gt; --help'</span><span class="w"> </span><span class="k">for</span><span class="w"> </span>more<span class="w"> </span>information<span class="w"> </span>about<span class="w"> </span>a<span class="w"> </span><span class="nb">command</span>
 </span></code></pre></div>
 <h2 id="available-commands">Available Commands<a class="headerlink" href="#available-commands" title="Permanent link">&para;</a></h2>
 <h3 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h3>
@@ -8211,6 +8234,21 @@
 <td>(node must be stopped; Aerospike only)</td>
 <td><code>--start-avail-pct</code> - Refuse to start below this (default: 14)</td>
 </tr>
+<tr>
+<td><code>trim-external-txs</code></td>
+<td>Convert external .tx files below the</td>
+<td><code>--dry-run</code> - Check every file, convert nothing</td>
+</tr>
+<tr>
+<td></td>
+<td>checkpoint to outputs-only files</td>
+<td><code>--workers</code> - Files converted at once (default: 8)</td>
+</tr>
+<tr>
+<td></td>
+<td>(node must be stopped; Aerospike only)</td>
+<td><code>--limit</code> - Stop after this many files (default: 0 = all)</td>
+</tr>
 </tbody>
 </table>
 <h3 id="interactive-tools">Interactive Tools<a class="headerlink" href="#interactive-tools" title="Permanent link">&para;</a></h3>
@@ -8435,8 +8473,27 @@ nothing.</p>
 <p>The run writes each record's new copy before Aerospike's defrag frees the old one, so set the two
 free-space options with the namespace's <code>stop-writes-avail-pct</code> in mind; with it at 0 they are the
 only guard.</p>
+<h3 id="trim-external-transactions">Trim External Transactions<a class="headerlink" href="#trim-external-transactions" title="Permanent link">&para;</a></h3>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>teranode-cli<span class="w"> </span>trim-external-txs<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+</span></code></pre></div>
+<p>Aerospike UTXO store only. It converts the full transaction files (<code>.tx</code>) in the external blob
+store into outputs-only files (<code>.outputs</code>), for transactions mined only on blocks at or below the
+highest hardcoded checkpoint the stored best chain holds. <code>utxostore_trimExternalBelowCheckpoint</code>
+affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+keeps no parent references: its record gets the marker <code>utxostore_skipTxBodyBelowCheckpoint</code> writes.
+<code>--help</code> lists the records it skips.</p>
+<p>Stop teranode first. The command opens the blockchain store (<code>blockchain_store</code>) to find the
+checkpoint, and stops with an error when the stored chain holds none. Do not run it on a node that
+ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup_checkpoint_hash</code> and
+<code>_height</code>); while the override is set it trims nothing. Files are taken largest first.</p>
+<p>Options:</p>
+<ul>
+<li><code>--dry-run</code>: Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)</li>
+<li><code>--workers</code>: Files converted at once (default: 8)</li>
+<li><code>--limit</code>: Stop after this many files (default: 0, all)</li>
+</ul>
 <h3 id="logs-interactive-log-viewer">Logs (Interactive Log Viewer)<a class="headerlink" href="#logs-interactive-log-viewer" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-20-1"><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>teranode-cli<span class="w"> </span>logs<span class="w"> </span><span class="o">[</span>--file<span class="o">=</span>&lt;path&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--buffer<span class="o">=</span>&lt;size&gt;<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>teranode-cli<span class="w"> </span>logs<span class="w"> </span><span class="o">[</span>--file<span class="o">=</span>&lt;path&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--buffer<span class="o">=</span>&lt;size&gt;<span class="o">]</span>
 </span></code></pre></div>
 <p>An interactive TUI (Terminal User Interface) for viewing and filtering Teranode logs in real-time. The viewer supports service filtering, log level filtering, text search, and transaction ID tracking across services.</p>
 <p>Options:</p>
@@ -8549,14 +8606,14 @@ only guard.</p>
 <li><strong>Rate monitoring</strong>: Sparkline graph showing log volume over the last 30 seconds</li>
 </ul>
 <p><strong>Example:</strong></p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="c1"># View logs from default location</span>
-</span><span id="__span-21-2"><a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a>teranode-cli<span class="w"> </span>logs
-</span><span id="__span-21-3"><a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a>
-</span><span id="__span-21-4"><a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a><span class="c1"># View logs from a specific file with larger buffer</span>
-</span><span id="__span-21-5"><a id="__codelineno-21-5" name="__codelineno-21-5" href="#__codelineno-21-5"></a>teranode-cli<span class="w"> </span>logs<span class="w"> </span>--file<span class="o">=</span>/var/log/teranode/teranode.log<span class="w"> </span>--buffer<span class="o">=</span><span class="m">50000</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="c1"># View logs from default location</span>
+</span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a>teranode-cli<span class="w"> </span>logs
+</span><span id="__span-22-3"><a id="__codelineno-22-3" name="__codelineno-22-3" href="#__codelineno-22-3"></a>
+</span><span id="__span-22-4"><a id="__codelineno-22-4" name="__codelineno-22-4" href="#__codelineno-22-4"></a><span class="c1"># View logs from a specific file with larger buffer</span>
+</span><span id="__span-22-5"><a id="__codelineno-22-5" name="__codelineno-22-5" href="#__codelineno-22-5"></a>teranode-cli<span class="w"> </span>logs<span class="w"> </span>--file<span class="o">=</span>/var/log/teranode/teranode.log<span class="w"> </span>--buffer<span class="o">=</span><span class="m">50000</span>
 </span></code></pre></div>
 <h3 id="monitor-node-dashboard">Monitor (Node Dashboard)<a class="headerlink" href="#monitor-node-dashboard" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>teranode-cli<span class="w"> </span>monitor
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a>teranode-cli<span class="w"> </span>monitor
 </span></code></pre></div>
 <p>A live TUI dashboard for monitoring Teranode node status. Displays real-time information about blockchain state, FSM status, connected peers, service health, and Aerospike cluster statistics.</p>
 <p>The monitor uses configuration from your settings files (<code>settings.conf</code>, <code>settings_local.conf</code>) to connect to services.</p>
@@ -8638,13 +8695,13 @@ only guard.</p>
 <li>Gray (<code>○</code>): Not configured</li>
 </ul>
 <p><strong>Example:</strong></p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-23-1"><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="c1"># Launch the monitor dashboard</span>
-</span><span id="__span-23-2"><a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a>teranode-cli<span class="w"> </span>monitor
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="c1"># Launch the monitor dashboard</span>
+</span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>teranode-cli<span class="w"> </span>monitor
 </span></code></pre></div>
 <h2 id="benchmarking-tools">Benchmarking Tools<a class="headerlink" href="#benchmarking-tools" title="Permanent link">&para;</a></h2>
 <p>Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk for analysis with <code>go tool pprof</code>.</p>
 <h3 id="subtree-benchmark">Subtree Benchmark<a class="headerlink" href="#subtree-benchmark" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a>teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Benchmarks SubtreeProcessor throughput.</p>
 <p>Options:</p>
@@ -8657,7 +8714,7 @@ only guard.</p>
 <li><code>--mem-profile</code>: Memory profile output file (default: <code>mem.prof</code>)</li>
 </ul>
 <h3 id="load-unmined-benchmark">Load Unmined Benchmark<a class="headerlink" href="#load-unmined-benchmark" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a>teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Benchmarks loadUnminedTransactions performance.</p>
 <p>Options:</p>
@@ -8669,7 +8726,7 @@ only guard.</p>
 <li><code>--mem-profile</code>: Memory profile output file (default: <code>loadunmined_mem.prof</code>)</li>
 </ul>
 <h3 id="transaction-map-benchmark">Transaction Map Benchmark<a class="headerlink" href="#transaction-map-benchmark" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a>teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Benchmarks CreateTransactionMap performance.</p>
 <p>Options:</p>
@@ -8680,7 +8737,7 @@ only guard.</p>
 <li><code>--mem-profile</code>: Memory profile output file (default: <code>createtransactionmap_mem.prof</code>)</li>
 </ul>
 <h3 id="remainder-benchmark">Remainder Benchmark<a class="headerlink" href="#remainder-benchmark" title="Permanent link">&para;</a></h3>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a>teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Benchmarks processRemainderTransactionsAndDequeue performance.</p>
 <p>Options:</p>
